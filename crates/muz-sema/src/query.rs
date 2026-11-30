@@ -385,6 +385,11 @@ fn evaluate_item(
                 dim_type = Some(tc);
             }
         },
+        Item::Mute(m) => {
+            let (tw, ew) = ctx.check_expr(&m.window);
+            effects = ew;
+            dim_type = Some(tw);
+        }
         Item::Check(c) => match &c.kind {
             CheckKind::Rules { rules, .. } => {
                 for rule in rules {

@@ -108,6 +108,19 @@ pub fn item_identity(item: &Item) -> (&'static str, String) {
                 .unwrap_or_else(|| "global".to_owned());
             ("automate", format!("{}@{sec}", p.join(".")))
         }
+        Item::Mute(d) => {
+            let ts: Vec<String> = d
+                .targets
+                .iter()
+                .map(|p| {
+                    p.iter()
+                        .map(|i| i.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .collect();
+            ("mute", ts.join(","))
+        }
         Item::Check(d) => match &d.kind {
             CheckKind::Rules { target, .. } => ("check", target.name.clone()),
             CheckKind::Assert { .. } => ("check_assert", "assert".to_owned()),
@@ -380,6 +393,17 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
                     hash_expr(c, h);
                 }
             }
+        }
+        Item::Mute(d) => {
+            h.u8(18);
+            h.u32(d.targets.len() as u32);
+            for path in &d.targets {
+                h.u32(path.len() as u32);
+                for seg in path {
+                    h.str(&seg.name);
+                }
+            }
+            hash_expr(&d.window, h);
         }
         Item::Check(d) => {
             h.u8(17);

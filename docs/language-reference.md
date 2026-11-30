@@ -66,6 +66,11 @@ harmony chorus = | Cmaj7 | D6 | Em9 | Bm7 | * 2
 - **Key modes (`KeyMode`):** `major`, `minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`.
 - **Occurrence indexing:** Repeated form sections are addressed as `verse#1`, `verse#2`, `chorus#2`, etc.
 - **Harmony bars:** Structured `ChordSpec` symbols support triads, extended chords, slash bass (`D/F#`), bar repeat multipliers (`* 2`), and `#{expr}` interpolation.
+- **Read-only `FormSpine` reflection:** Pure `.mz` expressions in any module can query the compiled piece timeline and harmony without duplicating bar math:
+  - `section(name)` -> `{ name, id, start, end, span, bars, start_bar, end_bar, beats_per_bar, bpm }` (`start`, `end`, `span` are typed `Beats`; unknown section names fail compilation listing valid sections).
+  - `sections()` -> list of section records in `form` order.
+  - `at(section_name, bar = 1, beat = 1)` -> typed `Beats` position (`section.start + (bar - 1) * beats_per_bar + (beat - 1)`), supporting positional (`at("chorus", 2, 3)`) or named arguments.
+  - `harmony(section_name, octave = 4)` -> list of `{ at, local_at, dur, symbol, root, bass, tones }` chord records extracted directly from `harmony <section_name> = | ... |`.
 
 ---
 
@@ -109,7 +114,7 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
 
 - **Context signals:** `audio.in_l`, `audio.in_r`, `note.freq`, `note.target_freq`, `note.vel`, `note.gate`, `note.age`, `note.brightness`, `note.pressure`, `note.expression`, `note.tuning`, `note.expr(slot)`, `song.beats`, `song.seconds`, `tempo`, `sample_rate`, `keys_held(gap = 50ms)`.
 - **Stateful `node` operators:** `osc.sine/saw/square/triangle`, `osc(wave, freq, duty, fm, phase)`, `noise.white`, `wavetable(frames, freq, position, warp_mode, warp)`, `shape(src, points, adaa = true)`, `bow_junction(...)`, `resonator(input, freq, decay)`, `waveguide.string(...)`, arbitrary feedback closure `delay.read(...)` + `delay.write(dl, input, ...)`, `filter.svf_lp/hp/bp`, `filter.one_pole_lp/hp`, `filter.allpass1`, `filter.notch`, `env.adsr`, `env.mseg`, `slew`, `hold`, `zone_reader`.
-- **Pure math:** `clamp`, `abs`, `recip`, `exp2`, `log2`, `sqrt`, `tanh`, `clip`, `detune`.
+- **Tempo-synced LFO & pure math:** `lfo.sync(rate_beats, wave = "sine"|"saw"|"square"|"triangle", phase = 0.0)`, `sin`, `cos`, `pi`/`tau`, `clamp`, `abs`, `recip`, `exp2`, `log2`, `sqrt`, `tanh`, `clip`, `detune`.
 
 ---
 
@@ -126,12 +131,22 @@ bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> 
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 automate verb_aux.gain = curve([[0beats, -96], [16beats, -12], [20beats, -96]], "step")
+mute [band_bus, verb_aux] during (at("chorus#2", 8, 4), at("outro", 1, 1))
+mute [band_bus] during window(at("bridge", 4, 4), at("chorus#2", 1, 1), ramp = 0.08beats, floor_db = -76dB)
 
 check bass:   monophonic(1/32beats), range(Eb1..Eb2)
 check vocal:  prosody(max_phrase = 5.5s), range(G3..F5)
 check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
 check disjoint(verse_lead, chorus_lead)
 ```
+
+### Multi-Pad `kit(...)` Routing, Sidechains, & Beat-Synced Time FX
+
+- **Per-pad `kit(...)` chains:** Each pad in `kit({ pad_name: { source, midi_note, gain_db, pan, choke_group, fx, sends } })` accepts any instrument source (`patch()`, `sampler.zones(...)`, `sampler.sfz(...)`, `synth.*`, or a sample path), optional per-pad `fx:` insert chains, and post-fader per-pad `sends:`.
+  - Simple patch/sample kits without per-pad FX, sends, zone sources, or per-pad taps stay on the single-kernel `synth.kit` fast path.
+  - Kits with per-pad FX, sends, non-patch sources, or `<track>.<pad>` taps compile cleanly to per-pad chains summing into `<track>.kit_sum` with deterministic cross-pad `choke_group` note truncation, per-pad sidechain taps (`sidechain: drums.kick`, `mix.duck(key = drums.kick)`), and per-pad automation (`drums.kick.eq.gain_db`, `drums.kick.gain_db`, `drums.snare.send.room`).
+- **Shared blackout / mute windows:** `mute [target_a, target_b, ...] during (start, end)` or `during window(start, end, ramp = 0.08beats, floor_db = -76dB)` splices a click-free unity mute stage ahead of each target's fader, composing orthogonally with existing `automate target.gain_db` curves. Pure curve-level composition is also available via `std/automation.mz` (`window`, `blackout`).
+- **Beat-synced FX parameters:** `fx.delay` (`time` / `time_s`) and `fx.stutter` (`slice` / `slice_s`) accept typed `beats` durations (e.g. `0.75beats`, `1/4beats`) automatically converted to seconds from the piece tempo, while raw seconds (`0.25s`, `250ms`) remain supported.
 
 ### Canonical 40 Built-In Devices
 

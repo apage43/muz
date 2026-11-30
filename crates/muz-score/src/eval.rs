@@ -13,7 +13,7 @@ use muz_types::{
     CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, FormSpine,
     KitSpec, KitVoiceSource, KitVoiceSpec, Meter, NodeId, ParamIdx, ProceduralIrSpec,
     RackBranchSpec, RackModSource, RackModSpec, RackModTarget, RackSpec, SampleZoneSpec,
-    ScoreTick, Seconds, SfzProgramOptions, StrumDirection, VoiceMode, WarpMode,
+    ScoreTick, Seconds, SendRoute, SfzProgramOptions, StrumDirection, VoiceMode, WarpMode,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -368,6 +368,69 @@ impl PatternVal {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct KitPadVal {
+    pub name: String,
+    pub midi_note: u8,
+    pub source: KitPadSourceVal,
+    pub gain_db: f32,
+    pub pan: f32,
+    pub choke_group: Option<u8>,
+    pub fx: Vec<DeviceVal>,
+    pub sends: Vec<SendRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum KitPadSourceVal {
+    Device(Box<DeviceVal>),
+    Sample(Box<SampleZoneSpec>),
+}
+
+impl KitPadVal {
+    /// Returns true if this pad can run inside the fast single-`KitKernel` path
+    /// without per-pad graph desugaring.
+    pub fn supports_fast_kit_kernel(&self) -> bool {
+        if !self.fx.is_empty() || !self.sends.is_empty() {
+            return false;
+        }
+        match &self.source {
+            KitPadSourceVal::Sample(_) => true,
+            KitPadSourceVal::Device(d) => {
+                d.patch.is_some()
+                    && d.sidechain.is_none()
+                    && d.extra.is_none()
+                    && d.asset_path.is_none()
+                    && d.plugin_bundle_id.is_none()
+            }
+        }
+    }
+
+    pub fn to_kit_voice_spec(&self) -> Option<KitVoiceSpec> {
+        let source = match &self.source {
+            KitPadSourceVal::Sample(z) => KitVoiceSource::Sample(z.clone()),
+            KitPadSourceVal::Device(d) if d.patch.is_some() => {
+                KitVoiceSource::Patch(Box::new(d.patch.clone().unwrap()))
+            }
+            KitPadSourceVal::Device(d) if d.asset_path.is_some() && d.spec.type_id != "sampler.sfz" => {
+                KitVoiceSource::Sample(Box::new(SampleZoneSpec {
+                    path: d.asset_path.clone().unwrap(),
+                    root_midi: self.midi_note as f64,
+                    ..SampleZoneSpec::default()
+                }))
+            }
+            _ => return None,
+        };
+        Some(KitVoiceSpec {
+            name: self.name.clone(),
+            midi_note: self.midi_note,
+            source,
+            gain_db: self.gain_db,
+            pan_bias: self.pan,
+            choke_group: self.choke_group,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceVal {
     pub short_name: String,
     pub spec: DeviceSpec,
@@ -378,9 +441,31 @@ pub struct DeviceVal {
     pub plugin_bundle_id: Option<String>,
     pub extra: Option<Box<DeviceExtraSpec>>,
     pub sidechain: Option<(String, f32)>,
+    pub kit_pads: Option<Vec<KitPadVal>>,
 }
 
 impl DeviceVal {
+    pub fn from_compiled_patch(name: String, compiled: CompiledPatch) -> Self {
+        let param_values = compiled
+            .device_spec
+            .params
+            .iter()
+            .map(|p| (p.index, p.default_value))
+            .collect();
+        Self {
+            short_name: name,
+            spec: compiled.device_spec,
+            param_values,
+            voice_mode: None,
+            patch: Some(compiled.program),
+            asset_path: None,
+            plugin_bundle_id: None,
+            extra: None,
+            sidechain: None,
+            kit_pads: None,
+        }
+    }
+
     pub fn into_instance(self, node_id: NodeId, path: String) -> (DeviceInstanceSpec, Option<(String, f32)>) {
         let vm = self.voice_mode.unwrap_or(VoiceMode::Poly);
         (
@@ -624,6 +709,110 @@ impl Evaluator {
         result
     }
 
+    fn tempo_start_bpm(t: &muz_types::TempoCurve) -> f64 {
+        match t {
+            muz_types::TempoCurve::ConstantBpm(b) => *b,
+            muz_types::TempoCurve::LinearRamp { start_bpm, .. } => *start_bpm,
+            muz_types::TempoCurve::PiecewisePoints(pts) => {
+                pts.first().map_or(120.0, |(_, b, _)| *b)
+            }
+        }
+    }
+
+    pub fn current_bpm(&self) -> f64 {
+        self.spine
+            .as_ref()
+            .and_then(|s| s.sections.first())
+            .map(|sec| Self::tempo_start_bpm(&sec.tempo))
+            .filter(|&b| b.is_finite() && b > 0.0)
+            .unwrap_or(120.0)
+    }
+
+    fn section_display_name(spine: &FormSpine, sec_id: &str) -> String {
+        let base = sec_id.split('#').next().unwrap_or(sec_id);
+        let count = spine
+            .sections
+            .iter()
+            .filter(|s| s.id.split('#').next() == Some(base))
+            .count();
+        if count <= 1 {
+            base.to_owned()
+        } else {
+            sec_id.to_owned()
+        }
+    }
+
+    fn resolve_section<'a>(
+        &'a self,
+        name: &str,
+    ) -> Result<(&'a FormSpine, &'a muz_types::SectionSpine, u32), String> {
+        let spine = self
+            .spine
+            .as_ref()
+            .ok_or_else(|| format!("cannot query section `{name}`: no FormSpine is loaded"))?;
+        let mut bar_cursor: u32 = 1;
+        let mut entries: Vec<(&muz_types::SectionSpine, u32)> =
+            Vec::with_capacity(spine.sections.len());
+        for sec in &spine.sections {
+            let start_bar = bar_cursor;
+            let bt = sec.meter.bar_ticks().0.max(1);
+            let bars = ((sec.span.end.0 - sec.span.start.0).max(0) / bt) as u32;
+            bar_cursor += bars.max(1);
+            entries.push((sec, start_bar));
+        }
+        // 1. Exact ID match (`verse#2`, `drop#1`)
+        if let Some(&(sec, start_bar)) = entries.iter().find(|(s, _)| s.id == name) {
+            return Ok((spine, sec, start_bar));
+        }
+        // 2. Base name match (`drop` -> `drop#1`, `verse` -> `verse#1`)
+        if let Some(&(sec, start_bar)) = entries
+            .iter()
+            .find(|(s, _)| s.id.split('#').next() == Some(name))
+        {
+            return Ok((spine, sec, start_bar));
+        }
+        let valid: Vec<String> = spine
+            .sections
+            .iter()
+            .map(|s| Self::section_display_name(spine, &s.id))
+            .collect();
+        Err(format!(
+            "unknown section `{name}`; valid sections: [{}]",
+            valid.join(", ")
+        ))
+    }
+
+    fn section_to_record(
+        spine: &FormSpine,
+        sec: &muz_types::SectionSpine,
+        start_bar: u32,
+    ) -> Value {
+        let span_ticks = (sec.span.end.0 - sec.span.start.0).max(0);
+        let bt = sec.meter.bar_ticks().0.max(1);
+        let bars = (span_ticks / bt) as u32;
+        let mut m = BTreeMap::new();
+        m.insert(
+            "name".into(),
+            Value::Str(Self::section_display_name(spine, &sec.id)),
+        );
+        m.insert("id".into(), Value::Str(sec.id.clone()));
+        m.insert("start".into(), Value::ticks(sec.span.start.0));
+        m.insert("end".into(), Value::ticks(sec.span.end.0));
+        m.insert("span".into(), Value::ticks(span_ticks));
+        m.insert("bars".into(), Value::num(bars as f64));
+        m.insert("start_bar".into(), Value::num(start_bar as f64));
+        m.insert("end_bar".into(), Value::num((start_bar + bars) as f64));
+        m.insert("beats_per_bar".into(), Value::ticks(bt));
+        m.insert(
+            "bpm".into(),
+            Value::Num {
+                value: Self::tempo_start_bpm(&sec.tempo),
+                dim: DimHint::Bpm,
+            },
+        );
+        Value::Record(m)
+    }
+
     fn lookup_var(&self, name: &str, locals: &BTreeMap<String, Value>) -> Option<Value> {
         if let Some(v) = locals.get(name) {
             return Some(v.clone());
@@ -688,7 +877,15 @@ impl Evaluator {
                         "notes" => Ok(Value::List(
                             p.notes.iter().map(PatternNote::to_record).collect(),
                         )),
-                        _ => Ok(Value::Null),
+                        _ => {
+                            // Allow dotted routing references like `sidechain: drums.kick` even
+                            // when a `part drums` is bound in the same module scope!
+                            if let Some(prefix) = expr_dotted_name(base) {
+                                Ok(Value::Str(format!("{prefix}.{}", field.name)))
+                            } else {
+                                Ok(Value::Null)
+                            }
+                        }
                     },
                     Value::Curve(c) => match field.name.as_str() {
                         "points" => Ok(Value::List(
@@ -1194,6 +1391,7 @@ impl Evaluator {
                     plugin_bundle_id: None,
                     extra: None,
                     sidechain: None,
+                    kit_pads: None,
                 })))
             }
             other => Err(format!("attempted to call non-callable value `{other:?}`")),
@@ -2652,6 +2850,181 @@ impl Evaluator {
                     modifiers: Vec::new(),
                 }));
             }
+            "section" => {
+                let name = pos
+                    .first()
+                    .or_else(|| named.get("name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`section(name)` requires a section name string".to_owned())?;
+                let (spine, sec, start_bar) = self.resolve_section(name)?;
+                return Ok(Self::section_to_record(spine, sec, start_bar));
+            }
+            "sections" => {
+                let Some(spine) = self.spine.as_ref() else {
+                    return Ok(Value::List(Vec::new()));
+                };
+                let mut bar_cursor: u32 = 1;
+                let mut out = Vec::with_capacity(spine.sections.len());
+                for sec in &spine.sections {
+                    let start_bar = bar_cursor;
+                    let bt = sec.meter.bar_ticks().0.max(1);
+                    let bars = ((sec.span.end.0 - sec.span.start.0).max(0) / bt) as u32;
+                    bar_cursor += bars.max(1);
+                    out.push(Self::section_to_record(spine, sec, start_bar));
+                }
+                return Ok(Value::List(out));
+            }
+            "at" => {
+                let sec_arg = pos
+                    .first()
+                    .or_else(|| named.get("section"))
+                    .or_else(|| named.get("name"))
+                    .ok_or_else(|| {
+                        "`at(section_name, bar = 1, beat = 1)` requires a section name".to_owned()
+                    })?;
+                let sec_name = match sec_arg {
+                    Value::Str(s) => s.as_str(),
+                    Value::Record(r) => r
+                        .get("id")
+                        .or_else(|| r.get("name"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "`at(...)` section record is missing `id`/`name`".to_owned())?,
+                    _ => {
+                        return Err(
+                            "`at(section_name, bar = 1, beat = 1)` expects a section name string"
+                                .to_owned(),
+                        );
+                    }
+                };
+                let (_, sec, _) = self.resolve_section(sec_name)?;
+                let bar = named
+                    .get("bar")
+                    .or_else(|| pos.get(1))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                let beat = named
+                    .get("beat")
+                    .or_else(|| pos.get(2))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                let bt = sec.meter.bar_ticks().0 as f64;
+                let tick = sec.span.start.0
+                    + ((bar - 1.0) * bt).round() as i64
+                    + ((beat - 1.0) * CANONICAL_PPQ as f64).round() as i64;
+                return Ok(Value::ticks(tick));
+            }
+            "harmony" => {
+                let sec_arg = pos
+                    .first()
+                    .or_else(|| named.get("section"))
+                    .or_else(|| named.get("name"))
+                    .ok_or_else(|| "`harmony(section_name)` requires a section name".to_owned())?;
+                let sec_name = match sec_arg {
+                    Value::Str(s) => s.as_str(),
+                    Value::Record(r) => r
+                        .get("id")
+                        .or_else(|| r.get("name"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            "`harmony(...)` section record is missing `id`/`name`".to_owned()
+                        })?,
+                    _ => {
+                        return Err(
+                            "`harmony(section_name)` expects a section name string".to_owned(),
+                        );
+                    }
+                };
+                let (_, sec, _) = self.resolve_section(sec_name)?;
+                let octave = named
+                    .get("octave")
+                    .or_else(|| pos.get(1))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(4.0)
+                    .round() as i32;
+                let base_oct = (octave + 1) * 12;
+                let mut out = Vec::with_capacity(sec.harmony.len());
+                for (idx, (tick, chord)) in sec.harmony.iter().enumerate() {
+                    let next_tick = sec
+                        .harmony
+                        .get(idx + 1)
+                        .map(|(t, _)| *t)
+                        .unwrap_or(sec.span.end);
+                    let dur_ticks = (next_tick.0 - tick.0).max(0);
+                    let root_midi = (base_oct + chord.root.semitone() as i32) as f64;
+                    let bass_midi = (base_oct + chord.bass.semitone() as i32) as f64;
+                    let tones: Vec<Value> = chord
+                        .intervals_semitones
+                        .iter()
+                        .map(|&iv| Value::Num {
+                            value: root_midi + iv as f64,
+                            dim: DimHint::Pitch,
+                        })
+                        .collect();
+                    let mut rec = BTreeMap::new();
+                    rec.insert("at".into(), Value::ticks(tick.0));
+                    rec.insert("local_at".into(), Value::ticks(tick.0 - sec.span.start.0));
+                    rec.insert("dur".into(), Value::ticks(dur_ticks));
+                    rec.insert("symbol".into(), Value::Str(chord.symbol.clone()));
+                    rec.insert(
+                        "root".into(),
+                        Value::Num {
+                            value: root_midi,
+                            dim: DimHint::Pitch,
+                        },
+                    );
+                    rec.insert(
+                        "bass".into(),
+                        Value::Num {
+                            value: bass_midi,
+                            dim: DimHint::Pitch,
+                        },
+                    );
+                    rec.insert("tones".into(), Value::List(tones));
+                    out.push(Value::Record(rec));
+                }
+                return Ok(Value::List(out));
+            }
+            "window" => {
+                let start = pos
+                    .first()
+                    .or_else(|| named.get("start"))
+                    .and_then(Value::as_ticks)
+                    .ok_or_else(|| {
+                        "`window(start, end, ramp = 0.08beats, floor_db = -76dB)` requires `start`"
+                            .to_owned()
+                    })?;
+                let end = pos
+                    .get(1)
+                    .or_else(|| named.get("end"))
+                    .and_then(Value::as_ticks)
+                    .ok_or_else(|| {
+                        "`window(start, end, ramp = 0.08beats, floor_db = -76dB)` requires `end`"
+                            .to_owned()
+                    })?;
+                let ramp = named
+                    .get("ramp")
+                    .or_else(|| pos.get(2))
+                    .and_then(Value::as_ticks)
+                    .unwrap_or((0.08 * CANONICAL_PPQ as f64).round() as i64);
+                let floor_db = named
+                    .get("floor_db")
+                    .or_else(|| named.get("floor"))
+                    .or_else(|| pos.get(3))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(-76.0);
+                let mut rec = BTreeMap::new();
+                rec.insert("start".into(), Value::ticks(start));
+                rec.insert("end".into(), Value::ticks(end));
+                rec.insert("ramp".into(), Value::ticks(ramp.max(0)));
+                rec.insert(
+                    "floor_db".into(),
+                    Value::Num {
+                        value: floor_db,
+                        dim: DimHint::Db,
+                    },
+                );
+                return Ok(Value::Record(rec));
+            }
             "span" => {
                 let ticks = match pos.first() {
                     Some(Value::Pattern(p)) => p.span_ticks,
@@ -3216,6 +3589,7 @@ impl Evaluator {
             plugin_bundle_id: None,
             extra,
             sidechain,
+            kit_pads: None,
         })
     }
 
@@ -3286,6 +3660,26 @@ impl Evaluator {
                     {
                         set_param(param_values, ParamIdx(5), f32::from(ratio > 1.));
                     }
+                }
+            }
+            "time" | "time_s" if spec.type_id == "fx.delay" => {
+                if let Value::Num { value, dim } = v {
+                    let seconds = if *dim == DimHint::Ticks {
+                        (*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm()
+                    } else {
+                        *value
+                    };
+                    set_param(param_values, ParamIdx(0), seconds as f32);
+                }
+            }
+            "slice" | "slice_s" if spec.type_id == "fx.stutter" => {
+                if let Value::Num { value, dim } = v {
+                    let seconds = if *dim == DimHint::Ticks {
+                        (*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm()
+                    } else {
+                        *value
+                    };
+                    set_param(param_values, ParamIdx(1), seconds as f32);
                 }
             }
             "release_ms" if spec.type_id == "sampler.zones" => {
@@ -3504,7 +3898,7 @@ impl Evaluator {
         let mut dev_named = named.clone();
         dev_named.remove("voices");
         let mut base = self.build_builtin_device("synth.kit", Vec::new(), dev_named)?;
-        let mut voices = Vec::new();
+        let mut pads = Vec::new();
         let src = pos
             .first()
             .or_else(|| named.get("voices"))
@@ -3514,9 +3908,7 @@ impl Evaluator {
         match src {
             Value::Record(map) => {
                 for (name, val) in map {
-                    if let Some(kv) = parse_kit_voice(&name, &val) {
-                        voices.push(kv);
-                    }
+                    pads.push(parse_kit_pad(&name, &val)?);
                 }
             }
             Value::List(xs) => {
@@ -3527,18 +3919,30 @@ impl Evaluator {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("voice{i}"));
-                        if let Some(kv) = parse_kit_voice(&vname, &val) {
-                            voices.push(kv);
-                        }
+                        pads.push(parse_kit_pad(&vname, &val)?);
+                    } else {
+                        return Err(format!(
+                            "kit list entry {i} must be a pad record (got `{val:?}`)"
+                        ));
                     }
                 }
             }
-            _ => {}
+            Value::Null => {}
+            other => {
+                return Err(format!(
+                    "`kit(...)` expects a record or list of pad definitions (got `{other:?}`)"
+                ));
+            }
         }
 
+        let voices: Vec<KitVoiceSpec> = pads
+            .iter()
+            .filter_map(KitPadVal::to_kit_voice_spec)
+            .collect();
         base.extra
             .get_or_insert_with(|| Box::new(DeviceExtraSpec::default()))
             .kit = Some(KitSpec { voices });
+        base.kit_pads = Some(pads);
         Ok(base)
     }
 
@@ -3763,6 +4167,7 @@ impl Evaluator {
             plugin_bundle_id: Some(id),
             extra: Some(Box::new(extra)),
             sidechain: None,
+            kit_pads: None,
         }
     }
 
@@ -4323,57 +4728,194 @@ fn flatten_device_values(
     out
 }
 
-fn parse_kit_voice(name: &str, val: &Value) -> Option<KitVoiceSpec> {
-    let default_note = default_drum_midi(name).round().clamp(0.0, 127.0) as u8;
+pub fn collect_fx_device_vals(val: &Value, out: &mut Vec<DeviceVal>) -> Result<(), String> {
     match val {
-        Value::PatchRef { compiled, .. } => Some(KitVoiceSpec {
-            name: name.to_owned(),
-            midi_note: default_note,
-            source: KitVoiceSource::Patch(Box::new(compiled.program.clone())),
-            gain_db: 0.0,
-            pan_bias: 0.0,
-            choke_group: None,
-        }),
+        Value::Null => Ok(()),
         Value::Device(d) => {
-            if let Some(prog) = &d.patch {
-                Some(KitVoiceSpec {
-                    name: name.to_owned(),
-                    midi_note: default_note,
-                    source: KitVoiceSource::Patch(Box::new(prog.clone())),
-                    gain_db: 0.0,
-                    pan_bias: 0.0,
-                    choke_group: None,
-                })
-            } else if let Some(path) = &d.asset_path {
-                Some(KitVoiceSpec {
-                    name: name.to_owned(),
-                    midi_note: default_note,
-                    source: KitVoiceSource::Sample(Box::new(SampleZoneSpec {
-                        path: path.clone(),
-                        root_midi: default_note as f64,
-                        ..SampleZoneSpec::default()
-                    })),
-                    gain_db: 0.0,
-                    pan_bias: 0.0,
-                    choke_group: None,
-                })
-            } else {
-                None
+            out.push((**d).clone());
+            Ok(())
+        }
+        Value::PatchRef { name, compiled } => {
+            out.push(DeviceVal::from_compiled_patch(
+                name.clone(),
+                (**compiled).clone(),
+            ));
+            Ok(())
+        }
+        Value::List(xs) => {
+            for x in xs {
+                collect_fx_device_vals(x, out)?;
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "expected FX device, patch, or list of FX devices, got `{other:?}`"
+        )),
+    }
+}
+
+pub fn parse_send_routes_val(val: &Value) -> Result<Vec<SendRoute>, String> {
+    let mut out = Vec::new();
+    match val {
+        Value::Null => {}
+        Value::Record(map) => {
+            for (bus_id, v) in map {
+                match v {
+                    Value::Num { value, .. } => out.push(SendRoute {
+                        bus_id: bus_id.clone(),
+                        gain_db: *value as f32,
+                        pre_fader: false,
+                    }),
+                    Value::Record(r) => {
+                        let gain_db = r
+                            .get("gain_db")
+                            .or_else(|| r.get("gain"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(-12.0) as f32;
+                        let pre_fader = r
+                            .get("pre_fader")
+                            .or_else(|| r.get("pre"))
+                            .is_some_and(Value::as_bool);
+                        out.push(SendRoute {
+                            bus_id: bus_id.clone(),
+                            gain_db,
+                            pre_fader,
+                        });
+                    }
+                    other => {
+                        return Err(format!(
+                            "send `{bus_id}` expects a dB gain or send record, got `{other:?}`"
+                        ));
+                    }
+                }
             }
         }
-        Value::Str(path) => Some(KitVoiceSpec {
+        Value::List(xs) => {
+            for x in xs {
+                if let Value::Record(r) = x {
+                    if let Some(bus_id) = r
+                        .get("bus")
+                        .or_else(|| r.get("bus_id"))
+                        .and_then(Value::as_str)
+                    {
+                        let gain_db = r
+                            .get("gain_db")
+                            .or_else(|| r.get("gain"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(-12.0) as f32;
+                        let pre_fader = r
+                            .get("pre_fader")
+                            .or_else(|| r.get("pre"))
+                            .is_some_and(Value::as_bool);
+                        out.push(SendRoute {
+                            bus_id: bus_id.to_owned(),
+                            gain_db,
+                            pre_fader,
+                        });
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "`sends` expects a record `{{ bus: gain_db }}` or list of send records, got `{other:?}`"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+const VALID_KIT_PAD_KEYS: &[&str] = &[
+    "name",
+    "source",
+    "midi_note",
+    "note",
+    "gain_db",
+    "gain",
+    "pan",
+    "pan_bias",
+    "choke_group",
+    "fx",
+    "sends",
+    // Inline single-sample zone keys (when `path` is given directly on the pad record)
+    "path",
+    "root_midi",
+    "root",
+    "keys",
+    "key",
+    "lokey",
+    "hikey",
+    "velocity",
+    "vel",
+    "lovel",
+    "hivel",
+    "offset_s",
+    "offset_seconds",
+    "offset",
+    "end_s",
+    "end_seconds",
+    "end",
+    "loop_bounds_s",
+    "loop_seconds",
+    "loop",
+    "one_shot",
+    "reverse",
+    "stretch",
+    "warp",
+    "song_seconds",
+];
+
+fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
+    let default_note = default_drum_midi(name).round().clamp(0.0, 127.0) as u8;
+    match val {
+        Value::PatchRef {
+            name: pname,
+            compiled,
+        } => Ok(KitPadVal {
             name: name.to_owned(),
             midi_note: default_note,
-            source: KitVoiceSource::Sample(Box::new(SampleZoneSpec {
+            source: KitPadSourceVal::Device(Box::new(DeviceVal::from_compiled_patch(
+                pname.clone(),
+                (**compiled).clone(),
+            ))),
+            gain_db: 0.0,
+            pan: 0.0,
+            choke_group: None,
+            fx: Vec::new(),
+            sends: Vec::new(),
+        }),
+        Value::Device(d) => Ok(KitPadVal {
+            name: name.to_owned(),
+            midi_note: default_note,
+            source: KitPadSourceVal::Device(d.clone()),
+            gain_db: 0.0,
+            pan: 0.0,
+            choke_group: None,
+            fx: Vec::new(),
+            sends: Vec::new(),
+        }),
+        Value::Str(path) => Ok(KitPadVal {
+            name: name.to_owned(),
+            midi_note: default_note,
+            source: KitPadSourceVal::Sample(Box::new(SampleZoneSpec {
                 path: path.clone(),
                 root_midi: default_note as f64,
                 ..SampleZoneSpec::default()
             })),
             gain_db: 0.0,
-            pan_bias: 0.0,
+            pan: 0.0,
             choke_group: None,
+            fx: Vec::new(),
+            sends: Vec::new(),
         }),
         Value::Record(r) => {
+            for k in r.keys() {
+                if !VALID_KIT_PAD_KEYS.contains(&k.as_str()) {
+                    return Err(format!(
+                        "unknown key `{k}` in kit pad `{name}` (valid pad keys: source, midi_note, note, gain_db, gain, pan, pan_bias, choke_group, fx, sends, path)"
+                    ));
+                }
+            }
             let midi_note = r
                 .get("midi_note")
                 .or_else(|| r.get("note"))
@@ -4385,46 +4927,84 @@ fn parse_kit_voice(name: &str, val: &Value) -> Option<KitVoiceSpec> {
                 .or_else(|| r.get("gain"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0) as f32;
-            let pan_bias = r
-                .get("pan_bias")
-                .or_else(|| r.get("pan"))
+            let pan = r
+                .get("pan")
+                .or_else(|| r.get("pan_bias"))
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0) as f32;
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0) as f32;
             let choke_group = r
                 .get("choke_group")
                 .and_then(Value::as_f64)
                 .map(|c| c.round().clamp(1.0, 16.0) as u8);
+
+            let mut fx = Vec::new();
+            if let Some(fx_val) = r.get("fx") {
+                collect_fx_device_vals(fx_val, &mut fx)
+                    .map_err(|e| format!("invalid `fx` on kit pad `{name}`: {e}"))?;
+            }
+
+            let sends = if let Some(sends_val) = r.get("sends") {
+                parse_send_routes_val(sends_val)
+                    .map_err(|e| format!("invalid `sends` on kit pad `{name}`: {e}"))?
+            } else {
+                Vec::new()
+            };
+
             let source = if let Some(src) = r.get("source") {
                 match src {
-                    Value::PatchRef { compiled, .. } => {
-                        KitVoiceSource::Patch(Box::new(compiled.program.clone()))
+                    Value::PatchRef {
+                        name: pname,
+                        compiled,
+                    } => KitPadSourceVal::Device(Box::new(DeviceVal::from_compiled_patch(
+                        pname.clone(),
+                        (**compiled).clone(),
+                    ))),
+                    Value::Device(d) => KitPadSourceVal::Device(d.clone()),
+                    Value::Record(zr) => {
+                        let mut zone = record_to_sample_zone(zr);
+                        if !zr.contains_key("root_midi") && !zr.contains_key("root") {
+                            zone.root_midi = midi_note as f64;
+                        }
+                        KitPadSourceVal::Sample(Box::new(zone))
                     }
-                    Value::Device(d) if d.patch.is_some() => {
-                        KitVoiceSource::Patch(Box::new(d.patch.clone().unwrap()))
-                    }
-                    Value::Record(zr) => KitVoiceSource::Sample(Box::new(record_to_sample_zone(zr))),
-                    Value::Str(p) => KitVoiceSource::Sample(Box::new(SampleZoneSpec {
+                    Value::Str(p) => KitPadSourceVal::Sample(Box::new(SampleZoneSpec {
                         path: p.clone(),
                         root_midi: midi_note as f64,
                         ..SampleZoneSpec::default()
                     })),
-                    _ => return None,
+                    other => {
+                        return Err(format!(
+                            "invalid `source` on kit pad `{name}`: expected patch, instrument device, sample zone record, or path string (got `{other:?}`)"
+                        ));
+                    }
                 }
             } else if r.contains_key("path") {
-                KitVoiceSource::Sample(Box::new(record_to_sample_zone(r)))
+                let mut zone = record_to_sample_zone(r);
+                if !r.contains_key("root_midi") && !r.contains_key("root") {
+                    zone.root_midi = midi_note as f64;
+                }
+                KitPadSourceVal::Sample(Box::new(zone))
             } else {
-                return None;
+                return Err(format!(
+                    "kit pad `{name}` must specify `source` (patch, sampler.zones, sampler.sfz, synth, or sample) or `path`"
+                ));
             };
-            Some(KitVoiceSpec {
+
+            Ok(KitPadVal {
                 name: name.to_owned(),
                 midi_note,
                 source,
                 gain_db,
-                pan_bias,
+                pan,
                 choke_group,
+                fx,
+                sends,
             })
         }
-        _ => None,
+        other => Err(format!(
+            "invalid kit pad `{name}`: expected pad record, device, patch, or sample path (got `{other:?}`)"
+        )),
     }
 }
 
@@ -4669,6 +5249,7 @@ pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {
         }
         (_, "predelay_ms" | "predelay" | "pre_delay") => "pre_delay_ms",
         (_, "time") => "time_s",
+        (_, "slice") => "slice_s",
         (_, "lookahead") => "lookahead_ms",
         (_, "hold") => "hold_ms",
         (_, "range") => "range_db",

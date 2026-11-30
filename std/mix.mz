@@ -56,8 +56,8 @@ fn high_shelf(freq = 8kHz, gain_db = 0dB, q = 0.707) =
 fn notch(freq = 1kHz, q = 4.0) =
   fx("fx.eq", { frequency_hz: freq, q: q, gain_db: 0dB, mode: 3 })
 
-// Sidechain or rhythmic ducking compressor.
-fn duck(thresh = -22dB, ratio = 5.0, attack = 6ms, release = 140ms, knee = 4dB) =
+// Sidechain or rhythmic ducking compressor (pass `key = drums.kick` for external sidechain).
+fn duck(thresh = -22dB, ratio = 5.0, attack = 6ms, release = 140ms, knee = 4dB, key = null, mix = 1.0) =
   fx("fx.comp", {
     threshold_db: thresh,
     ratio: ratio,
@@ -65,7 +65,32 @@ fn duck(thresh = -22dB, ratio = 5.0, attack = 6ms, release = 140ms, knee = 4dB) 
     release_ms: release,
     makeup_db: 0dB,
     knee_db: knee,
-    mix: 1.0
+    mix: mix,
+    sidechain: key
+  })
+
+// Dynamic EQ band with optional external sidechain key (`mode`: 0=bell, 1=low_shelf, 2=high_shelf).
+fn dyn_eq(
+  freq = 1kHz,
+  q = 1.5,
+  thresh = -18dB,
+  ratio = 3.0,
+  max_cut = -6dB,
+  attack = 10ms,
+  release = 100ms,
+  mode = 0,
+  key = null
+) =
+  fx("fx.dynamic_eq", {
+    frequency_hz: freq,
+    q: q,
+    threshold_db: thresh,
+    ratio: ratio,
+    max_cut_db: max_cut,
+    attack_ms: attack,
+    release_ms: release,
+    mode: mode,
+    sidechain: key
   })
 
 fn clean(lowcut = 100Hz) = [hp(lowcut, 0.707)]

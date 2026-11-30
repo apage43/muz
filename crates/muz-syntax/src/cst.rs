@@ -38,6 +38,7 @@ pub enum SyntaxKind {
     KwTrack,
     KwBus,
     KwAutomate,
+    KwMute,
     KwCheck,
     KwPickup,
     KwGate,
@@ -126,6 +127,7 @@ pub enum SyntaxKind {
     TrackDecl,
     BusDecl,
     AutomateDecl,
+    MuteDecl,
     CheckDecl,
     PickupDecl,
     GateDecl,
@@ -191,6 +193,7 @@ impl SyntaxKind {
                 | Self::KwTrack
                 | Self::KwBus
                 | Self::KwAutomate
+                | Self::KwMute
                 | Self::KwCheck
                 | Self::KwPickup
                 | Self::KwGate

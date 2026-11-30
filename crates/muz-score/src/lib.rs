@@ -1567,4 +1567,505 @@ automate t.transient.attack_db in main [bars 1..2]: 0dB -> 6dB smooth
         assert!(tr_dev.param_values.contains(&(ParamIdx(0), 3.5)));
         assert!(tr_dev.param_values.contains(&(ParamIdx(1), -2.0)));
     }
+
+    #[test]
+    fn kit_per_pad_fx_sends_zones_sidechain_automation_choke_and_fast_path() {
+        let src = r#"
+piece kit_ergonomics
+tempo 124bpm
+meter 4/4
+form main:2
+
+patch kick_synth() : Instrument {
+  node osc1 = osc.sine(55Hz)
+  out stereo(osc1 * env.adsr(1ms, 120ms, 0%, 40ms))
+}
+
+patch hat_synth() : Instrument {
+  node n = noise.white()
+  node hp = filter.svf_hp(n, 7000Hz, q = 0.8)
+  out stereo(hp * env.adsr(1ms, 60ms, 10%, 80ms))
+}
+
+let snare_zones = sampler.zones([
+  { path: "snare_hit.wav", root_midi: 38, velocity: [0, 127] }
+])
+let snare_chain = [fx("fx.hp", { cutoff_hz: 140Hz }), fx("fx.eq", { frequency_hz: 220Hz, gain_db: 2.5dB })]
+let hat_chain = [fx("fx.hp", { cutoff_hz: 400Hz })]
+
+let drums_kit = kit({
+  kick:  { source: kick_synth(), midi_note: 36, fx: [fx("fx.eq", { frequency_hz: 60Hz, gain_db: 3dB })], sends: { smash: -8.9dB } },
+  snare: { source: snare_zones,  midi_note: 38, fx: snare_chain, sends: { room: -6dB } },
+  hat_c: { source: hat_synth(),  midi_note: 42, pan: 0.34, choke_group: 1, fx: hat_chain },
+  hat_o: { source: hat_synth(),  midi_note: 46, pan: -0.30, choke_group: 1, fx: hat_chain },
+})
+
+part drums_part : Drums = stack([
+  note(36, 1beats, velocity = 1.0).shift(0beats),
+  note(38, 1beats, velocity = 0.9).shift(1beats),
+  note(46, 2beats, velocity = 0.8).shift(0beats),
+  note(42, 0.5beats, velocity = 0.75).shift(0.5beats),
+])
+part bass_part : Mono = score { | E1:h E1:h | }
+
+bus smash = [fx("fx.comp", { threshold_db: -24dB, ratio: 8.0 })] -> master @ -6dB
+bus room  = [fx("fx.reverb", { size: 0.7, mix: 1.0 })] -> master @ -9dB
+bus drum_bus = [fx("fx.comp", { threshold_db: -12dB, ratio: 2.5 })] -> master @ -1dB
+bus bass_bus = [fx("fx.comp", { threshold_db: -20dB, ratio: 6.0, sidechain: drums.kick })] -> master @ 0dB
+
+track drums = drums_part -> drums_kit -> drum_bus @ 0.4dB
+track bass  = bass_part  -> synth.studio() -> bass_bus @ -3dB
+
+automate drums.kick.eq.gain_db in main [bars 1..2]: 1dB -> 4dB smooth
+automate drums.kick.gain_db in main [bars 1..2]: -1dB -> 0dB smooth
+automate drums.snare.send.room in main [bars 1..2]: -12dB -> -4dB smooth
+"#;
+        let ws = compile_source_str("kit_ergonomics.mz", src)
+            .expect("per-pad kit piece must compile cleanly");
+        let topo = &ws.topology;
+
+        // 1. Verify cycle-free DAG via Kahn's topological sort
+        let mut in_deg: std::collections::BTreeMap<muz_types::NodeId, usize> = topo
+            .devices
+            .iter()
+            .map(|d| (d.node_id, 0usize))
+            .collect();
+        let mut adj: std::collections::BTreeMap<muz_types::NodeId, Vec<muz_types::NodeId>> =
+            std::collections::BTreeMap::new();
+        for e in &topo.edges {
+            *in_deg.entry(e.to).or_insert(0) += 1;
+            adj.entry(e.from).or_default().push(e.to);
+        }
+        let mut queue: std::collections::VecDeque<_> = in_deg
+            .iter()
+            .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+            .collect();
+        let mut visited = 0usize;
+        while let Some(u) = queue.pop_front() {
+            visited += 1;
+            if let Some(nbrs) = adj.get(&u) {
+                for &v in nbrs {
+                    let deg = in_deg.get_mut(&v).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            visited,
+            topo.devices.len(),
+            "desugared per-pad kit topology must be a cycle-free DAG"
+        );
+
+        // 2. Per-pad devices, sampler.zones source, pan, kit_sum, and sends exist
+        let kick_out = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.kick.out")
+            .expect("drums.kick.out must exist");
+        let drums_out = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.out")
+            .expect("drums.out must exist");
+        let kit_sum = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.kit_sum")
+            .expect("drums.kit_sum must exist");
+        let snare_inst = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.snare.instrument")
+            .expect("drums.snare.instrument must exist");
+        assert_eq!(snare_inst.spec.type_id, "sampler.zones");
+        let hat_c_out = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.hat_c.out")
+            .expect("drums.hat_c.out must exist");
+        assert!(
+            hat_c_out
+                .param_values
+                .iter()
+                .any(|&(idx, v)| idx == ParamIdx(1) && (v - 0.34).abs() < 1e-4),
+            "hat_c pan=0.34 must be applied on drums.hat_c.out"
+        );
+        assert!(
+            topo.edges
+                .iter()
+                .any(|e| !e.is_sidechain && e.from == kick_out.node_id && e.to == kit_sum.node_id),
+            "kick.out must sum into drums.kit_sum"
+        );
+        let smash_in = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "smash.in" || d.path == "smash")
+            .unwrap();
+        assert!(
+            topo.edges.iter().any(|e| !e.is_sidechain
+                && e.from == kick_out.node_id
+                && e.to == smash_in.node_id
+                && (e.gain_db - (-8.9)).abs() < 1e-3),
+            "kick per-pad send to smash @ -8.9dB must be wired from drums.kick.out"
+        );
+
+        // 3. `sidechain: drums.kick` resolves to `drums.kick.out`, NOT `drums.out`!
+        let bass_comp = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "bass_bus.comp")
+            .expect("bass_bus.comp must exist");
+        assert!(
+            topo.edges.iter().any(|e| e.is_sidechain
+                && e.from == kick_out.node_id
+                && e.to == bass_comp.node_id),
+            "sidechain: drums.kick must tap drums.kick.out"
+        );
+        assert!(
+            !topo.edges.iter().any(|e| e.is_sidechain
+                && e.from == drums_out.node_id
+                && e.to == bass_comp.node_id),
+            "sidechain: drums.kick must NOT tap full drums.out"
+        );
+
+        // 4. Per-pad automations resolve cleanly to pad FX, pad fader, and pad send
+        let kick_eq = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.kick.eq")
+            .expect("drums.kick.eq must exist");
+        let snare_room_send = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drums.snare.send.room")
+            .expect("drums.snare.send.room must exist for automated pad send");
+        assert!(
+            topo.automations
+                .iter()
+                .any(|a| a.target_node == kick_eq.node_id && a.param == ParamIdx(2))
+        );
+        assert!(
+            topo.automations
+                .iter()
+                .any(|a| a.target_node == kick_out.node_id && a.param == ParamIdx(0))
+        );
+        assert!(
+            topo.automations
+                .iter()
+                .any(|a| a.target_node == snare_room_send.node_id && a.param == ParamIdx(0))
+        );
+
+        // 5. Cross-pad choke_group deterministically truncates hat_o (at 0beats, dur 2beats)
+        //    when hat_c fires at 0.5beats -> hat_o dur clamped to 0.5beats!
+        let hat_o_part = ws
+            .parts
+            .get("drums.hat_o")
+            .expect("desugared drums.hat_o part must exist");
+        assert_eq!(hat_o_part.events.len(), 1);
+        match &hat_o_part.events[0] {
+            ScoreEvent::Voicing { at, dur, .. } => {
+                assert_eq!(*at, ScoreTick(0));
+                assert_eq!(
+                    *dur,
+                    ScoreTick(CANONICAL_PPQ / 2),
+                    "hat_o must be choked from 2beats down to 0.5beats when hat_c fires"
+                );
+            }
+        }
+
+        // 6. Simple `kit(...)` with no per-pad fx/sends/zones/taps stays on fast KitKernel path!
+        let simple_src = r#"
+piece simple_kit
+tempo 120bpm
+meter 4/4
+form main:1
+patch k() : Instrument { node o = osc.sine(60Hz); out stereo(o * env.adsr(1ms, 60ms, 0%, 20ms)) }
+let simple = kit({ kick: k(), snare: { path: "snare.wav", midi_note: 38, choke_group: 1 } })
+part p : Drums = drums { | kick: x . . . | }
+track drums = p -> simple -> master @ 0dB
+"#;
+        let simple_ws = compile_source_str("simple_kit.mz", simple_src)
+            .expect("simple kit must compile on fast path");
+        assert!(
+            simple_ws
+                .topology
+                .devices
+                .iter()
+                .any(|d| d.path == "drums.instrument" && d.spec.type_id == "synth.kit"),
+            "simple kit must keep single synth.kit fast path"
+        );
+        assert!(
+            !simple_ws
+                .topology
+                .devices
+                .iter()
+                .any(|d| d.path == "drums.kit_sum"),
+            "simple kit must not emit drums.kit_sum"
+        );
+
+        // 7. Unknown kit pad key fails with clear diagnostic listing valid pad keys
+        let bad_pad_src = r#"
+piece bad_kit_pad
+tempo 120bpm
+meter 4/4
+form main:1
+patch k() : Instrument { node o = osc.sine(60Hz); out stereo(o) }
+let bad = kit({ kick: { source: k(), midi_note: 36, bogus_key: 1 } })
+part p : Drums = drums { | kick: x . . . | }
+track drums = p -> bad -> master
+"#;
+        let errs = compile_source_str("bad_kit_pad.mz", bad_pad_src)
+            .expect_err("unknown kit pad key must fail");
+        assert!(
+            errs.iter().any(|d| d.message.contains("bogus_key")
+                && d.message.contains("valid pad keys")),
+            "expected clear unknown kit pad key diagnostic, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn form_spine_reflection_mute_blackout_and_std_automation_multifile() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("spine.mz"),
+            r#"
+piece reflection_multifile
+meter 4/4
+tempo 128bpm
+key A minor
+form intro:2 drop:4 outro:2
+
+harmony intro = | Am7 | G6 |
+harmony drop  = | Am7 | Fmaj7 | C | G |
+harmony outro = | Am7 | Am7 |
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.path().join("arrangement.mz"),
+            r#"
+use "std/mix.mz" as mix
+use "std/automation.mz" as auto
+
+let all_secs = sections()
+let drop_sec = section("drop")
+let hit_pos  = at("drop", 2, 3)
+let hit_named = at("drop", bar = 2, beat = 3)
+let drop_chords = harmony("drop")
+
+// Build chord pad directly from FormSpine harmony reflection!
+part pad_part : Poly = seq(map(drop_chords, fn(c) => chord(c.tones, c.dur, velocity = 0.72))).shift(drop_sec.start)
+part kick_part : Drums = drums { | kick: x . . . | }
+
+bus pad_bus = [
+  mix.duck(key = kick_trk, thresh = -20dB, ratio = 5.0),
+  mix.dyn_eq(key = kick_trk, freq = 120Hz, max_cut = -4dB)
+] -> master @ -2dB
+
+track kick_trk = kick_part -> synth.drums() -> master @ 0dB
+track pad_trk  = pad_part  -> synth.studio() -> pad_bus @ -4dB
+
+// Existing gain automation + declarative `mute` blackout + composable `auto.blackout`!
+let base_fade = curve([[0beats, -4.0], [32beats, -1.0]], "linear")
+let notched = auto.blackout(base_fade, [auto.window(at("drop", 4, 4), at("outro", 1, 1))])
+automate pad_trk.gain_db = notched
+mute [pad_bus, pad_trk] during (at("drop", 2, 4), at("drop", 3, 1))
+mute [pad_bus] during window(at("drop", 4, 4), at("outro", 1, 1), ramp = 0.08beats, floor_db = -80dB)
+
+check len(all_secs) == 3
+check drop_sec.name == "drop"
+check drop_sec.start == 8beats && drop_sec.end == 24beats && drop_sec.span == 16beats
+check drop_sec.bars == 4 && drop_sec.start_bar == 3 && drop_sec.end_bar == 7
+check hit_pos == 14beats && hit_named == 14beats
+check len(drop_chords) == 4
+check drop_chords[0].symbol == "Am7" && drop_chords[0].at == 8beats && drop_chords[0].dur == 4beats
+check drop_chords[0].root == 69 && len(drop_chords[0].tones) == 4
+check drop_chords[1].symbol == "Fmaj7" && drop_chords[1].at == 12beats
+"#,
+        )
+        .unwrap();
+
+        let ws = compile_target(tmp.path())
+            .expect("multi-file FormSpine reflection + mute blackout must compile");
+
+        // All programmatic `check` assertions passed
+        assert!(
+            ws.check_assertions.iter().all(|a| a.passed) && ws.check_assertions.len() >= 9,
+            "all FormSpine reflection check assertions must pass"
+        );
+
+        // Pad part generated from `harmony("drop")` has 4 chords starting at 8beats (drop start)
+        let pad_part = ws.parts.get("pad_part").expect("pad_part exists");
+        assert_eq!(pad_part.events.len(), 4);
+        match &pad_part.events[0] {
+            ScoreEvent::Voicing { at, dur, tones, .. } => {
+                assert_eq!(*at, ScoreTick(8 * CANONICAL_PPQ));
+                assert_eq!(*dur, ScoreTick(4 * CANONICAL_PPQ));
+                assert_eq!(tones.len(), 4);
+            }
+        }
+
+        // `mix.duck(key = kick_trk)` and `mix.dyn_eq(key = kick_trk)` both wired sidechain edges!
+        let kick_out = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.path == "kick_trk.out")
+            .unwrap();
+        let sc_count = ws
+            .topology
+            .edges
+            .iter()
+            .filter(|e| e.is_sidechain && e.from == kick_out.node_id)
+            .count();
+        assert_eq!(
+            sc_count, 2,
+            "both mix.duck and mix.dyn_eq must wire sidechain edges from kick_trk.out"
+        );
+
+        // `mute` spliced `pad_bus.mute` and `pad_trk.mute` gain stages + automation curves
+        let pad_bus_mute = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.path == "pad_bus.mute" && d.spec.type_id == "fx.gain")
+            .expect("pad_bus.mute fx.gain stage must exist");
+        let pad_trk_mute = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.path == "pad_trk.mute" && d.spec.type_id == "fx.gain")
+            .expect("pad_trk.mute fx.gain stage must exist");
+        let bus_mute_auto = ws
+            .topology
+            .automations
+            .iter()
+            .find(|a| a.target_node == pad_bus_mute.node_id && a.param == ParamIdx(0))
+            .expect("pad_bus.mute automation segment must exist");
+        // Two blackout windows on pad_bus: one at -76dB and one at -80dB
+        assert!(bus_mute_auto.waypoints.iter().any(|w| (w.1 - (-76.0)).abs() < 1e-3));
+        assert!(bus_mute_auto.waypoints.iter().any(|w| (w.1 - (-80.0)).abs() < 1e-3));
+        assert!(
+            ws.topology
+                .automations
+                .iter()
+                .any(|a| a.target_node == pad_trk_mute.node_id && a.param == ParamIdx(0))
+        );
+        // Existing `automate pad_trk.gain_db = notched` still preserved on `pad_trk.out`!
+        let pad_trk_out = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.path == "pad_trk.out")
+            .unwrap();
+        let pad_fader_auto = ws
+            .topology
+            .automations
+            .iter()
+            .find(|a| a.target_node == pad_trk_out.node_id && a.param == ParamIdx(0))
+            .expect("composed auto.blackout curve must exist on pad_trk.out");
+        assert!(
+            pad_fader_auto
+                .waypoints
+                .iter()
+                .any(|w| (w.1 - (-76.0)).abs() < 1e-3),
+            "std/automation.mz blackout() must notch curve to -76dB"
+        );
+
+        // Unknown section name produces a clear compile error listing valid sections
+        let bad_sec = compile_source_str(
+            "bad_sec.mz",
+            r#"
+piece bad_sec
+meter 4/4
+tempo 120bpm
+form intro:2 verse:4
+let x = section("nonexistent")
+"#,
+        );
+        let errs = bad_sec.expect_err("unknown section name must fail");
+        assert!(
+            errs.iter().any(|d| d.message.contains("nonexistent")
+                && d.message.contains("intro")
+                && d.message.contains("verse")),
+            "expected clear unknown section error listing valid sections, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn beat_synced_delay_and_stutter_convert_via_tempo_preserving_raw_seconds() {
+        let src_120 = r#"
+piece beat_sync_120
+tempo 120bpm
+meter 4/4
+form main:2
+part p = score { | C4:w | C4:w | }
+track t = p -> synth.studio() -> [
+  fx("fx.delay",   { id: "dly_beat", time: 0.5beats, feedback: 0.3, mix: 0.4 }),
+  fx("fx.delay",   { id: "dly_sec",  time: 0.35s,    feedback: 0.2, mix: 0.2 }),
+  fx("fx.delay",   { id: "dly_ms",   time: 250ms,    feedback: 0.2, mix: 0.2 }),
+  fx("fx.stutter", { id: "stut_beat", slice: 1/4beats, active: 1.0 }),
+  fx("fx.stutter", { id: "stut_sec",  slice: 0.2s,     active: 1.0 })
+] -> master @ 0dB
+automate t.dly_beat.time_s in main [bars 1..2]: 0.5beats -> 0.25beats smooth
+"#;
+        let ws = compile_source_str("beat_sync_120.mz", src_120)
+            .expect("beat-synced delay & stutter at 120bpm must compile");
+        let get_param = |path: &str, pidx: ParamIdx| -> f32 {
+            ws.topology
+                .devices
+                .iter()
+                .find(|d| d.path == path)
+                .unwrap_or_else(|| panic!("missing device {path}"))
+                .param_values
+                .iter()
+                .find(|&&(p, _)| p == pidx)
+                .unwrap()
+                .1
+        };
+        // At 120bpm, 1 beat = 0.5s: 0.5beats -> 0.25s, 1/4beats -> 0.125s
+        assert!((get_param("t.dly_beat", ParamIdx(0)) - 0.25).abs() < 1e-5);
+        assert!((get_param("t.dly_sec", ParamIdx(0)) - 0.35).abs() < 1e-5);
+        assert!((get_param("t.dly_ms", ParamIdx(0)) - 0.25).abs() < 1e-5);
+        assert!((get_param("t.stut_beat", ParamIdx(1)) - 0.125).abs() < 1e-5);
+        assert!((get_param("t.stut_sec", ParamIdx(1)) - 0.20).abs() < 1e-5);
+
+        let dly_auto = ws
+            .topology
+            .automations
+            .iter()
+            .find(|a| a.node_path == "t.dly_beat.time_s")
+            .expect("beat-synced delay automation must exist");
+        assert!((dly_auto.from_value - 0.25).abs() < 1e-5);
+        assert!((dly_auto.to_value - 0.125).abs() < 1e-5);
+
+        // Verify non-120bpm tempo (e.g. 128bpm: 0.75beats -> 0.75 * 60 / 128 = 0.3515625s)
+        let src_128 = r#"
+piece beat_sync_128
+tempo 128bpm
+meter 4/4
+form main:1
+part p = score { | C4:w | }
+let dly = fx("fx.delay", { time: 0.75beats })
+track t = p -> synth.studio() -> [dly] -> master
+"#;
+        let ws128 = compile_source_str("beat_sync_128.mz", src_128)
+            .expect("beat-synced delay at 128bpm must compile");
+        let t_s = ws128
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.spec.type_id == "fx.delay")
+            .unwrap()
+            .param_values
+            .iter()
+            .find(|&&(p, _)| p == ParamIdx(0))
+            .unwrap()
+            .1;
+        assert!((t_s - (0.75 * 60.0 / 128.0) as f32).abs() < 1e-5);
+    }
 }

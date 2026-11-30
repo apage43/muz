@@ -30,6 +30,7 @@ pub enum Item {
     Track(TrackDecl),
     Bus(BusDecl),
     Automate(AutomateDecl),
+    Mute(MuteDecl),
     Check(CheckDecl),
 }
 
@@ -53,6 +54,7 @@ impl Item {
             Self::Track(d) => d.span,
             Self::Bus(d) => d.span,
             Self::Automate(d) => d.span,
+            Self::Mute(d) => d.span,
             Self::Check(d) => d.span,
         }
     }
@@ -343,6 +345,13 @@ pub struct AutomateDecl {
     pub section: Option<SectionRef>,
     pub bars: Option<BarRange>,
     pub body: AutomateBody,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MuteDecl {
+    pub targets: Vec<Vec<Ident>>,
+    pub window: Expr,
     pub span: ByteSpan,
 }
 

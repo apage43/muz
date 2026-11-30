@@ -430,4 +430,113 @@ patch tri_synth() : Instrument {
         assert_eq!(zones.params[3].default_value, 1.0);
         assert_eq!(zones.params[4].default_value, 2.0);
     }
+
+    #[test]
+    fn patch_lfo_sync_and_sin_cos_exact_waveforms() {
+        let src = r#"
+patch trig_test(angle: Scalar = 0.0) : Fx {
+  let s = sin(angle)
+  let c = cos(angle)
+  out stereo(s, c)
+}
+
+patch lfo_sine_test() : Fx {
+  let l = lfo.sync(0.5)
+  let r = lfo.sync(0.5, wave = "sine", phase = 0.25)
+  out stereo(l, r)
+}
+
+patch lfo_tri_test() : Fx {
+  let l = lfo.sync(1.0, wave = "triangle")
+  let r = lfo.sync(1.0, wave = "saw")
+  out stereo(l, r)
+}
+"#;
+        let analysis = QueryDb::check_source_once("lfo_trig.mz", src);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analysis.diagnostics
+        );
+
+        // Minimal exact PatchOp evaluator matching `muz-kernels/src/patch_interp.rs`
+        // for verifying `Osc` (at freq=0Hz), `SongBeats`, `Param`, `Const`, `Add`/`Sub`/`Mul`/`Abs`.
+        let eval_prog = |prog: &muz_types::PatchProgram, song_beats: f32, param0: f32| -> (f32, f32) {
+            let mut regs = vec![0.0_f32; prog.ops.len()];
+            for (i, op) in prog.ops.iter().enumerate() {
+                regs[i] = match op {
+                    PatchOp::Const(v) => *v,
+                    PatchOp::Param(idx) => if idx.0 == 0 { param0 } else { 0.0 },
+                    PatchOp::SongBeats => song_beats,
+                    PatchOp::Add(a, b) => regs[*a as usize] + regs[*b as usize],
+                    PatchOp::Sub(a, b) => regs[*a as usize] - regs[*b as usize],
+                    PatchOp::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
+                    PatchOp::Abs(a) => regs[*a as usize].abs(),
+                    PatchOp::Osc {
+                        waveform,
+                        freq,
+                        duty,
+                        fm,
+                        phase,
+                        ..
+                    } => {
+                        assert_eq!(regs[*freq as usize], 0.0);
+                        assert_eq!(regs[*fm as usize], 0.0);
+                        let u = regs[*phase as usize].rem_euclid(1.0);
+                        match *waveform {
+                            0 => (std::f32::consts::TAU * u).sin(),
+                            1 => 2.0 * u - 1.0,
+                            2 => if u < regs[*duty as usize] { 1.0 } else { -1.0 },
+                            _ => panic!("unexpected waveform {waveform} at freq=0"),
+                        }
+                    }
+                    other => panic!("unexpected op {other:?}"),
+                };
+            }
+            (regs[prog.out_left as usize], regs[prog.out_right as usize])
+        };
+
+        // 1. Verify exact `sin(x)` and `cos(x)` over positive and negative angles
+        let trig = &analysis.patches["trig_test"].program;
+        for &angle in &[-2.5_f32, -1.0, 0.0, 0.5, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 5.2] {
+            let (s, c) = eval_prog(trig, 0.0, angle);
+            assert!(
+                (s - angle.sin()).abs() < 1e-5,
+                "sin({angle}) expected {}, got {s}",
+                angle.sin()
+            );
+            assert!(
+                (c - angle.cos()).abs() < 1e-5,
+                "cos({angle}) expected {}, got {c}",
+                angle.cos()
+            );
+        }
+
+        // 2. Verify `lfo.sync(0.5)` completes 1 cycle every 2 beats (sin(2*pi*(0.5*beats)))
+        let lfo_sine = &analysis.patches["lfo_sine_test"].program;
+        for &(beats, exp_l, exp_r) in &[
+            (0.0_f32, 0.0_f32, 1.0_f32),
+            (0.5, 1.0, 0.0),
+            (1.0, 0.0, -1.0),
+            (1.5, -1.0, 0.0),
+            (2.0, 0.0, 1.0),
+        ] {
+            let (l, r) = eval_prog(lfo_sine, beats, 0.0);
+            assert!((l - exp_l).abs() < 1e-5, "lfo_sine({beats}) L={l} != {exp_l}");
+            assert!((r - exp_r).abs() < 1e-5, "lfo_sine({beats}) R={r} != {exp_r}");
+        }
+
+        // 3. Verify `lfo.sync(1.0, wave = "triangle")` and `wave = "saw"` produce exact waveforms
+        let lfo_tri = &analysis.patches["lfo_tri_test"].program;
+        for &(beats, exp_tri, exp_saw) in &[
+            (0.0_f32, 0.0_f32, -1.0_f32),
+            (0.25, 1.0, -0.5),
+            (0.5, 0.0, 0.0),
+            (0.75, -1.0, 0.5),
+        ] {
+            let (tri, saw) = eval_prog(lfo_tri, beats, 0.0);
+            assert!((tri - exp_tri).abs() < 1e-5, "lfo_tri({beats})={tri} != {exp_tri}");
+            assert!((saw - exp_saw).abs() < 1e-5, "lfo_saw({beats})={saw} != {exp_saw}");
+        }
+    }
 }

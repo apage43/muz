@@ -1,0 +1,111 @@
+// Standard Library: Automation Windows & Blackout Combinators (`std/automation.mz`)
+// Declarative time-window builders and curve combinators for shared blackouts,
+// drop cutouts, and composable gain/filter automation.
+
+// Construct a blackout / mute time window record usable with `mute [...] during ...`
+// or `blackout(base_curve, windows, ...)`.
+fn window(start, end, ramp = 0.08beats, floor_db = -76dB) = {
+  start: start,
+  end: end,
+  ramp: ramp,
+  floor_db: floor_db
+}
+
+// Normalize either a `window(...)` record or a `[start, end]` / `(start, end)` pair.
+fn _norm_window(w, default_floor, default_ramp) {
+  let is_rec = w.start != null
+  let s = if is_rec { w.start } else { w[0] }
+  let e = if is_rec { w.end } else { w[1] }
+  let r_raw = if is_rec && w.ramp != null { w.ramp } else { default_ramp }
+  let fl = if is_rec && w.floor_db != null { w.floor_db } else { default_floor }
+  let half = max(0beats, (e - s) * 0.5)
+  let r = max(0beats, min(r_raw, half))
+  { start: s, end: e, ramp: r, floor_db: fl }
+}
+
+// Linearly evaluate a sorted `[[t, y], ...]` breakpoint list at time `t`.
+fn _sample_pts(pts, t) {
+  let n = len(pts)
+  if n == 0 {
+    0.0
+  } else if t <= pts[0][0] {
+    pts[0][1]
+  } else if t >= pts[n - 1][0] {
+    pts[n - 1][1]
+  } else {
+    fold(range(n - 1), pts[n - 1][1], fn(acc, i) => {
+      let p0 = pts[i]
+      let p1 = pts[i + 1]
+      if t >= p0[0] && t <= p1[0] {
+        let span = p1[0] - p0[0]
+        if span <= 0beats {
+          p1[1]
+        } else {
+          let frac = (t - p0[0]) / span
+          p0[1] + (p1[1] - p0[1]) * frac
+        }
+      } else {
+        acc
+      }
+    })
+  }
+}
+
+// Evaluate a single blackout window at time `t` against `base_db`, returning the
+// attenuated dB value (or `base_db` outside the window).
+fn _eval_window(w, t, base_db) {
+  if t <= w.start || t >= w.end {
+    base_db
+  } else if w.ramp <= 0beats {
+    min(base_db, w.floor_db)
+  } else if t < w.start + w.ramp {
+    let frac = (t - w.start) / w.ramp
+    let target = min(base_db, w.floor_db)
+    base_db + (target - base_db) * frac
+  } else if t > w.end - w.ramp {
+    let frac = (w.end - t) / w.ramp
+    let target = min(base_db, w.floor_db)
+    base_db + (target - base_db) * frac
+  } else {
+    min(base_db, w.floor_db)
+  }
+}
+
+// Deduplicate a sorted list of beat timestamps.
+fn _dedup_times(ts) = fold(ts, [], fn(acc, t) => {
+  if len(acc) == 0 {
+    [t]
+  } else if t > acc[len(acc) - 1] {
+    concat(acc, [t])
+  } else {
+    acc
+  }
+})
+
+// Compose one or more blackout notches onto `base_curve` (a `Curve` or constant dB),
+// taking `min(base_db, mute_db)` at every breakpoint with smooth click-free ramps.
+fn blackout(base_curve, windows, floor_db = -76dB, ramp = 0.08beats) {
+  let base_pts = if base_curve.points != null {
+    base_curve.points
+  } else {
+    [[0beats, base_curve]]
+  }
+  let norm_ws = filter(
+    map(windows, fn(w) => _norm_window(w, floor_db, ramp)),
+    fn(w) => w.end > w.start
+  )
+  let base_ts = map(base_pts, fn(p) => p[0])
+  let win_ts = flat_map(norm_ws, fn(w) => [
+    w.start,
+    w.start + w.ramp,
+    w.end - w.ramp,
+    w.end
+  ])
+  let all_ts = _dedup_times(sort_by(concat(base_ts, win_ts), fn(t) => t))
+  let out_pts = map(all_ts, fn(t) => {
+    let base_db = _sample_pts(base_pts, t)
+    let y = fold(norm_ws, base_db, fn(acc, w) => min(acc, _eval_window(w, t, base_db)))
+    [t, y]
+  })
+  curve(out_pts, "linear")
+}

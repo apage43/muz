@@ -430,6 +430,18 @@ impl<'a> PatchLowerer<'a> {
                 match name.as_str() {
                     "tempo" => return (self.push_op(PatchOp::Tempo), DimType::Bpm),
                     "sample_rate" => return (self.push_op(PatchOp::SampleRate), DimType::Hz),
+                    "pi" | "PI" => {
+                        return (
+                            self.push_op(PatchOp::Const(std::f32::consts::PI)),
+                            DimType::Scalar,
+                        );
+                    }
+                    "tau" | "TAU" => {
+                        return (
+                            self.push_op(PatchOp::Const(std::f32::consts::TAU)),
+                            DimType::Scalar,
+                        );
+                    }
                     _ => {}
                 }
                 self.error(
@@ -719,6 +731,100 @@ impl<'a> PatchLowerer<'a> {
             "sqrt" => {
                 let (src, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar);
                 (self.push_op(PatchOp::Sqrt(src)), DimType::Signal)
+            }
+            "sin" => {
+                let (x, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal);
+                let inv_tau = self.push_op(PatchOp::Const(1.0 / std::f32::consts::TAU));
+                let phase = self.push_op(PatchOp::Mul(x, inv_tau));
+                let zero = self.push_op(PatchOp::Const(0.0));
+                let duty = self.push_op(PatchOp::Const(0.5));
+                let state_slot = self.alloc_state(1);
+                (
+                    self.push_op(PatchOp::Osc {
+                        state_slot,
+                        waveform: 0,
+                        freq: zero,
+                        duty,
+                        fm: zero,
+                        phase,
+                    }),
+                    DimType::Signal,
+                )
+            }
+            "cos" => {
+                let (x, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal);
+                let inv_tau = self.push_op(PatchOp::Const(1.0 / std::f32::consts::TAU));
+                let scaled = self.push_op(PatchOp::Mul(x, inv_tau));
+                let quarter = self.push_op(PatchOp::Const(0.25));
+                let phase = self.push_op(PatchOp::Add(scaled, quarter));
+                let zero = self.push_op(PatchOp::Const(0.0));
+                let duty = self.push_op(PatchOp::Const(0.5));
+                let state_slot = self.alloc_state(1);
+                (
+                    self.push_op(PatchOp::Osc {
+                        state_slot,
+                        waveform: 0,
+                        freq: zero,
+                        duty,
+                        fm: zero,
+                        phase,
+                    }),
+                    DimType::Signal,
+                )
+            }
+            "lfo.sync" => {
+                let (rate_beats, _) = if self.find_arg_by_pos_or_name(args, 0, "rate_beats").is_some()
+                {
+                    self.lower_arg_by_pos_or_name(args, 0, "rate_beats", 1.0, DimType::Scalar)
+                } else {
+                    self.lower_arg_by_pos_or_name(args, 0, "rate", 1.0, DimType::Scalar)
+                };
+                let wf_expr = self
+                    .find_arg_by_pos_or_name(args, 1, "wave")
+                    .or_else(|| self.find_arg_by_pos_or_name(args, 1, "waveform"));
+                let waveform = wf_expr
+                    .map(|e| self.parse_waveform_code(e))
+                    .unwrap_or(0);
+                let (phase_off, _) =
+                    self.lower_arg_by_pos_or_name(args, 2, "phase", 0.0, DimType::Scalar);
+                let beats = self.push_op(PatchOp::SongBeats);
+                let prod = self.push_op(PatchOp::Mul(beats, rate_beats));
+                let total_phase = self.push_op(PatchOp::Add(prod, phase_off));
+                let zero = self.push_op(PatchOp::Const(0.0));
+                let duty = self.push_op(PatchOp::Const(0.5));
+                if waveform == 3 {
+                    // Exact stateless bipolar triangle (`0 -> +1 -> 0 -> -1 -> 0`) from phase-shifted saw
+                    // so `freq = 0Hz` does not zero out the leaky-integrator bandlimited triangle.
+                    let quarter = self.push_op(PatchOp::Const(0.25));
+                    let tri_phase = self.push_op(PatchOp::Add(total_phase, quarter));
+                    let state_slot = self.alloc_state(1);
+                    let saw = self.push_op(PatchOp::Osc {
+                        state_slot,
+                        waveform: 1,
+                        freq: zero,
+                        duty,
+                        fm: zero,
+                        phase: tri_phase,
+                    });
+                    let abs_saw = self.push_op(PatchOp::Abs(saw));
+                    let two = self.push_op(PatchOp::Const(2.0));
+                    let two_abs = self.push_op(PatchOp::Mul(two, abs_saw));
+                    let one = self.push_op(PatchOp::Const(1.0));
+                    (self.push_op(PatchOp::Sub(one, two_abs)), DimType::Signal)
+                } else {
+                    let state_slot = self.alloc_state(1);
+                    (
+                        self.push_op(PatchOp::Osc {
+                            state_slot,
+                            waveform,
+                            freq: zero,
+                            duty,
+                            fm: zero,
+                            phase: total_phase,
+                        }),
+                        DimType::Signal,
+                    )
+                }
             }
             "stereo" => {
                 self.error(

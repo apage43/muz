@@ -599,6 +599,7 @@ impl<'a> Parser<'a> {
                 SyntaxKind::KwTrack => self.parse_track_decl(false).map(Item::Track),
                 SyntaxKind::KwBus => self.parse_bus_decl(false).map(Item::Bus),
                 SyntaxKind::KwAutomate => self.parse_automate_decl().map(Item::Automate),
+                SyntaxKind::KwMute => self.parse_mute_decl().map(Item::Mute),
                 SyntaxKind::KwCheck => self.parse_check_decl().map(Item::Check),
                 SyntaxKind::KwGate => self.parse_legacy_gate_decl().map(Item::Check),
                 SyntaxKind::Semi => {
@@ -2532,6 +2533,65 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_mute_decl(&mut self) -> Option<MuteDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::MuteDecl);
+        self.bump_normal(); // mute
+        let mut targets: Vec<Vec<Ident>> = Vec::new();
+        if self.eat_normal(SyntaxKind::LBracket).is_some() {
+            loop {
+                if self.peek_normal_kind() == Some(SyntaxKind::RBracket)
+                    || self.peek_normal().is_none()
+                {
+                    break;
+                }
+                let mut path = Vec::new();
+                path.push(self.expect_ident_or_kw("mute target")?);
+                while self.eat_normal(SyntaxKind::Dot).is_some() {
+                    path.push(self.expect_ident_or_kw("mute sub-target")?);
+                }
+                targets.push(path);
+                if self.eat_normal(SyntaxKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect_normal(SyntaxKind::RBracket, "`]`");
+        } else {
+            let mut path = Vec::new();
+            path.push(self.expect_ident_or_kw("mute target")?);
+            while self.eat_normal(SyntaxKind::Dot).is_some() {
+                path.push(self.expect_ident_or_kw("mute sub-target")?);
+            }
+            targets.push(path);
+        }
+        // Expect contextual `during` keyword (or `in` / `=`)
+        if let Some((SyntaxKind::Ident, "during", _, _)) = self.peek_normal() {
+            self.bump_normal();
+        } else if self.eat_normal(SyntaxKind::KwIn).is_some()
+            || self.eat_normal(SyntaxKind::Eq).is_some()
+        {
+            // accepted alternate connector
+        } else {
+            let pos = self.pos as u32;
+            self.error(
+                "E0101",
+                ByteSpan {
+                    start: pos,
+                    end: pos,
+                },
+                "expected `during` after `mute` targets",
+            );
+        }
+        let window = self.parse_expr()?;
+        self.eat_normal(SyntaxKind::Semi);
+        let span = self.finish_node();
+        Some(MuteDecl {
+            targets,
+            window,
+            span,
+        })
+    }
+
     fn parse_check_decl(&mut self) -> Option<CheckDecl> {
         self.consume_trivia();
         self.start_node(SyntaxKind::CheckDecl);
@@ -3207,6 +3267,7 @@ impl<'a> Parser<'a> {
             | SyntaxKind::KwLyrics
             | SyntaxKind::KwForm
             | SyntaxKind::KwHarmony
+            | SyntaxKind::KwMute
             | SyntaxKind::KwPatch => {
                 let tok = self.bump_normal()?;
                 Some(Expr {
@@ -3216,15 +3277,42 @@ impl<'a> Parser<'a> {
             }
             SyntaxKind::LParen => {
                 let open = self.bump_normal()?;
-                let inner = self.parse_expr()?;
-                let close = self.expect_normal(SyntaxKind::RParen, "`)`");
-                Some(Expr {
-                    kind: inner.kind,
-                    span: ByteSpan {
-                        start: open.span.start,
-                        end: close.map_or(inner.span.end, |c| c.span.end),
-                    },
-                })
+                let first = self.parse_expr()?;
+                if self.eat_normal(SyntaxKind::Comma).is_some() {
+                    let mut elems = vec![first];
+                    loop {
+                        if self.peek_normal_kind() == Some(SyntaxKind::RParen)
+                            || self.peek_normal().is_none()
+                        {
+                            break;
+                        }
+                        if let Some(el) = self.parse_expr() {
+                            elems.push(el);
+                        } else {
+                            break;
+                        }
+                        if self.eat_normal(SyntaxKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let close = self.expect_normal(SyntaxKind::RParen, "`)`");
+                    Some(Expr {
+                        kind: ExprKind::List(elems),
+                        span: ByteSpan {
+                            start: open.span.start,
+                            end: close.map_or(self.pos as u32, |c| c.span.end),
+                        },
+                    })
+                } else {
+                    let close = self.expect_normal(SyntaxKind::RParen, "`)`");
+                    Some(Expr {
+                        kind: first.kind,
+                        span: ByteSpan {
+                            start: open.span.start,
+                            end: close.map_or(first.span.end, |c| c.span.end),
+                        },
+                    })
+                }
             }
             SyntaxKind::LBracket => {
                 let open = self.bump_normal()?;
@@ -3477,6 +3565,7 @@ fn keyword_kind(s: &str) -> Option<SyntaxKind> {
         "track" => Some(SyntaxKind::KwTrack),
         "bus" => Some(SyntaxKind::KwBus),
         "automate" => Some(SyntaxKind::KwAutomate),
+        "mute" => Some(SyntaxKind::KwMute),
         "check" => Some(SyntaxKind::KwCheck),
         "pickup" => Some(SyntaxKind::KwPickup),
         "gate" => Some(SyntaxKind::KwGate),

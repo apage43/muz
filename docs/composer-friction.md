@@ -18,4 +18,8 @@ Record language, type-system, standard-library, or engine friction encountered w
 
 ## Active Friction Log
 
-*(Clean slate for `muz2`.)*
+*(Clean slate for `muz2` — recent language-ergonomics upgrades resolved:)*
+
+- **Resolved:** Per-pad `fx:`, `sends:`, arbitrary instrument/zone `source:`, deterministic cross-pad `choke_group` truncation, and `<track>.<pad>` sidechain/automation taps on `kit(...)` via compile-time lowering (with automatic fast-path retention for simple kits).
+- **Resolved:** Read-only `FormSpine` reflection (`section()`, `sections()`, `at()`, `harmony()`) plus declarative `mute [targets...] during ...` blackout windows and `std/automation.mz` (`window`, `blackout`) / `std/mix.mz` (`mix.duck(key = ...)`, `mix.dyn_eq(key = ...)`).
+- **Resolved:** Tempo-synced `beats` units on `fx.delay` (`time`/`time_s`) and `fx.stutter` (`slice`/`slice_s`), plus `lfo.sync(...)` and `sin`/`cos` inside `patch` blocks.

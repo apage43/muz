@@ -286,4 +286,38 @@ part lead = score { | E4:q | }
         assert_eq!(h.repeat, 2);
         assert!(matches!(parsed.file.items.get(1), Some(Item::Part(_))));
     }
+
+    #[test]
+    fn mute_blackout_declarations_and_tuple_windows_parse_losslessly() {
+        let src = r#"
+mute [bus_a, bus_b, drums.hat_o] during (16beats, 17beats)
+mute [bus_a, bus_b] during window(32beats, 33beats, ramp = 0.08beats, floor_db = -76dB)
+mute bass_bus during (48beats, 49beats)
+"#;
+        let parsed = parse("mute_test.mz", src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(parsed.cst.text(), src);
+        assert_eq!(parsed.file.items.len(), 3);
+        let Item::Mute(m0) = &parsed.file.items[0] else {
+            panic!("expected Item::Mute");
+        };
+        assert_eq!(m0.targets.len(), 3);
+        assert_eq!(m0.targets[2].len(), 2);
+        assert_eq!(m0.targets[2][0].name, "drums");
+        assert_eq!(m0.targets[2][1].name, "hat_o");
+        assert!(matches!(m0.window.kind, ExprKind::List(ref xs) if xs.len() == 2));
+        let Item::Mute(m1) = &parsed.file.items[1] else {
+            panic!("expected second Item::Mute");
+        };
+        assert!(matches!(m1.window.kind, ExprKind::Call { .. }));
+        let Item::Mute(m2) = &parsed.file.items[2] else {
+            panic!("expected third Item::Mute");
+        };
+        assert_eq!(m2.targets.len(), 1);
+        assert_eq!(m2.targets[0][0].name, "bass_bus");
+    }
 }

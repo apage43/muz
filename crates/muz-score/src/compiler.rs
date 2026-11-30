@@ -2,8 +2,8 @@
 //! backed by the pure functional `.mz` evaluator and qualified module loader.
 
 use crate::eval::{
-    ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, PatternNote, PatternVal,
-    Value, default_drum_midi, record_to_sample_zone, resolve_param_idx,
+    ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
+    PatternNote, PatternVal, Value, default_drum_midi, record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::align_lyrics_to_events;
 use crate::perf_meta::{
@@ -377,8 +377,69 @@ fn compile_loaded_sources_with_imports(
         return Err(diagnostics);
     }
 
+    // Pre-scan top-level piece declarations (pure AST scan, no evaluation yet) so
+    // `FormSpine` (`section()`, `sections()`, `at()`, `harmony()`) and piece tempo
+    // (for beat-synced `fx.delay`/`fx.stutter`) are available to pure `let`/`fn`
+    // expressions across single-file and multi-file projects!
+    let mut piece_name = target_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("untitled")
+        .to_owned();
+    let mut pickup_decl: Option<(String, PickupDecl)> = None;
+    let mut meter_decl: Option<(String, MeterDecl)> = None;
+    let mut tempo_decl: Option<(String, TempoDecl)> = None;
+    let mut key_decl: Option<KeyDecl> = None;
+    let mut form_decl: Option<FormDecl> = None;
+    let mut harmonies: Vec<(String, HarmonyDecl)> = Vec::new();
+    let mut part_decls: Vec<(String, PartDecl)> = Vec::new();
+    let mut override_decls: Vec<(String, OverrideDecl)> = Vec::new();
+    let mut track_decls: Vec<(String, TrackDecl)> = Vec::new();
+    let mut bus_decls: Vec<(String, BusDecl)> = Vec::new();
+    let mut automate_decls: Vec<(String, AutomateDecl)> = Vec::new();
+    let mut mute_decls: Vec<(String, MuteDecl)> = Vec::new();
+    let mut check_decls: Vec<(String, CheckDecl)> = Vec::new();
+
+    for (path, analysis) in &analyses {
+        let mod_key = path.to_string_lossy().to_string();
+        for item in &analysis.ast.items {
+            match item {
+                Item::Piece(p) => piece_name = p.name.name.clone(),
+                Item::Pickup(p) => pickup_decl = Some((mod_key.clone(), p.clone())),
+                Item::Meter(m) => meter_decl = Some((mod_key.clone(), m.clone())),
+                Item::Tempo(t) => tempo_decl = Some((mod_key.clone(), t.clone())),
+                Item::Key(k) => key_decl = Some(k.clone()),
+                Item::Form(f) => form_decl = Some(f.clone()),
+                Item::Harmony(h) => harmonies.push((mod_key.clone(), h.clone())),
+                Item::Part(p) => part_decls.push((mod_key.clone(), p.clone())),
+                Item::Override(o) => override_decls.push((mod_key.clone(), o.clone())),
+                Item::Track(tr) => track_decls.push((mod_key.clone(), tr.clone())),
+                Item::Bus(b) => bus_decls.push((mod_key.clone(), b.clone())),
+                Item::Automate(a) => automate_decls.push((mod_key.clone(), a.clone())),
+                Item::Mute(m) => mute_decls.push((mod_key.clone(), m.clone())),
+                Item::Check(c) => check_decls.push((mod_key.clone(), c.clone())),
+                _ => {}
+            }
+        }
+    }
+
     // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
     let mut eval = Evaluator::new(root_dir.clone());
+    if let Some((_, ref md)) = meter_decl {
+        eval.default_meter = md.default;
+    }
+    // Pre-seed `eval.spine` from literal spine declarations so `section()`, `sections()`,
+    // `at()`, `harmony()`, and beat-synced FX work even in `let` bindings!
+    eval.spine = Some(build_form_spine(
+        pickup_decl.as_ref(),
+        meter_decl.as_ref(),
+        tempo_decl.as_ref(),
+        key_decl.as_ref(),
+        form_decl.as_ref(),
+        &harmonies,
+        &part_decls,
+        &mut eval,
+    ));
     let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
 
     for (path, analysis) in &analyses {
@@ -450,10 +511,24 @@ fn compile_loaded_sources_with_imports(
             }
         }
 
-        // Evaluate `let` declarations in source order
+        // Pre-bind preliminary patches from `analysis` so forward references work, then
+        // evaluate `let` and `patch` declarations in source order so `patch` sees earlier
+        // `let` extern tables/zones AND later `let`s (like `kit({ kick: kick_patch() })`)
+        // see compiled `patch`es in the same file!
+        for (pname, compiled) in &analysis.patches {
+            eval.module_env_mut(&mod_key).insert(
+                pname.clone(),
+                Value::PatchRef {
+                    name: pname.clone(),
+                    compiled: Box::new(compiled.clone()),
+                },
+            );
+        }
+
+        let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
         for item in &analysis.ast.items {
-            if let Item::Let(ld) = item {
-                match eval.eval_expr(&ld.value, &BTreeMap::new()) {
+            match item {
+                Item::Let(ld) => match eval.eval_expr(&ld.value, &BTreeMap::new()) {
                     Ok(v) => {
                         eval.module_env_mut(&mod_key)
                             .insert(ld.name.name.clone(), v);
@@ -467,17 +542,71 @@ fn compile_loaded_sources_with_imports(
                             message: msg,
                         });
                     }
+                },
+                Item::Patch(pd) => {
+                    let (mod_consts, mod_extern) = extract_patch_extern_data(
+                        eval.modules.get(&mod_key),
+                        &BTreeMap::new(),
+                    );
+                    let mut patch_diags = Vec::new();
+                    let compiled = compile_patch_with_extern(
+                        &mod_key,
+                        pd,
+                        &mod_asset_names,
+                        &mod_consts,
+                        &mod_extern,
+                        &mut patch_diags,
+                    );
+                    if !patch_diags.is_empty() {
+                        deferred_patches.push(pd);
+                    }
+                    let final_patch = if patch_diags.is_empty() {
+                        compiled
+                    } else {
+                        analysis
+                            .patches
+                            .get(&pd.name.name)
+                            .cloned()
+                            .unwrap_or(compiled)
+                    };
+                    patches.insert(pd.name.name.clone(), final_patch.clone());
+                    eval.module_env_mut(&mod_key).insert(
+                        pd.name.name.clone(),
+                        Value::PatchRef {
+                            name: pd.name.name.clone(),
+                            compiled: Box::new(final_patch),
+                        },
+                    );
                 }
+                Item::Pickup(_)
+                | Item::Meter(_)
+                | Item::Tempo(_)
+                | Item::Key(_)
+                | Item::Form(_)
+                | Item::Harmony(_) => {
+                    // Refresh `eval.spine` so spine items referencing earlier `let`s
+                    // (e.g. `let bpm = 128bpm; tempo bpm` or `#{chord}` in `harmony`)
+                    // immediately reflect into subsequent `section()`/`at()`/`harmony()` calls.
+                    eval.spine = Some(build_form_spine(
+                        pickup_decl.as_ref(),
+                        meter_decl.as_ref(),
+                        tempo_decl.as_ref(),
+                        key_decl.as_ref(),
+                        form_decl.as_ref(),
+                        &harmonies,
+                        &part_decls,
+                        &mut eval,
+                    ));
+                }
+                _ => {}
             }
         }
 
-        // Recompile `patch` declarations with evaluated extern tables/zones/constants from this module
-        let (mod_consts, mod_extern) = extract_patch_extern_data(
-            eval.modules.get(&mod_key),
-            &BTreeMap::new(),
-        );
-        for item in &analysis.ast.items {
-            if let Item::Patch(pd) = item {
+        // Recompile any `patch` that referenced a `let` declared later in the same module.
+        if !deferred_patches.is_empty() {
+            let (mod_consts, mod_extern) =
+                extract_patch_extern_data(eval.modules.get(&mod_key), &BTreeMap::new());
+            for pd in deferred_patches {
                 let mut patch_diags = Vec::new();
                 let compiled = compile_patch_with_extern(
                     &mod_key,
@@ -536,52 +665,7 @@ fn compile_loaded_sources_with_imports(
         }
     }
 
-    // Phase 2: Gather top-level piece declarations (from root/non-library files, plus any parts/tracks/etc.)
-    let mut piece_name = target_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("untitled")
-        .to_owned();
-    let mut pickup_decl: Option<(String, PickupDecl)> = None;
-    let mut meter_decl: Option<(String, MeterDecl)> = None;
-    let mut tempo_decl: Option<(String, TempoDecl)> = None;
-    let mut key_decl: Option<KeyDecl> = None;
-    let mut form_decl: Option<FormDecl> = None;
-    let mut harmonies: Vec<(String, HarmonyDecl)> = Vec::new();
-    let mut part_decls: Vec<(String, PartDecl)> = Vec::new();
-    let mut override_decls: Vec<(String, OverrideDecl)> = Vec::new();
-    let mut track_decls: Vec<(String, TrackDecl)> = Vec::new();
-    let mut bus_decls: Vec<(String, BusDecl)> = Vec::new();
-    let mut automate_decls: Vec<(String, AutomateDecl)> = Vec::new();
-    let mut check_decls: Vec<(String, CheckDecl)> = Vec::new();
-
-    for (path, analysis) in &analyses {
-        let mod_key = path.to_string_lossy().to_string();
-        for item in &analysis.ast.items {
-            match item {
-                Item::Piece(p) => piece_name = p.name.name.clone(),
-                Item::Pickup(p) => pickup_decl = Some((mod_key.clone(), p.clone())),
-                Item::Meter(m) => meter_decl = Some((mod_key.clone(), m.clone())),
-                Item::Tempo(t) => tempo_decl = Some((mod_key.clone(), t.clone())),
-                Item::Key(k) => key_decl = Some(k.clone()),
-                Item::Form(f) => form_decl = Some(f.clone()),
-                Item::Harmony(h) => harmonies.push((mod_key.clone(), h.clone())),
-                Item::Part(p) => part_decls.push((mod_key.clone(), p.clone())),
-                Item::Override(o) => override_decls.push((mod_key.clone(), o.clone())),
-                Item::Track(tr) => track_decls.push((mod_key.clone(), tr.clone())),
-                Item::Bus(b) => bus_decls.push((mod_key.clone(), b.clone())),
-                Item::Automate(a) => automate_decls.push((mod_key.clone(), a.clone())),
-                Item::Check(c) => check_decls.push((mod_key.clone(), c.clone())),
-                _ => {}
-            }
-        }
-    }
-
-    if let Some((_, ref md)) = meter_decl {
-        eval.default_meter = md.default;
-    }
-
-    // Phase 3: Build `FormSpine` (with pickup, piecewise tempo curves, mid-section meter_changes, interpolated harmony)
+    // Phase 3: Finalize `FormSpine` now that all module `let`/`fn` declarations are bound
     let mut spine = build_form_spine(
         pickup_decl.as_ref(),
         meter_decl.as_ref(),
@@ -823,8 +907,11 @@ fn compile_loaded_sources_with_imports(
         &track_decls,
         &bus_decls,
         &automate_decls,
+        &mute_decls,
         lowered_gates,
-        &part_voice_modes,
+        &mut parts,
+        &mut part_performance,
+        &mut part_voice_modes,
         &mut eval,
         &mut diagnostics,
     );
@@ -2133,15 +2220,17 @@ fn alloc_def_id(next: &mut u64) -> DefId {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn build_session_topology(
     piece_name: String,
     spine: FormSpine,
     track_decls: &[(String, TrackDecl)],
     bus_decls: &[(String, BusDecl)],
     automate_decls: &[(String, AutomateDecl)],
+    mute_decls: &[(String, MuteDecl)],
     gates: Vec<TypeGateDecl>,
-    part_voice_modes: &BTreeMap<String, VoiceMode>,
+    parts: &mut BTreeMap<String, PartScore>,
+    part_performance: &mut BTreeMap<String, PartPerformanceData>,
+    part_voice_modes: &mut BTreeMap<String, VoiceMode>,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> SessionTopology {
@@ -2161,15 +2250,36 @@ fn build_session_topology(
         id
     };
 
-    // Pre-evaluate track & bus sends so every referenced aux bus gets a bus node!
+    // Pre-evaluate all track/bus devices, inserts, and sends so:
+    // 1. Every aux bus referenced by track, bus, OR per-pad kit `sends:` gets a bus node.
+    // 2. Every `sidechain:` target across tracks, buses, and kit pad FX is known BEFORE
+    //    deciding whether a `kit(...)` track can stay on the fast `KitKernel` path or must
+    //    desugar to per-pad chains (`<track>.<pad>`).
+    let mut track_inst_eval: Vec<DeviceVal> = Vec::with_capacity(track_decls.len());
+    let mut track_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> =
+        Vec::with_capacity(track_decls.len());
     let mut track_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(track_decls.len());
+    let mut bus_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> =
+        Vec::with_capacity(bus_decls.len());
     let mut bus_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(bus_decls.len());
     let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
+    let mut all_sidechain_targets: BTreeSet<String> = BTreeSet::new();
+
     for (mk, b) in bus_decls {
         bus_names_seen.insert(b.name.name.clone());
         if let Some(ob) = &b.output_bus {
             bus_names_seen.insert(ob.name.clone());
         }
+        let mut fx_vals_all = Vec::new();
+        for ins_expr in &b.inserts {
+            for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
+                if let Some((ref src, _)) = fx_val.sidechain {
+                    all_sidechain_targets.insert(src.clone());
+                }
+                fx_vals_all.push((fx_val, ins_expr.span));
+            }
+        }
+        bus_inserts_eval.push(fx_vals_all);
         let sends = b
             .sends
             .as_ref()
@@ -2183,6 +2293,38 @@ fn build_session_topology(
     }
     for (mk, t) in track_decls {
         bus_names_seen.insert(t.output_bus.name.clone());
+        let inst_val = eval_device_value(mk, &t.device, eval, diagnostics);
+        if let Some((ref src, _)) = inst_val.sidechain {
+            all_sidechain_targets.insert(src.clone());
+        }
+        if let Some(ref pads) = inst_val.kit_pads {
+            for pad in pads {
+                for sr in &pad.sends {
+                    bus_names_seen.insert(sr.bus_id.clone());
+                }
+                for fx_val in &pad.fx {
+                    if let Some((ref src, _)) = fx_val.sidechain {
+                        all_sidechain_targets.insert(src.clone());
+                    }
+                }
+                if let KitPadSourceVal::Device(ref d) = pad.source
+                    && let Some((ref src, _)) = d.sidechain
+                {
+                    all_sidechain_targets.insert(src.clone());
+                }
+            }
+        }
+        track_inst_eval.push(inst_val);
+        let mut fx_vals_all = Vec::new();
+        for ins_expr in &t.inserts {
+            for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
+                if let Some((ref src, _)) = fx_val.sidechain {
+                    all_sidechain_targets.insert(src.clone());
+                }
+                fx_vals_all.push((fx_val, ins_expr.span));
+            }
+        }
+        track_inserts_eval.push(fx_vals_all);
         let sends = t
             .sends
             .as_ref()
@@ -2200,6 +2342,10 @@ fn build_session_topology(
         .get("bus.stereo")
         .cloned()
         .expect("bus.stereo builtin exists");
+    let zones_spec = builtins
+        .get("sampler.zones")
+        .cloned()
+        .expect("sampler.zones builtin exists");
     let mut bus_nodes: BTreeMap<String, NodeId> = BTreeMap::new();
     for bname in &bus_names_seen {
         let nid = alloc_node();
@@ -2219,6 +2365,7 @@ fn build_session_topology(
 
     let mut track_out_nodes: BTreeMap<String, NodeId> = BTreeMap::new();
     let mut track_inst_aliases: BTreeMap<String, NodeId> = BTreeMap::new();
+    let mut pad_keys: BTreeSet<String> = BTreeSet::new();
     let mut bus_out_nodes: BTreeMap<String, NodeId> = bus_nodes.clone();
     let mut pending_sidechains: Vec<(NodeId, String, f32, String, ByteSpan)> = Vec::new();
     let track_names: BTreeSet<String> = track_decls.iter().map(|(_, t)| t.name.name.clone()).collect();
@@ -2230,6 +2377,14 @@ fn build_session_topology(
             && full_path[1] == "send"
         {
             automated_sends.insert((full_path[0].to_owned(), full_path[2].to_owned()));
+        } else if full_path.len() >= 4
+            && track_names.contains(full_path[0])
+            && full_path[2] == "send"
+        {
+            automated_sends.insert((
+                format!("{}.{}", full_path[0], full_path[1]),
+                full_path[3].to_owned(),
+            ));
         }
     }
     let gain_spec = builtins
@@ -2237,8 +2392,14 @@ fn build_session_topology(
         .cloned()
         .expect("fx.gain builtin exists");
 
-    // Lower tracks
-    for ((mk, tr), extra_sends) in track_decls.iter().zip(track_sends_eval) {
+    // Lower tracks (including compile-time desugaring for `kit(...)` tracks with per-pad FX,
+    // sends, non-patch/sampler.zones sources, or `<track>.<pad>` sidechain/automation taps)
+    for ((((mk, tr), inst_val), tr_inserts), extra_sends) in track_decls
+        .iter()
+        .zip(track_inst_eval)
+        .zip(track_inserts_eval)
+        .zip(track_sends_eval)
+    {
         let part_id = tr.part.as_ref().map(|i| i.name.clone());
         let mut voice_mode = part_id
             .as_ref()
@@ -2246,41 +2407,242 @@ fn build_session_topology(
             .cloned()
             .unwrap_or(VoiceMode::Poly);
 
-        let inst_id = alloc_node();
-        let inst_path = format!("{}.instrument", tr.name.name);
-        let inst_val = eval_device_value(mk, &tr.device, eval, diagnostics);
-        track_inst_aliases.insert(format!("{}.{}", tr.name.name, inst_val.short_name), inst_id);
-        if let Some(vm) = &inst_val.voice_mode {
-            voice_mode = vm.clone();
-        }
-        let (mut inst_dev, sc) = inst_val.into_instance(inst_id, inst_path);
-        inst_dev.voice_mode = voice_mode;
-        if let Some((src, db)) = sc {
-            pending_sidechains.push((inst_id, src, db, mk.clone(), tr.device.span));
-        }
-        devices.push(inst_dev);
+        let needs_kit_desugar = inst_val.kit_pads.as_ref().is_some_and(|pads| {
+            if pads.is_empty() {
+                return false;
+            }
+            let pad_names: BTreeSet<&str> = pads.iter().map(|p| p.name.as_str()).collect();
+            let prefix = format!("{}.", tr.name.name);
+            let targeted_by_sc_or_auto = all_sidechain_targets.iter().any(|sc| {
+                sc.strip_prefix(&prefix)
+                    .is_some_and(|rest| pad_names.contains(rest))
+            }) || automate_decls.iter().any(|(_, a)| {
+                a.target_path.len() >= 2
+                    && a.target_path[0].name == tr.name.name
+                    && pad_names.contains(a.target_path[1].name.as_str())
+            }) || mute_decls.iter().any(|(_, m)| {
+                m.targets.iter().any(|p| {
+                    p.len() == 2
+                        && p[0].name == tr.name.name
+                        && pad_names.contains(p[1].name.as_str())
+                })
+            });
+            targeted_by_sc_or_auto || pads.iter().any(|p| !p.supports_fast_kit_kernel())
+        });
 
-        let mut prev_node = inst_id;
-        let mut insert_nodes = Vec::new();
-        for ins_expr in &tr.inserts {
-            let fx_vals = eval_fx_chain_values(mk, ins_expr, eval, diagnostics);
-            for fx_val in fx_vals {
-                let fx_id = alloc_node();
-                let fx_path = format!("{}.{}", tr.name.name, fx_val.short_name);
-                let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
-                if let Some((src, db)) = sc {
-                    pending_sidechains.push((fx_id, src, db, mk.clone(), ins_expr.span));
+        let (mut prev_node, mut insert_nodes, track_inst_node, track_part_id) = if needs_kit_desugar
+        {
+            let pads = inst_val.kit_pads.unwrap_or_default();
+            if let Some(ref pid) = part_id
+                && let Some(source_part) = parts.get(pid).cloned()
+            {
+                let source_perf = part_performance.get(pid).cloned();
+                split_kit_part_by_pads(
+                    &tr.name.name,
+                    &source_part,
+                    source_perf.as_ref(),
+                    &pads,
+                    parts,
+                    part_performance,
+                    part_voice_modes,
+                );
+            }
+
+            let kit_sum_id = alloc_node();
+            devices.push(DeviceInstanceSpec {
+                node_id: kit_sum_id,
+                path: format!("{}.kit_sum", tr.name.name),
+                spec: bus_spec.clone(),
+                param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)],
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+            });
+
+            for pad in pads {
+                let pad_key = format!("{}.{}", tr.name.name, pad.name);
+                pad_keys.insert(pad_key.clone());
+
+                let pad_inst_id = alloc_node();
+                let pad_inst_val = match pad.source {
+                    KitPadSourceVal::Device(d) => *d,
+                    KitPadSourceVal::Sample(zone) => {
+                        let param_values = zones_spec
+                            .params
+                            .iter()
+                            .map(|p| (p.index, p.default_value))
+                            .collect();
+                        DeviceVal {
+                            short_name: "zones".to_owned(),
+                            spec: zones_spec.clone(),
+                            param_values,
+                            voice_mode: Some(VoiceMode::Poly),
+                            patch: None,
+                            asset_path: None,
+                            plugin_bundle_id: None,
+                            extra: Some(Box::new(muz_types::DeviceExtraSpec {
+                                zones: vec![*zone],
+                                ..muz_types::DeviceExtraSpec::default()
+                            })),
+                            sidechain: None,
+                            kit_pads: None,
+                        }
+                    }
+                };
+                track_inst_aliases
+                    .insert(format!("{pad_key}.{}", pad_inst_val.short_name), pad_inst_id);
+                let pad_vm = pad_inst_val.voice_mode.clone().unwrap_or(VoiceMode::Poly);
+                let (mut pad_inst_dev, pad_sc) =
+                    pad_inst_val.into_instance(pad_inst_id, format!("{pad_key}.instrument"));
+                pad_inst_dev.voice_mode = pad_vm;
+                if let Some((src, db)) = pad_sc {
+                    pending_sidechains.push((pad_inst_id, src, db, mk.clone(), tr.device.span));
                 }
-                devices.push(fx_dev);
+                devices.push(pad_inst_dev);
+
+                let mut pad_prev = pad_inst_id;
+                let mut pad_insert_nodes = Vec::new();
+                for fx_val in pad.fx {
+                    let fx_id = alloc_node();
+                    let fx_path = format!("{pad_key}.{}", fx_val.short_name);
+                    let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
+                    if let Some((src, db)) = sc {
+                        pending_sidechains.push((fx_id, src, db, mk.clone(), tr.device.span));
+                    }
+                    devices.push(fx_dev);
+                    edges.push(AudioEdge {
+                        from: pad_prev,
+                        to: fx_id,
+                        gain_db: 0.0,
+                        is_sidechain: false,
+                    });
+                    pad_insert_nodes.push(fx_id);
+                    pad_prev = fx_id;
+                }
+
+                let pad_pre_fader = pad_prev;
+                let pad_out_id = alloc_node();
+                devices.push(DeviceInstanceSpec {
+                    node_id: pad_out_id,
+                    path: format!("{pad_key}.out"),
+                    spec: bus_spec.clone(),
+                    param_values: vec![(ParamIdx(0), pad.gain_db), (ParamIdx(1), pad.pan)],
+                    voice_mode: VoiceMode::Poly,
+                    patch: None,
+                    asset_path: None,
+                    plugin_bundle_id: None,
+                    extra: None,
+                });
                 edges.push(AudioEdge {
-                    from: prev_node,
-                    to: fx_id,
+                    from: pad_pre_fader,
+                    to: pad_out_id,
                     gain_db: 0.0,
                     is_sidechain: false,
                 });
-                insert_nodes.push(fx_id);
-                prev_node = fx_id;
+                pad_insert_nodes.push(pad_out_id);
+
+                // Sum pad output into `{track}.kit_sum`
+                edges.push(AudioEdge {
+                    from: pad_out_id,
+                    to: kit_sum_id,
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                });
+
+                // Wire post-fader (or pre-fader) per-pad sends
+                for sr in &pad.sends {
+                    if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
+                        let from_node = if sr.pre_fader {
+                            pad_pre_fader
+                        } else {
+                            pad_out_id
+                        };
+                        if automated_sends.contains(&(pad_key.clone(), sr.bus_id.clone())) {
+                            let send_nid = alloc_node();
+                            devices.push(DeviceInstanceSpec {
+                                node_id: send_nid,
+                                path: format!("{pad_key}.send.{}", sr.bus_id),
+                                spec: gain_spec.clone(),
+                                param_values: vec![(ParamIdx(0), sr.gain_db), (ParamIdx(1), 0.0)],
+                                voice_mode: VoiceMode::Poly,
+                                patch: None,
+                                asset_path: None,
+                                plugin_bundle_id: None,
+                                extra: None,
+                            });
+                            edges.push(AudioEdge {
+                                from: from_node,
+                                to: send_nid,
+                                gain_db: 0.0,
+                                is_sidechain: false,
+                            });
+                            edges.push(AudioEdge {
+                                from: send_nid,
+                                to: aux_node,
+                                gain_db: 0.0,
+                                is_sidechain: false,
+                            });
+                        } else {
+                            edges.push(AudioEdge {
+                                from: from_node,
+                                to: aux_node,
+                                gain_db: sr.gain_db,
+                                is_sidechain: false,
+                            });
+                        }
+                    }
+                }
+
+                track_out_nodes.insert(pad_key.clone(), pad_out_id);
+                tracks.push(TrackBinding {
+                    track_id: pad_key.clone(),
+                    part_id: part_id.as_ref().map(|_| pad_key.clone()),
+                    instrument_node: Some(pad_inst_id),
+                    insert_nodes: pad_insert_nodes,
+                    output_bus: tr.output_bus.name.clone(),
+                    send_gain_db: pad.gain_db,
+                    pan: pad.pan,
+                    mute: false,
+                    solo: false,
+                    extra_sends: pad.sends,
+                });
             }
+
+            (kit_sum_id, vec![kit_sum_id], None, None)
+        } else {
+            let inst_id = alloc_node();
+            let inst_path = format!("{}.instrument", tr.name.name);
+            track_inst_aliases.insert(format!("{}.{}", tr.name.name, inst_val.short_name), inst_id);
+            if let Some(vm) = &inst_val.voice_mode {
+                voice_mode = vm.clone();
+            }
+            let (mut inst_dev, sc) = inst_val.into_instance(inst_id, inst_path);
+            inst_dev.voice_mode = voice_mode;
+            if let Some((src, db)) = sc {
+                pending_sidechains.push((inst_id, src, db, mk.clone(), tr.device.span));
+            }
+            devices.push(inst_dev);
+            (inst_id, Vec::new(), Some(inst_id), part_id)
+        };
+
+        for (fx_val, ins_span) in tr_inserts {
+            let fx_id = alloc_node();
+            let fx_path = format!("{}.{}", tr.name.name, fx_val.short_name);
+            let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
+            if let Some((src, db)) = sc {
+                pending_sidechains.push((fx_id, src, db, mk.clone(), ins_span));
+            }
+            devices.push(fx_dev);
+            edges.push(AudioEdge {
+                from: prev_node,
+                to: fx_id,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
+            insert_nodes.push(fx_id);
+            prev_node = fx_id;
         }
 
         let send_gain_db = tr.gain_db.map_or(0.0, |(db, _)| db);
@@ -2373,8 +2735,8 @@ fn build_session_topology(
 
         tracks.push(TrackBinding {
             track_id: tr.name.name.clone(),
-            part_id,
-            instrument_node: Some(inst_id),
+            part_id: track_part_id,
+            instrument_node: track_inst_node,
             insert_nodes,
             output_bus: tr.output_bus.name.clone(),
             send_gain_db,
@@ -2387,15 +2749,13 @@ fn build_session_topology(
 
     // Lower explicit buses (post-insert fader + single gain_db application + bus sends)
     let mut explicit_buses: BTreeSet<String> = BTreeSet::new();
-    for ((mk, b), extra_bus_sends) in bus_decls.iter().zip(bus_sends_eval) {
+    for (((mk, b), fx_vals_all), extra_bus_sends) in bus_decls
+        .iter()
+        .zip(bus_inserts_eval)
+        .zip(bus_sends_eval)
+    {
         explicit_buses.insert(b.name.name.clone());
         let bus_in_nid = bus_nodes[&b.name.name];
-        let mut fx_vals_all = Vec::new();
-        for ins_expr in &b.inserts {
-            for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
-                fx_vals_all.push((fx_val, ins_expr.span));
-            }
-        }
 
         let gain_db = b.gain_db.map_or(0.0, |(db, _)| db);
         let pan = b
@@ -2601,8 +2961,16 @@ fn build_session_topology(
             continue;
         }
         let is_send_shorthand = full_path.len() == 3 && full_path[1] == "send";
+        let is_pad_send_shorthand = full_path.len() == 4
+            && full_path[2] == "send"
+            && pad_keys.contains(&format!("{}.{}", full_path[0], full_path[1]));
         let (param_name, node_prefix) = if is_send_shorthand {
             ("gain_db", format!("{}.send.{}", full_path[0], full_path[2]))
+        } else if is_pad_send_shorthand {
+            (
+                "gain_db",
+                format!("{}.{}.send.{}", full_path[0], full_path[1], full_path[3]),
+            )
         } else {
             (
                 *full_path.last().unwrap(),
@@ -2616,6 +2984,13 @@ fn build_session_topology(
             devices
                 .iter()
                 .find(|d| d.path == format!("{}.out", full_path[0]))
+        } else if full_path.len() == 3
+            && pad_keys.contains(&node_prefix)
+            && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
+        {
+            devices
+                .iter()
+                .find(|d| d.path == format!("{node_prefix}.out"))
         } else {
             None
         };
@@ -2638,7 +3013,7 @@ fn build_session_topology(
                     None
                 }
             })
-            // `<track>.<inst_param>` or `<track>.inst.<param>` -> `<track>.instrument`
+            // `<track>.<inst_param>` or `<track>.inst.<param>` or `<track>.<pad>.<inst_param>` -> instrument
             .or_else(|| {
                 if full_path.len() == 2
                     || (full_path.len() == 3 && matches!(full_path[1], "inst" | "instrument"))
@@ -2647,6 +3022,10 @@ fn build_session_topology(
                         d.path == format!("{}.inst", full_path[0])
                             || d.path == format!("{}.instrument", full_path[0])
                     })
+                } else if full_path.len() == 3 && pad_keys.contains(&node_prefix) {
+                    devices
+                        .iter()
+                        .find(|d| d.path == format!("{node_prefix}.instrument"))
                 } else {
                     None
                 }
@@ -2718,18 +3097,26 @@ fn build_session_topology(
         };
         let (target_node, param) = (dev.node_id, pidx);
 
+        let is_beat_synced_time_param = (dev.spec.type_id == "fx.delay" && pidx == ParamIdx(0))
+            || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
+        let bpm_for_sync = eval.current_bpm();
+
         match &auto.body {
             AutomateBody::Ramp { from, to, smooth } => {
-                let from_value = eval
-                    .eval_in_module(mk, from, &BTreeMap::new())
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32;
-                let to_value = eval
-                    .eval_in_module(mk, to, &BTreeMap::new())
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0) as f32;
+                let eval_endpoint = |expr: &Expr, default_val: f32, eval: &mut Evaluator| -> f32 {
+                    match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
+                        Ok(Value::Num {
+                            value,
+                            dim: DimHint::Ticks,
+                        }) if is_beat_synced_time_param => {
+                            ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32
+                        }
+                        Ok(v) => v.as_f64().unwrap_or(default_val as f64) as f32,
+                        Err(_) => default_val,
+                    }
+                };
+                let from_value = eval_endpoint(from, 0.0, eval);
+                let to_value = eval_endpoint(to, 1.0, eval);
                 for sec in matching_sections(&spine, auto.section.as_ref()) {
                     let bt = sec.meter.bar_ticks();
                     let span = match &auto.bars {
@@ -2797,6 +3184,127 @@ fn build_session_topology(
         }
     }
 
+    // Lower `mute [targets...] during <window>` blackout declarations by splicing a
+    // dedicated unity `fx.gain` mute stage (`{target}.mute`) right before each target's
+    // output node (composing orthogonally with any existing `automate target.gain_db`).
+    if !mute_decls.is_empty() {
+        let mut windows_by_target: BTreeMap<String, Vec<MuteWindow>> = BTreeMap::new();
+        for (mk, md) in mute_decls {
+            let win_val = match eval.eval_in_module(mk, &md.window, &BTreeMap::new()) {
+                Ok(v) => v,
+                Err(msg) => {
+                    diagnostics.push(Diagnostic {
+                        code: "E0308".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: mk.clone(),
+                        span: md.window.span,
+                        message: format!("error evaluating `mute` window: {msg}"),
+                    });
+                    continue;
+                }
+            };
+            let parsed_windows = match parse_mute_windows(&win_val) {
+                Ok(ws) => ws,
+                Err(msg) => {
+                    diagnostics.push(Diagnostic {
+                        code: "E0308".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: mk.clone(),
+                        span: md.window.span,
+                        message: msg,
+                    });
+                    continue;
+                }
+            };
+            for target_segs in &md.targets {
+                let target_name: String = target_segs
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if !track_out_nodes.contains_key(&target_name)
+                    && !bus_out_nodes.contains_key(&target_name)
+                {
+                    let available_tracks: Vec<&str> =
+                        track_out_nodes.keys().map(String::as_str).collect();
+                    let available_buses: Vec<&str> =
+                        bus_out_nodes.keys().map(String::as_str).collect();
+                    diagnostics.push(Diagnostic {
+                        code: "E0308".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: mk.clone(),
+                        span: md.span,
+                        message: format!(
+                            "unresolved `mute` target `{target_name}` (no declared track or bus with that name); available tracks: [{}]; available buses: [{}]",
+                            available_tracks.join(", "),
+                            available_buses.join(", ")
+                        ),
+                    });
+                    continue;
+                }
+                windows_by_target
+                    .entry(target_name)
+                    .or_default()
+                    .extend(parsed_windows.iter().copied());
+            }
+        }
+
+        for (target_name, raw_windows) in windows_by_target {
+            let merged = merge_mute_windows(raw_windows);
+            if merged.is_empty() {
+                continue;
+            }
+            let Some(&out_nid) = track_out_nodes
+                .get(&target_name)
+                .or_else(|| bus_out_nodes.get(&target_name))
+            else {
+                continue;
+            };
+            let mute_nid = alloc_node();
+            devices.push(DeviceInstanceSpec {
+                node_id: mute_nid,
+                path: format!("{target_name}.mute"),
+                spec: gain_spec.clone(),
+                param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)],
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+            });
+            // Splice `{target}.mute` directly upstream of `out_nid`: all non-sidechain
+            // inputs feeding `out_nid` now enter `mute_nid`, which feeds `out_nid` at unity.
+            for edge in &mut edges {
+                if !edge.is_sidechain && edge.to == out_nid {
+                    edge.to = mute_nid;
+                }
+            }
+            edges.push(AudioEdge {
+                from: mute_nid,
+                to: out_nid,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
+
+            let waypoints = build_mute_waypoints(&merged);
+            if let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) {
+                automations.push(AutomationSegment {
+                    target_node: mute_nid,
+                    node_path: format!("{target_name}.mute.gain_db"),
+                    param: ParamIdx(0),
+                    span: TickSpan {
+                        start: first.0,
+                        end: last.0,
+                    },
+                    from_value: first.1,
+                    to_value: last.1,
+                    smooth: false,
+                    waypoints,
+                });
+            }
+        }
+    }
+
     SessionTopology {
         piece_name,
         spine,
@@ -2809,6 +3317,275 @@ fn build_session_topology(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MuteWindow {
+    start_ticks: i64,
+    end_ticks: i64,
+    ramp_ticks: i64,
+    floor_db: f32,
+}
+
+fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
+    let default_ramp = (0.08 * CANONICAL_PPQ as f64).round() as i64;
+    let default_floor = -76.0_f32;
+    match val {
+        Value::Record(r) => {
+            let start = r
+                .get("start")
+                .and_then(Value::as_ticks)
+                .ok_or_else(|| "`mute` window record is missing `start`".to_owned())?;
+            let end = r
+                .get("end")
+                .and_then(Value::as_ticks)
+                .ok_or_else(|| "`mute` window record is missing `end`".to_owned())?;
+            let ramp = r
+                .get("ramp")
+                .and_then(Value::as_ticks)
+                .unwrap_or(default_ramp)
+                .max(0);
+            let floor_db = r
+                .get("floor_db")
+                .or_else(|| r.get("floor"))
+                .and_then(Value::as_f64)
+                .unwrap_or(default_floor as f64) as f32;
+            Ok(MuteWindow {
+                start_ticks: start.max(0),
+                end_ticks: end.max(start.max(0)),
+                ramp_ticks: ramp,
+                floor_db,
+            })
+        }
+        Value::List(xs) if xs.len() == 2 => {
+            let start = xs[0]
+                .as_ticks()
+                .ok_or_else(|| "`mute` window tuple start must be a beat position".to_owned())?;
+            let end = xs[1]
+                .as_ticks()
+                .ok_or_else(|| "`mute` window tuple end must be a beat position".to_owned())?;
+            Ok(MuteWindow {
+                start_ticks: start.max(0),
+                end_ticks: end.max(start.max(0)),
+                ramp_ticks: default_ramp,
+                floor_db: default_floor,
+            })
+        }
+        other => Err(format!(
+            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows (got `{other:?}`)"
+        )),
+    }
+}
+
+fn parse_mute_windows(val: &Value) -> Result<Vec<MuteWindow>, String> {
+    match val {
+        Value::Record(_) => Ok(vec![parse_one_mute_window(val)?]),
+        Value::List(xs) => {
+            if xs.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Disambiguate `(start, end)` pair of numbers vs list of window records/pairs.
+            if xs.len() == 2 && matches!(xs[0], Value::Num { .. }) && matches!(xs[1], Value::Num { .. })
+            {
+                return Ok(vec![parse_one_mute_window(val)?]);
+            }
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(parse_one_mute_window(x)?);
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows (got `{other:?}`)"
+        )),
+    }
+}
+
+fn merge_mute_windows(mut windows: Vec<MuteWindow>) -> Vec<MuteWindow> {
+    windows.retain(|w| w.end_ticks > w.start_ticks);
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    windows.sort_by_key(|w| (w.start_ticks, w.end_ticks));
+    let mut merged: Vec<MuteWindow> = Vec::with_capacity(windows.len());
+    for w in windows {
+        if let Some(last) = merged.last_mut()
+            && w.start_ticks <= last.end_ticks
+        {
+            last.end_ticks = last.end_ticks.max(w.end_ticks);
+            last.floor_db = last.floor_db.min(w.floor_db);
+            last.ramp_ticks = last.ramp_ticks.min(w.ramp_ticks);
+        } else {
+            merged.push(w);
+        }
+    }
+    merged
+}
+
+fn build_mute_waypoints(windows: &[MuteWindow]) -> Vec<(ScoreTick, f32, bool)> {
+    let mut pts: Vec<(ScoreTick, f32, bool)> = Vec::new();
+    if let Some(first) = windows.first()
+        && first.start_ticks > 0
+    {
+        pts.push((ScoreTick::ZERO, 0.0, true));
+    }
+    for w in windows {
+        let dur = (w.end_ticks - w.start_ticks).max(0);
+        if dur == 0 {
+            continue;
+        }
+        let r = w.ramp_ticks.min(dur / 2);
+        if r > 0 {
+            pts.push((ScoreTick(w.start_ticks), 0.0, true));
+            pts.push((ScoreTick(w.start_ticks + r), w.floor_db, true));
+            if w.end_ticks - r > w.start_ticks + r {
+                pts.push((ScoreTick(w.end_ticks - r), w.floor_db, true));
+            }
+            pts.push((ScoreTick(w.end_ticks), 0.0, true));
+        } else {
+            pts.push((ScoreTick(w.start_ticks), w.floor_db, false));
+            pts.push((ScoreTick(w.end_ticks), 0.0, false));
+        }
+    }
+    pts
+}
+
+/// Splits a kit track's compiled `PartScore` deterministically by pad `midi_note` and
+/// applies cross-pad `choke_group` truncation at compile time: whenever note B in the same
+/// `choke_group` starts at tick `t_b > t_a` while note A is still sounding, A's duration is
+/// clamped to `t_b - t_a`.
+fn split_kit_part_by_pads(
+    track_name: &str,
+    source_part: &PartScore,
+    source_perf: Option<&PartPerformanceData>,
+    pads: &[KitPadVal],
+    parts: &mut BTreeMap<String, PartScore>,
+    part_performance: &mut BTreeMap<String, PartPerformanceData>,
+    part_voice_modes: &mut BTreeMap<String, VoiceMode>,
+) {
+    struct PadNoteItem {
+        pad_idx: usize,
+        choke_group: Option<u8>,
+        voicing_id: DefId,
+        at: ScoreTick,
+        dur: ScoreTick,
+        gate: f32,
+        strum: Option<(StrumDirection, Seconds)>,
+        tone: ToneAtom,
+    }
+
+    let mut midi_to_pads: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (idx, pad) in pads.iter().enumerate() {
+        midi_to_pads.entry(pad.midi_note).or_default().push(idx);
+    }
+
+    let mut items: Vec<PadNoteItem> = Vec::new();
+    for ev in &source_part.events {
+        let ScoreEvent::Voicing {
+            voicing_id,
+            at,
+            dur,
+            tones,
+            strum,
+            gate,
+        } = ev;
+        for tone in tones {
+            let midi = match tone.pitch {
+                PitchSpec::Midi(m) => m.round().clamp(0.0, 127.0) as u8,
+                PitchSpec::ChordDegree { .. } => continue,
+            };
+            if let Some(pad_indices) = midi_to_pads.get(&midi) {
+                for &pad_idx in pad_indices {
+                    items.push(PadNoteItem {
+                        pad_idx,
+                        choke_group: pads[pad_idx].choke_group,
+                        voicing_id: *voicing_id,
+                        at: *at,
+                        dur: *dur,
+                        gate: *gate,
+                        strum: *strum,
+                        tone: tone.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Collect sorted unique onset ticks per choke group for deterministic cross-pad truncation.
+    let mut choke_onsets: BTreeMap<u8, Vec<ScoreTick>> = BTreeMap::new();
+    for it in &items {
+        if let Some(cg) = it.choke_group {
+            choke_onsets.entry(cg).or_default().push(it.at);
+        }
+    }
+    for onsets in choke_onsets.values_mut() {
+        onsets.sort();
+        onsets.dedup();
+    }
+
+    for it in &mut items {
+        if let Some(cg) = it.choke_group
+            && let Some(onsets) = choke_onsets.get(&cg)
+        {
+            let next_pos = onsets.partition_point(|&t| t <= it.at);
+            if let Some(&t_b) = onsets.get(next_pos)
+                && it.at.0 + it.dur.0 > t_b.0
+            {
+                it.dur = ScoreTick((t_b.0 - it.at.0).max(1));
+                if it.gate > 1.0 {
+                    it.gate = 1.0;
+                }
+            }
+        }
+    }
+
+    let mut per_pad_events: Vec<Vec<ScoreEvent>> = vec![Vec::new(); pads.len()];
+    let mut per_pad_def_ids: Vec<BTreeSet<DefId>> = vec![BTreeSet::new(); pads.len()];
+    for it in items {
+        per_pad_def_ids[it.pad_idx].insert(it.tone.id);
+        per_pad_events[it.pad_idx].push(ScoreEvent::Voicing {
+            voicing_id: it.voicing_id,
+            at: it.at,
+            dur: it.dur,
+            tones: vec![it.tone],
+            strum: it.strum,
+            gate: it.gate,
+        });
+    }
+
+    for (idx, pad) in pads.iter().enumerate() {
+        let pad_part_id = format!("{track_name}.{}", pad.name);
+        let mut evs = std::mem::take(&mut per_pad_events[idx]);
+        evs.sort_by_key(|ev| match ev {
+            ScoreEvent::Voicing { at, .. } => *at,
+        });
+        parts.insert(
+            pad_part_id.clone(),
+            PartScore {
+                part_id: pad_part_id.clone(),
+                events: evs,
+                syllables: Vec::new(),
+            },
+        );
+        if let Some(perf) = source_perf {
+            let def_ids = &per_pad_def_ids[idx];
+            let tone_meta = perf
+                .tone_meta
+                .iter()
+                .filter(|(k, _)| def_ids.contains(k))
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
+            part_performance.insert(
+                pad_part_id.clone(),
+                PartPerformanceData {
+                    modifiers: perf.modifiers.clone(),
+                    tone_meta,
+                    gestures: perf.gestures.clone(),
+                },
+            );
+        }
+        part_voice_modes.insert(pad_part_id, VoiceMode::Poly);
+    }
+}
+
 fn eval_device_value(
     mod_key: &str,
     expr: &Expr,
@@ -2817,25 +3594,7 @@ fn eval_device_value(
 ) -> DeviceVal {
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(Value::Device(d)) => *d,
-        Ok(Value::PatchRef { name, compiled }) => {
-            let param_values = compiled
-                .device_spec
-                .params
-                .iter()
-                .map(|p| (p.index, p.default_value))
-                .collect();
-            DeviceVal {
-                short_name: name,
-                spec: compiled.device_spec,
-                param_values,
-                voice_mode: None,
-                patch: Some(compiled.program),
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-                sidechain: None,
-            }
-        }
+        Ok(Value::PatchRef { name, compiled }) => DeviceVal::from_compiled_patch(name, *compiled),
         Err(msg) => {
             diagnostics.push(Diagnostic {
                 code: "E0302".to_owned(),
@@ -2860,6 +3619,7 @@ fn eval_device_value(
                 plugin_bundle_id: None,
                 extra: None,
                 sidechain: None,
+                kit_pads: None,
             }
         }
         _ => {
@@ -2879,6 +3639,7 @@ fn eval_device_value(
                 plugin_bundle_id: None,
                 extra: None,
                 sidechain: None,
+                kit_pads: None,
             }
         }
     }
@@ -2910,23 +3671,7 @@ fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) {
     match val {
         Value::Device(d) => out.push(*d),
         Value::PatchRef { name, compiled } => {
-            let param_values = compiled
-                .device_spec
-                .params
-                .iter()
-                .map(|p| (p.index, p.default_value))
-                .collect();
-            out.push(DeviceVal {
-                short_name: name,
-                spec: compiled.device_spec,
-                param_values,
-                voice_mode: None,
-                patch: Some(compiled.program),
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-                sidechain: None,
-            });
+            out.push(DeviceVal::from_compiled_patch(name, *compiled));
         }
         Value::List(xs) => {
             for x in xs {
