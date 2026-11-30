@@ -343,6 +343,12 @@ pub enum BgCompletion {
         offset_secs: f64,
         result: Result<Vec<BounceClip>, String>,
     },
+    PieceCompiled {
+        seq: u64,
+        path: PathBuf,
+        switching_piece: bool,
+        result: Result<(Box<CompiledWorkspace>, Option<PathBuf>, String), String>,
+    },
 }
 
 /// Active background job tracker (progress + cancel handle).
@@ -588,6 +594,17 @@ pub struct StripInfo {
     pub params: Vec<StripParamReadout>,
 }
 
+/// Stratified percussion voice band for crisp drum lane hit rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DrumBand {
+    /// Bottom row: Kick / Sub / Bass drum.
+    Low,
+    /// Center row: Snare / Clap / Rim / Toms / Mid perc.
+    Mid,
+    /// Top row: Hats / Ride / Crash / Cymbals / Shaker / High perc.
+    High,
+}
+
 /// Simplified note/clip block for rendering the arrangement timeline lanes.
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineClip {
@@ -595,39 +612,199 @@ pub struct TimelineClip {
     pub start: ScoreTick,
     pub dur: ScoreTick,
     pub pitch_norm: f32,
+    pub midi: f32,
     pub velocity: f32,
+    pub drum_band: Option<DrumBand>,
 }
 
-/// Horizontal zoom/pan camera for the arrangement timeline.
+/// Single source of truth for timeline coordinate transforms shared by Song Map,
+/// Harmony / Chord Grid, Bar Ruler, Lane Clips, Loop Region, Selection Overlay,
+/// and Playhead (zero drift or jump across zoom transitions).
+#[derive(Clone, Copy, Debug)]
+pub struct TimelineGeometry {
+    pub origin_x: f32,
+    pub width: f32,
+    pub total_beats: f64,
+    pub scroll_beat: f64,
+    pub px_per_beat: f64,
+}
+
+impl TimelineGeometry {
+    #[inline]
+    pub fn fit_px_per_beat(self) -> f64 {
+        (self.width.max(1.0) as f64) / self.total_beats.max(1.0)
+    }
+
+    #[inline]
+    pub fn max_px_per_beat(self) -> f64 {
+        (self.fit_px_per_beat() * 32.0).max(160.0)
+    }
+
+    #[inline]
+    pub fn visible_beats(self) -> f64 {
+        (self.width.max(1.0) as f64) / self.px_per_beat.max(1e-6)
+    }
+
+    #[inline]
+    pub fn max_scroll_beat(self) -> f64 {
+        (self.total_beats - self.visible_beats()).max(0.0)
+    }
+
+    #[inline]
+    pub fn is_fit(self) -> bool {
+        self.px_per_beat <= self.fit_px_per_beat() * 1.005
+    }
+
+    #[inline]
+    pub fn zoom_ratio(self) -> f32 {
+        (self.px_per_beat / self.fit_px_per_beat().max(1e-6)).max(1.0) as f32
+    }
+
+    /// Convert a musical beat to local X relative to the timeline's left edge (`0..width`).
+    #[inline]
+    pub fn beat_to_x(self, beat: f64) -> f32 {
+        ((beat - self.scroll_beat) * self.px_per_beat) as f32
+    }
+
+    /// Convert a `ScoreTick` to local X relative to the timeline's left edge (`0..width`).
+    #[inline]
+    pub fn tick_to_x(self, tick: ScoreTick) -> f32 {
+        self.beat_to_x(tick.0 as f64 / CANONICAL_PPQ as f64)
+    }
+
+    /// Convert local X (`0..width`) to a clamped musical beat.
+    #[inline]
+    pub fn x_to_beat(self, local_x: f32) -> f64 {
+        (self.scroll_beat + (local_x as f64) / self.px_per_beat.max(1e-6))
+            .clamp(0.0, self.total_beats)
+    }
+
+    /// Convert local X (`0..width`) to a clamped `ScoreTick`.
+    #[inline]
+    pub fn x_to_tick(self, local_x: f32) -> ScoreTick {
+        ScoreTick((self.x_to_beat(local_x) * CANONICAL_PPQ as f64).round() as i64)
+    }
+}
+
+/// Horizontal beat-space zoom/pan camera for the arrangement timeline.
 #[derive(Clone, Copy, Debug)]
 pub struct ArrangementCamera {
+    /// Effective zoom ratio relative to full-song Fit (`1.0` = Fit).
     pub zoom: f32,
-    pub scroll_norm: f32,
+    /// Explicit horizontal scale in pixels per beat (`None` = Fit entire song).
+    pub px_per_beat: Option<f64>,
+    /// Leftmost visible musical beat.
+    pub scroll_beat: f64,
 }
 
 impl Default for ArrangementCamera {
     fn default() -> Self {
         Self {
             zoom: 1.0,
-            scroll_norm: 0.0,
+            px_per_beat: None,
+            scroll_beat: 0.0,
         }
     }
 }
 
 impl ArrangementCamera {
+    pub fn geometry(self, total_beats: f64, origin_x: f32, width: f32) -> TimelineGeometry {
+        let total = total_beats.max(1.0);
+        let w = width.max(1.0);
+        let fit_ppb = (w as f64) / total;
+        let max_ppb = (fit_ppb * 32.0).max(160.0);
+        let ppb = match self.px_per_beat {
+            Some(p) if p > fit_ppb * 1.005 => p.clamp(fit_ppb, max_ppb),
+            _ => fit_ppb,
+        };
+        let max_scroll = (total - (w as f64) / ppb).max(0.0);
+        let scroll = if ppb <= fit_ppb * 1.005 {
+            0.0
+        } else {
+            self.scroll_beat.clamp(0.0, max_scroll)
+        };
+        TimelineGeometry {
+            origin_x,
+            width: w,
+            total_beats: total,
+            scroll_beat: scroll,
+            px_per_beat: ppb,
+        }
+    }
+
+    /// Pixel-locked cursor-anchored zoom: the exact musical beat under `cursor_x`
+    /// remains at the exact same pixel X after zoom (unless clamped at song boundaries).
+    pub fn zoom_anchored_at_x(
+        &mut self,
+        factor: f32,
+        cursor_x: f32,
+        origin_x: f32,
+        width: f32,
+        total_beats: f64,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let geom = self.geometry(total_beats, origin_x, width);
+        let fit_ppb = geom.fit_px_per_beat();
+        let max_ppb = geom.max_px_per_beat();
+        let local_x = (cursor_x - origin_x).clamp(0.0, geom.width) as f64;
+        let anchor_beat = geom.scroll_beat + local_x / geom.px_per_beat;
+        let new_ppb = (geom.px_per_beat * factor as f64).clamp(fit_ppb, max_ppb);
+        if new_ppb <= fit_ppb * 1.005 {
+            self.px_per_beat = None;
+            self.scroll_beat = 0.0;
+            self.zoom = 1.0;
+        } else {
+            let max_scroll = (geom.total_beats - (geom.width as f64) / new_ppb).max(0.0);
+            self.px_per_beat = Some(new_ppb);
+            self.scroll_beat = (anchor_beat - local_x / new_ppb).clamp(0.0, max_scroll);
+            self.zoom = (new_ppb / fit_ppb).max(1.0) as f32;
+        }
+    }
+
+    /// Beat-anchored zoom: keeps `anchor_beat` at its exact current pixel X in the viewport.
+    pub fn zoom_anchored_at_beat(
+        &mut self,
+        factor: f32,
+        anchor_beat: f64,
+        width: f32,
+        total_beats: f64,
+    ) {
+        let geom = self.geometry(total_beats, 0.0, width);
+        let anchor_x = geom.beat_to_x(anchor_beat).clamp(0.0, geom.width);
+        self.zoom_anchored_at_x(factor, anchor_x, 0.0, width, total_beats);
+    }
+
+    pub fn pan_by_px(&mut self, delta_px: f32, width: f32, total_beats: f64) -> bool {
+        let geom = self.geometry(total_beats, 0.0, width);
+        if geom.is_fit() {
+            return false;
+        }
+        let prev = self.scroll_beat;
+        let delta_beats = (delta_px as f64) / geom.px_per_beat.max(1e-6);
+        self.scroll_beat = (geom.scroll_beat + delta_beats).clamp(0.0, geom.max_scroll_beat());
+        (self.scroll_beat - prev).abs() > 1e-6
+    }
+
+    pub fn set_scroll_beat(&mut self, beat: f64, width: f32, total_beats: f64) -> bool {
+        let geom = self.geometry(total_beats, 0.0, width);
+        if geom.is_fit() {
+            return false;
+        }
+        let prev = self.scroll_beat;
+        self.scroll_beat = beat.clamp(0.0, geom.max_scroll_beat());
+        (self.scroll_beat - prev).abs() > 1e-6
+    }
+
     pub fn tick_to_x(self, tick: ScoreTick, total_ticks: f32, timeline_w: f32) -> f32 {
-        let norm = tick.0 as f32 / total_ticks.max(1.0);
-        (norm - self.scroll_norm) * self.zoom * timeline_w
+        let total_beats = (total_ticks.max(1.0) as f64) / CANONICAL_PPQ as f64;
+        self.geometry(total_beats, 0.0, timeline_w).tick_to_x(tick)
     }
 
     pub fn x_to_tick(self, x: f32, total_ticks: f32, timeline_w: f32) -> ScoreTick {
-        let norm = (self.scroll_norm + (x / (self.zoom * timeline_w.max(1.0)))).clamp(0.0, 1.0);
-        ScoreTick((norm * total_ticks.max(1.0)).round() as i64)
-    }
-
-    pub fn clamp_scroll(&mut self) {
-        let max_scroll = (1.0 - 1.0 / self.zoom.max(1.0)).max(0.0);
-        self.scroll_norm = self.scroll_norm.clamp(0.0, max_scroll);
+        let total_beats = (total_ticks.max(1.0) as f64) / CANONICAL_PPQ as f64;
+        self.geometry(total_beats, 0.0, timeline_w).x_to_tick(x)
     }
 }
 
@@ -658,8 +835,12 @@ pub struct DeskState {
     pub playing: bool,
     pub looping: bool,
     pub loop_span: Option<TickSpan>,
+    pub follow_playhead: bool,
+    pub follow_paused_by_scroll: bool,
     pub selection: Selection,
     pub camera: ArrangementCamera,
+    /// Vertical lane height zoom level (`0` = Compact 34px, `1` = Medium 52px, `2` = Tall 80px).
+    pub lane_zoom_level: u8,
     pub abx: AbxState,
 
     // Clean mutually exclusive shell state
@@ -691,6 +872,7 @@ pub struct DeskState {
     // Track / Inspector selection
     pub selected_track: usize,
     pub selected_flow_node: Option<NodeId>,
+    pub hovered_flow_node: Option<NodeId>,
     pub inspector_expanded_all: BTreeSet<NodeId>,
 
     // Truthful Sketch state + draft preservation
@@ -727,9 +909,10 @@ pub struct DeskState {
     pub confirm_unauditioned_req: Option<usize>,
     pub auditioned_requests: BTreeSet<String>,
 
-    // Strips, clips, per-node CPU, Freeze, Render & Play
+    // Strips, clips, drum flags, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
     pub timeline_clips: Vec<TimelineClip>,
+    pub drum_tracks: Vec<bool>,
     pub node_cpu_pct: BTreeMap<NodeId, f32>,
     pub measured_cpu_pct: BTreeMap<NodeId, f32>,
     pub freeze_states: BTreeMap<String, FreezeStatus>,
@@ -737,6 +920,8 @@ pub struct DeskState {
     pub render_play_revision: Option<u64>,
     pub bg_jobs: BgJobChannel,
     pub active_bg_job: Option<BgJobProgress>,
+    pub pending_compile_seq: u64,
+    pub loading_piece_label: Option<String>,
 
     // Library & live engine
     pub library: LibraryState,
@@ -821,7 +1006,8 @@ impl DeskState {
         let initial_frame = (initial_secs * DEFAULT_SAMPLE_RATE as f64).round().max(0.0) as u64;
 
         let strips = build_strips_from_topology(&topo);
-        let timeline_clips = build_timeline_clips(&ws, &topo);
+        let drum_tracks = detect_drum_tracks(&ws, &topo);
+        let timeline_clips = build_timeline_clips(&ws, &topo, &drum_tracks);
 
         let selected_track = topo
             .tracks
@@ -920,11 +1106,14 @@ impl DeskState {
             playing: false,
             looping: false,
             loop_span: None,
+            follow_playhead: true,
+            follow_paused_by_scroll: false,
             selection: Selection {
                 tracks: vec![selected_track],
                 bars: None,
             },
             camera: ArrangementCamera::default(),
+            lane_zoom_level: 1,
             abx: AbxState::default(),
             stage: Stage::Timeline,
             dock: None,
@@ -948,6 +1137,7 @@ impl DeskState {
             bus_collapse_memory: BTreeMap::new(),
             selected_track,
             selected_flow_node: None,
+            hovered_flow_node: None,
             inspector_expanded_all: BTreeSet::new(),
             sketch_baseline_notes: sketch_build.roll.notes.clone(),
             sketch: sketch_build.roll,
@@ -979,6 +1169,7 @@ impl DeskState {
             auditioned_requests: BTreeSet::new(),
             strips,
             timeline_clips,
+            drum_tracks,
             node_cpu_pct: BTreeMap::new(),
             measured_cpu_pct: BTreeMap::new(),
             freeze_states,
@@ -986,6 +1177,8 @@ impl DeskState {
             render_play_revision: None,
             bg_jobs: BgJobChannel::default(),
             active_bg_job: None,
+            pending_compile_seq: 0,
+            loading_piece_label: None,
             library,
             auto_follow: true,
             pending_workspace: None,
@@ -1138,31 +1331,206 @@ impl DeskState {
         }
     }
 
-    /// Open a different `.mz` piece or directory, cleanly resetting per-piece mix/loop/zoom/drafts.
+    /// Open a different `.mz` piece or directory asynchronously on a background thread
+    /// so the UI event loop NEVER freezes while compiling large multi-file arrangements.
     pub fn open_piece_path(&mut self, path: &Path) {
-        // Remember current piece's bus collapse state
-        let old_name = self.topology.piece_name.clone();
-        self.bus_collapse_memory
-            .insert(old_name, self.collapsed_buses.clone());
+        let label = path
+            .file_stem()
+            .or_else(|| path.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("piece")
+            .to_owned();
+        self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
+        let seq = self.pending_compile_seq;
+        self.loading_piece_label = Some(label.clone());
+        self.set_status(format!("Loading {label}…"));
 
-        self.cancel_active_bg_job();
-        self.render_play_active = false;
-        self.render_play_revision = None;
-        self.abx = AbxState::default();
+        let path_owned = path.to_path_buf();
+        let tx = self.bg_jobs.sender();
+        let waker = self.waker.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("mz-desk-compile-piece".into())
+            .spawn(move || {
+                let result = match muz_score::compile_target(&path_owned) {
+                    Ok(ws) => {
+                        let root = if path_owned.is_dir() {
+                            Some(path_owned.clone())
+                        } else {
+                            path_owned.parent().map(Path::to_path_buf)
+                        };
+                        let status = format!("Loaded {}", ws.topology.piece_name);
+                        Ok((Box::new(ws), root, status))
+                    }
+                    Err(diags) => {
+                        let msg = diags
+                            .first()
+                            .map(|d| d.message.clone())
+                            .unwrap_or_else(|| "compile failed".into());
+                        Err(msg)
+                    }
+                };
+                let _ = tx.send(BgCompletion::PieceCompiled {
+                    seq,
+                    path: path_owned,
+                    switching_piece: true,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+    }
 
+    /// Synchronous piece open kept for deterministic unit tests and headless CLI checks.
+    pub fn open_piece_path_sync(&mut self, path: &Path) {
         let (ws, root, status) = compile_default_or_target(Some(path));
+        self.finish_open_piece(path, ws, root, status, true);
+    }
+
+    fn finish_open_piece(
+        &mut self,
+        path: &Path,
+        ws: CompiledWorkspace,
+        root: Option<PathBuf>,
+        status: String,
+        switching_piece: bool,
+    ) {
+        if switching_piece {
+            let old_name = self.topology.piece_name.clone();
+            self.bus_collapse_memory
+                .insert(old_name, self.collapsed_buses.clone());
+            self.cancel_active_bg_job();
+            self.render_play_active = false;
+            self.render_play_revision = None;
+            self.abx = AbxState::default();
+        }
         self.project_root = root.clone();
         self.compile_target_path = Some(path.to_path_buf());
-        self.apply_workspace_hot(ws, true, true, status);
+        self.apply_workspace_hot(ws, switching_piece, switching_piece, status);
         if let Some(dir) = &root {
             self.reload_collaboration_from_disk(dir);
-        } else {
+        } else if switching_piece {
             self.notes.clear();
             self.requests.clear();
             self.answers.clear();
             self.changes.clear();
         }
         self.restart_watcher(self.waker.0.clone());
+    }
+
+    /// Drain background worker completions (`PieceCompiled`, `FreezeDone`, `RenderPlayDone`,
+    /// `CpuMeasured`, `AbxReady`). Returns `true` when UI state changed.
+    pub fn poll_background_jobs(&mut self) -> bool {
+        let mut changed = false;
+        for done in self.bg_jobs.drain() {
+            changed = true;
+            match done {
+                BgCompletion::PieceCompiled {
+                    seq,
+                    path,
+                    switching_piece,
+                    result,
+                } => {
+                    if seq != self.pending_compile_seq {
+                        continue;
+                    }
+                    let label = self.loading_piece_label.take().unwrap_or_else(|| {
+                        path.file_stem()
+                            .or_else(|| path.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("piece")
+                            .to_owned()
+                    });
+                    match result {
+                        Ok((ws, root, status)) => {
+                            self.finish_open_piece(&path, *ws, root, status, switching_piece);
+                        }
+                        Err(err) => {
+                            self.set_error(format!("Could not load {label}: {err}"));
+                        }
+                    }
+                }
+                BgCompletion::FreezeDone {
+                    track_id,
+                    out_node,
+                    result,
+                } => {
+                    self.active_bg_job = None;
+                    match result {
+                        Ok(pcm) => {
+                            if let Some(eng) = &self.engine {
+                                eng.send(EngineCmd::SetFrozenStem(out_node, Some(pcm)));
+                            }
+                            self.freeze_states
+                                .insert(track_id.clone(), FreezeStatus::Frozen);
+                            self.set_status(format!("Frozen {track_id} (fader, pan, M/S stay live)"));
+                        }
+                        Err(err) => {
+                            if err.contains("cancelled") {
+                                self.freeze_states.insert(track_id.clone(), FreezeStatus::Live);
+                                self.set_status(format!("Cancelled freeze for {track_id}"));
+                            } else {
+                                self.freeze_states
+                                    .insert(track_id.clone(), FreezeStatus::Failed(err.clone()));
+                                self.set_error(format!("Freeze failed for {track_id}: {err}"));
+                            }
+                        }
+                    }
+                }
+                BgCompletion::RenderPlayDone { revision, result } => {
+                    self.active_bg_job = None;
+                    match result {
+                        Ok(clip) => {
+                            self.render_play_active = true;
+                            self.render_play_revision = Some(revision);
+                            self.playing = true;
+                            if let Some(eng) = &self.engine {
+                                eng.send(EngineCmd::SetRenderPlayback(Some(clip)));
+                            }
+                            self.set_status(format!("Playing rendered copy of Revision {revision}"));
+                        }
+                        Err(err) => {
+                            if err.contains("cancelled") {
+                                self.set_status("Render cancelled");
+                            } else {
+                                self.set_error(format!("Render failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                BgCompletion::CpuMeasured { result } => {
+                    self.active_bg_job = None;
+                    match result {
+                        Ok(map) => {
+                            self.measured_cpu_pct = map;
+                            self.set_status("Measured per-track CPU");
+                        }
+                        Err(err) => {
+                            self.set_error(format!("CPU measurement failed: {err}"));
+                        }
+                    }
+                }
+                BgCompletion::AbxReady {
+                    request_ulid,
+                    offset_secs,
+                    result,
+                } => {
+                    self.active_bg_job = None;
+                    self.abx.rendering = false;
+                    self.abx.active_request_ulid = request_ulid;
+                    match result {
+                        Ok(clips) => self.install_abx_clips(clips, offset_secs),
+                        Err(err) => {
+                            self.abx.clips_loaded = false;
+                            self.abx.compare_active = false;
+                            self.abx.disabled_reason = Some(err.clone());
+                            self.set_error(err);
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Hot-swap a compiled workspace.
@@ -1203,11 +1571,13 @@ impl DeskState {
                 }
             }
         }
-        let new_clips = build_timeline_clips(&ws, &topo);
+        let new_drum_tracks = detect_drum_tracks(&ws, &topo);
+        let new_clips = build_timeline_clips(&ws, &topo, &new_drum_tracks);
 
         self.workspace = ws.clone();
         self.topology = topo;
         self.strips = new_strips;
+        self.drum_tracks = new_drum_tracks;
         self.timeline_clips = new_clips;
         self.live.ensure_strip_count(self.strips.len());
         self.pending_workspace = None;
@@ -1221,9 +1591,11 @@ impl DeskState {
                 .position(|t| t.part_id.is_some())
                 .unwrap_or(0);
             self.selected_flow_node = None;
+            self.hovered_flow_node = None;
             self.looping = false;
             self.loop_span = None;
             self.camera = ArrangementCamera::default();
+            self.follow_paused_by_scroll = false;
             self.selection = Selection {
                 tracks: vec![self.selected_track],
                 bars: None,
@@ -1331,9 +1703,14 @@ impl DeskState {
     pub fn play(&mut self) {
         self.playing = true;
         self.telemetry.playing = 1;
+        if self.follow_paused_by_scroll {
+            self.follow_playhead = true;
+            self.follow_paused_by_scroll = false;
+        }
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::Play);
         }
+        self.update_follow_playhead();
         self.set_status(format!(
             "Playing {} at {}",
             self.topology.piece_name,
@@ -1442,6 +1819,13 @@ impl DeskState {
     }
 
     pub fn jump_home(&mut self) {
+        if self.follow_paused_by_scroll {
+            self.follow_playhead = true;
+            self.follow_paused_by_scroll = false;
+        }
+        if self.follow_playhead {
+            self.camera.scroll_beat = 0.0;
+        }
         self.seek_to_tick(ScoreTick::ZERO);
         self.on_selection_or_playhead_changed();
         self.set_status("Jumped to bar 1");
@@ -1464,34 +1848,203 @@ impl DeskState {
         let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
         let target = ScoreTick((self.playhead_tick().0 + delta_bars * bar_ticks).max(0));
         self.seek_to_tick(target);
+        if self.follow_playhead {
+            self.ensure_playhead_visible(true);
+        }
     }
 
-    // ---- Camera Zoom & Pan ----
+    // ---- Canonical Timeline Geometry, Camera Zoom & Pan, and Follow Playhead ----
 
+    pub fn total_beats(&self) -> f64 {
+        (self.total_ticks().0.max(CANONICAL_PPQ) as f64) / CANONICAL_PPQ as f64
+    }
+
+    pub fn playhead_beat(&self) -> f64 {
+        (self.playhead_tick().0.max(0) as f64) / CANONICAL_PPQ as f64
+    }
+
+    /// Single source of truth for timeline geometry used by Song Map, Harmony / Chord Grid,
+    /// Bar Ruler, Lane Clips, Loop Region, Selection Overlay, and Playhead.
+    pub fn timeline_geometry(&self) -> TimelineGeometry {
+        let l = self.layout();
+        self.camera
+            .geometry(self.total_beats(), l.lane_hdr_w, l.timeline_w)
+    }
+
+    /// Timeline geometry for an explicit strip origin/width (e.g. compact full-width Song Map).
+    pub fn timeline_geometry_for(&self, origin_x: f32, width: f32) -> TimelineGeometry {
+        self.camera.geometry(self.total_beats(), origin_x, width)
+    }
+
+    /// Full-song overview geometry (`scroll_beat = 0`, Fit scale) used by the Song Map overview
+    /// and its draggable viewport bracket when zoomed in.
+    pub fn overview_geometry_for(&self, width: f32) -> TimelineGeometry {
+        ArrangementCamera::default().geometry(self.total_beats(), 0.0, width)
+    }
+
+    pub fn step_lane_zoom(&mut self, delta: i32) {
+        let next = (self.lane_zoom_level as i32 + delta).clamp(0, 2) as u8;
+        self.lane_zoom_level = next;
+    }
+
+    pub fn cycle_lane_zoom(&mut self) {
+        self.lane_zoom_level = (self.lane_zoom_level + 1) % 3;
+    }
+
+    pub fn lane_zoom_label(&self) -> &'static str {
+        match self.lane_zoom_level {
+            0 => "Compact",
+            1 => "Medium",
+            _ => "Tall",
+        }
+    }
+
+    pub fn lane_track_height(&self) -> f32 {
+        match self.lane_zoom_level {
+            0 => 34.0,
+            1 => 52.0,
+            _ => 80.0,
+        }
+    }
+
+    pub fn lane_group_height(&self) -> f32 {
+        match self.lane_zoom_level {
+            0 => 38.0,
+            1 => 54.0,
+            _ => 80.0,
+        }
+    }
+
+    /// Cursor-anchored zoom at `cursor_x` relative to an element whose timeline begins at `origin_x`.
+    pub fn zoom_arrangement_at_x(&mut self, factor: f32, cursor_x: f32, origin_x: f32) {
+        let l = self.layout();
+        let total_beats = self.total_beats();
+        self.camera
+            .zoom_anchored_at_x(factor, cursor_x, origin_x, l.timeline_w, total_beats);
+        self.sync_live_bindings();
+    }
+
+    /// Ratio-anchored zoom (`anchor_ratio` in `0.0..=1.0` across the timeline viewport).
     pub fn zoom_arrangement(&mut self, factor: f32, anchor_ratio: f32) {
-        let old_zoom = self.camera.zoom.max(1.0);
-        let new_zoom = (old_zoom * factor).clamp(1.0, 12.0);
-        let anchor = anchor_ratio.clamp(0.0, 1.0);
-        let world_at_anchor = self.camera.scroll_norm + anchor / old_zoom;
-        self.camera.zoom = new_zoom;
-        self.camera.scroll_norm = world_at_anchor - anchor / new_zoom;
-        self.camera.clamp_scroll();
+        let l = self.layout();
+        let cursor_x = anchor_ratio.clamp(0.0, 1.0) * l.timeline_w;
+        self.zoom_arrangement_at_x(factor, cursor_x, 0.0);
+    }
+
+    /// Keyboard zoom (`+`/`-`): anchors strictly to the playhead if currently visible in the
+    /// viewport (keeping the playhead pixel-locked!), otherwise anchors to viewport center.
+    pub fn zoom_arrangement_keyboard(&mut self, factor: f32) {
+        let l = self.layout();
+        let total_beats = self.total_beats();
+        let geom = self.camera.geometry(total_beats, 0.0, l.timeline_w);
+        let ph_beat = self.playhead_beat();
+        let ph_x = geom.beat_to_x(ph_beat);
+        if ph_x >= 0.0 && ph_x <= geom.width {
+            self.camera
+                .zoom_anchored_at_beat(factor, ph_beat, l.timeline_w, total_beats);
+        } else {
+            self.camera.zoom_anchored_at_x(
+                factor,
+                geom.width * 0.5,
+                0.0,
+                l.timeline_w,
+                total_beats,
+            );
+        }
         self.sync_live_bindings();
     }
 
     pub fn pan_arrangement(&mut self, delta_px: f32, timeline_w: f32) {
-        if self.camera.zoom <= 1.0 {
-            return;
+        let total_beats = self.total_beats();
+        if self.camera.pan_by_px(delta_px, timeline_w, total_beats) {
+            if self.playing && self.follow_playhead && delta_px.abs() > 0.5 {
+                self.follow_playhead = false;
+                self.follow_paused_by_scroll = true;
+            }
+            self.sync_live_bindings();
         }
-        let norm_delta = delta_px / (self.camera.zoom * timeline_w.max(1.0));
-        self.camera.scroll_norm += norm_delta;
-        self.camera.clamp_scroll();
-        self.sync_live_bindings();
+    }
+
+    pub fn set_arrangement_scroll_beat(&mut self, scroll_beat: f64, manual_user_drag: bool) {
+        let l = self.layout();
+        let total_beats = self.total_beats();
+        if self
+            .camera
+            .set_scroll_beat(scroll_beat, l.timeline_w, total_beats)
+        {
+            if manual_user_drag && self.playing && self.follow_playhead {
+                self.follow_playhead = false;
+                self.follow_paused_by_scroll = true;
+            }
+            self.sync_live_bindings();
+        }
     }
 
     pub fn reset_arrangement_zoom(&mut self) {
         self.camera = ArrangementCamera::default();
         self.sync_live_bindings();
+    }
+
+    /// Toggle Follow Playhead mode (`F` shortcut or transport bar toggle).
+    pub fn toggle_follow_playhead(&mut self) {
+        self.follow_playhead = !self.follow_playhead;
+        self.follow_paused_by_scroll = false;
+        if self.follow_playhead {
+            self.ensure_playhead_visible(true);
+            self.set_status("Follow playhead on");
+        } else {
+            self.set_status("Follow playhead off");
+        }
+    }
+
+    /// Smart page-turn follow during playback: if playhead crosses 85% of viewport width
+    /// or falls behind the left edge while zoomed in, turn cleanly so playhead sits at ~15%.
+    pub fn update_follow_playhead(&mut self) -> bool {
+        if !self.follow_playhead || !self.playing {
+            return false;
+        }
+        self.ensure_playhead_visible(false)
+    }
+
+    fn ensure_playhead_visible(&mut self, force_when_paused: bool) -> bool {
+        if !force_when_paused && (!self.follow_playhead || !self.playing) {
+            return false;
+        }
+        let geom = self.timeline_geometry();
+        if geom.is_fit() {
+            return false;
+        }
+        let ph_beat = self.playhead_beat();
+        let ph_x = geom.beat_to_x(ph_beat);
+        if ph_x > geom.width * 0.85 || ph_x < 0.0 {
+            let target_scroll = (ph_beat - (geom.width as f64 * 0.15) / geom.px_per_beat)
+                .clamp(0.0, geom.max_scroll_beat());
+            if (target_scroll - self.camera.scroll_beat).abs() > 1e-4 {
+                self.camera.scroll_beat = target_scroll;
+                self.sync_live_bindings();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_drum_track(&self, track_idx: usize) -> bool {
+        self.drum_tracks.get(track_idx).copied().unwrap_or(false)
+    }
+
+    pub fn is_drum_bus_group(&self, group: &BusGroup) -> bool {
+        if is_drum_name_hint(&group.bus_id) {
+            return true;
+        }
+        if is_melodic_name_hint(&group.bus_id) || group.track_indices.is_empty() {
+            return false;
+        }
+        let drum_count = group
+            .track_indices
+            .iter()
+            .filter(|&&ti| self.is_drum_track(ti))
+            .count();
+        drum_count * 2 > group.track_indices.len()
     }
 
     // ---- Bus Grouping ----
@@ -3479,16 +4032,19 @@ impl DeskState {
 
     pub fn sync_live_bindings(&self) {
         let l = self.layout();
-        let total = self.total_ticks().0.max(1) as f32;
         let map_w = if self.stage == Stage::Source || l.stage_h <= 84.0 {
             (l.center_w - 16.0).max(200.0)
         } else {
             l.timeline_w
         };
-        let arr_x = self
-            .camera
-            .tick_to_x(self.playhead_tick(), total, map_w)
+        let geom = self.timeline_geometry_for(0.0, map_w);
+        let arr_x = geom
+            .tick_to_x(self.playhead_tick())
             .clamp(-10.0, map_w + 10.0);
+        let overview_x = self
+            .overview_geometry_for(map_w)
+            .tick_to_x(self.playhead_tick())
+            .clamp(0.0, map_w);
         let ph = self.playhead_tick().0;
         let sketch_x = if ph >= self.sketch.span.start.0 && ph <= self.sketch.span.end.0 {
             let span_t = (self.sketch.span.end.0 - self.sketch.span.start.0).max(1) as f32;
@@ -3503,6 +4059,7 @@ impl DeskState {
             &bb,
             secs,
             arr_x,
+            overview_x,
             sketch_x,
             l.lane_meter_w,
             l.fader_h,
@@ -3521,89 +4078,13 @@ pub fn setup(s: &mut DeskState, waker: Waker) {
 pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
     let mut structural_change = false;
 
-    // 1. Drain background worker completions (Freeze, Render & Play, Measure CPU, A/B/X)
-    for done in s.bg_jobs.drain() {
+    // 1. Drain background worker completions (PieceCompiled, Freeze, Render & Play, Measure CPU, A/B/X)
+    if s.poll_background_jobs() {
         structural_change = true;
-        match done {
-            BgCompletion::FreezeDone {
-                track_id,
-                out_node,
-                result,
-            } => {
-                s.active_bg_job = None;
-                match result {
-                    Ok(pcm) => {
-                        if let Some(eng) = &s.engine {
-                            eng.send(EngineCmd::SetFrozenStem(out_node, Some(pcm)));
-                        }
-                        s.freeze_states
-                            .insert(track_id.clone(), FreezeStatus::Frozen);
-                        s.set_status(format!("Frozen {track_id} (fader, pan, M/S stay live)"));
-                    }
-                    Err(err) => {
-                        if err.contains("cancelled") {
-                            s.freeze_states.insert(track_id.clone(), FreezeStatus::Live);
-                            s.set_status(format!("Cancelled freeze for {track_id}"));
-                        } else {
-                            s.freeze_states
-                                .insert(track_id.clone(), FreezeStatus::Failed(err.clone()));
-                            s.set_error(format!("Freeze failed for {track_id}: {err}"));
-                        }
-                    }
-                }
-            }
-            BgCompletion::RenderPlayDone { revision, result } => {
-                s.active_bg_job = None;
-                match result {
-                    Ok(clip) => {
-                        s.render_play_active = true;
-                        s.render_play_revision = Some(revision);
-                        s.playing = true;
-                        if let Some(eng) = &s.engine {
-                            eng.send(EngineCmd::SetRenderPlayback(Some(clip)));
-                        }
-                        s.set_status(format!("Playing rendered copy of Revision {revision}"));
-                    }
-                    Err(err) => {
-                        if err.contains("cancelled") {
-                            s.set_status("Render cancelled");
-                        } else {
-                            s.set_error(format!("Render failed: {err}"));
-                        }
-                    }
-                }
-            }
-            BgCompletion::CpuMeasured { result } => {
-                s.active_bg_job = None;
-                match result {
-                    Ok(map) => {
-                        s.measured_cpu_pct = map;
-                        s.set_status("Measured per-track CPU");
-                    }
-                    Err(err) => {
-                        s.set_error(format!("CPU measurement failed: {err}"));
-                    }
-                }
-            }
-            BgCompletion::AbxReady {
-                request_ulid,
-                offset_secs,
-                result,
-            } => {
-                s.active_bg_job = None;
-                s.abx.rendering = false;
-                s.abx.active_request_ulid = request_ulid;
-                match result {
-                    Ok(clips) => s.install_abx_clips(clips, offset_secs),
-                    Err(err) => {
-                        s.abx.clips_loaded = false;
-                        s.abx.compare_active = false;
-                        s.abx.disabled_reason = Some(err.clone());
-                        s.set_error(err);
-                    }
-                }
-            }
-        }
+    }
+
+    if s.loading_piece_label.is_some() {
+        tx.wake_after(Duration::from_millis(40));
     }
 
     // Update freezing progress percentage on status if a freeze job is running
@@ -3682,6 +4163,9 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
             s.telemetry = snap;
             s.playing = snap.playing != 0;
             if s.playing != was_playing {
+                structural_change = true;
+            }
+            if s.update_follow_playhead() {
                 structural_change = true;
             }
             if s.dock == Some(Dock::Flow) && seq % 6 == 0 {
@@ -4023,7 +4507,238 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
     strips
 }
 
-fn build_timeline_clips(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<TimelineClip> {
+fn is_drum_name_hint(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            tok,
+            "drum"
+                | "drums"
+                | "kit"
+                | "perc"
+                | "percussion"
+                | "kick"
+                | "bd"
+                | "snare"
+                | "sd"
+                | "clap"
+                | "handclap"
+                | "hat"
+                | "hats"
+                | "hihat"
+                | "hihats"
+                | "hh"
+                | "chh"
+                | "ohh"
+                | "cymbal"
+                | "cymbals"
+                | "crash"
+                | "ride"
+                | "splash"
+                | "china"
+                | "tom"
+                | "toms"
+                | "rim"
+                | "rimshot"
+                | "sidestick"
+                | "shaker"
+                | "tamb"
+                | "tambourine"
+                | "cowbell"
+                | "break"
+                | "breaks"
+                | "breakbeat"
+                | "overhead"
+                | "overheads"
+                | "oh"
+                | "tops"
+                | "top"
+        ) {
+            // Avoid matching generic "top" unless paired with perc/drum/hat/snare context
+            if tok == "top" {
+                if lower.contains("snare")
+                    || lower.contains("loop")
+                    || lower.contains("drum")
+                    || lower.contains("perc")
+                    || lower.contains("hat")
+                {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_melodic_name_hint(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            tok,
+            "bass"
+                | "sub"
+                | "gtr"
+                | "guitar"
+                | "lead"
+                | "pad"
+                | "synth"
+                | "arp"
+                | "keys"
+                | "piano"
+                | "rhodes"
+                | "organ"
+                | "vox"
+                | "vocal"
+                | "vocals"
+                | "strings"
+                | "brass"
+                | "choir"
+                | "flute"
+                | "horn"
+                | "cello"
+                | "violin"
+                | "fx"
+                | "sfx"
+                | "riser"
+                | "sweep"
+                | "impact"
+                | "noise"
+                | "stab"
+                | "stabs"
+                | "reese"
+                | "pluck"
+                | "chord"
+                | "chords"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn drum_band_from_name(name: &str) -> Option<DrumBand> {
+    let lower = name.to_ascii_lowercase();
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match tok {
+            "kick" | "bd" | "bassdrum" => return Some(DrumBand::Low),
+            "snare" | "sd" | "clap" | "handclap" | "rim" | "rimshot" | "sidestick" | "tom"
+            | "toms" | "floor" | "conga" | "bongo" => return Some(DrumBand::Mid),
+            "hat" | "hats" | "hihat" | "hihats" | "hh" | "chh" | "ohh" | "cymbal" | "cymbals"
+            | "crash" | "ride" | "splash" | "china" | "bell" | "shaker" | "tamb" | "tambourine"
+            | "cowbell" | "overhead" | "overheads" | "oh" | "tops" => return Some(DrumBand::High),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Classify a GM drum MIDI note number into Low (kick), Mid (snare/clap/tom), or High (hats/cymbals).
+pub fn classify_drum_midi(midi: f64) -> DrumBand {
+    let note = midi.round() as i32;
+    match note {
+        ..=36 => DrumBand::Low,
+        37..=41 | 43 | 45 | 47 | 48 | 50 | 60..=68 => DrumBand::Mid,
+        _ => DrumBand::High,
+    }
+}
+
+/// Detect drum/percussion tracks using source `: Drums` declarations, instrument device types
+/// (`synth.drums`, `kit`, etc.), track/part/bus names, and short GM-drum hit statistics.
+pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<bool> {
+    // Collect any part IDs explicitly declared with `: Drums` in workspace sources
+    let mut declared_drum_parts: BTreeSet<String> = BTreeSet::new();
+    for src in ws.sources.values() {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("part ") {
+                if rest.contains(": Drums") || rest.contains(":Drums") {
+                    if let Some(pid) = rest.split_whitespace().next() {
+                        declared_drum_parts.insert(pid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    topo.tracks
+        .iter()
+        .map(|tr| {
+            // 1. Explicit `: Drums` part declaration
+            if let Some(pid) = tr.part_id.as_deref()
+                && declared_drum_parts.contains(pid)
+            {
+                return true;
+            }
+            // 2. Instrument device spec (`synth.drums`, `sampler.kit`, drum/perc plugins)
+            if let Some(inst_nid) = tr.instrument_node
+                && let Some(dev) = topo.devices.iter().find(|d| d.node_id == inst_nid)
+            {
+                let tid_low = dev.spec.type_id.to_ascii_lowercase();
+                if tid_low.contains("drum")
+                    || tid_low.contains("kit")
+                    || tid_low.contains("perc")
+                    || tid_low.contains("808")
+                    || tid_low.contains("909")
+                {
+                    return true;
+                }
+            }
+            // 3. Track / part / bus naming conventions
+            if is_drum_name_hint(&tr.track_id)
+                || tr.part_id.as_deref().is_some_and(is_drum_name_hint)
+                || is_drum_name_hint(&tr.output_bus)
+            {
+                return true;
+            }
+            // 4. Short-hit GM drum range heuristic (35..=81) for unnamed percussion tracks
+            if !is_melodic_name_hint(&tr.track_id)
+                && !is_melodic_name_hint(&tr.output_bus)
+                && let Some(pid) = tr.part_id.as_deref()
+                && !is_melodic_name_hint(pid)
+                && let Some(part) = ws.parts.get(pid)
+                && part.events.len() >= 8
+            {
+                let mut durs: Vec<i64> = Vec::with_capacity(part.events.len());
+                let mut distinct_notes: BTreeSet<i32> = BTreeSet::new();
+                let mut all_in_gm_drum_range = true;
+                for ev in &part.events {
+                    let ScoreEvent::Voicing {
+                        at, dur, tones, ..
+                    } = ev;
+                    if tones.is_empty() {
+                        continue;
+                    }
+                    durs.push(dur.0);
+                    for tone in tones {
+                        if let Ok(m) = resolve_pitch(&tone.pitch, pid, *at, &topo.spine) {
+                            let r = m.round() as i32;
+                            if !(35..=81).contains(&r) {
+                                all_in_gm_drum_range = false;
+                            }
+                            distinct_notes.insert(r);
+                        }
+                    }
+                }
+                if all_in_gm_drum_range && !durs.is_empty() && distinct_notes.len() <= 8 {
+                    durs.sort_unstable();
+                    let median = durs[durs.len() / 2];
+                    if median <= CANONICAL_PPQ / 2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+fn build_timeline_clips(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    drum_tracks: &[bool],
+) -> Vec<TimelineClip> {
     let mut clips = Vec::new();
     for (ti, tr) in topo.tracks.iter().enumerate() {
         let Some(part_id) = tr.part_id.as_deref() else {
@@ -4032,6 +4747,60 @@ fn build_timeline_clips(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<T
         let Some(part) = ws.parts.get(part_id) else {
             continue;
         };
+        let is_drum = drum_tracks.get(ti).copied().unwrap_or(false);
+        if is_drum {
+            // Check whether this drum track uses a single trigger pitch (e.g. dedicated kick/snare/hat track)
+            // vs multiple GM drum pitches (full kit).
+            let name_band = drum_band_from_name(&tr.track_id)
+                .or_else(|| drum_band_from_name(part_id))
+                .or_else(|| drum_band_from_name(&tr.output_bus));
+            let mut distinct_pitches: BTreeSet<i32> = BTreeSet::new();
+            for ev in &part.events {
+                let ScoreEvent::Voicing { at, tones, .. } = ev;
+                for tone in tones {
+                    if let Ok(m) = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine) {
+                        distinct_pitches.insert(m.round() as i32);
+                        if distinct_pitches.len() > 2 {
+                            break;
+                        }
+                    }
+                }
+                if distinct_pitches.len() > 2 {
+                    break;
+                }
+            }
+            let single_voice_track = distinct_pitches.len() <= 1;
+
+            for ev in &part.events {
+                let ScoreEvent::Voicing {
+                    at, dur, tones, ..
+                } = ev;
+                for tone in tones {
+                    let midi = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(38.0);
+                    let band = if single_voice_track {
+                        name_band.unwrap_or_else(|| classify_drum_midi(midi))
+                    } else {
+                        classify_drum_midi(midi)
+                    };
+                    let pitch_norm = match band {
+                        DrumBand::Low => 0.20,
+                        DrumBand::Mid => 0.50,
+                        DrumBand::High => 0.80,
+                    };
+                    clips.push(TimelineClip {
+                        track_index: ti,
+                        start: *at,
+                        dur: *dur,
+                        pitch_norm,
+                        midi: midi as f32,
+                        velocity: tone.velocity.clamp(0.15, 1.0),
+                        drum_band: Some(band),
+                    });
+                }
+            }
+            continue;
+        }
+
         for ev in &part.events {
             let ScoreEvent::Voicing {
                 at, dur, tones, ..
@@ -4039,29 +4808,32 @@ fn build_timeline_clips(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<T
             if tones.is_empty() {
                 continue;
             }
-            let mut sum_midi = 0.0_f64;
-            let mut max_vel = 0.0_f32;
-            let mut count = 0usize;
+            // Preserve individual chord tones (up to 6 distinct semitones per voicing)
+            // so chords render as crisp stacked horizontal note bars rather than flat averages!
+            let mut emitted_semitones: [i32; 6] = [i32::MIN; 6];
+            let mut emitted_n = 0usize;
             for tone in tones {
-                if let Ok(midi) = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine) {
-                    sum_midi += midi;
-                    count += 1;
+                let midi = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(60.0);
+                let semi = midi.round() as i32;
+                if emitted_semitones[..emitted_n].contains(&semi) {
+                    continue;
                 }
-                max_vel = max_vel.max(tone.velocity);
+                if emitted_n >= emitted_semitones.len() {
+                    break;
+                }
+                emitted_semitones[emitted_n] = semi;
+                emitted_n += 1;
+                let pitch_norm = ((midi - 32.0) / 56.0).clamp(0.04, 0.96) as f32;
+                clips.push(TimelineClip {
+                    track_index: ti,
+                    start: *at,
+                    dur: *dur,
+                    pitch_norm,
+                    midi: midi as f32,
+                    velocity: tone.velocity.clamp(0.2, 1.0),
+                    drum_band: None,
+                });
             }
-            let avg_midi = if count > 0 {
-                sum_midi / count as f64
-            } else {
-                60.0
-            };
-            let pitch_norm = ((avg_midi - 36.0) / 48.0).clamp(0.05, 0.95) as f32;
-            clips.push(TimelineClip {
-                track_index: ti,
-                start: *at,
-                dur: *dur,
-                pitch_norm,
-                velocity: max_vel.clamp(0.2, 1.0),
-            });
         }
     }
     clips

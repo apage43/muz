@@ -8,8 +8,9 @@
 //! 4. `Space` always toggles Play/Pause (even when QWERTY keyboard is armed).
 //! 5. When QWERTY noodling (`s.qwerty_armed`) is enabled, physical keys drive `muz_kb`.
 //! 6. Studio shortcuts: `1` Listen, `2` Mix, `3` Flow, `4` Sketch, `K` Keys, `5` Source,
-//!    `6` Review, `G` Go to source, `L` Loop, `D` Sketch draw mode, `Backspace` Flow drill up,
-//!    `[`/`]` sections, `Home` bar 1, `+`/`-`/`0` zoom, `a`/`b`/`x` A/B/X, `?` shortcuts.
+//!    `6` Review, `G` Go to source, `L` Loop, `F` Follow playhead, `D` Sketch draw mode,
+//!    `Backspace` Flow drill up, `[`/`]` sections, `Home` bar 1, `+`/`-`/`0` zoom,
+//!    `a`/`b`/`x` A/B/X, `?` shortcuts.
 
 use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode, Rail};
 use muz_kb::handle_code;
@@ -235,6 +236,12 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
+            "f" | "F" => {
+                if !repeat {
+                    s.toggle_follow_playhead();
+                }
+                true
+            }
             "a" | "A" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::A);
@@ -266,11 +273,11 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "+" | "=" => {
-                s.zoom_arrangement(1.25, 0.5);
+                s.zoom_arrangement_keyboard(1.25);
                 true
             }
             "-" | "_" => {
-                s.zoom_arrangement(0.8, 0.5);
+                s.zoom_arrangement_keyboard(0.8);
                 true
             }
             "0" => {

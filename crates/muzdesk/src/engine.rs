@@ -954,6 +954,60 @@ pub fn measure_piece_cpu_offline(
     Ok(out)
 }
 
+/// Equal-power crossfade length (~10.67 ms at 48 kHz = 2 engine blocks) used when
+/// seamlessly hot-swapping a freshly built revision during active playback.
+const REVISION_CROSSFADE_FRAMES: usize = ENGINE_BLOCK_FRAMES * 2;
+
+/// Background-prepared workspace ready for zero-stall swap onto the audio producer thread.
+pub struct PreparedRevision {
+    seq: u64,
+    is_initial: bool,
+    seek_to: Option<ScoreTick>,
+    topo: SessionTopology,
+    executor: Option<GraphExecutor>,
+    plugin_handles: Vec<PluginHandle>,
+    schedule: GestureSchedule,
+    audition_cache: AuditionCache,
+    strip_nodes: Vec<NodeId>,
+    total_frames: u64,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for PreparedRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRevision")
+            .field("seq", &self.seq)
+            .field("piece", &self.topo.piece_name)
+            .field("total_frames", &self.total_frames)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Previous revision held briefly across `REVISION_CROSSFADE_FRAMES` (~10.67 ms) so
+/// hot-swapping mid-playback has zero dropout and zero click, then retired off-thread.
+struct FadingRevision {
+    executor: Option<GraphExecutor>,
+    plugin_handles: Vec<PluginHandle>,
+    schedule: GestureSchedule,
+    audition_cache: AuditionCache,
+    xfade_pos: usize,
+    xfade_len: usize,
+}
+
+enum LoaderMsg {
+    Prepare {
+        seq: u64,
+        ws: Box<CompiledWorkspace>,
+        is_initial: bool,
+        seek_to: Option<ScoreTick>,
+    },
+    Retire {
+        executor: Option<GraphExecutor>,
+        plugin_handles: Vec<PluginHandle>,
+    },
+    Shutdown,
+}
+
 /// Commands sent from the UI thread (or headless test harness) to `DeskAudioEngine`.
 #[derive(Debug)]
 pub enum EngineCmd {
@@ -980,6 +1034,8 @@ pub enum EngineCmd {
     },
     AllNotesOff,
     LoadWorkspace(Box<CompiledWorkspace>),
+    #[doc(hidden)]
+    SwapPrepared(Box<PreparedRevision>),
     LoadAbxClips {
         clips: Vec<BounceClip>,
         offset_secs: f64,
@@ -1086,11 +1142,14 @@ impl std::fmt::Debug for EngineHandle {
 
 struct EngineInner {
     cmd_tx: mpsc::Sender<EngineCmd>,
+    loader_tx: mpsc::Sender<LoaderMsg>,
+    load_seq: Arc<AtomicU64>,
     telemetry: Arc<SharedTelemetry>,
     cursors: Arc<PcmRingCursors>,
     silent: bool,
     stop_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    loader: Mutex<Option<JoinHandle<()>>>,
     sink: Mutex<Option<OutputSink>>,
 }
 
@@ -1102,6 +1161,10 @@ impl Drop for EngineInner {
             drop(sink);
         }
         if let Some(handle) = self.worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        let _ = self.loader_tx.send(LoaderMsg::Shutdown);
+        if let Some(handle) = self.loader.lock().unwrap().take() {
             let _ = handle.join();
         }
     }
@@ -1255,18 +1318,55 @@ impl EngineHandle {
         let worker_cursors = cursors.clone();
         let worker_tel = telemetry.clone();
         let worker_stop = stop_flag.clone();
+        let vocal_playing_flag = Arc::new(AtomicBool::new(false));
+        let load_seq = Arc::new(AtomicU64::new(1));
+        let (loader_tx, loader_rx) = mpsc::channel::<LoaderMsg>();
+
+        // Dedicated background loader + reaper thread owning `MainThreadHost`:
+        // prepares fresh revisions (SFZ/FLAC decoding, kernel & CLAP instantiation, GraphExecutor)
+        // AND unloads/drops retired revisions completely off the audio producer thread!
+        let loader_cmd_tx = cmd_tx.clone();
+        let loader_seq = load_seq.clone();
+        let loader_vocal_flag = vocal_playing_flag.clone();
+        let loader_stop = stop_flag.clone();
+        let loader = std::thread::Builder::new()
+            .name("mz-desk-loader".into())
+            .spawn(move || {
+                run_loader_reaper_thread(
+                    loader_rx,
+                    loader_cmd_tx,
+                    loader_seq,
+                    out_rate,
+                    loader_vocal_flag,
+                    loader_stop,
+                );
+            })
+            .context("spawning mz-desk-loader background thread")?;
+
+        // Enqueue initial revision build onto the loader thread (worker waits for it synchronously
+        // during EngineWorker::new so startup/tests remain deterministic, while subsequent
+        // hot-reloads run completely asynchronously with zero audio stall!).
+        let _ = loader_tx.send(LoaderMsg::Prepare {
+            seq: 1,
+            ws: Box::new(ws),
+            is_initial: true,
+            seek_to: Some(initial_tick),
+        });
+
+        let worker_loader_tx = loader_tx.clone();
+        let worker_vocal_flag = vocal_playing_flag;
         let worker = std::thread::Builder::new()
             .name("mz-desk-engine".into())
             .spawn(move || {
                 let mut rt = EngineWorker::new(
-                    ws,
-                    initial_tick,
                     out_rate,
                     producer,
                     worker_cursors,
                     worker_tel,
                     waker,
                     !silent,
+                    worker_vocal_flag,
+                    worker_loader_tx,
                 );
                 rt.run(cmd_rx, worker_stop);
             })
@@ -1275,18 +1375,48 @@ impl EngineHandle {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 cmd_tx,
+                loader_tx,
+                load_seq,
                 telemetry,
                 cursors,
                 silent,
                 stop_flag,
                 worker: Mutex::new(Some(worker)),
+                loader: Mutex::new(Some(loader)),
                 sink: Mutex::new(Some(sink)),
             }),
         })
     }
 
+    /// Dispatch a compiled workspace onto the background loader thread (latest-wins).
+    /// The audio producer keeps rendering the previous revision smoothly until the new
+    /// revision is ready, then crossfades seamlessly (~10.67 ms) and retires the old
+    /// revision off-thread.
+    pub fn load_workspace(&self, ws: CompiledWorkspace) {
+        let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
+            seq,
+            ws: Box::new(ws),
+            is_initial: false,
+            seek_to: None,
+        });
+    }
+
     pub fn send(&self, cmd: EngineCmd) {
-        let _ = self.inner.cmd_tx.send(cmd);
+        match cmd {
+            EngineCmd::LoadWorkspace(ws) => {
+                let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
+                    seq,
+                    ws,
+                    is_initial: false,
+                    seek_to: None,
+                });
+            }
+            other => {
+                let _ = self.inner.cmd_tx.send(other);
+            }
+        }
     }
 
     pub fn telemetry(&self) -> ShmTelemetrySnapshot {
@@ -1397,13 +1527,132 @@ fn open_cpal_sink(
     Ok((stream, out_rate, dev_name))
 }
 
+/// Dedicated background loader & reaper thread owning `MainThreadHost`.
+///
+/// Builds new revisions (topology, gesture schedules, SFZ/FLAC sample decoding,
+/// DSP/CLAP kernel instantiation, `GraphExecutor`) and retires old revisions
+/// (`GraphExecutor` drop + `plugin_host.unload`) completely off the audio producer thread.
+fn run_loader_reaper_thread(
+    loader_rx: mpsc::Receiver<LoaderMsg>,
+    cmd_tx: mpsc::Sender<EngineCmd>,
+    load_seq: Arc<AtomicU64>,
+    sample_rate: u32,
+    vocal_playing_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let mut plugin_host = MainThreadHost::new();
+    while let Ok(msg) = loader_rx.recv() {
+        match msg {
+            LoaderMsg::Prepare {
+                seq,
+                ws,
+                is_initial,
+                seek_to,
+            } => {
+                // Latest-wins: skip superseded builds before doing expensive work
+                if !is_initial
+                    && (stop_flag.load(Ordering::Relaxed)
+                        || load_seq.load(Ordering::Acquire) > seq)
+                {
+                    continue;
+                }
+                let topo = ensure_renderable_topology(&ws);
+                let (schedule, lowered) = desk_gestures(&ws, &topo, sample_rate);
+                let mut warnings = Vec::new();
+                let mut plugin_handles = Vec::new();
+                let mut kernels = instantiate_desk_kernels(
+                    &ws,
+                    &topo,
+                    &lowered,
+                    sample_rate,
+                    false,
+                    Some(vocal_playing_flag.clone()),
+                    &mut plugin_host,
+                    &mut plugin_handles,
+                    &mut warnings,
+                );
+                let end_tick = topo
+                    .spine
+                    .sections
+                    .last()
+                    .map(|s| s.span.end)
+                    .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+                let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
+                let total_frames = ((total_secs * sample_rate as f64).ceil() as u64).max(256);
+                let audition_cache =
+                    AuditionCache::attach(&topo, &mut kernels, &schedule, total_frames as usize);
+                let mut executor = GraphExecutor::new(&topo, kernels).ok();
+                if let Some(exec) = &mut executor {
+                    exec.reserve_gestures(&schedule);
+                }
+
+                // Check again after building: if a newer save superseded us, retire immediately!
+                if !is_initial
+                    && (stop_flag.load(Ordering::Relaxed)
+                        || load_seq.load(Ordering::Acquire) > seq)
+                {
+                    drop(executor);
+                    for handle in plugin_handles.drain(..) {
+                        let _ = plugin_host.unload(handle);
+                    }
+                    continue;
+                }
+
+                let mut strip_nodes = Vec::new();
+                for tr in &topo.tracks {
+                    if let Some(nid) = tr.insert_nodes.last().copied().or(tr.instrument_node) {
+                        strip_nodes.push(nid);
+                    }
+                }
+                for bus in &topo.buses {
+                    if bus.bus_id != "master" {
+                        strip_nodes.push(bus.insert_nodes.last().copied().unwrap_or(bus.node_id));
+                    }
+                }
+                strip_nodes.truncate(64);
+
+                let prep = Box::new(PreparedRevision {
+                    seq,
+                    is_initial,
+                    seek_to,
+                    topo,
+                    executor,
+                    plugin_handles,
+                    schedule,
+                    audition_cache,
+                    strip_nodes,
+                    total_frames,
+                    warnings,
+                });
+                if cmd_tx.send(EngineCmd::SwapPrepared(prep)).is_err() {
+                    break;
+                }
+            }
+            LoaderMsg::Retire {
+                executor,
+                mut plugin_handles,
+            } => {
+                // Drop executor (and HostedPluginKernel audio processors) BEFORE unloading
+                // main-thread plugin controllers on `plugin_host`.
+                drop(executor);
+                for handle in plugin_handles.drain(..) {
+                    let _ = plugin_host.unload(handle);
+                }
+            }
+            LoaderMsg::Shutdown => break,
+        }
+    }
+}
+
 struct EngineWorker {
     topo: SessionTopology,
-    // Drop order matters: `executor` owns `HostedPluginKernel` processors and MUST
-    // drop before `plugin_host` unloads main-thread plugin controllers.
+    // Active revision (retired off-thread via `loader_tx`, never dropped on audio thread)
     executor: Option<GraphExecutor>,
-    plugin_host: MainThreadHost,
     plugin_handles: Vec<PluginHandle>,
+    fading_out: Option<FadingRevision>,
+    active_load_seq: u64,
+    user_seeked: bool,
+    loader_tx: mpsc::Sender<LoaderMsg>,
     vocal_playing_flag: Arc<AtomicBool>,
     schedule: GestureSchedule,
     chase: bool,
@@ -1434,6 +1683,8 @@ struct EngineWorker {
     waker: Option<Waker>,
     out_l: [f32; ENGINE_BLOCK_FRAMES],
     out_r: [f32; ENGINE_BLOCK_FRAMES],
+    xfade_l: [f32; ENGINE_BLOCK_FRAMES],
+    xfade_r: [f32; ENGINE_BLOCK_FRAMES],
     strip_peaks_l: [f32; 64],
     strip_peaks_r: [f32; 64],
     smooth_master_l: f32,
@@ -1446,14 +1697,14 @@ struct EngineWorker {
 impl EngineWorker {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        ws: CompiledWorkspace,
-        initial_tick: ScoreTick,
         sample_rate: u32,
         producer: rtrb::Producer<[f32; 2]>,
         cursors: Arc<PcmRingCursors>,
         telemetry: Arc<SharedTelemetry>,
         waker: Option<Waker>,
         enable_shm: bool,
+        vocal_playing_flag: Arc<AtomicBool>,
+        loader_tx: mpsc::Sender<LoaderMsg>,
     ) -> Self {
         let shm_writer = if enable_shm {
             let path = xdg_runtime_dir().join("telemetry.shm");
@@ -1461,12 +1712,15 @@ impl EngineWorker {
         } else {
             None
         };
-        let mut worker = Self {
+        Self {
             topo: SessionTopology::default(),
             executor: None,
-            plugin_host: MainThreadHost::new(),
             plugin_handles: Vec::new(),
-            vocal_playing_flag: Arc::new(AtomicBool::new(false)),
+            fading_out: None,
+            active_load_seq: 0,
+            user_seeked: false,
+            loader_tx,
+            vocal_playing_flag,
             schedule: GestureSchedule::default(),
             chase: true,
             audition_cache: AuditionCache::default(),
@@ -1496,6 +1750,8 @@ impl EngineWorker {
             waker,
             out_l: [0.0; ENGINE_BLOCK_FRAMES],
             out_r: [0.0; ENGINE_BLOCK_FRAMES],
+            xfade_l: [0.0; ENGINE_BLOCK_FRAMES],
+            xfade_r: [0.0; ENGINE_BLOCK_FRAMES],
             strip_peaks_l: [0.0; 64],
             strip_peaks_r: [0.0; 64],
             smooth_master_l: 0.0,
@@ -1503,75 +1759,79 @@ impl EngineWorker {
             smooth_strip_l: [0.0; 64],
             smooth_strip_r: [0.0; 64],
             smooth_node_cpu: BTreeMap::new(),
-        };
-        worker.load_workspace(&ws, Some(initial_tick));
-        worker.publish_snapshot(0);
-        worker.telemetry.mark_loaded();
-        worker
+        }
     }
 
-    fn load_workspace(&mut self, ws: &CompiledWorkspace, seek_to: Option<ScoreTick>) {
-        // Drop old executor (and any HostedPluginKernel processors) BEFORE unloading
-        // main-thread plugin controllers.
-        self.executor = None;
-        for handle in self.plugin_handles.drain(..) {
-            let _ = self.plugin_host.unload(handle);
+    fn retire_off_thread(
+        &self,
+        executor: Option<GraphExecutor>,
+        plugin_handles: Vec<PluginHandle>,
+    ) {
+        if executor.is_none() && plugin_handles.is_empty() {
+            return;
         }
+        let _ = self.loader_tx.send(LoaderMsg::Retire {
+            executor,
+            plugin_handles,
+        });
+    }
 
-        let topo = ensure_renderable_topology(ws);
-        let (schedule, lowered) = desk_gestures(ws, &topo, self.sample_rate);
-        let mut warnings = Vec::new();
-        let mut kernels = instantiate_desk_kernels(
-            ws,
-            &topo,
-            &lowered,
-            self.sample_rate,
-            false,
-            Some(self.vocal_playing_flag.clone()),
-            &mut self.plugin_host,
-            &mut self.plugin_handles,
-            &mut warnings,
-        );
-        if let Some(first_warn) = warnings.first() {
+    /// Seamlessly swap in a background-prepared revision with ZERO blocking on the audio
+    /// producer thread, using a ~10.67 ms equal-power crossfade when playing the same piece.
+    fn swap_prepared(&mut self, prep: PreparedRevision) {
+        if prep.seq < self.active_load_seq {
+            self.retire_off_thread(prep.executor, prep.plugin_handles);
+            return;
+        }
+        self.active_load_seq = prep.seq;
+
+        if let Some(first_warn) = prep.warnings.first() {
             let mut slot = self.telemetry.audio_error.lock().unwrap();
             if slot.is_none() {
                 *slot = Some(first_warn.clone());
             }
         }
-        let end_tick = topo
-            .spine
-            .sections
-            .last()
-            .map(|s| s.span.end)
-            .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
-        let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
-        self.total_frames = ((total_secs * self.sample_rate as f64).ceil() as u64).max(256);
-        self.audition_cache =
-            AuditionCache::attach(&topo, &mut kernels, &schedule, self.total_frames as usize);
-        let mut executor = GraphExecutor::new(&topo, kernels).ok();
-        if let Some(exec) = &mut executor {
-            exec.reserve_gestures(&schedule);
+
+        // Flush any already-fading previous revision off-thread before starting a new crossfade
+        if let Some(old_fade) = self.fading_out.take() {
+            self.retire_off_thread(old_fade.executor, old_fade.plugin_handles);
         }
 
-        let mut strip_nodes = Vec::new();
-        for tr in &topo.tracks {
-            if let Some(nid) = tr.insert_nodes.last().copied().or(tr.instrument_node) {
-                strip_nodes.push(nid);
-            }
-        }
-        for bus in &topo.buses {
-            if bus.bus_id != "master" {
-                strip_nodes.push(bus.insert_nodes.last().copied().unwrap_or(bus.node_id));
-            }
-        }
-        strip_nodes.truncate(64);
+        let same_piece = !prep.is_initial
+            && !self.topo.piece_name.is_empty()
+            && self.topo.piece_name == prep.topo.piece_name;
+        let should_crossfade = self.playing
+            && same_piece
+            && self.executor.is_some()
+            && !self.bounce_player.enabled
+            && !self.render_player.enabled;
 
-        self.topo = topo;
-        self.update_loop_frames();
-        self.schedule = schedule;
+        let old_executor = self.executor.take();
+        let old_handles = std::mem::take(&mut self.plugin_handles);
+        let old_schedule = std::mem::replace(&mut self.schedule, prep.schedule);
+        let old_cache = std::mem::replace(&mut self.audition_cache, prep.audition_cache);
+
+        if should_crossfade {
+            self.fading_out = Some(FadingRevision {
+                executor: old_executor,
+                plugin_handles: old_handles,
+                schedule: old_schedule,
+                audition_cache: old_cache,
+                xfade_pos: 0,
+                xfade_len: REVISION_CROSSFADE_FRAMES,
+            });
+        } else {
+            self.retire_off_thread(old_executor, old_handles);
+        }
+
+        self.topo = prep.topo;
+        self.total_frames = prep.total_frames;
+        self.executor = prep.executor;
+        self.plugin_handles = prep.plugin_handles;
+        self.strip_nodes = prep.strip_nodes;
         self.chase = true;
-        self.executor = executor;
-        self.strip_nodes = strip_nodes;
+        self.update_loop_frames();
+
         self.smooth_node_cpu = self
             .executor
             .iter()
@@ -1579,9 +1839,13 @@ impl EngineWorker {
             .map(|&(id, _)| (id, 0.))
             .collect();
         *self.telemetry.node_cpu_pct.lock().unwrap() = self.smooth_node_cpu.clone();
-        self.render_player.clear();
+        if !same_piece {
+            self.render_player.clear();
+        }
 
-        if let Some(t) = seek_to {
+        if let Some(t) = prep.seek_to
+            && !self.user_seeked
+        {
             let secs = self.topo.spine.ticks_to_seconds(t).0;
             self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
                 .min(self.total_frames.saturating_sub(1));
@@ -1591,6 +1855,8 @@ impl EngineWorker {
         self.warm_completed = None;
         self.warm_next = None;
         self.start_warming();
+        self.publish_snapshot(0);
+        self.telemetry.mark_loaded();
     }
 
     fn start_warming(&mut self) {
@@ -1766,6 +2032,7 @@ impl EngineWorker {
                 | EngineCmd::AllNotesOff
                 | EngineCmd::Shutdown
                 | EngineCmd::LoadWorkspace(_)
+                | EngineCmd::SwapPrepared(_)
         );
         let restart = self.warm_next.is_some() && changed_mix;
         if edits_audio {
@@ -1810,6 +2077,10 @@ impl EngineWorker {
                 self.publish_snapshot(0);
             }
             EngineCmd::SeekTick(tick) => {
+                self.user_seeked = true;
+                if let Some(old_fade) = self.fading_out.take() {
+                    self.retire_off_thread(old_fade.executor, old_fade.plugin_handles);
+                }
                 let secs = self.topo.spine.ticks_to_seconds(tick).0;
                 self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
                     .min(self.total_frames.saturating_sub(1));
@@ -1911,9 +2182,17 @@ impl EngineWorker {
                 self.audition_tail_frames = self.audition_tail_frames.min(ENGINE_BLOCK_FRAMES * 4);
             }
             EngineCmd::LoadWorkspace(ws) => {
-                self.load_workspace(&ws, None);
-                self.publish_snapshot(0);
-                self.telemetry.mark_loaded();
+                // Fallback if sent directly on channel: dispatch onto background loader thread
+                let next_seq = self.active_load_seq.saturating_add(1);
+                let _ = self.loader_tx.send(LoaderMsg::Prepare {
+                    seq: next_seq,
+                    ws,
+                    is_initial: false,
+                    seek_to: None,
+                });
+            }
+            EngineCmd::SwapPrepared(prep) => {
+                self.swap_prepared(*prep);
             }
             EngineCmd::LoadAbxClips {
                 clips,
@@ -2013,7 +2292,7 @@ impl EngineWorker {
                 let chase = playing && std::mem::take(&mut self.chase);
                 let pending = &self.pending_gestures;
 
-                let (ml, mr) = exec.render_block_live(
+                let (mut ml, mut mr) = exec.render_block_live(
                     &schedule.tempo,
                     sample_rate,
                     frame_pos,
@@ -2054,6 +2333,59 @@ impl EngineWorker {
                 }
                 self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
                 self.pending_gestures.clear();
+
+                // Equal-power crossfade from retiring revision -> freshly swapped revision (~10.67 ms)
+                if let Some(mut old) = self.fading_out.take() {
+                    if let Some(old_exec) = old.executor.as_mut() {
+                        old.audition_cache.set_transport_active(playing);
+                        let old_sched = &old.schedule;
+                        old_exec.render_block_live(
+                            &old_sched.tempo,
+                            sample_rate,
+                            frame_pos,
+                            n,
+                            |node_id, slice, out_events| {
+                                if playing {
+                                    old_sched.events_for_block(
+                                        node_id,
+                                        slice.start_frame,
+                                        slice.frames,
+                                        out_events,
+                                    );
+                                }
+                            },
+                            &self.mix_overrides,
+                            &[],
+                            &mut self.xfade_l[..n],
+                            &mut self.xfade_r[..n],
+                            &mut [],
+                            &mut [],
+                        );
+                        let mut peak_l = 0.0_f32;
+                        let mut peak_r = 0.0_f32;
+                        for i in 0..n {
+                            let pos = old.xfade_pos + i;
+                            if pos < old.xfade_len {
+                                let t = (pos as f32 + 0.5) / old.xfade_len as f32;
+                                let angle = t * std::f32::consts::FRAC_PI_2;
+                                let g_old = angle.cos();
+                                let g_new = angle.sin();
+                                self.out_l[i] = self.xfade_l[i] * g_old + self.out_l[i] * g_new;
+                                self.out_r[i] = self.xfade_r[i] * g_old + self.out_r[i] * g_new;
+                            }
+                            peak_l = peak_l.max(self.out_l[i].abs());
+                            peak_r = peak_r.max(self.out_r[i].abs());
+                        }
+                        ml = peak_l;
+                        mr = peak_r;
+                    }
+                    old.xfade_pos = old.xfade_pos.saturating_add(n);
+                    if old.xfade_pos >= old.xfade_len {
+                        self.retire_off_thread(old.executor, old.plugin_handles);
+                    } else {
+                        self.fading_out = Some(old);
+                    }
+                }
 
                 if playing {
                     self.advance_playhead(n as u64);
@@ -2173,9 +2505,19 @@ impl EngineWorker {
 
 impl Drop for EngineWorker {
     fn drop(&mut self) {
-        self.executor = None;
-        for handle in self.plugin_handles.drain(..) {
-            let _ = self.plugin_host.unload(handle);
+        if let Some(old_fade) = self.fading_out.take() {
+            let _ = self.loader_tx.send(LoaderMsg::Retire {
+                executor: old_fade.executor,
+                plugin_handles: old_fade.plugin_handles,
+            });
+        }
+        let exec = self.executor.take();
+        let handles = std::mem::take(&mut self.plugin_handles);
+        if exec.is_some() || !handles.is_empty() {
+            let _ = self.loader_tx.send(LoaderMsg::Retire {
+                executor: exec,
+                plugin_handles: handles,
+            });
         }
     }
 }
@@ -2364,5 +2706,94 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
         }
         assert!((out_l[0] - 0.5).abs() < 1e-6);
         assert!((out_r[0] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hot_reload_mid_playback_has_zero_dropout_and_swaps_to_new_revision() {
+        let src_v1 = r#"piece seamless_reload_test
+meter 4/4
+tempo 120bpm
+key C major
+form main:8
+harmony main = | Cmaj7 | Cmaj7 | Fmaj7 | G7 | Cmaj7 | Am7 | Dm7 | G7 |
+
+part pad in main : Poly {
+  score {
+    | c4:w | e4:w | f4:w | g4:w | c4:w | a3:w | d4:w | g4:w |
+  }
+}
+
+track pad = pad -> synth.studio() -> master @ -4.0dB
+"#;
+        let src_v2 = src_v1.replace("@ -4.0dB", "@ -1.0dB");
+        let ws1 = compile_source_str("seamless_reload_test.mz", src_v1).expect("compile v1");
+        let ws2 = compile_source_str("seamless_reload_test.mz", &src_v2).expect("compile v2");
+
+        // Real-time paced silent NullSink (`fast_null_sink = false`) so ring-buffer underruns
+        // would show up immediately if the audio producer thread ever stalled on reload!
+        let engine = EngineHandle::start(ws1, ScoreTick::ZERO, true, false, None)
+            .expect("start silent engine");
+        assert!(
+            engine.wait_until_ready(Duration::from_secs(10)),
+            "initial workspace load ready"
+        );
+        let gen1 = engine.loaded_generation();
+        assert!(gen1 >= 1);
+
+        engine.send(EngineCmd::Play);
+        let warmup_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < warmup_deadline {
+            let snap = engine.telemetry();
+            if snap.current_frame >= 2048 && snap.master_peak_l.max(snap.master_peak_r) > 1e-4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pre = engine.telemetry();
+        assert!(pre.playing != 0, "engine should be playing before hot-reload");
+        assert!(
+            pre.master_peak_l.max(pre.master_peak_r) > 1e-4,
+            "v1 audio must be audible before hot-reload"
+        );
+        let underruns_before = engine.underrun_count();
+
+        // Trigger off-thread hot-reload mid-playback!
+        engine.load_workspace(ws2);
+
+        let swap_deadline = Instant::now() + Duration::from_secs(5);
+        let mut min_peak_during_swap = f32::MAX;
+        let mut swapped = false;
+        while Instant::now() < swap_deadline {
+            let snap = engine.telemetry();
+            let pk = snap.master_peak_l.max(snap.master_peak_r);
+            min_peak_during_swap = min_peak_during_swap.min(pk);
+            if engine.loaded_generation() > gen1 {
+                swapped = true;
+                // Let crossfade complete and render a few blocks of v2
+                std::thread::sleep(Duration::from_millis(40));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+
+        let post = engine.telemetry();
+        let underruns_after = engine.underrun_count();
+        engine.shutdown();
+
+        assert!(swapped, "background loader must swap in v2 revision");
+        assert_eq!(
+            underruns_after, underruns_before,
+            "mid-playback hot-reload must produce ZERO ring-buffer underruns"
+        );
+        assert!(post.playing != 0, "playing state must be preserved across same-piece reload");
+        assert!(
+            post.current_frame > pre.current_frame,
+            "playhead must continue advancing smoothly across reload"
+        );
+        assert!(
+            min_peak_during_swap > 1e-4 && post.master_peak_l.max(post.master_peak_r) > 1e-4,
+            "audio output must remain continuously audible through crossfade (min={min_peak_during_swap}, post={})",
+            post.master_peak_l.max(post.master_peak_r)
+        );
     }
 }

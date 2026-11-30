@@ -32,8 +32,8 @@ pub use headless::{
 };
 pub use state::{
     AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskLayout, DeskState, Dock, DockMode,
-    FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, RailTab, ReviewTab, Selection,
-    SketchHighlight, SourceTab, Stage,
+    DrumBand, FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, RailTab, ReviewTab,
+    Selection, SketchHighlight, SourceTab, Stage, TimelineGeometry,
 };
 
 use anyhow::Result;
@@ -987,11 +987,332 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         st.zoom_arrangement(3.0, 0.5);
         assert!(st.strips[0].mute && st.looping && st.camera.zoom > 1.5);
 
-        st.open_piece_path(&b);
+        st.open_piece_path_sync(&b);
         assert_eq!(st.topology.piece_name, "piece_b");
         assert!(!st.strips[0].mute, "mute must reset on piece switch");
         assert!(!st.strips[0].solo, "solo must reset on piece switch");
         assert!(!st.looping, "loop must reset to OFF on piece switch");
         assert!((st.camera.zoom - 1.0).abs() < 1e-3, "zoom must reset on piece switch");
+    }
+
+    #[test]
+    fn cursor_and_playhead_anchored_zoom_stay_pixel_locked() {
+        let mut st = DeskState::demo_session(true);
+        st.viewport = (1680.0, 980.0);
+
+        // Start zoomed in mid-song so clamping at 0 / end doesn't distort anchor invariance
+        st.zoom_arrangement(4.0, 0.5);
+        let g0 = st.timeline_geometry();
+        assert!(!g0.is_fit());
+        let cursor_local_x = g0.width * 0.37;
+        let cursor_x = g0.origin_x + cursor_local_x;
+        let anchor_beat = g0.x_to_beat(cursor_local_x);
+
+        // Zoom in 3 steps then back out 3 exact inverse steps -> anchor_beat stays pixel-locked!
+        for _ in 0..3 {
+            st.zoom_arrangement_at_x(1.25, cursor_x, g0.origin_x);
+            let g = st.timeline_geometry();
+            let x_now = g.beat_to_x(anchor_beat);
+            assert!(
+                (x_now - cursor_local_x).abs() < 0.5,
+                "zoom-in drifted anchor beat: expected {cursor_local_x:.2}px, got {x_now:.2}px"
+            );
+        }
+        for _ in 0..3 {
+            st.zoom_arrangement_at_x(0.8, cursor_x, g0.origin_x);
+            let g = st.timeline_geometry();
+            let x_now = g.beat_to_x(anchor_beat);
+            assert!(
+                (x_now - cursor_local_x).abs() < 0.5,
+                "zoom-out drifted anchor beat: expected {cursor_local_x:.2}px, got {x_now:.2}px"
+            );
+            assert!(
+                g.scroll_beat > 0.0,
+                "zooming out while still zoomed must NEVER jump scroll_beat back to 0.0"
+            );
+        }
+
+        // Keyboard zoom (`+`/`-`) anchors strictly to playhead when playhead is visible
+        let visible_mid_tick = ScoreTick(
+            ((st.timeline_geometry().scroll_beat + st.timeline_geometry().visible_beats() * 0.30)
+                * CANONICAL_PPQ as f64) as i64,
+        );
+        st.seek_to_tick(visible_mid_tick);
+        let ph_beat = st.playhead_beat();
+        let ph_x_before = st.timeline_geometry().beat_to_x(ph_beat);
+        st.zoom_arrangement_keyboard(1.25);
+        let ph_x_after = st.timeline_geometry().beat_to_x(ph_beat);
+        assert!(
+            (ph_x_after - ph_x_before).abs() < 0.5,
+            "keyboard zoom must keep visible playhead pixel-locked ({ph_x_before:.2} vs {ph_x_after:.2})"
+        );
+        st.zoom_arrangement_keyboard(0.8);
+        let ph_x_back = st.timeline_geometry().beat_to_x(ph_beat);
+        assert!(
+            (ph_x_back - ph_x_before).abs() < 0.5,
+            "keyboard zoom-out must restore playhead pixel X ({ph_x_before:.2} vs {ph_x_back:.2})"
+        );
+
+        // When playhead is off-screen, keyboard zoom anchors to viewport center!
+        st.seek_to_tick(ScoreTick::ZERO);
+        let g_pre = st.timeline_geometry();
+        if g_pre.beat_to_x(0.0) < 0.0 {
+            let center_x = g_pre.width * 0.5;
+            let center_beat = g_pre.x_to_beat(center_x);
+            st.zoom_arrangement_keyboard(1.25);
+            let center_x_after = st.timeline_geometry().beat_to_x(center_beat);
+            assert!(
+                (center_x_after - center_x).abs() < 0.5,
+                "off-screen playhead keyboard zoom must lock viewport center"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_playhead_auto_scrolls_pauses_on_manual_scroll_and_toggles_via_f() {
+        let mut st = DeskState::demo_session(true);
+        st.viewport = (1680.0, 980.0);
+        assert!(st.follow_playhead, "Follow playhead defaults to ON");
+
+        // Toggle via `F` keyboard shortcut
+        let mut tx = rune::Tx::default();
+        let f_key = rune::KeyEvent {
+            key: rune::Key::Text("f".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(keys::on_key(&mut st, &f_key, &mut tx));
+        assert!(!st.follow_playhead, "F toggles Follow off");
+        assert!(keys::on_key(&mut st, &f_key, &mut tx));
+        assert!(st.follow_playhead, "F toggles Follow back on");
+
+        // Zoom in 4x at bar 1 and play: advancing playhead past 85% edge triggers clean page-turn
+        st.seek_to_tick(ScoreTick::ZERO);
+        st.zoom_arrangement(4.0, 0.0);
+        st.playing = true;
+        let g0 = st.timeline_geometry();
+        assert!((g0.scroll_beat - 0.0).abs() < 1e-3);
+        let past_edge_beat = g0.visible_beats() * 0.90;
+        st.telemetry.current_tick = (past_edge_beat * CANONICAL_PPQ as f64) as i64;
+        assert!(
+            st.update_follow_playhead(),
+            "Follow must auto-scroll when playhead crosses 85% viewport edge"
+        );
+        let g1 = st.timeline_geometry();
+        assert!(g1.scroll_beat > 0.0, "scroll_beat advanced cleanly");
+        let ph_x = g1.beat_to_x(st.playhead_beat());
+        assert!(
+            ph_x >= g1.width * 0.10 && ph_x <= g1.width * 0.25,
+            "page-turn should place playhead near ~15% from left edge (got {:.1}%)",
+            (ph_x / g1.width) * 100.0
+        );
+
+        // Manual horizontal scroll during playback automatically pauses Follow!
+        st.pan_arrangement(80.0, g1.width);
+        assert!(
+            !st.follow_playhead,
+            "manual horizontal scroll while playing must pause Follow so viewport isn't yanked back"
+        );
+        // Advancing playhead further does NOT yank viewport while paused
+        let scroll_manual = st.camera.scroll_beat;
+        st.telemetry.current_tick =
+            ((scroll_manual + g1.visible_beats() * 0.95) * CANONICAL_PPQ as f64) as i64;
+        assert!(!st.update_follow_playhead());
+        assert!((st.camera.scroll_beat - scroll_manual).abs() < 1e-6);
+
+        // Pressing Home resumes Follow cleanly and jumps back to bar 1
+        st.jump_home();
+        assert!(st.follow_playhead, "Home should resume auto-paused Follow");
+        assert!((st.camera.scroll_beat - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drum_detection_stratifies_bands_and_dense_melodic_lanes_never_truncate() {
+        let mut st = DeskState::demo_session(true);
+        let kit_idx = st
+            .topology
+            .tracks
+            .iter()
+            .position(|t| t.track_id == "kit")
+            .expect("centrifuge kit track");
+        assert!(st.is_drum_track(kit_idx), "kit track detected as drums");
+        let gtr_idx = st
+            .topology
+            .tracks
+            .iter()
+            .position(|t| t.track_id == "gtr")
+            .expect("centrifuge gtr track");
+        assert!(!st.is_drum_track(gtr_idx), "gtr track is melodic, not drums");
+
+        let kit_bands: std::collections::HashSet<DrumBand> = st
+            .timeline_clips
+            .iter()
+            .filter(|c| c.track_index == kit_idx)
+            .filter_map(|c| c.drum_band)
+            .collect();
+        assert!(kit_bands.contains(&DrumBand::Low), "kick hits mapped to Low band");
+        assert!(kit_bands.contains(&DrumBand::Mid), "snare hits mapped to Mid band");
+        assert!(kit_bands.contains(&DrumBand::High), "hat hits mapped to High band");
+
+        // Verify vertical lane height zoom steps cleanly across Compact / Medium / Tall
+        st.lane_zoom_level = 0;
+        assert_eq!(st.lane_track_height(), 34.0);
+        st.step_lane_zoom(1);
+        assert_eq!(st.lane_track_height(), 52.0);
+        st.step_lane_zoom(1);
+        assert_eq!(st.lane_track_height(), 80.0);
+
+        // Verify a 1,000-note dense melodic track spanning 160 bars (640 beats) NEVER truncates!
+        let total_beats = 640.0;
+        let geom = state::ArrangementCamera::default().geometry(total_beats, 0.0, 1200.0);
+        let mut dense_clips = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let beat = (i as f64 / 1000.0) * (total_beats - 0.5);
+            dense_clips.push(state::TimelineClip {
+                track_index: 0,
+                start: ScoreTick((beat * CANONICAL_PPQ as f64) as i64),
+                dur: ScoreTick(CANONICAL_PPQ / 2),
+                pitch_norm: 0.2 + ((i % 5) as f32) * 0.15,
+                midi: 48.0 + (i % 12) as f32,
+                velocity: 0.8,
+                drum_band: None,
+            });
+        }
+        let bars = lanes_view::collect_melodic_lane_bars(&dense_clips, &[0], geom, 52.0);
+        assert!(!bars.is_empty());
+        assert!(
+            bars.iter().any(|b| b.x0 < 20.0),
+            "bar 1 must render melodic bars"
+        );
+        assert!(
+            bars.iter().any(|b| b.x1 > 1170.0),
+            "bar 160 must render melodic bars (ZERO 180-note truncation!)"
+        );
+    }
+
+    #[test]
+    fn flow_graph_layout_computes_routed_edges_and_arrowheads_for_piece_and_drilled_views() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let spine_path = build_25_track_12_bus_fixture(tmp.path());
+        let mut st = DeskState::load_project_dir(&spine_path, true);
+        st.dock = Some(Dock::Flow);
+        st.flow_mode = FlowMode::Graph;
+        st.flow_drill = FlowDrill::Piece;
+
+        let layout = mixer_view::compute_flow_graph_layout(&st);
+        assert!(
+            layout.columns.len() >= 4,
+            "multi-hop buses (kick_bus -> drums_bus -> master) should produce >= 4 columns, got {}",
+            layout.columns.len()
+        );
+        assert!(!layout.edges.is_empty(), "piece graph must compute real routed edges");
+        assert!(
+            layout
+                .edges
+                .iter()
+                .any(|e| e.kind == mixer_view::FlowEdgeKind::Main),
+            "piece graph must contain Main routing arrows"
+        );
+        assert!(
+            layout
+                .edges
+                .iter()
+                .any(|e| e.kind == mixer_view::FlowEdgeKind::Sidechain),
+            "piece graph must contain amber Sidechain arrow for bass_bus"
+        );
+
+        for edge in &layout.edges {
+            let src = &layout.nodes[edge.from_idx];
+            let dst = &layout.nodes[edge.to_idx];
+            assert!(
+                (edge.start[0] - (src.rect[0] + src.rect[2])).abs() < 1.0,
+                "edge start X must sit on source right output port"
+            );
+            assert!(
+                (edge.end[0] - dst.rect[0]).abs() < 1.0,
+                "edge end X must sit on target left input port"
+            );
+            assert!(edge.waypoints.len() >= 2);
+            assert!(
+                edge.arrowhead[0][0] > edge.arrowhead[1][0]
+                    && edge.arrowhead[0][0] > edge.arrowhead[2][0],
+                "arrowhead tip must point right into target port"
+            );
+        }
+
+        // Selecting a bus highlights its upstream + downstream path and dims unrelated edges!
+        let bass_bus_nid = st
+            .strips
+            .iter()
+            .find(|s| s.is_bus && s.id == "bass_bus")
+            .unwrap()
+            .node_id;
+        st.selected_flow_node = Some(bass_bus_nid);
+        let hi_layout = mixer_view::compute_flow_graph_layout(&st);
+        assert!(hi_layout.edges.iter().any(|e| e.highlighted));
+        assert!(hi_layout.edges.iter().any(|e| e.dimmed));
+
+        // Drilled-in Bus view (`Open >`)
+        st.flow_drill = FlowDrill::Bus("drums_bus".into());
+        let bus_layout = mixer_view::compute_flow_graph_layout(&st);
+        assert!(
+            !bus_layout.edges.is_empty(),
+            "drilled-in Bus view must compute routed track/sub-bus -> bus -> output edges"
+        );
+
+        // Drilled-in Track chain view
+        st.flow_drill = FlowDrill::Track(0);
+        let trk_layout = mixer_view::compute_flow_graph_layout(&st);
+        assert!(
+            !trk_layout.edges.is_empty(),
+            "drilled-in Track view must connect instrument -> inserts -> output bus"
+        );
+    }
+
+    #[test]
+    fn open_piece_path_compiles_asynchronously_without_blocking_ui_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("piece_async_a.mz");
+        let b = tmp.path().join("piece_async_b.mz");
+        let broken = tmp.path().join("broken_piece.mz");
+        std::fs::write(&a, minimal_piece_src("piece_async_a")).unwrap();
+        std::fs::write(&b, minimal_piece_src("piece_async_b")).unwrap();
+        std::fs::write(&broken, "piece broken_piece\nthis is not valid syntax @@@\n").unwrap();
+
+        let mut st = DeskState::load_project_dir(&a, true);
+        assert_eq!(st.topology.piece_name, "piece_async_a");
+
+        // Trigger async piece open — must return immediately (< 25ms) without freezing UI thread!
+        let t0 = std::time::Instant::now();
+        st.open_piece_path(&b);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(25),
+            "open_piece_path must return immediately on UI thread (took {elapsed:?})"
+        );
+        assert!(
+            st.loading_piece_label.is_some(),
+            "loading_piece_label must be set while background compile runs"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while st.loading_piece_label.is_some() && std::time::Instant::now() < deadline {
+            st.poll_background_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(st.loading_piece_label.is_none());
+        assert_eq!(st.topology.piece_name, "piece_async_b");
+
+        // Opening a broken file must keep the previous working piece live and show error banner!
+        st.open_piece_path(&broken);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while st.loading_piece_label.is_some() && std::time::Instant::now() < deadline2 {
+            st.poll_background_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            st.topology.piece_name, "piece_async_b",
+            "compile failure must keep previous working piece live"
+        );
+        assert!(st.error_banner.is_some(), "compile failure must display error banner");
     }
 }

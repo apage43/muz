@@ -16,16 +16,46 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     let (producer, mut consumer) = rtrb::RingBuffer::new(RING_CAPACITY_FRAMES);
     let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
     let telemetry = Arc::new(SharedTelemetry::new(Default::default(), String::new()));
+    let vocal_playing_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let load_seq = Arc::new(AtomicU64::new(1));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+    let (loader_tx, loader_rx) = mpsc::channel::<LoaderMsg>();
+    let loader_vocal = vocal_playing_flag.clone();
+    let loader_stop = stop_flag.clone();
+    let loader_seq = load_seq.clone();
+    let loader_handle = std::thread::Builder::new()
+        .name("mz-profile-loader".into())
+        .spawn(move || {
+            run_loader_reaper_thread(
+                loader_rx,
+                cmd_tx,
+                loader_seq,
+                DEFAULT_SAMPLE_RATE,
+                loader_vocal,
+                loader_stop,
+            );
+        })?;
+    let _ = loader_tx.send(LoaderMsg::Prepare {
+        seq: 1,
+        ws: Box::new(ws),
+        is_initial: true,
+        seek_to: Some(ScoreTick::ZERO),
+    });
+
     let mut worker = EngineWorker::new(
-        ws,
-        ScoreTick::ZERO,
         DEFAULT_SAMPLE_RATE,
         producer,
         cursors.clone(),
         telemetry,
         None,
         false,
+        vocal_playing_flag,
+        loader_tx.clone(),
     );
+    if let Ok(cmd) = cmd_rx.recv() {
+        worker.handle_cmd(cmd);
+    }
     anyhow::ensure!(worker.executor.is_some());
     if let Some(error) = worker.telemetry.take_error() {
         anyhow::bail!(error);
@@ -132,6 +162,10 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     }
     let (sink_underruns, missing_frames) = sink.join().unwrap();
     let cached_blocks = worker.audition_cache.hits().map(|(_, n)| n).sum();
+    let waves = worker.executor.as_ref().unwrap().wave_times().to_vec();
+    drop(worker);
+    let _ = loader_tx.send(LoaderMsg::Shutdown);
+    let _ = loader_handle.join();
     Ok(DeskBlockProfile {
         block_ms,
         sink_underruns,
@@ -139,7 +173,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
         warm_seconds,
         cached_blocks,
         nodes,
-        waves: worker.executor.as_ref().unwrap().wave_times().to_vec(),
+        waves,
         warm_diff: reference.filter(|(l, _)| !l.is_empty()).map(|(l, _)| {
             (
                 peak,

@@ -19,14 +19,15 @@ use crate::state::{
 };
 use crate::theme;
 use crate::widgets::{
-    body_bold, body_text, button_ok, close_button, compact_button, compact_toggle, control_mono,
-    control_text, dot, heading_text, link, meta_bold, meta_mono, meta_text, ms_toggle, tag,
+    body_bold, body_text, button_ok, close_button, compact_button, compact_toggle, control_text,
+    dot, heading_text, link, meta_bold, meta_mono, meta_text, ms_toggle, tag,
 };
 use muz_types::NodeId;
 use rune::{
-    Color, Cursor, Drag, El, GrowthSpec, Phase, ScrollSpec, Tx, col, el, row, text,
+    Color, Cursor, Drag, El, GrowthSpec, LineCap, Path, Phase, ScrollSpec, Shape, Tx, canvas, col,
+    el, row, text,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 // ============================================================================
 // 1. Mix Dock: Horizontal Bus-Grouped Strips + Pinned Master
@@ -1000,14 +1001,1133 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
 }
 
 // ============================================================================
-// 3. Signal Flow Hierarchical Graph (`.scroll_xy().clip_rounded(0.0)`)
+// 3. Signal Flow Hierarchical Graph with Real Routed Node-to-Node Arrows
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FlowEdgeKind {
+    Main,
+    AuxSend,
+    Sidechain,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlowGraphNode {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub accent: Color,
+    pub rect: [f32; 4],
+    pub col_index: usize,
+    pub badge: Option<String>,
+    pub inspect_nid: Option<NodeId>,
+    pub represented_nodes: Vec<NodeId>,
+    pub drill: Option<FlowDrill>,
+    pub selected: bool,
+    pub on_focus_path: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlowGraphEdge {
+    pub from_idx: usize,
+    pub to_idx: usize,
+    pub kind: FlowEdgeKind,
+    pub start: [f32; 2],
+    pub end: [f32; 2],
+    pub waypoints: Vec<[f32; 2]>,
+    pub arrowhead: [[f32; 2]; 3],
+    pub highlighted: bool,
+    pub dimmed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlowGraphLayout {
+    pub width: f32,
+    pub height: f32,
+    pub columns: Vec<(String, f32, f32)>,
+    pub nodes: Vec<FlowGraphNode>,
+    pub edges: Vec<FlowGraphEdge>,
+}
+
+struct DraftNode {
+    key: String,
+    title: String,
+    subtitle: String,
+    accent: Color,
+    col_index: usize,
+    badge: Option<String>,
+    inspect_nid: Option<NodeId>,
+    represented_nodes: Vec<NodeId>,
+    drill: Option<FlowDrill>,
+    sort_group: usize,
+}
+
+/// Compute deterministic node positions, routed connector curves, and directional arrowheads
+/// for the active `Signal flow -> Graph` view (`Piece`, `Bus`, or `Track`).
+pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
+    let pad_x = 30.0_f32;
+    let pad_y = 14.0_f32;
+    let hdr_h = 22.0_f32;
+    let card_w = 216.0_f32;
+    let card_h = 58.0_f32;
+    let card_gap = 10.0_f32;
+    let col_gap = 74.0_f32;
+
+    let sidechain_count_for = |node_ids: &[NodeId]| -> usize {
+        let set: BTreeSet<NodeId> = node_ids.iter().copied().collect();
+        s.topology
+            .edges
+            .iter()
+            .filter(|e| e.is_sidechain && set.contains(&e.to))
+            .count()
+    };
+
+    let mut col_titles: Vec<String> = Vec::new();
+    let mut draft_nodes: Vec<DraftNode> = Vec::new();
+    let mut raw_edges: Vec<(usize, usize, FlowEdgeKind)> = Vec::new();
+
+    match &s.flow_drill {
+        FlowDrill::Piece => {
+            let groups = s.bus_groups();
+            let show_grouped = s.topology.tracks.len() > 16 || groups.len() > 4;
+
+            // Compute topological depth from `master` for each non-master bus so multi-hop
+            // hierarchies (`kick_bus -> drums_bus -> master`) place cleanly in left-to-right tiers.
+            let sub_buses: Vec<(usize, &StripInfo)> = s
+                .strips
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| st.is_bus && st.id != "master")
+                .collect();
+            let bus_target_map: BTreeMap<&str, &str> = sub_buses
+                .iter()
+                .map(|(_, st)| (st.id.as_str(), st.output_target.as_str()))
+                .collect();
+
+            let depth_to_master = |bus_id: &str| -> usize {
+                let mut cur = bus_id;
+                let mut depth = 1usize;
+                for _ in 0..8 {
+                    match bus_target_map.get(cur).copied() {
+                        Some("master") | Some("out") | None => break,
+                        Some(next) if next == cur => break,
+                        Some(next) => {
+                            if bus_target_map.contains_key(next) {
+                                depth += 1;
+                                cur = next;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                depth
+            };
+
+            let mut bus_depths: BTreeMap<String, usize> = BTreeMap::new();
+            let mut max_bus_depth = 0usize;
+            for (_, st) in &sub_buses {
+                let d = depth_to_master(&st.id);
+                bus_depths.insert(st.id.clone(), d);
+                max_bus_depth = max_bus_depth.max(d);
+            }
+
+            col_titles.push(if show_grouped {
+                "Groups".into()
+            } else {
+                "Tracks".into()
+            });
+            for tier in 0..max_bus_depth {
+                let lbl = if max_bus_depth == 1 {
+                    "Buses".into()
+                } else if tier + 1 == max_bus_depth {
+                    "Stem buses".into()
+                } else {
+                    "Sub-buses".into()
+                };
+                col_titles.push(lbl);
+            }
+            let master_col = 1 + max_bus_depth;
+            col_titles.push("Output".into());
+
+            // Column 0: Groups or individual Tracks
+            let mut group_node_by_bus: BTreeMap<String, usize> = BTreeMap::new();
+            let mut track_node_by_idx: BTreeMap<usize, usize> = BTreeMap::new();
+            if show_grouped {
+                for (gi, grp) in groups.iter().enumerate() {
+                    let hue = theme::bus_hue(grp.color_idx);
+                    let mut grp_cpu = 0.0_f32;
+                    let mut frozen_n = 0usize;
+                    let mut rep_nodes = Vec::new();
+                    for &ti in &grp.track_indices {
+                        if let Some(st) = s.strips.get(ti) {
+                            grp_cpu += s.strip_cpu_pct(st);
+                            rep_nodes.extend(st.chain_nodes.iter().copied());
+                            if s.freeze_status_for(&st.id) == FreezeStatus::Frozen {
+                                frozen_n += 1;
+                            }
+                        }
+                    }
+                    let sub = if frozen_n > 0 {
+                        format!(
+                            "{} tracks · {frozen_n} frozen · {grp_cpu:.1}%",
+                            grp.track_indices.len()
+                        )
+                    } else {
+                        format!("{} tracks · {grp_cpu:.1}% CPU", grp.track_indices.len())
+                    };
+                    let inspect_nid = grp
+                        .track_indices
+                        .first()
+                        .and_then(|&ti| s.strips.get(ti))
+                        .map(|st| st.node_id)
+                        .or_else(|| {
+                            grp.bus_strip_idx
+                                .and_then(|bi| s.strips.get(bi))
+                                .map(|st| st.node_id)
+                        });
+                    let idx = draft_nodes.len();
+                    group_node_by_bus.insert(grp.bus_id.clone(), idx);
+                    for &ti in &grp.track_indices {
+                        track_node_by_idx.insert(ti, idx);
+                    }
+                    draft_nodes.push(DraftNode {
+                        key: format!("fg-grp-{}", grp.bus_id),
+                        title: grp.display_name.clone(),
+                        subtitle: sub,
+                        accent: hue,
+                        col_index: 0,
+                        badge: None,
+                        inspect_nid,
+                        represented_nodes: rep_nodes,
+                        drill: Some(FlowDrill::Bus(grp.bus_id.clone())),
+                        sort_group: gi,
+                    });
+                }
+            } else {
+                for (i, st) in s.strips.iter().enumerate() {
+                    if !st.is_bus {
+                        let cpu = s.strip_cpu_pct(st);
+                        let sub = format!("→ {} · {cpu:.1}%", st.output_target);
+                        let idx = draft_nodes.len();
+                        track_node_by_idx.insert(i, idx);
+                        draft_nodes.push(DraftNode {
+                            key: format!("fg-trk-{i}"),
+                            title: st.id.clone(),
+                            subtitle: sub,
+                            accent: theme::track(i),
+                            col_index: 0,
+                            badge: None,
+                            inspect_nid: Some(st.node_id),
+                            represented_nodes: st.chain_nodes.clone(),
+                            drill: Some(FlowDrill::Track(i)),
+                            sort_group: i,
+                        });
+                    }
+                }
+            }
+
+            // Intermediate columns: Sub-buses placed by depth tier
+            let mut bus_node_by_id: BTreeMap<String, usize> = BTreeMap::new();
+            for (bi, (strip_i, st)) in sub_buses.iter().enumerate() {
+                let d = bus_depths.get(&st.id).copied().unwrap_or(1);
+                let col_idx = 1 + (max_bus_depth - d);
+                let sc = sidechain_count_for(&st.chain_nodes);
+                let cpu = s.strip_cpu_pct(st);
+                let sub = format!("→ {} · {cpu:.1}% CPU", st.output_target);
+                let idx = draft_nodes.len();
+                bus_node_by_id.insert(st.id.clone(), idx);
+                draft_nodes.push(DraftNode {
+                    key: format!("fg-bus-{strip_i}"),
+                    title: st.id.clone(),
+                    subtitle: sub,
+                    accent: theme::accent(),
+                    col_index: col_idx,
+                    badge: (sc > 0).then(|| format!("SC {sc}")),
+                    inspect_nid: Some(st.node_id),
+                    represented_nodes: st.chain_nodes.clone(),
+                    drill: Some(FlowDrill::Bus(st.id.clone())),
+                    sort_group: bi,
+                });
+            }
+
+            // Rightmost column: Master
+            if let Some((mi, m)) = s
+                .strips
+                .iter()
+                .enumerate()
+                .find(|(_, st)| st.is_bus && st.id == "master")
+            {
+                let sc = sidechain_count_for(&m.chain_nodes);
+                let sub = format!("Output · {:+.1} dB", m.gain_db);
+                let idx = draft_nodes.len();
+                bus_node_by_id.insert("master".into(), idx);
+                draft_nodes.push(DraftNode {
+                    key: format!("fg-master-{mi}"),
+                    title: "Master".into(),
+                    subtitle: sub,
+                    accent: theme::ok(),
+                    col_index: master_col,
+                    badge: (sc > 0).then(|| format!("SC {sc}")),
+                    inspect_nid: Some(m.node_id),
+                    represented_nodes: m.chain_nodes.clone(),
+                    drill: None,
+                    sort_group: 0,
+                });
+            }
+
+            // 1. Main routing edges: Groups/Tracks -> Target Bus
+            if show_grouped {
+                for (bus_id, &from_idx) in &group_node_by_bus {
+                    if let Some(&to_idx) = bus_node_by_id.get(bus_id)
+                        && from_idx != to_idx
+                    {
+                        raw_edges.push((from_idx, to_idx, FlowEdgeKind::Main));
+                    }
+                }
+            } else {
+                for (ti, &from_idx) in &track_node_by_idx {
+                    if let Some(st) = s.strips.get(*ti)
+                        && let Some(&to_idx) = bus_node_by_id.get(&st.output_target)
+                        && from_idx != to_idx
+                    {
+                        raw_edges.push((from_idx, to_idx, FlowEdgeKind::Main));
+                    }
+                }
+            }
+
+            // 2. Main routing edges: Sub-buses -> Parent Bus / Master
+            for (_, st) in &sub_buses {
+                if let Some(&from_idx) = bus_node_by_id.get(&st.id)
+                    && let Some(&to_idx) = bus_node_by_id.get(&st.output_target)
+                    && from_idx != to_idx
+                {
+                    raw_edges.push((from_idx, to_idx, FlowEdgeKind::Main));
+                }
+            }
+
+            // 3. Explicit track aux sends (`TrackBinding::extra_sends`)
+            for (ti, tr) in s.topology.tracks.iter().enumerate() {
+                if let Some(&from_idx) = track_node_by_idx.get(&ti) {
+                    for send in &tr.extra_sends {
+                        if let Some(&to_idx) = bus_node_by_id.get(&send.bus_id)
+                            && from_idx != to_idx
+                        {
+                            raw_edges.push((from_idx, to_idx, FlowEdgeKind::AuxSend));
+                        }
+                    }
+                }
+            }
+
+            // 4. Topology AudioEdges for sidechains & bus-to-bus aux sends
+            add_topology_aux_and_sidechain_edges(s, &draft_nodes, &mut raw_edges);
+        }
+        FlowDrill::Bus(bus_id) => {
+            col_titles.push(format!("Into {}", theme::humanize_bus_name(bus_id)));
+            col_titles.push("Bus".into());
+
+            let mut track_node_by_idx: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut bus_node_by_id: BTreeMap<String, usize> = BTreeMap::new();
+
+            // Column 0: tracks & child sub-buses feeding `bus_id`
+            for (ti, tr) in s.topology.tracks.iter().enumerate() {
+                if tr.output_bus == *bus_id
+                    && let Some(st) = s.strips.get(ti)
+                {
+                    let cpu = s.strip_cpu_pct(st);
+                    let sub = format!("{} · {cpu:.1}%", st.device_label);
+                    let idx = draft_nodes.len();
+                    track_node_by_idx.insert(ti, idx);
+                    draft_nodes.push(DraftNode {
+                        key: format!("fg-btrk-{ti}"),
+                        title: st.id.clone(),
+                        subtitle: sub,
+                        accent: theme::track(ti),
+                        col_index: 0,
+                        badge: (s.freeze_status_for(&st.id) == FreezeStatus::Frozen)
+                            .then(|| "Frozen".into()),
+                        inspect_nid: Some(st.node_id),
+                        represented_nodes: st.chain_nodes.clone(),
+                        drill: Some(FlowDrill::Track(ti)),
+                        sort_group: ti,
+                    });
+                }
+            }
+            for (si, st) in s.strips.iter().enumerate() {
+                if st.is_bus && st.id != *bus_id && st.output_target == *bus_id {
+                    let sc = sidechain_count_for(&st.chain_nodes);
+                    let cpu = s.strip_cpu_pct(st);
+                    let idx = draft_nodes.len();
+                    bus_node_by_id.insert(st.id.clone(), idx);
+                    draft_nodes.push(DraftNode {
+                        key: format!("fg-bsub-{si}"),
+                        title: st.id.clone(),
+                        subtitle: format!("Sub-bus · {cpu:.1}% CPU"),
+                        accent: theme::accent(),
+                        col_index: 0,
+                        badge: (sc > 0).then(|| format!("SC {sc}")),
+                        inspect_nid: Some(st.node_id),
+                        represented_nodes: st.chain_nodes.clone(),
+                        drill: Some(FlowDrill::Bus(st.id.clone())),
+                        sort_group: 1000 + si,
+                    });
+                }
+            }
+
+            // Column 1: the drilled-in Bus card itself
+            let self_bus_strip = s.strips.iter().find(|st| st.is_bus && st.id == *bus_id);
+            let self_bus_idx = self_bus_strip.map(|st| {
+                let sc = sidechain_count_for(&st.chain_nodes);
+                let idx = draft_nodes.len();
+                bus_node_by_id.insert(st.id.clone(), idx);
+                draft_nodes.push(DraftNode {
+                    key: format!("fg-bus-self-{}", st.id),
+                    title: st.id.clone(),
+                    subtitle: format!("→ {} · {:+.1} dB", st.output_target, st.gain_db),
+                    accent: if st.id == "master" {
+                        theme::ok()
+                    } else {
+                        theme::accent()
+                    },
+                    col_index: 1,
+                    badge: (sc > 0).then(|| format!("SC {sc}")),
+                    inspect_nid: Some(st.node_id),
+                    represented_nodes: st.chain_nodes.clone(),
+                    drill: None,
+                    sort_group: 0,
+                });
+                idx
+            });
+
+            // Include external sidechain source cards in Col 0 if a sidechain keys this bus
+            if let Some(self_st) = self_bus_strip {
+                let self_nodes: BTreeSet<NodeId> = self_st.chain_nodes.iter().copied().collect();
+                let mut added_sc_strips: BTreeSet<usize> = BTreeSet::new();
+                for edge in &s.topology.edges {
+                    if edge.is_sidechain && self_nodes.contains(&edge.to) {
+                        if let Some((si, src_st)) = s
+                            .strips
+                            .iter()
+                            .enumerate()
+                            .find(|(_, st)| st.chain_nodes.contains(&edge.from))
+                        {
+                            let already_present = draft_nodes
+                                .iter()
+                                .any(|n| n.represented_nodes.contains(&edge.from));
+                            if !already_present && added_sc_strips.insert(si) {
+                                draft_nodes.push(DraftNode {
+                                    key: format!("fg-sc-src-{si}"),
+                                    title: src_st.id.clone(),
+                                    subtitle: "Sidechain key source".into(),
+                                    accent: theme::flow_sidechain(),
+                                    col_index: 0,
+                                    badge: Some("SC key".into()),
+                                    inspect_nid: Some(src_st.node_id),
+                                    represented_nodes: src_st.chain_nodes.clone(),
+                                    drill: if src_st.is_bus {
+                                        Some(FlowDrill::Bus(src_st.id.clone()))
+                                    } else {
+                                        Some(FlowDrill::Track(si))
+                                    },
+                                    sort_group: 2000 + si,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Include any Aux send target buses referenced by tracks in this bus (in Col 1 below Bus)
+            let mut aux_targets: Vec<String> = Vec::new();
+            for (&ti, _) in &track_node_by_idx {
+                if let Some(tr) = s.topology.tracks.get(ti) {
+                    for send in &tr.extra_sends {
+                        if send.bus_id != *bus_id && !aux_targets.contains(&send.bus_id) {
+                            aux_targets.push(send.bus_id.clone());
+                        }
+                    }
+                }
+            }
+            for (ai, aux_id) in aux_targets.iter().enumerate() {
+                if let Some(aux_st) = s.strips.iter().find(|st| st.is_bus && st.id == *aux_id) {
+                    let idx = draft_nodes.len();
+                    bus_node_by_id.insert(aux_st.id.clone(), idx);
+                    draft_nodes.push(DraftNode {
+                        key: format!("fg-aux-{}", aux_st.id),
+                        title: aux_st.id.clone(),
+                        subtitle: format!("Aux send · {:+.1} dB", aux_st.gain_db),
+                        accent: theme::flow_aux(),
+                        col_index: 1,
+                        badge: Some("Aux".into()),
+                        inspect_nid: Some(aux_st.node_id),
+                        represented_nodes: aux_st.chain_nodes.clone(),
+                        drill: Some(FlowDrill::Bus(aux_st.id.clone())),
+                        sort_group: 100 + ai,
+                    });
+                }
+            }
+
+            // Column 2: Downstream target Bus / Master of `bus_id` (if not master itself)
+            let downstream_idx = if let Some(self_st) = self_bus_strip
+                && self_st.id != "master"
+                && let Some(dst_st) = s
+                    .strips
+                    .iter()
+                    .find(|st| st.is_bus && st.id == self_st.output_target)
+            {
+                col_titles.push(if dst_st.id == "master" {
+                    "Output".into()
+                } else {
+                    "Next bus".into()
+                });
+                let idx = draft_nodes.len();
+                bus_node_by_id.insert(dst_st.id.clone(), idx);
+                draft_nodes.push(DraftNode {
+                    key: format!("fg-bus-dst-{}", dst_st.id),
+                    title: if dst_st.id == "master" {
+                        "Master".into()
+                    } else {
+                        dst_st.id.clone()
+                    },
+                    subtitle: format!("→ {} · {:+.1} dB", dst_st.output_target, dst_st.gain_db),
+                    accent: if dst_st.id == "master" {
+                        theme::ok()
+                    } else {
+                        theme::accent()
+                    },
+                    col_index: 2,
+                    badge: None,
+                    inspect_nid: Some(dst_st.node_id),
+                    represented_nodes: dst_st.chain_nodes.clone(),
+                    drill: (dst_st.id != "master").then(|| FlowDrill::Bus(dst_st.id.clone())),
+                    sort_group: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
+            // Connect Col 0 -> self Bus
+            if let Some(bus_idx) = self_bus_idx {
+                for (&ti, &from_idx) in &track_node_by_idx {
+                    raw_edges.push((from_idx, bus_idx, FlowEdgeKind::Main));
+                    if let Some(tr) = s.topology.tracks.get(ti) {
+                        for send in &tr.extra_sends {
+                            if let Some(&to_idx) = bus_node_by_id.get(&send.bus_id)
+                                && from_idx != to_idx
+                            {
+                                raw_edges.push((from_idx, to_idx, FlowEdgeKind::AuxSend));
+                            }
+                        }
+                    }
+                }
+                for (id, &from_idx) in &bus_node_by_id {
+                    if from_idx != bus_idx
+                        && s.strips
+                            .iter()
+                            .any(|st| st.is_bus && st.id == *id && st.output_target == *bus_id)
+                    {
+                        raw_edges.push((from_idx, bus_idx, FlowEdgeKind::Main));
+                    }
+                }
+                if let Some(dst_idx) = downstream_idx {
+                    raw_edges.push((bus_idx, dst_idx, FlowEdgeKind::Main));
+                }
+            }
+            add_topology_aux_and_sidechain_edges(s, &draft_nodes, &mut raw_edges);
+        }
+        FlowDrill::Track(ti) => {
+            if let Some(st) = s.strips.get(*ti) {
+                let mut prev_idx: Option<usize> = None;
+                for (di, &nid) in st.chain_nodes.iter().enumerate() {
+                    let dev = s.topology.devices.iter().find(|d| d.node_id == nid);
+                    let title = dev
+                        .map(|d| d.spec.type_id.clone())
+                        .unwrap_or_else(|| "device".into());
+                    let cpu = s
+                        .node_cpu_pct
+                        .get(&nid)
+                        .or_else(|| s.measured_cpu_pct.get(&nid))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let role = if di == 0 {
+                        "Instrument".to_owned()
+                    } else {
+                        format!("Insert {di}")
+                    };
+                    col_titles.push(role.clone());
+                    let idx = draft_nodes.len();
+                    draft_nodes.push(DraftNode {
+                        key: format!("fg-dev-{di}"),
+                        title,
+                        subtitle: format!("{role} · {cpu:.1}% CPU"),
+                        accent: theme::track(*ti),
+                        col_index: di,
+                        badge: None,
+                        inspect_nid: Some(st.node_id),
+                        represented_nodes: vec![nid],
+                        drill: None,
+                        sort_group: 0,
+                    });
+                    if let Some(p) = prev_idx {
+                        raw_edges.push((p, idx, FlowEdgeKind::Main));
+                    }
+                    prev_idx = Some(idx);
+                }
+
+                // Final column: track's output bus (+ any extra aux sends)
+                let out_col = st.chain_nodes.len();
+                col_titles.push("Output bus".into());
+                if let Some(out_bus) = s
+                    .strips
+                    .iter()
+                    .find(|b| b.is_bus && b.id == st.output_target)
+                {
+                    let out_idx = draft_nodes.len();
+                    draft_nodes.push(DraftNode {
+                        key: format!("fg-trk-out-{}", out_bus.id),
+                        title: out_bus.id.clone(),
+                        subtitle: format!("→ {} · {:+.1} dB", out_bus.output_target, out_bus.gain_db),
+                        accent: if out_bus.id == "master" {
+                            theme::ok()
+                        } else {
+                            theme::accent()
+                        },
+                        col_index: out_col,
+                        badge: None,
+                        inspect_nid: Some(out_bus.node_id),
+                        represented_nodes: out_bus.chain_nodes.clone(),
+                        drill: (out_bus.id != "master").then(|| FlowDrill::Bus(out_bus.id.clone())),
+                        sort_group: 0,
+                    });
+                    if let Some(p) = prev_idx {
+                        raw_edges.push((p, out_idx, FlowEdgeKind::Main));
+                    }
+                }
+                if let Some(tr) = s.topology.tracks.get(*ti) {
+                    for (ai, send) in tr.extra_sends.iter().enumerate() {
+                        if let Some(aux_bus) = s
+                            .strips
+                            .iter()
+                            .find(|b| b.is_bus && b.id == send.bus_id)
+                        {
+                            let aux_idx = draft_nodes.len();
+                            draft_nodes.push(DraftNode {
+                                key: format!("fg-trk-aux-{}", aux_bus.id),
+                                title: aux_bus.id.clone(),
+                                subtitle: format!("Aux {:+.1} dB", send.gain_db),
+                                accent: theme::flow_aux(),
+                                col_index: out_col,
+                                badge: Some("Aux".into()),
+                                inspect_nid: Some(aux_bus.node_id),
+                                represented_nodes: aux_bus.chain_nodes.clone(),
+                                drill: Some(FlowDrill::Bus(aux_bus.id.clone())),
+                                sort_group: 10 + ai,
+                            });
+                            if let Some(p) = prev_idx {
+                                raw_edges.push((p, aux_idx, FlowEdgeKind::AuxSend));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        FlowDrill::Device(_) => {}
+    }
+
+    // Deduplicate edges cleanly (keeping Main > Sidechain > AuxSend if duplicate pairs exist)
+    let mut edge_set: BTreeSet<(usize, usize, FlowEdgeKind)> = BTreeSet::new();
+    let mut main_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(u, v, k) in &raw_edges {
+        if k == FlowEdgeKind::Main {
+            main_pairs.insert((u, v));
+        }
+    }
+    for (u, v, k) in raw_edges {
+        if u == v || u >= draft_nodes.len() || v >= draft_nodes.len() {
+            continue;
+        }
+        if k == FlowEdgeKind::AuxSend && main_pairs.contains(&(u, v)) {
+            continue;
+        }
+        edge_set.insert((u, v, k));
+    }
+    let unique_edges: Vec<(usize, usize, FlowEdgeKind)> = edge_set.into_iter().collect();
+
+    // Group node indices per column and apply barycenter ordering left-to-right to minimize crossings
+    let num_cols = col_titles.len().max(1);
+    let mut col_nodes: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
+    for (idx, dn) in draft_nodes.iter().enumerate() {
+        let c = dn.col_index.min(num_cols - 1);
+        col_nodes[c].push(idx);
+    }
+    for c in 0..num_cols {
+        col_nodes[c].sort_by_key(|&idx| draft_nodes[idx].sort_group);
+    }
+    // Barycenter sort columns 1..num_cols using connected predecessor row positions
+    let mut row_pos: Vec<f32> = vec![0.0; draft_nodes.len()];
+    for (r, &idx) in col_nodes[0].iter().enumerate() {
+        row_pos[idx] = r as f32;
+    }
+    for c in 1..num_cols {
+        let mut keys: Vec<(usize, f32, usize)> = col_nodes[c]
+            .iter()
+            .map(|&idx| {
+                let mut sum = 0.0_f32;
+                let mut cnt = 0usize;
+                for &(u, v, k) in &unique_edges {
+                    if v == idx && draft_nodes[u].col_index < c {
+                        let w = if k == FlowEdgeKind::Main { 2.0 } else { 0.5 };
+                        sum += row_pos[u] * w;
+                        cnt += if k == FlowEdgeKind::Main { 2 } else { 1 };
+                    }
+                }
+                let bary = if cnt > 0 {
+                    sum / cnt as f32
+                } else {
+                    10_000.0 + draft_nodes[idx].sort_group as f32
+                };
+                (idx, bary, draft_nodes[idx].sort_group)
+            })
+            .collect();
+        keys.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        col_nodes[c] = keys.into_iter().map(|(idx, _, _)| idx).collect();
+        for (r, &idx) in col_nodes[c].iter().enumerate() {
+            row_pos[idx] = r as f32;
+        }
+    }
+
+    // Compute layout coordinates (vertically centering sparser columns relative to tallest column)
+    let max_rows = col_nodes.iter().map(|c| c.len()).max().unwrap_or(1).max(1);
+    let max_col_h = max_rows as f32 * card_h + (max_rows.saturating_sub(1)) as f32 * card_gap;
+    let top_corridor = 16.0_f32;
+    let cards_top = pad_y + hdr_h + top_corridor;
+
+    let mut columns = Vec::with_capacity(num_cols);
+    let mut rects: Vec<[f32; 4]> = vec![[0.0; 4]; draft_nodes.len()];
+    for (c, title) in col_titles.into_iter().enumerate() {
+        let col_x = pad_x + c as f32 * (card_w + col_gap);
+        columns.push((title, col_x, card_w));
+        let n = col_nodes[c].len();
+        let this_h = n as f32 * card_h + (n.saturating_sub(1)) as f32 * card_gap;
+        let offset_y = ((max_col_h - this_h) * 0.5).max(0.0);
+        for (r, &idx) in col_nodes[c].iter().enumerate() {
+            let cy = cards_top + offset_y + r as f32 * (card_h + card_gap);
+            rects[idx] = [col_x, cy, card_w, card_h];
+        }
+    }
+
+    // Determine focus highlight set (hovered node previews; else selected_flow_node)
+    let focus_nid = s.hovered_flow_node.or(s.selected_flow_node);
+    let mut seed_indices: Vec<usize> = Vec::new();
+    if let Some(fnid) = focus_nid {
+        for (idx, dn) in draft_nodes.iter().enumerate() {
+            if dn.inspect_nid == Some(fnid) || dn.represented_nodes.contains(&fnid) {
+                seed_indices.push(idx);
+            }
+        }
+    }
+    let has_focus = !seed_indices.is_empty();
+    let mut focus_nodes: BTreeSet<usize> = BTreeSet::new();
+    let mut focus_edges: BTreeSet<(usize, usize, FlowEdgeKind)> = BTreeSet::new();
+    if has_focus {
+        // Walk upstream (backwards)
+        let mut q: VecDeque<usize> = VecDeque::new();
+        let mut seen_up: BTreeSet<usize> = BTreeSet::new();
+        for &si in &seed_indices {
+            focus_nodes.insert(si);
+            seen_up.insert(si);
+            q.push_back(si);
+        }
+        while let Some(cur) = q.pop_front() {
+            for &(u, v, k) in &unique_edges {
+                if v == cur {
+                    focus_edges.insert((u, v, k));
+                    focus_nodes.insert(u);
+                    if seen_up.insert(u) {
+                        q.push_back(u);
+                    }
+                }
+            }
+        }
+        // Walk downstream (forwards)
+        let mut seen_dn: BTreeSet<usize> = BTreeSet::new();
+        for &si in &seed_indices {
+            seen_dn.insert(si);
+            q.push_back(si);
+        }
+        while let Some(cur) = q.pop_front() {
+            for &(u, v, k) in &unique_edges {
+                if u == cur {
+                    focus_edges.insert((u, v, k));
+                    focus_nodes.insert(v);
+                    if seen_dn.insert(v) {
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    let nodes: Vec<FlowGraphNode> = draft_nodes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, dn)| {
+            let selected = s.selected_flow_node.is_some_and(|sn| {
+                dn.inspect_nid == Some(sn) || dn.represented_nodes.contains(&sn)
+            });
+            FlowGraphNode {
+                key: dn.key,
+                title: dn.title,
+                subtitle: dn.subtitle,
+                accent: dn.accent,
+                rect: rects[idx],
+                col_index: dn.col_index,
+                badge: dn.badge,
+                inspect_nid: dn.inspect_nid,
+                represented_nodes: dn.represented_nodes,
+                drill: dn.drill,
+                selected,
+                on_focus_path: focus_nodes.contains(&idx),
+            }
+        })
+        .collect();
+
+    // Distribute outgoing & incoming port Y coordinates evenly along card edges, sorted by peer Y
+    let mut out_slots: BTreeMap<usize, Vec<(usize, usize, FlowEdgeKind)>> = BTreeMap::new();
+    let mut in_slots: BTreeMap<usize, Vec<(usize, usize, FlowEdgeKind)>> = BTreeMap::new();
+    for (ei, &(u, v, k)) in unique_edges.iter().enumerate() {
+        out_slots.entry(u).or_default().push((ei, v, k));
+        in_slots.entry(v).or_default().push((ei, u, k));
+    }
+    let mut out_y_for_edge = vec![0.0_f32; unique_edges.len()];
+    let mut in_y_for_edge = vec![0.0_f32; unique_edges.len()];
+
+    for (&u, list) in &mut out_slots {
+        list.sort_by(|a, b| {
+            let ya = nodes[a.1].rect[1] + nodes[a.1].rect[3] * 0.5;
+            let yb = nodes[b.1].rect[1] + nodes[b.1].rect[3] * 0.5;
+            ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let r = nodes[u].rect;
+        let pad_port = 11.0_f32;
+        let usable = (r[3] - pad_port * 2.0).max(4.0);
+        let n = list.len();
+        for (slot_i, &(ei, _, _)) in list.iter().enumerate() {
+            let t = if n == 1 {
+                0.5
+            } else {
+                slot_i as f32 / (n - 1) as f32
+            };
+            out_y_for_edge[ei] = r[1] + pad_port + t * usable;
+        }
+    }
+    for (&v, list) in &mut in_slots {
+        list.sort_by(|a, b| {
+            let ya = nodes[a.1].rect[1] + nodes[a.1].rect[3] * 0.5;
+            let yb = nodes[b.1].rect[1] + nodes[b.1].rect[3] * 0.5;
+            ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let r = nodes[v].rect;
+        let pad_port = 11.0_f32;
+        let usable = (r[3] - pad_port * 2.0).max(4.0);
+        let n = list.len();
+        for (slot_i, &(ei, _, _)) in list.iter().enumerate() {
+            let t = if n == 1 {
+                0.5
+            } else {
+                slot_i as f32 / (n - 1) as f32
+            };
+            in_y_for_edge[ei] = r[1] + pad_port + t * usable;
+        }
+    }
+
+    // Route edges & compute crisp arrowheads (skip-column edges route around cards, never over text!)
+    let mut skip_lane_top_count = 0usize;
+    let mut skip_lane_bot_count = 0usize;
+    let bot_corridor_base = cards_top + max_col_h + 16.0;
+    let mut max_canvas_y = cards_top + max_col_h + pad_y + 12.0;
+    let mut max_canvas_x = pad_x + num_cols as f32 * card_w + (num_cols.saturating_sub(1)) as f32 * col_gap + pad_x;
+
+    let mut edges = Vec::with_capacity(unique_edges.len());
+    for (ei, &(u, v, kind)) in unique_edges.iter().enumerate() {
+        let nr_u = nodes[u].rect;
+        let nr_v = nodes[v].rect;
+        let start = [nr_u[0] + nr_u[2], out_y_for_edge[ei]];
+        let end = [nr_v[0], in_y_for_edge[ei]];
+        let highlighted = focus_edges.contains(&(u, v, kind));
+        let dimmed = has_focus && !highlighted;
+        let arrow_len = if highlighted { 9.0 } else { 7.8 };
+        let arrow_half_h = if highlighted { 4.6 } else { 3.9 };
+        let tip_base = [end[0] - arrow_len, end[1]];
+
+        let col_u = nodes[u].col_index;
+        let col_v = nodes[v].col_index;
+
+        let waypoints = if col_v == col_u + 1 {
+            // Adjacent column: smooth horizontal-tangent Bezier path right into the port
+            let dx = (tip_base[0] - start[0]).max(12.0);
+            vec![
+                start,
+                [start[0] + dx * 0.46, start[1]],
+                [tip_base[0] - dx * 0.46, tip_base[1]],
+                tip_base,
+            ]
+        } else if col_v > col_u + 1 {
+            // Skip-column edge: check if straight corridor is obstructed by any intermediate card
+            let y_lo = start[1].min(end[1]) - 6.0;
+            let y_hi = start[1].max(end[1]) + 6.0;
+            let obstructed = nodes.iter().any(|n| {
+                n.col_index > col_u
+                    && n.col_index < col_v
+                    && (n.rect[1] + n.rect[3]) > y_lo
+                    && n.rect[1] < y_hi
+            });
+            if !obstructed {
+                let dx = (tip_base[0] - start[0]).max(16.0);
+                vec![
+                    start,
+                    [start[0] + dx * 0.35, start[1]],
+                    [tip_base[0] - dx * 0.35, tip_base[1]],
+                    tip_base,
+                ]
+            } else {
+                // Route cleanly around the intermediate column via top or bottom corridor
+                let mid_y = (start[1] + end[1]) * 0.5;
+                let center_y = cards_top + max_col_h * 0.5;
+                let lane_y = if mid_y < center_y {
+                    let y = (cards_top - 10.0 - skip_lane_top_count as f32 * 6.0)
+                        .max(pad_y + hdr_h + 2.0);
+                    skip_lane_top_count += 1;
+                    y
+                } else {
+                    let y = bot_corridor_base + skip_lane_bot_count as f32 * 7.0;
+                    skip_lane_bot_count += 1;
+                    max_canvas_y = max_canvas_y.max(y + 14.0);
+                    y
+                };
+                let stub_out = start[0] + 20.0 + (ei % 3) as f32 * 5.0;
+                let stub_in = (tip_base[0] - 20.0 - (ei % 3) as f32 * 5.0).max(stub_out + 10.0);
+                vec![
+                    start,
+                    [stub_out, start[1]],
+                    [stub_out, lane_y],
+                    [stub_in, lane_y],
+                    [stub_in, tip_base[1]],
+                    tip_base,
+                ]
+            }
+        } else if col_v == col_u {
+            // Same-column edge (e.g. sidechain between two sibling groups): route cleanly through
+            // the horizontal gap immediately between source and target cards rather than detouring
+            // across the entire canvas!
+            let stub_out = start[0] + 16.0 + (ei % 3) as f32 * 4.0;
+            let stub_in = (tip_base[0] - 14.0 - (ei % 3) as f32 * 4.0).max(8.0);
+            max_canvas_x = max_canvas_x.max(stub_out + 14.0);
+            let gap_y = if nr_u[1] > nr_v[1] {
+                // Source is below target -> slip through gap right above source card
+                nr_u[1] - card_gap * 0.5
+            } else {
+                // Source is above target -> slip through gap right below source card
+                nr_u[1] + nr_u[3] + card_gap * 0.5
+            };
+            vec![
+                start,
+                [stub_out, start[1]],
+                [stub_out, gap_y],
+                [stub_in, gap_y],
+                [stub_in, tip_base[1]],
+                tip_base,
+            ]
+        } else {
+            // Reverse-column (aux/sidechain): cleanly route around via bottom corridor
+            let lane_y = bot_corridor_base + skip_lane_bot_count as f32 * 7.0;
+            skip_lane_bot_count += 1;
+            max_canvas_y = max_canvas_y.max(lane_y + 14.0);
+            let stub_out = start[0] + 18.0;
+            let stub_in = (tip_base[0] - 18.0).max(8.0);
+            max_canvas_x = max_canvas_x.max(stub_out + 16.0);
+            vec![
+                start,
+                [stub_out, start[1]],
+                [stub_out, lane_y],
+                [stub_in, lane_y],
+                [stub_in, tip_base[1]],
+                tip_base,
+            ]
+        };
+
+        let arrowhead = [
+            end,
+            [end[0] - arrow_len, end[1] - arrow_half_h],
+            [end[0] - arrow_len, end[1] + arrow_half_h],
+        ];
+
+        edges.push(FlowGraphEdge {
+            from_idx: u,
+            to_idx: v,
+            kind,
+            start,
+            end,
+            waypoints,
+            arrowhead,
+            highlighted,
+            dimmed,
+        });
+    }
+
+    FlowGraphLayout {
+        width: max_canvas_x.max(480.0),
+        height: max_canvas_y.max(180.0),
+        columns,
+        nodes,
+        edges,
+    }
+}
+
+fn add_topology_aux_and_sidechain_edges(
+    s: &DeskState,
+    draft_nodes: &[DraftNode],
+    raw_edges: &mut Vec<(usize, usize, FlowEdgeKind)>,
+) {
+    let mut node_owner: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for (idx, dn) in draft_nodes.iter().enumerate() {
+        for &nid in &dn.represented_nodes {
+            node_owner.entry(nid).or_insert(idx);
+        }
+    }
+    for edge in &s.topology.edges {
+        let Some(&u) = node_owner.get(&edge.from) else {
+            continue;
+        };
+        let Some(&v) = node_owner.get(&edge.to) else {
+            continue;
+        };
+        if u == v {
+            continue;
+        }
+        if edge.is_sidechain {
+            raw_edges.push((u, v, FlowEdgeKind::Sidechain));
+        } else {
+            raw_edges.push((u, v, FlowEdgeKind::AuxSend));
+        }
+    }
+}
+
+/// Build a single GPU vector `Shape` drawing all routed node-to-node edges, directional
+/// arrowheads, and port markers (dimmed edges underneath, highlighted path on top).
+fn build_flow_connectors_shape(layout: &FlowGraphLayout) -> Shape {
+    let mut shape = Shape::new();
+
+    // Paint order: dimmed -> normal -> highlighted so the active path always reads crisply on top
+    for pass in 0..3u8 {
+        for edge in &layout.edges {
+            let belongs = match pass {
+                0 => edge.dimmed,
+                1 => !edge.dimmed && !edge.highlighted,
+                _ => edge.highlighted,
+            };
+            if !belongs {
+                continue;
+            }
+
+            let base_col = match edge.kind {
+                FlowEdgeKind::Main => {
+                    if edge.highlighted {
+                        theme::accent()
+                    } else {
+                        theme::flow_main()
+                    }
+                }
+                FlowEdgeKind::AuxSend => theme::flow_aux(),
+                FlowEdgeKind::Sidechain => theme::flow_sidechain(),
+            };
+            let alpha = if edge.highlighted {
+                0.98
+            } else if edge.dimmed {
+                0.20
+            } else {
+                match edge.kind {
+                    FlowEdgeKind::Main => 0.72,
+                    FlowEdgeKind::AuxSend => 0.62,
+                    FlowEdgeKind::Sidechain => 0.85,
+                }
+            };
+            let stroke_w = if edge.highlighted {
+                2.5
+            } else if edge.dimmed {
+                1.2
+            } else {
+                match edge.kind {
+                    FlowEdgeKind::Main => 1.7,
+                    FlowEdgeKind::AuxSend => 1.4,
+                    FlowEdgeKind::Sidechain => 1.8,
+                }
+            };
+            let col = base_col.alpha(alpha);
+
+            if edge.waypoints.len() == 4 {
+                // Smooth cubic Bezier path
+                let path = Path::new()
+                    .move_to(edge.waypoints[0])
+                    .cubic_to(edge.waypoints[1], edge.waypoints[2], edge.waypoints[3]);
+                shape = shape.stroke_path(&path, stroke_w, LineCap::Round, col);
+            } else if edge.waypoints.len() >= 2 {
+                // Rounded-corner orthogonal elbow path
+                let path = build_rounded_polyline(&edge.waypoints, 8.0);
+                shape = shape.stroke_path(&path, stroke_w, LineCap::Round, col);
+            }
+
+            // Crisp filled directional arrowhead triangle at target input port
+            shape = shape.fill(edge.arrowhead.to_vec(), col);
+
+            // Subtle port diamonds at source output & target input ports
+            let pr = if edge.highlighted { 2.8 } else { 2.1 };
+            let [sx, sy] = edge.start;
+            shape = shape.fill(
+                vec![[sx, sy - pr], [sx + pr, sy], [sx, sy + pr], [sx - pr, sy]],
+                col,
+            );
+        }
+    }
+
+    shape
+}
+
+fn build_rounded_polyline(pts: &[[f32; 2]], radius: f32) -> Path {
+    let mut path = Path::new().move_to(pts[0]);
+    if pts.len() == 2 {
+        return path.line_to(pts[1]);
+    }
+    for i in 1..pts.len() - 1 {
+        let prev = pts[i - 1];
+        let curr = pts[i];
+        let next = pts[i + 1];
+        let v1 = [prev[0] - curr[0], prev[1] - curr[1]];
+        let v2 = [next[0] - curr[0], next[1] - curr[1]];
+        let l1 = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt();
+        let l2 = (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
+        if l1 < 1e-3 || l2 < 1e-3 {
+            path = path.line_to(curr);
+            continue;
+        }
+        let r = radius.min(l1 * 0.45).min(l2 * 0.45);
+        let p_in = [curr[0] + (v1[0] / l1) * r, curr[1] + (v1[1] / l1) * r];
+        let p_out = [curr[0] + (v2[0] / l2) * r, curr[1] + (v2[1] / l2) * r];
+        path = path.line_to(p_in).quad_to(curr, p_out);
+    }
+    path.line_to(*pts.last().unwrap())
+}
 
 fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
     let crumb_h = 28.0;
     let canvas_h = (h - crumb_h - 6.0).max(100.0);
 
-    // Breadcrumb navigation + Up button
+    // Breadcrumb navigation + Up button + Connector Legend
     let mut crumbs = row().items_center().gap(6.0).child(
         link("fg-crumb-piece", &s.topology.piece_name, "Return to top-level piece bus overview")
             .on_press(|st: &mut DeskState| st.flow_drill = FlowDrill::Piece),
@@ -1041,6 +2161,14 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
         }
     }
 
+    let legend_swatch = |col: Color, lbl: &str| {
+        row()
+            .items_center()
+            .gap(4.0)
+            .child(el().size(12.0, 2.5).radius(1.0).fill(col))
+            .child(meta_text(lbl, theme::dim()))
+    };
+
     let crumb_bar = row()
         .size(w, crumb_h)
         .px(8.0)
@@ -1053,9 +2181,13 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
         .child(
             row()
                 .items_center()
-                .gap(8.0)
+                .gap(10.0)
+                .child(legend_swatch(theme::flow_main(), "Main"))
+                .child(legend_swatch(theme::flow_aux(), "Aux"))
+                .child(legend_swatch(theme::flow_sidechain(), "SC"))
+                .child(meta_text("·", theme::faint()))
                 .child(meta_text(
-                    "Click selects · Open › drills in · Backspace goes up",
+                    "Click/hover highlights path · Open › drills in",
                     theme::faint(),
                 ))
                 .children((s.flow_drill != FlowDrill::Piece).then(|| {
@@ -1079,286 +2211,65 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                 })),
         );
 
-    let card_w = 224.0_f32;
-    let card_h = 64.0_f32;
-    let card_gap = 10.0_f32;
-
-    // Helper: count sidechain edges targeting ONLY this specific bus/node set (fixes global count bug!)
-    let sidechain_count_for = |node_ids: &[NodeId]| -> usize {
-        let set: BTreeSet<NodeId> = node_ids.iter().copied().collect();
-        s.topology
-            .edges
-            .iter()
-            .filter(|e| e.is_sidechain && set.contains(&e.to))
-            .count()
-    };
-
-    let graph_content = match &s.flow_drill {
-        FlowDrill::Piece => {
-            let groups = s.bus_groups();
-            let show_grouped = s.topology.tracks.len() > 16 || groups.len() > 4;
-
-            let mut col1 = col().w(card_w).gap(card_gap);
-            if show_grouped {
-                for grp in &groups {
-                    let bid = grp.bus_id.clone();
-                    let bid_open = grp.bus_id.clone();
-                    let hue = theme::bus_hue(grp.color_idx);
-                    let mut grp_cpu = 0.0_f32;
-                    let mut frozen_n = 0usize;
-                    for &ti in &grp.track_indices {
-                        if let Some(st) = s.strips.get(ti) {
-                            grp_cpu += s.strip_cpu_pct(st);
-                            if s.freeze_status_for(&st.id) == FreezeStatus::Frozen {
-                                frozen_n += 1;
-                            }
-                        }
-                    }
-                    let sub = if frozen_n > 0 {
-                        format!(
-                            "{} tracks · {frozen_n} frozen · {grp_cpu:.1}%",
-                            grp.track_indices.len()
-                        )
-                    } else {
-                        format!("{} tracks · {grp_cpu:.1}% CPU", grp.track_indices.len())
-                    };
-                    let target_nid = grp
-                        .bus_strip_idx
-                        .and_then(|bi| s.strips.get(bi))
-                        .map(|st| st.node_id)
-                        .or_else(|| {
-                            grp.track_indices
-                                .first()
-                                .and_then(|&ti| s.strips.get(ti))
-                                .map(|st| st.node_id)
-                        });
-                    col1 = col1.child(graph_node_card(
-                        format!("fg-grp-{}", grp.bus_id),
-                        card_w,
-                        card_h,
-                        &grp.display_name,
-                        &sub,
-                        hue,
-                        target_nid.is_some_and(|n| s.selected_flow_node == Some(n)),
-                        None,
-                        target_nid,
-                        Some(Box::new(move |st: &mut DeskState| {
-                            st.flow_drill = FlowDrill::Bus(bid_open.clone());
-                        })),
-                        Some(bid),
-                    ));
-                }
-            } else {
-                for (i, st) in s.strips.iter().enumerate() {
-                    if !st.is_bus {
-                        let cpu = s.strip_cpu_pct(st);
-                        let sub = format!("→ {} · {cpu:.1}%", st.output_target);
-                        col1 = col1.child(graph_node_card(
-                            format!("fg-trk-{i}"),
-                            card_w,
-                            card_h,
-                            &st.id,
-                            &sub,
-                            theme::track(i),
-                            s.selected_flow_node == Some(st.node_id),
-                            None,
-                            Some(st.node_id),
-                            Some(Box::new(move |state: &mut DeskState| {
-                                state.flow_drill = FlowDrill::Track(i);
-                            })),
-                            None,
-                        ));
-                    }
-                }
-            }
-
-            // Column 2: Sub-buses (excluding master) with ACCURATE per-bus sidechain counts!
-            let mut col2 = col().w(card_w).gap(card_gap);
-            for (i, st) in s.strips.iter().enumerate() {
-                if st.is_bus && st.id != "master" {
-                    let sc = sidechain_count_for(&st.chain_nodes);
-                    let cpu = s.strip_cpu_pct(st);
-                    let sub = format!("→ {} · {cpu:.1}% CPU", st.output_target);
-                    let bid_open = st.id.clone();
-                    col2 = col2.child(graph_node_card(
-                        format!("fg-bus-{i}"),
-                        card_w,
-                        card_h,
-                        &st.id,
-                        &sub,
-                        theme::accent(),
-                        s.selected_flow_node == Some(st.node_id),
-                        (sc > 0).then(|| format!("SC {sc}")),
-                        Some(st.node_id),
-                        Some(Box::new(move |state: &mut DeskState| {
-                            state.flow_drill = FlowDrill::Bus(bid_open.clone());
-                        })),
-                        None,
-                    ));
-                }
-            }
-
-            // Column 3: Master
-            let mut col3 = col().w(card_w).gap(card_gap);
-            if let Some((mi, m)) = s
-                .strips
-                .iter()
-                .enumerate()
-                .find(|(_, st)| st.is_bus && st.id == "master")
-            {
-                let sc = sidechain_count_for(&m.chain_nodes);
-                let sub = format!("Output · {:+.1} dB", m.gain_db);
-                col3 = col3.child(graph_node_card(
-                    format!("fg-master-{mi}"),
-                    card_w,
-                    card_h,
-                    "Master",
-                    &sub,
-                    theme::ok(),
-                    s.selected_flow_node == Some(m.node_id),
-                    (sc > 0).then(|| format!("SC {sc}")),
-                    Some(m.node_id),
-                    None,
-                    None,
-                ));
-            }
-
-            row()
-                .padding(12.0)
-                .gap(20.0)
-                .items_start()
-                .child(
-                    col()
-                        .gap(6.0)
-                        .child(meta_bold(
-                            if show_grouped { "Groups" } else { "Tracks" },
-                            theme::dim(),
-                        ))
-                        .child(col1),
-                )
-                .child(el().pt(34.0).child(control_mono("→", theme::faint())))
-                .child(
-                    col()
-                        .gap(6.0)
-                        .child(meta_bold("Buses", theme::dim()))
-                        .child(col2),
-                )
-                .child(el().pt(34.0).child(control_mono("→", theme::faint())))
-                .child(
-                    col()
-                        .gap(6.0)
-                        .child(meta_bold("Output", theme::dim()))
-                        .child(col3),
-                )
-        }
-        FlowDrill::Bus(bus_id) => {
-            let mut tr_col = col().w(card_w).gap(card_gap);
-            for (ti, tr) in s.topology.tracks.iter().enumerate() {
-                if tr.output_bus == *bus_id
-                    && let Some(st) = s.strips.get(ti)
-                {
-                    let cpu = s.strip_cpu_pct(st);
-                    let sub = format!("{} · {cpu:.1}%", st.device_label);
-                    tr_col = tr_col.child(graph_node_card(
-                        format!("fg-btrk-{ti}"),
-                        card_w,
-                        card_h,
-                        &st.id,
-                        &sub,
-                        theme::track(ti),
-                        s.selected_flow_node == Some(st.node_id),
-                        (s.freeze_status_for(&st.id) == FreezeStatus::Frozen)
-                            .then(|| "Frozen".into()),
-                        Some(st.node_id),
-                        Some(Box::new(move |state: &mut DeskState| {
-                            state.flow_drill = FlowDrill::Track(ti);
-                        })),
-                        None,
-                    ));
-                }
-            }
-            let bus_card = s
-                .strips
-                .iter()
-                .find(|st| st.is_bus && st.id == *bus_id)
-                .map(|st| {
-                    let sc = sidechain_count_for(&st.chain_nodes);
-                    graph_node_card(
-                        format!("fg-bus-self-{}", st.id),
-                        card_w,
-                        card_h,
-                        &st.id,
-                        &format!("→ {} · {:+.1} dB", st.output_target, st.gain_db),
-                        theme::accent(),
-                        s.selected_flow_node == Some(st.node_id),
-                        (sc > 0).then(|| format!("SC {sc}")),
-                        Some(st.node_id),
-                        None,
-                        None,
-                    )
-                })
-                .unwrap_or_else(|| el().w(card_w));
-
-            row()
-                .padding(12.0)
-                .gap(20.0)
-                .items_start()
-                .child(
-                    col()
-                        .gap(6.0)
-                        .child(meta_bold(
-                            format!("Tracks in {}", theme::humanize_bus_name(bus_id)),
-                            theme::dim(),
-                        ))
-                        .child(tr_col),
-                )
-                .child(el().pt(34.0).child(control_mono("→", theme::faint())))
-                .child(
-                    col()
-                        .gap(6.0)
-                        .child(meta_bold("Bus", theme::dim()))
-                        .child(bus_card),
-                )
-        }
-        FlowDrill::Track(ti) => {
-            let mut chain_row = row().padding(12.0).gap(12.0).items_center();
-            if let Some(st) = s.strips.get(*ti) {
-                for (di, &nid) in st.chain_nodes.iter().enumerate() {
-                    if di > 0 {
-                        chain_row = chain_row.child(control_mono("→", theme::faint()));
-                    }
-                    let dev = s.topology.devices.iter().find(|d| d.node_id == nid);
-                    let title = dev
-                        .map(|d| d.spec.type_id.as_str())
-                        .unwrap_or("device");
-                    let cpu = s
-                        .node_cpu_pct
-                        .get(&nid)
-                        .or_else(|| s.measured_cpu_pct.get(&nid))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let role = if di == 0 { "Instrument" } else { "Insert" };
-                    chain_row = chain_row.child(graph_node_card(
-                        format!("fg-dev-{di}"),
-                        200.0,
-                        card_h,
-                        title,
-                        &format!("{role} · {cpu:.1}% CPU"),
-                        theme::track(*ti),
-                        s.selected_flow_node == Some(nid),
-                        None,
-                        Some(st.node_id),
-                        None,
-                        None,
-                    ));
-                }
-            }
-            chain_row
-        }
-        FlowDrill::Device(_) => el().padding(12.0).child(body_text(
+    let graph_content = if matches!(s.flow_drill, FlowDrill::Device(_)) {
+        el().padding(12.0).child(body_text(
             "Select a device parameter in the Inspector rail on the right.",
             theme::dim(),
-        )),
+        ))
+    } else {
+        let layout = compute_flow_graph_layout(s);
+        let connectors_shape = build_flow_connectors_shape(&layout);
+
+        let mut canvas_el = el()
+            .key("flow-graph-canvas")
+            .size(layout.width, layout.height)
+            .child(
+                canvas(connectors_shape)
+                    .size(layout.width, layout.height)
+                    .absolute(0.0, 0.0),
+            );
+
+        // Column headers
+        for (ci, (title, col_x, col_w)) in layout.columns.iter().enumerate() {
+            canvas_el = canvas_el.child(
+                row()
+                    .key(format!("fg-col-hdr-{ci}"))
+                    .size(*col_w, 20.0)
+                    .items_center()
+                    .absolute(*col_x, 10.0)
+                    .child(meta_bold(title, theme::dim())),
+            );
+        }
+
+        // Positioned interactive node cards (rendered cleanly above connector canvas)
+        for node in layout.nodes {
+            let drill_cb: Option<Box<dyn Fn(&mut DeskState) + 'static>> =
+                node.drill.map(|target_drill| {
+                    Box::new(move |st: &mut DeskState| {
+                        st.hovered_flow_node = None;
+                        st.flow_drill = target_drill.clone();
+                    }) as Box<dyn Fn(&mut DeskState) + 'static>
+                });
+            let [nx, ny, nw, nh] = node.rect;
+            canvas_el = canvas_el.child(
+                graph_node_card(
+                    node.key,
+                    nw,
+                    nh,
+                    &node.title,
+                    &node.subtitle,
+                    node.accent,
+                    node.selected,
+                    node.on_focus_path,
+                    node.badge,
+                    node.inspect_nid,
+                    drill_cb,
+                )
+                .absolute(nx, ny),
+            );
+        }
+
+        canvas_el
     };
 
     let scrollable_canvas = el()
@@ -1388,10 +2299,10 @@ fn graph_node_card(
     sub: &str,
     accent: Color,
     selected: bool,
+    on_focus_path: bool,
     badge_opt: Option<String>,
     inspect_nid: Option<NodeId>,
     on_drill: Option<Box<dyn Fn(&mut DeskState) + 'static>>,
-    _bus_id: Option<String>,
 ) -> El {
     let mut main_btn = row()
         .key(format!("{key}-sel"))
@@ -1405,8 +2316,8 @@ fn graph_node_card(
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
-        .help(format!("Select {title} in Inspector"))
-        .child(el().size(3.5, 28.0).radius(2.0).fill(accent))
+        .help(format!("Select {title} in Inspector and highlight routing path"))
+        .child(el().size(3.5, 26.0).radius(2.0).fill(accent))
         .child(
             col()
                 .min_w(0.0)
@@ -1436,7 +2347,7 @@ fn graph_node_card(
             .on_press(move |st: &mut DeskState| cb(st))
     });
 
-    row()
+    let mut card = row()
         .key(key)
         .size(w, h)
         .px(6.0)
@@ -1449,11 +2360,32 @@ fn graph_node_card(
         } else {
             theme::panel()
         })
-        .border(1.0, if selected { theme::accent() } else { theme::line_strong() })
+        .border(
+            if selected { 1.5 } else { 1.0 },
+            if selected {
+                theme::accent()
+            } else if on_focus_path {
+                accent.alpha(0.75)
+            } else {
+                theme::line_strong()
+            },
+        )
         .clip_rounded(6.0)
         .child(main_btn)
         .children(badge_opt.map(|b| tag(b, theme::warn_fill(), theme::warn())))
-        .children(drill_btn)
+        .children(drill_btn);
+
+    if let Some(nid) = inspect_nid {
+        card = card.on_hover_change(move |st: &mut DeskState, inside: bool, _tx: &mut Tx| {
+            if inside {
+                st.hovered_flow_node = Some(nid);
+            } else if st.hovered_flow_node == Some(nid) {
+                st.hovered_flow_node = None;
+            }
+        });
+    }
+
+    card
 }
 
 // ============================================================================

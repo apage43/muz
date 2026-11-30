@@ -174,6 +174,10 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     .help_keys(["Ctrl", "B"])
     .on_press(|st: &mut DeskState| st.toggle_library_drawer());
 
+    let piece_label = match &s.loading_piece_label {
+        Some(lbl) => format!("Loading {lbl}…"),
+        None => s.topology.piece_name.clone(),
+    };
     let piece_btn = row()
         .key("piece-switcher-btn")
         .items_center()
@@ -183,18 +187,26 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .max_w(if compact { 168.0 } else { 232.0 })
         .radius(6.0)
         .fill(theme::raised())
-        .border(1.0, theme::line_strong())
+        .border(
+            1.0,
+            if s.loading_piece_label.is_some() {
+                theme::accent()
+            } else {
+                theme::line_strong()
+            },
+        )
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
         .help("Switch piece")
         .help_keys(["Ctrl", "K"])
         .on_press(|st: &mut DeskState| st.library.toggle_picker())
+        .children(s.loading_piece_label.is_some().then(|| dot(6.0, theme::accent())))
         .child(
-            styled_text(&s.topology.piece_name, theme::type_heading(), theme::text())
+            styled_text(&piece_label, theme::type_heading(), theme::text())
                 .min_w(0.0)
                 .truncate()
-                .help_when_truncated(&s.topology.piece_name),
+                .help_when_truncated(&piece_label),
         )
         .child(meta_text("▾", theme::dim()));
 
@@ -240,6 +252,17 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     )
     .help_keys(["L"])
     .on_press(|st: &mut DeskState| st.toggle_loop());
+
+    let follow_btn = toggle(
+        "transport-follow",
+        "Follow",
+        s.follow_playhead,
+        theme::accent(),
+        theme::well(),
+        "Follow playhead during playback (F)",
+    )
+    .help_keys(["F"])
+    .on_press(|st: &mut DeskState| st.toggle_follow_playhead());
 
     let clock_box = readout_well()
         .h(32.0)
@@ -310,6 +333,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .child(home_btn)
         .child(play_btn)
         .child(loop_btn)
+        .child(follow_btn)
         .child(clock_box)
         .child(context_readout)
         .child(master_mini);
@@ -475,6 +499,17 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 link("status-dismiss-err", "Dismiss", "Dismiss this notice")
                     .on_press(|st: &mut DeskState| st.dismiss_error()),
             )
+    } else if let Some(lbl) = &s.loading_piece_label {
+        row()
+            .items_center()
+            .gap(8.0)
+            .min_w(0.0)
+            .child(dot(6.0, theme::accent()))
+            .child(
+                meta_text(format!("Loading {lbl}…"), theme::accent())
+                    .max_w(l.vw * 0.36)
+                    .truncate(),
+            )
     } else if s.render_play_active {
         let rev = s.render_play_revision.unwrap_or(s.revision);
         row()
@@ -524,24 +559,20 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         Some("Current compiled revision of this piece".into()),
     );
 
-    let follow_toggle = compact_toggle(
-        "status-follow-changes",
-        "Follow changes",
+    let auto_reload_toggle = compact_toggle(
+        "status-auto-reload",
+        "Auto-reload",
         s.auto_follow,
-        if s.auto_follow {
-            "Automatically reload when source files change (click to pause)"
-        } else {
-            "Manual reload on source changes (click to follow automatically)"
-        },
+        "Reload automatically when .mz files change on disk",
     )
     .h(22.0)
     .px(7.0)
     .on_press(|st: &mut DeskState| {
         st.auto_follow = !st.auto_follow;
         st.set_status(if st.auto_follow {
-            "Follow changes on"
+            "Auto-reload on"
         } else {
-            "Follow changes off"
+            "Auto-reload off"
         });
     });
 
@@ -609,7 +640,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .gap(10.0)
                 .children(silent_status)
                 .child(rev_label)
-                .child(follow_toggle)
+                .child(auto_reload_toggle)
                 .child(cpu_readout)
                 .child(shortcuts_link),
         )
@@ -775,6 +806,7 @@ fn shortcuts_overlay() -> El {
     let entries: &[(&str, &str)] = &[
         ("Space", "Play / Pause"),
         ("L", "Toggle loop on selection or section"),
+        ("F", "Toggle Follow playhead during playback"),
         ("1", "Return to calm Listen view"),
         ("2 / 3 / 4", "Open Mix / Signal flow / Sketch"),
         ("K", "Toggle playable Keys strip"),
