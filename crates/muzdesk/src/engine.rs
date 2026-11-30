@@ -11,15 +11,19 @@ use crate::state::AbxSide;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{GraphExecutor, LiveMixOverride};
-use muz_kernels::{builtin_device_specs, instantiate_kernel};
+use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
 use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
-use muz_proto::ShmTelemetrySnapshot;
-use muz_rt::{AudioKernel, PcmRingCursors};
+use muz_plugins::{
+    ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
+    synthesize_vocals,
+};
+use muz_proto::{ShmTelemetrySnapshot, VocalNoteSegment, VocalSynthRequest};
+use muz_rt::{AudioBlock, AudioKernel, PcmRingCursors, SnapshotBlob, SnapshotError};
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str, compile_target};
 use muz_types::{
     AudioEdge, BusBinding, CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec,
-    FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, ScoreTick, Seconds, SessionTopology,
-    TickSpan, TrackBinding, VoiceMode,
+    FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, RenderHorizon, ScoreTick, Seconds,
+    SessionTopology, TickSpan, TrackBinding, TransportSlice, VoiceMode,
 };
 use muz_workspace::{TelemetryShmWriter, xdg_runtime_dir};
 use rune::Waker;
@@ -133,6 +137,11 @@ pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Opt
 
 pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
     compile_source_str("examples/centrifuge_band.mz", EMBEDDED_CENTRIFUGE)
+        .or_else(|_| {
+            // Compatibility bridge until `check` top-level syntax lands from `lang-parity`.
+            let compat = EMBEDDED_CENTRIFUGE.replace("\ncheck ", "\ngate ");
+            compile_source_str("examples/centrifuge_band.mz", &compat)
+        })
         .expect("embedded examples/centrifuge_band.mz must compile cleanly")
 }
 
@@ -267,7 +276,359 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
         }
     }
 
+    apply_extra_sends_and_bus_pan(&mut topo);
     topo
+}
+
+fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
+    let bus_nodes: BTreeMap<String, NodeId> = topo
+        .buses
+        .iter()
+        .map(|b| (b.bus_id.clone(), b.node_id))
+        .collect();
+    for tr in &topo.tracks {
+        let Some(from_node) = tr.insert_nodes.last().copied().or(tr.instrument_node) else {
+            continue;
+        };
+        for send in &tr.extra_sends {
+            let Some(&target_bus_node) = bus_nodes.get(&send.bus_id) else {
+                continue;
+            };
+            let already_present = topo
+                .edges
+                .iter()
+                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node);
+            if !already_present {
+                let effective_gain_db = if send.pre_fader {
+                    send.gain_db
+                } else {
+                    send.gain_db + tr.send_gain_db
+                };
+                topo.edges.push(AudioEdge {
+                    from: from_node,
+                    to: target_bus_node,
+                    gain_db: effective_gain_db,
+                    is_sidechain: false,
+                });
+            }
+        }
+    }
+
+    for bus in &topo.buses {
+        if bus.pan.is_finite()
+            && bus.pan.abs() > 1e-6
+            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == bus.node_id)
+            && dev.spec.type_id == "bus.stereo"
+        {
+            let clamped = bus.pan.clamp(-1.0, 1.0);
+            if let Some((_, val)) = dev
+                .param_values
+                .iter_mut()
+                .find(|(idx, _)| *idx == ParamIdx(1))
+            {
+                *val = clamped;
+            } else {
+                dev.param_values.push((ParamIdx(1), clamped));
+            }
+        }
+    }
+}
+
+/// Real-time adapter around `VocalPlaybackKernel` that silences output while
+/// `mz desk` transport is paused (e.g. during live QWERTY auditioning on a fixed frame).
+struct DeskVocalKernel {
+    inner: VocalPlaybackKernel,
+    playing: Arc<AtomicBool>,
+}
+
+impl SnapshotBlob for DeskVocalKernel {
+    fn snapshot_byte_len(&self) -> usize {
+        self.inner.snapshot_byte_len()
+    }
+
+    fn write_snapshot(&self, sample_rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        self.inner.write_snapshot(sample_rate, dst)
+    }
+
+    fn read_snapshot(&mut self, sample_rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        self.inner.read_snapshot(sample_rate, src)
+    }
+}
+
+impl AudioKernel for DeskVocalKernel {
+    fn node_id(&self) -> NodeId {
+        self.inner.node_id()
+    }
+
+    fn horizon(&self) -> RenderHorizon {
+        self.inner.horizon()
+    }
+
+    fn reset(&mut self, sample_rate: u32) {
+        self.inner.reset(sample_rate);
+    }
+
+    fn process(
+        &mut self,
+        transport: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) {
+        if !self.playing.load(Ordering::Relaxed) {
+            for out in audio.outputs.iter_mut() {
+                let n = audio.frames.min(out.len());
+                out[..n].fill(0.0);
+            }
+            return;
+        }
+        self.inner.process(transport, events, audio);
+    }
+}
+
+fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
+    dev.plugin_bundle_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || dev.spec.category == DeviceCategory::ExternalPlugin
+        || dev.spec.type_id.starts_with("plugin.")
+        || dev.spec.type_id == "plugin"
+}
+
+fn resolve_relative_file(root_dir: &Path, raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_relative() && !p.exists() {
+        let candidate = root_dir.join(p);
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> DeviceInstanceSpec {
+    let mut cloned = dev.clone();
+    if let Some(asset) = &cloned.asset_path {
+        cloned.asset_path = Some(resolve_relative_file(root_dir, asset));
+    }
+    if let Some(bundle) = &cloned.plugin_bundle_id
+        && (bundle.contains('/') || bundle.ends_with(".clap") || bundle.ends_with(".vst3"))
+    {
+        cloned.plugin_bundle_id = Some(resolve_relative_file(root_dir, bundle));
+    }
+    if let Some(extra) = cloned.extra.as_mut()
+        && let Some(state_path) = &extra.plugin_state_path
+    {
+        extra.plugin_state_path = Some(resolve_relative_file(root_dir, state_path));
+    }
+    cloned
+}
+
+fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
+    dev.plugin_bundle_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| dev.asset_path.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or(&dev.spec.type_id)
+}
+
+fn vocal_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
+    let end_tick = topo
+        .spine
+        .sections
+        .last()
+        .map_or(ScoreTick::ZERO, |s| s.span.end);
+    let total_seconds = topo.spine.ticks_to_seconds(end_tick).0 + 0.25;
+    ((total_seconds * f64::from(sample_rate)).ceil() as u64).max(256)
+}
+
+fn build_vocal_synth_request(
+    voice_id: &str,
+    tones: &[PerformedTone],
+    sample_rate: u32,
+    total_frames: u64,
+) -> Result<VocalSynthRequest> {
+    use sha2::{Digest, Sha256};
+
+    let mut notes = Vec::with_capacity(tones.len());
+    let mut prev_by_id = BTreeMap::new();
+    for t in tones {
+        prev_by_id.insert(t.tone_id, t.pitch_midi);
+    }
+    for t in tones {
+        let (glide_from_midi, glide_s) = match t.tie_from {
+            Some(tf) => (prev_by_id.get(&tf.prev_tone).copied(), tf.glide.0),
+            None => (None, 0.0),
+        };
+        notes.push(VocalNoteSegment {
+            onset_s: t.onset.0,
+            release_s: t.release.0,
+            pitch_midi: t.pitch_midi,
+            glide_from_midi,
+            glide_s,
+            phones: if t.phones.is_empty() {
+                vec!["AH1".to_owned()]
+            } else {
+                t.phones.clone()
+            },
+            vibrato_rate_hz: 5.4,
+            vibrato_depth_cents: 28.0,
+            vibrato_delay_s: 0.20,
+            velocity: t.velocity,
+            lyric: String::new(),
+            slur: t.tie_from.is_some(),
+            scoop_cents: 0.0,
+            fall_cents: 0.0,
+        });
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(voice_id.as_bytes());
+    hasher.update(sample_rate.to_le_bytes());
+    hasher.update(total_frames.to_le_bytes());
+    hasher.update(serde_json::to_vec(&notes)?);
+    let request_digest = format!("{:x}", hasher.finalize());
+
+    Ok(VocalSynthRequest {
+        request_digest,
+        voice_id: voice_id.to_owned(),
+        sample_rate,
+        total_frames,
+        notes,
+        prompt_wav: None,
+        prompt_text: None,
+        control_mode: None,
+        cfg: None,
+        steps: None,
+        seed: None,
+        phrase_gap_s: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instantiate_desk_kernels(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    lowered_by_inst: &BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    sample_rate: u32,
+    offline_render: bool,
+    playing_flag: Option<Arc<AtomicBool>>,
+    plugin_host: &mut MainThreadHost,
+    plugin_handles: &mut Vec<PluginHandle>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<NodeId, Box<dyn AudioKernel>> {
+    let instrument_nodes: BTreeSet<NodeId> = topo
+        .tracks
+        .iter()
+        .filter_map(|t| t.instrument_node)
+        .collect();
+    let track_by_inst: BTreeMap<NodeId, &TrackBinding> = topo
+        .tracks
+        .iter()
+        .filter_map(|t| t.instrument_node.map(|n| (n, t)))
+        .collect();
+    let total_vocal_frames = vocal_piece_frames(topo, sample_rate);
+
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for dev in &topo.devices {
+        if is_external_plugin_device(dev) {
+            let resolved_dev = resolve_device_paths(dev, &ws.root_dir);
+            let is_inst =
+                instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0;
+            let cfg = ActivationConfig {
+                sample_rate,
+                max_block_frames: ENGINE_BLOCK_FRAMES as u32,
+                offline: offline_render
+                    || resolved_dev
+                        .extra
+                        .as_ref()
+                        .is_some_and(|e| e.offline_render),
+            };
+            match plugin_host.load_device(&resolved_dev) {
+                Ok(handle) => match plugin_host.activate(handle, cfg, dev.node_id, 0) {
+                    Ok(mut hosted) => {
+                        hosted.reset(sample_rate);
+                        plugin_handles.push(handle);
+                        kernels.insert(dev.node_id, Box::new(hosted));
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = plugin_host.unload(handle);
+                        let msg = format!(
+                            "external plugin `{}` on `{}` failed to activate ({err}); using fallback",
+                            plugin_reference_label(dev),
+                            dev.path
+                        );
+                        eprintln!("warning[desk:plugin]: {msg}");
+                        warnings.push(msg);
+                    }
+                },
+                Err(err) => {
+                    let msg = format!(
+                        "external plugin `{}` on `{}` unavailable ({err}); using fallback",
+                        plugin_reference_label(dev),
+                        dev.path
+                    );
+                    eprintln!("warning[desk:plugin]: {msg}");
+                    warnings.push(msg);
+                }
+            }
+            let mut fallback: Box<dyn AudioKernel> = if is_inst {
+                Box::new(StudioSynthKernel::new(dev.node_id, sample_rate))
+            } else {
+                Box::new(GainKernel::new(dev.node_id, 1.0))
+            };
+            fallback.reset(sample_rate);
+            kernels.insert(dev.node_id, fallback);
+            continue;
+        }
+
+        if (dev.spec.type_id == "vocal.synth" || dev.spec.category == DeviceCategory::VocalSynth)
+            && let Some(tr) = track_by_inst.get(&dev.node_id)
+            && let Some(part_id) = tr.part_id.as_deref()
+            && let Some((tones, _)) = lowered_by_inst.get(&dev.node_id)
+            && !tones.is_empty()
+        {
+            let voice_id = match ws.part_voice_modes.get(part_id).or(Some(&dev.voice_mode)) {
+                Some(VoiceMode::Vocal { voice, .. }) if !voice.is_empty() => voice.clone(),
+                _ => "default_vocal".to_owned(),
+            };
+            match build_vocal_synth_request(&voice_id, tones, sample_rate, total_vocal_frames)
+                .and_then(|req| {
+                    synthesize_vocals(&req, None, false)
+                        .map_err(|e| anyhow::anyhow!("vocal synthesis failed: {e}"))
+                })
+                .and_then(|out| {
+                    VocalAudioBuffer::from_render(out)
+                        .map_err(|e| anyhow::anyhow!("vocal buffer failed: {e}"))
+                }) {
+                Ok(buf) => {
+                    let inner = VocalPlaybackKernel::new(dev.node_id, Arc::new(buf));
+                    let mut kernel: Box<dyn AudioKernel> = match &playing_flag {
+                        Some(flag) => Box::new(DeskVocalKernel {
+                            inner,
+                            playing: flag.clone(),
+                        }),
+                        None => Box::new(inner),
+                    };
+                    kernel.reset(sample_rate);
+                    kernels.insert(dev.node_id, kernel);
+                    continue;
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "vocal synthesis unavailable for `{part_id}` ({err}); using builtin synth"
+                    );
+                    eprintln!("warning[desk:vocal]: {msg}");
+                    warnings.push(msg);
+                }
+            }
+        }
+
+        let mut k = instantiate_kernel(dev, sample_rate);
+        k.reset(sample_rate);
+        kernels.insert(dev.node_id, k);
+    }
+    kernels
 }
 
 /// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start
@@ -319,14 +680,31 @@ pub fn render_workspace_span_clip(
             lowered_by_inst.insert(inst_node, (tones, allocs));
         }
     }
-    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-    for dev in &topo.devices {
-        let mut k = instantiate_kernel(dev, sample_rate);
-        k.reset(sample_rate);
-        kernels.insert(dev.node_id, k);
-    }
-    let mut exec = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"))?;
+    let mut plugin_host = MainThreadHost::new();
+    let mut plugin_handles = Vec::new();
+    let mut warnings = Vec::new();
+    let kernels = instantiate_desk_kernels(
+        ws,
+        &topo,
+        &lowered_by_inst,
+        sample_rate,
+        true,
+        None,
+        &mut plugin_host,
+        &mut plugin_handles,
+        &mut warnings,
+    );
+    let exec_res = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
+    let mut exec = match exec_res {
+        Ok(exec) => exec,
+        Err(err) => {
+            for handle in plugin_handles.drain(..) {
+                let _ = plugin_host.unload(handle);
+            }
+            return Err(err);
+        }
+    };
     let start_sec = topo.spine.ticks_to_seconds(span.start).0;
     let end_sec = topo.spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
     let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
@@ -353,6 +731,10 @@ pub fn render_workspace_span_clip(
         },
         None,
     );
+    drop(exec);
+    for handle in plugin_handles.drain(..) {
+        let _ = plugin_host.unload(handle);
+    }
     Ok(BounceClip::from_planar(label, &l, &r, sample_rate))
 }
 
@@ -749,7 +1131,12 @@ fn open_cpal_sink(
 
 struct EngineWorker {
     topo: SessionTopology,
+    // Drop order matters: `executor` owns `HostedPluginKernel` processors and MUST
+    // drop before `plugin_host` unloads main-thread plugin controllers.
     executor: Option<GraphExecutor>,
+    plugin_host: MainThreadHost,
+    plugin_handles: Vec<PluginHandle>,
+    vocal_playing_flag: Arc<AtomicBool>,
     lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
     strip_nodes: Vec<NodeId>,
     mix_overrides: BTreeMap<NodeId, LiveMixOverride>,
@@ -802,6 +1189,9 @@ impl EngineWorker {
         let mut worker = Self {
             topo: SessionTopology::default(),
             executor: None,
+            plugin_host: MainThreadHost::new(),
+            plugin_handles: Vec::new(),
+            vocal_playing_flag: Arc::new(AtomicBool::new(false)),
             lowered_by_inst: BTreeMap::new(),
             strip_nodes: Vec::new(),
             mix_overrides: BTreeMap::new(),
@@ -838,6 +1228,13 @@ impl EngineWorker {
     }
 
     fn load_workspace(&mut self, ws: &CompiledWorkspace, seek_to: Option<ScoreTick>) {
+        // Drop old executor (and any HostedPluginKernel processors) BEFORE unloading
+        // main-thread plugin controllers.
+        self.executor = None;
+        for handle in self.plugin_handles.drain(..) {
+            let _ = self.plugin_host.unload(handle);
+        }
+
         let topo = ensure_renderable_topology(ws);
         let mut lowered = BTreeMap::new();
         for tr in &topo.tracks {
@@ -850,11 +1247,23 @@ impl EngineWorker {
             }
         }
 
-        let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-        for dev in &topo.devices {
-            let mut k = instantiate_kernel(dev, self.sample_rate);
-            k.reset(self.sample_rate);
-            kernels.insert(dev.node_id, k);
+        let mut warnings = Vec::new();
+        let kernels = instantiate_desk_kernels(
+            ws,
+            &topo,
+            &lowered,
+            self.sample_rate,
+            false,
+            Some(self.vocal_playing_flag.clone()),
+            &mut self.plugin_host,
+            &mut self.plugin_handles,
+            &mut warnings,
+        );
+        if let Some(first_warn) = warnings.first() {
+            let mut slot = self.telemetry.audio_error.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(first_warn.clone());
+            }
         }
         let executor = GraphExecutor::new(&topo, kernels).ok();
 
@@ -1118,6 +1527,8 @@ impl EngineWorker {
         let t_start = Instant::now();
         let n = ENGINE_BLOCK_FRAMES;
         let sample_rate = self.sample_rate;
+        self.vocal_playing_flag
+            .store(self.playing, Ordering::Relaxed);
 
         let (master_l, master_r) = if self.playing && self.bounce_player.enabled && self.bounce_player.has_clips() {
             let (ml, mr) = self.bounce_player.render_block(
@@ -1286,6 +1697,15 @@ impl EngineWorker {
     }
 }
 
+impl Drop for EngineWorker {
+    fn drop(&mut self) {
+        self.executor = None;
+        for handle in self.plugin_handles.drain(..) {
+            let _ = self.plugin_host.unload(handle);
+        }
+    }
+}
+
 /// Invert `FormSpine::ticks_to_seconds` monotonically via binary search so telemetry
 /// `current_tick` matches exact tempo curves (including `LinearRamp`).
 pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
@@ -1312,4 +1732,163 @@ pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
         }
     }
     ScoreTick(hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use muz_types::{DeviceExtraSpec, SendRoute};
+
+    #[test]
+    fn desk_engine_wires_vocal_playback_external_plugin_fallback_and_bus_pan() {
+        let src = r#"piece desk_wiring_demo
+meter 4/4
+tempo 120bpm
+key C major
+form verse:2
+harmony verse = | Cmaj7 | G |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score {
+    | c5:h d5:h | e5:w |
+  }
+  lyrics "hold on | home"
+}
+
+track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
+"#;
+        let mut ws = compile_source_str("desk_wiring_demo.mz", src).expect("compile fixture");
+        // Mark the insert FX as an optional unavailable external plugin with DeviceExtraSpec
+        let insert_id = ws.topology.tracks[0].insert_nodes[0];
+        let insert_dev = ws
+            .topology
+            .devices
+            .iter_mut()
+            .find(|d| d.node_id == insert_id)
+            .unwrap();
+        insert_dev.spec.category = DeviceCategory::ExternalPlugin;
+        insert_dev.plugin_bundle_id = Some("missing_desk_optional_fx".to_owned());
+        insert_dev.extra = Some(Box::new(DeviceExtraSpec {
+            plugin_state_path: Some("missing.json".to_owned()),
+            clap_param_values: vec![(7, 0.25)],
+            offline_render: false,
+            ..Default::default()
+        }));
+
+        // Add hard-right aux bus routed via extra_sends
+        let aux_id = NodeId(901);
+        let master_id = ws
+            .topology
+            .buses
+            .iter()
+            .find(|b| b.bus_id == "master")
+            .unwrap()
+            .node_id;
+        let bus_spec = builtin_device_specs()
+            .into_iter()
+            .find(|s| s.type_id == "bus.stereo")
+            .unwrap();
+        ws.topology.devices.push(DeviceInstanceSpec {
+            node_id: aux_id,
+            path: "aux_r".to_owned(),
+            spec: bus_spec,
+            param_values: vec![(ParamIdx(0), 0.0)],
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: None,
+            plugin_bundle_id: None,
+            extra: None,
+        });
+        ws.topology.buses.push(BusBinding {
+            bus_id: "aux_r".to_owned(),
+            node_id: aux_id,
+            insert_nodes: Vec::new(),
+            output_bus: Some("master".to_owned()),
+            gain_db: 0.0,
+            pan: 1.0,
+        });
+        ws.topology
+            .edges
+            .retain(|e| !(e.to == master_id && !e.is_sidechain));
+        ws.topology.edges.push(AudioEdge {
+            from: aux_id,
+            to: master_id,
+            gain_db: 0.0,
+            is_sidechain: false,
+        });
+        ws.topology.tracks[0].extra_sends.push(SendRoute {
+            bus_id: "aux_r".to_owned(),
+            gain_db: 0.0,
+            pre_fader: true,
+        });
+
+        let span = ws.topology.spine.sections[0].span;
+        let clip = render_workspace_span_clip("vocal_test", &ws, span, DEFAULT_SAMPLE_RATE)
+            .expect("bounce clip succeeds with vocal playback + external plugin fallback");
+        let l_peak = clip
+            .frames
+            .iter()
+            .fold(0.0_f32, |acc, &[l, _]| acc.max(l.abs()));
+        let r_peak = clip
+            .frames
+            .iter()
+            .fold(0.0_f32, |acc, &[_, r]| acc.max(r.abs()));
+        assert!(
+            l_peak < 1e-5,
+            "hard-right bus pan should silence left channel, got {l_peak}"
+        );
+        assert!(
+            r_peak > 0.005,
+            "hard-right bus pan + VocalPlaybackKernel should produce audible right channel, got {r_peak}"
+        );
+
+        // Verify DeskVocalKernel outputs silence when paused and audio when playing
+        let playing = Arc::new(AtomicBool::new(false));
+        let buf = Arc::new(VocalAudioBuffer::new(48_000, vec![0.5; 256], vec![-0.5; 256]).unwrap());
+        let mut vk = DeskVocalKernel {
+            inner: VocalPlaybackKernel::new(NodeId(42), buf),
+            playing: playing.clone(),
+        };
+        vk.reset(48_000);
+        let mut out_l = [0.0_f32; 64];
+        let mut out_r = [0.0_f32; 64];
+        let slice = TransportSlice {
+            start_tick: ScoreTick::ZERO,
+            end_tick: ScoreTick(1000),
+            start_frame: 0,
+            frames: 64,
+        };
+        {
+            let mut outputs = [&mut out_l[..], &mut out_r[..]];
+            vk.process(
+                slice,
+                &[],
+                &mut AudioBlock {
+                    inputs: &[],
+                    sidechain: &[],
+                    outputs: &mut outputs,
+                    frames: 64,
+                    sample_rate: 48_000,
+                },
+            );
+        }
+        assert!(out_l.iter().all(|&s| s == 0.0));
+        playing.store(true, Ordering::Relaxed);
+        {
+            let mut outputs = [&mut out_l[..], &mut out_r[..]];
+            vk.process(
+                slice,
+                &[],
+                &mut AudioBlock {
+                    inputs: &[],
+                    sidechain: &[],
+                    outputs: &mut outputs,
+                    frames: 64,
+                    sample_rate: 48_000,
+                },
+            );
+        }
+        assert!((out_l[0] - 0.5).abs() < 1e-6);
+        assert!((out_r[0] + 0.5).abs() < 1e-6);
+    }
 }

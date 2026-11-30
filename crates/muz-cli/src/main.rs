@@ -6,10 +6,14 @@ use muz_gates::{
 use muz_graph::GraphExecutor;
 use muz_interchange::{InterchangeError, export_dawproject, export_smf};
 use muz_kernels::{
-    builtin_device_specs, instantiate_kernel, write_wav_stereo, write_wavpack_stereo,
+    GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel, write_wav_stereo,
+    write_wavpack_stereo,
 };
 use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
-use muz_plugins::synthesize_vocals;
+use muz_plugins::{
+    ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
+    inspect_plugin_params, resolve_plugin, synthesize_vocals,
+};
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestCandidate,
     RequestRecord, VocalNoteSegment, VocalSynthRequest,
@@ -19,13 +23,14 @@ use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
 use muz_types::{
     AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic,
-    DiagnosticSeverity, FidelitySeverity, GateMetric, GateSeverity, NodeId, ParamIdx,
-    SessionTopology, TrackBinding, VoiceMode,
+    DiagnosticSeverity, FidelitySeverity, GateMetric, GateRule, GateSeverity, NodeId, ParamIdx,
+    ParamScale, SessionTopology, TrackBinding, VoiceMode,
 };
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
 use muzdesk::{DeskLaunchOptions, run_check_engine, run_desk};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,8 +45,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Typecheck, unit-check, and verify prosody/assets on a `.mz` piece or single part
-    Check { path: PathBuf },
+    /// Typecheck, unit-check, and run static (or `--audio` acoustic) checks on a `.mz` piece or part
+    Check {
+        path: PathBuf,
+        /// Render audio through the exact RenderHorizon graph and run acoustic checks
+        #[arg(long)]
+        audio: bool,
+        /// Limit acoustic check rendering to a specific section (e.g. `chorus#1`); implies `--audio`
+        #[arg(long)]
+        section: Option<String>,
+        /// Compare metrics against a saved JSON baseline; implies `--audio`
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Save computed metrics as a JSON baseline; implies `--audio`
+        #[arg(long)]
+        save_baseline: Option<PathBuf>,
+        /// Emit structured JSON metrics instead of a human-readable summary/table
+        #[arg(long)]
+        json: bool,
+    },
     /// Evaluate `.mz` expressions or inspect resolved score/performance structures
     Eval {
         path: PathBuf,
@@ -72,18 +94,6 @@ enum Command {
         #[arg(short, long)]
         out_dir: Option<PathBuf>,
     },
-    /// Run static and acoustic verification gates with optional baseline delta comparison
-    Gate {
-        path: PathBuf,
-        #[arg(long)]
-        section: Option<String>,
-        #[arg(long)]
-        baseline: Option<PathBuf>,
-        #[arg(long)]
-        save_baseline: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
     /// Export full-fidelity DAWProject bundle (or `.mid` SMF adapter)
     Dawproject {
         path: PathBuf,
@@ -99,6 +109,11 @@ enum Command {
         out_dir: Option<PathBuf>,
         #[arg(long)]
         fresh: bool,
+    },
+    /// List built-in devices or inspect built-in and external CLAP/VST3 plugin parameters
+    Devices {
+        #[command(subcommand)]
+        action: DevicesCommand,
     },
     /// Launch `mz desk` companion UI (or run headless `--check-render` / `--check-engine` verification)
     Desk {
@@ -169,12 +184,44 @@ enum Command {
     Docs { topic: Option<String> },
 }
 
+#[derive(Debug, Subcommand)]
+enum DevicesCommand {
+    /// List all built-in devices with categories and parameter names
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path
+    Inspect {
+        alias_or_path: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Check { path } => {
-            let summary = run_check(&path)?;
-            println!("{summary}");
+        Command::Check {
+            path,
+            audio,
+            section,
+            baseline,
+            save_baseline,
+            json,
+        } => {
+            let opts = CheckOptions {
+                audio,
+                section: section.as_deref(),
+                baseline: baseline.as_deref(),
+                save_baseline: save_baseline.as_deref(),
+                json,
+            };
+            let (report, failed) = run_check_with_options(&path, &opts)?;
+            println!("{report}");
+            if failed {
+                bail!("one or more verification checks failed");
+            }
         }
         Command::Eval { path, json } => {
             let out = run_eval(&path, json)?;
@@ -195,34 +242,15 @@ fn main() -> Result<()> {
             path,
             out,
             section,
-            fresh: _,
+            fresh,
             preview,
         } => {
-            let msg = run_render(&path, out.as_deref(), section.as_deref(), preview)?;
+            let msg = run_render(&path, out.as_deref(), section.as_deref(), fresh, preview)?;
             println!("{msg}");
         }
         Command::Stems { path, out_dir } => {
             let msg = run_stems(&path, out_dir.as_deref())?;
             println!("{msg}");
-        }
-        Command::Gate {
-            path,
-            section,
-            baseline,
-            save_baseline,
-            json,
-        } => {
-            let (report, failed) = run_gate(
-                &path,
-                section.as_deref(),
-                baseline.as_deref(),
-                save_baseline.as_deref(),
-                json,
-            )?;
-            println!("{report}");
-            if failed {
-                bail!("one or more verification gates failed");
-            }
         }
         Command::Dawproject { path, out, strict } => {
             let msg = run_dawproject(&path, &out, strict)?;
@@ -236,6 +264,19 @@ fn main() -> Result<()> {
             let msg = run_vocals(&path, out_dir.as_deref(), fresh)?;
             println!("{msg}");
         }
+        Command::Devices { action } => match action {
+            DevicesCommand::List { json } => {
+                let out = run_devices_list(json)?;
+                println!("{out}");
+            }
+            DevicesCommand::Inspect {
+                alias_or_path,
+                json,
+            } => {
+                let out = run_devices_inspect(&alias_or_path, json)?;
+                println!("{out}");
+            }
+        },
         Command::Docs { topic } => {
             let doc = run_docs(topic.as_deref())?;
             println!("{doc}");
@@ -332,50 +373,350 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct CheckOptions<'a> {
+    pub audio: bool,
+    pub section: Option<&'a str>,
+    pub baseline: Option<&'a Path>,
+    pub save_baseline: Option<&'a Path>,
+    pub json: bool,
+}
+
 pub fn run_check(path: &Path) -> Result<String> {
+    let (report, failed) = run_check_with_options(path, &CheckOptions::default())?;
+    if failed {
+        bail!("static verification failed");
+    }
+    Ok(report)
+}
+
+pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
     let ws = compile_or_report(path)?;
-    let mut performed_map = BTreeMap::new();
+    let topo = ensure_renderable_topology(&ws);
+    let run_audio = opts.audio
+        || opts.section.is_some()
+        || opts.baseline.is_some()
+        || opts.save_baseline.is_some();
+
+    let mut performed_by_part = BTreeMap::new();
     for (part_id, part) in &ws.parts {
-        let tones = lower_part(part, &ws.topology.spine)
+        let tones = lower_part(part, &topo.spine)
             .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
         let allocs = allocate_voices(&tones);
-        performed_map.insert(part_id.clone(), (tones, allocs));
+        performed_by_part.insert(part_id.clone(), (tones, allocs));
     }
-    let static_metrics = evaluate_static_gates(
-        &ws.topology.gates,
-        &ws.parts,
-        &performed_map,
-        &ws.topology.spine,
-    );
-    let failures: Vec<&GateMetric> = static_metrics
-        .iter()
-        .filter(|m| m.severity == GateSeverity::Fail)
-        .collect();
-    if !failures.is_empty() {
-        for f in &failures {
-            eprintln!(
-                "error[gate:{}]: target `{}` failed static check (value={:.3}, threshold={:?})",
-                f.gate_id, f.target, f.value, f.threshold
+
+    let mut metrics =
+        evaluate_static_gates(&topo.gates, &ws.parts, &performed_by_part, &topo.spine);
+    append_monophonic_static_checks(&topo.gates, &ws.parts, &mut metrics);
+
+    if !run_audio {
+        for m in &mut metrics {
+            m.value = sanitize_json_f64(m.value);
+            m.threshold = m.threshold.map(sanitize_json_f64);
+        }
+        let failures: Vec<&GateMetric> = metrics
+            .iter()
+            .filter(|m| m.severity == GateSeverity::Fail)
+            .collect();
+        let failed = !failures.is_empty();
+        if opts.json {
+            return Ok((serde_json::to_string_pretty(&metrics)?, failed));
+        }
+        if failed {
+            let mut err_lines = Vec::with_capacity(failures.len());
+            for f in &failures {
+                let line = format!(
+                    "error[check:{}]: target `{}` failed static check (value={:.3}, threshold={:?})",
+                    f.gate_id, f.target, f.value, f.threshold
+                );
+                eprintln!("{line}");
+                err_lines.push(line);
+            }
+            return Ok((err_lines.join("\n"), true));
+        }
+        let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
+        let summary = format!(
+            "ok: {} ({} file{}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {} checks)",
+            ws.topology.piece_name,
+            ws.loaded_files.len(),
+            if ws.loaded_files.len() == 1 { "" } else { "s" },
+            ws.topology.spine.sections.len(),
+            ws.parts.len(),
+            total_voicings,
+            ws.patches.len(),
+            ws.topology.tracks.len(),
+            ws.topology.gates.len(),
+        );
+        return Ok((summary, false));
+    }
+
+    // Audio mode: render master + stems through exact RenderHorizon graph and run acoustic checks
+    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
+        BTreeMap::new();
+    for tr in &topo.tracks {
+        if tr.mute {
+            continue;
+        }
+        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(pair) = performed_by_part.get(part_id)
+        {
+            lowered_by_inst.insert(inst_node, pair.clone());
+        }
+    }
+
+    let mut prepared = prepare_graph(
+        &ws,
+        &topo,
+        &lowered_by_inst,
+        DEFAULT_SAMPLE_RATE,
+        true,
+        false,
+    )?;
+
+    let (start_frame, render_frames) = if let Some(sec_id) = opts.section {
+        let plan = prepared
+            .executor
+            .graph()
+            .plan_section_render(&topo.spine, sec_id, DEFAULT_SAMPLE_RATE, false)
+            .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
+        if plan.render_from_frame < plan.start_frame {
+            let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
+            let _ = prepared.executor.render(
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                plan.render_from_frame,
+                pre_frames,
+                |node_id, slice| {
+                    let (tones, allocs) = lowered_by_inst
+                        .get(&node_id)
+                        .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+                    lower_to_gestures(
+                        tones,
+                        allocs,
+                        &topo.automations,
+                        Some(node_id),
+                        &topo.spine,
+                        DEFAULT_SAMPLE_RATE,
+                        slice.start_frame,
+                        slice.frames,
+                    )
+                },
+                None,
             );
         }
-        bail!("static verification failed with {} gate error(s)", failures.len());
+        (
+            plan.start_frame,
+            plan.end_frame.saturating_sub(plan.start_frame) as usize,
+        )
+    } else {
+        (0, total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize)
+    };
+
+    let mut stems = BTreeMap::new();
+    let (master_l, master_r) = prepared.executor.render(
+        &topo.spine,
+        DEFAULT_SAMPLE_RATE,
+        start_frame,
+        render_frames,
+        |node_id, slice| {
+            let (tones, allocs) = lowered_by_inst
+                .get(&node_id)
+                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+            lower_to_gestures(
+                tones,
+                allocs,
+                &topo.automations,
+                Some(node_id),
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                slice.start_frame,
+                slice.frames,
+            )
+        },
+        Some(&mut stems),
+    );
+    drop(prepared);
+
+    metrics.extend(evaluate_acoustic_gates(
+        &topo.gates,
+        "master",
+        opts.section,
+        &master_l,
+        &master_r,
+        DEFAULT_SAMPLE_RATE,
+        None,
+    ));
+    for (track_id, (sl, sr)) in &stems {
+        metrics.extend(evaluate_acoustic_gates(
+            &topo.gates,
+            track_id,
+            opts.section,
+            sl,
+            sr,
+            DEFAULT_SAMPLE_RATE,
+            None,
+        ));
     }
-    let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
-    Ok(format!(
-        "ok: {} ({} file{}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {} gates)",
-        ws.topology.piece_name,
-        ws.loaded_files.len(),
-        if ws.loaded_files.len() == 1 { "" } else { "s" },
-        ws.topology.spine.sections.len(),
-        ws.parts.len(),
-        total_voicings,
-        ws.patches.len(),
-        ws.topology.tracks.len(),
-        ws.topology.gates.len(),
-    ))
+
+    // Always append core master acoustic telemetry rows so engineers have full visibility
+    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
+    let info_row = |gate_id: &str, value: f64| GateMetric {
+        gate_id: gate_id.to_owned(),
+        target: "master".to_owned(),
+        section: opts.section.map(str::to_owned),
+        value,
+        baseline_delta: None,
+        threshold: None,
+        severity: GateSeverity::Info,
+    };
+    for (gid, val) in [
+        ("telemetry.lufs", meas.integrated_lufs),
+        ("telemetry.lra", meas.lra_lu),
+        ("telemetry.true_peak_dbtp", meas.true_peak_dbtp),
+        ("telemetry.crest_db", meas.crest_db),
+        ("telemetry.ltas_2k_4k_db", meas.ltas_band_db(2_000.0, 4_000.0)),
+        ("telemetry.ltas_4k_8k_db", meas.ltas_band_db(4_000.0, 8_000.0)),
+        ("telemetry.ltas_8k_16k_db", meas.ltas_band_db(8_000.0, 16_000.0)),
+        ("telemetry.mid_side_db", meas.mid_side_db),
+        ("telemetry.sub_150hz_corr", meas.sub_mono_correlation(150.0)),
+    ] {
+        if !metrics.iter().any(|m| m.target == "master" && m.gate_id == gid) {
+            metrics.push(info_row(gid, val));
+        }
+    }
+
+    // Clamp non-finite telemetry/check values (e.g. +inf Mid/Side on dual-mono mixes)
+    // so JSON baselines serialize as finite numbers rather than `null`.
+    for m in &mut metrics {
+        m.value = sanitize_json_f64(m.value);
+        m.threshold = m.threshold.map(sanitize_json_f64);
+    }
+
+    if let Some(bp) = opts.baseline {
+        let raw = std::fs::read_to_string(bp)
+            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
+        let prev: Vec<GateMetric> = serde_json::from_str(&raw)?;
+        attach_baseline_deltas(&mut metrics, &prev);
+        for m in &mut metrics {
+            m.baseline_delta = m.baseline_delta.map(sanitize_json_f64);
+        }
+    }
+
+    if let Some(sp) = opts.save_baseline {
+        if let Some(parent) = sp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(sp, serde_json::to_string_pretty(&metrics)?)?;
+    }
+
+    let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
+    if opts.json {
+        return Ok((serde_json::to_string_pretty(&metrics)?, failed));
+    }
+
+    let mut table = String::new();
+    table.push_str(&format!(
+        "check report: {} (section: {})\n",
+        topo.piece_name,
+        opts.section.unwrap_or("full")
+    ));
+    table.push_str("| Status | Target | Check | Value | Delta | Threshold |\n");
+    table.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    for m in &metrics {
+        let badge = match m.severity {
+            GateSeverity::Pass => "PASS",
+            GateSeverity::Info => "INFO",
+            GateSeverity::Warn => "WARN",
+            GateSeverity::Fail => "FAIL",
+        };
+        let delta_str = m
+            .baseline_delta
+            .map_or_else(|| "-".to_owned(), |d| format!("{d:+.2}"));
+        let thresh_str = m
+            .threshold
+            .map_or_else(|| "-".to_owned(), |t| format!("{t:.2}"));
+        table.push_str(&format!(
+            "| {badge:<4} | {} | {} | {:.2} | {delta_str} | {thresh_str} |\n",
+            m.target, m.gate_id, m.value
+        ));
+    }
+    Ok((table.trim_end().to_owned(), failed))
+}
+
+fn append_monophonic_static_checks(
+    decls: &[muz_types::GateDecl],
+    parts: &BTreeMap<String, muz_score::PartScore>,
+    metrics: &mut Vec<GateMetric>,
+) {
+    for decl in decls {
+        let Some(part) = parts.get(&decl.target) else {
+            continue;
+        };
+        for rule in &decl.rules {
+            let GateRule::Monophonic { max_overlap_ticks } = *rule else {
+                continue;
+            };
+            if metrics
+                .iter()
+                .any(|m| m.target == decl.target && m.gate_id == "monophonic")
+            {
+                continue;
+            }
+            let mut intervals: Vec<(i64, i64)> = Vec::new();
+            for ev in &part.events {
+                let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+                let end = at.0.saturating_add(dur.0);
+                for _ in tones {
+                    intervals.push((at.0, end));
+                }
+            }
+            intervals.sort_unstable();
+            let mut max_overlap: u64 = 0;
+            let mut active_end: Option<i64> = None;
+            for (start, end) in intervals {
+                if let Some(prev_end) = active_end {
+                    if prev_end > start {
+                        let overlap = (prev_end - start) as u64;
+                        max_overlap = max_overlap.max(overlap);
+                    }
+                    active_end = Some(prev_end.max(end));
+                } else {
+                    active_end = Some(end);
+                }
+            }
+            let severity = if max_overlap > max_overlap_ticks {
+                GateSeverity::Fail
+            } else {
+                GateSeverity::Pass
+            };
+            metrics.push(GateMetric {
+                gate_id: "monophonic".to_owned(),
+                target: decl.target.clone(),
+                section: None,
+                value: max_overlap as f64,
+                baseline_delta: None,
+                threshold: Some(max_overlap_ticks as f64),
+                severity,
+            });
+        }
+    }
 }
 
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
+fn total_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
+    let end_tick = topo
+        .spine
+        .sections
+        .last()
+        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+    let tail_seconds = 0.25;
+    let total_seconds = topo.spine.ticks_to_seconds(end_tick).0 + tail_seconds;
+    ((total_seconds * f64::from(sample_rate)).ceil() as u64).max(256)
+}
 
 fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
     let mut topo = ws.topology.clone();
@@ -473,13 +814,331 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
             });
         }
     }
+    apply_extra_sends_and_bus_pan(&mut topo);
     topo
+}
+
+fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
+    // Route any TrackBinding::extra_sends edges not already present in topology.edges.
+    let bus_nodes: BTreeMap<String, NodeId> = topo
+        .buses
+        .iter()
+        .map(|b| (b.bus_id.clone(), b.node_id))
+        .collect();
+    for tr in &topo.tracks {
+        let Some(from_node) = tr.insert_nodes.last().copied().or(tr.instrument_node) else {
+            continue;
+        };
+        for send in &tr.extra_sends {
+            let Some(&target_bus_node) = bus_nodes.get(&send.bus_id) else {
+                continue;
+            };
+            let already_present = topo
+                .edges
+                .iter()
+                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node);
+            if !already_present {
+                let effective_gain_db = if send.pre_fader {
+                    send.gain_db
+                } else {
+                    send.gain_db + tr.send_gain_db
+                };
+                topo.edges.push(AudioEdge {
+                    from: from_node,
+                    to: target_bus_node,
+                    gain_db: effective_gain_db,
+                    is_sidechain: false,
+                });
+            }
+        }
+    }
+
+    // Apply BusBinding::pan cleanly to each stereo bus kernel's ParamIdx(1) (`pan`).
+    for bus in &topo.buses {
+        if bus.pan.is_finite()
+            && bus.pan.abs() > 1e-6
+            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == bus.node_id)
+            && dev.spec.type_id == "bus.stereo"
+        {
+            let clamped = bus.pan.clamp(-1.0, 1.0);
+            if let Some((_, val)) = dev
+                .param_values
+                .iter_mut()
+                .find(|(idx, _)| *idx == ParamIdx(1))
+            {
+                *val = clamped;
+            } else {
+                dev.param_values.push((ParamIdx(1), clamped));
+            }
+        }
+    }
+}
+
+struct HostedPluginSession {
+    host: MainThreadHost,
+    handles: Vec<PluginHandle>,
+}
+
+impl Drop for HostedPluginSession {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = self.host.unload(handle);
+        }
+    }
+}
+
+struct PreparedGraph {
+    // Drop order matters: executor owns HostedPluginKernel processors and MUST drop
+    // before `_plugin_session` deactivates & destroys main-thread plugin controllers.
+    executor: GraphExecutor,
+    _plugin_session: HostedPluginSession,
+}
+
+fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
+    dev.plugin_bundle_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || dev.spec.category == DeviceCategory::ExternalPlugin
+        || dev.spec.type_id.starts_with("plugin.")
+        || dev.spec.type_id == "plugin"
+}
+
+fn resolve_relative_file(root_dir: &Path, raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_relative() && !p.exists() {
+        let candidate = root_dir.join(p);
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> DeviceInstanceSpec {
+    let mut cloned = dev.clone();
+    if let Some(asset) = &cloned.asset_path {
+        cloned.asset_path = Some(resolve_relative_file(root_dir, asset));
+    }
+    if let Some(bundle) = &cloned.plugin_bundle_id
+        && (bundle.contains('/') || bundle.ends_with(".clap") || bundle.ends_with(".vst3"))
+    {
+        cloned.plugin_bundle_id = Some(resolve_relative_file(root_dir, bundle));
+    }
+    if let Some(extra) = cloned.extra.as_mut()
+        && let Some(state_path) = &extra.plugin_state_path
+    {
+        extra.plugin_state_path = Some(resolve_relative_file(root_dir, state_path));
+    }
+    cloned
+}
+
+fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
+    dev.plugin_bundle_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| dev.asset_path.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or(&dev.spec.type_id)
+}
+
+fn build_vocal_synth_request(
+    voice_id: &str,
+    tones: &[PerformedTone],
+    sample_rate: u32,
+    total_frames: u64,
+) -> Result<VocalSynthRequest> {
+    use sha2::{Digest, Sha256};
+
+    let mut notes = Vec::with_capacity(tones.len());
+    let mut prev_by_id = BTreeMap::new();
+    for t in tones {
+        prev_by_id.insert(t.tone_id, t.pitch_midi);
+    }
+    for t in tones {
+        let (glide_from_midi, glide_s) = match t.tie_from {
+            Some(tf) => (prev_by_id.get(&tf.prev_tone).copied(), tf.glide.0),
+            None => (None, 0.0),
+        };
+        notes.push(VocalNoteSegment {
+            onset_s: t.onset.0,
+            release_s: t.release.0,
+            pitch_midi: t.pitch_midi,
+            glide_from_midi,
+            glide_s,
+            phones: if t.phones.is_empty() {
+                vec!["AH1".to_owned()]
+            } else {
+                t.phones.clone()
+            },
+            vibrato_rate_hz: 5.4,
+            vibrato_depth_cents: 28.0,
+            vibrato_delay_s: 0.20,
+            velocity: t.velocity,
+            lyric: String::new(),
+            slur: t.tie_from.is_some(),
+            scoop_cents: 0.0,
+            fall_cents: 0.0,
+        });
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(voice_id.as_bytes());
+    hasher.update(sample_rate.to_le_bytes());
+    hasher.update(total_frames.to_le_bytes());
+    hasher.update(serde_json::to_vec(&notes)?);
+    let request_digest = format!("{:x}", hasher.finalize());
+
+    Ok(VocalSynthRequest {
+        request_digest,
+        voice_id: voice_id.to_owned(),
+        sample_rate,
+        total_frames,
+        notes,
+        prompt_wav: None,
+        prompt_text: None,
+        control_mode: None,
+        cfg: None,
+        steps: None,
+        seed: None,
+        phrase_gap_s: None,
+    })
+}
+
+fn prepare_graph(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    lowered_by_inst: &BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    sample_rate: u32,
+    offline_render: bool,
+    fresh_vocals: bool,
+) -> Result<PreparedGraph> {
+    let instrument_nodes: BTreeSet<NodeId> = topo
+        .tracks
+        .iter()
+        .filter_map(|t| t.instrument_node)
+        .collect();
+    let track_by_inst: BTreeMap<NodeId, &TrackBinding> = topo
+        .tracks
+        .iter()
+        .filter_map(|t| t.instrument_node.map(|n| (n, t)))
+        .collect();
+    let vocal_total_frames = total_piece_frames(topo, sample_rate);
+
+    let mut plugin_session = HostedPluginSession {
+        host: MainThreadHost::new(),
+        handles: Vec::new(),
+    };
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+
+    for dev in &topo.devices {
+        if is_external_plugin_device(dev) {
+            let resolved_dev = resolve_device_paths(dev, &ws.root_dir);
+            let is_inst =
+                instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0;
+            let cfg = ActivationConfig {
+                sample_rate,
+                max_block_frames: 256,
+                offline: offline_render
+                    || resolved_dev
+                        .extra
+                        .as_ref()
+                        .is_some_and(|e| e.offline_render),
+            };
+            match plugin_session.host.load_device(&resolved_dev) {
+                Ok(handle) => match plugin_session.host.activate(handle, cfg, dev.node_id, 0) {
+                    Ok(mut hosted) => {
+                        hosted.reset(sample_rate);
+                        plugin_session.handles.push(handle);
+                        kernels.insert(dev.node_id, Box::new(hosted));
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = plugin_session.host.unload(handle);
+                        eprintln!(
+                            "warning[plugin]: failed activating external plugin `{}` on node `{}` ({err}); falling back to {}",
+                            plugin_reference_label(dev),
+                            dev.path,
+                            if is_inst {
+                                "builtin synth"
+                            } else {
+                                "unity passthrough"
+                            }
+                        );
+                    }
+                },
+                Err(err) => {
+                    eprintln!(
+                        "warning[plugin]: external plugin `{}` on node `{}` unavailable ({err}); falling back to {}",
+                        plugin_reference_label(dev),
+                        dev.path,
+                        if is_inst {
+                            "builtin synth"
+                        } else {
+                            "unity passthrough"
+                        }
+                    );
+                }
+            }
+            let mut fallback: Box<dyn AudioKernel> = if is_inst {
+                Box::new(StudioSynthKernel::new(dev.node_id, sample_rate))
+            } else {
+                Box::new(GainKernel::new(dev.node_id, 1.0))
+            };
+            fallback.reset(sample_rate);
+            kernels.insert(dev.node_id, fallback);
+            continue;
+        }
+
+        if (dev.spec.type_id == "vocal.synth" || dev.spec.category == DeviceCategory::VocalSynth)
+            && let Some(tr) = track_by_inst.get(&dev.node_id)
+            && let Some(part_id) = tr.part_id.as_deref()
+            && let Some((tones, _)) = lowered_by_inst.get(&dev.node_id)
+            && !tones.is_empty()
+        {
+            let voice_id = match ws.part_voice_modes.get(part_id).or(Some(&dev.voice_mode)) {
+                Some(VoiceMode::Vocal { voice, .. }) if !voice.is_empty() => voice.clone(),
+                _ => "default_vocal".to_owned(),
+            };
+            match build_vocal_synth_request(&voice_id, tones, sample_rate, vocal_total_frames)
+                .and_then(|req| {
+                    synthesize_vocals(&req, None, fresh_vocals)
+                        .map_err(|e| anyhow::anyhow!("vocal synthesis failed: {e}"))
+                })
+                .and_then(|out| {
+                    VocalAudioBuffer::from_render(out)
+                        .map_err(|e| anyhow::anyhow!("vocal buffer failed: {e}"))
+                }) {
+                Ok(buf) => {
+                    let mut vk = Box::new(VocalPlaybackKernel::new(dev.node_id, Arc::new(buf)));
+                    vk.reset(sample_rate);
+                    kernels.insert(dev.node_id, vk);
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning[vocal]: vocal synthesis unavailable for `{part_id}` ({err}); falling back to builtin synth"
+                    );
+                }
+            }
+        }
+
+        let mut k = instantiate_kernel(dev, sample_rate);
+        k.reset(sample_rate);
+        kernels.insert(dev.node_id, k);
+    }
+
+    let executor = GraphExecutor::new(topo, kernels)
+        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
+    Ok(PreparedGraph {
+        executor,
+        _plugin_session: plugin_session,
+    })
 }
 
 pub fn run_render(
     path: &Path,
     out: Option<&Path>,
     section: Option<&str>,
+    fresh: bool,
     preview: bool,
 ) -> Result<String> {
     let ws = compile_or_report(path)?;
@@ -509,24 +1168,24 @@ pub fn run_render(
         }
     }
 
-    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-    for dev in &topo.devices {
-        let mut k = instantiate_kernel(dev, DEFAULT_SAMPLE_RATE);
-        k.reset(DEFAULT_SAMPLE_RATE);
-        kernels.insert(dev.node_id, k);
-    }
-
-    let mut executor = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
+    let mut prepared = prepare_graph(
+        &ws,
+        &topo,
+        &lowered_by_inst,
+        DEFAULT_SAMPLE_RATE,
+        true,
+        fresh,
+    )?;
 
     let (start_frame, render_frames) = if let Some(sec_id) = section {
-        let plan = executor
+        let plan = prepared
+            .executor
             .graph()
             .plan_section_render(&topo.spine, sec_id, DEFAULT_SAMPLE_RATE, preview)
             .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
         if plan.render_from_frame < plan.start_frame {
             let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
-            let _ = executor.render(
+            let _ = prepared.executor.render(
                 &topo.spine,
                 DEFAULT_SAMPLE_RATE,
                 plan.render_from_frame,
@@ -554,18 +1213,10 @@ pub fn run_render(
             plan.end_frame.saturating_sub(plan.start_frame) as usize,
         )
     } else {
-        let end_tick = topo
-            .spine
-            .sections
-            .last()
-            .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-        let tail_seconds = 0.25;
-        let total_seconds = topo.spine.ticks_to_seconds(end_tick).0 + tail_seconds;
-        let total_frames = ((total_seconds * DEFAULT_SAMPLE_RATE as f64).ceil() as usize).max(256);
-        (0, total_frames)
+        (0, total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize)
     };
 
-    let (left, right) = executor.render(
+    let (left, right) = prepared.executor.render(
         &topo.spine,
         DEFAULT_SAMPLE_RATE,
         start_frame,
@@ -587,6 +1238,7 @@ pub fn run_render(
         },
         None,
     );
+    drop(prepared);
 
     write_wav_stereo(&out_path, DEFAULT_SAMPLE_RATE, &left, &right)
         .with_context(|| format!("failed writing WAV `{}`", out_path.display()))?;
@@ -630,27 +1282,18 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
         }
     }
 
-    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-    for dev in &topo.devices {
-        let mut k = instantiate_kernel(dev, DEFAULT_SAMPLE_RATE);
-        k.reset(DEFAULT_SAMPLE_RATE);
-        kernels.insert(dev.node_id, k);
-    }
-
-    let mut executor = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
-    let end_tick = topo
-        .spine
-        .sections
-        .last()
-        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-    let total_frames =
-        (((topo.spine.ticks_to_seconds(end_tick).0 + 0.25) * DEFAULT_SAMPLE_RATE as f64).ceil()
-            as usize)
-            .max(256);
+    let mut prepared = prepare_graph(
+        &ws,
+        &topo,
+        &lowered_by_inst,
+        DEFAULT_SAMPLE_RATE,
+        true,
+        false,
+    )?;
+    let total_frames = total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize;
 
     let mut stems = BTreeMap::new();
-    let _ = executor.render(
+    let _ = prepared.executor.render(
         &topo.spine,
         DEFAULT_SAMPLE_RATE,
         0,
@@ -672,6 +1315,7 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
         },
         Some(&mut stems),
     );
+    drop(prepared);
 
     for (track_id, (l, r)) in &stems {
         let wv_path = stems_dir.join(format!("{track_id}.wv"));
@@ -687,227 +1331,156 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
     ))
 }
 
-pub fn run_gate(
-    path: &Path,
-    section: Option<&str>,
-    baseline_path: Option<&Path>,
-    save_baseline_path: Option<&Path>,
-    json: bool,
-) -> Result<(String, bool)> {
-    let ws = compile_or_report(path)?;
-    let topo = ensure_renderable_topology(&ws);
-
-    let mut performed_by_part = BTreeMap::new();
-    for (part_id, part) in &ws.parts {
-        let tones = lower_part(part, &topo.spine)
-            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
-        let allocs = allocate_voices(&tones);
-        performed_by_part.insert(part_id.clone(), (tones, allocs));
-    }
-
-    let mut metrics =
-        evaluate_static_gates(&topo.gates, &ws.parts, &performed_by_part, &topo.spine);
-
-    // Render master + stems for acoustic measurements
-    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
-        BTreeMap::new();
-    for tr in &topo.tracks {
-        if tr.mute {
-            continue;
-        }
-        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
-            && let Some(pair) = performed_by_part.get(part_id)
-        {
-            lowered_by_inst.insert(inst_node, pair.clone());
-        }
-    }
-
-    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-    for dev in &topo.devices {
-        let mut k = instantiate_kernel(dev, DEFAULT_SAMPLE_RATE);
-        k.reset(DEFAULT_SAMPLE_RATE);
-        kernels.insert(dev.node_id, k);
-    }
-    let mut executor = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
-
-    let (start_frame, render_frames) = if let Some(sec_id) = section {
-        let plan = executor
-            .graph()
-            .plan_section_render(&topo.spine, sec_id, DEFAULT_SAMPLE_RATE, false)
-            .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
-        if plan.render_from_frame < plan.start_frame {
-            let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
-            let _ = executor.render(
-                &topo.spine,
-                DEFAULT_SAMPLE_RATE,
-                plan.render_from_frame,
-                pre_frames,
-                |node_id, slice| {
-                    let (tones, allocs) = lowered_by_inst
-                        .get(&node_id)
-                        .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-                    lower_to_gestures(
-                        tones,
-                        allocs,
-                        &topo.automations,
-                        Some(node_id),
-                        &topo.spine,
-                        DEFAULT_SAMPLE_RATE,
-                        slice.start_frame,
-                        slice.frames,
-                    )
-                },
-                None,
-            );
-        }
-        (
-            plan.start_frame,
-            plan.end_frame.saturating_sub(plan.start_frame) as usize,
-        )
-    } else {
-        let end_tick = topo
-            .spine
-            .sections
-            .last()
-            .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-        let total_frames = (((topo.spine.ticks_to_seconds(end_tick).0 + 0.25)
-            * DEFAULT_SAMPLE_RATE as f64)
-            .ceil() as usize)
-            .max(256);
-        (0, total_frames)
-    };
-
-    let mut stems = BTreeMap::new();
-    let (master_l, master_r) = executor.render(
-        &topo.spine,
-        DEFAULT_SAMPLE_RATE,
-        start_frame,
-        render_frames,
-        |node_id, slice| {
-            let (tones, allocs) = lowered_by_inst
-                .get(&node_id)
-                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-            lower_to_gestures(
-                tones,
-                allocs,
-                &topo.automations,
-                Some(node_id),
-                &topo.spine,
-                DEFAULT_SAMPLE_RATE,
-                slice.start_frame,
-                slice.frames,
-            )
-        },
-        Some(&mut stems),
-    );
-
-    metrics.extend(evaluate_acoustic_gates(
-        &topo.gates,
-        "master",
-        section,
-        &master_l,
-        &master_r,
-        DEFAULT_SAMPLE_RATE,
-        None,
-    ));
-    for (track_id, (sl, sr)) in &stems {
-        metrics.extend(evaluate_acoustic_gates(
-            &topo.gates,
-            track_id,
-            section,
-            sl,
-            sr,
-            DEFAULT_SAMPLE_RATE,
-            None,
-        ));
-    }
-
-    // Always append core master acoustic telemetry rows so engineers have full visibility
-    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
-    let info_row = |gate_id: &str, value: f64| GateMetric {
-        gate_id: gate_id.to_owned(),
-        target: "master".to_owned(),
-        section: section.map(str::to_owned),
-        value,
-        baseline_delta: None,
-        threshold: None,
-        severity: GateSeverity::Info,
-    };
-    for (gid, val) in [
-        ("telemetry.lufs", meas.integrated_lufs),
-        ("telemetry.lra", meas.lra_lu),
-        ("telemetry.true_peak_dbtp", meas.true_peak_dbtp),
-        ("telemetry.crest_db", meas.crest_db),
-        ("telemetry.ltas_2k_4k_db", meas.ltas_band_db(2_000.0, 4_000.0)),
-        ("telemetry.ltas_4k_8k_db", meas.ltas_band_db(4_000.0, 8_000.0)),
-        ("telemetry.ltas_8k_16k_db", meas.ltas_band_db(8_000.0, 16_000.0)),
-        ("telemetry.mid_side_db", meas.mid_side_db),
-        ("telemetry.sub_150hz_corr", meas.sub_mono_correlation(150.0)),
-    ] {
-        if !metrics.iter().any(|m| m.target == "master" && m.gate_id == gid) {
-            metrics.push(info_row(gid, val));
-        }
-    }
-
-    // Clamp non-finite telemetry/gate values (e.g. +inf Mid/Side on dual-mono mixes)
-    // so JSON baselines serialize as finite numbers rather than `null`.
-    for m in &mut metrics {
-        m.value = sanitize_json_f64(m.value);
-        m.threshold = m.threshold.map(sanitize_json_f64);
-    }
-
-    if let Some(bp) = baseline_path {
-        let raw = std::fs::read_to_string(bp)
-            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
-        let prev: Vec<GateMetric> = serde_json::from_str(&raw)?;
-        attach_baseline_deltas(&mut metrics, &prev);
-        for m in &mut metrics {
-            m.baseline_delta = m.baseline_delta.map(sanitize_json_f64);
-        }
-    }
-
-    if let Some(sp) = save_baseline_path {
-        if let Some(parent) = sp.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(sp, serde_json::to_string_pretty(&metrics)?)?;
-    }
-
-    let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
+pub fn run_devices_list(json: bool) -> Result<String> {
+    let specs = builtin_device_specs();
     if json {
-        return Ok((serde_json::to_string_pretty(&metrics)?, failed));
+        return Ok(serde_json::to_string_pretty(&specs)?);
     }
-
-    let mut table = String::new();
-    table.push_str(&format!(
-        "gate report: {} (section: {})\n",
-        topo.piece_name,
-        section.unwrap_or("full")
-    ));
-    table.push_str("| Status | Target | Gate | Value | Delta | Threshold |\n");
-    table.push_str("| --- | --- | --- | --- | --- | --- |\n");
-    for m in &metrics {
-        let badge = match m.severity {
-            GateSeverity::Pass => "PASS",
-            GateSeverity::Info => "INFO",
-            GateSeverity::Warn => "WARN",
-            GateSeverity::Fail => "FAIL",
+    let mut out = format!("built-in devices ({}):\n", specs.len());
+    out.push_str("| Device | Category | I/O | Params |\n");
+    out.push_str("| --- | --- | --- | --- |\n");
+    for spec in &specs {
+        let io_str = if spec.sidechain_in_channels > 0 {
+            format!(
+                "{}/{}+sc{}",
+                spec.audio_in_channels, spec.audio_out_channels, spec.sidechain_in_channels
+            )
+        } else {
+            format!("{}/{}", spec.audio_in_channels, spec.audio_out_channels)
         };
-        let delta_str = m
-            .baseline_delta
-            .map_or_else(|| "-".to_owned(), |d| format!("{d:+.2}"));
-        let thresh_str = m
-            .threshold
-            .map_or_else(|| "-".to_owned(), |t| format!("{t:.2}"));
-        table.push_str(&format!(
-            "| {badge:<4} | {} | {} | {:.2} | {delta_str} | {thresh_str} |\n",
-            m.target, m.gate_id, m.value
+        let params_str = if spec.params.is_empty() {
+            "-".to_owned()
+        } else {
+            spec.params
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "| {} | {:?} | {} | {} |\n",
+            spec.type_id, spec.category, io_str, params_str
         ));
     }
-    Ok((table.trim_end().to_owned(), failed))
+    Ok(out.trim_end().to_owned())
+}
+
+fn format_param_scale(scale: ParamScale) -> String {
+    match scale {
+        ParamScale::Linear { min, max } => format!("linear({min}..{max})"),
+        ParamScale::LogHz { min_hz, max_hz } => format!("log_hz({min_hz}..{max_hz}Hz)"),
+        ParamScale::Decibel { min_db, max_db } => format!("dB({min_db}..{max_db})"),
+        ParamScale::Stepped { steps } => format!("stepped({steps})"),
+        ParamScale::Boolean => "bool".to_owned(),
+    }
+}
+
+pub fn run_devices_inspect(alias_or_path: &str, json: bool) -> Result<String> {
+    let specs = builtin_device_specs();
+    if let Some(spec) = specs.into_iter().find(|s| s.type_id == alias_or_path) {
+        if json {
+            let payload = serde_json::json!({
+                "kind": "builtin",
+                "type_id": spec.type_id,
+                "category": spec.category,
+                "audio_in_channels": spec.audio_in_channels,
+                "audio_out_channels": spec.audio_out_channels,
+                "sidechain_in_channels": spec.sidechain_in_channels,
+                "supports_exact_checkpoint": spec.supports_exact_checkpoint,
+                "params": spec.params,
+            });
+            return Ok(serde_json::to_string_pretty(&payload)?);
+        }
+        let mut out = format!(
+            "device: {} (builtin, {:?}, in={}, out={}, sidechain={}, checkpoint={})\n",
+            spec.type_id,
+            spec.category,
+            spec.audio_in_channels,
+            spec.audio_out_channels,
+            spec.sidechain_in_channels,
+            spec.supports_exact_checkpoint
+        );
+        if spec.params.is_empty() {
+            out.push_str("params: (none)");
+            return Ok(out);
+        }
+        out.push_str("| Idx | ID | Label | Default | Scale | Auto | Per-Voice |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+        for p in &spec.params {
+            out.push_str(&format!(
+                "| {} | {} | {} | {:.4} | {} | {} | {} |\n",
+                p.index.0,
+                p.id,
+                p.label,
+                p.default_value,
+                format_param_scale(p.scale),
+                p.automatable,
+                p.per_voice
+            ));
+        }
+        return Ok(out.trim_end().to_owned());
+    }
+
+    let resolved = resolve_plugin(alias_or_path).map_err(|e| {
+        anyhow::anyhow!("unknown built-in device or external plugin `{alias_or_path}`: {e}")
+    })?;
+    let params = inspect_plugin_params(alias_or_path)
+        .map_err(|e| anyhow::anyhow!("failed inspecting external plugin `{alias_or_path}`: {e}"))?;
+
+    if json {
+        let param_rows: Vec<serde_json::Value> = params
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "key": format!("p{}", p.id),
+                    "id": p.id,
+                    "name": p.name,
+                    "module": p.module,
+                    "min": p.min,
+                    "max": p.max,
+                    "default": p.default,
+                    "is_stepped": p.is_stepped,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "kind": "external_plugin",
+            "reference": alias_or_path,
+            "path": resolved.path.display().to_string(),
+            "format": format!("{:?}", resolved.format),
+            "plugin_id": resolved.plugin_id,
+            "params": param_rows,
+        });
+        return Ok(serde_json::to_string_pretty(&payload)?);
+    }
+
+    let mut out = format!(
+        "plugin: {} ({:?}, {}, {} param(s))\n",
+        alias_or_path,
+        resolved.format,
+        resolved.path.display(),
+        params.len()
+    );
+    if params.is_empty() {
+        out.push_str("params: (none)");
+        return Ok(out);
+    }
+    out.push_str("| Key | ID | Name | Module | Min | Max | Default | Stepped |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    for p in &params {
+        out.push_str(&format!(
+            "| p{} | {} | {} | {} | {:.4} | {:.4} | {:.4} | {} |\n",
+            p.id,
+            p.id,
+            p.name,
+            if p.module.is_empty() { "-" } else { &p.module },
+            p.min,
+            p.max,
+            p.default,
+            p.is_stepped
+        ));
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 pub fn run_dawproject(path: &Path, out: &Path, strict: bool) -> Result<String> {
@@ -1173,24 +1746,13 @@ pub fn run_apply(root: &Path, change_ulid: &str) -> Result<String> {
 }
 
 pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
     let ws = compile_or_report(path)?;
     let vocals_dir = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| ws.root_dir.join("vocals"));
     std::fs::create_dir_all(&vocals_dir)?;
 
-    let end_tick = ws
-        .topology
-        .spine
-        .sections
-        .last()
-        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-    let total_frames = (((ws.topology.spine.ticks_to_seconds(end_tick).0 + 0.25)
-        * DEFAULT_SAMPLE_RATE as f64)
-        .ceil() as u64)
-        .max(256);
+    let total_frames = total_piece_frames(&ws.topology, DEFAULT_SAMPLE_RATE);
 
     let mut rendered_count = 0usize;
     for (part_id, part) in &ws.parts {
@@ -1201,60 +1763,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         };
         let tones = lower_part(part, &ws.topology.spine)
             .map_err(|e| anyhow::anyhow!("lowering vocal part `{part_id}` failed: {e}"))?;
-
-        let mut notes = Vec::with_capacity(tones.len());
-        let mut prev_by_id = BTreeMap::new();
-        for t in &tones {
-            prev_by_id.insert(t.tone_id, t.pitch_midi);
-        }
-        for t in &tones {
-            let (glide_from_midi, glide_s) = match t.tie_from {
-                Some(tf) => (prev_by_id.get(&tf.prev_tone).copied(), tf.glide.0),
-                None => (None, 0.0),
-            };
-            notes.push(VocalNoteSegment {
-                onset_s: t.onset.0,
-                release_s: t.release.0,
-                pitch_midi: t.pitch_midi,
-                glide_from_midi,
-                glide_s,
-                phones: if t.phones.is_empty() {
-                    vec!["AH1".to_owned()]
-                } else {
-                    t.phones.clone()
-                },
-                vibrato_rate_hz: 5.4,
-                vibrato_depth_cents: 28.0,
-                vibrato_delay_s: 0.20,
-                velocity: t.velocity,
-                lyric: String::new(),
-                slur: t.tie_from.is_some(),
-                scoop_cents: 0.0,
-                fall_cents: 0.0,
-            });
-        }
-
-        let mut hasher = Sha256::new();
-        hasher.update(voice_id.as_bytes());
-        hasher.update(DEFAULT_SAMPLE_RATE.to_le_bytes());
-        hasher.update(total_frames.to_le_bytes());
-        hasher.update(serde_json::to_vec(&notes)?);
-        let request_digest = format!("{:x}", hasher.finalize());
-
-        let req = VocalSynthRequest {
-            request_digest,
-            voice_id: voice_id.clone(),
-            sample_rate: DEFAULT_SAMPLE_RATE,
-            total_frames,
-            notes,
-            prompt_wav: None,
-            prompt_text: None,
-            control_mode: None,
-            cfg: None,
-            steps: None,
-            seed: None,
-            phrase_gap_s: None,
-        };
+        let req = build_vocal_synth_request(&voice_id, &tones, DEFAULT_SAMPLE_RATE, total_frames)?;
         let out = synthesize_vocals(&req, None, fresh)
             .map_err(|e| anyhow::anyhow!("vocal synthesis failed for `{part_id}`: {e}"))?;
         let wav_path = vocals_dir.join(format!("{part_id}.wav"));
@@ -1280,16 +1789,16 @@ pub fn run_docs(topic: Option<&str>) -> Result<String> {
     let key = topic.unwrap_or("index").trim().to_ascii_lowercase();
     match key.as_str() {
         "" | "index" | "readme" => Ok(format!(
-            "{INDEX}\n\nAvailable `mz docs <topic>` topics: index, lang, gates, desk, architecture, plan, friction"
+            "{INDEX}\n\nAvailable `mz docs <topic>` topics: index, lang, check, desk, architecture, plan, friction"
         )),
         "lang" | "language" | "language-reference" | "syntax" => Ok(LANG.to_owned()),
-        "gates" | "cli" | "cli-and-gates" => Ok(GATES.to_owned()),
+        "check" | "checks" | "gates" | "cli" | "cli-and-gates" => Ok(GATES.to_owned()),
         "desk" | "collab" | "desk-and-collaboration" => Ok(DESK.to_owned()),
         "arch" | "architecture" => Ok(ARCH.to_owned()),
         "plan" | "implementation-plan" => Ok(PLAN.to_owned()),
         "friction" | "composer-friction" => Ok(FRICTION.to_owned()),
         other => bail!(
-            "unknown docs topic `{other}` (expected one of: index, lang, gates, desk, architecture, plan, friction)"
+            "unknown docs topic `{other}` (expected one of: index, lang, check, desk, architecture, plan, friction)"
         ),
     }
 }
@@ -1502,6 +2011,8 @@ fn source_location(file: &str, byte_offset: usize) -> (usize, usize, Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muz_score::{PartScore, PitchSpec, ToneAtom};
+    use muz_types::{DefId, DeviceExtraSpec, GateDecl, ScoreTick, SendRoute};
 
     #[test]
     fn cli_check_eval_and_fmt_roundtrip_with_isolated_part() {
@@ -1522,9 +2033,48 @@ mod tests {
         .unwrap();
         std::fs::write(&broken, "let fail = drum_grid(\"x...\")\n").unwrap();
 
-        // Isolated `mz check bass.mz` succeeds right beside broken sibling!
+        // CLI surface: Option A unified `mz check`, `mz devices`, and `Command::Gate` removed
+        assert!(Cli::try_parse_from(["mz", "check", "bass.mz"]).is_ok());
+        assert!(Cli::try_parse_from(["mz", "check", "bass.mz", "--audio", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["mz", "gate", "bass.mz"]).is_err());
+        assert!(Cli::try_parse_from(["mz", "devices", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["mz", "devices", "inspect", "fx.comp", "--json"]).is_ok());
+
+        // Isolated static `mz check bass.mz` succeeds right beside broken sibling!
         let check_msg = run_check(&bass).unwrap();
         assert!(check_msg.starts_with("ok: cli_demo"));
+
+        // Static `mz check --json` returns valid JSON array
+        let (static_json, static_failed) = run_check_with_options(
+            &bass,
+            &CheckOptions {
+                json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!static_failed);
+        let static_parsed: Vec<GateMetric> = serde_json::from_str(&static_json).unwrap();
+        assert!(static_parsed.is_empty());
+
+        // `mz check --audio --json` renders audio and returns structured acoustic telemetry
+        let (audio_json, audio_failed) = run_check_with_options(
+            &bass,
+            &CheckOptions {
+                audio: true,
+                json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!audio_failed);
+        let audio_metrics: Vec<GateMetric> = serde_json::from_str(&audio_json).unwrap();
+        assert!(audio_metrics.iter().any(|m| m.gate_id == "telemetry.lufs"));
+        assert!(
+            audio_metrics
+                .iter()
+                .any(|m| m.gate_id == "telemetry.mid_side_db")
+        );
 
         // `mz eval bass.mz` works in both text and JSON modes
         let eval_txt = run_eval(&bass, false).unwrap();
@@ -1542,7 +2092,7 @@ mod tests {
 
         // End-to-end `.mz -> WAV` render beside broken sibling produces valid non-silent WAV!
         let wav_path = dir.path().join("bass.wav");
-        let render_msg = run_render(&bass, Some(&wav_path), None, false).unwrap();
+        let render_msg = run_render(&bass, Some(&wav_path), None, false, false).unwrap();
         assert!(render_msg.contains("rendered `cli_demo`"));
         let reader = hound::WavReader::open(&wav_path).unwrap();
         assert_eq!(reader.spec().sample_rate, 48_000);
@@ -1551,15 +2101,314 @@ mod tests {
         let peak = samples.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
         assert!(peak > 0.01, "expected audible WAV output, got peak={peak}");
 
-        // Dual-mono `mz gate --save-baseline` -> `--baseline` roundtrips cleanly with +0.00 deltas!
+        // Dual-mono `mz check --save-baseline` -> `--baseline` implicitly runs `--audio` and roundtrips with +0.00 deltas!
         let baseline_json = dir.path().join("baseline.json");
-        let (rep1, failed1) =
-            run_gate(&bass, None, None, Some(&baseline_json), false).unwrap();
+        let (rep1, failed1) = run_check_with_options(
+            &bass,
+            &CheckOptions {
+                save_baseline: Some(&baseline_json),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(!failed1);
         assert!(rep1.contains("telemetry.mid_side_db"));
-        let (rep2, failed2) =
-            run_gate(&bass, None, Some(&baseline_json), None, false).unwrap();
+        let (rep2, failed2) = run_check_with_options(
+            &bass,
+            &CheckOptions {
+                baseline: Some(&baseline_json),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(!failed2);
         assert!(rep2.contains("+0.00"));
+    }
+
+    #[test]
+    fn cli_devices_list_and_inspect_cover_builtins_and_plugin_errors() {
+        let list_txt = run_devices_list(false).unwrap();
+        assert!(list_txt.contains("built-in devices (40):"));
+        assert!(list_txt.contains("fx.comp"));
+        assert!(list_txt.contains("vocal.synth"));
+        assert!(list_txt.contains("fx.gate"));
+
+        let list_json = run_devices_list(true).unwrap();
+        let specs: Vec<DeviceSpec> = serde_json::from_str(&list_json).unwrap();
+        assert_eq!(specs.len(), 40);
+
+        let inspect_txt = run_devices_inspect("fx.comp", false).unwrap();
+        assert!(inspect_txt.contains("device: fx.comp (builtin"));
+        assert!(inspect_txt.contains("threshold_db"));
+        assert!(inspect_txt.contains("ratio"));
+
+        let inspect_json = run_devices_inspect("fx.comp", true).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&inspect_json).unwrap();
+        assert_eq!(val["kind"], "builtin");
+        assert_eq!(val["type_id"], "fx.comp");
+        assert!(!val["params"].as_array().unwrap().is_empty());
+
+        let err = run_devices_inspect("nonexistent_plugin_alias_for_test", false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown built-in device or external plugin")
+        );
+    }
+
+    #[test]
+    fn cli_vocal_synth_streams_through_inserts_and_handles_extra_sends_and_bus_pan() {
+        let dir = tempfile::tempdir().unwrap();
+        let vocal_file = dir.path().join("vocal_demo.mz");
+        std::fs::write(
+            &vocal_file,
+            r#"piece vocal_demo
+meter 4/4
+tempo 120bpm
+key C major
+form verse:2
+harmony verse = | Cmaj7 | G |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score {
+    | c5:h d5:h | e5:w |
+  }
+  lyrics "hold on | home"
+}
+
+track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
+"#,
+        )
+        .unwrap();
+
+        let wav_path = dir.path().join("vocal_demo.wav");
+        let msg = run_render(&vocal_file, Some(&wav_path), None, true, false).unwrap();
+        assert!(msg.contains("rendered `vocal_demo`"));
+        let reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 48_000);
+        assert_eq!(reader.spec().channels, 2);
+        let samples: Vec<f32> = reader.into_samples::<f32>().map(|s| s.unwrap()).collect();
+        assert!(samples.iter().all(|s| s.is_finite()));
+        let peak = samples.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            peak > 0.005,
+            "expected audible synthesized vocal output via VocalPlaybackKernel, got peak={peak}"
+        );
+
+        // Verify extra_sends routing & BusBinding::pan hard-left panning
+        let ws = compile_or_report(&vocal_file).unwrap();
+        let mut topo = ensure_renderable_topology(&ws);
+        let aux_id = NodeId(900);
+        let master_id = topo
+            .buses
+            .iter()
+            .find(|b| b.bus_id == "master")
+            .unwrap()
+            .node_id;
+        let bus_spec = builtin_device_specs()
+            .into_iter()
+            .find(|s| s.type_id == "bus.stereo")
+            .unwrap();
+        topo.devices.push(DeviceInstanceSpec {
+            node_id: aux_id,
+            path: "aux_bus".to_owned(),
+            spec: bus_spec,
+            param_values: vec![(ParamIdx(0), 0.0)],
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: None,
+            plugin_bundle_id: None,
+            extra: None,
+        });
+        topo.buses.push(BusBinding {
+            bus_id: "aux_bus".to_owned(),
+            node_id: aux_id,
+            insert_nodes: Vec::new(),
+            output_bus: Some("master".to_owned()),
+            gain_db: 0.0,
+            pan: -1.0,
+        });
+        // Route only via extra_sends -> aux_bus (hard left) -> master
+        topo.edges
+            .retain(|e| !(e.to == master_id && !e.is_sidechain));
+        topo.edges.push(AudioEdge {
+            from: aux_id,
+            to: master_id,
+            gain_db: 0.0,
+            is_sidechain: false,
+        });
+        topo.tracks[0].extra_sends.push(SendRoute {
+            bus_id: "aux_bus".to_owned(),
+            gain_db: 0.0,
+            pre_fader: true,
+        });
+
+        apply_extra_sends_and_bus_pan(&mut topo);
+        let edge_count_after_first = topo.edges.len();
+        apply_extra_sends_and_bus_pan(&mut topo);
+        assert_eq!(
+            topo.edges.len(),
+            edge_count_after_first,
+            "extra_sends edge must not be duplicated"
+        );
+
+        let mut lowered = BTreeMap::new();
+        let inst_id = topo.tracks[0].instrument_node.unwrap();
+        let part = ws.parts.get("lead_vox").unwrap();
+        let tones = lower_part(part, &topo.spine).unwrap();
+        let allocs = allocate_voices(&tones);
+        lowered.insert(inst_id, (tones, allocs));
+
+        let mut prepared =
+            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false).unwrap();
+        let (l, r) = prepared.executor.render(
+            &topo.spine,
+            DEFAULT_SAMPLE_RATE,
+            0,
+            DEFAULT_SAMPLE_RATE as usize * 2,
+            |_, _| Vec::new(),
+            None,
+        );
+        let l_peak = l.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+        let r_peak = r.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+        assert!(
+            l_peak > 0.005,
+            "expected audible left channel via extra_sends + hard-left aux_bus, got {l_peak}"
+        );
+        assert!(
+            r_peak < 1e-5,
+            "expected silent right channel for BusBinding::pan = -1.0, got {r_peak}"
+        );
+    }
+
+    #[test]
+    fn cli_external_plugin_graceful_fallback_and_monophonic_static_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let piece_file = dir.path().join("plugin_fallback.mz");
+        std::fs::write(
+            &piece_file,
+            r#"piece plugin_demo
+meter 4/4
+tempo 120bpm
+key E minor
+form verse:1
+harmony verse = | Em7 |
+
+part lead in verse : Mono {
+  score {
+    | e4:h g4:h |
+  }
+}
+
+track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
+"#,
+        )
+        .unwrap();
+
+        let ws = compile_or_report(&piece_file).unwrap();
+        let mut topo = ensure_renderable_topology(&ws);
+        // Replace insert FX node with an unavailable external plugin alias carrying full DeviceExtraSpec
+        let insert_id = topo.tracks[0].insert_nodes[0];
+        let insert_dev = topo
+            .devices
+            .iter_mut()
+            .find(|d| d.node_id == insert_id)
+            .unwrap();
+        insert_dev.spec.category = DeviceCategory::ExternalPlugin;
+        insert_dev.plugin_bundle_id = Some("optional_missing_cab_alias".to_owned());
+        insert_dev.extra = Some(Box::new(DeviceExtraSpec {
+            plugin_state_path: Some("missing_state.json".to_owned()),
+            clap_param_values: vec![(42, 0.5)],
+            offline_render: true,
+            ..Default::default()
+        }));
+
+        let mut lowered = BTreeMap::new();
+        let inst_id = topo.tracks[0].instrument_node.unwrap();
+        let tones = lower_part(ws.parts.get("lead").unwrap(), &topo.spine).unwrap();
+        let allocs = allocate_voices(&tones);
+        lowered.insert(inst_id, (tones, allocs));
+
+        let mut prepared =
+            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false).unwrap();
+        let (l, r) = prepared.executor.render(
+            &topo.spine,
+            DEFAULT_SAMPLE_RATE,
+            0,
+            DEFAULT_SAMPLE_RATE as usize,
+            |node_id, slice| {
+                let (t, a) = lowered
+                    .get(&node_id)
+                    .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+                lower_to_gestures(
+                    t,
+                    a,
+                    &topo.automations,
+                    Some(node_id),
+                    &topo.spine,
+                    DEFAULT_SAMPLE_RATE,
+                    slice.start_frame,
+                    slice.frames,
+                )
+            },
+            None,
+        );
+        let peak = l
+            .iter()
+            .chain(r.iter())
+            .fold(0.0_f32, |a, &x| a.max(x.abs()));
+        assert!(
+            peak > 0.01,
+            "expected audible signal through external plugin passthrough fallback, got {peak}"
+        );
+
+        // Static monophonic overlap check catches overlapping notes
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "mono_lead".to_owned(),
+            PartScore {
+                part_id: "mono_lead".to_owned(),
+                events: vec![
+                    ScoreEvent::Voicing {
+                        voicing_id: DefId(1),
+                        at: ScoreTick(0),
+                        dur: ScoreTick(960_000),
+                        tones: vec![ToneAtom {
+                            id: DefId(10),
+                            pitch: PitchSpec::Midi(60.0),
+                            velocity: 0.8,
+                            tie_from: None,
+                        }],
+                        strum: None,
+                        gate: 1.0,
+                    },
+                    ScoreEvent::Voicing {
+                        voicing_id: DefId(2),
+                        at: ScoreTick(480_000),
+                        dur: ScoreTick(960_000),
+                        tones: vec![ToneAtom {
+                            id: DefId(11),
+                            pitch: PitchSpec::Midi(62.0),
+                            velocity: 0.8,
+                            tie_from: None,
+                        }],
+                        strum: None,
+                        gate: 1.0,
+                    },
+                ],
+                syllables: Vec::new(),
+            },
+        );
+        let decls = vec![GateDecl {
+            target: "mono_lead".to_owned(),
+            rules: vec![GateRule::Monophonic {
+                max_overlap_ticks: 120_000,
+            }],
+        }];
+        let mut metrics = Vec::new();
+        append_monophonic_static_checks(&decls, &parts, &mut metrics);
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].gate_id, "monophonic");
+        assert_eq!(metrics[0].severity, GateSeverity::Fail);
+        assert!((metrics[0].value - 480_000.0).abs() < 1.0);
     }
 }
