@@ -1102,6 +1102,8 @@ pub struct DeskState {
     pub active_bg_job: Option<BgJobProgress>,
     pub pending_compile_seq: u64,
     pub loading_piece_label: Option<String>,
+    /// Optional piece path deferred to background compilation right after the window opens.
+    pub pending_initial_target: Option<PathBuf>,
 
     // Library & live engine
     pub library: LibraryState,
@@ -1136,6 +1138,71 @@ impl DeskState {
         Self::load_with_env(path, silent, &cfg, env_lib.as_deref(), cwd.as_deref())
     }
 
+    /// Lightweight interactive shell initializer: opens the window immediately (~30ms)
+    /// and compiles the initial piece target asynchronously on a background thread in `setup()`.
+    pub fn load_shell_for_interactive(path: Option<&Path>, silent: bool) -> Self {
+        let cfg = DeskConfig::load();
+        let env_lib = env_library_var();
+        let cwd = std::env::current_dir().ok();
+        let resolved = resolve_launch_target(path, &cfg, env_lib.as_deref(), cwd.as_deref());
+        let Some(target) = resolved.compile_target.clone() else {
+            return Self::load_with_env(path, silent, &cfg, env_lib.as_deref(), cwd.as_deref());
+        };
+        let label = target
+            .file_stem()
+            .or_else(|| target.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("piece")
+            .to_owned();
+        let safe_ident: String = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let piece_ident = if safe_ident.is_empty()
+            || safe_ident.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            format!("p_{safe_ident}")
+        } else {
+            safe_ident
+        };
+        let placeholder_ws = muz_score::compile_source_str(
+            "<loading>.mz",
+            &format!("piece {piece_ident}\nmeter 4/4\ntempo 120bpm\nform main:4\n"),
+        )
+        .expect("placeholder workspace compiles");
+        let root = if target.is_dir() {
+            Some(target.clone())
+        } else {
+            target.parent().map(Path::to_path_buf)
+        };
+        let library = LibraryState::scan_with_roots(
+            resolved.primary_library_root.as_deref(),
+            root.as_deref(),
+            &cfg,
+            env_lib.as_deref(),
+            cwd.as_deref(),
+        );
+        let mut st = Self::from_compiled_workspace_with_library(
+            placeholder_ws,
+            root.clone(),
+            Some(target.clone()),
+            silent,
+            format!("Loading {label}…"),
+            library,
+        );
+        st.primary_library_root = resolved.primary_library_root;
+        st.loading_piece_label = Some(label);
+        st.pending_initial_target = Some(target);
+        if resolved.launched_on_library_dir {
+            st.library.drawer_open = true;
+        }
+        if let Some(dir) = &root {
+            st.reload_collaboration_from_disk(dir);
+        }
+        st.sync_live_bindings();
+        st
+    }
+
     pub fn load_with_env(
         path: Option<&Path>,
         silent: bool,
@@ -1150,15 +1217,22 @@ impl DeskState {
             let p = PathBuf::from("examples/centrifuge_band.mz");
             p.is_file().then_some(p)
         });
-        let mut st = Self::from_compiled_workspace(ws, root.clone(), target_path, silent, status);
-        st.primary_library_root = resolved.primary_library_root.clone();
-        st.library = LibraryState::scan_with_roots(
+        let library = LibraryState::scan_with_roots(
             resolved.primary_library_root.as_deref(),
             root.as_deref(),
             config,
             env_library,
             cwd,
         );
+        let mut st = Self::from_compiled_workspace_with_library(
+            ws,
+            root.clone(),
+            target_path,
+            silent,
+            status,
+            library,
+        );
+        st.primary_library_root = resolved.primary_library_root.clone();
         if resolved.launched_on_library_dir {
             st.library.drawer_open = true;
         }
@@ -1179,6 +1253,25 @@ impl DeskState {
         compile_target_path: Option<PathBuf>,
         silent: bool,
         status: String,
+    ) -> Self {
+        let library = LibraryState::scan(project_root.as_deref());
+        Self::from_compiled_workspace_with_library(
+            ws,
+            project_root,
+            compile_target_path,
+            silent,
+            status,
+            library,
+        )
+    }
+
+    fn from_compiled_workspace_with_library(
+        ws: CompiledWorkspace,
+        project_root: Option<PathBuf>,
+        compile_target_path: Option<PathBuf>,
+        silent: bool,
+        status: String,
+        library: LibraryState,
     ) -> Self {
         let topo = ensure_renderable_topology(&ws);
         let initial_tick = ScoreTick::ZERO;
@@ -1234,7 +1327,6 @@ impl DeskState {
         let mut live = LiveBindings::new(strips.len().max(8));
         live.ensure_strip_count(strips.len());
 
-        let library = LibraryState::scan(project_root.as_deref());
         let last_chord = topo
             .spine
             .chord_at(active_part, initial_tick)
@@ -1383,6 +1475,7 @@ impl DeskState {
             active_bg_job: None,
             pending_compile_seq: 0,
             loading_piece_label: None,
+            pending_initial_target: None,
             library,
             auto_follow: true,
             pending_workspace: None,
@@ -1404,6 +1497,10 @@ impl DeskState {
     /// Start the live audio engine and file watcher.
     pub fn start_runtime(&mut self, waker: Option<Waker>, fast_null_sink: bool) {
         self.waker = DeskWaker(waker.clone());
+        if let Some(initial_target) = self.pending_initial_target.take() {
+            self.open_piece_path(&initial_target);
+            return;
+        }
         if self.engine.is_none() {
             match EngineHandle::start(
                 self.workspace.clone(),
@@ -1624,7 +1721,11 @@ impl DeskState {
             self.answers.clear();
             self.changes.clear();
         }
-        self.restart_watcher(self.waker.0.clone());
+        if self.engine.is_none() {
+            self.start_runtime(self.waker.0.clone(), false);
+        } else {
+            self.restart_watcher(self.waker.0.clone());
+        }
     }
 
     /// Drain background worker completions (`PieceCompiled`, `FreezeDone`, `RenderPlayDone`,

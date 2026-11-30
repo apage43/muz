@@ -25,6 +25,7 @@ use muz_types::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 pub struct CompiledWorkspace {
@@ -475,7 +476,7 @@ fn compile_loaded_sources_with_imports(
                     if let Some(exports) = eval.modules.get(&tkey).cloned() {
                         if let Some(alias) = &u.alias {
                             eval.module_env_mut(&mod_key)
-                                .insert(alias.name.clone(), Value::Module(exports));
+                                .insert(alias.name.clone(), Value::module(exports));
                         } else {
                             let env = eval.module_env_mut(&mod_key);
                             for (k, v) in exports {
@@ -500,15 +501,15 @@ fn compile_loaded_sources_with_imports(
         // Bind all `fn` declarations upfront so mutual recursion and forward calls work within a module!
         for item in &analysis.ast.items {
             if let Item::Fn(fd) = item {
-                let closure = Value::Closure {
-                    params: fd.params.clone(),
-                    body: ClosureBody::Block {
+                let closure = Value::closure(
+                    fd.params.clone(),
+                    ClosureBody::Block {
                         stmts: fd.body.clone(),
                         tail: fd.tail.clone(),
                     },
-                    captured: BTreeMap::new(),
-                    module_key: mod_key.clone(),
-                };
+                    BTreeMap::new(),
+                    mod_key.clone(),
+                );
                 eval.module_env_mut(&mod_key)
                     .insert(fd.name.name.clone(), closure);
             }
@@ -523,7 +524,7 @@ fn compile_loaded_sources_with_imports(
                 pname.clone(),
                 Value::PatchRef {
                     name: pname.clone(),
-                    compiled: Box::new(compiled.clone()),
+                    compiled: Rc::new(compiled.clone()),
                 },
             );
         }
@@ -577,7 +578,7 @@ fn compile_loaded_sources_with_imports(
                         pd.name.name.clone(),
                         Value::PatchRef {
                             name: pd.name.name.clone(),
-                            compiled: Box::new(final_patch),
+                            compiled: Rc::new(final_patch),
                         },
                     );
                 }
@@ -635,7 +636,7 @@ fn compile_loaded_sources_with_imports(
                     pd.name.name.clone(),
                     Value::PatchRef {
                         name: pd.name.name.clone(),
-                        compiled: Box::new(final_patch),
+                        compiled: Rc::new(final_patch),
                     },
                 );
             }
@@ -740,7 +741,7 @@ fn compile_loaded_sources_with_imports(
                     perf_entry.gestures.extend(gestures);
                     perf_entry.modifiers.extend(pat.modifiers.clone());
 
-                    let mut shifted_pat = pat;
+                    let mut shifted_pat = Rc::unwrap_or_clone(pat);
                     if offset.0 > 0 {
                         for n in &mut shifted_pat.notes {
                             n.at_ticks += offset.0;
@@ -787,10 +788,11 @@ fn compile_loaded_sources_with_imports(
 
         // Expose the part as a first-class Pattern value in its defining module & primary module!
         if let Some(pv) = part_patterns.get(&p.name.name).cloned() {
+            let pat_rc = Rc::new(pv);
             eval.module_env_mut(mod_key)
-                .insert(p.name.name.clone(), Value::Pattern(pv.clone()));
+                .insert(p.name.name.clone(), Value::Pattern(pat_rc.clone()));
             eval.module_env_mut(&primary_mod_key)
-                .insert(p.name.name.clone(), Value::Pattern(pv));
+                .insert(p.name.name.clone(), Value::Pattern(pat_rc));
         }
     }
 
@@ -1028,7 +1030,7 @@ fn try_as_wavetable(xs: &[Value]) -> Option<Vec<Vec<f32>>> {
         if let Value::List(row) = x {
             if row.len() >= 4 {
                 let mut f = Vec::with_capacity(row.len());
-                for s in row {
+                for s in row.iter() {
                     f.push(s.as_f64()? as f32);
                 }
                 frames.push(f);
@@ -1322,7 +1324,7 @@ fn lower_harmony_for_span(
                                     }
                                 }
                                 Value::List(xs) => {
-                                    for x in xs {
+                                    for x in xs.iter() {
                                         if let Some(s) = x.as_str() {
                                             if let Ok(spec) = parse_chord_spec(s) {
                                                 last_chord = Some(spec.clone());
@@ -1659,7 +1661,7 @@ fn lower_part_body(
                                             }
                                             perf.tone_meta.extend(metas);
                                             perf.gestures.extend(gests);
-                                            for mut n in p.notes {
+                                            for mut n in p.notes.iter().cloned() {
                                                 n.at_ticks += cursor.0;
                                                 pat_notes.push(n);
                                             }
@@ -1847,8 +1849,8 @@ fn collect_modifier_value(
             modifiers.push(m);
         }
         Value::List(xs) => {
-            for x in xs {
-                collect_modifier_value(x, strum, default_gate, modifiers);
+            for x in xs.iter() {
+                collect_modifier_value(x.clone(), strum, default_gate, modifiers);
             }
         }
         _ => {}
@@ -2224,8 +2226,8 @@ fn tempo_spec_to_curve(
                 let smooth = c.interp != CurveInterp::Step;
                 let pts = c
                     .points
-                    .into_iter()
-                    .map(|(x, bpm)| {
+                    .iter()
+                    .map(|&(x, bpm)| {
                         let ticks = if c.x_dim == DimHint::Ticks {
                             x.round() as i64
                         } else {
@@ -3421,7 +3423,7 @@ fn parse_mute_windows(val: &Value) -> Result<Vec<MuteWindow>, String> {
                 return Ok(vec![parse_one_mute_window(val)?]);
             }
             let mut out = Vec::with_capacity(xs.len());
-            for x in xs {
+            for x in xs.iter() {
                 out.push(parse_one_mute_window(x)?);
             }
             Ok(out)
@@ -3626,8 +3628,10 @@ fn eval_device_value(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> DeviceVal {
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(Value::Device(d)) => *d,
-        Ok(Value::PatchRef { name, compiled }) => DeviceVal::from_compiled_patch(name, *compiled),
+        Ok(Value::Device(d)) => Rc::unwrap_or_clone(d),
+        Ok(Value::PatchRef { name, compiled }) => {
+            DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
+        }
         Err(msg) => {
             diagnostics.push(Diagnostic {
                 code: "E0302".to_owned(),
@@ -3702,13 +3706,16 @@ fn eval_fx_chain_values(
 
 fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) {
     match val {
-        Value::Device(d) => out.push(*d),
+        Value::Device(d) => out.push(Rc::unwrap_or_clone(d)),
         Value::PatchRef { name, compiled } => {
-            out.push(DeviceVal::from_compiled_patch(name, *compiled));
+            out.push(DeviceVal::from_compiled_patch(
+                name,
+                Rc::unwrap_or_clone(compiled),
+            ));
         }
         Value::List(xs) => {
-            for x in xs {
-                collect_fx_values(x, out);
+            for x in xs.iter() {
+                collect_fx_values(x.clone(), out);
             }
         }
         _ => {}
@@ -3719,11 +3726,11 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
     let mut out = Vec::new();
     match val {
         Value::Record(map) => {
-            for (bus_id, v) in map {
+            for (bus_id, v) in map.iter() {
                 match v {
                     Value::Num { value, .. } => out.push(SendRoute {
-                        bus_id,
-                        gain_db: value as f32,
+                        bus_id: bus_id.clone(),
+                        gain_db: *value as f32,
                         pre_fader: false,
                     }),
                     Value::Record(r) => {
@@ -3737,7 +3744,7 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
                             .or_else(|| r.get("pre"))
                             .is_some_and(Value::as_bool);
                         out.push(SendRoute {
-                            bus_id,
+                            bus_id: bus_id.clone(),
                             gain_db,
                             pre_fader,
                         });
@@ -3747,7 +3754,7 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
             }
         }
         Value::List(xs) => {
-            for x in xs {
+            for x in xs.iter() {
                 if let Value::Record(r) = x {
                     if let Some(bus_id) = r.get("bus").or_else(|| r.get("bus_id")).and_then(Value::as_str) {
                         let gain_db = r

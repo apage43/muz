@@ -2117,4 +2117,32 @@ track t = p -> synth.studio() -> master
         // 4 beats at 120bpm = 2.0s
         assert!((ws_b.topology.spine.tail_s.unwrap() - 2.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn rc_value_eval_handles_nested_map_fold_over_large_lists_without_quadratic_cloning() {
+        let src = r#"
+piece eval_perf_test
+tempo 120bpm
+meter 4/4
+form main:4
+let big_table = map(range(200), fn(i) => { idx: i, pitch: 48 + (i % 24), vel: 0.7 })
+let chords = map(range(60), fn(i) => { at: i * 0.5, frets: [0, 2, 2, 0, 0, 0] })
+let resolved = map(range(len(big_table)), fn(i) => {
+  let cur = big_table[i]
+  let limit = fold(chords, 999.0, fn(acc, ch) => if ch.at > cur.idx * 0.1 { min(acc, ch.at) } else { acc })
+  { at: i * 0.05beats, dur: 0.05beats, pitch: cur.pitch, velocity: cur.vel, tag: if limit < 500.0 { "c" } else { "o" } }
+})
+part p : Poly = from_notes(resolved, 16beats)
+track t = p -> synth.studio() -> master
+"#;
+        let t0 = std::time::Instant::now();
+        let ws = compile_source_str("eval_perf_test.mz", src)
+            .expect("nested map/fold over large captured lists must compile");
+        let elapsed = t0.elapsed();
+        assert_eq!(ws.parts["p"].events.len(), 200);
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "Rc-backed Value evaluation must stay fast (took {elapsed:?})"
+        );
+    }
 }

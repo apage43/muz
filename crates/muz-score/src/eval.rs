@@ -17,6 +17,7 @@ use muz_types::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const MAX_EVAL_DEPTH: usize = 128;
 
@@ -181,7 +182,7 @@ impl PatternNote {
         m.insert("tag".into(), Value::Str(self.tag.clone()));
         m.insert(
             "tags".into(),
-            Value::List(self.tags.iter().cloned().map(Value::Str).collect()),
+            Value::list(self.tags.iter().cloned().map(Value::Str).collect()),
         );
         m.insert("articulation".into(), Value::Str(self.articulation.clone()));
         m.insert(
@@ -200,10 +201,10 @@ impl PatternNote {
                     value: *s as f64,
                     dim: DimHint::None,
                 },
-                ExpressCurve::Piecewise(pts) => Value::List(
+                ExpressCurve::Piecewise(pts) => Value::list(
                     pts.iter()
                         .map(|(t, y)| {
-                            Value::List(vec![
+                            Value::list(vec![
                                 Value::num(*t as f64),
                                 Value::num(*y as f64),
                             ])
@@ -213,13 +214,13 @@ impl PatternNote {
             };
             expr_rec.insert(k.clone(), val);
         }
-        m.insert("express".into(), Value::Record(expr_rec));
+        m.insert("express".into(), Value::record(expr_rec));
         m.insert(
             "cc".into(),
-            Value::List(
+            Value::list(
                 self.cc
                     .iter()
-                    .map(|(c, v)| Value::List(vec![Value::num(*c as f64), Value::num(*v as f64)]))
+                    .map(|(c, v)| Value::list(vec![Value::num(*c as f64), Value::num(*v as f64)]))
                     .collect(),
             ),
         );
@@ -240,7 +241,7 @@ impl PatternNote {
                 None => Value::Null,
             },
         );
-        Value::Record(m)
+        Value::record(m)
     }
 
     pub fn from_record(rec: &BTreeMap<String, Value>, fallback: Option<&Self>) -> Self {
@@ -322,7 +323,7 @@ impl PatternNote {
         }
         if let Some(Value::List(ccs)) = rec.get("cc") {
             let mut parsed_cc = Vec::new();
-            for item in ccs {
+            for item in ccs.iter() {
                 if let Value::List(pair) = item {
                     if pair.len() >= 2 {
                         if let (Some(c), Some(val)) = (pair[0].as_f64(), pair[1].as_f64()) {
@@ -495,34 +496,75 @@ pub enum ClosureBody {
 }
 
 #[derive(Clone, Debug)]
+pub struct ClosureVal {
+    pub params: Vec<ParamDecl>,
+    pub body: ClosureBody,
+    pub captured: BTreeMap<String, Value>,
+    pub module_key: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum Value {
     Null,
     Bool(bool),
     Num { value: f64, dim: DimHint },
     Str(String),
-    List(Vec<Value>),
-    Record(BTreeMap<String, Value>),
+    List(Rc<Vec<Value>>),
+    Record(Rc<BTreeMap<String, Value>>),
     Range { start: f64, end: f64, dim: DimHint },
     SendAt { target: String, gain_db: f32 },
-    Closure {
-        params: Vec<ParamDecl>,
-        body: ClosureBody,
-        captured: BTreeMap<String, Value>,
-        module_key: String,
-    },
-    Module(BTreeMap<String, Value>),
-    Pattern(PatternVal),
-    Device(Box<DeviceVal>),
-    Curve(CurveVal),
+    Closure(Rc<ClosureVal>),
+    Module(Rc<BTreeMap<String, Value>>),
+    Pattern(Rc<PatternVal>),
+    Device(Rc<DeviceVal>),
+    Curve(Rc<CurveVal>),
     Ir(ProceduralIrSpec),
     Modifier(PerformModifier),
     PatchRef {
         name: String,
-        compiled: Box<CompiledPatch>,
+        compiled: Rc<CompiledPatch>,
     },
 }
 
 impl Value {
+    pub fn list(v: Vec<Value>) -> Self {
+        Self::List(Rc::new(v))
+    }
+
+    pub fn record(m: BTreeMap<String, Value>) -> Self {
+        Self::Record(Rc::new(m))
+    }
+
+    pub fn module(m: BTreeMap<String, Value>) -> Self {
+        Self::Module(Rc::new(m))
+    }
+
+    pub fn closure(
+        params: Vec<ParamDecl>,
+        body: ClosureBody,
+        captured: BTreeMap<String, Value>,
+        module_key: String,
+    ) -> Self {
+        Self::Closure(Rc::new(ClosureVal {
+            params,
+            body,
+            captured,
+            module_key,
+        }))
+    }
+
+    pub fn pattern(p: PatternVal) -> Self {
+        Self::Pattern(Rc::new(p))
+    }
+
+    pub fn device(d: DeviceVal) -> Self {
+        Self::Device(Rc::new(d))
+    }
+
+    pub fn curve(c: CurveVal) -> Self {
+        Self::Curve(Rc::new(c))
+    }
+
     pub fn num(value: f64) -> Self {
         Self::Num {
             value,
@@ -590,12 +632,12 @@ impl Value {
             (Self::Num { value: a, .. }, Self::Num { value: b, .. }) => (a - b).abs() < 1e-6,
             (Self::Str(a), Self::Str(b)) => a == b,
             (Self::List(a), Self::List(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_val(y))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_val(y))
             }
             (Self::Record(a), Self::Record(b)) => {
                 a.len() == b.len()
                     && a.iter()
-                        .zip(b)
+                        .zip(b.iter())
                         .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.eq_val(v2))
             }
             _ => false,
@@ -810,7 +852,7 @@ impl Evaluator {
                 dim: DimHint::Bpm,
             },
         );
-        Value::Record(m)
+        Value::record(m)
     }
 
     fn lookup_var(&self, name: &str, locals: &BTreeMap<String, Value>) -> Option<Value> {
@@ -874,7 +916,7 @@ impl Evaluator {
                     Value::Record(r) => Ok(r.get(&field.name).cloned().unwrap_or(Value::Null)),
                     Value::Pattern(p) => match field.name.as_str() {
                         "span" => Ok(Value::ticks(p.span_ticks)),
-                        "notes" => Ok(Value::List(
+                        "notes" => Ok(Value::list(
                             p.notes.iter().map(PatternNote::to_record).collect(),
                         )),
                         _ => {
@@ -888,11 +930,11 @@ impl Evaluator {
                         }
                     },
                     Value::Curve(c) => match field.name.as_str() {
-                        "points" => Ok(Value::List(
+                        "points" => Ok(Value::list(
                             c.points
                                 .iter()
                                 .map(|(x, y)| {
-                                    Value::List(vec![
+                                    Value::list(vec![
                                         Value::Num {
                                             value: *x,
                                             dim: c.x_dim,
@@ -916,7 +958,7 @@ impl Evaluator {
                         let len = xs.len() as isize;
                         let s = (start.round() as isize).clamp(0, len) as usize;
                         let e = (end.round() as isize).clamp(s as isize, len) as usize;
-                        Ok(Value::List(xs[s..e].to_vec()))
+                        Ok(Value::list(xs[s..e].to_vec()))
                     }
                     (Value::List(xs), Value::Num { value, .. }) => {
                         let i = value.round() as isize;
@@ -993,13 +1035,13 @@ impl Evaluator {
                 for it in items {
                     if let ExprKind::Spread(inner) = &it.kind {
                         if let Value::List(xs) = self.eval_expr(inner, locals)? {
-                            out.extend(xs);
+                            out.extend(xs.iter().cloned());
                         }
                     } else {
                         out.push(self.eval_expr(it, locals)?);
                     }
                 }
-                Ok(Value::List(out))
+                Ok(Value::list(out))
             }
             ExprKind::Spread(inner) => self.eval_expr(inner, locals),
             ExprKind::Record(entries) => {
@@ -1012,23 +1054,23 @@ impl Evaluator {
                         }
                         RecordEntry::Spread { expr, .. } => {
                             if let Value::Record(src) = self.eval_expr(expr, locals)? {
-                                for (k, v) in src {
-                                    map.insert(k, v);
+                                for (k, v) in src.iter() {
+                                    map.insert(k.clone(), v.clone());
                                 }
                             }
                         }
                     }
                 }
-                Ok(Value::Record(map))
+                Ok(Value::record(map))
             }
-            ExprKind::Lambda { params, body } => Ok(Value::Closure {
-                params: params.clone(),
-                body: ClosureBody::Expr((**body).clone()),
-                captured: locals.clone(),
-                module_key: self.current_module.clone(),
-            }),
+            ExprKind::Lambda { params, body } => Ok(Value::closure(
+                params.clone(),
+                ClosureBody::Expr((**body).clone()),
+                locals.clone(),
+                self.current_module.clone(),
+            )),
             ExprKind::Score(sb) => self.eval_score_block(sb, locals),
-            ExprKind::Drums(db) => Ok(Value::Pattern(self.eval_drums_block(db))),
+            ExprKind::Drums(db) => Ok(Value::pattern(self.eval_drums_block(db))),
             ExprKind::Block { stmts, tail } => self.eval_block(stmts, tail.as_deref(), locals),
             ExprKind::If {
                 cond,
@@ -1053,7 +1095,7 @@ impl Evaluator {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
                 (Value::Str(a), Value::Num { value, .. }) => Ok(Value::Str(format!("{a}{value}"))),
                 (Value::List(mut a), Value::List(b)) => {
-                    a.extend(b);
+                    Rc::make_mut(&mut a).extend(b.iter().cloned());
                     Ok(Value::List(a))
                 }
                 (Value::Num { value: a, dim: da }, Value::Num { value: b, dim: db }) => {
@@ -1088,7 +1130,7 @@ impl Evaluator {
                     })
                 }
                 (Value::Pattern(p), Value::Num { value: n, .. }) => {
-                    Ok(Value::Pattern(repeat_pattern(&p, n.round().max(0.0) as usize)))
+                    Ok(Value::pattern(repeat_pattern(&p, n.round().max(0.0) as usize)))
                 }
                 (a, b) => Ok(Value::num(
                     a.as_f64().unwrap_or(0.0) * b.as_f64().unwrap_or(0.0),
@@ -1161,6 +1203,13 @@ impl Evaluator {
         tail: Option<&Expr>,
         outer: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
+        if stmts.is_empty() {
+            return if let Some(t) = tail {
+                self.eval_expr(t, outer)
+            } else {
+                Ok(Value::Null)
+            };
+        }
         let mut scope = outer.clone();
         let mut last = Value::Null;
         for stmt in stmts {
@@ -1256,7 +1305,7 @@ impl Evaluator {
                         }
                         Value::Record(r) => {
                             let (pos, named) = self.eval_args(args, locals)?;
-                            if let Some(f @ Value::Closure { .. }) = r.get(&field.name) {
+                            if let Some(f @ Value::Closure(_)) = r.get(&field.name) {
                                 return self.invoke_value(f.clone(), pos, named);
                             }
                             return self.eval_method(base_val, &field.name, pos, named);
@@ -1277,7 +1326,7 @@ impl Evaluator {
             if !dotted.contains('.') {
                 if let Some(val) = self.lookup_var(&dotted, locals) {
                     match val {
-                        Value::Closure { .. } | Value::PatchRef { .. } => {
+                        Value::Closure(_) | Value::PatchRef { .. } => {
                             let (pos, named) = self.eval_args(args, locals)?;
                             return self.invoke_value(val, pos, named);
                         }
@@ -1316,19 +1365,14 @@ impl Evaluator {
         named: BTreeMap<String, Value>,
     ) -> Result<Value, String> {
         match callee {
-            Value::Closure {
-                params,
-                body,
-                captured,
-                module_key,
-            } => {
+            Value::Closure(cl) => {
                 if self.depth >= MAX_EVAL_DEPTH {
                     return Err("maximum recursion depth exceeded".to_owned());
                 }
                 self.depth += 1;
-                let prev_mod = std::mem::replace(&mut self.current_module, module_key);
-                let mut call_locals = captured;
-                for (idx, p) in params.iter().enumerate() {
+                let prev_mod = std::mem::replace(&mut self.current_module, cl.module_key.clone());
+                let mut call_locals = cl.captured.clone();
+                for (idx, p) in cl.params.iter().enumerate() {
                     let val = if let Some(v) = named.get(&p.name.name) {
                         v.clone()
                     } else if let Some(v) = pos.get(idx) {
@@ -1340,10 +1384,10 @@ impl Evaluator {
                     };
                     call_locals.insert(p.name.name.clone(), val);
                 }
-                let res = match body {
-                    ClosureBody::Expr(e) => self.eval_expr(&e, &call_locals),
+                let res = match &cl.body {
+                    ClosureBody::Expr(e) => self.eval_expr(e, &call_locals),
                     ClosureBody::Block { stmts, tail } => {
-                        self.eval_block(&stmts, tail.as_deref(), &call_locals)
+                        self.eval_block(stmts, tail.as_deref(), &call_locals)
                     }
                 };
                 self.current_module = prev_mod;
@@ -1381,12 +1425,12 @@ impl Evaluator {
                         }
                     }
                 }
-                Ok(Value::Device(Box::new(DeviceVal {
+                Ok(Value::Device(Rc::new(DeviceVal {
                     short_name: name,
-                    spec: compiled.device_spec,
+                    spec: compiled.device_spec.clone(),
                     param_values,
                     voice_mode: vm,
-                    patch: Some(compiled.program),
+                    patch: Some(compiled.program.clone()),
                     asset_path: None,
                     plugin_bundle_id: None,
                     extra: None,
@@ -1406,19 +1450,21 @@ impl Evaluator {
         named: BTreeMap<String, Value>,
     ) -> Result<Value, String> {
         match receiver {
-            Value::Pattern(mut p) => match method {
+            Value::Pattern(mut p_rc) => match method {
                 "gate" => {
                     let ratio = pos
                         .first()
                         .or_else(|| named.get("ratio"))
                         .and_then(Value::as_f64)
                         .unwrap_or(0.92) as f32;
+                    let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.gate = ratio.clamp(0.01, 2.0);
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "express" => {
+                    let p = Rc::make_mut(&mut p_rc);
                     if let Some(Value::Record(em)) = pos.first() {
                         let parsed = parse_express_record(em);
                         for n in &mut p.notes {
@@ -1434,9 +1480,10 @@ impl Evaluator {
                             }
                         }
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "tag" => {
+                    let p = Rc::make_mut(&mut p_rc);
                     if let Some(t) = pos.first().and_then(Value::as_str) {
                         for n in &mut p.notes {
                             n.tag = t.to_owned();
@@ -1445,7 +1492,7 @@ impl Evaluator {
                             }
                         }
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "transpose" => {
                     let st = pos
@@ -1453,12 +1500,13 @@ impl Evaluator {
                         .or_else(|| named.get("semitones"))
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
+                    let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         if let PitchSpec::Midi(m) = &mut n.pitch {
                             *m += st;
                         }
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "repeat" => {
                     let count = pos
@@ -1468,7 +1516,7 @@ impl Evaluator {
                         .unwrap_or(1.0)
                         .round()
                         .max(0.0) as usize;
-                    Ok(Value::Pattern(repeat_pattern(&p, count)))
+                    Ok(Value::pattern(repeat_pattern(&p_rc, count)))
                 }
                 "slice" => {
                     let start = pos
@@ -1480,30 +1528,32 @@ impl Evaluator {
                         .get(1)
                         .or_else(|| named.get("end"))
                         .and_then(Value::as_ticks)
-                        .unwrap_or(p.span_ticks);
+                        .unwrap_or(p_rc.span_ticks);
                     let len = (end - start).max(0);
                     let mut notes = Vec::new();
-                    for mut n in p.notes {
+                    for mut n in p_rc.notes.iter().cloned() {
                         if n.at_ticks >= start && n.at_ticks < end {
                             n.at_ticks -= start;
                             n.dur_ticks = n.dur_ticks.min(len - n.at_ticks).max(1);
                             notes.push(n);
                         }
                     }
-                    let gestures = p
+                    let gestures = p_rc
                         .gestures
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .filter_map(|g| shift_gesture_in_slice(g, start, end))
                         .collect();
-                    Ok(Value::Pattern(PatternVal {
+                    Ok(Value::pattern(PatternVal {
                         notes,
                         span_ticks: len,
                         gestures,
-                        modifiers: p.modifiers,
+                        modifiers: p_rc.modifiers.clone(),
                     }))
                 }
                 "shift" | "at" => {
                     let delta = pos.first().and_then(Value::as_ticks).unwrap_or(0);
+                    let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.at_ticks = (n.at_ticks + delta).max(0);
                     }
@@ -1511,30 +1561,32 @@ impl Evaluator {
                         shift_gesture_mut(g, delta);
                     }
                     p.span_ticks = (p.span_ticks + delta).max(0);
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "scale_vel" => {
                     let f = pos.first().and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.velocity = (n.velocity * f).clamp(0.0, 1.0);
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "vel" | "velocity" => {
                     let v = pos.first().and_then(Value::as_f64).unwrap_or(0.8) as f32;
+                    let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.velocity = v.clamp(0.0, 1.0);
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "map_notes" => {
                     let func = pos
                         .into_iter()
                         .next()
                         .ok_or_else(|| "`map_notes` requires a function argument".to_owned())?;
-                    let orig_span = p.span_ticks;
-                    let mut mapped = Vec::with_capacity(p.notes.len());
-                    for n in &p.notes {
+                    let orig_span = p_rc.span_ticks;
+                    let mut mapped = Vec::with_capacity(p_rc.notes.len());
+                    for n in &p_rc.notes {
                         let res = self.invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?;
                         match res {
                             Value::Record(rec) => mapped.push(PatternNote::from_record(&rec, Some(n))),
@@ -1542,46 +1594,48 @@ impl Evaluator {
                             _ => mapped.push(n.clone()),
                         }
                     }
+                    let p = Rc::make_mut(&mut p_rc);
                     p.notes = mapped;
                     p.span_ticks = orig_span;
                     p.recompute_span();
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "flat_map_notes" => {
                     let func = pos
                         .into_iter()
                         .next()
                         .ok_or_else(|| "`flat_map_notes` requires a function argument".to_owned())?;
-                    let orig_span = p.span_ticks;
+                    let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
-                    for n in &p.notes {
+                    for n in &p_rc.notes {
                         let res = self.invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?;
                         match res {
                             Value::List(items) => {
-                                for it in items {
+                                for it in items.iter() {
                                     if let Value::Record(rec) = it {
-                                        out.push(PatternNote::from_record(&rec, Some(n)));
+                                        out.push(PatternNote::from_record(rec, Some(n)));
                                     }
                                 }
                             }
-                            Value::Pattern(sub) => out.extend(sub.notes),
+                            Value::Pattern(sub) => out.extend(sub.notes.iter().cloned()),
                             Value::Record(rec) => out.push(PatternNote::from_record(&rec, Some(n))),
                             _ => {}
                         }
                     }
+                    let p = Rc::make_mut(&mut p_rc);
                     p.notes = out;
                     p.span_ticks = orig_span;
                     p.recompute_span();
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "filter_notes" => {
                     let func = pos
                         .into_iter()
                         .next()
                         .ok_or_else(|| "`filter_notes` requires a predicate function".to_owned())?;
-                    let orig_span = p.span_ticks;
+                    let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
-                    for n in &p.notes {
+                    for n in &p_rc.notes {
                         let keep = self
                             .invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?
                             .as_bool();
@@ -1589,23 +1643,25 @@ impl Evaluator {
                             out.push(n.clone());
                         }
                     }
+                    let p = Rc::make_mut(&mut p_rc);
                     p.notes = out;
                     p.span_ticks = orig_span;
                     p.recompute_span();
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
                 "with" => {
+                    let p = Rc::make_mut(&mut p_rc);
                     for v in pos {
-                        apply_modifier_to_pattern(&mut p, v);
+                        apply_modifier_to_pattern(p, v);
                     }
                     for (_, v) in named {
-                        apply_modifier_to_pattern(&mut p, v);
+                        apply_modifier_to_pattern(p, v);
                     }
-                    Ok(Value::Pattern(p))
+                    Ok(Value::Pattern(p_rc))
                 }
-                "span" => Ok(Value::ticks(p.span_ticks)),
-                "notes" => Ok(Value::List(
-                    p.notes.iter().map(PatternNote::to_record).collect(),
+                "span" => Ok(Value::ticks(p_rc.span_ticks)),
+                "notes" => Ok(Value::list(
+                    p_rc.notes.iter().map(PatternNote::to_record).collect(),
                 )),
                 other => Err(format!("unknown Pattern method `{other}`")),
             },
@@ -1625,14 +1681,14 @@ impl Evaluator {
                         .next()
                         .ok_or_else(|| "`curve.map` requires a function".to_owned())?;
                     let mut pts = Vec::with_capacity(c.points.len());
-                    for (x, y) in c.points {
+                    for &(x, y) in &c.points {
                         let ny = self
                             .invoke_value(f.clone(), vec![Value::num(y), Value::num(x)], BTreeMap::new())?
                             .as_f64()
                             .unwrap_or(y);
                         pts.push((x, ny));
                     }
-                    Ok(Value::Curve(CurveVal {
+                    Ok(Value::curve(CurveVal {
                         points: pts,
                         interp: c.interp,
                         x_dim: c.x_dim,
@@ -1669,7 +1725,7 @@ impl Evaluator {
                 )),
                 "split" => {
                     let sep = pos.first().and_then(Value::as_str).unwrap_or(" ");
-                    Ok(Value::List(
+                    Ok(Value::list(
                         s.split(sep).map(|p| Value::Str(p.to_owned())).collect(),
                     ))
                 }
@@ -1683,7 +1739,7 @@ impl Evaluator {
                 "to_upper" => Ok(Value::Str(s.to_ascii_uppercase())),
                 other => Err(format!("unknown String method `{other}`")),
             },
-            Value::Device(mut d) => match method {
+            Value::Device(mut d_rc) => match method {
                 "id" => {
                     if let Some(s) = pos
                         .first()
@@ -1691,11 +1747,12 @@ impl Evaluator {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        d.short_name = s.to_owned();
+                        Rc::make_mut(&mut d_rc).short_name = s.to_owned();
                     }
-                    Ok(Value::Device(d))
+                    Ok(Value::Device(d_rc))
                 }
                 "with" => {
+                    let d = Rc::make_mut(&mut d_rc);
                     let mut custom_id = None;
                     for (k, v) in named {
                         self.apply_device_kv(
@@ -1713,7 +1770,7 @@ impl Evaluator {
                     if let Some(id) = custom_id {
                         d.short_name = id;
                     }
-                    Ok(Value::Device(d))
+                    Ok(Value::Device(d_rc))
                 }
                 other => Err(format!("unknown Device method `{other}`")),
             },
@@ -1757,7 +1814,7 @@ impl Evaluator {
                     _ => (0, 0, 1),
                 };
                 if step == 0 {
-                    return Ok(Value::List(Vec::new()));
+                    return Ok(Value::list(Vec::new()));
                 }
                 let mut out = Vec::new();
                 let mut cur = start;
@@ -1766,61 +1823,61 @@ impl Evaluator {
                     out.push(Value::num(cur as f64));
                     cur += step;
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "map" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    (Some(f @ Value::Closure { .. }), Some(Value::List(xs))) => {
+                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
                         (xs.clone(), f.clone())
                     }
-                    _ => return Ok(Value::List(Vec::new())),
+                    _ => return Ok(Value::list(Vec::new())),
                 };
                 let mut out = Vec::with_capacity(xs.len());
-                for (idx, item) in xs.into_iter().enumerate() {
+                for (idx, item) in xs.iter().enumerate() {
                     out.push(self.invoke_value(
                         func.clone(),
-                        vec![item, Value::num(idx as f64)],
+                        vec![item.clone(), Value::num(idx as f64)],
                         BTreeMap::new(),
                     )?);
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "flat_map" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    (Some(f @ Value::Closure { .. }), Some(Value::List(xs))) => {
+                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
                         (xs.clone(), f.clone())
                     }
-                    _ => return Ok(Value::List(Vec::new())),
+                    _ => return Ok(Value::list(Vec::new())),
                 };
                 let mut out = Vec::new();
-                for item in xs {
-                    match self.invoke_value(func.clone(), vec![item], BTreeMap::new())? {
-                        Value::List(sub) => out.extend(sub),
+                for item in xs.iter() {
+                    match self.invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())? {
+                        Value::List(sub) => out.extend(sub.iter().cloned()),
                         other => out.push(other),
                     }
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "filter" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    (Some(f @ Value::Closure { .. }), Some(Value::List(xs))) => {
+                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
                         (xs.clone(), f.clone())
                     }
-                    _ => return Ok(Value::List(Vec::new())),
+                    _ => return Ok(Value::list(Vec::new())),
                 };
                 let mut out = Vec::new();
-                for item in xs {
+                for item in xs.iter() {
                     if self
                         .invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?
                         .as_bool()
                     {
-                        out.push(item);
+                        out.push(item.clone());
                     }
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "fold" | "reduce" => {
                 if pos.len() < 3 {
@@ -1832,118 +1889,118 @@ impl Evaluator {
                 };
                 let mut acc = pos[1].clone();
                 let func = pos[2].clone();
-                for item in xs {
-                    acc = self.invoke_value(func.clone(), vec![acc, item], BTreeMap::new())?;
+                for item in xs.iter() {
+                    acc = self.invoke_value(func.clone(), vec![acc, item.clone()], BTreeMap::new())?;
                 }
                 return Ok(acc);
             }
             "sort_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    _ => return Ok(pos.into_iter().next().unwrap_or(Value::List(Vec::new()))),
+                    _ => return Ok(pos.into_iter().next().unwrap_or_else(|| Value::list(Vec::new()))),
                 };
                 let mut keyed: Vec<(f64, Value)> = Vec::with_capacity(xs.len());
-                for item in xs {
+                for item in xs.iter() {
                     let k = self
                         .invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?
                         .as_f64()
                         .unwrap_or(0.0);
-                    keyed.push((k, item));
+                    keyed.push((k, item.clone()));
                 }
                 keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-                return Ok(Value::List(keyed.into_iter().map(|(_, v)| v).collect()));
+                return Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()));
             }
             "group_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    _ => return Ok(Value::Record(BTreeMap::new())),
+                    _ => return Ok(Value::record(BTreeMap::new())),
                 };
                 let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-                for item in xs {
+                for item in xs.iter() {
                     let kv = self.invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?;
                     let key = value_to_key(&kv);
-                    groups.entry(key).or_default().push(item);
+                    groups.entry(key).or_default().push(item.clone());
                 }
-                return Ok(Value::Record(
-                    groups.into_iter().map(|(k, v)| (k, Value::List(v))).collect(),
+                return Ok(Value::record(
+                    groups.into_iter().map(|(k, v)| (k, Value::list(v))).collect(),
                 ));
             }
             "index_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    _ => return Ok(Value::Record(BTreeMap::new())),
+                    _ => return Ok(Value::record(BTreeMap::new())),
                 };
                 let mut out = BTreeMap::new();
-                for item in xs {
+                for item in xs.iter() {
                     let kv = self.invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?;
-                    out.insert(value_to_key(&kv), item);
+                    out.insert(value_to_key(&kv), item.clone());
                 }
-                return Ok(Value::Record(out));
+                return Ok(Value::record(out));
             }
             "flatten" => {
                 let mut out = Vec::new();
                 if let Some(Value::List(xs)) = pos.first() {
-                    for x in xs {
+                    for x in xs.iter() {
                         match x {
-                            Value::List(sub) => out.extend(sub.clone()),
+                            Value::List(sub) => out.extend(sub.iter().cloned()),
                             other => out.push(other.clone()),
                         }
                     }
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "concat" => {
                 let mut out = Vec::new();
                 for arg in pos {
                     match arg {
-                        Value::List(xs) => out.extend(xs),
+                        Value::List(xs) => out.extend(xs.iter().cloned()),
                         other => out.push(other),
                     }
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "zip" => {
                 if let (Some(Value::List(a)), Some(Value::List(b))) = (pos.first(), pos.get(1)) {
                     let out = a
                         .iter()
                         .zip(b.iter())
-                        .map(|(x, y)| Value::List(vec![x.clone(), y.clone()]))
+                        .map(|(x, y)| Value::list(vec![x.clone(), y.clone()]))
                         .collect();
-                    return Ok(Value::List(out));
+                    return Ok(Value::list(out));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "enumerate" => {
                 if let Some(Value::List(xs)) = pos.first() {
                     let out = xs
                         .iter()
                         .enumerate()
-                        .map(|(i, x)| Value::List(vec![Value::num(i as f64), x.clone()]))
+                        .map(|(i, x)| Value::list(vec![Value::num(i as f64), x.clone()]))
                         .collect();
-                    return Ok(Value::List(out));
+                    return Ok(Value::list(out));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "reverse" => {
                 if let Some(Value::List(mut xs)) = pos.into_iter().next() {
-                    xs.reverse();
+                    Rc::make_mut(&mut xs).reverse();
                     return Ok(Value::List(xs));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "take" => {
                 if let Some(Value::List(xs)) = pos.first() {
                     let n = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as usize;
-                    return Ok(Value::List(xs.iter().take(n).cloned().collect()));
+                    return Ok(Value::list(xs.iter().take(n).cloned().collect()));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "drop" => {
                 if let Some(Value::List(xs)) = pos.first() {
                     let n = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as usize;
-                    return Ok(Value::List(xs.iter().skip(n).cloned().collect()));
+                    return Ok(Value::list(xs.iter().skip(n).cloned().collect()));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "slice" => {
                 if let Some(Value::Pattern(p)) = pos.first().cloned() {
@@ -1963,13 +2020,13 @@ impl Evaluator {
                         .unwrap_or(xs.len());
                     let s = s.min(xs.len());
                     let e = e.clamp(s, xs.len());
-                    return Ok(Value::List(xs[s..e].to_vec()));
+                    return Ok(Value::list(xs[s..e].to_vec()));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "any" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
-                    for x in xs {
+                    for x in xs.iter() {
                         if self
                             .invoke_value(f.clone(), vec![x.clone()], BTreeMap::new())?
                             .as_bool()
@@ -1982,7 +2039,7 @@ impl Evaluator {
             }
             "all" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
-                    for x in xs {
+                    for x in xs.iter() {
                         if !self
                             .invoke_value(f.clone(), vec![x.clone()], BTreeMap::new())?
                             .as_bool()
@@ -2003,7 +2060,7 @@ impl Evaluator {
             }
             "find" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
-                    for x in xs {
+                    for x in xs.iter() {
                         if self
                             .invoke_value(f.clone(), vec![x.clone()], BTreeMap::new())?
                             .as_bool()
@@ -2021,26 +2078,26 @@ impl Evaluator {
                 let mut out = BTreeMap::new();
                 for arg in pos {
                     if let Value::Record(m) = arg {
-                        for (k, v) in m {
-                            out.insert(k, v);
+                        for (k, v) in m.iter() {
+                            out.insert(k.clone(), v.clone());
                         }
                     }
                 }
-                return Ok(Value::Record(out));
+                return Ok(Value::record(out));
             }
             "keys" => {
                 let ks = match pos.first() {
                     Some(Value::Record(m)) => m.keys().cloned().map(Value::Str).collect(),
                     _ => Vec::new(),
                 };
-                return Ok(Value::List(ks));
+                return Ok(Value::list(ks));
             }
             "values" => {
                 let vs = match pos.first() {
                     Some(Value::Record(m)) => m.values().cloned().collect(),
                     _ => Vec::new(),
                 };
-                return Ok(Value::List(vs));
+                return Ok(Value::list(vs));
             }
             "has" => {
                 let ok = match (pos.first(), pos.get(1)) {
@@ -2221,7 +2278,7 @@ impl Evaluator {
                 let mut pts = Vec::new();
                 let mut x_dim = DimHint::None;
                 if let Some(Value::List(items)) = pos.first() {
-                    for it in items {
+                    for it in items.iter() {
                         if let Value::List(pair) = it {
                             if pair.len() >= 2 {
                                 if let Value::Num { dim, .. } = &pair[0] {
@@ -2246,7 +2303,7 @@ impl Evaluator {
                     "step" => CurveInterp::Step,
                     _ => CurveInterp::Linear,
                 };
-                return Ok(Value::Curve(CurveVal {
+                return Ok(Value::curve(CurveVal {
                     points: pts,
                     interp,
                     x_dim,
@@ -2293,7 +2350,7 @@ impl Evaluator {
                             (x, if is_add { ya + yb } else { ya * yb })
                         })
                         .collect();
-                    return Ok(Value::Curve(CurveVal {
+                    return Ok(Value::curve(CurveVal {
                         points: pts,
                         interp: a.interp,
                         x_dim: a.x_dim,
@@ -2307,9 +2364,9 @@ impl Evaluator {
         // 4. Procedural IR & Audio Inspection builtins
         match name {
             "plate_body_ir" => {
-                let rec = match pos.first() {
-                    Some(Value::Record(r)) => r.clone(),
-                    _ => named.clone(),
+                let rec: &BTreeMap<String, Value> = match pos.first() {
+                    Some(Value::Record(r)) => r,
+                    _ => &named,
                 };
                 let low_modes = extract_vec_f32_4(rec.get("low_modes"));
                 let f_lo = rec
@@ -2419,7 +2476,7 @@ impl Evaluator {
                 rec.insert("sample_rate".into(), Value::num(info.sample_rate as f64));
                 rec.insert("channels".into(), Value::num(info.channels as f64));
                 rec.insert("frames".into(), Value::num(info.frames as f64));
-                return Ok(Value::Record(rec));
+                return Ok(Value::record(rec));
             }
             "audio_onsets" => {
                 let raw = pos
@@ -2446,7 +2503,7 @@ impl Evaluator {
                     .max(1.0) as usize;
                 let resolved = self.resolve_asset_fs_path(raw);
                 let onsets = detect_audio_onsets(&resolved, threshold, min_gap_s, max_slices)?;
-                return Ok(Value::List(
+                return Ok(Value::list(
                     onsets
                         .into_iter()
                         .map(|t| Value::Num {
@@ -2506,7 +2563,7 @@ impl Evaluator {
                     vec![tag.clone()]
                 };
                 let vg = self.alloc_group();
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes: vec![PatternNote {
                         at_ticks: 0,
                         dur_ticks,
@@ -2538,7 +2595,7 @@ impl Evaluator {
                     .and_then(Value::as_ticks)
                     .unwrap_or(CANONICAL_PPQ)
                     .max(0);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes: Vec::new(),
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
@@ -2589,7 +2646,7 @@ impl Evaluator {
                         voicing_group: vg,
                     })
                     .collect();
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
@@ -2597,9 +2654,9 @@ impl Evaluator {
                 }));
             }
             "seq" => {
-                let items = match pos.first() {
-                    Some(Value::List(xs)) => xs.clone(),
-                    _ => pos,
+                let items: &[Value] = match pos.first() {
+                    Some(Value::List(xs)) => xs.as_slice(),
+                    _ => pos.as_slice(),
                 };
                 let mut cursor: i64 = 0;
                 let mut notes = Vec::new();
@@ -2608,20 +2665,20 @@ impl Evaluator {
                 for item in items {
                     if let Value::Pattern(p) = item {
                         let base_group = self.alloc_group();
-                        for mut n in p.notes {
+                        for mut n in p.notes.iter().cloned() {
                             n.at_ticks += cursor;
                             n.voicing_group = base_group.wrapping_add(n.voicing_group);
                             notes.push(n);
                         }
-                        for mut g in p.gestures {
+                        for mut g in p.gestures.iter().cloned() {
                             shift_gesture_mut(&mut g, cursor);
                             gestures.push(g);
                         }
-                        modifiers.extend(p.modifiers);
+                        modifiers.extend(p.modifiers.iter().cloned());
                         cursor += p.span_ticks;
                     }
                 }
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: cursor,
                     gestures,
@@ -2629,9 +2686,9 @@ impl Evaluator {
                 }));
             }
             "stack" => {
-                let items = match pos.first() {
-                    Some(Value::List(xs)) => xs.clone(),
-                    _ => pos,
+                let items: &[Value] = match pos.first() {
+                    Some(Value::List(xs)) => xs.as_slice(),
+                    _ => pos.as_slice(),
                 };
                 let mut max_span: i64 = 0;
                 let mut notes = Vec::new();
@@ -2640,13 +2697,13 @@ impl Evaluator {
                 for item in items {
                     if let Value::Pattern(p) = item {
                         max_span = max_span.max(p.span_ticks);
-                        notes.extend(p.notes);
-                        gestures.extend(p.gestures);
-                        modifiers.extend(p.modifiers);
+                        notes.extend(p.notes.iter().cloned());
+                        gestures.extend(p.gestures.iter().cloned());
+                        modifiers.extend(p.modifiers.iter().cloned());
                     }
                 }
                 notes.sort_by_key(|n| n.at_ticks);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: max_span,
                     gestures,
@@ -2673,7 +2730,7 @@ impl Evaluator {
                     .unwrap_or_default();
                 let mut notes = Vec::new();
                 if let Some(Value::Record(lanes)) = pos.first().or_else(|| named.get("lanes")) {
-                    for (lane_name, lane_val) in lanes {
+                    for (lane_name, lane_val) in lanes.iter() {
                         let base_midi = voices
                             .get(lane_name)
                             .copied()
@@ -2730,7 +2787,7 @@ impl Evaluator {
                     }
                 }
                 notes.sort_by_key(|n| n.at_ticks);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks,
                     gestures: Vec::new(),
@@ -2754,7 +2811,7 @@ impl Evaluator {
                     .or_else(|| named.get("at"))
                     .and_then(Value::as_ticks)
                     .unwrap_or(0);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes: Vec::new(),
                     span_ticks: 0,
                     gestures: vec![ScoreGesture::ControlChange {
@@ -2768,7 +2825,7 @@ impl Evaluator {
             "cc_pattern" => {
                 let mut gestures = Vec::new();
                 if let Some(Value::List(xs)) = pos.first().or_else(|| named.get("events")) {
-                    for item in xs {
+                    for item in xs.iter() {
                         match item {
                             Value::Record(r) => {
                                 let at = r.get("at").and_then(Value::as_ticks).unwrap_or(0);
@@ -2799,7 +2856,7 @@ impl Evaluator {
                     .or_else(|| named.get("span"))
                     .and_then(Value::as_ticks)
                     .unwrap_or(0);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes: Vec::new(),
                     span_ticks,
                     gestures,
@@ -2817,7 +2874,7 @@ impl Evaluator {
                     .or_else(|| named.get("at"))
                     .and_then(Value::as_ticks)
                     .unwrap_or(0);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes: Vec::new(),
                     span_ticks: 0,
                     gestures: vec![ScoreGesture::PitchBend {
@@ -2840,7 +2897,7 @@ impl Evaluator {
                     .or_else(|| named.get("at"))
                     .and_then(Value::as_ticks)
                     .unwrap_or(0);
-                return Ok(Value::Pattern(PatternVal {
+                return Ok(Value::pattern(PatternVal {
                     notes: Vec::new(),
                     span_ticks: 0,
                     gestures: vec![ScoreGesture::Keyswitch {
@@ -2861,7 +2918,7 @@ impl Evaluator {
             }
             "sections" => {
                 let Some(spine) = self.spine.as_ref() else {
-                    return Ok(Value::List(Vec::new()));
+                    return Ok(Value::list(Vec::new()));
                 };
                 let mut bar_cursor: u32 = 1;
                 let mut out = Vec::with_capacity(spine.sections.len());
@@ -2872,7 +2929,7 @@ impl Evaluator {
                     bar_cursor += bars.max(1);
                     out.push(Self::section_to_record(spine, sec, start_bar));
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "at" => {
                 let sec_arg = pos
@@ -2979,10 +3036,10 @@ impl Evaluator {
                             dim: DimHint::Pitch,
                         },
                     );
-                    rec.insert("tones".into(), Value::List(tones));
-                    out.push(Value::Record(rec));
+                    rec.insert("tones".into(), Value::list(tones));
+                    out.push(Value::record(rec));
                 }
-                return Ok(Value::List(out));
+                return Ok(Value::list(out));
             }
             "window" => {
                 let start = pos
@@ -3023,7 +3080,7 @@ impl Evaluator {
                         dim: DimHint::Db,
                     },
                 );
-                return Ok(Value::Record(rec));
+                return Ok(Value::record(rec));
             }
             "span" => {
                 let ticks = match pos.first() {
@@ -3034,16 +3091,16 @@ impl Evaluator {
             }
             "notes" => {
                 if let Some(Value::Pattern(p)) = pos.first() {
-                    return Ok(Value::List(
+                    return Ok(Value::list(
                         p.notes.iter().map(PatternNote::to_record).collect(),
                     ));
                 }
-                return Ok(Value::List(Vec::new()));
+                return Ok(Value::list(Vec::new()));
             }
             "from_notes" => {
                 let mut notes = Vec::new();
                 if let Some(Value::List(xs)) = pos.first() {
-                    for x in xs {
+                    for x in xs.iter() {
                         if let Value::Record(rec) = x {
                             let mut n = PatternNote::from_record(rec, None);
                             n.voicing_group = self.alloc_group();
@@ -3063,7 +3120,7 @@ impl Evaluator {
                     modifiers: Vec::new(),
                 };
                 p.recompute_span();
-                return Ok(Value::Pattern(p));
+                return Ok(Value::pattern(p));
             }
             "disjoint" => {
                 if let (Some(Value::Pattern(a)), Some(Value::Pattern(b))) = (pos.first(), pos.get(1))
@@ -3442,42 +3499,42 @@ impl Evaluator {
                 let type_id = resolve_builtin_type_id(raw_id).unwrap_or(raw_id);
                 let mut merged = named;
                 if let Some(Value::Record(r)) = pos.get(1) {
-                    for (k, v) in r {
+                    for (k, v) in r.iter() {
                         merged.insert(k.clone(), v.clone());
                     }
                 }
-                return Ok(Value::Device(Box::new(self.build_builtin_device(
+                return Ok(Value::Device(Rc::new(self.build_builtin_device(
                     type_id,
                     Vec::new(),
                     merged,
                 )?)));
             }
             "rack" | "fx.rack" => {
-                return Ok(Value::Device(Box::new(self.build_rack_device(pos, named)?)));
+                return Ok(Value::Device(Rc::new(self.build_rack_device(pos, named)?)));
             }
             "kit" | "synth.kit" => {
-                return Ok(Value::Device(Box::new(self.build_kit_device(pos, named)?)));
+                return Ok(Value::Device(Rc::new(self.build_kit_device(pos, named)?)));
             }
             "sampler.sfz" => {
-                return Ok(Value::Device(Box::new(self.build_sfz_device(pos, named)?)));
+                return Ok(Value::Device(Rc::new(self.build_sfz_device(pos, named)?)));
             }
             "sampler.zones" => {
-                return Ok(Value::Device(Box::new(self.build_zones_device(pos, named)?)));
+                return Ok(Value::Device(Rc::new(self.build_zones_device(pos, named)?)));
             }
             "plugin" | "clap" | "vst3" => {
-                return Ok(Value::Device(Box::new(self.build_plugin_device(pos, named))));
+                return Ok(Value::Device(Rc::new(self.build_plugin_device(pos, named))));
             }
             _ => {}
         }
 
         if let Some(type_id) = resolve_builtin_type_id(name) {
-            return Ok(Value::Device(Box::new(
+            return Ok(Value::Device(Rc::new(
                 self.build_builtin_device(type_id, pos, named)?,
             )));
         }
 
         // Fallback: treat unknown device call as custom DeviceVal (keeps backwards compatibility)
-        Ok(Value::Device(Box::new(self.build_builtin_device(
+        Ok(Value::Device(Rc::new(self.build_builtin_device(
             name, pos, named,
         )?)))
     }
@@ -3520,11 +3577,11 @@ impl Evaluator {
                     asset_path = Some(s);
                 }
                 Value::Record(rec) => {
-                    for (k, rv) in rec {
+                    for (k, rv) in rec.iter() {
                         self.apply_device_kv(
                             &spec,
-                            &k,
-                            &rv,
+                            k,
+                            rv,
                             &mut param_values,
                             &mut voice_mode,
                             &mut asset_path,
@@ -3740,23 +3797,23 @@ impl Evaluator {
             .first()
             .or_else(|| named.get("branches"))
             .cloned()
-            .unwrap_or(Value::List(Vec::new()));
+            .unwrap_or_else(|| Value::list(Vec::new()));
         let mods_val = named
             .get("mods")
             .or_else(|| named.get("modulations"))
             .or_else(|| pos.get(1))
             .cloned()
-            .unwrap_or(Value::List(Vec::new()));
+            .unwrap_or_else(|| Value::list(Vec::new()));
 
         let mut branches = Vec::new();
         let mut sub_node_id = 1u32;
         if let Value::List(bs) = branches_val {
-            for (bi, b) in bs.into_iter().enumerate() {
+            for (bi, b) in bs.iter().enumerate() {
                 match b {
                     Value::Device(d) => {
                         let nid = NodeId(sub_node_id);
                         sub_node_id += 1;
-                        let (inst, _) = d.into_instance(nid, format!("rack.b{bi}.d0"));
+                        let (inst, _) = (**d).clone().into_instance(nid, format!("rack.b{bi}.d0"));
                         branches.push(RackBranchSpec {
                             devices: vec![inst],
                             gain_db: 0.0,
@@ -3779,11 +3836,11 @@ impl Evaluator {
                             .unwrap_or(0.0) as f32;
                         let pan = r.get("pan").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                         let chain = match r.get("devices").or_else(|| r.get("chain")) {
-                            Some(Value::List(xs)) => xs.clone(),
+                            Some(Value::List(xs)) => xs.as_slice().to_vec(),
                             Some(d @ Value::Device(_)) => vec![d.clone()],
                             _ => Vec::new(),
                         };
-                        let devs = flatten_device_values(chain, bi, &mut sub_node_id);
+                        let devs = flatten_device_values(&chain, bi, &mut sub_node_id);
                         branches.push(RackBranchSpec {
                             devices: devs,
                             gain_db,
@@ -3797,7 +3854,7 @@ impl Evaluator {
 
         let mut modulations = Vec::new();
         if let Value::List(ms) = mods_val {
-            for m in ms {
+            for m in ms.iter() {
                 if let Value::Record(r) = m {
                     let source = match r
                         .get("source")
@@ -3907,19 +3964,19 @@ impl Evaluator {
 
         match src {
             Value::Record(map) => {
-                for (name, val) in map {
-                    pads.push(parse_kit_pad(&name, &val)?);
+                for (name, val) in map.iter() {
+                    pads.push(parse_kit_pad(name, val)?);
                 }
             }
             Value::List(xs) => {
-                for (i, val) in xs.into_iter().enumerate() {
-                    if let Value::Record(ref r) = val {
+                for (i, val) in xs.iter().enumerate() {
+                    if let Value::Record(r) = val {
                         let vname = r
                             .get("name")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("voice{i}"));
-                        pads.push(parse_kit_pad(&vname, &val)?);
+                        pads.push(parse_kit_pad(&vname, val)?);
                     } else {
                         return Err(format!(
                             "kit list entry {i} must be a pad record (got `{val:?}`)"
@@ -3958,8 +4015,8 @@ impl Evaluator {
             match v {
                 Value::Str(s) if path_str.is_none() => path_str = Some(s),
                 Value::Record(r) => {
-                    for (k, rv) in r {
-                        opts_rec.insert(k, rv);
+                    for (k, rv) in r.iter() {
+                        opts_rec.insert(k.clone(), rv.clone());
                     }
                 }
                 _ => {}
@@ -3988,7 +4045,7 @@ impl Evaluator {
         let mut has_opts = false;
         if let Some(Value::Record(defs)) = merged.get("defines") {
             has_opts = true;
-            for (k, v) in defs {
+            for (k, v) in defs.iter() {
                 sfz_opts.defines.insert(k.clone(), value_to_key(v));
             }
         }
@@ -3997,13 +4054,13 @@ impl Evaluator {
             .or_else(|| merged.get("overlays"))
         {
             has_opts = true;
-            for (k, v) in ovs {
+            for (k, v) in ovs.iter() {
                 sfz_opts.source_overlays.insert(k.clone(), value_to_key(v));
             }
         }
         if let Some(Value::Record(arts)) = merged.get("articulations") {
             has_opts = true;
-            for (k, v) in arts {
+            for (k, v) in arts.iter() {
                 match v {
                     Value::Num { value, .. } => {
                         sfz_opts
@@ -4017,7 +4074,7 @@ impl Evaluator {
                             .map(|m| m.round().clamp(0.0, 127.0) as u8);
                         let mut ccs = Vec::new();
                         if let Some(Value::List(xs)) = ar.get("cc") {
-                            for x in xs {
+                            for x in xs.iter() {
                                 if let Value::List(pair) = x {
                                     if pair.len() >= 2 {
                                         if let (Some(c), Some(val)) =
@@ -4064,9 +4121,9 @@ impl Evaluator {
             .first()
             .or_else(|| merged.get("zones"))
             .cloned()
-            .unwrap_or(Value::List(Vec::new()));
+            .unwrap_or_else(|| Value::list(Vec::new()));
         if let Some(Value::Record(r)) = pos.get(1) {
-            for (k, v) in r {
+            for (k, v) in r.iter() {
                 merged.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
@@ -4075,9 +4132,9 @@ impl Evaluator {
         let mut base = self.build_builtin_device("sampler.zones", Vec::new(), merged)?;
         let mut zones = Vec::new();
         if let Value::List(xs) = zones_val {
-            for x in xs {
+            for x in xs.iter() {
                 if let Value::Record(r) = x {
-                    zones.push(record_to_sample_zone(&r));
+                    zones.push(record_to_sample_zone(r));
                 }
             }
         }
@@ -4094,8 +4151,8 @@ impl Evaluator {
             match v {
                 Value::Str(s) if bundle_id.is_none() => bundle_id = Some(s),
                 Value::Record(r) => {
-                    for (k, rv) in r {
-                        merged.entry(k).or_insert(rv);
+                    for (k, rv) in r.iter() {
+                        merged.entry(k.clone()).or_insert_with(|| rv.clone());
                     }
                 }
                 _ => {}
@@ -4130,7 +4187,7 @@ impl Evaluator {
             extra.offline_render = b.as_bool();
         }
         if let Some(Value::Record(params)) = merged.get("params") {
-            for (k, v) in params {
+            for (k, v) in params.iter() {
                 if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
                     if let Some(f) = v.as_f64() {
                         extra.clap_param_values.push((pid, f));
@@ -4265,12 +4322,12 @@ impl Evaluator {
                                 match val {
                                     Value::Pattern(p) => {
                                         let base_vg = self.alloc_group();
-                                        for mut n in p.notes {
+                                        for mut n in p.notes.iter().cloned() {
                                             n.at_ticks += cursor;
                                             n.voicing_group = base_vg.wrapping_add(n.voicing_group);
                                             notes.push(n);
                                         }
-                                        for mut g in p.gestures {
+                                        for mut g in p.gestures.iter().cloned() {
                                             shift_gesture_mut(&mut g, cursor);
                                             gestures.push(g);
                                         }
@@ -4301,7 +4358,7 @@ impl Evaluator {
                                     }
                                     Value::List(xs) => {
                                         let vg = self.alloc_group();
-                                        for x in xs {
+                                        for x in xs.iter() {
                                             if let Some(m) = x.as_pitch_midi() {
                                                 notes.push(PatternNote {
                                                     at_ticks: cursor,
@@ -4339,7 +4396,7 @@ impl Evaluator {
             }
         }
 
-        Ok(Value::Pattern(PatternVal {
+        Ok(Value::pattern(PatternVal {
             notes,
             span_ticks: cursor,
             gestures,
@@ -4598,8 +4655,8 @@ fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) {
             p.modifiers.push(m);
         }
         Value::List(xs) => {
-            for x in xs {
-                apply_modifier_to_pattern(p, x);
+            for x in xs.iter() {
+                apply_modifier_to_pattern(p, x.clone());
             }
         }
         _ => {}
@@ -4666,7 +4723,7 @@ fn parse_express_record(rec: &BTreeMap<String, Value>) -> BTreeMap<String, Expre
             }
             Value::List(pts) => {
                 let mut pairs = Vec::with_capacity(pts.len());
-                for p in pts {
+                for p in pts.iter() {
                     if let Value::List(xy) = p {
                         if xy.len() >= 2 {
                             pairs.push((
@@ -4705,7 +4762,7 @@ fn parse_voice_mode(v: &Value) -> Option<VoiceMode> {
 }
 
 fn flatten_device_values(
-    items: Vec<Value>,
+    items: &[Value],
     branch_idx: usize,
     next_id: &mut u32,
 ) -> Vec<DeviceInstanceSpec> {
@@ -4716,7 +4773,7 @@ fn flatten_device_values(
                 let nid = NodeId(*next_id);
                 *next_id += 1;
                 let di = out.len();
-                let (inst, _) = d.into_instance(nid, format!("rack.b{branch_idx}.d{di}"));
+                let (inst, _) = (**d).clone().into_instance(nid, format!("rack.b{branch_idx}.d{di}"));
                 out.push(inst);
             }
             Value::List(nested) => {
@@ -4743,7 +4800,7 @@ pub fn collect_fx_device_vals(val: &Value, out: &mut Vec<DeviceVal>) -> Result<(
             Ok(())
         }
         Value::List(xs) => {
-            for x in xs {
+            for x in xs.iter() {
                 collect_fx_device_vals(x, out)?;
             }
             Ok(())
@@ -4759,7 +4816,7 @@ pub fn parse_send_routes_val(val: &Value) -> Result<Vec<SendRoute>, String> {
     match val {
         Value::Null => {}
         Value::Record(map) => {
-            for (bus_id, v) in map {
+            for (bus_id, v) in map.iter() {
                 match v {
                     Value::Num { value, .. } => out.push(SendRoute {
                         bus_id: bus_id.clone(),
@@ -4791,7 +4848,7 @@ pub fn parse_send_routes_val(val: &Value) -> Result<Vec<SendRoute>, String> {
             }
         }
         Value::List(xs) => {
-            for x in xs {
+            for x in xs.iter() {
                 if let Value::Record(r) = x {
                     if let Some(bus_id) = r
                         .get("bus")
@@ -4887,7 +4944,7 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
         Value::Device(d) => Ok(KitPadVal {
             name: name.to_owned(),
             midi_note: default_note,
-            source: KitPadSourceVal::Device(d.clone()),
+            source: KitPadSourceVal::Device(Box::new((**d).clone())),
             gain_db: 0.0,
             pan: 0.0,
             choke_group: None,
@@ -4960,7 +5017,7 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
                         pname.clone(),
                         (**compiled).clone(),
                     ))),
-                    Value::Device(d) => KitPadSourceVal::Device(d.clone()),
+                    Value::Device(d) => KitPadSourceVal::Device(Box::new((**d).clone())),
                     Value::Record(zr) => {
                         let mut zone = record_to_sample_zone(zr);
                         if !zr.contains_key("root_midi") && !zr.contains_key("root") {
@@ -5116,7 +5173,7 @@ pub fn record_to_sample_zone(r: &BTreeMap<String, Value>) -> SampleZoneSpec {
 fn extract_vec_f32_4(val: Option<&Value>) -> Vec<[f32; 4]> {
     let mut out = Vec::new();
     if let Some(Value::List(xs)) = val {
-        for x in xs {
+        for x in xs.iter() {
             if let Value::List(row) = x {
                 if row.len() >= 4 {
                     out.push([
@@ -5135,7 +5192,7 @@ fn extract_vec_f32_4(val: Option<&Value>) -> Vec<[f32; 4]> {
 fn extract_vec_f32_2(val: Option<&Value>) -> Vec<[f32; 2]> {
     let mut out = Vec::new();
     if let Some(Value::List(xs)) = val {
-        for x in xs {
+        for x in xs.iter() {
             if let Value::List(row) = x {
                 if row.len() >= 2 {
                     out.push([

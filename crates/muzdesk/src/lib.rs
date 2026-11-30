@@ -47,13 +47,15 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
     }
 
     let silent = opts.silent || opts.check_render_out.is_some();
-    let state = DeskState::load_default_or_path(opts.project_path.as_deref().map(Path::new), silent);
-
     if opts.check_render_out.is_some() {
+        let state =
+            DeskState::load_default_or_path(opts.project_path.as_deref().map(Path::new), silent);
         let report = render_check_png(&state, &opts)?;
         return Ok(Some(report));
     }
 
+    let state =
+        DeskState::load_shell_for_interactive(opts.project_path.as_deref().map(Path::new), silent);
     let (w, h) = opts.viewport;
     let init_state = state;
     let spec = rune::AppSpec::<DeskState> {
@@ -2143,5 +2145,43 @@ track lead = lead -> synth.studio() -> master
         assert!(rt.presented("sketch-mute-score-btn").is_some());
         assert!(rt.presented("sketch-canvas").is_some());
         assert!(rt.presented("lane-score-mute-0").is_some());
+    }
+
+    #[test]
+    fn interactive_shell_opens_instantly_and_compiles_initial_piece_asynchronously() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("async_startup.mz");
+        std::fs::write(
+            &src_path,
+            r#"
+piece async_startup_piece
+tempo 124bpm
+meter 4/4
+form main:4
+part lead in main : Poly { score { | C4:w | E4:w | G4:w | C5:w | } }
+track lead = lead -> synth.studio() -> master
+"#,
+        )
+        .unwrap();
+
+        let mut st = DeskState::load_shell_for_interactive(Some(&src_path), true);
+        assert!(st.pending_initial_target.is_some());
+        assert!(st.loading_piece_label.is_some());
+        assert!(st.engine.is_none());
+
+        st.start_runtime(None, true);
+        assert!(st.pending_initial_target.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if st.poll_background_jobs() && st.loading_piece_label.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(st.topology.piece_name, "async_startup_piece");
+        assert!(st.loading_piece_label.is_none());
+        assert!(st.engine.is_some(), "engine must start once initial compile lands");
+        st.shutdown();
     }
 }
