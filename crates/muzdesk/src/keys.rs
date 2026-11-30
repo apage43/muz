@@ -111,7 +111,18 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 5. Ctrl+Z / Ctrl+Shift+Z for sketch undo / redo
+    // 5. Ctrl+Z / Ctrl+Shift+Z for sketch undo / redo, Ctrl+A for sketch select all
+    if matches!(e.key, Key::Command('a' | 'A'))
+        && (e.mods.ctrl || e.mods.cmd)
+        && !e.mods.alt
+        && s.dock == Some(Dock::Sketch)
+    {
+        if !repeat {
+            let count = s.sketch.select_all();
+            s.set_status(format!("Selected {count} sketch note(s)"));
+        }
+        return true;
+    }
     if matches!(e.key, Key::Command('z' | 'Z')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
             if e.mods.shift {

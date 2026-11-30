@@ -92,6 +92,9 @@ enum Command {
         fresh: bool,
         #[arg(long)]
         preview: bool,
+        /// Override export tail duration in seconds (defaults to piece `tail` declaration, or automatic silence detection)
+        #[arg(long)]
+        tail: Option<f64>,
     },
     /// Export or warm bounded WavPack stems
     Stems {
@@ -249,8 +252,10 @@ fn main() -> Result<()> {
             section,
             fresh,
             preview,
+            tail,
         } => {
-            let msg = run_render(&path, out.as_deref(), section.as_deref(), fresh, preview)?;
+            let msg =
+                run_render_with_tail(&path, out.as_deref(), section.as_deref(), fresh, preview, tail)?;
             println!("{msg}");
         }
         Command::Stems { path, out_dir } => {
@@ -753,9 +758,16 @@ fn song_end_frame(topo: &SessionTopology, sample_rate: u32) -> u64 {
     (topo.spine.ticks_to_seconds(end_tick).0 * f64::from(sample_rate)).ceil() as u64
 }
 
+fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
+    topo.spine
+        .tail_s
+        .filter(|t| t.is_finite() && *t >= 0.0)
+}
+
 fn total_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
+    let tail_s = explicit_tail_seconds(topo).unwrap_or(RENDER_TAIL_SECONDS);
     song_end_frame(topo, sample_rate)
-        .saturating_add((RENDER_TAIL_SECONDS * f64::from(sample_rate)) as u64)
+        .saturating_add((tail_s * f64::from(sample_rate)).round() as u64)
         .max(256)
 }
 
@@ -767,6 +779,7 @@ fn render_full_piece(
 ) -> StereoBuffer {
     let rate = DEFAULT_SAMPLE_RATE;
     let end = song_end_frame(topo, rate);
+    let explicit_tail = explicit_tail_seconds(topo);
     let limit = total_piece_frames(topo, rate);
     // Keep processing through the last scheduled release or controller gesture.
     let quiet_start = schedule
@@ -801,29 +814,31 @@ fn render_full_piece(
             stems.as_deref_mut(),
         );
         let mut keep = frames;
-        for i in 0..frames {
-            let frame = position as usize + i;
-            if (frame as u64) < quiet_start {
-                continue;
-            }
-            let below_floor =
-                |l: f32, r: f32| l.abs() < TAIL_SILENCE_PEAK && r.abs() < TAIL_SILENCE_PEAK;
-            let quiet_stems = stems
-                .as_ref()
-                .is_none_or(|stems| stems.values().all(|(l, r)| below_floor(l[frame], r[frame])));
-            quiet = if quiet_stems && below_floor(tail_l[i], tail_r[i]) {
-                quiet + 1
-            } else {
-                0
-            };
-            if quiet >= quiet_frames {
-                keep = i + 1;
-                break;
+        if explicit_tail.is_none() {
+            for i in 0..frames {
+                let frame = position as usize + i;
+                if (frame as u64) < quiet_start {
+                    continue;
+                }
+                let below_floor =
+                    |l: f32, r: f32| l.abs() < TAIL_SILENCE_PEAK && r.abs() < TAIL_SILENCE_PEAK;
+                let quiet_stems = stems.as_ref().is_none_or(|stems| {
+                    stems.values().all(|(l, r)| below_floor(l[frame], r[frame]))
+                });
+                quiet = if quiet_stems && below_floor(tail_l[i], tail_r[i]) {
+                    quiet + 1
+                } else {
+                    0
+                };
+                if quiet >= quiet_frames {
+                    keep = i + 1;
+                    break;
+                }
             }
         }
         left.extend_from_slice(&tail_l[..keep]);
         right.extend_from_slice(&tail_r[..keep]);
-        if keep < frames || quiet >= quiet_frames {
+        if explicit_tail.is_none() && (keep < frames || quiet >= quiet_frames) {
             break;
         }
         position += frames as u64;
@@ -1284,8 +1299,22 @@ pub fn run_render(
     fresh: bool,
     preview: bool,
 ) -> Result<String> {
+    run_render_with_tail(path, out, section, fresh, preview, None)
+}
+
+pub fn run_render_with_tail(
+    path: &Path,
+    out: Option<&Path>,
+    section: Option<&str>,
+    fresh: bool,
+    preview: bool,
+    tail_override_s: Option<f64>,
+) -> Result<String> {
     let ws = compile_or_report(path)?;
-    let topo = ensure_renderable_topology(&ws);
+    let mut topo = ensure_renderable_topology(&ws);
+    if let Some(t) = tail_override_s.filter(|t| t.is_finite() && *t >= 0.0) {
+        topo.spine.tail_s = Some(t);
+    }
     let out_path = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(format!("{}.wav", topo.piece_name)));
@@ -2700,6 +2729,7 @@ track brk = brk -> slicer -> mix.gain(0dB) -> master @ 0dB
                 make_sec("chorus#2", 3),
             ],
             pickup_ticks: ScoreTick::ZERO,
+            tail_s: None,
             part_overrides: BTreeMap::new(),
         };
 
@@ -2718,5 +2748,36 @@ track brk = brk -> slicer -> mix.gain(0dB) -> master @ 0dB
 
         let missing = resolve_section_id(&spine, "outro").unwrap_err().to_string();
         assert!(missing.contains("unknown section"), "got: {missing}");
+    }
+
+    #[test]
+    fn explicit_tail_declaration_and_cli_override_control_export_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("tail_export.mz");
+        let wav_declared = tmp.path().join("declared.wav");
+        let wav_override = tmp.path().join("override.wav");
+        // 1 bar at 120bpm = 2.0s score + 1.25s explicit tail = 3.25s = 156,000 frames @ 48kHz
+        std::fs::write(
+            &src_path,
+            r#"
+piece tail_export
+tempo 120bpm
+meter 4/4
+tail 1.25s
+form main:1
+part p = score { | C4:q r:q r:h | }
+track t = p -> synth.studio() -> master
+"#,
+        )
+        .unwrap();
+
+        let msg1 = run_render(&src_path, Some(&wav_declared), None, false, false).unwrap();
+        assert!(msg1.contains("3.25s"), "expected 3.25s export, got: {msg1}");
+
+        // CLI `--tail 2.5` overrides declared `tail 1.25s` -> 2.0s + 2.5s = 4.50s
+        let msg2 =
+            run_render_with_tail(&src_path, Some(&wav_override), None, false, false, Some(2.5))
+                .unwrap();
+        assert!(msg2.contains("4.50s"), "expected 4.50s export, got: {msg2}");
     }
 }

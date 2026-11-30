@@ -387,6 +387,7 @@ fn compile_loaded_sources_with_imports(
         .unwrap_or("untitled")
         .to_owned();
     let mut pickup_decl: Option<(String, PickupDecl)> = None;
+    let mut tail_decl: Option<(String, TailDecl)> = None;
     let mut meter_decl: Option<(String, MeterDecl)> = None;
     let mut tempo_decl: Option<(String, TempoDecl)> = None;
     let mut key_decl: Option<KeyDecl> = None;
@@ -406,6 +407,7 @@ fn compile_loaded_sources_with_imports(
             match item {
                 Item::Piece(p) => piece_name = p.name.name.clone(),
                 Item::Pickup(p) => pickup_decl = Some((mod_key.clone(), p.clone())),
+                Item::Tail(t) => tail_decl = Some((mod_key.clone(), t.clone())),
                 Item::Meter(m) => meter_decl = Some((mod_key.clone(), m.clone())),
                 Item::Tempo(t) => tempo_decl = Some((mod_key.clone(), t.clone())),
                 Item::Key(k) => key_decl = Some(k.clone()),
@@ -432,6 +434,7 @@ fn compile_loaded_sources_with_imports(
     // `at()`, `harmony()`, and beat-synced FX work even in `let` bindings!
     eval.spine = Some(build_form_spine(
         pickup_decl.as_ref(),
+        tail_decl.as_ref(),
         meter_decl.as_ref(),
         tempo_decl.as_ref(),
         key_decl.as_ref(),
@@ -579,6 +582,7 @@ fn compile_loaded_sources_with_imports(
                     );
                 }
                 Item::Pickup(_)
+                | Item::Tail(_)
                 | Item::Meter(_)
                 | Item::Tempo(_)
                 | Item::Key(_)
@@ -589,6 +593,7 @@ fn compile_loaded_sources_with_imports(
                     // immediately reflect into subsequent `section()`/`at()`/`harmony()` calls.
                     eval.spine = Some(build_form_spine(
                         pickup_decl.as_ref(),
+                        tail_decl.as_ref(),
                         meter_decl.as_ref(),
                         tempo_decl.as_ref(),
                         key_decl.as_ref(),
@@ -668,6 +673,7 @@ fn compile_loaded_sources_with_imports(
     // Phase 3: Finalize `FormSpine` now that all module `let`/`fn` declarations are bound
     let mut spine = build_form_spine(
         pickup_decl.as_ref(),
+        tail_decl.as_ref(),
         meter_decl.as_ref(),
         tempo_decl.as_ref(),
         key_decl.as_ref(),
@@ -1067,6 +1073,7 @@ fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk:
 #[allow(clippy::too_many_arguments)]
 fn build_form_spine(
     pickup_decl: Option<&(String, PickupDecl)>,
+    tail_decl: Option<&(String, TailDecl)>,
     meter_decl: Option<&(String, MeterDecl)>,
     tempo_decl: Option<&(String, TempoDecl)>,
     key_decl: Option<&KeyDecl>,
@@ -1215,17 +1222,43 @@ fn build_form_spine(
             id: "main#1".to_owned(),
             span,
             meter: default_meter,
-            tempo: default_tempo,
+            tempo: default_tempo.clone(),
             harmony,
             meter_changes: Vec::new(),
         });
     }
+
+    let tail_s = tail_decl.and_then(|(mk, td)| {
+        let val = eval.eval_in_module(mk, &td.duration, &BTreeMap::new()).ok()?;
+        match val {
+            Value::Num {
+                value,
+                dim: DimHint::Seconds | DimHint::None,
+            } if value.is_finite() => Some(value.max(0.0)),
+            Value::Num {
+                value,
+                dim: DimHint::Ticks,
+            } if value.is_finite() => {
+                let end_tempo = sections.last().map_or(&default_tempo, |s| &s.tempo);
+                let end_bpm = match end_tempo {
+                    TempoCurve::ConstantBpm(b) => *b,
+                    TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
+                    TempoCurve::PiecewisePoints(pts) => pts.last().map_or(120.0, |p| p.1),
+                }
+                .max(1.0);
+                let beats = value.max(0.0) / CANONICAL_PPQ as f64;
+                Some(beats * 60.0 / end_bpm)
+            }
+            _ => None,
+        }
+    });
 
     FormSpine {
         key,
         sections,
         part_overrides: BTreeMap::new(),
         pickup_ticks,
+        tail_s,
     }
 }
 

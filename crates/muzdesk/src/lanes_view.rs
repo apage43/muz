@@ -1171,6 +1171,49 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     el().size(lane_meter_w, 10.0)
                 };
 
+                let score_muted = s.is_track_score_muted(ti);
+                let score_mute_btn = el()
+                    .key(format!("lane-score-mute-{ti}"))
+                    .size(20.0, 20.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(if score_muted {
+                        theme::warn_fill()
+                    } else {
+                        theme::bg()
+                    })
+                    .border(
+                        1.0,
+                        if score_muted {
+                            theme::warn()
+                        } else {
+                            theme::line()
+                        },
+                    )
+                    .hover(theme::hover())
+                    .press(theme::press())
+                    .cursor(Cursor::Default)
+                    .help(if score_muted {
+                        format!(
+                            "Written score muted on {} (instrument & FX live for noodling) — click to restore",
+                            tr.track_id
+                        )
+                    } else {
+                        format!(
+                            "Mute {}'s written score while keeping its instrument & FX live for noodling",
+                            tr.track_id
+                        )
+                    })
+                    .on_press(move |st: &mut DeskState| st.toggle_score_mute(ti))
+                    .child(meta_bold(
+                        if score_muted { "×" } else { "♪" },
+                        if score_muted {
+                            theme::warn()
+                        } else {
+                            theme::faint()
+                        },
+                    ));
+
                 let lane_header = el()
                     .key(format!("lane-hdr-{ti}"))
                     .size(lane_hdr_w, this_h)
@@ -1202,6 +1245,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                                     .items_center()
                                     .gap(4.0)
                                     .child(stereo_meter)
+                                    .child(score_mute_btn)
                                     .child(
                                         ms_toggle(format!("lane-M-{ti}"), true, tr.mute, &tr.track_id)
                                             .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
@@ -1229,7 +1273,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     this_h,
                     track_col,
                     track_dim,
-                    tr.mute,
+                    tr.mute || score_muted,
                     selected,
                     false,
                     lane_is_drum,

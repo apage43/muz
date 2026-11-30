@@ -73,6 +73,7 @@ pub fn item_identity(item: &Item) -> (&'static str, String) {
         Item::Let(d) => ("let", d.name.name.clone()),
         Item::Fn(d) => ("fn", d.name.name.clone()),
         Item::Pickup(_) => ("pickup", "pickup".to_owned()),
+        Item::Tail(_) => ("tail", "tail".to_owned()),
         Item::Meter(_) => ("meter", "meter".to_owned()),
         Item::Tempo(_) => ("tempo", "tempo".to_owned()),
         Item::Key(_) => ("key", "key".to_owned()),
@@ -193,6 +194,10 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
         }
         Item::Pickup(d) => {
             h.u8(18);
+            hash_expr(&d.duration, h);
+        }
+        Item::Tail(d) => {
+            h.u8(20);
             hash_expr(&d.duration, h);
         }
         Item::Meter(d) => {

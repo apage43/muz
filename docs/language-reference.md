@@ -50,10 +50,11 @@ Numeric literals carry physical or musical dimensions and **never** coerce impli
 
 ## 3. `FormSpine` Declarations
 
-`FormSpine` establishes the piece-wide timeline, pickup/anacrusis, meter map (including mid-section changes), tempo map (constant, linear ramp, or multi-point `curve(...)`), key signature, and harmonic progression:
+`FormSpine` establishes the piece-wide timeline, pickup/anacrusis, optional export tail ring-out duration, meter map (including mid-section changes), tempo map (constant, linear ramp, or multi-point `curve(...)`), key signature, and harmonic progression:
 
 ```mz
 pickup 1beats
+tail   3.5s
 meter  4/4, bridge#1: 7/8, verse#1 [bar 3]: 5/4
 tempo  124bpm, outro#1: ramp(124bpm -> 98bpm)
 key    E minor

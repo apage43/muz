@@ -130,6 +130,7 @@ pub enum SyntaxKind {
     MuteDecl,
     CheckDecl,
     PickupDecl,
+    TailDecl,
     GateDecl,
     ParamList,
     Param,

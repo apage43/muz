@@ -576,7 +576,7 @@ impl<'a> Parser<'a> {
             if self.is_eof() {
                 break;
             }
-            let Some((kind, _, _, _)) = self.peek_normal() else {
+            let Some((kind, text, _, _)) = self.peek_normal() else {
                 break;
             };
             let before = self.pos;
@@ -588,6 +588,7 @@ impl<'a> Parser<'a> {
                 SyntaxKind::KwLet => self.parse_let_decl(false).map(Item::Let),
                 SyntaxKind::KwFn => self.parse_fn_decl(false).map(Item::Fn),
                 SyntaxKind::KwPickup => self.parse_pickup_decl().map(Item::Pickup),
+                SyntaxKind::Ident if text == "tail" => self.parse_tail_decl().map(Item::Tail),
                 SyntaxKind::KwMeter => self.parse_meter_decl().map(Item::Meter),
                 SyntaxKind::KwTempo => self.parse_tempo_decl().map(Item::Tempo),
                 SyntaxKind::KwKey => self.parse_key_decl().map(Item::Key),
@@ -953,6 +954,16 @@ impl<'a> Parser<'a> {
         self.eat_normal(SyntaxKind::Semi);
         let span = self.finish_node();
         Some(PickupDecl { duration, span })
+    }
+
+    fn parse_tail_decl(&mut self) -> Option<TailDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::TailDecl);
+        self.bump_normal(); // tail
+        let duration = self.parse_expr()?;
+        self.eat_normal(SyntaxKind::Semi);
+        let span = self.finish_node();
+        Some(TailDecl { duration, span })
     }
 
     fn parse_meter_decl(&mut self) -> Option<MeterDecl> {

@@ -301,6 +301,7 @@ mod tests {
             }],
             part_overrides: overrides,
             pickup_ticks: ScoreTick::ZERO,
+            tail_s: None,
         };
 
         assert_eq!(
@@ -2067,5 +2068,53 @@ track t = p -> synth.studio() -> [dly] -> master
             .unwrap()
             .1;
         assert!((t_s - (0.75 * 60.0 / 128.0) as f32).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tail_declaration_parses_seconds_millis_beats_and_preserves_tail_identifier() {
+        let src_s = r#"
+piece tail_sec_test
+tempo 120bpm
+meter 4/4
+tail 3.5s
+form main:1
+let tail = 0.65s
+part p = score { | C4:w | }
+track t = p -> synth.studio({ release: tail }) -> master
+"#;
+        let ws = compile_source_str("tail_sec_test.mz", src_s)
+            .expect("top-level `tail 3.5s` plus local `let tail` must compile");
+        assert!(
+            (ws.topology.spine.tail_s.expect("tail_s set") - 3.5).abs() < 1e-6,
+            "got {:?}",
+            ws.topology.spine.tail_s
+        );
+
+        let src_ms = r#"
+piece tail_ms_test
+tempo 120bpm
+meter 4/4
+tail 4500ms
+form main:1
+part p = score { | C4:w | }
+track t = p -> synth.studio() -> master
+"#;
+        let ws_ms = compile_source_str("tail_ms_test.mz", src_ms)
+            .expect("`tail 4500ms` must compile");
+        assert!((ws_ms.topology.spine.tail_s.unwrap() - 4.5).abs() < 1e-6);
+
+        let src_beats = r#"
+piece tail_beats_test
+tempo 120bpm
+meter 4/4
+tail 4beats
+form main:1
+part p = score { | C4:w | }
+track t = p -> synth.studio() -> master
+"#;
+        let ws_b = compile_source_str("tail_beats_test.mz", src_beats)
+            .expect("`tail 4beats` must compile");
+        // 4 beats at 120bpm = 2.0s
+        assert!((ws_b.topology.spine.tail_s.unwrap() - 2.0).abs() < 1e-6);
     }
 }

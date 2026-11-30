@@ -724,6 +724,40 @@ impl SketchRoll {
         }
     }
 
+    pub fn select_all(&mut self) -> usize {
+        for n in &mut self.notes {
+            n.selected = true;
+        }
+        self.notes.len()
+    }
+
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.notes.iter().any(|n| n.id == id && n.selected)
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.notes.iter().filter(|n| n.selected).count()
+    }
+
+    pub fn selected_ids(&self) -> Vec<u64> {
+        self.notes
+            .iter()
+            .filter(|n| n.selected)
+            .map(|n| n.id)
+            .collect()
+    }
+
+    pub fn select_ids(&mut self, ids: &[u64]) -> usize {
+        let mut selected = 0;
+        for n in &mut self.notes {
+            n.selected = ids.contains(&n.id);
+            if n.selected {
+                selected += 1;
+            }
+        }
+        selected
+    }
+
     pub fn select_only(&mut self, id: u64) -> Result<(), SketchError> {
         if !self.notes.iter().any(|n| n.id == id) {
             return Err(SketchError::NoteNotFound(id));
@@ -745,6 +779,15 @@ impl SketchRoll {
     }
 
     pub fn select_in_span(&mut self, span: TickSpan, midi_range: (f64, f64)) -> usize {
+        self.select_in_span_with_base(span, midi_range, &[])
+    }
+
+    pub fn select_in_span_with_base(
+        &mut self,
+        span: TickSpan,
+        midi_range: (f64, f64),
+        base_ids: &[u64],
+    ) -> usize {
         let lo = midi_range.0.min(midi_range.1);
         let hi = midi_range.0.max(midi_range.1);
         let mut selected = 0;
@@ -753,7 +796,7 @@ impl SketchRoll {
             let overlaps = note.atom.at < span.end && end > span.start;
             let pitch_ok = resolve_atom_midi(&note.atom, self.space, &self.part_id, &self.spine)
                 .is_ok_and(|m| m >= lo && m <= hi);
-            note.selected = overlaps && pitch_ok;
+            note.selected = (overlaps && pitch_ok) || base_ids.contains(&note.id);
             if note.selected {
                 selected += 1;
             }
@@ -1344,6 +1387,7 @@ mod tests {
             }],
             part_overrides,
             pickup_ticks: ScoreTick::ZERO,
+            tail_s: None,
         }
     }
 

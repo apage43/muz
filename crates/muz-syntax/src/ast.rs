@@ -19,6 +19,7 @@ pub enum Item {
     Let(LetDecl),
     Fn(FnDecl),
     Pickup(PickupDecl),
+    Tail(TailDecl),
     Meter(MeterDecl),
     Tempo(TempoDecl),
     Key(KeyDecl),
@@ -43,6 +44,7 @@ impl Item {
             Self::Let(d) => d.span,
             Self::Fn(d) => d.span,
             Self::Pickup(d) => d.span,
+            Self::Tail(d) => d.span,
             Self::Meter(d) => d.span,
             Self::Tempo(d) => d.span,
             Self::Key(d) => d.span,
@@ -155,6 +157,12 @@ pub enum Stmt {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PickupDecl {
+    pub duration: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TailDecl {
     pub duration: Expr,
     pub span: ByteSpan,
 }

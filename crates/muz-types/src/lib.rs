@@ -399,6 +399,9 @@ mod schema {
         pub part_overrides: BTreeMap<(String, String), LocalTonalScope>,
         #[serde(default)]
         pub pickup_ticks: ScoreTick,
+        /// Optional explicit export tail ring-out duration in seconds (`tail 3.5s`).
+        #[serde(default)]
+        pub tail_s: Option<f64>,
     }
 
     /// Integrate `60 / bpm(u)` over `delta_beats` as BPM ramps linearly from `bpm_a` to `bpm_b`.
@@ -1231,6 +1234,7 @@ mod tests {
         let spine = FormSpine {
             key: None,
             pickup_ticks: beat,
+            tail_s: None,
             sections: alloc::vec![SectionSpine {
                 id: "s1".into(),
                 span: TickSpan {

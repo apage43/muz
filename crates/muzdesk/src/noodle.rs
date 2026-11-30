@@ -1,35 +1,88 @@
 //! Live audition gesture routing (`muz-kb` & `SketchRoll` -> `EngineCmd::LiveGesture`)
-//! on reserved voice slots `128..192`, plus a rolling capture buffer that can commit
-//! noodled phrases directly into the active `SketchRoll`.
+//! on reserved voice slots `128..192`, plus a rolling capture / replay buffer with
+//! real-time visualization, audition replay, selection, trimming, quantization,
+//! transposition, and direct promotion into the active `SketchRoll`.
 
 use crate::engine::{EngineCmd, EngineHandle};
 use muz_kb::KeyboardEvent;
 use muz_sketch::SketchRoll;
 use muz_types::{CANONICAL_PPQ, DefId, GestureKind, NodeId, ScoreTick};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// First voice slot reserved for live auditioning (slots `128..192`).
 pub const AUDITION_VOICE_BASE: u16 = 128;
 pub const AUDITION_VOICE_COUNT: u16 = 64;
 const AUDITION_TONE_MASK: u64 = 0xF000_0000_0000_0000;
+const MAX_CAPTURED_NOTES: usize = 256;
 
-/// One captured live performance note waiting to be dropped into `SketchRoll`.
-#[derive(Clone, Copy, Debug)]
+/// One captured live performance note in the rolling noodle replay buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapturedNote {
+    pub id: u64,
     pub pitch_midi: u8,
     pub velocity: f32,
     pub start_tick: ScoreTick,
     pub dur_ticks: ScoreTick,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HeldNote {
+    node_id: NodeId,
+    slot: u16,
+    tone_raw: u64,
+    start_tick: ScoreTick,
+    velocity: f32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct NoodleBuffer {
-    held: BTreeMap<u8, (NodeId, u16, u64, ScoreTick, f32)>,
+    held: BTreeMap<u8, HeldNote>,
     next_seq: u64,
+    /// Anchor `(wall_instant, base_tick)` used to preserve rhythmic timing when noodling while paused.
+    wall_anchor: Option<(Instant, ScoreTick)>,
     pub captured: Vec<CapturedNote>,
 }
 
 impl NoodleBuffer {
+    /// Compute the effective capture tick: uses transport `at_tick` while playing,
+    /// or wall-clock elapsed time converted at `bpm` when transport is paused so
+    /// rhythms and note durations are preserved faithfully even without rolling transport.
+    pub fn effective_tick(&mut self, at_tick: ScoreTick, playing: bool, bpm: f64) -> ScoreTick {
+        if playing {
+            self.wall_anchor = None;
+            return at_tick;
+        }
+        let now = Instant::now();
+        let (anchor_time, anchor_tick) = match self.wall_anchor {
+            Some((t, base)) if !self.captured.is_empty() || !self.held.is_empty() => (t, base),
+            _ => {
+                self.wall_anchor = Some((now, at_tick));
+                (now, at_tick)
+            }
+        };
+        let elapsed_secs = now.saturating_duration_since(anchor_time).as_secs_f64();
+        let bpm_clamped = bpm.clamp(20.0, 360.0);
+        let ticks = (elapsed_secs * (bpm_clamped / 60.0) * CANONICAL_PPQ as f64).round() as i64;
+        ScoreTick(anchor_tick.0.saturating_add(ticks))
+    }
+
+    pub fn effective_tick_readonly(&self, at_tick: ScoreTick, playing: bool, bpm: f64) -> ScoreTick {
+        if playing {
+            return at_tick;
+        }
+        let Some((anchor_time, anchor_tick)) = self.wall_anchor else {
+            return at_tick;
+        };
+        let elapsed_secs = Instant::now()
+            .saturating_duration_since(anchor_time)
+            .as_secs_f64();
+        let bpm_clamped = bpm.clamp(20.0, 360.0);
+        let ticks = (elapsed_secs * (bpm_clamped / 60.0) * CANONICAL_PPQ as f64).round() as i64;
+        ScoreTick(anchor_tick.0.saturating_add(ticks))
+    }
+
     pub fn note_on(
         &mut self,
         engine: Option<&EngineHandle>,
@@ -42,7 +95,16 @@ impl NoodleBuffer {
         self.next_seq = self.next_seq.wrapping_add(1);
         let tone_raw = AUDITION_TONE_MASK | ((pitch as u64) << 32) | self.next_seq;
         let vel = (velocity_u8 as f32 / 127.0).clamp(0.05, 1.0);
-        self.held.insert(pitch, (node_id, slot, tone_raw, at_tick, vel));
+        self.held.insert(
+            pitch,
+            HeldNote {
+                node_id,
+                slot,
+                tone_raw,
+                start_tick: at_tick,
+                velocity: vel,
+            },
+        );
         if let Some(eng) = engine {
             eng.send(EngineCmd::LiveGesture {
                 node_id,
@@ -66,10 +128,22 @@ impl NoodleBuffer {
     ) {
         let (node_id, slot, tone_raw, start_tick, vel) =
             if let Some(info) = self.held.remove(&pitch) {
-                info
+                (
+                    info.node_id,
+                    info.slot,
+                    info.tone_raw,
+                    info.start_tick,
+                    info.velocity,
+                )
             } else {
                 let slot = AUDITION_VOICE_BASE + (pitch as u16 % AUDITION_VOICE_COUNT);
-                (fallback_node, slot, AUDITION_TONE_MASK | ((pitch as u64) << 32), at_tick, 0.75)
+                (
+                    fallback_node,
+                    slot,
+                    AUDITION_TONE_MASK | ((pitch as u64) << 32),
+                    at_tick,
+                    0.75,
+                )
             };
 
         if let Some(eng) = engine {
@@ -83,15 +157,19 @@ impl NoodleBuffer {
             });
         }
 
-        let dur = (at_tick.0 - start_tick.0).max(CANONICAL_PPQ / 4);
+        let dur = (at_tick.0 - start_tick.0).max(CANONICAL_PPQ / 8);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let id = self.next_seq;
         self.captured.push(CapturedNote {
+            id,
             pitch_midi: pitch,
             velocity: vel,
             start_tick,
             dur_ticks: ScoreTick(dur),
+            selected: false,
         });
-        if self.captured.len() > 64 {
-            let excess = self.captured.len() - 64;
+        if self.captured.len() > MAX_CAPTURED_NOTES {
+            let excess = self.captured.len() - MAX_CAPTURED_NOTES;
             self.captured.drain(0..excess);
         }
     }
@@ -139,13 +217,13 @@ impl NoodleBuffer {
     /// Release any held preview note without recording it into the noodle capture buffer.
     pub fn release_preview(&mut self, engine: Option<&EngineHandle>, node_id: NodeId, midi: f64) {
         let p = midi.round().clamp(0.0, 127.0) as u8;
-        if let Some((nid, slot, tone_raw, _, _)) = self.held.remove(&p) {
+        if let Some(info) = self.held.remove(&p) {
             if let Some(eng) = engine {
                 eng.send(EngineCmd::LiveGesture {
-                    node_id: nid,
+                    node_id: info.node_id,
                     kind: GestureKind::NoteOff {
-                        voice_slot: slot,
-                        tone_id: DefId(tone_raw),
+                        voice_slot: info.slot,
+                        tone_id: DefId(info.tone_raw),
                         release_velocity: 0.0,
                     },
                 });
@@ -163,14 +241,243 @@ impl NoodleBuffer {
         }
     }
 
-    /// Commit captured live notes into `sketch` aligned inside `sketch.span`, returning count added.
+    // ---- Replay Buffer Visualization & Manipulation ----
+
+    pub fn clear(&mut self) {
+        self.captured.clear();
+        self.wall_anchor = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.captured.is_empty() && self.held.is_empty()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.captured.iter().filter(|n| n.selected).count()
+    }
+
+    pub fn clear_selection(&mut self) {
+        for n in &mut self.captured {
+            n.selected = false;
+        }
+    }
+
+    pub fn toggle_select(&mut self, id: u64) {
+        if let Some(n) = self.captured.iter_mut().find(|n| n.id == id) {
+            n.selected = !n.selected;
+        }
+    }
+
+    pub fn select_only(&mut self, id: u64) {
+        for n in &mut self.captured {
+            n.selected = n.id == id;
+        }
+    }
+
+    pub fn select_in_tick_range(&mut self, t0: ScoreTick, t1: ScoreTick, additive: bool) -> usize {
+        let lo = t0.0.min(t1.0);
+        let hi = t0.0.max(t1.0).max(lo + 1);
+        let mut count = 0;
+        for n in &mut self.captured {
+            let end = n.start_tick.0 + n.dur_ticks.0;
+            let hit = n.start_tick.0 < hi && end > lo;
+            n.selected = if additive { n.selected || hit } else { hit };
+            if n.selected {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn delete_note(&mut self, id: u64) -> bool {
+        let before = self.captured.len();
+        self.captured.retain(|n| n.id != id);
+        if self.captured.is_empty() {
+            self.wall_anchor = None;
+        }
+        self.captured.len() != before
+    }
+
+    pub fn delete_selected(&mut self) -> usize {
+        let before = self.captured.len();
+        self.captured.retain(|n| !n.selected);
+        if self.captured.is_empty() {
+            self.wall_anchor = None;
+        }
+        before.saturating_sub(self.captured.len())
+    }
+
+    /// Keep ONLY selected notes in the replay buffer, discarding everything outside the selection.
+    pub fn trim_to_selected(&mut self) -> usize {
+        if self.selected_count() == 0 {
+            return 0;
+        }
+        let before = self.captured.len();
+        self.captured.retain(|n| n.selected);
+        before.saturating_sub(self.captured.len())
+    }
+
+    /// Drop the most recently captured note from the buffer.
+    pub fn drop_last(&mut self) -> bool {
+        let popped = self.captured.pop().is_some();
+        if self.captured.is_empty() {
+            self.wall_anchor = None;
+        }
+        popped
+    }
+
+    /// Snap captured notes (selected notes if any, otherwise all notes) to `grid_ticks`.
+    pub fn quantize(&mut self, grid_ticks: i64) -> usize {
+        let step = grid_ticks.max(CANONICAL_PPQ / 16);
+        let any_sel = self.selected_count() > 0;
+        let mut touched = 0;
+        for n in &mut self.captured {
+            if !any_sel || n.selected {
+                let snapped = ((n.start_tick.0 + step / 2) / step) * step;
+                n.start_tick = ScoreTick(snapped.max(0));
+                let dur = (((n.dur_ticks.0 + step / 2) / step) * step).max(step);
+                n.dur_ticks = ScoreTick(dur);
+                touched += 1;
+            }
+        }
+        touched
+    }
+
+    /// Transpose captured notes (selected notes if any, otherwise all notes) by `semitones`.
+    pub fn transpose(&mut self, semitones: i16) -> usize {
+        if semitones == 0 {
+            return 0;
+        }
+        let any_sel = self.selected_count() > 0;
+        let mut touched = 0;
+        for n in &mut self.captured {
+            if !any_sel || n.selected {
+                n.pitch_midi = (n.pitch_midi as i16 + semitones).clamp(0, 127) as u8;
+                touched += 1;
+            }
+        }
+        touched
+    }
+
+    /// Snapshot of currently held live notes for real-time visualization.
+    pub fn held_preview_notes(&self, now_tick: ScoreTick) -> Vec<CapturedNote> {
+        self.held
+            .iter()
+            .map(|(&pitch, info)| CapturedNote {
+                id: 0,
+                pitch_midi: pitch,
+                velocity: info.velocity,
+                start_tick: info.start_tick,
+                dur_ticks: ScoreTick((now_tick.0 - info.start_tick.0).max(CANONICAL_PPQ / 4)),
+                selected: false,
+            })
+            .collect()
+    }
+
+    /// Time span `(min_tick, max_tick)` covering all captured + held notes (min 2 beats).
+    pub fn visual_time_bounds(&self, now_tick: ScoreTick) -> (ScoreTick, ScoreTick) {
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for n in &self.captured {
+            lo = lo.min(n.start_tick.0);
+            hi = hi.max(n.start_tick.0 + n.dur_ticks.0);
+        }
+        for info in self.held.values() {
+            lo = lo.min(info.start_tick.0);
+            hi = hi.max(now_tick.0.max(info.start_tick.0 + CANONICAL_PPQ / 4));
+        }
+        if lo == i64::MAX {
+            (ScoreTick::ZERO, ScoreTick(CANONICAL_PPQ * 4))
+        } else {
+            let min_span = CANONICAL_PPQ * 2;
+            (ScoreTick(lo), ScoreTick(hi.max(lo + min_span)))
+        }
+    }
+
+    /// MIDI pitch bounds `(min_midi, max_midi)` padded by ±2 semitones (min 12 semitones).
+    pub fn visual_pitch_bounds(&self) -> (u8, u8) {
+        let mut lo = u8::MAX;
+        let mut hi = 0u8;
+        for n in &self.captured {
+            lo = lo.min(n.pitch_midi);
+            hi = hi.max(n.pitch_midi);
+        }
+        for &p in self.held.keys() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        if lo == u8::MAX {
+            (54, 72)
+        } else {
+            let mut p0 = lo.saturating_sub(2);
+            let mut p1 = (hi + 2).min(127);
+            if p1.saturating_sub(p0) < 12 {
+                let pad = (12 - p1.saturating_sub(p0)) / 2;
+                p0 = p0.saturating_sub(pad);
+                p1 = (p1 + pad + 1).min(127);
+            }
+            (p0, p1)
+        }
+    }
+
+    /// Build relative `(start_ticks_rel, dur_ticks, pitch_midi, velocity)` payload for
+    /// `EngineCmd::PlayNoodleReplay`. Uses selected notes when any are selected, otherwise all.
+    pub fn replay_payload(&self) -> Vec<(i64, i64, u8, f32)> {
+        let any_sel = self.selected_count() > 0;
+        let active: Vec<&CapturedNote> = self
+            .captured
+            .iter()
+            .filter(|n| !any_sel || n.selected)
+            .collect();
+        let Some(t0) = active.iter().map(|n| n.start_tick.0).min() else {
+            return Vec::new();
+        };
+        active
+            .into_iter()
+            .map(|n| {
+                (
+                    (n.start_tick.0 - t0).max(0),
+                    n.dur_ticks.0.max(CANONICAL_PPQ / 16),
+                    n.pitch_midi,
+                    n.velocity,
+                )
+            })
+            .collect()
+    }
+
+    /// Commit captured live notes (selected subset if any, otherwise entire buffer) into `sketch`
+    /// aligned inside `sketch.span`, returning count added.
     pub fn capture_into_sketch(&mut self, sketch: &mut SketchRoll) -> usize {
         if self.captured.is_empty() {
             return 0;
         }
-        let notes = std::mem::take(&mut self.captured);
+        let any_sel = self.selected_count() > 0;
+        let notes: Vec<CapturedNote> = if any_sel {
+            let mut kept = Vec::new();
+            let mut taking = Vec::new();
+            for n in self.captured.drain(..) {
+                if n.selected {
+                    taking.push(n);
+                } else {
+                    kept.push(n);
+                }
+            }
+            self.captured = kept;
+            taking
+        } else {
+            self.wall_anchor = None;
+            std::mem::take(&mut self.captured)
+        };
+        if self.captured.is_empty() {
+            self.wall_anchor = None;
+        }
+
         let span_len = (sketch.span.end.0 - sketch.span.start.0).max(CANONICAL_PPQ);
-        let first_t = notes.first().map_or(sketch.span.start.0, |n| n.start_tick.0);
+        let first_t = notes
+            .iter()
+            .map(|n| n.start_tick.0)
+            .min()
+            .unwrap_or(sketch.span.start.0);
         let in_span = notes
             .iter()
             .any(|n| n.start_tick >= sketch.span.start && n.start_tick < sketch.span.end);

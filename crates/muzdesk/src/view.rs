@@ -25,7 +25,8 @@ use crate::widgets::{
     status_label, styled_text, tab, toggle,
 };
 use muz_kb::ui::{StripBindings, StripOptions, view_strip};
-use rune::{Cursor, Cx, Drag, El, Phase, Tx, col, el, row, text};
+use muz_types::{CANONICAL_PPQ, ScoreTick};
+use rune::{Cursor, Cx, Drag, El, Phase, PointerEvent, Tx, col, el, row, text};
 use std::sync::atomic::Ordering;
 
 /// Top-level `rune` view for `mz desk`.
@@ -657,9 +658,16 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
 
 fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let pad = 8.0;
-    let action_w = if compact { 228.0 } else { 264.0 };
-    let strip_w = (w - pad * 2.0 - action_w - 10.0).max(260.0);
-    let key_h = (h - pad * 2.0 - 30.0).clamp(48.0, 74.0);
+    let inner_w = (w - pad * 2.0).max(260.0);
+    let inner_h = (h - pad * 2.0).max(110.0);
+    let replay_hdr_h = 24.0;
+    let replay_roll_h = if compact { 38.0 } else { 44.0 };
+    let replay_section_h = replay_hdr_h + 4.0 + replay_roll_h;
+    let kb_row_h = (inner_h - replay_section_h - 6.0).max(58.0);
+
+    let action_w = if compact { 210.0 } else { 236.0 };
+    let strip_w = (inner_w - action_w - 10.0).max(240.0);
+    let key_h = (kb_row_h - 24.0).clamp(40.0, 68.0);
     let mut opts = StripOptions::compact_dark(strip_w);
     opts.key_height = key_h;
     opts.show_note_names = true;
@@ -672,15 +680,52 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     );
 
     let captured_count = s.noodle.captured.len();
+    let selected_count = s.noodle.selected_count();
     let track_name = s.selected_track_name();
+    let score_muted = s.is_selected_track_score_muted();
+    let replaying = s.noodle_replay_progress.is_some();
+
+    // ---- Top Row: Replay Buffer Controls ----
+    let buf_summary = if captured_count == 0 {
+        "Replay buffer · empty".into()
+    } else if selected_count > 0 {
+        format!("Replay · {captured_count} notes ({selected_count} sel)")
+    } else {
+        format!("Replay · {captured_count} notes")
+    };
+
+    let replay_btn = if captured_count > 0 {
+        compact_toggle(
+            "kb-replay-play-btn",
+            if replaying { "■ Stop" } else { "▶ Replay" },
+            replaying,
+            "Audition captured replay notes through the selected track's live instrument & FX",
+        )
+        .on_press(|st: &mut DeskState| st.toggle_play_noodle_replay())
+    } else {
+        button_disabled(
+            "kb-replay-play-btn",
+            "▶ Replay",
+            "Play notes first to audition the replay buffer",
+        )
+        .h(22.0)
+    };
+
+    let send_label = if selected_count > 0 {
+        format!("Send {selected_count} to Sketch")
+    } else if captured_count > 0 {
+        format!("Send {captured_count} to Sketch")
+    } else {
+        "Send to Sketch".into()
+    };
 
     let send_btn = if captured_count > 0 {
         widgets::button_ok(
             "kb-capture-btn",
-            format!("Send {captured_count} to Sketch"),
-            "Insert played notes into Sketch and open Sketch",
+            send_label,
+            "Insert captured replay notes (or selected subset) into Sketch and open Sketch",
         )
-        .grow(1.0)
+        .h(22.0)
         .on_press(|st: &mut DeskState| {
             st.capture_noodle_into_sketch();
             st.open_sketch_on_selection();
@@ -691,14 +736,356 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             "Send to Sketch",
             "Play notes on Keys first before sending them to Sketch",
         )
-        .grow(1.0)
+        .h(22.0)
     };
 
+    let mut replay_controls = row()
+        .items_center()
+        .gap(4.0)
+        .child(replay_btn);
+
+    if captured_count > 0 {
+        replay_controls = replay_controls
+            .child(
+                compact_button(
+                    "kb-replay-quantize",
+                    "Quantize",
+                    format!(
+                        "Snap replay buffer notes (or selection) to {}",
+                        s.sketch.grid.label()
+                    ),
+                )
+                .px(6.0)
+                .on_press(|st: &mut DeskState| st.quantize_noodle_buffer()),
+            )
+            .child(
+                compact_button(
+                    "kb-replay-oct-dn",
+                    "−8va",
+                    "Transpose replay buffer down one octave",
+                )
+                .px(6.0)
+                .on_press(|st: &mut DeskState| st.transpose_noodle_buffer(-12)),
+            )
+            .child(
+                compact_button(
+                    "kb-replay-oct-up",
+                    "+8va",
+                    "Transpose replay buffer up one octave",
+                )
+                .px(6.0)
+                .on_press(|st: &mut DeskState| st.transpose_noodle_buffer(12)),
+            );
+
+        if selected_count > 0 {
+            replay_controls = replay_controls
+                .child(
+                    compact_button(
+                        "kb-replay-trim",
+                        "Trim",
+                        "Keep only the selected notes in the replay buffer",
+                    )
+                    .px(6.0)
+                    .on_press(|st: &mut DeskState| st.trim_noodle_to_selected()),
+                )
+                .child(
+                    compact_button(
+                        "kb-replay-del",
+                        "Del",
+                        "Delete selected notes from the replay buffer",
+                    )
+                    .px(6.0)
+                    .on_press(|st: &mut DeskState| st.delete_noodle_selected()),
+                );
+        } else {
+            replay_controls = replay_controls.child(
+                compact_button(
+                    "kb-replay-drop-last",
+                    "Undo last",
+                    "Remove the most recently played note from the replay buffer",
+                )
+                .px(6.0)
+                .on_press(|st: &mut DeskState| st.drop_last_noodle_note()),
+            );
+        }
+
+        replay_controls = replay_controls.child(
+            compact_button(
+                "kb-replay-clear",
+                "Clear",
+                "Clear all notes from the replay buffer",
+            )
+            .px(6.0)
+            .on_press(|st: &mut DeskState| st.clear_noodle_buffer()),
+        );
+    }
+
+    replay_controls = replay_controls.child(send_btn);
+
+    let replay_hdr = row()
+        .w(inner_w)
+        .h(replay_hdr_h)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .min_w(0.0)
+                .child(body_bold(buf_summary, theme::text()).truncate())
+                .child(
+                    compact_toggle(
+                        "kb-mute-score-btn",
+                        if score_muted {
+                            "Score muted"
+                        } else {
+                            "Mute score"
+                        },
+                        score_muted,
+                        format!(
+                            "Silence {track_name}'s written score while keeping its instrument & FX live so you can noodle over the band"
+                        ),
+                    )
+                    .px(7.0)
+                    .on_press(|st: &mut DeskState| st.toggle_selected_track_score_mute()),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(replay_controls)
+                .child(
+                    close_button("kb-close-btn", "Close Keys & Replay strip")
+                        .on_press(|st: &mut DeskState| st.toggle_keys()),
+                ),
+        );
+
+    // ---- Visual Replay Buffer Mini Piano Roll ----
+    let now_tick = s
+        .noodle
+        .effective_tick_readonly(s.playhead_tick(), s.playing, s.active_bpm());
+    let (t_lo, t_hi) = s.noodle.visual_time_bounds(now_tick);
+    let t_span = (t_hi.0 - t_lo.0).max(CANONICAL_PPQ) as f64;
+    let (p_lo, p_hi) = s.noodle.visual_pitch_bounds();
+    let p_span = (p_hi.saturating_sub(p_lo)).max(1) as f32;
+    let held_notes = s.noodle.held_preview_notes(now_tick);
+    let roll_w = inner_w;
+
+    let mut replay_roll = el()
+        .key("kb-replay-roll")
+        .size(roll_w, replay_roll_h)
+        .radius(5.0)
+        .fill(theme::well())
+        .border(1.0, theme::line())
+        .clip_rounded(5.0)
+        .cursor(Cursor::Crosshair)
+        .help("Drag across notes to select a phrase · click a note to select & audition · right-click a note to delete")
+        .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                if !tx.mods().shift {
+                    st.noodle.clear_selection();
+                }
+                st.noodle_replay_marquee = Some((d.x, d.x));
+            }
+            Phase::Move => {
+                if let Some((x0, _)) = st.noodle_replay_marquee {
+                    let x1 = d.x.clamp(0.0, roll_w);
+                    st.noodle_replay_marquee = Some((x0, x1));
+                    if (x1 - x0).abs() > 3.0 {
+                        let a = (x0.min(x1) / roll_w.max(1.0)) as f64;
+                        let b = (x0.max(x1) / roll_w.max(1.0)) as f64;
+                        let s0 = ScoreTick(t_lo.0 + (a * t_span).floor() as i64);
+                        let s1 = ScoreTick(t_lo.0 + (b * t_span).ceil() as i64);
+                        st.noodle.select_in_tick_range(s0, s1, tx.mods().shift);
+                    }
+                }
+            }
+            Phase::Up => {
+                if let Some((x0, _)) = st.noodle_replay_marquee.take()
+                    && !d.cancelled()
+                {
+                    let x1 = d.x.clamp(0.0, roll_w);
+                    if (x1 - x0).abs() > 3.0 {
+                        let a = (x0.min(x1) / roll_w.max(1.0)) as f64;
+                        let b = (x0.max(x1) / roll_w.max(1.0)) as f64;
+                        let s0 = ScoreTick(t_lo.0 + (a * t_span).floor() as i64);
+                        let s1 = ScoreTick(t_lo.0 + (b * t_span).ceil() as i64);
+                        let count = st.noodle.select_in_tick_range(s0, s1, tx.mods().shift);
+                        if count > 0 {
+                            st.set_status(format!("Selected {count} replay note(s)"));
+                        }
+                    }
+                }
+            }
+        });
+
+    if s.noodle.is_empty() {
+        replay_roll = replay_roll.child(
+            row()
+                .size(roll_w, replay_roll_h)
+                .px(10.0)
+                .items_center()
+                .justify_between()
+                .child(meta_text(
+                    "Play keys or type on your keyboard — notes appear here live to replay, quantize, trim, clear, or send to Sketch",
+                    theme::faint(),
+                ))
+                .child(meta_mono(format!("{:.0} BPM", s.active_bpm()), theme::faint())),
+        );
+    } else {
+        // Subtle beat grid lines inside replay roll
+        let beats_in_span = (t_span / CANONICAL_PPQ as f64).ceil() as usize;
+        let step_beats = if beats_in_span > 32 { 4 } else { 1 };
+        for b in (0..=beats_in_span).step_by(step_beats) {
+            let bx = (((b as f64 * CANONICAL_PPQ as f64) / t_span) as f32) * roll_w;
+            if bx > 1.0 && bx < roll_w - 1.0 {
+                replay_roll = replay_roll.child(
+                    el().size(1.0, replay_roll_h)
+                        .fill(if b % 4 == 0 {
+                            theme::line_strong()
+                        } else {
+                            theme::line()
+                        })
+                        .absolute(bx, 0.0),
+                );
+            }
+        }
+
+        // Pitch range labels on far left edge
+        replay_roll = replay_roll
+            .child(
+                meta_mono(muz_sketch::format_midi_name(p_hi as f64), theme::faint())
+                    .absolute(4.0, 2.0),
+            )
+            .child(
+                meta_mono(muz_sketch::format_midi_name(p_lo as f64), theme::faint())
+                    .absolute(4.0, (replay_roll_h - 14.0).max(2.0)),
+            );
+
+        let bar_h = (replay_roll_h / (p_span + 2.0)).clamp(5.0, 12.0);
+        let pad_y = 4.0;
+        let usable_h = (replay_roll_h - pad_y * 2.0 - bar_h).max(2.0);
+        let track_col = theme::track(s.selected_track);
+
+        // Captured notes
+        for cn in &s.noodle.captured {
+            let x0 = (((cn.start_tick.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+                .clamp(0.0, roll_w - 4.0);
+            let x1 = (((cn.start_tick.0 + cn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+                .clamp(x0 + 5.0, roll_w);
+            let norm_p = ((cn.pitch_midi.saturating_sub(p_lo)) as f32 / p_span).clamp(0.0, 1.0);
+            let y = pad_y + (1.0 - norm_p) * usable_h;
+            let nw = (x1 - x0).max(6.0);
+            let note_id = cn.id;
+            let midi = cn.pitch_midi as f64;
+            let vel = cn.velocity;
+            let name = muz_sketch::format_midi_name(midi);
+
+            let mut pill = el()
+                .key(format!("rb-note-{note_id}"))
+                .size(nw, bar_h)
+                .radius(2.0)
+                .fill(if cn.selected {
+                    theme::playhead()
+                } else {
+                    track_col
+                })
+                .opacity(0.72 + 0.28 * cn.velocity)
+                .border(
+                    1.0,
+                    if cn.selected {
+                        theme::text()
+                    } else {
+                        theme::shade(0.35)
+                    },
+                )
+                .cursor(Cursor::Default)
+                .help(format!(
+                    "{name} · click to select & audition · Shift+click multi-select · right-click to delete"
+                ))
+                .on_secondary_press_local(
+                    move |st: &mut DeskState, _e: PointerEvent, _tx: &mut Tx| {
+                        if st.noodle.delete_note(note_id) {
+                            st.set_status(format!("Removed {name} from replay buffer"));
+                        }
+                    },
+                )
+                .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        if tx.mods().shift {
+                            st.noodle.toggle_select(note_id);
+                        } else {
+                            st.noodle.select_only(note_id);
+                        }
+                        st.audition_sketch_pitch(midi, vel);
+                    }
+                    Phase::Up => {
+                        st.release_sketch_pitch(midi);
+                    }
+                    Phase::Move => {}
+                })
+                .absolute(x0, y);
+
+            if nw >= 28.0 && bar_h >= 10.0 {
+                pill = pill.child(meta_mono(muz_sketch::format_midi_name(midi), theme::well()).absolute(2.0, -1.0));
+            }
+            replay_roll = replay_roll.child(pill);
+        }
+
+        // Currently held live notes (glowing accent)
+        for (hi_idx, hn) in held_notes.iter().enumerate() {
+            let x0 = (((hn.start_tick.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+                .clamp(0.0, roll_w - 4.0);
+            let x1 = (((hn.start_tick.0 + hn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+                .clamp(x0 + 8.0, roll_w);
+            let norm_p = ((hn.pitch_midi.saturating_sub(p_lo)) as f32 / p_span).clamp(0.0, 1.0);
+            let y = pad_y + (1.0 - norm_p) * usable_h;
+            replay_roll = replay_roll.child(
+                el().key(format!("rb-held-{hi_idx}"))
+                    .size((x1 - x0).max(8.0), bar_h)
+                    .radius(2.0)
+                    .fill(theme::accent())
+                    .border(1.0, theme::text())
+                    .absolute(x0, y),
+            );
+        }
+
+        // Active drag range marquee on replay roll
+        if let Some((x0, x1)) = s.noodle_replay_marquee {
+            let rx = x0.min(x1);
+            let rw = (x1 - x0).abs();
+            if rw > 2.0 {
+                replay_roll = replay_roll.child(
+                    el().key("kb-replay-marquee")
+                        .size(rw, replay_roll_h)
+                        .fill(theme::accent_fill())
+                        .border(1.0, theme::accent())
+                        .opacity(0.55)
+                        .absolute(rx, 0.0),
+                );
+            }
+        }
+
+        // Live replay audition playhead
+        if let Some(prog) = s.noodle_replay_progress {
+            let px = (prog.clamp(0.0, 1.0) * (roll_w - 2.0)).max(0.0);
+            replay_roll = replay_roll.child(
+                el().key("kb-replay-playhead")
+                    .size(2.0, replay_roll_h)
+                    .fill(theme::playhead())
+                    .absolute(px, 0.0),
+            );
+        }
+    }
+
+    // ---- Bottom Row: Playable Keys Strip + Compact Control Card ----
     let actions = col()
         .key("kb-actions")
-        .size(action_w, h - pad * 2.0)
+        .size(action_w, kb_row_h)
         .justify_between()
-        .padding(8.0)
+        .padding(7.0)
         .radius(6.0)
         .fill(theme::bg())
         .border(1.0, theme::line())
@@ -714,10 +1101,6 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         .min_w(0.0)
                         .truncate()
                         .help_when_truncated(format!("Playing {track_name}'s instrument")),
-                )
-                .child(
-                    close_button("kb-close-btn", "Close Keys strip")
-                        .on_press(|st: &mut DeskState| st.toggle_keys()),
                 ),
         )
         .child(
@@ -777,30 +1160,37 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .w_full()
                 .gap(6.0)
                 .items_center()
-                .child(send_btn)
                 .child(
                     compact_button(
                         "kb-panic-btn",
                         "All notes off",
-                        "Stop all sounding audition notes immediately",
+                        "Stop all sounding audition & replay notes immediately",
                     )
-                    .h(26.0)
+                    .grow(1.0)
+                    .h(24.0)
                     .on_press(|st: &mut DeskState| st.panic_audition()),
                 ),
         );
 
-    row()
+    col()
         .key("kb-panel")
         .size(w, h)
         .padding(pad)
-        .gap(10.0)
-        .items_center()
+        .gap(5.0)
         .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
         .clip_rounded(8.0)
-        .child(view_strip(&s.keyboard, &opts, bindings))
-        .child(actions)
+        .child(replay_hdr)
+        .child(replay_roll)
+        .child(
+            row()
+                .size(inner_w, kb_row_h)
+                .gap(10.0)
+                .items_center()
+                .child(view_strip(&s.keyboard, &opts, bindings))
+                .child(actions),
+        )
 }
 
 // ============================================================================

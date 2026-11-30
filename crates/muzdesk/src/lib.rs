@@ -2021,4 +2021,127 @@ automate lead.gain in main [bars 1..3]: -6dB -> -1dB
         );
         let _ = shape;
     }
+
+    #[test]
+    fn sketch_box_select_marquee_and_replay_buffer_manipulation_work() {
+        let src = r#"
+piece sketch_marquee_noodle_test
+tempo 120bpm
+meter 4/4
+form main:2
+part lead in main : Poly {
+  score {
+    | C4:q E4:q G4:q C5:q | D4:q F4:q A4:q D5:q |
+  }
+}
+track lead = lead -> synth.studio() -> master
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("sketch_marquee_noodle_test.mz");
+        std::fs::write(&src_path, src).unwrap();
+        let mut st = DeskState::load_default_or_path(Some(&src_path), true);
+        st.dock = Some(state::Dock::Sketch);
+        st.sketch_load_full_piece();
+        assert_eq!(st.sketch.notes.len(), 8);
+
+        // 1. Box-select marquee selects ONLY the notes inside the dragged time + pitch box
+        let grid_w = 800.0_f32; // 8 beats => 100 px/beat
+        let row_h = 20.0_f32;
+        let rows = st.sketch.describe_chromatic_rows_fitted(st.sketch.span.start, 3, 14);
+        let row_midis: Vec<f64> = rows.iter().map(|r| r.midi_hint).collect();
+        let y_for_midi = |m: f64| -> f32 {
+            let ri = row_midis
+                .iter()
+                .position(|&rm| (rm - m).abs() < 0.5)
+                .expect("midi row");
+            ri as f32 * row_h + row_h * 0.5
+        };
+
+        // Drag box covering beats 0.0..2.5 and pitches C4 (60)..G4 (67) -> hits C4, E4, G4 (3 notes)
+        let x0 = 5.0_f32;
+        let x1 = 250.0_f32;
+        let y_hi = y_for_midi(67.0);
+        let y_lo = y_for_midi(60.0);
+        st.sketch_marquee_base.clear();
+        let sel_count = st.apply_sketch_marquee(x0, y_hi, x1, y_lo, grid_w, row_h, 0.0, &row_midis);
+        assert_eq!(sel_count, 3, "box-select should select C4, E4, G4");
+
+        // Shift+marquee preserves base selection and adds D5 (74) in bar 2
+        st.sketch_marquee_base = st.sketch.selected_ids();
+        let y_d5 = y_for_midi(74.0);
+        let add_count = st.apply_sketch_marquee(690.0, y_d5 - 4.0, 790.0, y_d5 + 4.0, grid_w, row_h, 0.0, &row_midis);
+        assert_eq!(add_count, 4, "Shift+marquee should preserve prior 3 notes + add D5");
+
+        // Dragging selected moves ALL 4 box-selected notes up by +2 semitones together!
+        let moved = st.sketch.drag_selected(0, 2, false);
+        assert_eq!(moved, 4);
+
+        // Escape clears Sketch selection before closing Sketch dock!
+        assert!(st.handle_escape_step());
+        assert_eq!(st.sketch.selected_count(), 0);
+        assert_eq!(st.dock, Some(state::Dock::Sketch));
+
+        // 2. Score-mute toggle tracks by name cleanly
+        assert!(!st.is_selected_track_score_muted());
+        st.toggle_selected_track_score_mute();
+        assert!(st.is_selected_track_score_muted());
+
+        // 3. Replay buffer capture, visualization bounds, selection, quantize, transpose, trim, subset-to-sketch, clear
+        let nid = st.selected_instrument_node().unwrap();
+        let q = CANONICAL_PPQ;
+        st.noodle.note_on(None, nid, 60, 100, ScoreTick(10_000));
+        st.noodle.note_off(None, nid, 60, ScoreTick(q + 12_000));
+        st.noodle.note_on(None, nid, 64, 110, ScoreTick(q + 5_000));
+        st.noodle.note_off(None, nid, 64, ScoreTick(2 * q));
+        st.noodle.note_on(None, nid, 67, 120, ScoreTick(2 * q));
+        st.noodle.note_off(None, nid, 67, ScoreTick(3 * q));
+        assert_eq!(st.noodle.captured.len(), 3);
+
+        let (p_lo, p_hi) = st.noodle.visual_pitch_bounds();
+        assert!(p_lo <= 58 && p_hi >= 69);
+
+        // Quantize to 1/4 beat (CANONICAL_PPQ / 4)
+        st.quantize_noodle_buffer();
+        assert_eq!(st.noodle.captured[0].start_tick.0 % (q / 4), 0);
+
+        // Select first 2 notes by tick range, transpose only selected +12 semitones
+        let rsel = st
+            .noodle
+            .select_in_tick_range(ScoreTick(0), ScoreTick(q + q / 2), false);
+        assert_eq!(rsel, 2);
+        st.transpose_noodle_buffer(12);
+        assert_eq!(st.noodle.captured[0].pitch_midi, 72);
+        assert_eq!(st.noodle.captured[1].pitch_midi, 76);
+        assert_eq!(st.noodle.captured[2].pitch_midi, 67, "unselected note must stay unchanged");
+
+        // Replay payload uses selected subset (2 notes)
+        assert_eq!(st.noodle.replay_payload().len(), 2);
+
+        // Send selected subset to Sketch -> commits 2 notes and keeps the 1 unselected note in buffer!
+        let before_sketch = st.sketch.notes.len();
+        st.capture_noodle_into_sketch();
+        assert_eq!(st.sketch.notes.len(), before_sketch + 2);
+        assert_eq!(st.noodle.captured.len(), 1);
+
+        // Clear empties buffer completely
+        st.clear_noodle_buffer();
+        assert!(st.noodle.is_empty());
+
+        // Render upgraded Keys + Replay Buffer + Sketch UI in Runtime and verify all controls present
+        st.keys_open = true;
+        st.viewport = (1280.0, 800.0);
+        let mut rt = Runtime::new(
+            st,
+            view::desk_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("kb-replay-roll").is_some());
+        assert!(rt.presented("kb-mute-score-btn").is_some());
+        assert!(rt.presented("sketch-mute-score-btn").is_some());
+        assert!(rt.presented("sketch-canvas").is_some());
+        assert!(rt.presented("lane-score-mute-0").is_some());
+    }
 }

@@ -52,6 +52,7 @@ mod tests {
             }],
             part_overrides: BTreeMap::new(),
             pickup_ticks: ScoreTick::ZERO,
+            tail_s: None,
         }
     }
 

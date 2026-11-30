@@ -834,6 +834,19 @@ impl GraphExecutor {
         }
     }
 
+    /// Reset a single kernel node by `NodeId` (e.g. when silencing a track's compiled score
+    /// mid-playback while keeping its instrument & FX live for noodling).
+    pub fn reset_node(&mut self, node_id: NodeId, sample_rate: u32) {
+        for slot in &mut self.slots {
+            if let Some(node) = slot.node.as_mut()
+                && node.kernel.node_id() == node_id
+            {
+                node.kernel.reset(sample_rate);
+                break;
+            }
+        }
+    }
+
     /// Render a single live block (up to 256 frames per chunk) directly into pre-allocated
     /// stereo output slices, applying real-time mute/solo/gain/pan overrides and computing
     /// per-strip and master peak levels with zero output `Vec` allocations.
@@ -988,6 +1001,7 @@ mod live_tests {
         let spine = FormSpine {
             key: None,
             pickup_ticks: ScoreTick(0),
+            tail_s: None,
             sections: vec![SectionSpine {
                 id: "s1".into(),
                 span: TickSpan {

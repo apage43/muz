@@ -484,7 +484,7 @@ impl DeskLayout {
         let center_w = (vw - drawer_w - right_w - pad * 2.0 - gap * h_gaps).max(360.0);
 
         let keys_h = if keys_open {
-            if compact { 104.0 } else { 116.0 }
+            if compact { 164.0 } else { 184.0 }
         } else {
             0.0
         };
@@ -1055,11 +1055,22 @@ pub struct DeskState {
     pub sketch_scroll_y: f32,
     /// When true, Sketch centers its vertical viewport on the loaded notes' median pitch.
     pub sketch_scroll_needs_center: bool,
+    /// Active box-select marquee rectangle `(x0, y0, x1, y1)` in Sketch canvas-local coordinates.
+    pub sketch_marquee: Option<(f32, f32, f32, f32)>,
+    /// Note IDs preserved across an additive (Shift+drag) Sketch marquee selection.
+    pub sketch_marquee_base: Vec<u64>,
 
     // Keys & Noodle
     pub keyboard: KeyboardState,
     pub qwerty_armed: bool,
     pub noodle: NoodleBuffer,
+    /// Tracks whose compiled score notes are silenced while keeping their instrument, FX,
+    /// sends, and live auditioning active (live play-through / noodling over the band).
+    pub score_muted_tracks: BTreeSet<String>,
+    /// Active drag-selection range `(x0, x1)` inside the Replay Buffer mini piano roll.
+    pub noodle_replay_marquee: Option<(f32, f32)>,
+    /// Live audition progress (`0.0..=1.0`) when replaying the captured noodle buffer.
+    pub noodle_replay_progress: Option<f32>,
 
     // Collaboration & Review
     pub notes: Vec<NoteRecord>,
@@ -1337,9 +1348,14 @@ impl DeskState {
             sketch_camera: ArrangementCamera::default(),
             sketch_scroll_y: 0.0,
             sketch_scroll_needs_center: true,
+            sketch_marquee: None,
+            sketch_marquee_base: Vec::new(),
             keyboard,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
+            score_muted_tracks: BTreeSet::new(),
+            noodle_replay_marquee: None,
+            noodle_replay_progress: None,
             notes: Vec::new(),
             requests: Vec::new(),
             answers: Vec::new(),
@@ -1896,6 +1912,7 @@ impl DeskState {
                 overrides: mix.overrides,
                 muted_edges: mix.muted_edges,
             });
+            self.sync_score_muted_nodes();
         }
 
         self.set_status(status);
@@ -1917,6 +1934,10 @@ impl DeskState {
     // ---- Transport & Navigation ----
 
     pub fn play(&mut self) {
+        if !self.looping && self.playhead_tick() >= self.total_ticks() {
+            self.telemetry.current_tick = 0;
+            self.telemetry.current_frame = 0;
+        }
         self.playing = true;
         self.telemetry.playing = 1;
         if self.follow_paused_by_scroll {
@@ -2867,6 +2888,51 @@ impl DeskState {
         self.sketch_geometry_for(l.sketch_grid_w)
     }
 
+    /// Apply a Sketch canvas-local marquee rectangle `(x0, y0) .. (x1, y1)` to `self.sketch`,
+    /// preserving `self.sketch_marquee_base` when Shift-box-selecting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_sketch_marquee(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        grid_w: f32,
+        row_h: f32,
+        scroll_y: f32,
+        row_midis: &[f64],
+    ) -> usize {
+        if row_midis.is_empty() || row_h <= 0.0 {
+            return self.sketch.selected_count();
+        }
+        let g = self.sketch_geometry_for(grid_w);
+        let rx0 = x0.min(x1);
+        let rx1 = x0.max(x1);
+        let ry0 = y0.min(y1);
+        let ry1 = y0.max(y1);
+
+        let b0 = g.x_to_beat(rx0);
+        let b1 = g.x_to_beat(rx1);
+        let t0 = ScoreTick(self.sketch.span.start.0 + (b0 * CANONICAL_PPQ as f64).floor() as i64);
+        let t1 = ScoreTick(
+            (self.sketch.span.start.0 + (b1 * CANONICAL_PPQ as f64).ceil() as i64).max(t0.0 + 1),
+        );
+
+        let max_ri = row_midis.len().saturating_sub(1) as isize;
+        let ri_top = (((ry0 + scroll_y) / row_h).floor() as isize).clamp(0, max_ri) as usize;
+        let ri_bot = (((ry1 + scroll_y) / row_h).floor() as isize).clamp(0, max_ri) as usize;
+        let m_a = row_midis[ri_top];
+        let m_b = row_midis[ri_bot];
+        let lo = m_a.min(m_b) - 0.5;
+        let hi = m_a.max(m_b) + 0.5;
+
+        self.sketch.select_in_span_with_base(
+            TickSpan { start: t0, end: t1 },
+            (lo, hi),
+            &self.sketch_marquee_base,
+        )
+    }
+
     pub fn auto_fit_sketch_camera(&mut self) {
         let grid_w = self.layout().sketch_grid_w.max(200.0);
         let total_beats = self.sketch_total_beats().max(1.0);
@@ -3008,6 +3074,7 @@ impl DeskState {
                 overrides: mix.overrides,
                 muted_edges: mix.muted_edges,
             });
+            self.sync_score_muted_nodes();
         }
     }
 
@@ -3977,13 +4044,171 @@ impl DeskState {
             })
     }
 
+    pub fn active_bpm(&self) -> f64 {
+        match self.active_section().map(|s| &s.tempo) {
+            Some(TempoCurve::ConstantBpm(bpm)) => *bpm,
+            Some(TempoCurve::LinearRamp { start_bpm, .. }) => *start_bpm,
+            Some(TempoCurve::PiecewisePoints(pts)) => pts.first().map_or(120.0, |p| p.1),
+            None => 120.0,
+        }
+        .clamp(20.0, 360.0)
+    }
+
+    pub fn is_track_score_muted(&self, track_idx: usize) -> bool {
+        self.topology
+            .tracks
+            .get(track_idx)
+            .is_some_and(|t| self.score_muted_tracks.contains(&t.track_id))
+    }
+
+    pub fn is_selected_track_score_muted(&self) -> bool {
+        self.is_track_score_muted(self.selected_track)
+    }
+
+    pub fn sync_score_muted_nodes(&self) {
+        if let Some(eng) = &self.engine {
+            let nodes: BTreeSet<NodeId> = self
+                .topology
+                .tracks
+                .iter()
+                .filter(|t| self.score_muted_tracks.contains(&t.track_id))
+                .filter_map(|t| t.instrument_node)
+                .collect();
+            eng.send(EngineCmd::SetScoreMutedNodes(nodes));
+        }
+    }
+
+    pub fn toggle_score_mute(&mut self, track_idx: usize) {
+        let Some(track_id) = self
+            .topology
+            .tracks
+            .get(track_idx)
+            .map(|t| t.track_id.clone())
+        else {
+            return;
+        };
+        let muted = if self.score_muted_tracks.contains(&track_id) {
+            self.score_muted_tracks.remove(&track_id);
+            false
+        } else {
+            self.score_muted_tracks.insert(track_id.clone());
+            true
+        };
+        self.sync_score_muted_nodes();
+        self.set_status(if muted {
+            format!("Muted {track_id}'s written score (instrument & FX live for noodling)")
+        } else {
+            format!("Restored {track_id}'s written score")
+        });
+    }
+
+    pub fn toggle_selected_track_score_mute(&mut self) {
+        self.toggle_score_mute(self.selected_track);
+    }
+
     pub fn handle_kb_event(&mut self, ev: KeyboardEvent) {
-        let tick = self.playhead_tick();
+        let bpm = self.active_bpm();
+        let tick = self
+            .noodle
+            .effective_tick(self.playhead_tick(), self.playing, bpm);
         if let Some(nid) = self.selected_instrument_node() {
             self.noodle
                 .handle_kb_event(self.engine.as_ref(), nid, ev, tick);
         }
         self.set_status(format!("Playing {}", self.selected_track_name()));
+    }
+
+    pub fn clear_noodle_buffer(&mut self) {
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::StopNoodleReplay);
+        }
+        self.noodle_replay_progress = None;
+        self.noodle_replay_marquee = None;
+        self.noodle.clear();
+        self.set_status("Replay buffer cleared");
+    }
+
+    pub fn toggle_play_noodle_replay(&mut self) {
+        if self.noodle_replay_progress.is_some() {
+            if let Some(eng) = &self.engine {
+                eng.send(EngineCmd::StopNoodleReplay);
+            }
+            self.noodle_replay_progress = None;
+            self.set_status("Stopped replay buffer audition");
+            return;
+        }
+        let payload = self.noodle.replay_payload();
+        if payload.is_empty() {
+            self.set_status("Replay buffer is empty");
+            return;
+        }
+        let Some(nid) = self.selected_instrument_node() else {
+            self.set_status("Selected track has no playable instrument");
+            return;
+        };
+        let count = payload.len();
+        let bpm = self.active_bpm();
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::PlayNoodleReplay {
+                node_id: nid,
+                notes: payload,
+                bpm,
+            });
+        }
+        self.noodle_replay_progress = Some(0.0);
+        self.set_status(format!(
+            "Auditioning {count} replay note(s) on {}",
+            self.selected_track_name()
+        ));
+    }
+
+    pub fn quantize_noodle_buffer(&mut self) {
+        let step = self.sketch.grid.ticks().0.max(CANONICAL_PPQ / 16);
+        let n = self.noodle.quantize(step);
+        if n > 0 {
+            self.set_status(format!(
+                "Quantized {n} replay note(s) to {}",
+                self.sketch.grid.label()
+            ));
+        }
+    }
+
+    pub fn transpose_noodle_buffer(&mut self, semitones: i16) {
+        let n = self.noodle.transpose(semitones);
+        if n > 0 {
+            let dir = if semitones > 0 {
+                format!("+{semitones}")
+            } else {
+                format!("{semitones}")
+            };
+            self.set_status(format!("Transposed {n} replay note(s) by {dir} st"));
+        }
+    }
+
+    pub fn trim_noodle_to_selected(&mut self) {
+        let dropped = self.noodle.trim_to_selected();
+        if dropped > 0 {
+            self.set_status(format!(
+                "Trimmed replay buffer (kept {}, dropped {dropped})",
+                self.noodle.captured.len()
+            ));
+        }
+    }
+
+    pub fn delete_noodle_selected(&mut self) {
+        let dropped = self.noodle.delete_selected();
+        if dropped > 0 {
+            self.set_status(format!("Deleted {dropped} replay note(s)"));
+        }
+    }
+
+    pub fn drop_last_noodle_note(&mut self) {
+        if self.noodle.drop_last() {
+            self.set_status(format!(
+                "Dropped last replay note ({} remaining)",
+                self.noodle.captured.len()
+            ));
+        }
     }
 
     pub fn audition_sketch_pitch(&mut self, midi: f64, velocity: f32) {
@@ -4442,6 +4667,15 @@ impl DeskState {
             self.set_status("Computer keyboard disarmed · all notes off");
             return true;
         }
+        if self.dock == Some(Dock::Sketch)
+            && (self.sketch_marquee.is_some() || self.sketch.selected_count() > 0)
+        {
+            self.sketch_marquee = None;
+            self.sketch_marquee_base.clear();
+            self.sketch.clear_selection();
+            self.set_status("Sketch selection cleared");
+            return true;
+        }
         if self.selection.bars.is_some() {
             self.clear_selection();
             self.set_status("Selection cleared");
@@ -4516,8 +4750,23 @@ impl DeskState {
         format!("{mins}:{rem:02}")
     }
 
+    pub fn ring_out_seconds(&self) -> f64 {
+        if !self.playing {
+            return 0.0;
+        }
+        let rate = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64;
+        let cur_secs = self.telemetry.current_frame as f64 / rate;
+        let end_secs = self.topology.spine.ticks_to_seconds(self.total_ticks()).0;
+        (cur_secs - end_secs).max(0.0)
+    }
+
     pub fn playhead_seconds(&self) -> Seconds {
-        self.topology.spine.ticks_to_seconds(self.playhead_tick())
+        let tail = self.ring_out_seconds();
+        if tail > 0.0 {
+            Seconds(self.topology.spine.ticks_to_seconds(self.total_ticks()).0 + tail)
+        } else {
+            self.topology.spine.ticks_to_seconds(self.playhead_tick())
+        }
     }
 
     pub fn tick_to_bar_number(&self, tick: ScoreTick) -> u32 {
@@ -4545,6 +4794,10 @@ impl DeskState {
     }
 
     pub fn playhead_bar_beat(&self) -> String {
+        let tail = self.ring_out_seconds();
+        if tail > 0.05 {
+            return format!("Tail +{tail:.1}s");
+        }
         let tick = self.playhead_tick();
         let mut bar_num: u32 = 1;
         for sec in &self.topology.spine.sections {
@@ -4808,6 +5061,11 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
             structural_change = true;
         }
         let seq = eng.telemetry_seq();
+        let replay_prog = eng.noodle_replay_progress();
+        if replay_prog != s.noodle_replay_progress {
+            s.noodle_replay_progress = replay_prog;
+            structural_change = true;
+        }
         if seq != s.last_telemetry_seq {
             s.last_telemetry_seq = seq;
             let snap = eng.telemetry();

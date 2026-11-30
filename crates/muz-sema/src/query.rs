@@ -327,6 +327,11 @@ fn evaluate_item(
             effects = eff;
             dim_type = Some(DimType::ScoreTick);
         }
+        Item::Tail(t) => {
+            let (_, eff) = ctx.check_expr(&t.duration);
+            effects = eff;
+            dim_type = Some(DimType::Seconds);
+        }
         Item::Part(p) => {
             effects = ctx.check_part_body(&p.body);
             if let Some(pe) = &p.pattern_expr {

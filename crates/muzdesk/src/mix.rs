@@ -565,6 +565,7 @@ mod tests {
             }],
             part_overrides: BTreeMap::new(),
             pickup_ticks: ScoreTick::ZERO,
+            tail_s: None,
         };
         let topo = SessionTopology {
             piece_name: "aux_solo_test".into(),

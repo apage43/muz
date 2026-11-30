@@ -84,18 +84,24 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let track_name = s.selected_track_name();
     let dirty = s.is_sketch_dirty();
     let (added, removed) = s.sketch_diff_counts();
+    let selected_notes = s.sketch.selected_count();
     let summary_text = if s.sketch_empty_reason.is_some() {
         "No note part".into()
-    } else if dirty {
+    } else if dirty || selected_notes > 0 {
         let mut parts = vec![format!("{} notes", s.sketch.notes.len())];
-        if added > 0 {
-            parts.push(format!("+{added} added"));
+        if selected_notes > 0 {
+            parts.push(format!("{selected_notes} selected"));
         }
-        if removed > 0 {
-            parts.push(format!("-{removed} removed"));
-        }
-        if added == 0 && removed == 0 {
-            parts.push("edited".into());
+        if dirty {
+            if added > 0 {
+                parts.push(format!("+{added} added"));
+            }
+            if removed > 0 {
+                parts.push(format!("-{removed} removed"));
+            }
+            if added == 0 && removed == 0 {
+                parts.push("edited".into());
+            }
         }
         parts.join(" · ")
     } else {
@@ -128,11 +134,28 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         st.sketch_track_picker_open = !st.sketch_track_picker_open;
     });
 
+    let score_muted = s.is_selected_track_score_muted();
+    let score_mute_btn = compact_toggle(
+        "sketch-mute-score-btn",
+        if score_muted {
+            "Score muted"
+        } else {
+            "Mute score"
+        },
+        score_muted,
+        format!(
+            "Silence {track_name}'s written score while keeping its instrument & FX live for noodling"
+        ),
+    )
+    .px(7.0)
+    .on_press(|st: &mut DeskState| st.toggle_selected_track_score_mute());
+
     let mut row1_left = row()
         .items_center()
         .gap(5.0)
         .child(heading_text("Sketch"))
         .child(track_picker_btn)
+        .child(score_mute_btn)
         .child(meta_text("Bars", theme::dim()))
         .child(
             row()
@@ -727,6 +750,62 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             })
             .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                 if !draw_mode {
+                    match d.phase {
+                        Phase::Down => {
+                            if !tx.mods().shift {
+                                st.sketch.clear_selection();
+                            }
+                            st.sketch_marquee_base = st.sketch.selected_ids();
+                            st.sketch_marquee = Some((d.x, d.y, d.x, d.y));
+                        }
+                        Phase::Move => {
+                            if let Some((x0, y0, _, _)) = st.sketch_marquee {
+                                let x1 = d.x.clamp(0.0, grid_w);
+                                let y1 = d.y.clamp(0.0, roll_h);
+                                st.sketch_marquee = Some((x0, y0, x1, y1));
+                                if (x1 - x0).abs() > 2.0 || (y1 - y0).abs() > 2.0 {
+                                    st.apply_sketch_marquee(
+                                        x0,
+                                        y0,
+                                        x1,
+                                        y1,
+                                        grid_w,
+                                        row_h,
+                                        scroll_y,
+                                        &row_midis_for_add,
+                                    );
+                                }
+                            }
+                        }
+                        Phase::Up => {
+                            if let Some((x0, y0, _, _)) = st.sketch_marquee.take() {
+                                if d.cancelled() {
+                                    st.sketch.select_ids(&st.sketch_marquee_base);
+                                } else {
+                                    let x1 = d.x.clamp(0.0, grid_w);
+                                    let y1 = d.y.clamp(0.0, roll_h);
+                                    if (x1 - x0).abs() > 2.0 || (y1 - y0).abs() > 2.0 {
+                                        let count = st.apply_sketch_marquee(
+                                            x0,
+                                            y0,
+                                            x1,
+                                            y1,
+                                            grid_w,
+                                            row_h,
+                                            scroll_y,
+                                            &row_midis_for_add,
+                                        );
+                                        if count > 0 {
+                                            st.set_status(format!(
+                                                "Selected {count} sketch note(s)"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            st.sketch_marquee_base.clear();
+                        }
+                    }
                     return;
                 }
                 let ri = (((d.y + scroll_y) / row_h).floor() as isize)
@@ -1060,7 +1139,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         Phase::Down => {
                             if tx.mods().shift {
                                 let _ = st.sketch.toggle_select(note_id);
-                            } else {
+                            } else if !st.sketch.is_selected(note_id) {
                                 let _ = st.sketch.select_only(note_id);
                             }
                             st.audition_sketch_pitch(midi, note_vel);
@@ -1074,6 +1153,11 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                                     .round() as i64;
                                 let dsteps = (-(d.dy / row_h).round()) as i16;
                                 st.sketch.drag_selected(dt, dsteps, !tx.mods().alt);
+                            } else if !d.cancelled()
+                                && !tx.mods().shift
+                                && st.sketch.selected_count() > 1
+                            {
+                                let _ = st.sketch.select_only(note_id);
                             }
                         }
                         Phase::Move => {}
@@ -1088,6 +1172,25 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             }
             note_el = note_el.child(resize_handle);
             canvas = canvas.child(note_el);
+        }
+
+        // Active box-select marquee rectangle
+        if let Some((x0, y0, x1, y1)) = s.sketch_marquee {
+            let rx = x0.min(x1);
+            let ry = y0.min(y1);
+            let rw = (x1 - x0).abs();
+            let rh = (y1 - y0).abs();
+            if rw > 2.0 || rh > 2.0 {
+                canvas = canvas.child(
+                    el().key("sketch-marquee")
+                        .size(rw.max(1.0), rh.max(1.0))
+                        .radius(2.0)
+                        .fill(theme::accent_fill())
+                        .border(1.0, theme::accent())
+                        .opacity(0.65)
+                        .absolute(rx, ry),
+                );
+            }
         }
 
         // Live 60fps playhead
