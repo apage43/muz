@@ -1,0 +1,165 @@
+//! X11 / Wayland editor embed bridge. The caller owns the display connection and
+//! the parent window; this module only drives the plugin side of the contract.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Native parent handle owned by the embedding application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentWindowHandle {
+    X11Window(u64),
+    WaylandSurface(usize),
+}
+
+impl ParentWindowHandle {
+    pub fn is_null(self) -> bool {
+        matches!(self, Self::X11Window(0) | Self::WaylandSurface(0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditorRect {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorMode {
+    /// The plugin view is a child of the parent handle.
+    Embedded,
+    /// The plugin owns a top-level window marked transient for the parent.
+    Floating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorError {
+    NullParent,
+    NoGui,
+    UnsupportedWindowApi,
+    CreateFailed,
+    AttachFailed,
+    ShowFailed,
+    NotResizable,
+    ResizeRejected,
+}
+
+impl std::fmt::Display for EditorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for EditorError {}
+
+/// Format-specific half of an editor. Calls happen on the plugin main thread in
+/// the order `supports`, `create`, `size`, `attach`, `show`, then any number of
+/// `resize` / `apply_resize_request`, and finally `destroy`.
+pub trait EditorView {
+    fn supports(&mut self, parent: ParentWindowHandle, mode: EditorMode) -> bool;
+    fn create(&mut self, parent: ParentWindowHandle, mode: EditorMode) -> Result<(), EditorError>;
+    fn size(&mut self) -> Option<EditorRect>;
+    fn attach(&mut self, parent: ParentWindowHandle, mode: EditorMode) -> Result<(), EditorError>;
+    fn show(&mut self) -> Result<(), EditorError>;
+    fn resize(&mut self, rect: EditorRect) -> Result<EditorRect, EditorError>;
+    fn take_resize_request(&mut self) -> Option<EditorRect> {
+        None
+    }
+    /// Acknowledges a size the plugin itself asked for.
+    fn apply_resize_request(&mut self, rect: EditorRect) -> Result<EditorRect, EditorError> {
+        self.resize(rect)
+    }
+    fn destroy(&mut self);
+}
+
+/// An open editor. Dropping the session destroys the plugin view exactly once.
+pub struct PluginEditorSession {
+    view: Box<dyn EditorView>,
+    parent: ParentWindowHandle,
+    mode: EditorMode,
+    rect: EditorRect,
+}
+
+impl PluginEditorSession {
+    pub fn open(
+        mut view: Box<dyn EditorView>,
+        parent: ParentWindowHandle,
+    ) -> Result<Self, EditorError> {
+        if parent.is_null() {
+            return Err(EditorError::NullParent);
+        }
+        let mode = [EditorMode::Embedded, EditorMode::Floating]
+            .into_iter()
+            .find(|&mode| view.supports(parent, mode))
+            .ok_or(EditorError::UnsupportedWindowApi)?;
+        view.create(parent, mode)?;
+        // From here on `Drop` guarantees `destroy` on every failure path.
+        let mut session = Self {
+            view,
+            parent,
+            mode,
+            rect: EditorRect::default(),
+        };
+        session.rect = session.view.size().unwrap_or_default();
+        session.view.attach(parent, mode)?;
+        session.view.show()?;
+        Ok(session)
+    }
+
+    pub fn parent(&self) -> ParentWindowHandle {
+        self.parent
+    }
+
+    pub fn mode(&self) -> EditorMode {
+        self.mode
+    }
+
+    pub fn rect(&self) -> EditorRect {
+        self.rect
+    }
+
+    /// Host-initiated resize; returns the size the plugin actually accepted.
+    pub fn resize(&mut self, rect: EditorRect) -> Result<EditorRect, EditorError> {
+        self.rect = self.view.resize(rect)?;
+        Ok(self.rect)
+    }
+
+    /// Applies a pending plugin-initiated resize. A returned rect is the new
+    /// size the embedding application should give the parent window.
+    pub fn pump(&mut self) -> Option<EditorRect> {
+        let requested = self.view.take_resize_request()?;
+        self.rect = self.view.apply_resize_request(requested).ok()?;
+        Some(self.rect)
+    }
+
+    pub fn close(self) {}
+}
+
+impl Drop for PluginEditorSession {
+    fn drop(&mut self) {
+        self.view.destroy();
+    }
+}
+
+/// Lock-free mailbox for a plugin-initiated resize (`0` means empty).
+#[derive(Default)]
+pub(crate) struct ResizeRequest(AtomicU64);
+
+impl ResizeRequest {
+    pub(crate) fn post(&self, rect: EditorRect) -> bool {
+        if rect.width == 0 || rect.height == 0 {
+            return false;
+        }
+        self.0.store(
+            (u64::from(rect.width) << 32) | u64::from(rect.height),
+            Ordering::Release,
+        );
+        true
+    }
+
+    pub(crate) fn take(&self) -> Option<EditorRect> {
+        let packed = self.0.swap(0, Ordering::AcqRel);
+        (packed != 0).then_some(EditorRect {
+            width: (packed >> 32) as u32,
+            height: packed as u32,
+        })
+    }
+}
