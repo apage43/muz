@@ -322,8 +322,17 @@ fn evaluate_item(
             patch = Some(compiled);
             dim_type = Some(DimType::Device);
         }
+        Item::Pickup(p) => {
+            let (_, eff) = ctx.check_expr(&p.duration);
+            effects = eff;
+            dim_type = Some(DimType::ScoreTick);
+        }
         Item::Part(p) => {
             effects = ctx.check_part_body(&p.body);
+            if let Some(pe) = &p.pattern_expr {
+                let (_, e) = ctx.check_expr(pe);
+                effects = effects.union(e);
+            }
         }
         Item::Override(ov) => {
             effects = ctx.check_part_body(&ov.body);
@@ -335,36 +344,62 @@ fn evaluate_item(
                 let (_, ei) = ctx.check_expr(ins);
                 effects = effects.union(ei);
             }
+            if let Some(p) = &tr.pan {
+                effects = effects.union(ctx.check_expr(p).1);
+            }
+            if let Some(s) = &tr.sends {
+                effects = effects.union(ctx.check_expr(s).1);
+            }
         }
         Item::Bus(b) => {
             for ins in &b.inserts {
                 let (_, ei) = ctx.check_expr(ins);
                 effects = effects.union(ei);
             }
-        }
-        Item::Automate(auto) => {
-            let (t_from, e1) = ctx.check_expr(&auto.from);
-            let (t_to, e2) = ctx.check_expr(&auto.to);
-            effects = e1.union(e2);
-            if !t_from.is_compatible_with(t_to) && !t_to.is_compatible_with(t_from) {
-                ctx.error(
-                    "E0201",
-                    auto.span,
-                    format!(
-                        "automation ramp endpoints have incompatible dimensions `{t_from}` and `{t_to}`"
-                    ),
-                );
+            if let Some(p) = &b.pan {
+                effects = effects.union(ctx.check_expr(p).1);
             }
-            dim_type = Some(t_from);
+            if let Some(s) = &b.sends {
+                effects = effects.union(ctx.check_expr(s).1);
+            }
         }
-        Item::Gate(g) => {
-            for rule in &g.rules {
-                for arg in &rule.args {
-                    let (_, eff) = ctx.check_expr(&arg.value);
-                    effects = effects.union(eff);
+        Item::Automate(auto) => match &auto.body {
+            AutomateBody::Ramp { from, to, .. } => {
+                let (t_from, e1) = ctx.check_expr(from);
+                let (t_to, e2) = ctx.check_expr(to);
+                effects = e1.union(e2);
+                if !t_from.is_compatible_with(t_to) && !t_to.is_compatible_with(t_from) {
+                    ctx.error(
+                        "E0201",
+                        auto.span,
+                        format!(
+                            "automation ramp endpoints have incompatible dimensions `{t_from}` and `{t_to}`"
+                        ),
+                    );
+                }
+                dim_type = Some(t_from);
+            }
+            AutomateBody::Curve(c) => {
+                let (tc, ec) = ctx.check_expr(c);
+                effects = ec;
+                dim_type = Some(tc);
+            }
+        },
+        Item::Check(c) => match &c.kind {
+            CheckKind::Rules { rules, .. } => {
+                for rule in rules {
+                    for arg in &rule.args {
+                        let (_, eff) = ctx.check_expr(&arg.value);
+                        effects = effects.union(eff);
+                    }
                 }
             }
-        }
+            CheckKind::Assert { expr, .. } => {
+                let (_, eff) = ctx.check_expr(expr);
+                effects = eff;
+                dim_type = Some(DimType::Bool);
+            }
+        },
         _ => {}
     }
 
@@ -516,6 +551,50 @@ impl<'a> ExprChecker<'a> {
                 let (_, eff) = self.check_expr(base);
                 (DimType::Any, eff)
             }
+            ExprKind::Index { base, index } => {
+                let (_, e1) = self.check_expr(base);
+                let (_, e2) = self.check_expr(index);
+                (DimType::Any, e1.union(e2))
+            }
+            ExprKind::Spread(inner) => self.check_expr(inner),
+            ExprKind::Record(entries) => {
+                let mut eff = EffectSet::PURE;
+                for entry in entries {
+                    match entry {
+                        RecordEntry::Field { value, .. } => eff = eff.union(self.check_expr(value).1),
+                        RecordEntry::Spread { expr, .. } => eff = eff.union(self.check_expr(expr).1),
+                    }
+                }
+                (DimType::Record, eff)
+            }
+            ExprKind::Lambda { params, body } => {
+                let saved = self.locals.clone();
+                let mut eff = EffectSet::PURE;
+                for p in params {
+                    let p_dim = p.ty.as_ref().map_or(DimType::Any, DimType::from_type_ref);
+                    if let Some(def) = &p.default {
+                        eff = eff.union(self.check_expr(def).1);
+                    }
+                    self.locals.insert(p.name.name.clone(), (p_dim, EffectSet::PURE));
+                }
+                eff = eff.union(self.check_expr(body).1);
+                self.locals = saved;
+                (DimType::Fn, eff)
+            }
+            ExprKind::Score(score) => {
+                let mut eff = EffectSet::PURE;
+                for seg in &score.segments {
+                    for bar in &seg.bars {
+                        for item in &bar.items {
+                            if let ScoreItem::Interpolation { expr, .. } = item {
+                                eff = eff.union(self.check_expr(expr).1);
+                            }
+                        }
+                    }
+                }
+                (DimType::Pattern, eff)
+            }
+            ExprKind::Drums(_) => (DimType::Pattern, EffectSet::PURE),
             ExprKind::Unary { expr: inner, .. } => self.check_expr(inner),
             ExprKind::PrefixCmp { rhs, .. } => {
                 let (ty, eff) = self.check_expr(rhs);
@@ -540,7 +619,7 @@ impl<'a> ExprChecker<'a> {
                             DimType::Any
                         }
                     },
-                    BinaryOp::Div => match check_div(l_ty, r_ty) {
+                    BinaryOp::Div | BinaryOp::Mod => match check_div(l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
                             self.error("E0201", expr.span, msg);
@@ -572,7 +651,9 @@ impl<'a> ExprChecker<'a> {
                     | BinaryOp::Lt
                     | BinaryOp::LtEq
                     | BinaryOp::Gt
-                    | BinaryOp::GtEq => DimType::Bool,
+                    | BinaryOp::GtEq
+                    | BinaryOp::And
+                    | BinaryOp::Or => DimType::Bool,
                 };
                 (ty, eff)
             }
@@ -585,7 +666,14 @@ impl<'a> ExprChecker<'a> {
                 ) {
                     eff.uses_seed = true;
                 }
-                if name == "sampler.sfz" || name == "sampler.dir" {
+                if matches!(
+                    name.as_str(),
+                    "sampler.sfz"
+                        | "sampler.dir"
+                        | "sampler.zones"
+                        | "audio_info"
+                        | "audio_onsets"
+                ) {
                     eff.uses_asset = true;
                 }
                 for a in args {
@@ -594,9 +682,12 @@ impl<'a> ExprChecker<'a> {
                 }
                 let ty = match name.as_str() {
                     "detune" => DimType::Scalar,
-                    "hp" | "lp" | "bp" | "comp" | "amp.crunch" | "sampler.sfz"
-                    | "sampler.dir" | "sampler.clean_strat" | "vocal.synth" | "synth.studio"
-                    | "synth.drums" | "strum" | "gate" | "vibrato" | "swing" | "humanize" => {
+                    "curve" => DimType::Curve,
+                    "note" | "rest" | "chord" | "seq" | "stack" => DimType::Pattern,
+                    "fx" | "rack" | "kit" | "plugin" => DimType::Device,
+                    other if crate::types::resolve_builtin_type_id(other).is_some()
+                        || matches!(other, "strum" | "gate" | "vibrato" | "swing" | "humanize") =>
+                    {
                         DimType::Device
                     }
                     _ => DimType::Any,

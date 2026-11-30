@@ -139,6 +139,71 @@ fn range_check(value: f64, min: f64, max: f64) -> ThresholdCheck {
     }
 }
 
+/// Checks that no two sounding notes in `target` overlap by more than `max_overlap_ticks`.
+///
+/// Uses `PartScore` gate-adjusted intervals when available (catching both simultaneous chords
+/// and overlapping sequential notes) and falls back to `PerformedTone::tick_span` otherwise.
+pub fn check_monophonic(
+    target: &str,
+    part: Option<&PartScore>,
+    tones: &[PerformedTone],
+    max_overlap_ticks: u64,
+) -> GateMetric {
+    let mut intervals: Vec<(i64, i64)> = Vec::new();
+    if let Some(p) = part {
+        for ev in &p.events {
+            let muz_score::ScoreEvent::Voicing {
+                at,
+                dur,
+                tones: ev_tones,
+                gate,
+                ..
+            } = ev;
+            let gated_dur = ((dur.0 as f64) * (*gate as f64)).round().max(1.0) as i64;
+            let start = at.0;
+            let end = start + gated_dur;
+            for _ in ev_tones {
+                intervals.push((start, end));
+            }
+        }
+    } else {
+        for t in tones {
+            let start = t.tick_span.start.0;
+            let end = t.tick_span.end.0.max(start);
+            intervals.push((start, end));
+        }
+    }
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+
+    let mut max_overlap: u64 = 0;
+    let mut active_end = i64::MIN;
+    for (start, end) in intervals {
+        if active_end > start {
+            let overlap = (active_end.min(end) - start).max(0) as u64;
+            if overlap > max_overlap {
+                max_overlap = overlap;
+            }
+        }
+        if end > active_end {
+            active_end = end;
+        }
+    }
+
+    let severity = if max_overlap > max_overlap_ticks {
+        GateSeverity::Fail
+    } else {
+        GateSeverity::Pass
+    };
+    metric(
+        "monophonic",
+        target,
+        None,
+        max_overlap as f64,
+        Some(max_overlap_ticks as f64),
+        severity,
+    )
+}
+
 /// Evaluate score and performance rules for the declared parts.
 ///
 /// Sample overruns require asset root and duration. Resolve those inputs before
@@ -164,6 +229,14 @@ pub fn evaluate_static_gates(
                 }
                 GateRule::PitchRange { min_midi, max_midi } => {
                     metrics.extend(check_pitch_range(&decl.target, tones, min_midi, max_midi));
+                }
+                GateRule::Monophonic { max_overlap_ticks } => {
+                    metrics.push(check_monophonic(
+                        &decl.target,
+                        parts.get(&decl.target),
+                        tones,
+                        max_overlap_ticks,
+                    ));
                 }
                 GateRule::SampleOverrun => metrics.push(metric(
                     "sample.overrun",

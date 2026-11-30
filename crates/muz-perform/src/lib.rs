@@ -94,6 +94,30 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
     Ok(tones_out)
 }
 
+/// Lowers a `PartScore` together with its [`muz_score::PartPerformanceData`] (running
+/// `with humanize/swing/groove/displace/rubato/flam/roll/dynamics/pedal/releases/vibrato/slur`
+/// and attaching MPE expressions, keyswitches, CCs, and pitch bends).
+pub fn lower_part_performed(
+    part: &PartScore,
+    perf: Option<&muz_score::PartPerformanceData>,
+    spine: &FormSpine,
+) -> Result<PerformedPart, &'static str> {
+    let mut tones = lower_part(part, spine)?;
+    let (tone_meta, extra_gestures) = if let Some(p) = perf {
+        let extra = apply_part_performance(&mut tones, p, spine);
+        (p.tone_meta.clone(), extra)
+    } else {
+        (std::collections::BTreeMap::new(), Vec::new())
+    };
+    let allocations = allocate_voices(&tones);
+    Ok(PerformedPart {
+        tones,
+        allocations,
+        tone_meta,
+        extra_gestures,
+    })
+}
+
 /// Allocates polyphonic voices respecting both `voicing_id` sibling exclusion
 /// (eliminating strummed poly-legato chirps) and explicit `TieFrom` edges
 /// (supporting chord-to-chord string slides).

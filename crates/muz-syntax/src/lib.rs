@@ -67,8 +67,8 @@ bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> 
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-gate vocal: prosody(max_phrase = 5.5s), range(G3..F5)
-gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+check vocal: prosody(max_phrase = 5.5s), range(G3..F5)
+check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
 "#;
 
     #[test]
@@ -189,5 +189,51 @@ part lead in verse : MonoLegato {
         )
         .unwrap();
         assert!(spliced.contains("@vel(92%)"));
+    }
+
+    #[test]
+    fn option_a_check_migration_and_programmable_expressions() {
+        let old = "gate vocal: prosody(max_phrase = 5.5s)\n";
+        let parsed_old = parse("old.mz", old);
+        assert_eq!(parsed_old.cst.text(), old);
+        assert!(
+            parsed_old
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0120" && d.message.contains("verification declarations use `check`, not `gate`")),
+            "expected E0120 migration diagnostic, got {:?}",
+            parsed_old.diagnostics
+        );
+
+        let modern = r#"use "std/mix.mz" as mix
+pickup 1beats
+meter 4/4, verse#1 [bar 3]: 7/8, bridge#1 @ 8beats: 5/8
+tempo curve([[0beats, 120bpm], [16beats, 132bpm]], "linear")
+
+let cfg = { cutoff: 1.2kHz, "q": 0.8, ...base }
+let xs = [1, 2, ...more]
+let first = xs[0]
+let sub = xs[1..3]
+let f = fn(x, y = 1) => x + y
+let g = |n| n.pitch + 12
+let pat = score { | c4:q@palm_mute@ks(24)@cc(64, 1.0)@bend(-2st) | }
+let kit_pat = drums { | kick: x . . . | }
+let prog_drums = drums({ kick: "x..." }, span = 4beats)
+
+part bass : Mono = pat.transpose(-12).gate(0.85)
+track trk = bass -> my_inst -> my_chain -> master @ -2dB, pan = -0.3, sends = { aux1: -9dB }
+automate trk.flt.cutoff = curve([[0beats, 400Hz], [16beats, 4kHz]], "smooth")
+
+check bass: monophonic(1/32beats), range(Eb1..Eb2)
+check disjoint(bass, pat)
+check span(bass) == 4beats, "bass span check"
+"#;
+        let parsed = parse("modern.mz", modern);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(parsed.cst.text(), modern);
     }
 }
