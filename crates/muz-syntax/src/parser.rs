@@ -1285,7 +1285,9 @@ impl<'a> Parser<'a> {
                 || self.remaining().starts_with("\r\n")
                 || (braced && self.remaining().starts_with('}'))
             {
-                if braced && (self.remaining().starts_with('\n') || self.remaining().starts_with("\r\n")) {
+                if (self.remaining().starts_with('\n') || self.remaining().starts_with("\r\n"))
+                    && self.peek_normal_kind() == Some(SyntaxKind::Pipe)
+                {
                     self.consume_trivia();
                     if self.eat_normal(SyntaxKind::Pipe).is_some() {
                         continue;
@@ -2907,7 +2909,9 @@ impl<'a> Parser<'a> {
                     },
                     span,
                 };
-            } else if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
+            } else if !self.peek_is_newline_before_token()
+                && self.peek_normal_kind() == Some(SyntaxKind::LParen)
+            {
                 let args = self.parse_call_args();
                 let span = ByteSpan {
                     start: expr.span.start,

@@ -282,10 +282,12 @@ fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
             let Some(&target_bus_node) = bus_nodes.get(&send.bus_id) else {
                 continue;
             };
+            let send_dev_path = format!("{}.send.{}", tr.track_id, send.bus_id);
             let already_present = topo
                 .edges
                 .iter()
-                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node);
+                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node)
+                || topo.devices.iter().any(|d| d.path == send_dev_path);
             if !already_present {
                 let effective_gain_db = if send.pre_fader {
                     send.gain_db
@@ -303,9 +305,10 @@ fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
     }
 
     for bus in &topo.buses {
+        let pan_node = bus.insert_nodes.last().copied().unwrap_or(bus.node_id);
         if bus.pan.is_finite()
             && bus.pan.abs() > 1e-6
-            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == bus.node_id)
+            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == pan_node)
             && dev.spec.type_id == "bus.stereo"
         {
             let clamped = bus.pan.clamp(-1.0, 1.0);
@@ -380,35 +383,6 @@ fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
         || dev.spec.category == DeviceCategory::ExternalPlugin
         || dev.spec.type_id.starts_with("plugin.")
         || dev.spec.type_id == "plugin"
-}
-
-fn resolve_relative_file(root_dir: &Path, raw: &str) -> String {
-    let p = Path::new(raw);
-    if p.is_relative() && !p.exists() {
-        let candidate = root_dir.join(p);
-        if candidate.exists() {
-            return candidate.to_string_lossy().into_owned();
-        }
-    }
-    raw.to_owned()
-}
-
-fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> DeviceInstanceSpec {
-    let mut cloned = dev.clone();
-    if let Some(asset) = &cloned.asset_path {
-        cloned.asset_path = Some(resolve_relative_file(root_dir, asset));
-    }
-    if let Some(bundle) = &cloned.plugin_bundle_id
-        && (bundle.contains('/') || bundle.ends_with(".clap") || bundle.ends_with(".vst3"))
-    {
-        cloned.plugin_bundle_id = Some(resolve_relative_file(root_dir, bundle));
-    }
-    if let Some(extra) = cloned.extra.as_mut()
-        && let Some(state_path) = &extra.plugin_state_path
-    {
-        extra.plugin_state_path = Some(resolve_relative_file(root_dir, state_path));
-    }
-    cloned
 }
 
 fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
@@ -518,8 +492,8 @@ fn instantiate_desk_kernels(
 
     let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
     for dev in &topo.devices {
-        if is_external_plugin_device(dev) {
-            let resolved_dev = resolve_device_paths(dev, &ws.root_dir);
+        let resolved_dev = muz_score::resolve_device_paths(dev, &ws.root_dir);
+        if is_external_plugin_device(&resolved_dev) {
             let is_inst =
                 instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0;
             let cfg = ActivationConfig {
@@ -612,7 +586,7 @@ fn instantiate_desk_kernels(
             }
         }
 
-        let mut k = instantiate_kernel(dev, sample_rate);
+        let mut k = instantiate_kernel(&resolved_dev, sample_rate);
         k.reset(sample_rate);
         kernels.insert(dev.node_id, k);
     }
@@ -765,6 +739,7 @@ pub enum EngineCmd {
 pub struct SharedTelemetry {
     snapshot: Mutex<ShmTelemetrySnapshot>,
     seq: AtomicU64,
+    loaded_generation: AtomicU64,
     active_playing: AtomicBool,
     live_auditioning: AtomicBool,
     audio_error: Mutex<Option<String>>,
@@ -776,6 +751,7 @@ impl SharedTelemetry {
         Self {
             snapshot: Mutex::new(initial),
             seq: AtomicU64::new(initial.sequence),
+            loaded_generation: AtomicU64::new(0),
             active_playing: AtomicBool::new(initial.playing != 0),
             live_auditioning: AtomicBool::new(false),
             audio_error: Mutex::new(None),
@@ -789,6 +765,18 @@ impl SharedTelemetry {
 
     pub fn sequence(&self) -> u64 {
         self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn loaded_generation(&self) -> u64 {
+        self.loaded_generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.loaded_generation() > 0
+    }
+
+    fn mark_loaded(&self) {
+        self.loaded_generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_active(&self) -> bool {
@@ -1039,6 +1027,24 @@ impl EngineHandle {
         self.inner.telemetry.sequence()
     }
 
+    pub fn loaded_generation(&self) -> u64 {
+        self.inner.telemetry.loaded_generation()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.inner.telemetry.is_ready()
+    }
+
+    /// Wait up to `timeout` for the background engine worker to finish compiling
+    /// and instantiating its initial graph/kernels (including SFZ & external plugins).
+    pub fn wait_until_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.is_ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.is_ready()
+    }
+
     pub fn is_active(&self) -> bool {
         self.inner.telemetry.is_active()
     }
@@ -1212,6 +1218,7 @@ impl EngineWorker {
         };
         worker.load_workspace(&ws, Some(initial_tick));
         worker.publish_snapshot(0);
+        worker.telemetry.mark_loaded();
         worker
     }
 
@@ -1480,6 +1487,7 @@ impl EngineWorker {
             EngineCmd::LoadWorkspace(ws) => {
                 self.load_workspace(&ws, None);
                 self.publish_snapshot(0);
+                self.telemetry.mark_loaded();
             }
             EngineCmd::LoadAbxClips {
                 clips,

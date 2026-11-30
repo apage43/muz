@@ -1011,3 +1011,57 @@ fn rack_recalculates_parallel_latency_when_sample_rate_changes() {
     assert!(y[0][80] > 1.5);
     continuation(&mut k, 160, &signal(160, 240), &[]);
 }
+
+#[test]
+fn limiter_prevents_intersample_crest_overshoot() {
+    let rate = 48_000u32;
+    let mut d = instance("fx.limiter");
+    // ceiling_db = -1.0 dB (~0.89125), release = 60ms, lookahead = 5ms, gain = 0dB
+    parameters(&mut d, &[(0, -1.0), (1, 60.), (2, 5.), (3, 0.)]);
+    let mut k = instantiate_kernel(&d, rate);
+    let n = 4096usize;
+    let mut l = vec![0.0_f32; n];
+    let mut r = vec![0.0_f32; n];
+    // Alternating +1.8, +1.8, -1.8, -1.8 crests (worst-case +3dB intersample peak pattern)
+    // plus a hot high-frequency sine burst.
+    for i in 600..1200 {
+        let s = if ((i / 2) % 2) == 0 { 1.8 } else { -1.8 };
+        l[i] = s;
+        r[i] = -s;
+    }
+    for i in 1600..3000 {
+        let s = 2.0 * (2.0 * std::f32::consts::PI * 9_700.0 * i as f32 / rate as f32).sin();
+        l[i] = s;
+        r[i] = s;
+    }
+    let y = render(&mut *k, 0, &[l, r], &[]);
+    let ceiling = 10.0_f32.powf(-1.0 / 20.0);
+    // Check both sample peak AND 4-point cubic intersample peak stay at or below ceiling!
+    let mut max_sample = 0.0_f32;
+    let mut max_isp = 0.0_f32;
+    for ch in &y {
+        for &s in ch {
+            max_sample = max_sample.max(s.abs());
+        }
+        for w in ch.windows(4) {
+            let (a, b, d, e) = (w[0], w[1], w[2], w[3]);
+            let c0 = b;
+            let c1 = 0.5 * (d - a);
+            let c2 = a - 2.5 * b + 2.0 * d - 0.5 * e;
+            let c3 = 0.5 * (e - a) + 1.5 * (b - d);
+            for u in [0.25_f32, 0.5_f32, 0.75_f32] {
+                let v = ((c3 * u + c2) * u + c1) * u + c0;
+                max_isp = max_isp.max(v.abs());
+            }
+        }
+    }
+    assert!(
+        max_sample <= ceiling + 1e-4,
+        "sample peak {max_sample} exceeded ceiling {ceiling}"
+    );
+    assert!(
+        max_isp <= ceiling * 1.02,
+        "intersample peak {max_isp} exceeded ceiling {ceiling} (overshoot {:.2} dB)",
+        20.0 * (max_isp / ceiling).log10()
+    );
+}

@@ -11,8 +11,9 @@ let right_hand_center = 72
 let default_split_pitch = 60
 
 // Generate register- and density-aware sustain pedal (CC64) lifts and catches on
-// every chord change in `harmony`. Lower bass notes and denser chords automatically
-// back off toward half-pedaling when `aware = true` to avoid low-end mud.
+// every chord change in `harmony`, returning a playable CC `Pattern` that can be
+// `stack`ed directly with note patterns. Lower bass notes and denser chords
+// automatically back off toward half-pedaling when `aware = true` to avoid low-end mud.
 fn pedal(harmony, depth = 0.65, cc_num = 64, catch_beats = 0.06beats, aware = true) {
   let raw = sort_by(notes(harmony), fn(n) => n.at)
   let groups = sort_by(group_by(raw, fn(n) => n.at), fn(g) => g[0].at)
@@ -31,23 +32,23 @@ fn pedal(harmony, depth = 0.65, cc_num = 64, catch_beats = 0.06beats, aware = tr
       { at: t0 + catch_beats, cc: cc_num, value: val }
     ]
   }))
-  concat(cc_events, [{ at: total, cc: cc_num, value: 0.0 }])
+  cc_pattern(concat(cc_events, [{ at: total, cc: cc_num, value: 0.0 }]), total)
 }
 
 // Explicit half-pedal CC64 curve (`depth` 0.35..0.55) for blurred impressionistic clarity.
 fn half_pedal(harmony, depth = 0.45, catch_beats = 0.05beats) = pedal(harmony, depth, 64, catch_beats, true)
 
-// Una corda (soft pedal, CC67) engagement over `[down, up]`.
-fn soft_pedal(down = 0beats, up = 4beats, depth = 0.7) = [
+// Una corda (soft pedal, CC67) engagement over `[down, up]` as a playable CC `Pattern`.
+fn soft_pedal(down = 0beats, up = 4beats, depth = 0.7) = cc_pattern([
   { at: down, cc: 67, value: clamp(depth, 0.0, 1.0) },
   { at: up, cc: 67, value: 0.0 }
-]
+], up)
 
-// Sostenuto pedal (CC66) engagement over `[down, up]`.
-fn sostenuto(down = 0beats, up = 4beats) = [
+// Sostenuto pedal (CC66) engagement over `[down, up]` as a playable CC `Pattern`.
+fn sostenuto(down = 0beats, up = 4beats) = cc_pattern([
   { at: down, cc: 66, value: 1.0 },
   { at: up, cc: 66, value: 0.0 }
-]
+], up)
 
 // Split a polyphonic piano pattern into `{ left, right }` hand patterns around
 // `split_pitch` (default C4 = 60), tagging each hand and balancing accompaniment velocity.

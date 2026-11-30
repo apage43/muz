@@ -382,6 +382,36 @@ pub struct CheckOptions<'a> {
     pub json: bool,
 }
 
+fn resolve_section_id<'a>(spine: &'a muz_types::FormSpine, query: &str) -> Result<&'a str> {
+    if let Some(exact) = spine.sections.iter().find(|s| s.id == query) {
+        return Ok(exact.id.as_str());
+    }
+    let matches: Vec<&str> = spine
+        .sections
+        .iter()
+        .filter(|s| s.id.split('#').next() == Some(query))
+        .map(|s| s.id.as_str())
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => {
+            let avail: Vec<&str> = spine.sections.iter().map(|s| s.id.as_str()).collect();
+            bail!(
+                "unknown section `{query}`; available sections: {}",
+                if avail.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    avail.join(", ")
+                }
+            )
+        }
+        many => bail!(
+            "section `{query}` is ambiguous; specify one of: {}",
+            many.join(", ")
+        ),
+    }
+}
+
 pub fn run_check(path: &Path) -> Result<String> {
     let (report, failed) = run_check_with_options(path, &CheckOptions::default())?;
     if failed {
@@ -436,6 +466,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             return Ok((err_lines.join("\n"), true));
         }
         let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
+        let total_checks = ws.topology.gates.len() + ws.check_assertions.len();
         let summary = format!(
             "ok: {} ({} file{}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {} checks)",
             ws.topology.piece_name,
@@ -446,7 +477,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             total_voicings,
             ws.patches.len(),
             ws.topology.tracks.len(),
-            ws.topology.gates.len(),
+            total_checks,
         );
         return Ok((summary, false));
     }
@@ -474,7 +505,12 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         false,
     )?;
 
-    let (start_frame, render_frames) = if let Some(sec_id) = opts.section {
+    let resolved_section: Option<&str> = match opts.section {
+        Some(raw) => Some(resolve_section_id(&topo.spine, raw)?),
+        None => None,
+    };
+
+    let (start_frame, render_frames) = if let Some(sec_id) = resolved_section {
         let plan = prepared
             .executor
             .graph()
@@ -541,7 +577,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     metrics.extend(evaluate_acoustic_gates(
         &topo.gates,
         "master",
-        opts.section,
+        resolved_section,
         &master_l,
         &master_r,
         DEFAULT_SAMPLE_RATE,
@@ -551,7 +587,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         metrics.extend(evaluate_acoustic_gates(
             &topo.gates,
             track_id,
-            opts.section,
+            resolved_section,
             sl,
             sr,
             DEFAULT_SAMPLE_RATE,
@@ -564,7 +600,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     let info_row = |gate_id: &str, value: f64| GateMetric {
         gate_id: gate_id.to_owned(),
         target: "master".to_owned(),
-        section: opts.section.map(str::to_owned),
+        section: resolved_section.map(str::to_owned),
         value,
         baseline_delta: None,
         threshold: None,
@@ -621,7 +657,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     table.push_str(&format!(
         "check report: {} (section: {})\n",
         topo.piece_name,
-        opts.section.unwrap_or("full")
+        resolved_section.unwrap_or("full")
     ));
     table.push_str("| Status | Target | Check | Value | Delta | Threshold |\n");
     table.push_str("| --- | --- | --- | --- | --- | --- |\n");
@@ -833,10 +869,12 @@ fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
             let Some(&target_bus_node) = bus_nodes.get(&send.bus_id) else {
                 continue;
             };
+            let send_dev_path = format!("{}.send.{}", tr.track_id, send.bus_id);
             let already_present = topo
                 .edges
                 .iter()
-                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node);
+                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node)
+                || topo.devices.iter().any(|d| d.path == send_dev_path);
             if !already_present {
                 let effective_gain_db = if send.pre_fader {
                     send.gain_db
@@ -853,11 +891,12 @@ fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
         }
     }
 
-    // Apply BusBinding::pan cleanly to each stereo bus kernel's ParamIdx(1) (`pan`).
+    // Apply BusBinding::pan cleanly to each stereo bus output fader's ParamIdx(1) (`pan`).
     for bus in &topo.buses {
+        let pan_node = bus.insert_nodes.last().copied().unwrap_or(bus.node_id);
         if bus.pan.is_finite()
             && bus.pan.abs() > 1e-6
-            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == bus.node_id)
+            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == pan_node)
             && dev.spec.type_id == "bus.stereo"
         {
             let clamped = bus.pan.clamp(-1.0, 1.0);
@@ -901,35 +940,6 @@ fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
         || dev.spec.category == DeviceCategory::ExternalPlugin
         || dev.spec.type_id.starts_with("plugin.")
         || dev.spec.type_id == "plugin"
-}
-
-fn resolve_relative_file(root_dir: &Path, raw: &str) -> String {
-    let p = Path::new(raw);
-    if p.is_relative() && !p.exists() {
-        let candidate = root_dir.join(p);
-        if candidate.exists() {
-            return candidate.to_string_lossy().into_owned();
-        }
-    }
-    raw.to_owned()
-}
-
-fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> DeviceInstanceSpec {
-    let mut cloned = dev.clone();
-    if let Some(asset) = &cloned.asset_path {
-        cloned.asset_path = Some(resolve_relative_file(root_dir, asset));
-    }
-    if let Some(bundle) = &cloned.plugin_bundle_id
-        && (bundle.contains('/') || bundle.ends_with(".clap") || bundle.ends_with(".vst3"))
-    {
-        cloned.plugin_bundle_id = Some(resolve_relative_file(root_dir, bundle));
-    }
-    if let Some(extra) = cloned.extra.as_mut()
-        && let Some(state_path) = &extra.plugin_state_path
-    {
-        extra.plugin_state_path = Some(resolve_relative_file(root_dir, state_path));
-    }
-    cloned
 }
 
 fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
@@ -1030,8 +1040,8 @@ fn prepare_graph(
     let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
 
     for dev in &topo.devices {
-        if is_external_plugin_device(dev) {
-            let resolved_dev = resolve_device_paths(dev, &ws.root_dir);
+        let resolved_dev = muz_score::resolve_device_paths(dev, &ws.root_dir);
+        if is_external_plugin_device(&resolved_dev) {
             let is_inst =
                 instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0;
             let cfg = ActivationConfig {
@@ -1121,7 +1131,7 @@ fn prepare_graph(
             }
         }
 
-        let mut k = instantiate_kernel(dev, sample_rate);
+        let mut k = instantiate_kernel(&resolved_dev, sample_rate);
         k.reset(sample_rate);
         kernels.insert(dev.node_id, k);
     }
@@ -1177,7 +1187,8 @@ pub fn run_render(
         fresh,
     )?;
 
-    let (start_frame, render_frames) = if let Some(sec_id) = section {
+    let (start_frame, render_frames) = if let Some(raw_sec) = section {
+        let sec_id = resolve_section_id(&topo.spine, raw_sec)?;
         let plan = prepared
             .executor
             .graph()
@@ -2410,5 +2421,109 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
         assert_eq!(metrics[0].gate_id, "monophonic");
         assert_eq!(metrics[0].severity, GateSeverity::Fail);
         assert!((metrics[0].value - 480_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn sampler_zones_relative_wav_renders_audible_from_external_tempdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets_dir = tmp.path().join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let wav_path = assets_dir.join("tone_slice.wav");
+
+        // Synthesize a 0.5s 440Hz stereo sine wave inside the isolated project's `assets/` dir
+        let n = (DEFAULT_SAMPLE_RATE / 2) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                (2.0 * std::f32::consts::PI * 440.0 * i as f32 / DEFAULT_SAMPLE_RATE as f32).sin()
+                    * 0.6
+            })
+            .collect();
+        write_wav_stereo(&wav_path, DEFAULT_SAMPLE_RATE, &samples, &samples).unwrap();
+
+        let piece_path = tmp.path().join("slice_piece.mz");
+        std::fs::write(
+            &piece_path,
+            r#"
+piece slice_render_test
+use "std/mix.mz" as mix
+
+tempo 120bpm
+meter 4/4
+form main_drop:1
+
+let slicer = sampler.zones([
+  { path: "assets/tone_slice.wav", root: C4, lo: C3, hi: C5, gain_db: 0dB }
+])
+
+part brk = score { | C4:h C4:h | }
+track brk = brk -> slicer -> mix.gain(0dB) -> master @ 0dB
+"#,
+        )
+        .unwrap();
+
+        // Check compiles cleanly from a different CWD (repo root vs TempDir)
+        let check_msg = run_check(&piece_path).expect("external TempDir piece must pass check");
+        assert!(check_msg.starts_with("ok: slice_render_test"));
+
+        // Render using unambiguous `--section main_drop` (without `#1` suffix!)
+        let out_wav = tmp.path().join("out.wav");
+        let render_msg = run_render(
+            &piece_path,
+            Some(&out_wav),
+            Some("main_drop"),
+            false,
+            false,
+        )
+        .expect("sampler.zones project-relative WAV must render cleanly");
+        assert!(render_msg.contains("rendered"));
+
+        let mut reader = hound::WavReader::open(&out_wav).unwrap();
+        let peak = reader
+            .samples::<f32>()
+            .flatten()
+            .fold(0.0_f32, |acc, s| acc.max(s.abs()));
+        assert!(
+            peak > 0.05,
+            "expected non-silent audio from project-relative sampler.zones WAV, got peak={peak}"
+        );
+    }
+
+    #[test]
+    fn resolve_section_id_handles_unambiguous_explicit_and_ambiguous_names() {
+        use muz_types::{CANONICAL_PPQ, FormSpine, Meter, SectionSpine, TempoCurve, TickSpan};
+
+        let make_sec = |id: &str, idx: i64| SectionSpine {
+            id: id.to_owned(),
+            span: TickSpan {
+                start: ScoreTick(idx * 4 * CANONICAL_PPQ),
+                end: ScoreTick((idx + 1) * 4 * CANONICAL_PPQ),
+            },
+            meter: Meter { beats: 4, unit: 4 },
+            tempo: TempoCurve::ConstantBpm(120.0),
+            harmony: Vec::new(),
+            meter_changes: Vec::new(),
+        };
+        let spine = FormSpine {
+            key: None,
+            sections: vec![
+                make_sec("intro#1", 0),
+                make_sec("chorus#1", 1),
+                make_sec("bridge#1", 2),
+                make_sec("chorus#2", 3),
+            ],
+            pickup_ticks: ScoreTick::ZERO,
+            part_overrides: BTreeMap::new(),
+        };
+
+        assert_eq!(resolve_section_id(&spine, "intro").unwrap(), "intro#1");
+        assert_eq!(resolve_section_id(&spine, "bridge").unwrap(), "bridge#1");
+        assert_eq!(resolve_section_id(&spine, "chorus#2").unwrap(), "chorus#2");
+
+        let ambig = resolve_section_id(&spine, "chorus").unwrap_err().to_string();
+        assert!(ambig.contains("ambiguous"), "got: {ambig}");
+        assert!(ambig.contains("chorus#1") && ambig.contains("chorus#2"), "got: {ambig}");
+
+        let missing = resolve_section_id(&spine, "outro").unwrap_err().to_string();
+        assert!(missing.contains("unknown section"), "got: {missing}");
     }
 }

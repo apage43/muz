@@ -1322,6 +1322,7 @@ impl Evaluator {
                         .into_iter()
                         .next()
                         .ok_or_else(|| "`map_notes` requires a function argument".to_owned())?;
+                    let orig_span = p.span_ticks;
                     let mut mapped = Vec::with_capacity(p.notes.len());
                     for n in &p.notes {
                         let res = self.invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?;
@@ -1332,6 +1333,7 @@ impl Evaluator {
                         }
                     }
                     p.notes = mapped;
+                    p.span_ticks = orig_span;
                     p.recompute_span();
                     Ok(Value::Pattern(p))
                 }
@@ -1340,6 +1342,7 @@ impl Evaluator {
                         .into_iter()
                         .next()
                         .ok_or_else(|| "`flat_map_notes` requires a function argument".to_owned())?;
+                    let orig_span = p.span_ticks;
                     let mut out = Vec::new();
                     for n in &p.notes {
                         let res = self.invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?;
@@ -1357,6 +1360,7 @@ impl Evaluator {
                         }
                     }
                     p.notes = out;
+                    p.span_ticks = orig_span;
                     p.recompute_span();
                     Ok(Value::Pattern(p))
                 }
@@ -1365,6 +1369,7 @@ impl Evaluator {
                         .into_iter()
                         .next()
                         .ok_or_else(|| "`filter_notes` requires a predicate function".to_owned())?;
+                    let orig_span = p.span_ticks;
                     let mut out = Vec::new();
                     for n in &p.notes {
                         let keep = self
@@ -1375,6 +1380,8 @@ impl Evaluator {
                         }
                     }
                     p.notes = out;
+                    p.span_ticks = orig_span;
+                    p.recompute_span();
                     Ok(Value::Pattern(p))
                 }
                 "with" => {
@@ -1467,9 +1474,24 @@ impl Evaluator {
                 other => Err(format!("unknown String method `{other}`")),
             },
             Value::Device(mut d) => match method {
+                "id" => {
+                    if let Some(s) = pos
+                        .first()
+                        .or_else(|| named.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        d.short_name = s.to_owned();
+                    }
+                    Ok(Value::Device(d))
+                }
                 "with" => {
                     for (k, v) in named {
-                        if k == "voice_mode" {
+                        if k == "id" {
+                            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                                d.short_name = s.to_owned();
+                            }
+                        } else if k == "voice_mode" {
                             d.voice_mode = parse_voice_mode(&v);
                         } else if let Some(pidx) = resolve_param_idx(&d.spec, &k) {
                             let pid = d
@@ -1846,27 +1868,49 @@ impl Evaluator {
         }
 
         // 2. Math & musical builtins
+        let val_dim = |v: Option<&Value>| match v {
+            Some(Value::Num { dim, .. }) => *dim,
+            _ => DimHint::None,
+        };
+        let merge_dim = |a: DimHint, b: DimHint| if a != DimHint::None { a } else { b };
         match name {
             "min" => {
                 let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let b = pos.get(1).and_then(Value::as_f64).unwrap_or(a);
-                return Ok(Value::num(a.min(b)));
+                let dim = merge_dim(val_dim(pos.first()), val_dim(pos.get(1)));
+                return Ok(Value::Num {
+                    value: a.min(b),
+                    dim,
+                });
             }
             "max" => {
                 let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let b = pos.get(1).and_then(Value::as_f64).unwrap_or(a);
-                return Ok(Value::num(a.max(b)));
+                let dim = merge_dim(val_dim(pos.first()), val_dim(pos.get(1)));
+                return Ok(Value::Num {
+                    value: a.max(b),
+                    dim,
+                });
             }
             "abs" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).abs(),
-                ));
+                let dim = val_dim(pos.first());
+                return Ok(Value::Num {
+                    value: pos.first().and_then(Value::as_f64).unwrap_or(0.0).abs(),
+                    dim,
+                });
             }
             "clamp" => {
                 let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let lo = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0);
                 let hi = pos.get(2).and_then(Value::as_f64).unwrap_or(1.0);
-                return Ok(Value::num(x.clamp(lo, hi)));
+                let dim = merge_dim(
+                    val_dim(pos.first()),
+                    merge_dim(val_dim(pos.get(1)), val_dim(pos.get(2))),
+                );
+                return Ok(Value::Num {
+                    value: x.clamp(lo, hi),
+                    dim,
+                });
             }
             "sin" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).sin())),
             "cos" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).cos())),
@@ -2444,7 +2488,12 @@ impl Evaluator {
                                 'x' => (base_midi, 0.80_f32),
                                 'X' => (base_midi, 0.96_f32),
                                 'o' | 'O' => (
-                                    if lane_name.contains("hat") { 46.0 } else { base_midi },
+                                    if !voices.contains_key(lane_name) && lane_name.contains("hat")
+                                    {
+                                        46.0
+                                    } else {
+                                        base_midi
+                                    },
                                     0.78_f32,
                                 ),
                                 'g' | 'G' => (base_midi, 0.35_f32),
@@ -2506,6 +2555,47 @@ impl Evaluator {
                         cc,
                         value,
                     }],
+                    modifiers: Vec::new(),
+                }));
+            }
+            "cc_pattern" => {
+                let mut gestures = Vec::new();
+                if let Some(Value::List(xs)) = pos.first().or_else(|| named.get("events")) {
+                    for item in xs {
+                        match item {
+                            Value::Record(r) => {
+                                let at = r.get("at").and_then(Value::as_ticks).unwrap_or(0);
+                                let cc = r
+                                    .get("cc")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(64.0)
+                                    .clamp(0.0, 127.0) as u8;
+                                let value = r
+                                    .get("value")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0) as f32;
+                                gestures.push(ScoreGesture::ControlChange {
+                                    at: ScoreTick(at),
+                                    cc,
+                                    value,
+                                });
+                            }
+                            Value::Pattern(p) => {
+                                gestures.extend(p.gestures.iter().cloned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let span_ticks = pos
+                    .get(1)
+                    .or_else(|| named.get("span"))
+                    .and_then(Value::as_ticks)
+                    .unwrap_or(0);
+                return Ok(Value::Pattern(PatternVal {
+                    notes: Vec::new(),
+                    span_ticks,
+                    gestures,
                     modifiers: Vec::new(),
                 }));
             }
@@ -3034,6 +3124,7 @@ impl Evaluator {
         let mut asset_path = None;
         let mut extra: Option<Box<DeviceExtraSpec>> = None;
         let mut sidechain = None;
+        let mut custom_id: Option<String> = None;
 
         let mut param_pos = 0usize;
         for v in pos {
@@ -3057,6 +3148,7 @@ impl Evaluator {
                             &mut asset_path,
                             &mut extra,
                             &mut sidechain,
+                            &mut custom_id,
                         );
                     }
                 }
@@ -3092,18 +3184,18 @@ impl Evaluator {
                 &mut asset_path,
                 &mut extra,
                 &mut sidechain,
+                &mut custom_id,
             );
         }
 
-        let short_name = type_id
-            .strip_prefix("fx.")
-            .or_else(|| type_id.strip_prefix("synth."))
-            .or_else(|| type_id.strip_prefix("sampler."))
-            .unwrap_or(type_id)
-            .split('_')
-            .next()
-            .unwrap_or(type_id)
-            .to_owned();
+        let short_name = custom_id.unwrap_or_else(|| {
+            type_id
+                .strip_prefix("fx.")
+                .or_else(|| type_id.strip_prefix("synth."))
+                .or_else(|| type_id.strip_prefix("sampler."))
+                .unwrap_or(type_id)
+                .to_owned()
+        });
 
         DeviceVal {
             short_name,
@@ -3129,8 +3221,14 @@ impl Evaluator {
         asset_path: &mut Option<String>,
         extra: &mut Option<Box<DeviceExtraSpec>>,
         sidechain: &mut Option<(String, f32)>,
+        custom_id: &mut Option<String>,
     ) {
         match k {
+            "id" => {
+                if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                    *custom_id = Some(s.to_owned());
+                }
+            }
             "voice_mode" => {
                 *voice_mode = parse_voice_mode(v);
             }
@@ -3503,9 +3601,26 @@ impl Evaluator {
                 _ => {}
             }
         }
+        let has_positional_bundle = bundle_id.is_some();
         let id = bundle_id
             .or_else(|| merged.get("id").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| "plugin".to_owned());
+        let short_name = if has_positional_bundle {
+            merged
+                .get("id")
+                .or_else(|| merged.get("alias"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.clone())
+        } else {
+            merged
+                .get("alias")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.clone())
+        };
 
         let mut extra = DeviceExtraSpec::default();
         if let Some(s) = merged.get("state").and_then(Value::as_str) {
@@ -3543,7 +3658,7 @@ impl Evaluator {
             supports_exact_checkpoint: false,
         };
         DeviceVal {
-            short_name: id.clone(),
+            short_name,
             spec,
             param_values: Vec::new(),
             voice_mode,

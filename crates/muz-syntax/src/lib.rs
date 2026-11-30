@@ -236,4 +236,54 @@ check span(bass) == 4beats, "bass span check"
         );
         assert_eq!(parsed.cst.text(), modern);
     }
+
+    #[test]
+    fn newline_before_lparen_does_not_parse_as_call_suffix() {
+        let src = r#"
+fn hash_noise(n) {
+  let x = sin(n) * 43758.5453
+  (x - floor(x)) * 2.0 - 1.0
+}
+"#;
+        let parsed = parse("newline_call.mz", src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(parsed.cst.text(), src);
+        let Item::Fn(f) = &parsed.file.items[0] else {
+            panic!("expected fn item");
+        };
+        assert_eq!(f.body.len(), 1, "let statement must not swallow next line");
+        assert!(
+            f.tail.is_some(),
+            "parenthesized expression on next line must parse as block tail"
+        );
+    }
+
+    #[test]
+    fn multiline_harmony_bars_parse_cleanly() {
+        let src = r#"
+harmony verse =
+  | Em7 | Cmaj7 |
+  // second system
+  | G   | D/F#  | * 2
+
+part lead = score { | E4:q | }
+"#;
+        let parsed = parse("multiline_harmony.mz", src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(parsed.cst.text(), src);
+        let Item::Harmony(h) = &parsed.file.items[0] else {
+            panic!("expected harmony item");
+        };
+        assert_eq!(h.bars.len(), 4);
+        assert_eq!(h.repeat, 2);
+        assert!(matches!(parsed.file.items.get(1), Some(Item::Part(_))));
+    }
 }

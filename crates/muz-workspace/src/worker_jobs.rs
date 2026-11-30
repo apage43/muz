@@ -168,7 +168,8 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
     }
     let mut kernels = BTreeMap::new();
     for device in &topo.devices {
-        let mut kernel = instantiate_kernel(device, RATE);
+        let resolved = muz_score::resolve_device_paths(device, &ws.root_dir);
+        let mut kernel = instantiate_kernel(&resolved, RATE);
         kernel.reset(RATE);
         kernels.insert(device.node_id, kernel);
     }

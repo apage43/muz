@@ -267,7 +267,7 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
     let automation = &ws.topology.automations[0];
     let amp = elements
         .iter()
-        .position(|(n, a)| n == "ClapPlugin" && a["name"] == "lead_trk.amp")
+        .position(|(n, a)| n == "ClapPlugin" && a["name"] == "lead_trk.amp_crunch")
         .unwrap();
     let wanted = automation.param.0.to_string();
     let target = &elements[amp..]

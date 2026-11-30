@@ -64,10 +64,13 @@ struct Limiter {
     count: u32,
     time: u64,
     gain: f32,
+    prev0: [f32; 2],
+    prev1: [f32; 2],
+    prev2: [f32; 2],
     delay: u32,
     initial_ms: f32,
 }
-payload!(Limiter, line, queue, head, count, time, gain);
+payload!(Limiter, line, queue, head, count, time, gain, prev0, prev1, prev2);
 effect!(Limiter, 0x4c494d32, s, rate, {
     s.delay = frames(s.initial_ms, rate) as u32;
     s.line.reset(s.delay as usize + 3);
@@ -77,12 +80,35 @@ effect!(Limiter, 0x4c494d32, s, rate, {
     s.count = 0;
     s.time = 0;
     s.gain = 1.;
+    s.prev0 = [0.; 2];
+    s.prev1 = [0.; 2];
+    s.prev2 = [0.; 2];
 });
+fn intersample_peak(x0: [f32; 2], x1: [f32; 2], x2: [f32; 2], x3: [f32; 2]) -> f32 {
+    let mut max_pk = 0.0_f32;
+    for c in 0..2 {
+        let (a, b, d, e) = (x0[c], x1[c], x2[c], x3[c]);
+        // 4-point Catmull-Rom cubic interpolation at u = 0.25, 0.5, 0.75 between b and d.
+        let c0 = b;
+        let c1 = 0.5 * (d - a);
+        let c2 = a - 2.5 * b + 2.0 * d - 0.5 * e;
+        let c3 = 0.5 * (e - a) + 1.5 * (b - d);
+        for u in [0.25_f32, 0.5_f32, 0.75_f32] {
+            let v = ((c3 * u + c2) * u + c1) * u + c0;
+            max_pk = max_pk.max(v.abs());
+        }
+    }
+    max_pk
+}
 impl Limiter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let input = x.map(|v| safe(v * db_gain(p[3].clamp(-96., 48.))));
         let ceiling = db_gain(p[0].clamp(-96., 0.));
-        let incoming_peak = peak(input);
+        let isp = intersample_peak(self.prev0, self.prev1, self.prev2, input);
+        self.prev0 = self.prev1;
+        self.prev1 = self.prev2;
+        self.prev2 = input;
+        let incoming_peak = peak(input).max(isp);
         let len = self.queue.len();
         let mut head = self.head as usize % len;
         let mut count = (self.count as usize).min(len - 1);
@@ -101,8 +127,18 @@ impl Limiter {
         self.count = (count + 1) as u32;
         self.time += 1;
         let window_gain = (ceiling / self.queue[head].amplitude.max(ceiling)).min(1.);
-        let attack = p[2].clamp(0., self.initial_ms) * 0.2;
-        self.gain = follow(self.gain, window_gain, p[1], attack, rate);
+        if window_gain < self.gain {
+            // Guaranteed-convergence linear lookahead ramp: reaches `window_gain` smoothly
+            // within `ramp_frames <= delay - 2` (accounting for 4-tap intersample lookahead)
+            // so peaks never experience exponential shortfall or hard-clip flat-topping.
+            let lookahead_frames = frames(p[2].clamp(0., self.initial_ms), rate as u32)
+                .min(self.delay as usize);
+            let ramp_frames = lookahead_frames.saturating_sub(2).max(1) as f32;
+            let step = (1.0 - window_gain) / ramp_frames;
+            self.gain = (self.gain - step).max(window_gain);
+        } else {
+            self.gain = follow(self.gain, window_gain, p[1], p[1], rate);
+        }
         let delayed = if self.delay == 0 {
             input
         } else {

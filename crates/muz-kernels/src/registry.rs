@@ -462,7 +462,11 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
                 sample_rate,
                 zones.into_iter().map(|z| (z, pan)),
             )
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|err| {
+                eprintln!(
+                    "warning[sampler.zones]: failed loading sample zone(s) for `{}` ({err}); falling back to silent empty sampler",
+                    instance.path
+                );
                 SampleZoneKernel::new(id, sample_rate, Vec::new()).expect("empty zone kernel")
             });
             for (idx, value) in params.into_iter().enumerate() {
@@ -477,9 +481,20 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
                     instance,
                 );
             }
-            let (rate, left, right) = asset
-                .and_then(|p| samples::load(&p).ok())
-                .unwrap_or_else(|| (sample_rate, vec![1.], vec![1.]));
+            let (rate, left, right) = match asset {
+                Some(p) => match samples::load(&p) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        eprintln!(
+                            "warning[fx.convolution]: failed loading IR `{}` for `{}` ({err}); falling back to unity impulse",
+                            p.display(),
+                            instance.path
+                        );
+                        (sample_rate, vec![1.], vec![1.])
+                    }
+                },
+                None => (sample_rate, vec![1.], vec![1.]),
+            };
             let resample = |v: Vec<f32>| {
                 if rate == sample_rate || v.is_empty() {
                     return v;

@@ -150,6 +150,13 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
 
     // Strictly silent NullSink in fast drain mode for deterministic CI speed
     let engine = EngineHandle::start(ws.clone(), initial_tick, true, true, None)?;
+    // Wait for background worker to finish compiling and instantiating SFZ/plugin kernels
+    // before starting Play/Loop/Noodle/CAS/ABX verification (fast pieces return in <50ms,
+    // while large multi-track SFZ/CLAP/VST3 arrangements have headroom to load cleanly).
+    ensure!(
+        engine.wait_until_ready(Duration::from_secs(60)),
+        "engine worker failed to finish initial graph/kernel load within 60s"
+    );
     let start_snap = engine.telemetry();
 
     // 1. Play -> verify current_frame & current_tick advance with non-zero master & strip peaks
@@ -157,7 +164,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     let mut frames_advanced = 0u64;
     let mut master_peak = 0.0_f32;
     let mut max_strip_peak = 0.0_f32;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let snap = engine.telemetry();
         frames_advanced = snap.current_frame.saturating_sub(start_snap.current_frame);

@@ -273,11 +273,15 @@ fn widen(width = 1.35, haas_ms = 0ms, mono_below = 140Hz) = fx("fx.stereo", {
 })
 
 // Frequency-split stereo widener: keeps everything below `split_hz` solid mono while
-// widening air and presence above `split_hz`.
+// widening air and presence above `split_hz` (LR2 high band polarity-inverted for flat all-pass sum).
 fn wide_above(split_hz = 250Hz, width = 1.5, haas_ms = 0ms) = rack(
   [
     [fx("fx.lp", { cutoff_hz: split_hz, q: 0.5 }), fx("fx.stereo", { width: 0.0, mono_below_hz: split_hz, pan: 0.0 })],
-    [fx("fx.hp", { cutoff_hz: split_hz, q: 0.5 }), fx("fx.stereo", { width: clamp(width, 0.0, 2.0), haas_ms: haas_ms, pan: 0.0 })]
+    [
+      fx("fx.hp", { cutoff_hz: split_hz, q: 0.5 }),
+      fx("fx.gain", { gain_db: 0dB, invert: true }),
+      fx("fx.stereo", { width: clamp(width, 0.0, 2.0), haas_ms: haas_ms, pan: 0.0 })
+    ]
   ],
   mods = [],
   mix = 1.0

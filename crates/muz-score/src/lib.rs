@@ -21,10 +21,63 @@ pub use perf_meta::{
 };
 
 use muz_types::{
-    BoundaryPolicy, ControlOwner, DefId, FormSpine, LensError, OccurrencePath, ScoreTick, Seconds,
-    SemanticHash, StrumDirection, TickSpan, TieFrom,
+    BoundaryPolicy, ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError,
+    OccurrencePath, ScoreTick, Seconds, SemanticHash, StrumDirection, TickSpan, TieFrom,
 };
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Resolve a relative file path against a project `root_dir` if it exists there,
+/// leaving absolute paths and pack-vault paths (e.g. `pack-name/...`) untouched
+/// for downstream sample vault resolution.
+pub fn resolve_relative_asset(root_dir: &Path, raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_relative() {
+        let candidate = root_dir.join(p);
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+/// Resolve all project-relative asset paths inside a `DeviceInstanceSpec`
+/// (`asset_path`, external plugin bundle/state paths, `sampler.zones`, `synth.kit`
+/// sample voices, and nested `fx.rack` branch devices recursively) against `root_dir`.
+pub fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> DeviceInstanceSpec {
+    let mut cloned = dev.clone();
+    if let Some(asset) = &cloned.asset_path {
+        cloned.asset_path = Some(resolve_relative_asset(root_dir, asset));
+    }
+    if let Some(bundle) = &cloned.plugin_bundle_id
+        && (bundle.contains('/') || bundle.ends_with(".clap") || bundle.ends_with(".vst3"))
+    {
+        cloned.plugin_bundle_id = Some(resolve_relative_asset(root_dir, bundle));
+    }
+    if let Some(extra) = cloned.extra.as_mut() {
+        if let Some(state_path) = &extra.plugin_state_path {
+            extra.plugin_state_path = Some(resolve_relative_asset(root_dir, state_path));
+        }
+        for zone in &mut extra.zones {
+            zone.path = resolve_relative_asset(root_dir, &zone.path);
+        }
+        if let Some(kit) = extra.kit.as_mut() {
+            for voice in &mut kit.voices {
+                if let KitVoiceSource::Sample(zone) = &mut voice.source {
+                    zone.path = resolve_relative_asset(root_dir, &zone.path);
+                }
+            }
+        }
+        if let Some(rack) = extra.rack.as_mut() {
+            for branch in &mut rack.branches {
+                for sub_dev in &mut branch.devices {
+                    *sub_dev = resolve_device_paths(sub_dev, root_dir);
+                }
+            }
+        }
+    }
+    cloned
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PitchSpec {
@@ -747,5 +800,546 @@ check disjoint(base_motif, base_motif.shift(4beats))
         let fail = compile_source_str("fail.mz", "piece f\ncheck 1 == 2, \"math broken\"\n");
         let errs = fail.unwrap_err();
         assert!(errs.iter().any(|d| d.code == "E0401" && d.message.contains("math broken")));
+    }
+
+    #[test]
+    fn external_tempdir_imports_std_and_env_fallbacks_work() {
+        // 1. Real isolated TempDir compiling `use "std/mix.mz" as mix` via current_exe() ancestors
+        let tmp = tempfile::tempdir().unwrap();
+        let piece_path = tmp.path().join("external_piece.mz");
+        std::fs::write(
+            &piece_path,
+            r#"
+piece external_demo
+use "std/mix.mz" as mix
+tempo 120bpm
+meter 4/4
+form main:2
+part lead = score { | C4:q E4:q G4:q C5:q | }
+track lead = lead -> synth.studio -> mix.hp(80Hz) -> master @ -3dB
+"#,
+        )
+        .unwrap();
+        let ws = compile_target(&piece_path)
+            .expect("isolated TempDir piece importing std/mix.mz must compile");
+        assert_eq!(ws.topology.piece_name, "external_demo");
+        assert!(ws.loaded_files.iter().any(|p| p.ends_with("std/mix.mz")));
+
+        // 2. Unit-test every fallback search order stage (a)-(e) deterministically
+        let env_tmp = tempfile::tempdir().unwrap();
+        let proj_dir = env_tmp.path().join("proj");
+        let std_env_dir = env_tmp.path().join("env_std");
+        let exe_repo = env_tmp.path().join("exe_repo");
+        let exe_bin = exe_repo.join("target").join("debug").join("mz");
+        let cwd_dir = env_tmp.path().join("cwd_repo");
+        let xdg_dir = env_tmp.path().join("xdg_mz");
+
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(std_env_dir.join("std")).unwrap();
+        std::fs::create_dir_all(exe_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(exe_repo.join("packs")).unwrap();
+        std::fs::create_dir_all(cwd_dir.join("std")).unwrap();
+        std::fs::create_dir_all(xdg_dir.join("std")).unwrap();
+
+        let f_std_env = std_env_dir.join("std").join("from_env.mz");
+        let f_exe_pack = exe_repo.join("packs").join("from_exe.mz");
+        let f_cwd = cwd_dir.join("std").join("from_cwd.mz");
+        let f_xdg = xdg_dir.join("std").join("from_xdg.mz");
+        std::fs::write(&f_std_env, "let a = 1\n").unwrap();
+        std::fs::write(&f_exe_pack, "let b = 2\n").unwrap();
+        std::fs::write(&f_cwd, "let c = 3\n").unwrap();
+        std::fs::write(&f_xdg, "let d = 4\n").unwrap();
+
+        // (b) $MZ_STD_DIR finds `$MZ_STD_DIR/std/<rel>` and `$MZ_STD_DIR/<rel>`
+        let r_env = compiler::resolve_import_path_with_env(
+            "std/from_env.mz",
+            &proj_dir,
+            &proj_dir,
+            Some(&std_env_dir),
+            Some(&exe_bin),
+            Some(&cwd_dir),
+            Some(&xdg_dir),
+        );
+        assert_eq!(r_env.as_deref(), Some(f_std_env.as_path()));
+
+        // (b2) $MZ_STD_DIR pointing directly at `std/` resolves `std/from_env.mz`
+        let r_env_direct = compiler::resolve_import_path_with_env(
+            "std/from_env.mz",
+            &proj_dir,
+            &proj_dir,
+            Some(&std_env_dir.join("std")),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r_env_direct.as_deref(), Some(f_std_env.as_path()));
+
+        // (c) current_exe() parent ancestors find `packs/` from unrelated CWD
+        let r_exe = compiler::resolve_import_path_with_env(
+            "packs/from_exe.mz",
+            &proj_dir,
+            &proj_dir,
+            Some(&std_env_dir),
+            Some(&exe_bin),
+            Some(&cwd_dir),
+            Some(&xdg_dir),
+        );
+        assert_eq!(r_exe.as_deref(), Some(f_exe_pack.as_path()));
+
+        // (d) cwd fallback
+        let r_cwd = compiler::resolve_import_path_with_env(
+            "std/from_cwd.mz",
+            &proj_dir,
+            &proj_dir,
+            Some(&std_env_dir),
+            Some(&exe_bin),
+            Some(&cwd_dir),
+            Some(&xdg_dir),
+        );
+        assert_eq!(r_cwd.as_deref(), Some(f_cwd.as_path()));
+
+        // (e) $XDG_DATA_HOME/mz fallback
+        let r_xdg = compiler::resolve_import_path_with_env(
+            "std/from_xdg.mz",
+            &proj_dir,
+            &proj_dir,
+            Some(&std_env_dir),
+            Some(&exe_bin),
+            Some(&cwd_dir),
+            Some(&xdg_dir),
+        );
+        assert_eq!(r_xdg.as_deref(), Some(f_xdg.as_path()));
+    }
+
+    #[test]
+    fn perform_humanize_and_dim_hint_preservation_avoid_tick_inflation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece_path = tmp.path().join("perf_test.mz");
+        std::fs::write(
+            &piece_path,
+            r#"
+piece perf_regression
+use "std/perform.mz" as perf
+tempo 120bpm
+meter 4/4
+form main:2
+
+let base = seq([note(C4, 1beats), note(E4, 1beats), note(G4, 1beats), rest(1beats)])
+let humanized = perf.humanize_pattern(base, 0.015beats, 0.05, 7)
+let clamped = base.map_notes(fn(n) => {
+  at: max(0beats, n.at + 0.01beats),
+  dur: min(1beats, clamp(n.dur, 0.25beats, 1beats))
+})
+let filtered = base.filter_notes(fn(n) => n.pitch < 64)
+
+check span(base) == 4beats, "base span is 4 beats"
+check span(humanized) == 4beats, "humanize_pattern preserves trailing rest span"
+check span(clamped) == 4beats, "map_notes preserves trailing rest span"
+check span(filtered) == 4beats, "filter_notes preserves trailing rest span"
+check abs(-0.5beats) == 0.5beats, "abs preserves ticks dimension"
+
+part p_hum = humanized
+part p_clamped = clamped
+"#,
+        )
+        .unwrap();
+
+        let ws = compile_target(&piece_path)
+            .expect("std/perform.mz humanize_pattern and DimHint math must compile cleanly");
+        assert!(ws.check_assertions.iter().all(|c| c.passed));
+
+        // Ensure no onset tick was double-multiplied by CANONICAL_PPQ (960_000)!
+        let max_expected = ScoreTick(4 * CANONICAL_PPQ);
+        for part_name in ["p_hum", "p_clamped"] {
+            let part = &ws.parts[part_name];
+            assert_eq!(part.events.len(), 3);
+            for ev in &part.events {
+                let ScoreEvent::Voicing { at, dur, .. } = ev;
+                assert!(
+                    *at <= max_expected,
+                    "part `{part_name}` onset tick {at:?} was inflated past 4 beats!"
+                );
+                assert!(
+                    *dur <= ScoreTick(2 * CANONICAL_PPQ),
+                    "part `{part_name}` dur tick {dur:?} was inflated!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_fx_id_fader_send_automation_and_piano_pedal_pattern() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece_path = tmp.path().join("ergonomics.mz");
+        std::fs::write(
+            &piece_path,
+            r#"
+piece ergonomics_demo
+use "std/mix.mz" as mix
+use "std/piano.mz" as piano
+
+tempo 120bpm
+meter 4/4
+form main:4
+
+harmony main =
+  | Am7 | Fmaj7 |
+  | C   | G     |
+
+let chords = seq([
+  chord([C4, E4, G4], 2beats),
+  chord([F3, A3, C4], 2beats)
+])
+let ped = piano.pedal(chords)
+let soft = piano.soft_pedal(0beats, 4beats, 0.6)
+
+part pno = stack([chords, ped, soft])
+
+bus verb = [mix.space()] -> master @ -6dB
+bus master = [fx("fx.gain", { id: "level", gain_db: 0dB })]
+
+track pno = pno
+  -> synth.studio
+  -> [
+    fx("fx.gain", { id: "trim", gain_db: -3dB }),
+    mix.gain(0dB).id("fade")
+  ]
+  -> master @ -2dB, sends = { verb: -10dB }
+
+automate pno.trim.gain_db in main [bars 1..3]: -6dB -> 0dB smooth
+automate pno.fade.gain_db in main [bars 3..5]: 0dB -> -12dB smooth
+automate pno.gain in main [bars 1..5]: -4dB -> -1dB smooth
+automate pno.out.gain_db in main [bars 2..4]: -2dB -> 0dB smooth
+automate pno.send.verb in main [bars 1..5]: -18dB -> -6dB smooth
+automate pno.send.verb.gain_db in main [bars 2..4]: -12dB -> -4dB smooth
+automate master.level.gain_db in main [bars 3..5]: 0dB -> -24dB smooth
+automate master.gain in main [bars 1..5]: 0dB -> -3dB smooth
+"#,
+        )
+        .unwrap();
+
+        let ws = compile_target(&piece_path).expect("ergonomics piece must compile cleanly");
+        let topo = &ws.topology;
+
+        // 1. Multi-line harmony parsed all 4 bars
+        assert_eq!(topo.spine.sections[0].harmony.len(), 4);
+
+        // 2. Piano pedal & soft_pedal emitted real CC64 & CC67 ScoreGestures
+        let perf = &ws.part_performance["pno"];
+        assert!(
+            perf.gestures
+                .iter()
+                .any(|g| matches!(g, ScoreGesture::ControlChange { cc: 64, .. })),
+            "expected CC64 sustain pedal gestures on piano part"
+        );
+        assert!(
+            perf.gestures
+                .iter()
+                .any(|g| matches!(g, ScoreGesture::ControlChange { cc: 67, .. })),
+            "expected CC67 soft pedal gestures on piano part"
+        );
+
+        // 3. Custom FX IDs, track fader, send gain, and bus fader all resolve to exact distinct nodes
+        let dev_id = |path: &str| {
+            topo.devices
+                .iter()
+                .find(|d| d.path == path)
+                .unwrap_or_else(|| panic!("expected device `{path}` in topology"))
+                .node_id
+        };
+        let trim_id = dev_id("pno.trim");
+        let fade_id = dev_id("pno.fade");
+        let out_id = dev_id("pno.out");
+        let send_id = dev_id("pno.send.verb");
+        let master_level_id = dev_id("master.level");
+        let master_bus_id = dev_id("master");
+        assert_ne!(trim_id, fade_id);
+        assert_ne!(out_id, trim_id);
+        assert_ne!(master_level_id, master_bus_id);
+
+        let auto_target = |np: &str| {
+            topo.automations
+                .iter()
+                .find(|a| a.node_path == np)
+                .unwrap_or_else(|| panic!("expected automation `{np}`"))
+                .target_node
+        };
+        assert_eq!(auto_target("pno.trim.gain_db"), trim_id);
+        assert_eq!(auto_target("pno.fade.gain_db"), fade_id);
+        assert_eq!(auto_target("pno.gain"), out_id);
+        assert_eq!(auto_target("pno.out.gain_db"), out_id);
+        assert_eq!(auto_target("pno.send.verb"), send_id);
+        assert_eq!(auto_target("pno.send.verb.gain_db"), send_id);
+        assert_eq!(auto_target("master.level.gain_db"), master_level_id);
+        assert_eq!(auto_target("master.gain"), master_bus_id);
+    }
+
+    #[test]
+    fn resolve_device_paths_handles_zones_kit_rack_and_leaves_vault_paths() {
+        use muz_types::{
+            DeviceCategory, DeviceExtraSpec, DeviceSpec, KitSpec, KitVoiceSpec, NodeId,
+            RackBranchSpec, RackSpec, SampleZoneSpec, VoiceMode,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("assets")).unwrap();
+        let wav_local = tmp.path().join("assets").join("loop.wav");
+        let ir_local = tmp.path().join("assets").join("room.wav");
+        let kit_local = tmp.path().join("assets").join("snare.wav");
+        std::fs::write(&wav_local, b"RIFF").unwrap();
+        std::fs::write(&ir_local, b"RIFF").unwrap();
+        std::fs::write(&kit_local, b"RIFF").unwrap();
+
+        let dummy_spec = |tid: &str| DeviceSpec {
+            type_id: tid.to_owned(),
+            category: DeviceCategory::Instrument,
+            audio_in_channels: 0,
+            audio_out_channels: 2,
+            sidechain_in_channels: 0,
+            params: Vec::new(),
+            supports_exact_checkpoint: true,
+        };
+        let nested_ir = DeviceInstanceSpec {
+            node_id: NodeId(2),
+            path: "rack.b0.d0".to_owned(),
+            spec: dummy_spec("fx.convolution"),
+            param_values: Vec::new(),
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: Some("assets/room.wav".to_owned()),
+            plugin_bundle_id: None,
+            extra: None,
+        };
+        let root_dev = DeviceInstanceSpec {
+            node_id: NodeId(1),
+            path: "drums.inst".to_owned(),
+            spec: dummy_spec("sampler.zones"),
+            param_values: Vec::new(),
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: Some("pack-vault/untouched.sfz".to_owned()),
+            plugin_bundle_id: None,
+            extra: Some(Box::new(DeviceExtraSpec {
+                zones: vec![
+                    SampleZoneSpec {
+                        path: "assets/loop.wav".to_owned(),
+                        ..SampleZoneSpec::default()
+                    },
+                    SampleZoneSpec {
+                        path: "pack-vault/kick.wav".to_owned(),
+                        ..SampleZoneSpec::default()
+                    },
+                ],
+                kit: Some(KitSpec {
+                    voices: vec![KitVoiceSpec {
+                        name: "snare".to_owned(),
+                        midi_note: 38,
+                        source: KitVoiceSource::Sample(Box::new(SampleZoneSpec {
+                            path: "assets/snare.wav".to_owned(),
+                            ..SampleZoneSpec::default()
+                        })),
+                        gain_db: 0.0,
+                        pan_bias: 0.0,
+                        choke_group: None,
+                    }],
+                }),
+                rack: Some(RackSpec {
+                    branches: vec![RackBranchSpec {
+                        devices: vec![nested_ir],
+                        gain_db: 0.0,
+                        pan: 0.0,
+                    }],
+                    modulations: Vec::new(),
+                }),
+                ..DeviceExtraSpec::default()
+            })),
+        };
+
+        let resolved = resolve_device_paths(&root_dev, tmp.path());
+        assert_eq!(resolved.asset_path.as_deref(), Some("pack-vault/untouched.sfz"));
+        let extra = resolved.extra.as_ref().unwrap();
+        assert_eq!(extra.zones[0].path, wav_local.to_string_lossy());
+        assert_eq!(extra.zones[1].path, "pack-vault/kick.wav");
+        let KitVoiceSource::Sample(ref kit_zone) = extra.kit.as_ref().unwrap().voices[0].source
+        else {
+            panic!("expected sample kit voice");
+        };
+        assert_eq!(kit_zone.path, kit_local.to_string_lossy());
+        assert_eq!(
+            extra.rack.as_ref().unwrap().branches[0].devices[0]
+                .asset_path
+                .as_deref(),
+            Some(ir_local.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn bus_post_insert_fader_single_gain_sends_drums_fx_names_wavetables_and_unmatched_auto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece_path = tmp.path().join("bonus_checks.mz");
+        std::fs::write(
+            &piece_path,
+            r#"
+piece bonus_checks
+use "std/mix.mz" as mix
+use "std/wavetables.mz" as wt
+
+tempo 128bpm
+meter 4/4
+form main:2
+
+let bell_frames = wt.metallic_bell(4, 32)
+let sync_frames = wt.sync_bank(4.0, 4, 32)
+check len(bell_frames) == 4, "metallic_bell evaluates cleanly"
+check len(sync_frames) == 4, "sync_bank evaluates cleanly"
+
+let drum_pat = drums(
+  { hat_closed: "x o x o", hat: "x o" },
+  span = 4beats,
+  voices = { hat_closed: 42 }
+)
+part dr = drum_pat
+part syn = score { | C4:w | }
+
+bus aux_room = [mix.space()] -> master @ -6dB
+bus drum_bus = [fx("fx.comp", { threshold_db: -18dB }), fx("fx.freq_shift", { shift_hz: 0Hz })]
+  -> master @ -4.5dB, sends = { aux_room: -9dB }
+bus wide_bus = [mix.wide_above(250Hz, 1.4)] -> master @ 0dB
+
+track dr = dr -> synth.drums() -> drum_bus @ 0dB
+track syn = syn -> synth.studio() -> wide_bus @ -2dB
+
+automate drum_bus.gain_db in main [bars 1..3]: -4.5dB -> -24dB smooth
+automate drum_bus.freq_shift.shift_hz in main [bars 1..3]: 0Hz -> 40Hz smooth
+automate drum_bus.send.aux_room in main [bars 1..3]: -12dB -> -3dB smooth
+"#,
+        )
+        .unwrap();
+
+        let ws = compile_target(&piece_path).expect("bonus checks piece must compile cleanly");
+        assert!(ws.check_assertions.iter().all(|c| c.passed));
+        let topo = &ws.topology;
+
+        // 1. `drums(...)` did NOT hijack `'o'` to 46 on explicitly mapped `hat_closed: 42`,
+        //    while unmapped `hat` lane still maps `'o'` -> 46.
+        let dr_pitches: Vec<i32> = ws.parts["dr"]
+            .events
+            .iter()
+            .flat_map(|ScoreEvent::Voicing { tones, .. }| tones.iter())
+            .map(|t| match t.pitch {
+                PitchSpec::Midi(m) => m.round() as i32,
+                _ => -1,
+            })
+            .collect();
+        assert_eq!(dr_pitches.iter().filter(|&&p| p == 42).count(), 5); // 4 from hat_closed + 1 'x' from hat
+        assert_eq!(dr_pitches.iter().filter(|&&p| p == 46).count(), 1); // only 'o' from unmapped hat
+
+        // 2. Explicit `drum_bus` has pre-insert unity `drum_bus.in`, inserts (`comp`, `freq_shift`),
+        //    and post-insert `drum_bus` fader carrying `-4.5dB` ONCE (outgoing edge to master is `0dB`).
+        let bus_in = topo.devices.iter().find(|d| d.path == "drum_bus.in").unwrap();
+        let bus_out = topo.devices.iter().find(|d| d.path == "drum_bus").unwrap();
+        let master_in = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "master" || d.path == "master.in")
+            .unwrap();
+        assert!(
+            bus_in
+                .param_values
+                .iter()
+                .any(|&(idx, v)| idx == ParamIdx(0) && v.abs() < 1e-6),
+            "bus input summing node must stay at 0dB"
+        );
+        assert!(
+            bus_out
+                .param_values
+                .iter()
+                .any(|&(idx, v)| idx == ParamIdx(0) && (v - (-4.5)).abs() < 1e-4),
+            "post-insert bus fader must hold -4.5dB"
+        );
+        let out_edge = topo
+            .edges
+            .iter()
+            .find(|e| !e.is_sidechain && e.from == bus_out.node_id && e.to == master_in.node_id)
+            .expect("post-insert bus fader must route to master");
+        assert!(
+            out_edge.gain_db.abs() < 1e-6,
+            "bus->master edge must be 0dB so gain_db is never applied twice, got {}",
+            out_edge.gain_db
+        );
+
+        // 3. `drum_bus.freq_shift` kept full name after `fx.`, and `BusDecl.sends` wired `drum_bus.send.aux_room`
+        let freq_shift = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drum_bus.freq_shift")
+            .expect("fx.freq_shift must not truncate at `_`");
+        let bus_send = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drum_bus.send.aux_room")
+            .expect("BusDecl.sends automated send node must exist");
+        assert_eq!(
+            topo.automations
+                .iter()
+                .find(|a| a.node_path == "drum_bus.gain_db")
+                .unwrap()
+                .target_node,
+            bus_out.node_id
+        );
+        assert_eq!(
+            topo.automations
+                .iter()
+                .find(|a| a.node_path == "drum_bus.freq_shift.shift_hz")
+                .unwrap()
+                .target_node,
+            freq_shift.node_id
+        );
+        assert_eq!(
+            topo.automations
+                .iter()
+                .find(|a| a.node_path == "drum_bus.send.aux_room")
+                .unwrap()
+                .target_node,
+            bus_send.node_id
+        );
+
+        // 4. `std/mix.mz::wide_above` has LR2 high-band polarity invert (`fx.gain` with invert=1.0)
+        let wide_rack = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "wide_bus.rack")
+            .unwrap()
+            .extra
+            .as_ref()
+            .unwrap()
+            .rack
+            .as_ref()
+            .unwrap();
+        assert!(
+            wide_rack.branches[1].devices.iter().any(|d| d.spec.type_id == "fx.gain"
+                && d.param_values.iter().any(|&(idx, v)| idx == ParamIdx(1) && v > 0.5)),
+            "wide_above LR2 high band must include polarity invert"
+        );
+
+        // 5. Unmatched automation target emits E0305 diagnostic instead of silently targeting NodeId(1)
+        let bad_auto = compile_source_str(
+            "bad_auto.mz",
+            r#"
+piece bad_auto
+tempo 120bpm
+meter 4/4
+form main:1
+part lead = score { | C4:w | }
+track lead = lead -> synth.studio() -> master @ 0dB
+automate lead.nonexistent_fx.cutoff_hz in main [bars 1..2]: 200Hz -> 2000Hz smooth
+"#,
+        );
+        let errs = bad_auto.expect_err("unmatched automation target must fail compilation");
+        assert!(
+            errs.iter()
+                .any(|d| d.code == "E0305" && d.message.contains("lead.nonexistent_fx.cutoff_hz")),
+            "expected E0305 unmatched automation error, got {errs:?}"
+        );
     }
 }

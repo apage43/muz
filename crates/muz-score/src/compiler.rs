@@ -196,48 +196,138 @@ fn load_file_recursive(
 }
 
 fn resolve_import_path(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<PathBuf> {
+    let mz_std_dir = std::env::var_os("MZ_STD_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let xdg_data_root = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })
+        .map(|d| d.join("mz"));
+    resolve_import_path_with_env(
+        rel,
+        importer_dir,
+        root_dir,
+        mz_std_dir.as_deref(),
+        current_exe.as_deref(),
+        cwd.as_deref(),
+        xdg_data_root.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_import_path_with_env(
+    rel: &str,
+    importer_dir: &Path,
+    root_dir: &Path,
+    mz_std_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    cwd: Option<&Path>,
+    xdg_data_root: Option<&Path>,
+) -> Option<PathBuf> {
     let candidates: Vec<String> = if rel.ends_with(".mz") {
         vec![rel.to_owned()]
     } else {
         vec![rel.to_owned(), format!("{rel}.mz")]
     };
-    for c in &candidates {
-        let p1 = importer_dir.join(c);
-        if p1.is_file() {
-            return Some(p1);
+    let probe_dir = |dir: &Path| -> Option<PathBuf> {
+        for c in &candidates {
+            let probe = dir.join(c);
+            if probe.is_file() {
+                return Some(probe);
+            }
         }
-        let p2 = root_dir.join(c);
-        if p2.is_file() {
-            return Some(p2);
-        }
+        None
+    };
+
+    // Direct relative to the importing file first.
+    if let Some(found) = probe_dir(importer_dir) {
+        return Some(found);
     }
-    // Walk up ancestor directories to locate repo-root `std/` or `packs/`.
+
+    // (a) Project `root_dir` and its ancestors.
+    if let Some(found) = probe_dir(root_dir) {
+        return Some(found);
+    }
     if let Ok(mut cur) = std::fs::canonicalize(root_dir) {
         for _ in 0..8 {
-            for c in &candidates {
-                let probe = cur.join(c);
-                if probe.is_file() {
-                    return Some(probe);
-                }
+            if let Some(found) = probe_dir(&cur) {
+                return Some(found);
             }
             if !cur.pop() {
                 break;
             }
         }
     }
-    if let Ok(mut cur) = std::env::current_dir() {
+
+    // (b) `$MZ_STD_DIR` (checking `$MZ_STD_DIR/<rel>`, `$MZ_STD_DIR/std/<rel>`,
+    //     and `$MZ_STD_DIR/<rel without std/>` when `$MZ_STD_DIR` points directly at `std/`).
+    if let Some(std_dir) = mz_std_dir {
+        if let Some(found) = probe_dir(std_dir) {
+            return Some(found);
+        }
+        for c in &candidates {
+            let nested = std_dir.join("std").join(c);
+            if nested.is_file() {
+                return Some(nested);
+            }
+            if let Some(stripped) = c.strip_prefix("std/") {
+                let direct = std_dir.join(stripped);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+        }
+    }
+
+    // (c) `current_exe()` parent ancestors (up to 6 levels so `target/debug/mz`
+    //     and `target/debug/deps/<test>` automatically locate repo `{std,packs}`).
+    if let Some(exe) = current_exe {
+        let mut bases = Vec::new();
+        if let Ok(canon) = std::fs::canonicalize(exe) {
+            bases.push(canon);
+        }
+        bases.push(exe.to_path_buf());
+        for mut cur in bases {
+            if !cur.pop() {
+                continue;
+            }
+            for _ in 0..6 {
+                if let Some(found) = probe_dir(&cur) {
+                    return Some(found);
+                }
+                if !cur.pop() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // (d) Current working directory and its ancestors.
+    if let Some(cwd_path) = cwd {
+        let mut cur = cwd_path.to_path_buf();
         for _ in 0..8 {
-            for c in &candidates {
-                let probe = cur.join(c);
-                if probe.is_file() {
-                    return Some(probe);
-                }
+            if let Some(found) = probe_dir(&cur) {
+                return Some(found);
             }
             if !cur.pop() {
                 break;
             }
         }
     }
+
+    // (e) `$XDG_DATA_HOME/mz` or `~/.local/share/mz`.
+    if let Some(data_dir) = xdg_data_root
+        && let Some(found) = probe_dir(data_dir)
+    {
+        return Some(found);
+    }
+
     None
 }
 
@@ -736,7 +826,11 @@ fn compile_loaded_sources_with_imports(
         lowered_gates,
         &part_voice_modes,
         &mut eval,
+        &mut diagnostics,
     );
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
 
     Ok(CompiledWorkspace {
         root_dir,
@@ -2039,6 +2133,7 @@ fn alloc_def_id(next: &mut u64) -> DefId {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_session_topology(
     piece_name: String,
     spine: FormSpine,
@@ -2048,6 +2143,7 @@ fn build_session_topology(
     gates: Vec<TypeGateDecl>,
     part_voice_modes: &BTreeMap<String, VoiceMode>,
     eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> SessionTopology {
     let builtins: BTreeMap<String, DeviceSpec> = builtin_device_specs()
         .into_iter()
@@ -2067,12 +2163,23 @@ fn build_session_topology(
 
     // Pre-evaluate track & bus sends so every referenced aux bus gets a bus node!
     let mut track_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(track_decls.len());
+    let mut bus_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(bus_decls.len());
     let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
-    for (_, b) in bus_decls {
+    for (mk, b) in bus_decls {
         bus_names_seen.insert(b.name.name.clone());
         if let Some(ob) = &b.output_bus {
             bus_names_seen.insert(ob.name.clone());
         }
+        let sends = b
+            .sends
+            .as_ref()
+            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
+            .map(parse_send_routes)
+            .unwrap_or_default();
+        for sr in &sends {
+            bus_names_seen.insert(sr.bus_id.clone());
+        }
+        bus_sends_eval.push(sends);
     }
     for (mk, t) in track_decls {
         bus_names_seen.insert(t.output_bus.name.clone());
@@ -2111,7 +2218,36 @@ fn build_session_topology(
     }
 
     let mut track_out_nodes: BTreeMap<String, NodeId> = BTreeMap::new();
+    let mut track_inst_aliases: BTreeMap<String, NodeId> = BTreeMap::new();
+    let mut bus_out_nodes: BTreeMap<String, NodeId> = bus_nodes.clone();
     let mut pending_sidechains: Vec<(NodeId, String, f32)> = Vec::new();
+    let track_names: BTreeSet<String> = track_decls.iter().map(|(_, t)| t.name.name.clone()).collect();
+    let mut automated_track_faders: BTreeSet<String> = BTreeSet::new();
+    let mut automated_sends: BTreeSet<(String, String)> = BTreeSet::new();
+    for (_, auto) in automate_decls {
+        let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
+        if full_path.len() == 2
+            && track_names.contains(full_path[0])
+            && matches!(full_path[1], "gain" | "gain_db" | "level" | "pan")
+        {
+            automated_track_faders.insert(full_path[0].to_owned());
+        } else if full_path.len() == 3
+            && track_names.contains(full_path[0])
+            && full_path[1] == "out"
+            && matches!(full_path[2], "gain" | "gain_db" | "level" | "pan")
+        {
+            automated_track_faders.insert(full_path[0].to_owned());
+        } else if full_path.len() >= 3
+            && (track_names.contains(full_path[0]) || bus_names_seen.contains(full_path[0]))
+            && full_path[1] == "send"
+        {
+            automated_sends.insert((full_path[0].to_owned(), full_path[2].to_owned()));
+        }
+    }
+    let gain_spec = builtins
+        .get("fx.gain")
+        .cloned()
+        .expect("fx.gain builtin exists");
 
     // Lower tracks
     for ((mk, tr), extra_sends) in track_decls.iter().zip(track_sends_eval) {
@@ -2125,6 +2261,7 @@ fn build_session_topology(
         let inst_id = alloc_node();
         let inst_path = format!("{}.instrument", tr.name.name);
         let inst_val = eval_device_value(mk, &tr.device, eval);
+        track_inst_aliases.insert(format!("{}.{}", tr.name.name, inst_val.short_name), inst_id);
         if let Some(vm) = &inst_val.voice_mode {
             voice_mode = vm.clone();
         }
@@ -2167,24 +2304,77 @@ fn build_session_topology(
             .unwrap_or(0.0)
             .clamp(-1.0, 1.0) as f32;
 
+        let edge_gain_db = if automated_track_faders.contains(&tr.name.name) {
+            let out_id = alloc_node();
+            devices.push(DeviceInstanceSpec {
+                node_id: out_id,
+                path: format!("{}.out", tr.name.name),
+                spec: bus_spec.clone(),
+                param_values: vec![(ParamIdx(0), send_gain_db), (ParamIdx(1), pan)],
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+            });
+            edges.push(AudioEdge {
+                from: prev_node,
+                to: out_id,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
+            insert_nodes.push(out_id);
+            prev_node = out_id;
+            0.0
+        } else {
+            send_gain_db
+        };
+
         let target_bus_node = *bus_nodes
             .get(&tr.output_bus.name)
             .unwrap_or_else(|| bus_nodes.get("master").unwrap());
         edges.push(AudioEdge {
             from: prev_node,
             to: target_bus_node,
-            gain_db: send_gain_db,
+            gain_db: edge_gain_db,
             is_sidechain: false,
         });
         for sr in &extra_sends {
             if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
                 let from_node = if sr.pre_fader { inst_id } else { prev_node };
-                edges.push(AudioEdge {
-                    from: from_node,
-                    to: aux_node,
-                    gain_db: sr.gain_db,
-                    is_sidechain: false,
-                });
+                if automated_sends.contains(&(tr.name.name.clone(), sr.bus_id.clone())) {
+                    let send_nid = alloc_node();
+                    devices.push(DeviceInstanceSpec {
+                        node_id: send_nid,
+                        path: format!("{}.send.{}", tr.name.name, sr.bus_id),
+                        spec: gain_spec.clone(),
+                        param_values: vec![(ParamIdx(0), sr.gain_db), (ParamIdx(1), 0.0)],
+                        voice_mode: VoiceMode::Poly,
+                        patch: None,
+                        asset_path: None,
+                        plugin_bundle_id: None,
+                        extra: None,
+                    });
+                    edges.push(AudioEdge {
+                        from: from_node,
+                        to: send_nid,
+                        gain_db: 0.0,
+                        is_sidechain: false,
+                    });
+                    edges.push(AudioEdge {
+                        from: send_nid,
+                        to: aux_node,
+                        gain_db: 0.0,
+                        is_sidechain: false,
+                    });
+                } else {
+                    edges.push(AudioEdge {
+                        from: from_node,
+                        to: aux_node,
+                        gain_db: sr.gain_db,
+                        is_sidechain: false,
+                    });
+                }
             }
         }
         track_out_nodes.insert(tr.name.name.clone(), prev_node);
@@ -2203,16 +2393,40 @@ fn build_session_topology(
         });
     }
 
-    // Lower explicit buses
+    // Lower explicit buses (post-insert fader + single gain_db application + bus sends)
     let mut explicit_buses: BTreeSet<String> = BTreeSet::new();
-    for (mk, b) in bus_decls {
+    for ((mk, b), extra_bus_sends) in bus_decls.iter().zip(bus_sends_eval) {
         explicit_buses.insert(b.name.name.clone());
-        let bus_nid = bus_nodes[&b.name.name];
-        let mut prev_node = bus_nid;
-        let mut insert_nodes = Vec::new();
+        let bus_in_nid = bus_nodes[&b.name.name];
+        let mut fx_vals_all = Vec::new();
         for ins_expr in &b.inserts {
-            let fx_vals = eval_fx_chain_values(mk, ins_expr, eval);
-            for fx_val in fx_vals {
+            fx_vals_all.extend(eval_fx_chain_values(mk, ins_expr, eval));
+        }
+
+        let gain_db = b.gain_db.map_or(0.0, |(db, _)| db);
+        let pan = b
+            .pan
+            .as_ref()
+            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0) as f32;
+
+        let mut prev_node = bus_in_nid;
+        let mut insert_nodes = Vec::new();
+        if fx_vals_all.is_empty() {
+            if let Some(bus_dev) = devices.iter_mut().find(|d| d.node_id == bus_in_nid) {
+                bus_dev.param_values = vec![(ParamIdx(0), gain_db), (ParamIdx(1), pan)];
+            }
+        } else {
+            // Keep `bus_in_nid` as a unity summing input node (`<bus>.in`) so inserts
+            // see unscaled input, then append a post-insert `bus.stereo` fader (`<bus>`)
+            // carrying `gain_db` and `pan` (applied once, post-insert!).
+            if let Some(bus_dev) = devices.iter_mut().find(|d| d.node_id == bus_in_nid) {
+                bus_dev.path = format!("{}.in", b.name.name);
+                bus_dev.param_values = vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)];
+            }
+            for fx_val in fx_vals_all {
                 let fx_id = alloc_node();
                 let fx_path = format!("{}.{}", b.name.name, fx_val.short_name);
                 let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
@@ -2229,32 +2443,81 @@ fn build_session_topology(
                 insert_nodes.push(fx_id);
                 prev_node = fx_id;
             }
+            let bus_out_nid = alloc_node();
+            devices.push(DeviceInstanceSpec {
+                node_id: bus_out_nid,
+                path: b.name.name.clone(),
+                spec: bus_spec.clone(),
+                param_values: vec![(ParamIdx(0), gain_db), (ParamIdx(1), pan)],
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+            });
+            edges.push(AudioEdge {
+                from: prev_node,
+                to: bus_out_nid,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
+            insert_nodes.push(bus_out_nid);
+            prev_node = bus_out_nid;
         }
-        let gain_db = b.gain_db.map_or(0.0, |(db, _)| db);
-        let pan = b
-            .pan
-            .as_ref()
-            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
-            .clamp(-1.0, 1.0) as f32;
-        if let Some(bus_dev) = devices.iter_mut().find(|d| d.node_id == bus_nid) {
-            bus_dev.param_values = vec![(ParamIdx(0), gain_db), (ParamIdx(1), pan)];
-        }
+        bus_out_nodes.insert(b.name.name.clone(), prev_node);
+
         let out_bus = b.output_bus.as_ref().map(|i| i.name.clone());
-        if let Some(target_name) = &out_bus {
-            if let Some(&target_nid) = bus_nodes.get(target_name) {
-                edges.push(AudioEdge {
-                    from: prev_node,
-                    to: target_nid,
-                    gain_db,
-                    is_sidechain: false,
-                });
+        if let Some(target_name) = &out_bus
+            && let Some(&target_nid) = bus_nodes.get(target_name)
+        {
+            edges.push(AudioEdge {
+                from: prev_node,
+                to: target_nid,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
+        }
+        for sr in &extra_bus_sends {
+            if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
+                let from_node = if sr.pre_fader { bus_in_nid } else { prev_node };
+                if automated_sends.contains(&(b.name.name.clone(), sr.bus_id.clone())) {
+                    let send_nid = alloc_node();
+                    devices.push(DeviceInstanceSpec {
+                        node_id: send_nid,
+                        path: format!("{}.send.{}", b.name.name, sr.bus_id),
+                        spec: gain_spec.clone(),
+                        param_values: vec![(ParamIdx(0), sr.gain_db), (ParamIdx(1), 0.0)],
+                        voice_mode: VoiceMode::Poly,
+                        patch: None,
+                        asset_path: None,
+                        plugin_bundle_id: None,
+                        extra: None,
+                    });
+                    edges.push(AudioEdge {
+                        from: from_node,
+                        to: send_nid,
+                        gain_db: 0.0,
+                        is_sidechain: false,
+                    });
+                    edges.push(AudioEdge {
+                        from: send_nid,
+                        to: aux_node,
+                        gain_db: 0.0,
+                        is_sidechain: false,
+                    });
+                } else {
+                    edges.push(AudioEdge {
+                        from: from_node,
+                        to: aux_node,
+                        gain_db: sr.gain_db,
+                        is_sidechain: false,
+                    });
+                }
             }
         }
         buses.push(BusBinding {
             bus_id: b.name.name.clone(),
-            node_id: bus_nid,
+            node_id: bus_in_nid,
             insert_nodes,
             output_bus: out_bus,
             gain_db,
@@ -2288,11 +2551,11 @@ fn build_session_topology(
         }
     }
 
-    // Resolve sidechain edges
+    // Resolve sidechain edges (tapping post-insert/post-fader track or bus output)
     for (dest_node, src_name, sc_gain_db) in pending_sidechains {
         if let Some(&src_node) = track_out_nodes
             .get(&src_name)
-            .or_else(|| bus_nodes.get(&src_name))
+            .or_else(|| bus_out_nodes.get(&src_name))
         {
             edges.push(AudioEdge {
                 from: src_node,
@@ -2308,30 +2571,107 @@ fn build_session_topology(
     for (mk, auto) in automate_decls {
         let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
         if full_path.len() < 2 {
+            diagnostics.push(Diagnostic {
+                code: "E0305".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mk.clone(),
+                span: auto.span,
+                message: format!(
+                    "automation target `{}` must include a device/track and parameter name",
+                    full_path.join(".")
+                ),
+            });
             continue;
         }
-        let param_name = *full_path.last().unwrap();
-        let node_prefix = full_path[..full_path.len() - 1].join(".");
-        let matched_dev = devices
-            .iter()
-            .find(|d| d.path == node_prefix)
-            .or_else(|| {
-                devices.iter().find(|d| {
-                    d.path == format!("{}.inst", full_path[0])
-                        || d.path == format!("{}.instrument", full_path[0])
-                })
-            })
-            .or_else(|| {
-                devices.iter().find(|d| {
-                    d.path.starts_with(&format!("{node_prefix}.")) || d.path == full_path[0]
-                })
-            });
-        let (target_node, param) = if let Some(dev) = matched_dev {
-            let pidx = resolve_param_idx(&dev.spec, param_name).unwrap_or(ParamIdx(0));
-            (dev.node_id, pidx)
+        let is_send_shorthand = full_path.len() == 3 && full_path[1] == "send";
+        let (param_name, node_prefix) = if is_send_shorthand {
+            ("gain_db", format!("{}.send.{}", full_path[0], full_path[2]))
         } else {
-            (NodeId(1), ParamIdx(0))
+            (
+                *full_path.last().unwrap(),
+                full_path[..full_path.len() - 1].join("."),
+            )
         };
+        let track_fader_target = if full_path.len() == 2
+            && track_names.contains(full_path[0])
+            && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
+        {
+            devices
+                .iter()
+                .find(|d| d.path == format!("{}.out", full_path[0]))
+        } else {
+            None
+        };
+        let matched_dev = track_fader_target
+            .or_else(|| devices.iter().find(|d| d.path == node_prefix))
+            // `<track>.<patch_or_instrument_short_name>.<param>` -> track instrument node
+            .or_else(|| {
+                track_inst_aliases
+                    .get(&node_prefix)
+                    .and_then(|nid| devices.iter().find(|d| d.node_id == *nid))
+            })
+            // Backwards-compatible prefix-before-`_` match (e.g. `gtr.amp.gain` -> `gtr.amp_crunch`).
+            .or_else(|| {
+                let under_prefix = format!("{node_prefix}_");
+                let mut matches = devices.iter().filter(|d| d.path.starts_with(&under_prefix));
+                let first = matches.next()?;
+                if matches.next().is_none() {
+                    Some(first)
+                } else {
+                    None
+                }
+            })
+            // `<track>.<inst_param>` or `<track>.inst.<param>` -> `<track>.instrument`
+            .or_else(|| {
+                if full_path.len() == 2
+                    || (full_path.len() == 3 && matches!(full_path[1], "inst" | "instrument"))
+                {
+                    devices.iter().find(|d| {
+                        d.path == format!("{}.inst", full_path[0])
+                            || d.path == format!("{}.instrument", full_path[0])
+                    })
+                } else {
+                    None
+                }
+            })
+            // `<bus>.out.<param>` -> `<bus>` (post-insert stereo bus fader)
+            .or_else(|| {
+                if full_path.len() == 3
+                    && full_path[1] == "out"
+                    && bus_names_seen.contains(full_path[0])
+                {
+                    devices.iter().find(|d| d.path == full_path[0])
+                } else {
+                    None
+                }
+            });
+        let Some(dev) = matched_dev else {
+            let scope_prefix = format!("{}.", full_path[0]);
+            let available: Vec<&str> = devices
+                .iter()
+                .filter(|d| d.path == full_path[0] || d.path.starts_with(&scope_prefix))
+                .map(|d| d.path.as_str())
+                .collect();
+            let hint = if available.is_empty() {
+                String::new()
+            } else {
+                format!("; available targets under `{}`: {}", full_path[0], available.join(", "))
+            };
+            diagnostics.push(Diagnostic {
+                code: "E0305".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mk.clone(),
+                span: auto.span,
+                message: format!(
+                    "unmatched automation target `{}` (no device `{}` found){hint}",
+                    full_path.join("."),
+                    node_prefix
+                ),
+            });
+            continue;
+        };
+        let pidx = resolve_param_idx(&dev.spec, param_name).unwrap_or(ParamIdx(0));
+        let (target_node, param) = (dev.node_id, pidx);
 
         match &auto.body {
             AutomateBody::Ramp { from, to, smooth } => {
