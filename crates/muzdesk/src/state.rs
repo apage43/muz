@@ -945,9 +945,33 @@ impl DeskState {
         {
             state.topology.piece_name = name.to_owned();
         }
-        let desk_dir = path.join(".muzdesk");
+        if let Ok(ws) = muz_score::compile_target(path)
+            && !ws.topology.spine.sections.is_empty()
+        {
+            state.topology = ws.topology;
+            state.selected_track = 0;
+        }
+        let rt_dir = muz_workspace::xdg_runtime_dir();
+        let shm_path = rt_dir.join("telemetry.shm");
+        if let Ok(reader) = muz_workspace::TelemetryShmReader::open(&shm_path)
+            && let Some(snap) = reader.try_read()
+        {
+            state.telemetry = snap;
+        }
+        let repo_root = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let desk_dir = repo_root.join(".muzdesk");
         if !desk_dir.is_dir() {
             return state;
+        }
+        if let Ok(store) = muz_workspace::CollaborationStore::open(repo_root)
+            && let Ok(rev) = store.revision()
+        {
+            state.revision = rev;
+            state.last_status = format!("Connected to FormSpine (rev {rev})");
         }
 
         if let Ok(loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes"))

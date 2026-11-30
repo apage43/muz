@@ -10,15 +10,20 @@ use muz_kernels::{
 };
 use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
 use muz_plugins::synthesize_vocals;
-use muz_proto::{VocalNoteSegment, VocalSynthRequest};
+use muz_proto::{
+    AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestCandidate,
+    RequestRecord, VocalNoteSegment, VocalSynthRequest,
+};
 use muz_rt::AudioKernel;
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
 use muz_types::{
     AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic,
-    DiagnosticSeverity, FidelitySeverity, GateMetric, GateSeverity, NodeId, SessionTopology,
-    TrackBinding, VoiceMode,
+    DiagnosticSeverity, FidelitySeverity, GateMetric, GateSeverity, NodeId, ParamIdx,
+    SessionTopology, TrackBinding, VoiceMode,
 };
+use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
+use muzdesk::{DeskLaunchOptions, run_desk};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -100,15 +105,62 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(long)]
         check_render: Option<PathBuf>,
+        #[arg(long, default_value = "1680x980")]
+        size: String,
         #[arg(long)]
         silent: bool,
     },
     /// Inspect or record `.muzdesk/notes/` entries
-    Note { path: Option<PathBuf> },
-    /// Inspect or create `.muzdesk/requests/` A/B listening checkpoints
-    Request { path: Option<PathBuf> },
+    Note {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        add: Option<String>,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, create, or answer `.muzdesk/requests/` A/B listening checkpoints
+    Request {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Candidate spec `id:label[:audio_path][:recommended]`
+        #[arg(long = "candidate")]
+        candidates: Vec<String>,
+        #[arg(long)]
+        answer: Option<String>,
+        #[arg(long)]
+        pick: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stage a `.muzdesk/changes/<ulid>.toml` parameter override against the current `.mz` tree
+    Stage {
+        path: PathBuf,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        param: String,
+        #[arg(long)]
+        from: f32,
+        #[arg(long)]
+        to: f32,
+        #[arg(long, default_value_t = 0)]
+        param_idx: u16,
+    },
     /// Apply a staged `.muzdesk/changes/<ulid>.toml` override cleanly via CAS guard
-    Apply { change_ulid: String },
+    Apply {
+        change_ulid: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
     /// Read bundled `mz` language and stdlib documentation topics
     Docs { topic: Option<String> },
 }
@@ -184,8 +236,77 @@ fn main() -> Result<()> {
             let doc = run_docs(topic.as_deref())?;
             println!("{doc}");
         }
-        other => {
-            bail!("subcommand not yet wired in wave 1A front-end: {other:?}");
+        Command::Desk {
+            path,
+            check_render,
+            size,
+            silent,
+        } => {
+            let (w, h) = parse_viewport_size(&size)?;
+            let mut opts = DeskLaunchOptions {
+                project_path: path.map(|p| p.to_string_lossy().into_owned()),
+                check_render_out: check_render
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                silent: silent || check_render.is_some(),
+                viewport: (w, h),
+                scale: 1.0,
+            };
+            if opts.check_render_out.is_some() {
+                opts.silent = true;
+            }
+            if let Some(report) = run_desk(opts)? {
+                println!(
+                    "desk check-render ok: {}x{} ({:?}, {} UI instances) -> {}",
+                    report.width,
+                    report.height,
+                    report.backend,
+                    report.instance_count,
+                    check_render.unwrap().display()
+                );
+            }
+        }
+        Command::Note {
+            path,
+            add,
+            section,
+            part,
+            json,
+        } => {
+            let root = resolve_collab_root(path.as_deref())?;
+            let out = run_note(&root, add.as_deref(), section, part, json)?;
+            println!("{out}");
+        }
+        Command::Request {
+            path,
+            prompt,
+            candidates,
+            answer,
+            pick,
+            comment,
+            json,
+        } => {
+            let root = resolve_collab_root(path.as_deref())?;
+            let out = run_request(&root, prompt, &candidates, answer, pick, comment, json)?;
+            println!("{out}");
+        }
+        Command::Stage {
+            path,
+            summary,
+            node,
+            param,
+            from,
+            to,
+            param_idx,
+        } => {
+            let root = resolve_collab_root(Some(&path))?;
+            let out = run_stage_param(&root, summary, node, param, param_idx, from, to)?;
+            println!("{out}");
+        }
+        Command::Apply { change_ulid, path } => {
+            let root = resolve_collab_root(path.as_deref())?;
+            let out = run_apply(&root, &change_ulid)?;
+            println!("{out}");
         }
     }
     Ok(())
@@ -812,6 +933,219 @@ fn sanitize_json_f64(v: f64) -> f64 {
     } else {
         v.clamp(-240.0, 240.0)
     }
+}
+
+fn parse_viewport_size(spec: &str) -> Result<(u32, u32)> {
+    let (w_str, h_str) = spec
+        .split_once('x')
+        .or_else(|| spec.split_once('X'))
+        .ok_or_else(|| anyhow::anyhow!("invalid `--size {spec}` (expected WxH, e.g. 1680x980)"))?;
+    let w: u32 = w_str.parse()?;
+    let h: u32 = h_str.parse()?;
+    if w < 320 || h < 240 {
+        bail!("viewport `--size {spec}` too small (minimum 320x240)");
+    }
+    Ok((w, h))
+}
+
+fn resolve_collab_root(path: Option<&Path>) -> Result<PathBuf> {
+    let target = path.unwrap_or_else(|| Path::new("."));
+    if target.is_dir() {
+        return Ok(target.to_path_buf());
+    }
+    if target.is_file() {
+        return Ok(target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf());
+    }
+    bail!("collaboration root does not exist: {}", target.display());
+}
+
+pub fn run_note(
+    root: &Path,
+    add_body: Option<&str>,
+    section: Option<String>,
+    part_id: Option<String>,
+    json: bool,
+) -> Result<String> {
+    let store = CollaborationStore::open(root)?;
+    if let Some(body) = add_body {
+        let rev = store.revision()?;
+        let rec = NoteRecord {
+            ulid: generate_ulid(),
+            base_revision: rev,
+            section,
+            span: None,
+            part_id,
+            body: body.to_owned(),
+            attached_changes: Vec::new(),
+        };
+        store.write_note(&rec)?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&rec)?);
+        }
+        return Ok(format!(
+            "recorded note {} (rev {}): {}",
+            rec.ulid, rec.base_revision, rec.body
+        ));
+    }
+    let notes = store.list_notes()?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&notes)?);
+    }
+    if notes.is_empty() {
+        return Ok("notes: (none)".to_owned());
+    }
+    let mut out = format!("notes ({}):\n", notes.len());
+    for n in &notes {
+        out.push_str(&format!(
+            "  - [{}] rev={} sec={} part={}: {}\n",
+            n.ulid,
+            n.base_revision,
+            n.section.as_deref().unwrap_or("-"),
+            n.part_id.as_deref().unwrap_or("-"),
+            n.body
+        ));
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+pub fn run_request(
+    root: &Path,
+    prompt: Option<String>,
+    candidate_specs: &[String],
+    answer_for: Option<String>,
+    pick: Option<String>,
+    comment: Option<String>,
+    json: bool,
+) -> Result<String> {
+    let store = CollaborationStore::open(root)?;
+    if let Some(request_ulid) = answer_for {
+        let ans = AnswerRecord {
+            ulid: generate_ulid(),
+            request_ulid: request_ulid.clone(),
+            chosen_candidate_id: pick.clone(),
+            comment,
+        };
+        store.write_answer(&ans)?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&ans)?);
+        }
+        return Ok(format!(
+            "recorded answer {} for request {} (chosen={:?})",
+            ans.ulid, request_ulid, pick
+        ));
+    }
+    if let Some(prompt_text) = prompt {
+        let rev = store.revision()?;
+        let mut candidates = Vec::new();
+        for (idx, raw) in candidate_specs.iter().enumerate() {
+            let parts: Vec<&str> = raw.split(':').collect();
+            let id = parts.first().copied().unwrap_or(if idx == 0 { "A" } else { "B" });
+            let label = parts.get(1).copied().unwrap_or(id);
+            let audio_path = parts
+                .get(2)
+                .copied()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let recommended = parts
+                .get(3)
+                .is_some_and(|s| matches!(*s, "rec" | "recommended" | "true" | "1"))
+                || (candidate_specs.len() > 1 && idx == 0 && parts.len() <= 3);
+            candidates.push(RequestCandidate {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                audio_path,
+                recommended,
+            });
+        }
+        let req = RequestRecord {
+            ulid: generate_ulid(),
+            base_revision: rev,
+            prompt: prompt_text,
+            candidates,
+        };
+        store.write_request(&req)?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&req)?);
+        }
+        return Ok(format!(
+            "recorded request {} (rev {}, {} candidates): {}",
+            req.ulid,
+            req.base_revision,
+            req.candidates.len(),
+            req.prompt
+        ));
+    }
+    let requests = store.list_requests()?;
+    let answers = store.list_answers()?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "requests": requests,
+            "answers": answers,
+        }))?);
+    }
+    if requests.is_empty() {
+        return Ok("requests: (none)".to_owned());
+    }
+    let mut out = format!("requests ({}):\n", requests.len());
+    for r in &requests {
+        let ans_summary = answers
+            .iter()
+            .filter(|a| a.request_ulid == r.ulid)
+            .map(|a| a.chosen_candidate_id.as_deref().unwrap_or("comment"))
+            .collect::<Vec<_>>();
+        out.push_str(&format!(
+            "  - [{}] rev={} ({} candidates, answers={:?}): {}\n",
+            r.ulid,
+            r.base_revision,
+            r.candidates.len(),
+            ans_summary,
+            r.prompt
+        ));
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+pub fn run_stage_param(
+    root: &Path,
+    summary: String,
+    node_path: String,
+    param_id: String,
+    param_idx: u16,
+    from_value: f32,
+    to_value: f32,
+) -> Result<String> {
+    let store = CollaborationStore::open(root)?;
+    let rev = store.revision()?;
+    let digest = compute_mz_tree_digest(root)?;
+    let change = ChangeRecord {
+        ulid: generate_ulid(),
+        base_revision: rev,
+        base_tree_digest: digest,
+        summary,
+        mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+            node_path,
+            param: ParamIdx(param_idx),
+            param_id,
+            from_value,
+            to_value,
+        })],
+    };
+    store.stage_change(&change)?;
+    Ok(format!("staged change {}", change.ulid))
+}
+
+pub fn run_apply(root: &Path, change_ulid: &str) -> Result<String> {
+    let t0 = std::time::Instant::now();
+    let store = CollaborationStore::open(root)?;
+    let new_rev = store.apply_staged_change(change_ulid, 0, None)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    Ok(format!(
+        "applied change {change_ulid} -> revision {new_rev} ({elapsed_ms:.2} ms)"
+    ))
 }
 
 pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<String> {
