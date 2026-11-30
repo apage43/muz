@@ -6,13 +6,13 @@ piece midnight_arpeggio
 
 meter 4/4
 tempo 126bpm
-key   F# minor
-form  intro:4 verse:8 chorus:8 chorus:8 outro:4
+key F# minor
+form intro:4 verse:8 chorus:8 chorus:8 outro:4
 
-harmony intro  = | F#m7 | Dmaj7 | * 2
-harmony verse  = | F#m7 | Dmaj7 | A | E | * 2
+harmony intro = | F#m7 | Dmaj7 | * 2
+harmony verse = | F#m7 | Dmaj7 | A | E | * 2
 harmony chorus = | Dmaj7 | E6 | F#m9 | C#m7 | * 2
-harmony outro  = | F#m7 | Dmaj7 | F#m9 | F#m9 |
+harmony outro = | F#m7 | Dmaj7 | F#m9 | F#m9 |
 
 patch pulse_bass(cutoff: Freq = 640Hz, drive: Ratio = 28%) : Instrument {
   node sub = osc.sine(note.freq)
@@ -43,24 +43,24 @@ patch bell_arp(cutoff: Freq = 3.2kHz) : Instrument {
 part beat in intro : Drums {
   drums {
     | kick: X . . . X . . . |
-    | hat:  . . x . . . o . | * 4
+    | hat: . . x . . . o . | * 4
   }
 }
 
 part beat in verse : Drums {
   drums {
-    | kick:  X . . . X . . . |
+    | kick: X . . . X . . . |
     | snare: . . . . X . . . |
-    | hat:   x x o x x x o x | * 8
+    | hat: x x o x x x o x | * 8
   }
   with humanize(time = 3ms, vel = 5%)
 }
 
 part beat in chorus : Drums {
   drums {
-    | kick:  X . . . X . . x |
+    | kick: X . . . X . . x |
     | snare: . . . . X . . . |
-    | hat:   X x o x X x o x | * 8
+    | hat: X x o x X x o x | * 8
   }
   with humanize(time = 3ms, vel = 6%)
 }
@@ -93,14 +93,14 @@ part arp in chorus : Poly {
   with gate(58%), humanize(time = 3ms, vel = 6%)
 }
 
-track drums_trk = beat     -> synth.drums()
-                           -> [hp(28Hz), comp(thresh = -11dB, ratio = 3.2)] -> master @ -1.5dB
-track bass_trk  = bassline -> pulse_bass(cutoff = 620Hz, drive = 28%)
-                           -> [hp(32Hz), comp(thresh = -14dB, ratio = 4.0)] -> synth_bus @ -3.0dB
-track pad_trk   = pads     -> shimmer_pad(cutoff = 1.4kHz)
-                           -> [hp(140Hz)] -> synth_bus @ -6.0dB
-track arp_trk   = arp      -> bell_arp(cutoff = 3.0kHz)
-                           -> [hp(220Hz)] -> synth_bus @ -5.5dB
+track drums_trk = beat -> synth.drums ()
+  -> [hp(28Hz), comp(thresh = -11dB, ratio = 3.2)] -> master @ -1.5dB
+track bass_trk = bassline -> pulse_bass(cutoff = 620Hz, drive = 28%)
+  -> [hp(32Hz), comp(thresh = -14dB, ratio = 4.0)] -> synth_bus @ -3.0dB
+track pad_trk = pads -> shimmer_pad(cutoff = 1.4kHz)
+  -> [hp(140Hz)] -> synth_bus @ -6.0dB
+track arp_trk = arp -> bell_arp(cutoff = 3.0kHz)
+  -> [hp(220Hz)] -> synth_bus @ -5.5dB
 
 bus synth_bus = [comp(thresh = -16dB, ratio = 3.5, sidechain = drums_trk @ -4dB)] -> master @ -1.5dB
 

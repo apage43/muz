@@ -6,14 +6,14 @@ piece polyrhythm_etude
 
 meter 4/4, bridge#1: 7/8
 tempo 118bpm, outro#1: ramp(118bpm -> 92bpm)
-key   D dorian
-form  intro:4 verse:8 chorus:8 bridge:4 chorus:8 outro:4
+key D dorian
+form intro:4 verse:8 chorus:8 bridge:4 chorus:8 outro:4
 
-harmony intro  = | Dm9 | Cmaj7 | * 2
-harmony verse  = | Dm9 | G13 | Fmaj7 | C/E | * 2
+harmony intro = | Dm9 | Cmaj7 | * 2
+harmony verse = | Dm9 | G13 | Fmaj7 | C/E | * 2
 harmony chorus = | Bbmaj7 | C6 | Dm9 | Am7 | * 2
 harmony bridge = | Gm7 | Am7 | Bbmaj7 | Csus4 |
-harmony outro  = | Dm9 | Cmaj7 | Dm9 | Dm9 |
+harmony outro = | Dm9 | Cmaj7 | Dm9 | Dm9 |
 
 bus band_bus = [hp(28Hz), comp(thresh = -14dB, ratio = 2.2)] -> master @ -1.0dB
 

@@ -5,54 +5,54 @@ use "std/perform.mz"
 
 part kit in intro : Drums {
   drums {
-    | kick:  X . . . . . x . |
-    | hat:   x . x . x . o . | * 4
+    | kick: X . . . . . x . |
+    | hat: x . x . x . o . | * 4
   }
   with humanize(time = 5ms, vel = 6%)
 }
 
 part kit in verse : Drums {
   drums {
-    | kick:  X . . x . . x . |
+    | kick: X . . x . . x . |
     | snare: . . X . . g X . |
-    | hat:   x x x x x x o x | * 8
+    | hat: x x x x x x o x | * 8
   }
   with humanize(time = 6ms, vel = 8%), swing(54%)
 }
 
 part kit in chorus : Drums {
   drums {
-    | kick:  X . x . . x X . |
+    | kick: X . x . . x X . |
     | snare: . . X . . . X g |
-    | hat:   X x o x X x o x | * 8
+    | hat: X x o x X x o x | * 8
   }
   with humanize(time = 5ms, vel = 9%), swing(53%)
 }
 
 part kit in bridge#1 : Drums {
   drums {
-    | kick:  X . . x . x . |
+    | kick: X . . x . x . |
     | snare: . . X . . . X |
-    | hat:   x x x x x o x | * 4
+    | hat: x x x x x o x | * 4
   }
   with humanize(time = 4ms, vel = 7%)
 }
 
 part kit in outro#1 : Drums {
   drums {
-    | kick:  X . . . . . . . |
-    | hat:   x . . . o . . . | * 4
+    | kick: X . . . . . . . |
+    | hat: x . . . o . . . | * 4
   }
   with humanize(time = 8ms, vel = 10%)
 }
 
 override chorus#2 / kit [bars 7..9] {
   drums {
-    | kick:  X . x . X . x . |
+    | kick: X . x . X . x . |
     | snare: . . X g . X X X |
-    | hat:   X x o x X x o o | * 2
+    | hat: X x o x X x o o | * 2
   }
 }
 
-track drums = kit -> synth.drums()
-                  -> [hp(30Hz), comp(thresh = -12dB, ratio = 3.2)] -> band_bus @ -2.0dB
+track drums = kit -> synth.drums ()
+  -> [hp(30Hz), comp(thresh = -12dB, ratio = 3.2)] -> band_bus @ -2.0dB

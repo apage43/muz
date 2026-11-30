@@ -30,7 +30,7 @@ part melody in verse : MonoLegato {
 
 part melody in chorus#1 : MonoLegato {
   score {
-    | r:q f5:q@mp( g5:q a5:q) | g5:h. f5:q | e5:q( d5:q c5:q d5:q) | a4:h. r:q | * 2
+    | r:q f5:q( g5:q a5:q)@mp | g5:h. f5:q | e5:q( d5:q c5:q d5:q) | a4:h. r:q | * 2
   }
   with gate(96%)
 }
@@ -44,15 +44,15 @@ part melody in bridge#1 : MonoLegato {
 
 override chorus#2 / melody [bars 1..5] {
   score {
-    | r:q f5:q@f( a5:q c6:q) | bb5:h a5:h | g5:q( f5:q e5:q f5:q) | d5:h. r:q |
+    | r:q f5:q( a5:q c6:q)@f | bb5:h a5:h | g5:q( f5:q e5:q f5:q) | d5:h. r:q |
   }
 }
 
 track ostinato_trk = ostinato -> glass_ostinato(cutoff = 1.8kHz, drive = 18%)
-                              -> [hp(140Hz), comp(thresh = -16dB, ratio = 2.4)] -> band_bus @ -5.5dB
+  -> [hp(140Hz), comp(thresh = -16dB, ratio = 2.4)] -> band_bus @ -5.5dB
 
 track flute_trk = melody -> concert_flute(breath_level = 14%, vib_rate = 5.2Hz)
-                         -> [hp(180Hz), comp(thresh = -18dB, ratio = 2.5)] -> master @ -2.5dB
+  -> [hp(180Hz), comp(thresh = -18dB, ratio = 2.5)] -> master @ -2.5dB
 
 automate ostinato_trk.glass_ostinato.cutoff in chorus#2 [bars 1..9]: 1.4kHz -> 3.4kHz smooth
 

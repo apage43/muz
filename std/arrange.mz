@@ -40,31 +40,31 @@ let driving_rock_tempo: Bpm = 126bpm
 let uptempo_pulse: Bpm = 142bpm
 
 // Compute total bars across a pair of consecutive sections.
-fn phrase_bars(a: Int, b: Int) : Int {
+fn phrase_bars(a: Int, b: Int): Int {
   a + b
 }
 
 // Compute an octave transposition offset in semitones.
-fn octave_shift(octaves: Int) : Semitones {
+fn octave_shift(octaves: Int): Semitones {
   octaves * 12st
 }
 
 // Compute a section dynamic level from a base level plus an arrangement lift.
-fn section_gain(base_db: Db, lift_db: Db) : Db {
+fn section_gain(base_db: Db, lift_db: Db): Db {
   base_db + lift_db
 }
 
 // Compute a bar-scaled swell duration for transitions.
-fn swell_time(ms_per_beat: Time, beats: Int) : Time {
+fn swell_time(ms_per_beat: Time, beats: Int): Time {
   ms_per_beat * beats
 }
 
 // Scale a base velocity ratio for drop-out or breakdown passages.
-fn dropout_scale(base_vel: Ratio, reduction: Ratio = 65%) : Ratio {
+fn dropout_scale(base_vel: Ratio, reduction: Ratio = 65%): Ratio {
   base_vel * reduction
 }
 
 // Compute target end tempo for a ritardando or accelerando ramp.
-fn tempo_delta(start_bpm: Bpm, shift_bpm: Bpm) : Bpm {
+fn tempo_delta(start_bpm: Bpm, shift_bpm: Bpm): Bpm {
   start_bpm + shift_bpm
 }

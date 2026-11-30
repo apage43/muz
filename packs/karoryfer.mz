@@ -6,16 +6,16 @@ asset electric_guitar_dir = "karoryfer/assets/guitar/Samples/electric"
 asset acoustic_guitar_dir = "karoryfer/assets/guitar/Samples/acoustic"
 
 // Multi-velocity round-robin electric bass.
-fn darkblack_bass(gain: Db = 0.0dB) : Instrument {
+fn darkblack_bass(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = darkblack_bass_dir, voice_mode = MonoLegato, gain = gain)
 }
 
 // Multi-velocity round-robin DI electric guitar with release samples.
-fn electric_guitar(gain: Db = 0.0dB) : Instrument {
+fn electric_guitar(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = electric_guitar_dir, voice_mode = PolyLegato, gain = gain)
 }
 
 // Multi-velocity round-robin steel-string acoustic guitar.
-fn acoustic_guitar(gain: Db = 0.0dB) : Instrument {
+fn acoustic_guitar(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = acoustic_guitar_dir, voice_mode = PolyLegato, gain = gain)
 }

@@ -28,78 +28,78 @@ asset timpani_hits_dir = "vsco-2-ce/assets/vsco/Percussion/Timpani"
 asset timpani_rolls_dir = "vsco-2-ce/assets/vsco/Percussion/Timpani/Rolls"
 asset cymbals_dir = "vsco-2-ce/assets/vsco/VSCO 1 Percussion/varMetal/Cymbals"
 
-fn violin_section(gain: Db = 0.0dB) : Instrument {
+fn violin_section(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = violin_section_sus_dir, voice_mode = PolyLegato, gain = gain)
 }
 
-fn violin_spiccato(gain: Db = 0.0dB) : Instrument {
+fn violin_spiccato(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = violin_section_spic_dir, voice_mode = Poly, gain = gain)
 }
 
-fn solo_violin(gain: Db = 0.0dB) : Instrument {
+fn solo_violin(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = solo_violin_vib_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn viola_section(gain: Db = -1.0dB) : Instrument {
+fn viola_section(gain: Db = -1.0dB): Instrument {
   sampler.dir(path = viola_section_sus_dir, voice_mode = PolyLegato, gain = gain)
 }
 
-fn cello_section(gain: Db = 0.0dB) : Instrument {
+fn cello_section(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = cello_section_sus_dir, voice_mode = PolyLegato, gain = gain)
 }
 
-fn cello_spiccato(gain: Db = 0.0dB) : Instrument {
+fn cello_spiccato(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = cello_section_spic_dir, voice_mode = Poly, gain = gain)
 }
 
-fn solo_contrabass(gain: Db = 0.0dB) : Instrument {
+fn solo_contrabass(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = solo_contrabass_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn harp(gain: Db = -1.0dB) : Instrument {
+fn harp(gain: Db = -1.0dB): Instrument {
   sampler.dir(path = harp_dir, voice_mode = Poly, gain = gain)
 }
 
-fn flute_sustain(gain: Db = 0.0dB) : Instrument {
+fn flute_sustain(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = flute_sus_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn flute_staccato(gain: Db = 0.0dB) : Instrument {
+fn flute_staccato(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = flute_stac_dir, voice_mode = Poly, gain = gain)
 }
 
-fn oboe(gain: Db = 0.0dB) : Instrument {
+fn oboe(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = oboe_vib_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn clarinet(gain: Db = 0.0dB) : Instrument {
+fn clarinet(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = clarinet_sus_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn bassoon(gain: Db = 0.0dB) : Instrument {
+fn bassoon(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = bassoon_sus_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn french_horn(gain: Db = -1.0dB) : Instrument {
+fn french_horn(gain: Db = -1.0dB): Instrument {
   sampler.dir(path = french_horn_sus_dir, voice_mode = PolyLegato, gain = gain)
 }
 
-fn trumpet(gain: Db = -1.0dB) : Instrument {
+fn trumpet(gain: Db = -1.0dB): Instrument {
   sampler.dir(path = trumpet_sus_dir, voice_mode = MonoLegato, gain = gain)
 }
 
-fn tenor_trombone(gain: Db = -1.0dB) : Instrument {
+fn tenor_trombone(gain: Db = -1.0dB): Instrument {
   sampler.dir(path = tenor_trombone_sus_dir, voice_mode = PolyLegato, gain = gain)
 }
 
-fn timpani_hits(gain: Db = 0.0dB) : Instrument {
+fn timpani_hits(gain: Db = 0.0dB): Instrument {
   sampler.dir(path = timpani_hits_dir, voice_mode = Poly, gain = gain)
 }
 
-fn timpani_rolls(gain: Db = -1.0dB) : Instrument {
+fn timpani_rolls(gain: Db = -1.0dB): Instrument {
   sampler.dir(path = timpani_rolls_dir, voice_mode = Poly, gain = gain)
 }
 
-fn cymbals(gain: Db = -3.0dB) : Instrument {
+fn cymbals(gain: Db = -3.0dB): Instrument {
   sampler.dir(path = cymbals_dir, voice_mode = Poly, gain = gain)
 }

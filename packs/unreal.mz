@@ -16,46 +16,46 @@ asset metal_gtx_chords_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Pro
 asset metal_gtx_arp_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Programs/05-Simple Arpeggio.sfz"
 
 // Clean/crunch DI electric guitar with keyswitched articulation control.
-fn standard_guitar(gain: Db = 0.0dB) : Instrument {
+fn standard_guitar(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = standard_guitar_ksop_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Double-tracked XTracking stereo electric guitar.
-fn standard_guitar_double(gain: Db = -1.5dB) : Instrument {
+fn standard_guitar_double(gain: Db = -1.5dB): Instrument {
   sampler.sfz(path = standard_guitar_ksop_xt_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Velocity-switched electric guitar for straightforward score parts.
-fn standard_guitar_velocity(gain: Db = 0.0dB) : Instrument {
+fn standard_guitar_velocity(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = standard_guitar_vsop_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Velocity-switched double-tracked electric guitar.
-fn standard_guitar_velocity_double(gain: Db = -1.5dB) : Instrument {
+fn standard_guitar_velocity_double(gain: Db = -1.5dB): Instrument {
   sampler.sfz(path = standard_guitar_vsop_xt_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Full high-gain-ready DI electric guitar (all articulations and releases).
-fn metal_gtx_full(gain: Db = 0.0dB) : Instrument {
+fn metal_gtx_full(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = metal_gtx_full_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Lightweight Metal-GTX program for rapid arrangement sketching.
-fn metal_gtx_lite(gain: Db = 0.0dB) : Instrument {
+fn metal_gtx_lite(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = metal_gtx_lite_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Wide XTracking double-tracked Metal-GTX rhythm guitar.
-fn metal_gtx_double(gain: Db = -1.5dB) : Instrument {
+fn metal_gtx_double(gain: Db = -1.5dB): Instrument {
   sampler.sfz(path = metal_gtx_xt_sfz, voice_mode = PolyLegato, gain = gain)
 }
 
 // Strummable chord-bank wrapper for rhythm sketches.
-fn standard_guitar_chords(gain: Db = -1.0dB) : Instrument {
+fn standard_guitar_chords(gain: Db = -1.0dB): Instrument {
   sampler.sfz(path = standard_guitar_chords_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Arpeggio-voiced electric guitar program.
-fn standard_guitar_arpeggio(gain: Db = -1.0dB) : Instrument {
+fn standard_guitar_arpeggio(gain: Db = -1.0dB): Instrument {
   sampler.sfz(path = standard_guitar_arp_sfz, voice_mode = Poly, gain = gain)
 }

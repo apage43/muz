@@ -7,47 +7,47 @@ piece centrifuge
 
 meter 4/4, bridge#1: 7/8
 tempo 124bpm, outro#1: ramp(124bpm -> 98bpm)
-key   E minor
-form  intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4
+key E minor
+form intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4
 
-harmony intro  = | Em7 | Cmaj7 | * 2
-harmony verse  = | Em7 | Cmaj7 | G | D/F# | * 2
+harmony intro = | Em7 | Cmaj7 | * 2
+harmony verse = | Em7 | Cmaj7 | G | D/F# | * 2
 harmony chorus = | Cmaj7 | D6 | Em9 | Bm7 | * 2
 harmony bridge = | Am7 | Bm7 | Cmaj7 | Dsus4 |
-harmony outro  = | Em7 | Cmaj7 | Em9 | Em9 |
+harmony outro = | Em7 | Cmaj7 | Em9 | Em9 |
 
 patch glass_lead(cutoff: Freq = 1.8kHz, drive: Ratio = 25%) : Instrument {
-  node lfo  = osc.sine(5.2Hz)
+  node lfo = osc.sine(5.2Hz)
   node osc1 = osc.saw(note.freq * detune(+4c))
   node osc2 = osc.saw(note.freq * detune(-4c))
-  node flt  = filter.svf_lp((osc1 + osc2) * 0.5, cutoff + lfo * 180Hz, q = 0.8)
-  node env  = env.adsr(8ms, 180ms, 65%, 240ms)
+  node flt = filter.svf_lp((osc1 + osc2) * 0.5, cutoff + lfo * 180Hz, q = 0.8)
+  node env = env.adsr(8ms, 180ms, 65%, 240ms)
   out stereo(tanh(flt * (1 + drive * 3)) * env * note.vel)
 }
 
 part drums_main in verse : Drums {
   drums {
-    | kick:  X . . . x . x . |
+    | kick: X . . . x . x . |
     | snare: . . X . . . X g |
-    | hat:   x x x x x x o x | * 8
+    | hat: x x x x x x o x | * 8
   }
   with humanize(time = 6ms, vel = 8%)
 }
 
 part drums_main in chorus : Drums {
   drums {
-    | kick:  X . x . x . X . |
+    | kick: X . x . x . X . |
     | snare: . . X . . . X . |
-    | hat:   X x o x X x o x | * 8
+    | hat: X x o x X x o x | * 8
   }
   with humanize(time = 5ms, vel = 9%)
 }
 
 part drums_main in bridge#1 : Drums {
   drums {
-    | kick:  X . . x . x . |
+    | kick: X . . x . x . |
     | snare: . . X . . . X |
-    | hat:   x x x x x o x | * 4
+    | hat: x x x x x o x | * 4
   }
   with humanize(time = 4ms, vel = 7%)
 }
@@ -80,18 +80,18 @@ override chorus#2 / gtr_rhythm [bars 7..9] {
   }
 }
 
-track kit   = drums_main -> synth.drums()
-                         -> [hp(28Hz), comp(thresh = -12dB, ratio = 3.0)] -> band_bus @ -2.0dB
-track gtr   = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
-                         -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB
-track lead  = lead_synth -> glass_lead(cutoff = 1.8kHz, drive = 25%)
-                         -> [hp(120Hz)] -> band_bus @ -5.0dB
-track vocal = lead_vox   -> vocal.synth()
-                         -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
+track kit = drums_main -> synth.drums ()
+  -> [hp(28Hz), comp(thresh = -12dB, ratio = 3.0)] -> band_bus @ -2.0dB
+track gtr = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
+  -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB
+track lead = lead_synth -> glass_lead(cutoff = 1.8kHz, drive = 25%)
+  -> [hp(120Hz)] -> band_bus @ -5.0dB
+track vocal = lead_vox -> vocal.synth()
+  -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
 
 bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> master @ -1.0dB
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-gate vocal:  prosody(max_phrase = 5.5s), range(G3..F5)
+gate vocal: prosody(max_phrase = 5.5s), range(G3..F5)
 gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)

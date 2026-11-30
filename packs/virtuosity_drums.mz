@@ -11,41 +11,41 @@ asset room_mic_sfz = "virtuosity-drums/assets/Programs/07-room-mic.sfz"
 asset vintage_mic_sfz = "virtuosity-drums/assets/Programs/08-vintage-mic.sfz"
 
 // Lightweight stereo drum kit for fast tracking and sketching.
-fn basic_kit(gain: Db = 0.0dB) : Instrument {
+fn basic_kit(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = basic_kit_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Full multi-mic acoustic drum kit with all articulations.
-fn full_kit(gain: Db = 0.0dB) : Instrument {
+fn full_kit(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = full_kit_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Isolated close kick microphone bus for discrete kick processing.
-fn kick_mic(gain: Db = 0.0dB) : Instrument {
+fn kick_mic(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = kick_mic_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Isolated close snare microphone bus for discrete snare processing.
-fn snare_mic(gain: Db = 0.0dB) : Instrument {
+fn snare_mic(gain: Db = 0.0dB): Instrument {
   sampler.sfz(path = snare_mic_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Stereo overhead microphones for cymbals and kit glue.
-fn overhead_mic(gain: Db = -2.0dB) : Instrument {
+fn overhead_mic(gain: Db = -2.0dB): Instrument {
   sampler.sfz(path = overhead_mic_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Mid-distance kit microphones for punchy room tone.
-fn mid_mic(gain: Db = -4.0dB) : Instrument {
+fn mid_mic(gain: Db = -4.0dB): Instrument {
   sampler.sfz(path = mid_mic_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Ambient room microphones for size and parallel crush buses.
-fn room_mic(gain: Db = -6.0dB) : Instrument {
+fn room_mic(gain: Db = -6.0dB): Instrument {
   sampler.sfz(path = room_mic_sfz, voice_mode = Poly, gain = gain)
 }
 
 // Character vintage microphone perspective.
-fn vintage_mic(gain: Db = -3.0dB) : Instrument {
+fn vintage_mic(gain: Db = -3.0dB): Instrument {
   sampler.sfz(path = vintage_mic_sfz, voice_mode = Poly, gain = gain)
 }
