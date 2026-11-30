@@ -942,11 +942,23 @@ impl MainThreadHost {
         input_digest: u64,
     ) -> Result<HostedPluginKernel, HostError> {
         let mut config = config.validate()?;
+        config.offline |= self.slot(handle)?.settings.offline_render;
+        self.activate_in_mode(handle, config, node_id, input_digest)
+    }
+
+    /// Selects the processing mode from the transport that will drive this instance.
+    pub fn activate_in_mode(
+        &mut self,
+        handle: PluginHandle,
+        config: ActivationConfig,
+        node_id: NodeId,
+        input_digest: u64,
+    ) -> Result<HostedPluginKernel, HostError> {
+        let config = config.validate()?;
         let slot = self.slot(handle)?;
         if slot.active {
             return Err(HostError::AlreadyActive);
         }
-        config.offline |= slot.settings.offline_render;
         let activation = slot.controller.activate(config)?;
         let (to_audio, params_in) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         let (params_out, from_audio) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
@@ -1979,6 +1991,12 @@ impl PortBuffers {
         assert!(channel < count && frames <= self.max_frames);
         // SAFETY: the pointer addresses `max_frames` samples owned by `self`.
         unsafe { std::slice::from_raw_parts_mut(self.pointers[first + channel], frames) }
+    }
+
+    pub(crate) fn is_quiet(&self, frames: usize) -> bool {
+        self._storage
+            .chunks_exact(self.max_frames)
+            .all(|ch| ch[..frames].iter().all(|&v| v == 0.))
     }
 
     pub(crate) fn clear(&mut self, frames: usize) {

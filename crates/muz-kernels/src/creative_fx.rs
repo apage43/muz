@@ -13,10 +13,10 @@ use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 use std::{f32::consts::TAU, f64::consts::PI};
 
 macro_rules! effect {
-    ($name:ty, $magic:expr, $state:ident, $rate:ident, $reset:block $(, $hook:item)?) => {
+    ($name:ty, $magic:expr, $state:ident, $rate:ident, $reset:block $(, $hook:item)*) => {
         impl Unit for $name {
             const MAGIC: u32 = $magic;
-            $($hook)?
+            $($hook)*
             fn reset(&mut self, $rate: u32) {
                 let $state = self;
                 $reset
@@ -239,12 +239,88 @@ struct Disperser {
     current: [f64; 32],
     active: u32,
     target: [f64; 32],
+    gains: [f64; 32],
+    settled: bool,
     key: Option<(f32, usize, f32, f32)>,
 }
 payload!(Disperser, stages, last, current, active);
-effect!(Disperser, 0x41505033, s, _rate, {
-    *s = Self::default();
-});
+effect!(
+    Disperser,
+    0x41505033,
+    s,
+    _rate,
+    {
+        *s = Self::default();
+    },
+    fn process_span(
+        &mut self,
+        p: &[f32],
+        ramps: &mut [crate::processor::Ramp],
+        rate: f32,
+        a: &mut AudioBlock<'_>,
+    ) -> bool {
+        if !self.settled || ramps.iter().any(|r| r.remaining != 0) {
+            return false;
+        }
+        let count = (p[1].round() as usize).clamp(1, 32);
+        if self.key != Some((p[0], count, p[4], rate)) {
+            return false;
+        }
+        if self.last.iter().all(|x| x.abs() < 1e-100)
+            && self
+                .stages
+                .iter()
+                .all(|s| s[..count].iter().all(|x| x.abs() < 1e-100))
+            && a.inputs
+                .iter()
+                .all(|ch| ch[..a.frames].iter().all(|&v| v == 0.))
+        {
+            self.last = [0.; 2];
+            self.stages = [[0.; 32]; 2];
+            for out in &mut *a.outputs {
+                out[..a.frames].fill(0.);
+            }
+            return true;
+        }
+        if p[2] != 0. || a.outputs.len() != 2 {
+            return false;
+        }
+        // With zero feedback a stage can run across a whole channel tile.
+        for ch in 0..2 {
+            let input = a.inputs.get(ch).or(a.inputs.first());
+            let output = &mut a.outputs[ch][..a.frames];
+            for (idx, tile) in output.chunks_mut(256).enumerate() {
+                let mut wet = [0.; 256];
+                let wet = &mut wet[..tile.len()];
+                let dry = |i| input.map_or(0., |src| safe(src[idx * 256 + i]));
+                for (i, v) in wet.iter_mut().enumerate() {
+                    *v = f64::from(dry(i));
+                }
+                for (state, &gain) in self.stages[ch][..count].iter_mut().zip(&self.gains) {
+                    let mut z = *state;
+                    for s in &mut *wet {
+                        let v = (*s - z) * gain;
+                        let low = v + z;
+                        z = low + v;
+                        *s = 2. * low - *s;
+                    }
+                    *state = z;
+                }
+                self.last[ch] = wet[wet.len() - 1];
+                let mix = p[3].clamp(0., 1.);
+                for (i, v) in tile.iter_mut().enumerate() {
+                    let x = dry(i);
+                    *v = safe(x + mix * (wet[i] as f32 - x));
+                }
+            }
+        }
+        true
+    },
+    fn restored(&mut self) {
+        self.key = None;
+        self.settled = false;
+    }
+);
 impl Disperser {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let count = (p[1].round() as usize).clamp(1, 32);
@@ -261,6 +337,7 @@ impl Disperser {
                 }
             }
             self.key = Some(key);
+            self.settled = false;
         }
         if count < previous {
             for channel in &mut self.stages {
@@ -268,19 +345,22 @@ impl Disperser {
             }
         }
         self.active = count as u32;
-        let step = 1. - (-1. / (f64::from(rate) * 0.001)).exp();
-        let mut gains = [0.; 32];
-        for i in 0..count {
-            let g = &mut self.current[i];
-            *g += (self.target[i] - *g) * step;
-            if (self.target[i] - *g).abs() <= self.target[i] * 1e-9 {
-                *g = self.target[i];
+        if !self.settled {
+            self.settled = true;
+            let step = 1. - (-1. / (f64::from(rate) * 0.001)).exp();
+            for i in 0..count {
+                let g = &mut self.current[i];
+                *g += (self.target[i] - *g) * step;
+                if (self.target[i] - *g).abs() <= self.target[i] * 1e-9 {
+                    *g = self.target[i];
+                }
+                self.settled &= *g == self.target[i];
+                self.gains[i] = *g / (1. + *g);
             }
-            gains[i] = *g / (1. + *g);
         }
         let y = std::array::from_fn(|ch| {
             let mut wet = f64::from(x[ch]) + f64::from(p[2].clamp(-0.95, 0.95)) * self.last[ch];
-            for (state, gain) in self.stages[ch][..count].iter_mut().zip(gains) {
+            for (state, gain) in self.stages[ch][..count].iter_mut().zip(&self.gains) {
                 let v = (wet - *state) * gain;
                 let low = v + *state;
                 *state = low + v;
@@ -431,12 +511,12 @@ effect!(Stereo, 0x53544532, s, rate, {
 });
 impl Stereo {
     fn sample(&mut self, p: &[f32], rate: f32, mut x: [f32; 2]) -> [f32; 2] {
-        let delay = self.delay.read(p[1].abs().min(60.) * 0.001 * rate);
-        self.delay.push(x);
+        let dry = x;
         if p[1].abs() >= 0.001 {
             let ch = usize::from(p[1] >= 0.);
-            x[ch] = delay[ch];
+            x[ch] = self.delay.read(p[1].abs().min(60.) * 0.001 * rate)[ch];
         }
+        self.delay.push(dry);
         let mid = 0.5 * (x[0] + x[1]);
         let side = 0.5 * (x[0] - x[1]);
         let bass = lowpass(&mut self.side_low, side, p[2], rate);
@@ -473,6 +553,9 @@ struct Drive {
     dc_out: [f32; 2],
     stages: usize,
     taps: [f32; FIR_TAPS],
+    // Derived gain and filter coefficients; never part of a DSP checkpoint.
+    controls: [f32; 6],
+    coefficients: [f32; 5],
 }
 impl Default for Drive {
     fn default() -> Self {
@@ -485,6 +568,8 @@ impl Default for Drive {
             dc_out: [0.; 2],
             stages: 0,
             taps: drive_taps(),
+            controls: [f32::NAN; 6],
+            coefficients: [0.; 5],
         }
     }
 }
@@ -504,6 +589,31 @@ effect!(
     },
     fn latency_frames(&self) -> u32 {
         [0, 16, 24][self.stages]
+    },
+    fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
+        if self.tone != [0.; 2]
+            || self.dc_in != [0.; 2]
+            || self.dc_out != [0.; 2]
+            || !self.dry.silent()
+            || audio
+                .inputs
+                .iter()
+                .take(2)
+                .any(|ch| ch[..audio.frames].iter().any(|&x| x != 0.))
+            || self.up[..self.stages]
+                .iter()
+                .chain(&self.down[..self.stages])
+                .any(|f| !f.silent())
+        {
+            return false;
+        }
+        self.dry.advance_zeros(audio.frames);
+        for stage in 0..self.stages {
+            let n = audio.frames * (2 << stage);
+            self.up[stage].advance_zeros(n);
+            self.down[stage].advance_zeros(n);
+        }
+        true
     }
 );
 fn drive_taps() -> [f32; FIR_TAPS] {
@@ -529,37 +639,42 @@ fn drive_taps() -> [f32; FIR_TAPS] {
     taps.map(|t| (t / dc) as f32)
 }
 impl Drive {
-    fn oversample(
-        &mut self,
-        x: [f32; 2],
-        stage: usize,
-        shape: impl Fn(f32) -> f32 + Copy,
-    ) -> [f32; 2] {
-        if stage == self.stages {
+    fn oversample(&mut self, x: [f32; 2], shape: impl Fn(f32) -> f32 + Copy) -> [f32; 2] {
+        if self.stages == 0 {
             return x.map(shape);
         }
-        self.up[stage].push(x.map(|v| 2. * v));
-        let even = self.up[stage].read(&self.taps);
-        self.up[stage].push([0.; 2]);
-        let odd = self.up[stage].read(&self.taps);
-        let even = self.oversample(even, stage + 1, shape);
-        let odd = self.oversample(odd, stage + 1, shape);
-        self.down[stage].push(even);
-        let wet = self.down[stage].read(&self.taps);
-        self.down[stage].push(odd);
-        wet
+        let mut outer = self.up[0].upsample(x, &self.taps);
+        for item in &mut outer {
+            *item = if self.stages == 2 {
+                let inner = self.up[1].upsample(*item, &self.taps).map(|p| p.map(shape));
+                self.down[1].decimate(inner, &self.taps)
+            } else {
+                item.map(shape)
+            };
+        }
+        self.down[0].decimate(outer, &self.taps)
     }
 
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let mode = p[1].round() as u32;
         let drive = p[0].clamp(0., 64.);
         let bias = p[3].clamp(-1., 1.) * drive;
-        let norm = if mode == 0 {
-            drive.tanh().max(1e-8)
-        } else {
-            1.
-        };
-        let offset = shaper(bias, mode);
+        let controls = [drive, p[1], bias, p[2], p[5], rate];
+        if self.controls != controls {
+            self.controls = controls;
+            self.coefficients = [
+                if mode == 0 {
+                    drive.tanh().max(1e-8)
+                } else {
+                    1.
+                },
+                shaper(bias, mode),
+                (-TAU * 10. / rate).exp(),
+                -(-TAU * (p[2] / rate).clamp(0., 0.49)).exp_m1(),
+                db_gain(p[5].clamp(-96., 36.)),
+            ];
+        }
+        let [norm, offset, pole, tone, gain] = self.coefficients;
         let shape = |v| {
             if mode == 0 && drive == 1. && bias == 0. {
                 v
@@ -574,25 +689,25 @@ impl Drive {
             self.dry.read(latency as f32)
         };
         self.dry.push(x);
-        let mut wet = self.oversample(x, 0, shape);
+        let mut wet = self.oversample(x, shape);
         if mode == 0 && drive == 1. && bias == 0. {
             wet = dry;
         }
         for (ch, sample) in wet.iter_mut().enumerate() {
             if bias != 0. {
-                let pole = (-TAU * 10. / rate).exp();
                 let blocked = *sample - self.dc_in[ch] + pole * self.dc_out[ch];
                 self.dc_in[ch] = *sample;
                 self.dc_out[ch] = blocked;
                 *sample = blocked;
             }
             if p[2] < 19500. {
-                *sample = lowpass(&mut self.tone[ch], *sample, p[2], rate);
+                self.tone[ch] += tone * (*sample - self.tone[ch]);
+                *sample = self.tone[ch];
             } else {
                 self.tone[ch] = *sample;
             }
         }
-        wet_mix(dry, wet, p[4]).map(|v| v * db_gain(p[5].clamp(-96., 36.)))
+        wet_mix(dry, wet, p[4]).map(|v| v * gain)
     }
 }
 

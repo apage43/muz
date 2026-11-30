@@ -105,3 +105,17 @@ macro_rules! payload {
         }
     }
 }
+
+// Recomputed from parameters before use. Derived coefficients occupy no snapshot bytes.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Derived<T>(pub(crate) T);
+impl<T: Default> State for Derived<T> {
+    const SIZE: usize = 0;
+    fn encode(&self, _: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
+        Ok(())
+    }
+    fn decode(&mut self, _: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
+        self.0 = T::default();
+        Ok(())
+    }
+}

@@ -11,6 +11,16 @@ pub(crate) trait Unit: State + Send {
     fn advance_silence(&mut self, _audio: &AudioBlock<'_>) -> bool {
         false
     }
+    // Returning true consumes the whole event-free interval, including its ramps.
+    fn process_span(
+        &mut self,
+        _params: &[f32],
+        _ramps: &mut [Ramp],
+        _rate: f32,
+        _audio: &mut AudioBlock<'_>,
+    ) -> bool {
+        false
+    }
     fn restored(&mut self) {}
     fn event(&mut self, _event: GestureKind, _rate: u32) {}
     fn tick(&mut self, params: &[f32], rate: f32, input: [f32; 2]) -> [f32; 2];
@@ -48,6 +58,23 @@ impl<U: Unit> Engine<U> {
             values: defaults.clone(),
             defaults,
             unit,
+        }
+    }
+    pub(crate) fn apply_event(&mut self, kind: GestureKind) {
+        let (idx, value, frames) = match kind {
+            GestureKind::ParamSet { param, value } => (param, value, 0),
+            GestureKind::ParamLinearRamp {
+                param,
+                target,
+                duration_frames,
+            } => (param, target, duration_frames),
+            other => {
+                self.unit.event(other, self.rate);
+                return;
+            }
+        };
+        if let Some(ramp) = self.ramps.get_mut(idx.0 as usize) {
+            ramp.set(value, frames);
         }
     }
     pub(crate) fn configure(&mut self, index: ParamIdx, value: f32) {
@@ -114,35 +141,29 @@ impl<U: Unit> AudioKernel for Engine<U> {
         }
     }
     fn process(&mut self, _t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
-        if events.is_empty()
-            && self.ramps.iter().all(|r| r.remaining == 0)
-            && self.unit.advance_silence(audio)
-        {
-            for out in &mut *audio.outputs {
-                out[..audio.frames].fill(0.);
+        if events.is_empty() {
+            if self.ramps.iter().all(|r| r.remaining == 0) && self.unit.advance_silence(audio) {
+                for out in &mut *audio.outputs {
+                    out[..audio.frames].fill(0.);
+                }
+                return;
             }
-            return;
+            for (v, ramp) in self.values.iter_mut().zip(&self.ramps) {
+                *v = ramp.value;
+            }
+            if self
+                .unit
+                .process_span(&self.values, &mut self.ramps, self.rate as f32, audio)
+            {
+                return;
+            }
         }
         let mut events = events.iter().peekable();
         let mut refresh = true;
         for i in 0..audio.frames {
             while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
-                let (idx, v, frames) = match e.kind {
-                    GestureKind::ParamSet { param, value } => (param, value, 0),
-                    GestureKind::ParamLinearRamp {
-                        param,
-                        target,
-                        duration_frames,
-                    } => (param, target, duration_frames),
-                    kind => {
-                        self.unit.event(kind, self.rate);
-                        continue;
-                    }
-                };
-                if let Some(r) = self.ramps.get_mut(idx.0 as usize) {
-                    r.set(v, frames);
-                    refresh = true;
-                }
+                self.apply_event(e.kind);
+                refresh = true;
             }
             if refresh {
                 refresh = false;

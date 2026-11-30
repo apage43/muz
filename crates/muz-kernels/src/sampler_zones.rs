@@ -199,6 +199,13 @@ impl SampleZoneKernel {
 }
 impl Unit for Zones {
     const MAGIC: u32 = 0x5a4f4e46;
+    fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
+        if !self.timeline.is_empty() || self.voices.iter().any(|v| v.stage != 0) {
+            return false;
+        }
+        self.frame = self.frame.wrapping_add(audio.frames as u64);
+        true
+    }
     fn reset(&mut self, _: u32) {
         self.voices.fill(Default::default());
         self.next = 0;

@@ -13,6 +13,8 @@ use muz_types::*;
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::TAU;
 use std::path::Path;
+mod tiles;
+use tiles::Tiles;
 
 const LINE: usize = 4096;
 pub(crate) const STRIDE: usize = LINE + 4;
@@ -44,9 +46,15 @@ pub(crate) fn string_step(
     y
 }
 
-fn node(op: &PatchOp, r: &[f32], s: &mut [f32], base: usize, gate: f32, rate: f32) -> f32 {
+fn node(
+    op: &PatchOp,
+    v: impl Fn(u16) -> f32,
+    s: &mut [f32],
+    base: usize,
+    gate: f32,
+    rate: f32,
+) -> f32 {
     use PatchOp::*;
-    let v = |i: u16| r[i as usize];
     match op {
         &Tanh(i) => v(i).tanh(),
         &Clip { src, min, max } => v(src).clamp(min, max),
@@ -59,7 +67,7 @@ fn node(op: &PatchOp, r: &[f32], s: &mut [f32], base: usize, gate: f32, rate: f3
             let phase = &mut s[state_slot as usize];
             let x = *phase;
             let step = (finite(v(freq)) / rate).clamp(0., 0.5);
-            *phase = (x + step).fract();
+            *phase = advance_phase(x, step);
             match op {
                 OscSine { .. } => (x * TAU).sin(),
                 OscTriangle { .. } => 1. - 4. * (x - 0.5).abs(),
@@ -406,6 +414,7 @@ struct Plan {
     rate: u32,
     delay: Vec<DelayLayout>,
     slots: Vec<usize>,
+    wave_count: usize,
     writes: Vec<DelayWritePlan>,
     keys: Vec<(usize, f32)>,
     stride: usize,
@@ -421,6 +430,7 @@ impl Plan {
         let mut writes = Vec::new();
         let mut keys = Vec::new();
         let mut nodes = 0;
+        let mut wave_count = 0;
         for (i, op) in p.ops.iter().enumerate() {
             match *op {
                 DelayRead {
@@ -439,6 +449,10 @@ impl Plan {
                     input: input as usize,
                     tap: None,
                 }),
+                Wavetable { .. } => {
+                    slots[i] = wave_count;
+                    wave_count += 1;
+                }
                 WaveguideString { .. } => legacy_delay = true,
                 KeysHeld { gap_s } => keys.push((i, gap_s)),
                 _ => {}
@@ -497,6 +511,7 @@ impl Plan {
             delay,
             slots,
             writes,
+            wave_count,
             keys,
             stride,
             nodes,
@@ -539,9 +554,17 @@ impl Shape {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct BandSelection {
+    harmonics: usize,
+    step: f32,
+    index: usize,
+    blend: f32,
+}
+
 struct MipFrame {
     harmonics: usize,
-    levels: Vec<Vec<f32>>,
+    levels: Vec<Vec<[f32; 4]>>,
 }
 impl MipFrame {
     fn new(samples: &[f32], planner: &mut FftPlanner<f32>) -> Self {
@@ -563,36 +586,91 @@ impl MipFrame {
                 }
             }
             inverse.process(&mut band);
-            levels.push(band.iter().map(|z| z.re / n as f32).collect());
+            let cycle: Vec<_> = band.iter().map(|z| z.re / n as f32).collect();
+            let mut padded = Vec::with_capacity(n + 3);
+            padded.push(cycle[n - 1]);
+            padded.extend_from_slice(&cycle);
+            padded.extend_from_slice(&cycle[..2]);
+            levels.push(
+                padded
+                    .windows(4)
+                    .map(|w| {
+                        let [a, b, c, d]: [f32; 4] = w.try_into().unwrap();
+                        [b, c - a, 2. * a - 5. * b + 4. * c - d, 3. * (b - c) + d - a]
+                    })
+                    .collect(),
+            );
             if keep == 1 {
                 break;
             }
         }
         Self { harmonics, levels }
     }
-    fn sample(&self, phase: f32, step: f32) -> f32 {
-        let band = (2. * self.harmonics as f32 * step).max(1.).log2();
-        let level = if band > 0. {
-            (band + 1.).min((self.levels.len() - 1) as f32)
-        } else {
-            // Crossfade into the next band before the widest band reaches Nyquist.
-            (4. * self.harmonics as f32 * step - 1.)
-                .clamp(0., 1.)
-                .min((self.levels.len() - 1) as f32)
-        };
-        let read = |wave: &[f32]| {
-            let n = wave.len();
-            let position = f64::from(phase) * n as f64;
-            let i = position as usize % n;
-            let [a, b, c, d] = [(i + n - 1) % n, i, (i + 1) % n, (i + 2) % n].map(|j| wave[j]);
-            let t = position.fract() as f32;
-            b + 0.5 * t * (c - a + t * (2. * a - 5. * b + 4. * c - d + t * (3. * (b - c) + d - a)))
-        };
-        let i = level as usize;
-        let a = read(&self.levels[i]);
-        let b = read(&self.levels[(i + 1).min(self.levels.len() - 1)]);
-        a + (b - a) * level.fract()
+    fn select_band(&self, step: f32, band_selection: &mut BandSelection) {
+        if band_selection.harmonics != self.harmonics || band_selection.step != step {
+            let band = (2. * self.harmonics as f32 * step).max(1.).log2();
+            let level = if band > 0. {
+                (band + 1.).min((self.levels.len() - 1) as f32)
+            } else {
+                // Crossfade into the next band before the widest band reaches Nyquist.
+                (4. * self.harmonics as f32 * step - 1.)
+                    .clamp(0., 1.)
+                    .min((self.levels.len() - 1) as f32)
+            };
+            let index = level as usize;
+            *band_selection = BandSelection {
+                harmonics: self.harmonics,
+                step,
+                index,
+                blend: level - index as f32,
+            };
+        }
     }
+    fn sample(&self, phase: f32, step: f32, band_selection: &mut BandSelection) -> f32 {
+        self.select_band(step, band_selection);
+        self.sample_band(phase, *band_selection)
+    }
+    #[inline]
+    fn sample_band(&self, phase: f32, band_selection: BandSelection) -> f32 {
+        let n = self.levels[0].len();
+        let position = f64::from(phase) * n as f64;
+        let whole = position as usize;
+        let i = if whole < n { whole } else { 0 };
+        let t = (position - whole as f64) as f32;
+        let read = |wave: &[[f32; 4]]| {
+            let [b, c1, c2, c3] = wave[i];
+            b + 0.5 * t * (c1 + t * (c2 + t * c3))
+        };
+        let i = band_selection.index;
+        let a = read(&self.levels[i]);
+        if band_selection.blend == 0. {
+            return a;
+        }
+        let b = read(&self.levels[(i + 1).min(self.levels.len() - 1)]);
+        a + (b - a) * band_selection.blend
+    }
+}
+
+#[inline]
+fn table_sample(
+    table: &[MipFrame],
+    phase: f32,
+    step: f32,
+    position: f32,
+    band: &mut BandSelection,
+) -> f32 {
+    if table.is_empty() {
+        return 0.;
+    }
+    let pos = finite(position).clamp(0., 1.) * (table.len() - 1) as f32;
+    let j = pos as usize;
+    let frac = pos - j as f32;
+    let a = table[j].sample(phase, step, band);
+    if frac == 0. {
+        return a;
+    }
+    let b = table[(j + 1).min(table.len() - 1)].sample(phase, step, band);
+    a + (b - a) * frac
 }
 
 struct Zone {
@@ -694,6 +772,16 @@ impl Zone {
 fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0. }
 }
+#[inline]
+fn advance_phase(phase: f32, step: f32) -> f32 {
+    let next = phase + step;
+    if (0. ..2.).contains(&next) {
+        if next >= 1. { next - 1. } else { next }
+    } else {
+        next.fract()
+    }
+}
+
 fn blep(phase: f32, step: f32) -> f32 {
     if step == 0. {
         return 0.;
@@ -829,6 +917,7 @@ pub(crate) struct StepContext<'a> {
     assets: &'a Assets,
     s: &'a mut [f32],
     nodes: &'a mut [NodeState],
+    bands: &'a mut [BandSelection],
     pub(crate) params: &'a [f32],
     c: Context<'a>,
 }
@@ -843,6 +932,10 @@ impl StepContext<'_> {
     }
 
     pub(crate) fn eval(&mut self, i: usize, r: &[f32]) -> f32 {
+        self.eval_with(i, &self.p.ops[i], |j| r[usize::from(j)])
+    }
+    #[inline]
+    fn eval_with(&mut self, i: usize, op: &PatchOp, at: impl Fn(u16) -> f32) -> f32 {
         use PatchOp::*;
         let Self {
             p,
@@ -850,12 +943,11 @@ impl StepContext<'_> {
             assets,
             s,
             nodes,
+            bands,
             params,
             c,
         } = self;
         let [freq, vel, gate, rate] = c.note;
-        let at = |x: u16| r[x as usize];
-        let op = &p.ops[i];
         match *op {
             Const(x) => x,
             Param(idx) => params[idx.0 as usize],
@@ -898,7 +990,7 @@ impl StepContext<'_> {
                 let step = (finite(at(freq) + at(fm)) / rate).clamp(0., 0.45);
                 let phase_state = &mut s[state_slot as usize];
                 let u = (*phase_state + finite(at(phase))).rem_euclid(1.);
-                *phase_state = (*phase_state + step).fract();
+                *phase_state = advance_phase(*phase_state, step);
                 match waveform {
                     0 => (TAU * u).sin(),
                     1 => 2. * u - 1. - blep(u, step),
@@ -932,16 +1024,8 @@ impl StepContext<'_> {
                 let phase = &mut s[state_slot as usize];
                 let table = &assets.waves[table_idx as usize];
                 let (u, dt) = warp_phase(*phase, step, warp_mode, finite(at(warp)));
-                *phase = (*phase + step).fract();
-                if table.is_empty() {
-                    0.
-                } else {
-                    let pos = finite(at(position)).clamp(0., 1.) * (table.len() - 1) as f32;
-                    let j = pos as usize;
-                    let a = table[j].sample(u, dt);
-                    let b = table[(j + 1).min(table.len() - 1)].sample(u, dt);
-                    a + (b - a) * pos.fract()
-                }
+                *phase = advance_phase(*phase, step);
+                table_sample(table, u, dt, at(position), &mut bands[plan.slots[i]])
             }
             Shape {
                 table_idx,
@@ -1162,7 +1246,7 @@ impl StepContext<'_> {
                         zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
                     })
             }
-            _ => node(op, r, s, p.state_f32_slots as usize, gate, rate),
+            _ => node(op, at, s, p.state_f32_slots as usize, gate, rate),
         }
     }
 
@@ -1237,6 +1321,7 @@ fn warp_phase(p: f32, step: f32, mode: u8, warp: f32) -> (f32, f32) {
                 (0.5 / split).max(0.5 / (1. - split)),
             )
         }
+        _ if (0. ..1.).contains(&p) => return (p, step),
         _ => (p, 1.),
     };
     (phase.rem_euclid(1.), (step * stretch).min(0.45))
@@ -1267,13 +1352,13 @@ fn halfband() -> [f32; FIR_TAPS] {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fir {
-    ring: [[f32; 2]; FIR_TAPS],
+    ring: [[f32; 2]; FIR_TAPS * 2],
     cursor: u32,
 }
 impl Default for Fir {
     fn default() -> Self {
         Self {
-            ring: [[0.; 2]; FIR_TAPS],
+            ring: [[0.; 2]; FIR_TAPS * 2],
             cursor: 0,
         }
     }
@@ -1281,23 +1366,59 @@ impl Default for Fir {
 impl State for Fir {
     const SIZE: usize = <[[f32; 2]; FIR_TAPS]>::SIZE + u32::SIZE;
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
-        self.ring.encode(w)?;
+        for pair in self.ring[..FIR_TAPS].iter().rev() {
+            pair.encode(w)?;
+        }
         self.cursor.encode(w)
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
-        self.ring.decode(r)?;
+        for pair in self.ring[..FIR_TAPS].iter_mut().rev() {
+            pair.decode(r)?;
+        }
+        self.ring.copy_within(..FIR_TAPS, FIR_TAPS);
         self.cursor.decode(r)
     }
 }
 impl Fir {
+    pub(crate) fn silent(&self) -> bool {
+        self.ring[..FIR_TAPS].iter().all(|s| *s == [0.; 2])
+    }
+    pub(crate) fn advance_zeros(&mut self, frames: usize) {
+        self.cursor = ((self.cursor as usize + frames % FIR_TAPS) % FIR_TAPS) as u32;
+    }
     pub(crate) fn push(&mut self, x: [f32; 2]) {
-        self.ring[self.cursor as usize % FIR_TAPS] = x;
+        let index = FIR_TAPS - 1 - self.cursor as usize % FIR_TAPS;
+        self.ring[index] = x;
+        self.ring[index + FIR_TAPS] = x;
         self.cursor = (self.cursor + 1) % FIR_TAPS as u32;
+    }
+    // The expansion filter receives alternating input samples and explicit zeros.
+    pub(crate) fn upsample(&mut self, x: [f32; 2], h: &[f32; FIR_TAPS]) -> [[f32; 2]; 2] {
+        self.push(x.map(|v| 2. * v));
+        let mut pair = [[0.; 2]; 2];
+        let start = FIR_TAPS - self.cursor as usize % FIR_TAPS;
+        let samples = &self.ring[start..start + FIR_TAPS];
+        for (i, x) in samples.iter().step_by(2).enumerate() {
+            for ch in 0..2 {
+                pair[0][ch] += h[i * 2] * x[ch];
+                if i * 2 + 1 < FIR_TAPS {
+                    pair[1][ch] += h[i * 2 + 1] * x[ch];
+                }
+            }
+        }
+        self.push([0.; 2]);
+        pair
+    }
+    pub(crate) fn decimate(&mut self, [even, odd]: [[f32; 2]; 2], h: &[f32; FIR_TAPS]) -> [f32; 2] {
+        self.push(even);
+        let y = self.read(h);
+        self.push(odd);
+        y
     }
     pub(crate) fn read(&self, h: &[f32; FIR_TAPS]) -> [f32; 2] {
         let mut y = [0.; 2];
-        for (i, &gain) in h.iter().enumerate().filter(|(_, x)| **x != 0.) {
-            let sample = self.ring[(self.cursor as usize + FIR_TAPS - 1 - i) % FIR_TAPS];
+        let start = FIR_TAPS - self.cursor as usize % FIR_TAPS;
+        for (&gain, sample) in h.iter().zip(&self.ring[start..start + FIR_TAPS]) {
             y[0] += gain * sample[0];
             y[1] += gain * sample[1];
         }
@@ -1311,6 +1432,7 @@ pub struct Patch<B> {
     plan: Plan,
     assets: Assets,
     regs: Vec<f32>,
+    tiles: Option<Tiles>,
     notes: Vec<Note>,
     mode: VoiceMode,
     held: HeldNotes,
@@ -1323,6 +1445,8 @@ pub struct Patch<B> {
     clock: u64,
     memory: Vec<f32>,
     nodes: Vec<NodeState>,
+    bands: Vec<BandSelection>,
+    frequencies: Vec<[(u32, f32); 2]>,
     expression: Vec<f32>,
     expression_stride: usize,
     release: f32,
@@ -1457,7 +1581,35 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
             / f64::from(transport.frames.max(1));
         self.0.unit.transport = transport;
         self.0.unit.frame = 0;
-        self.0.process(transport, events, audio);
+        if !events.is_empty() && self.0.unit.tiles.is_some() && audio.outputs.len() == 2 {
+            // Tile each event-free interval. The patch clock remains relative to
+            // the original transport block across every interval.
+            let mut position = 0;
+            let mut pending = events.iter().peekable();
+            let (left, right) = audio.outputs.split_at_mut(1);
+            while position < audio.frames {
+                while let Some(event) = pending.next_if(|e| e.sample_offset as usize <= position) {
+                    self.0.apply_event(event.kind);
+                }
+                let end = pending
+                    .peek()
+                    .map_or(audio.frames, |e| audio.frames.min(e.sample_offset as usize));
+                self.0.process(
+                    transport,
+                    &[],
+                    &mut AudioBlock {
+                        inputs: &[],
+                        sidechain: &[],
+                        outputs: &mut [&mut left[0][position..end], &mut right[0][position..end]],
+                        frames: end - position,
+                        sample_rate: audio.sample_rate,
+                    },
+                );
+                position = end;
+            }
+        } else {
+            self.0.process(transport, events, audio);
+        }
     }
 }
 impl<B: Backend> SnapshotBlob for PatchKernel<B> {
@@ -1550,7 +1702,10 @@ fn build<B: Backend>(
         id,
         rate,
         Patch {
+            tiles: Tiles::new(&p),
             program: p,
+            bands: vec![BandSelection::default(); voices * plan.wave_count],
+            frequencies: vec![[(f32::NAN.to_bits(), 0.); 2]; voices],
             plan,
             assets,
             backend,
@@ -1662,9 +1817,17 @@ impl<B: Backend> Patch<B> {
             let n = &mut self.notes[i];
             let begin = i * self.expression_stride;
             let expression = &self.expression[begin..begin + self.expression_stride];
-            let freq = |pitch: f32| 440. * ((pitch - 69.) / 12.).exp2();
+            let pitch = n.pitch.value + self.bend;
+            let target = n.pitch.target + self.bend;
+            let mut freq = |slot: usize, pitch: f32| {
+                let cached = &mut self.frequencies[i][slot];
+                if cached.0 != pitch.to_bits() {
+                    *cached = (pitch.to_bits(), 440. * ((pitch - 69.) / 12.).exp2());
+                }
+                cached.1
+            };
             let note = [
-                freq(n.pitch.value + self.bend),
+                freq(0, pitch),
                 n.velocity,
                 if self.program.is_fx { 1. } else { n.gate },
                 effective_rate,
@@ -1675,11 +1838,12 @@ impl<B: Backend> Patch<B> {
                 assets: &self.assets,
                 s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
                 nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
+                bands: &mut self.bands[i * self.plan.wave_count..(i + 1) * self.plan.wave_count],
                 params,
                 c: Context {
                     note,
                     pitch: n.pitch.value + self.bend,
-                    target: freq(n.pitch.target + self.bend),
+                    target: freq(1, target),
                     age: (n.age - n.start) as f32 / effective_rate,
                     beats: ((t.start_tick.0 as f64 + subframe * ticks_per_frame) / ppq) as f32,
                     seconds: (frames / f64::from(rate)) as f32,
@@ -1712,12 +1876,30 @@ impl<B: Backend> Unit for Patch<B> {
     fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
         let frames = audio.frames;
         // Oversampled voices still have a decimation filter tail.
-        if self.factor != 1 || self.program.is_fx || self.active_mask != 0 {
+        if self.program.is_fx || self.active_mask != 0 {
             return false;
+        }
+        if self.factor > 1 {
+            let stages = self.factor.ilog2() as usize;
+            if self.down[..stages].iter().any(|f| !f.silent()) {
+                return false;
+            }
+            for (stage, fir) in self.down[..stages].iter_mut().enumerate() {
+                fir.advance_zeros(frames * (2 << stage));
+            }
         }
         self.clock += frames as u64;
         self.frame += frames as u64;
         true
+    }
+    fn process_span(
+        &mut self,
+        params: &[f32],
+        ramps: &mut [Ramp],
+        rate: f32,
+        audio: &mut AudioBlock<'_>,
+    ) -> bool {
+        self.render_tiles(params, ramps, rate, audio)
     }
     fn restored(&mut self) {
         self.active_mask = 0;

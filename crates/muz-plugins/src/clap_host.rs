@@ -37,7 +37,9 @@ use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
 use clap_sys::host::clap_host;
 use clap_sys::id::{CLAP_INVALID_ID, clap_id};
 use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
-use clap_sys::process::{CLAP_PROCESS_ERROR, clap_process};
+use clap_sys::process::{
+    CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_ERROR, CLAP_PROCESS_SLEEP, clap_process,
+};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
 use muz_types::{DeviceCategory, DeviceSpec, ParamIdx, ParamScale, ParamSpec};
@@ -219,6 +221,7 @@ struct HostShared {
     host: clap_host,
     main_thread: ThreadId,
     restart_requested: AtomicBool,
+    process_requested: AtomicBool,
     callback_requested: AtomicBool,
     state_dirty: AtomicBool,
     gui_resize: ResizeRequest,
@@ -236,11 +239,12 @@ impl HostShared {
                 version: c"0.2.0".as_ptr(),
                 get_extension: Some(host_get_extension),
                 request_restart: Some(host_request_restart),
-                request_process: Some(host_noop),
+                request_process: Some(host_request_process),
                 request_callback: Some(host_request_callback),
             },
             main_thread: thread::current().id(),
             restart_requested: AtomicBool::new(false),
+            process_requested: AtomicBool::new(false),
             callback_requested: AtomicBool::new(false),
             state_dirty: AtomicBool::new(false),
             gui_resize: ResizeRequest::default(),
@@ -266,7 +270,7 @@ static HOST_LOG: clap_host_log = clap_host_log {
 static HOST_PARAMS: clap_host_params = clap_host_params {
     rescan: Some(host_params_rescan),
     clear: Some(host_params_clear),
-    request_flush: Some(host_noop),
+    request_flush: Some(host_request_process),
 };
 static HOST_LATENCY: clap_host_latency = clap_host_latency {
     changed: Some(host_request_restart),
@@ -304,6 +308,11 @@ unsafe extern "C" fn host_get_extension(_: *const clap_host, id: *const c_char) 
     }
 }
 
+unsafe extern "C" fn host_request_process(host: *const clap_host) {
+    if let Some(s) = unsafe { shared(host) } {
+        s.process_requested.store(true, Ordering::Release);
+    }
+}
 unsafe extern "C" fn host_noop(_: *const clap_host) {}
 unsafe extern "C" fn host_request_restart(host: *const clap_host) {
     if let Some(s) = unsafe { shared(host) } {
@@ -853,6 +862,7 @@ impl PluginController for ClapController {
             started: false,
             failed: false,
             steady_time: 0,
+            sleeping: None,
             instance: self.instance.clone(),
             _attachment: attachment,
         };
@@ -1169,6 +1179,7 @@ struct ClapProcessor {
     started: bool,
     failed: bool,
     steady_time: i64,
+    sleeping: Option<(u64, f64)>,
     instance: Arc<ClapInstance>,
     // Must stay last: releases the controller only after `instance`.
     _attachment: Attachment,
@@ -1372,6 +1383,7 @@ impl PluginProcessor for ClapProcessor {
     fn reset(&mut self) {
         audio_call(|| plugin_call!(self.instance, reset));
         self.steady_time = 0;
+        self.sleeping = None;
     }
 
     fn process(&mut self, block: PluginBlock<'_, '_>) {
@@ -1383,6 +1395,31 @@ impl PluginProcessor for ClapProcessor {
             frames,
             feedback,
         } = block;
+        let requested = self
+            .instance
+            .shared
+            .process_requested
+            .swap(false, Ordering::AcqRel);
+        let input_quiet = || {
+            audio
+                .inputs
+                .iter()
+                .chain(audio.sidechain)
+                .all(|ch| ch[offset..offset + frames].iter().all(|&v| v == 0.))
+        };
+        let next_frame = transport.start_frame.saturating_add(frames as u64);
+        if self.sleeping.take() == Some((transport.start_frame, transport.tempo_bpm))
+            && !requested
+            && events.is_empty()
+            && input_quiet()
+        {
+            for ch in audio.outputs.iter_mut() {
+                ch[offset..offset + frames].fill(0.);
+            }
+            self.steady_time += frames as i64;
+            self.sleeping = Some((next_frame, transport.tempo_bpm));
+            return;
+        }
         if !self.started && !self.failed {
             let started = audio_call(|| plugin_call!(self.instance, start_processing));
             self.started = started != Some(false);
@@ -1458,6 +1495,15 @@ impl PluginProcessor for ClapProcessor {
             let status = audio_call(|| plugin_call!(self.instance, process, &data));
             if status.is_none_or(|s| s == CLAP_PROCESS_ERROR) {
                 self.outputs.samples.clear(frames);
+            } else if matches!(
+                status,
+                Some(CLAP_PROCESS_SLEEP | CLAP_PROCESS_CONTINUE_IF_NOT_QUIET)
+            ) && input_quiet()
+                && self.outputs.samples.is_quiet(frames)
+            {
+                audio_call(|| plugin_call!(self.instance, stop_processing));
+                self.started = false;
+                self.sleeping = Some((next_frame, transport.tempo_bpm));
             }
         }
         self.steady_time += frames as i64;

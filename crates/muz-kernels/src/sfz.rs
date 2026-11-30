@@ -13,6 +13,50 @@ use std::{
     sync::Arc,
 };
 
+fn decode_samples(
+    paths: &[&std::path::PathBuf],
+    rate: u32,
+) -> io::Result<Vec<(Stereo, samples::SampleMetadata)>> {
+    let decode = |path: &std::path::PathBuf| {
+        if path.as_os_str().is_empty() {
+            return Ok(((rate, Vec::new(), Vec::new()), Default::default()));
+        }
+        let path = sfz_parse::case_path(path);
+        let data = samples::decode(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        Ok((data.stereo, data.meta))
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(12)
+        .min(paths.len());
+    if workers < 2 {
+        return paths.iter().map(|p| decode(p)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut output = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(path) = paths.get(i) else { break };
+            output.push((i, decode(path)));
+        }
+        output
+    };
+    let mut output = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (1..workers)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut output = work();
+        for job in jobs {
+            output.extend(job.join().unwrap());
+        }
+        output
+    });
+    output.sort_unstable_by_key(|(i, _)| *i);
+    output.into_iter().map(|(_, v)| v).collect()
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Trigger {
     Attack,
@@ -295,8 +339,17 @@ impl SfzKernel {
         if rate < 3 || program.regions.is_empty() {
             return Err(invalid());
         }
-        let mut samples = vec![];
+        // Preserve first-use sample indices regardless of decoder completion order.
         let mut paths = HashMap::new();
+        let mut unique = Vec::new();
+        for r in &program.regions {
+            paths.entry(r.path.clone()).or_insert_with(|| {
+                unique.push(&r.path);
+                unique.len() - 1
+            });
+        }
+        let loaded = decode_samples(&unique, rate)?;
+        let (samples, metadata): (Vec<_>, Vec<_>) = loaded.into_iter().unzip();
         let mut regions = vec![];
         let mut scopes = HashMap::new();
         let mut configs = BTreeMap::<Opcodes, Arc<RegionDsp>>::new();
@@ -307,22 +360,8 @@ impl SfzKernel {
         for source in program.regions {
             let op = source.ops;
             let path = source.path;
-            let (sample, meta) = if let Some(&loaded) = paths.get(&path) {
-                loaded
-            } else {
-                let (audio, meta) = if path.as_os_str().is_empty() {
-                    ((rate, vec![], vec![]), Default::default())
-                } else {
-                    let p = sfz_parse::case_path(&path);
-                    let data = samples::decode(&p)
-                        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
-                    (data.stereo, data.meta)
-                };
-                let loaded = (samples.len(), meta);
-                samples.push(audio);
-                paths.insert(path, loaded);
-                loaded
-            };
+            let sample = paths[&path];
+            let meta = metadata[sample];
             let len = samples[sample].1.len();
             let get = |k: &str, d: &'static str| op.get(k).map_or(d, String::as_str);
             let num = |k: &str, d: f32| op.get(k).map_or(Ok(d), |s| number(s));

@@ -174,17 +174,10 @@ state!(
     }
 );
 
-impl SvfState {
-    #[inline]
-    fn process_mode(
-        &mut self,
-        x: f64,
-        mode: StageMode,
-        freq_hz: f64,
-        q: f64,
-        gain_db: f64,
-        sample_rate: f64,
-    ) -> f64 {
+#[derive(Default, Clone, Copy)]
+struct Coefficients([f64; 6]);
+impl Coefficients {
+    fn new(mode: StageMode, freq_hz: f64, q: f64, gain_db: f64, sample_rate: f64) -> Self {
         let fc = freq_hz.clamp(22.0_f64.min(sample_rate * 0.45), sample_rate * 0.45);
         let q = q.clamp(0.35, 16.0);
         let g0 = (PI * fc / sample_rate).tan();
@@ -210,6 +203,11 @@ impl SvfState {
         let a2 = g * a1;
         let a3 = g * a2;
 
+        Self([a1, a2, a3, m0, m1, m2])
+    }
+}
+impl SvfState {
+    fn process(&mut self, x: f64, Coefficients([a1, a2, a3, m0, m1, m2]): Coefficients) -> f64 {
         let v3 = x - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
@@ -240,15 +238,6 @@ fn glide_step(current: &mut f64, target: f64, coeff: f64) {
 }
 
 #[inline]
-fn asym_drive(x: f64, drive_lin: f64) -> f64 {
-    if drive_lin <= 1.001 {
-        return x;
-    }
-    let bias = 0.08 * ((drive_lin - 1.0) / 15.0).clamp(0.0, 1.0);
-    ((x * drive_lin + bias).tanh() - bias.tanh()) / drive_lin.powf(0.55)
-}
-
-#[inline]
 fn soft_limit(x: f64) -> f64 {
     const KNEE: f64 = 1.6;
     const HEADROOM: f64 = 0.6;
@@ -263,8 +252,20 @@ fn soft_limit(x: f64) -> f64 {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FilterCache {
+    key: Option<([f64; 6], u32, f64)>,
+    coefficients: [[Coefficients; STAGES]; 2],
+    drive: f64,
+    dc_pole: f64,
+    bias: f64,
+    offset: f64,
+    norm: f64,
+}
+
 state!(
     pub(crate) struct ZPlane {
+        cache: crate::state::Derived<FilterCache>,
         preset: u32,
         initialized: bool,
         current: [f64; 6],
@@ -287,21 +288,46 @@ impl ZPlane {
             p[6].clamp(-0.5, 0.5),
         ]
         .map(f64::from);
-        if self.initialized {
+        if !self.initialized {
+            self.current = target;
+            self.initialized = true;
+        } else if self.current != target {
             let glide = 1.0 - (-1.0 / (GLIDE_SECONDS * rate)).exp();
             for (current, target) in self.current.iter_mut().zip(target) {
                 glide_step(current, target, glide);
             }
-        } else {
-            self.current = target;
-            self.initialized = true;
         }
         let [_, _, morph, drive_db, mix, stereo] = self.current;
-        let drive = 10.0_f64.powf(drive_db / 20.);
-        let morphs = [morph + stereo, morph - stereo];
+        let key = Some((self.current, self.preset, rate));
+        if self.cache.0.key != key {
+            self.cache.0.coefficients =
+                [morph + stereo, morph - stereo].map(|m| self.coefficients(m, rate));
+            self.cache.0.drive = 10.0_f64.powf(drive_db / 20.);
+            let drive = self.cache.0.drive;
+            let bias = 0.08 * ((drive - 1.) / 15.).clamp(0., 1.);
+            self.cache.0.bias = bias;
+            self.cache.0.offset = bias.tanh();
+            self.cache.0.norm = drive.powf(0.55);
+            self.cache.0.dc_pole = (-2.0 * PI * 12.0 / rate).exp();
+            self.cache.0.key = key;
+        }
         std::array::from_fn(|ch| {
             let dry = f64::from(input[ch]);
-            let wet = self.process_channel(ch, dry, morphs[ch], drive, rate);
+            let c = &self.cache.0;
+            let mut sig = if c.drive <= 1.001 || dry == 0. {
+                dry
+            } else {
+                ((dry * c.drive + c.bias).tanh() - c.offset) / c.norm
+            };
+            for (state, coeff) in self.stages[ch]
+                .iter_mut()
+                .zip(self.cache.0.coefficients[ch])
+            {
+                sig = soft_limit(state.process(sig, coeff));
+            }
+            let wet = flush_denormal(sig - self.dc_x1[ch] + self.cache.0.dc_pole * self.dc_y1[ch]);
+            self.dc_x1[ch] = sig;
+            self.dc_y1[ch] = wet;
             if mix >= 1. {
                 wet as f32
             } else {
@@ -310,14 +336,7 @@ impl ZPlane {
         })
     }
 
-    fn process_channel(
-        &mut self,
-        ch: usize,
-        x: f64,
-        ch_morph: f64,
-        drive_lin: f64,
-        rate: f64,
-    ) -> f64 {
+    fn coefficients(&self, ch_morph: f64, rate: f64) -> [Coefficients; STAGES] {
         let bank = &PRESETS[self.preset as usize];
         let scaled = ch_morph.clamp(0.0, 1.0) * (WAYPOINTS - 1) as f64;
         let idx0 = (scaled.floor() as usize).min(WAYPOINTS - 2);
@@ -329,8 +348,7 @@ impl ZPlane {
         let q_scale = 0.45 + self.current[1] * 1.55;
         let gain_scale = 0.45 + self.current[1] * 1.0;
 
-        let mut sig = asym_drive(x, drive_lin);
-        for (state, points) in self.stages[ch].iter_mut().zip(bank) {
+        bank.map(|points| {
             let p0 = points[idx0];
             let p1 = points[idx1];
             let freq = (p0.freq_hz.powf(1.0 - frac) * p1.freq_hz.powf(frac)) * cutoff_ratio;
@@ -338,14 +356,7 @@ impl ZPlane {
             let gain = (p0.gain_db + (p1.gain_db - p0.gain_db) * frac) * gain_scale;
 
             let mode = if frac < 0.5 { p0.mode } else { p1.mode };
-            sig = soft_limit(state.process_mode(sig, mode, freq, q, gain, rate));
-        }
-
-        // Remove any tiny DC offset from asymmetric drive.
-        let dc_out =
-            flush_denormal(sig - self.dc_x1[ch] + (-2.0 * PI * 12.0 / rate).exp() * self.dc_y1[ch]);
-        self.dc_x1[ch] = sig;
-        self.dc_y1[ch] = dc_out;
-        dc_out
+            Coefficients::new(mode, freq, q, gain, rate)
+        })
     }
 }

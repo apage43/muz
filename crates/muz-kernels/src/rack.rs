@@ -397,6 +397,17 @@ impl AudioKernel for RackKernel {
                     m.spec.target.branch_index as usize == b
                         && !matches!(m.target, Target::Device(..))
                 });
+                if branch_mods.clone().next().is_none() && self.align[b].is_empty() {
+                    let mix = self.branch_mix[b];
+                    let gain = mix.gain();
+                    let balance = balance([1.; 2], mix.pan);
+                    for ch in 0..2 {
+                        for i in 0..n {
+                            sum[ch][i] += (input[ch][i] * gain) * balance[ch];
+                        }
+                    }
+                    continue;
+                }
                 let static_gain = branch_mods
                     .clone()
                     .next()
@@ -424,6 +435,27 @@ impl AudioKernel for RackKernel {
                         sum[ch][i] += y[ch];
                     }
                 }
+            }
+            let last = self.branches.len();
+            if events.is_empty()
+                && self.params.iter().all(|r| r.remaining == 0)
+                && self.align[last].is_empty()
+            {
+                let gain = db_gain(self.params[1].value);
+                let mix = self.params[0].value.clamp(0., 1.);
+                for (ch, out) in a.outputs.iter_mut().enumerate() {
+                    let c = ch % 2;
+                    for i in 0..n {
+                        let x = dry[c][i];
+                        out[start + i] = gain
+                            * if last == 0 {
+                                x
+                            } else {
+                                x + mix * (sum[c][i] - x)
+                            };
+                    }
+                }
+                continue;
             }
             for i in 0..n {
                 while let Some(e) = ev.next_if(|e| e.sample_offset as usize <= start + i) {
