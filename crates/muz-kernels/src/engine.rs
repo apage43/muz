@@ -5,6 +5,11 @@ use muz_types::*;
 pub(crate) trait Unit: State + Send {
     const MAGIC: u32;
     fn reset(&mut self, rate: u32);
+    fn advance_silence(&mut self, _audio: &AudioBlock<'_>) -> bool {
+        false
+    }
+    fn restored(&mut self) {}
+    fn parameters_changed(&mut self) {}
     fn event(&mut self, _event: GestureKind, _rate: u32) {}
     fn tick(&mut self, params: &[f32], rate: f32, input: [f32; 2]) -> [f32; 2];
     fn horizon(&self, rate: u32) -> RenderHorizon {
@@ -84,7 +89,9 @@ impl<U: Unit> SnapshotBlob for Engine<U> {
             });
         }
         self.ramps.decode(&mut r)?;
-        self.unit.decode(&mut r)
+        self.unit.decode(&mut r)?;
+        self.unit.restored();
+        Ok(())
     }
 }
 impl<U: Unit> AudioKernel for Engine<U> {
@@ -102,7 +109,17 @@ impl<U: Unit> AudioKernel for Engine<U> {
         }
     }
     fn process(&mut self, _t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+        if events.is_empty()
+            && self.ramps.iter().all(|r| r.remaining == 0)
+            && self.unit.advance_silence(audio)
+        {
+            for out in &mut *audio.outputs {
+                out[..audio.frames].fill(0.);
+            }
+            return;
+        }
         let mut events = events.iter().peekable();
+        let mut refresh = true;
         for i in 0..audio.frames {
             while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
                 let (idx, v, frames) = match e.kind {
@@ -118,12 +135,18 @@ impl<U: Unit> AudioKernel for Engine<U> {
                     }
                 };
                 if let Some(r) = self.ramps.get_mut(idx.0 as usize) {
-                    r.set(v, frames)
+                    r.set(v, frames);
+                    refresh = true;
                 }
             }
-            for (v, r) in self.values.iter_mut().zip(&mut self.ramps) {
-                *v = r.value;
-                r.advance();
+            if refresh {
+                self.unit.parameters_changed();
+                refresh = false;
+                for (v, r) in self.values.iter_mut().zip(&mut self.ramps) {
+                    *v = r.value;
+                    refresh |= r.remaining != 0;
+                    r.advance();
+                }
             }
             let input = std::array::from_fn(|ch| {
                 audio

@@ -1,7 +1,12 @@
 use super::*;
-use muz_perform::frame_to_transport_slice;
+use muz_perform::{TempoMap, TransportClock};
 use muz_rt::AudioBlock;
 use muz_types::{GestureEvent, TransportSlice};
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+    time::Instant,
+};
 
 const BLOCK: usize = 256;
 pub type StereoBuffer = (Vec<f32>, Vec<f32>);
@@ -62,17 +67,125 @@ pub struct GraphCheckpoint {
     input_digests: BTreeMap<NodeId, u64>,
     rate: u32,
     states: BTreeMap<NodeId, Vec<u8>>,
+    frozen: BTreeMap<NodeId, (Option<Arc<StereoBuffer>>, bool)>,
     delays: Vec<Delay>,
     edges: Vec<AudioEdge>,
     nodes: BTreeMap<NodeId, GraphNode>,
 }
+struct NodeBlock {
+    kernel: Box<dyn AudioKernel>,
+    main: Block,
+    side: Block,
+    output: Block,
+    has_side: bool,
+    events: Vec<GestureEvent>,
+    mix: Option<LiveMixOverride>,
+    frozen: Option<Arc<StereoBuffer>>,
+    needs_reset: bool,
+    micros: u32,
+}
+
+impl NodeBlock {
+    fn process(&mut self, t: TransportSlice, rate: u32) {
+        let time = Instant::now();
+        let n = t.frames as usize;
+        let [l, r] = &mut self.output;
+        l[..n].fill(0.);
+        r[..n].fill(0.);
+        if self.needs_reset && self.frozen.is_none() {
+            self.kernel.reset(rate);
+            self.needs_reset = false;
+        }
+        if let Some(stem) = &self.frozen {
+            self.needs_reset = true;
+            for (out, source) in [(l.as_mut_slice(), &stem.0), (r.as_mut_slice(), &stem.1)] {
+                if let Ok(start) = usize::try_from(t.start_frame)
+                    && let Some(input) = source.get(start..)
+                {
+                    let len = input.len().min(n);
+                    out[..len].copy_from_slice(&input[..len]);
+                }
+            }
+        } else {
+            let side = [&self.side[0][..n], &self.side[1][..n]];
+            self.kernel.process(
+                t,
+                &self.events,
+                &mut AudioBlock {
+                    inputs: &[&self.main[0][..n], &self.main[1][..n]],
+                    sidechain: if self.has_side { &side } else { &[] },
+                    outputs: &mut [&mut l[..n], &mut r[..n]],
+                    frames: n,
+                    sample_rate: rate,
+                },
+            );
+        }
+        if let Some(mix) = self.mix {
+            if mix.audible {
+                let pan = mix.pan.clamp(-1., 1.);
+                let left = mix.gain_scale * (1. - pan.max(0.));
+                let right = mix.gain_scale * (1. + pan.min(0.));
+                for i in 0..n {
+                    l[i] *= left;
+                    r[i] *= right;
+                }
+            } else {
+                l[..n].fill(0.);
+                r[..n].fill(0.);
+            }
+        }
+        self.micros = time.elapsed().as_micros().min(u32::MAX.into()) as u32;
+    }
+}
+
+// A worker owns its node exclusively until it returns it at the wave boundary.
+type Job = (Box<NodeBlock>, TransportSlice, u32);
+struct Worker {
+    send: mpsc::SyncSender<Job>,
+    done: mpsc::Receiver<Box<NodeBlock>>,
+}
+impl Worker {
+    fn new(capacity: usize) -> Option<Self> {
+        let (send, recv) = mpsc::sync_channel::<Job>(capacity);
+        let (result, done) = mpsc::sync_channel(capacity);
+        thread::Builder::new()
+            .name("mz-dsp".into())
+            .spawn(move || {
+                while let Ok((mut node, t, rate)) = recv.recv() {
+                    node.process(t, rate);
+                    if result.send(node).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { send, done })
+    }
+}
+
+struct Input {
+    slot: usize,
+    delay: usize,
+    gain: f32,
+    side: bool,
+}
+struct Slot {
+    node: Option<Box<NodeBlock>>,
+    inputs: Vec<Input>,
+    needed: bool,
+    tap: bool,
+    worker: Option<usize>,
+}
 pub struct GraphExecutor {
     graph: CompiledGraph,
-    kernels: BTreeMap<NodeId, Box<dyn AudioKernel>>,
+    slots: Vec<Slot>,
+    indices: BTreeMap<NodeId, usize>,
+    wave_ends: Vec<usize>,
+    workers: Vec<Worker>,
     delays: Vec<Delay>,
-    buffers: BTreeMap<NodeId, Block>,
-    master: Option<NodeId>,
-    tracks: BTreeMap<String, NodeId>,
+    master: Option<usize>,
+    tracks: BTreeMap<String, usize>,
+    node_micros: Vec<(NodeId, u32)>,
 }
 impl GraphExecutor {
     pub fn graph(&self) -> &CompiledGraph {
@@ -119,23 +232,212 @@ impl GraphExecutor {
             .map(|b| check(b.insert_nodes.last().copied().unwrap_or(b.node_id)))
             .transpose()?
             .or_else(|| graph.waves.last()?.last().copied());
-        let buffers = graph
-            .nodes
-            .keys()
-            .map(|&id| (id, [[0.; BLOCK]; 2]))
+        let ids: Vec<_> = graph.waves.iter().flatten().copied().collect();
+        let indices: BTreeMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let pinned: std::collections::BTreeSet<_> = topology
+            .devices
+            .iter()
+            .filter(|d| {
+                d.spec.category == DeviceCategory::ExternalPlugin
+                    || d.plugin_bundle_id.as_deref().is_some_and(|s| !s.is_empty())
+                    || d.spec.type_id == "plugin"
+                    || d.spec.type_id.starts_with("plugin.")
+            })
+            .map(|d| d.node_id)
             .collect();
+        let consumers: std::collections::BTreeSet<_> = graph.edges.iter().map(|e| e.from).collect();
+        let taps: std::collections::BTreeSet<_> = tracks
+            .values()
+            .copied()
+            .chain(
+                topology
+                    .buses
+                    .iter()
+                    .map(|b| b.insert_nodes.last().copied().unwrap_or(b.node_id)),
+            )
+            .collect();
+        let width = graph.waves.iter().map(Vec::len).max().unwrap_or(0);
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        let workers: Vec<_> = (1..width.min(cores).min(16))
+            .filter_map(|_| Worker::new(width))
+            .collect();
+        let mut kernels = kernels;
+        let mut slots = Vec::new();
+        let mut wave_ends = Vec::new();
+        for wave in &graph.waves {
+            for (i, &id) in wave.iter().enumerate() {
+                let inputs: Vec<_> = graph.incoming[&id]
+                    .iter()
+                    .map(|&ei| {
+                        let edge = &graph.edges[ei];
+                        Input {
+                            slot: indices[&edge.from],
+                            delay: ei,
+                            gain: 10f32.powf(edge.gain_db / 20.),
+                            side: edge.is_sidechain,
+                        }
+                    })
+                    .collect();
+                let lane = i % (workers.len() + 1);
+                let worker = (wave.len() > 1 && lane < workers.len() && !pinned.contains(&id))
+                    .then_some(lane);
+                slots.push(Slot {
+                    node: Some(Box::new(NodeBlock {
+                        kernel: kernels.remove(&id).unwrap(),
+                        main: [[0.; BLOCK]; 2],
+                        side: [[0.; BLOCK]; 2],
+                        output: [[0.; BLOCK]; 2],
+                        has_side: inputs.iter().any(|e| e.side),
+                        events: Vec::new(),
+                        mix: None,
+                        frozen: None,
+                        needs_reset: false,
+                        micros: 0,
+                    })),
+                    inputs,
+                    worker,
+                    needed: true,
+                    tap: taps.contains(&id) || !consumers.contains(&id),
+                });
+            }
+            wave_ends.push(slots.len());
+        }
         Ok(Self {
+            master: master.map(|id| indices[&id]),
+            tracks: tracks
+                .into_iter()
+                .map(|(name, id)| (name, indices[&id]))
+                .collect(),
             graph,
-            kernels,
             delays,
-            buffers,
-            master,
-            tracks,
+            slots,
+            indices,
+            wave_ends,
+            workers,
+            node_micros: ids.into_iter().map(|id| (id, 0)).collect(),
         })
+    }
+
+    pub fn node_micros(&self) -> &[(NodeId, u32)] {
+        &self.node_micros
+    }
+    pub fn reserve_gestures(&mut self, schedule: &muz_perform::GestureSchedule) {
+        for slot in &mut self.slots {
+            let node = slot.node.as_mut().unwrap();
+            node.events
+                .reserve(schedule.block_capacity(node.kernel.node_id(), BLOCK as u32));
+        }
+    }
+    fn update_frozen_routes(&mut self) {
+        for slot in &mut self.slots {
+            slot.needed = slot.tap;
+        }
+        for i in (0..self.slots.len()).rev() {
+            let (prior, rest) = self.slots.split_at_mut(i);
+            let slot = &mut rest[0];
+            if !slot.needed {
+                let node = slot.node.as_mut().unwrap();
+                node.output = [[0.; BLOCK]; 2];
+                node.needs_reset = true;
+            }
+            if slot.needed && slot.node.as_ref().unwrap().frozen.is_none() {
+                for edge in &slot.inputs {
+                    prior[edge.slot].needed = true;
+                }
+            }
+        }
+    }
+    /// Replace the node output before live mix overrides. PCM frame zero is transport frame zero.
+    pub fn set_frozen_stem(&mut self, id: NodeId, stem: Arc<StereoBuffer>) {
+        if let Some(&i) = self.indices.get(&id) {
+            self.slots[i].node.as_mut().unwrap().frozen = Some(stem);
+            self.update_frozen_routes();
+        }
+    }
+    pub fn clear_frozen_stem(&mut self, id: NodeId) {
+        if let Some(&i) = self.indices.get(&id) {
+            self.slots[i].node.as_mut().unwrap().frozen = None;
+            self.update_frozen_routes();
+        }
+    }
+
+    fn process_block(
+        &mut self,
+        t: TransportSlice,
+        rate: u32,
+        events: &mut impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
+    ) {
+        let n = t.frames as usize;
+        let mut start = 0;
+        for &end in &self.wave_ends {
+            let (ready, rest) = self.slots.split_at_mut(start);
+            let wave = &mut rest[..end - start];
+            for slot in wave.iter_mut().filter(|s| s.needed) {
+                let node = slot.node.as_mut().unwrap();
+                node.main[0][..n].fill(0.);
+                node.main[1][..n].fill(0.);
+                if node.has_side {
+                    node.side[0][..n].fill(0.);
+                    node.side[1][..n].fill(0.);
+                }
+                for input in &slot.inputs {
+                    let src = &ready[input.slot].node.as_ref().unwrap().output;
+                    let dest = if input.side {
+                        &mut node.side
+                    } else {
+                        &mut node.main
+                    };
+                    let delay = &mut self.delays[input.delay];
+                    if delay.ring.is_empty() {
+                        for ch in 0..2 {
+                            for i in 0..n {
+                                dest[ch][i] += input.gain * src[ch][i];
+                            }
+                        }
+                    } else {
+                        for i in 0..n {
+                            let pair = delay.push([src[0][i], src[1][i]]);
+                            for ch in 0..2 {
+                                dest[ch][i] += input.gain * pair[ch];
+                            }
+                        }
+                    }
+                }
+                node.events.clear();
+                events(node.kernel.node_id(), t, &mut node.events);
+                if let Some(w) = slot.worker {
+                    self.workers[w]
+                        .send
+                        .send((slot.node.take().unwrap(), t, rate))
+                        .unwrap();
+                }
+            }
+            for slot in wave.iter_mut().filter(|s| s.needed && s.worker.is_none()) {
+                slot.node.as_mut().unwrap().process(t, rate);
+            }
+            for (slot, timing) in wave.iter_mut().zip(&mut self.node_micros[start..end]) {
+                if !slot.needed {
+                    timing.1 = 0;
+                    continue;
+                }
+                if let Some(w) = slot.worker {
+                    slot.node = Some(self.workers[w].done.recv().unwrap());
+                }
+                timing.1 = slot.node.as_ref().unwrap().micros;
+            }
+            start = end;
+        }
     }
     pub fn save_checkpoints(&self, sample_rate: u32) -> Result<GraphCheckpoint, GraphError> {
         let mut states = BTreeMap::new();
-        for (&id, k) in &self.kernels {
+        let mut frozen = BTreeMap::new();
+        for slot in &self.slots {
+            let node = slot.node.as_ref().unwrap();
+            let k = &node.kernel;
+            if node.frozen.is_some() || node.needs_reset {
+                frozen.insert(k.node_id(), (node.frozen.clone(), node.needs_reset));
+            }
+            let id = k.node_id();
             let mut buf = vec![0; k.snapshot_byte_len()];
             let n = k.write_snapshot(sample_rate, &mut buf)?;
             buf.truncate(n);
@@ -145,6 +447,7 @@ impl GraphExecutor {
             input_digests: self.graph.input_digests.clone(),
             rate: sample_rate,
             states,
+            frozen,
             delays: self.delays.clone(),
             edges: self.graph.edges.clone(),
             nodes: self.graph.nodes.clone(),
@@ -165,19 +468,30 @@ impl GraphExecutor {
         if checkpoint.input_digests != self.graph.input_digests
             || checkpoint.edges != self.graph.edges
             || checkpoint.nodes != self.graph.nodes
-            || checkpoint.states.keys().ne(self.kernels.keys())
+            || checkpoint.states.keys().ne(self.indices.keys())
         {
             return Err(SnapshotError::CorruptPayload.into());
         }
         let backup = self.save_checkpoints(sample_rate)?;
-        for (&id, k) in &mut self.kernels {
-            if let Err(err) = k.read_snapshot(sample_rate, &checkpoint.states[&id]) {
-                for (&prior, k) in self.kernels.range_mut(..=id) {
-                    k.read_snapshot(sample_rate, &backup.states[&prior])?;
+        for i in 0..self.slots.len() {
+            let k = &mut self.slots[i].node.as_mut().unwrap().kernel;
+            if let Err(err) = k.read_snapshot(sample_rate, &checkpoint.states[&k.node_id()]) {
+                for slot in &mut self.slots[..=i] {
+                    let k = &mut slot.node.as_mut().unwrap().kernel;
+                    k.read_snapshot(sample_rate, &backup.states[&k.node_id()])?;
                 }
                 return Err(err.into());
             }
         }
+        for slot in &mut self.slots {
+            let node = slot.node.as_mut().unwrap();
+            (node.frozen, node.needs_reset) = checkpoint
+                .frozen
+                .get(&node.kernel.node_id())
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.update_frozen_routes();
         self.delays.clone_from(&checkpoint.delays);
         Ok(())
     }
@@ -188,62 +502,60 @@ impl GraphExecutor {
         start_frame: u64,
         frames: usize,
         mut events: impl FnMut(NodeId, TransportSlice) -> Vec<GestureEvent>,
-        mut stems: Option<&mut BTreeMap<String, StereoBuffer>>,
+        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
     ) -> StereoBuffer {
+        self.render_with_events(
+            &TempoMap::new(spine),
+            sample_rate,
+            start_frame,
+            frames,
+            |id, t, out| out.extend(events(id, t)),
+            stems,
+        )
+    }
+    pub fn render_with_events(
+        &mut self,
+        spine: &impl TransportClock,
+        sample_rate: u32,
+        start_frame: u64,
+        frames: usize,
+        mut events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
+        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
+    ) -> StereoBuffer {
+        for slot in &mut self.slots {
+            slot.node.as_mut().unwrap().mix = None;
+        }
+        let mut taps = Vec::new();
+        if let Some(stems) = stems.filter(|_| frames > 0) {
+            for name in self.tracks.keys() {
+                stems.entry(name.clone()).or_default();
+            }
+            for (name, buf) in stems {
+                if let Some(&slot) = self.tracks.get(name) {
+                    buf.0.reserve(frames);
+                    buf.1.reserve(frames);
+                    taps.push((slot, buf));
+                }
+            }
+        }
         let mut master = (Vec::with_capacity(frames), Vec::with_capacity(frames));
         for offset in (0..frames).step_by(BLOCK) {
             let n = (frames - offset).min(BLOCK);
-            let transport = frame_to_transport_slice(
-                spine,
+            let transport = spine.block(
                 sample_rate,
                 start_frame.saturating_add(offset as u64),
                 n as u32,
             );
-            for &id in self.graph.waves.iter().flatten() {
-                let mut main = [[0.; BLOCK]; 2];
-                let mut side = [[0.; BLOCK]; 2];
-                let mut has_side = false;
-                for &i in &self.graph.incoming[&id] {
-                    let edge = &self.graph.edges[i];
-                    let gain = 10f32.powf(edge.gain_db / 20.);
-                    let source = &self.buffers[&edge.from];
-                    let dest = if edge.is_sidechain {
-                        has_side = true;
-                        &mut side
-                    } else {
-                        &mut main
-                    };
-                    for frame in 0..n {
-                        let pair = self.delays[i].push([source[0][frame], source[1][frame]]);
-                        for ch in 0..2 {
-                            dest[ch][frame] += gain * pair[ch];
-                        }
-                    }
-                }
-                let [l, r] = self.buffers.get_mut(&id).unwrap();
-                l[..n].fill(0.);
-                r[..n].fill(0.);
-                let side_channels = [&side[0][..n], &side[1][..n]];
-                self.kernels.get_mut(&id).unwrap().process(
-                    transport,
-                    &events(id, transport),
-                    &mut AudioBlock {
-                        inputs: &[&main[0][..n], &main[1][..n]],
-                        sidechain: if has_side { &side_channels } else { &[] },
-                        outputs: &mut [&mut l[..n], &mut r[..n]],
-                        frames: n,
-                        sample_rate,
-                    },
-                );
-            }
-            if let Some(stems) = stems.as_deref_mut() {
-                for (track, id) in &self.tracks {
-                    let buf = stems.entry(track.clone()).or_default();
-                    append(buf, &self.buffers[id], n);
-                }
+            self.process_block(transport, sample_rate, &mut events);
+            for (slot, buf) in &mut taps {
+                append(buf, &self.slots[*slot].node.as_ref().unwrap().output, n);
             }
             if let Some(id) = self.master {
-                append(&mut master, &self.buffers[&id], n);
+                append(
+                    &mut master,
+                    &self.slots[id].node.as_ref().unwrap().output,
+                    n,
+                );
             } else {
                 master.0.resize(offset + n, 0.);
                 master.1.resize(offset + n, 0.);
@@ -254,16 +566,12 @@ impl GraphExecutor {
 
     /// Reset all kernels and delay compensation lines to a clean initial state.
     pub fn reset_all(&mut self, sample_rate: u32) {
-        for kernel in self.kernels.values_mut() {
-            kernel.reset(sample_rate);
+        for slot in &mut self.slots {
+            slot.node.as_mut().unwrap().kernel.reset(sample_rate);
         }
         for delay in &mut self.delays {
             delay.ring.fill([0.0; 2]);
             delay.cursor = 0;
-        }
-        for buf in self.buffers.values_mut() {
-            buf[0].fill(0.0);
-            buf[1].fill(0.0);
         }
     }
 
@@ -273,7 +581,7 @@ impl GraphExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn render_block_live(
         &mut self,
-        spine: &FormSpine,
+        spine: &impl TransportClock,
         sample_rate: u32,
         start_frame: u64,
         frames: usize,
@@ -296,76 +604,29 @@ impl GraphExecutor {
         }
         let mut master_peak_l = 0.0_f32;
         let mut master_peak_r = 0.0_f32;
-        let mut scratch_events: Vec<GestureEvent> = Vec::new();
-
+        for slot in &mut self.slots {
+            slot.node.as_mut().unwrap().mix = None;
+        }
+        for (id, mix) in mix_overrides {
+            if let Some(&i) = self.indices.get(id) {
+                self.slots[i].node.as_mut().unwrap().mix = Some(*mix);
+            }
+        }
         for offset in (0..total).step_by(BLOCK) {
             let n = (total - offset).min(BLOCK);
-            let transport = frame_to_transport_slice(
-                spine,
+            let transport = spine.block(
                 sample_rate,
                 start_frame.saturating_add(offset as u64),
                 n as u32,
             );
-            for &id in self.graph.waves.iter().flatten() {
-                let mut main = [[0.; BLOCK]; 2];
-                let mut side = [[0.; BLOCK]; 2];
-                let mut has_side = false;
-                for &i in &self.graph.incoming[&id] {
-                    let edge = &self.graph.edges[i];
-                    let gain = 10f32.powf(edge.gain_db / 20.);
-                    let source = &self.buffers[&edge.from];
-                    let dest = if edge.is_sidechain {
-                        has_side = true;
-                        &mut side
-                    } else {
-                        &mut main
-                    };
-                    for frame in 0..n {
-                        let pair = self.delays[i].push([source[0][frame], source[1][frame]]);
-                        for ch in 0..2 {
-                            dest[ch][frame] += gain * pair[ch];
-                        }
-                    }
-                }
-                let [l, r] = self.buffers.get_mut(&id).unwrap();
-                l[..n].fill(0.);
-                r[..n].fill(0.);
-                let side_channels = [&side[0][..n], &side[1][..n]];
-                scratch_events.clear();
-                events(id, transport, &mut scratch_events);
-                self.kernels.get_mut(&id).unwrap().process(
-                    transport,
-                    &scratch_events,
-                    &mut AudioBlock {
-                        inputs: &[&main[0][..n], &main[1][..n]],
-                        sidechain: if has_side { &side_channels } else { &[] },
-                        outputs: &mut [&mut l[..n], &mut r[..n]],
-                        frames: n,
-                        sample_rate,
-                    },
-                );
-                if let Some(ov) = mix_overrides.get(&id) {
-                    if !ov.audible {
-                        l[..n].fill(0.0);
-                        r[..n].fill(0.0);
-                    } else {
-                        let pan = ov.pan.clamp(-1.0, 1.0);
-                        let gl = ov.gain_scale * (1.0 - pan.max(0.0));
-                        let gr = ov.gain_scale * (1.0 + pan.min(0.0));
-                        for frame in 0..n {
-                            l[frame] *= gl;
-                            r[frame] *= gr;
-                        }
-                    }
-                }
-            }
-
+            self.process_block(transport, sample_rate, &mut events);
             let meter_count = strip_nodes
                 .len()
                 .min(strip_peaks_l.len())
                 .min(strip_peaks_r.len());
             for si in 0..meter_count {
-                if let Some([bl, br]) = self.buffers.get(&strip_nodes[si]) {
+                if let Some(&slot) = self.indices.get(&strip_nodes[si]) {
+                    let [bl, br] = &self.slots[slot].node.as_ref().unwrap().output;
                     let mut pl = strip_peaks_l[si];
                     let mut pr = strip_peaks_r[si];
                     for frame in 0..n {
@@ -377,9 +638,8 @@ impl GraphExecutor {
                 }
             }
 
-            if let Some(id) = self.master
-                && let Some([ml, mr]) = self.buffers.get(&id)
-            {
+            if let Some(id) = self.master {
+                let [ml, mr] = &self.slots[id].node.as_ref().unwrap().output;
                 for frame in 0..n {
                     let sl = ml[frame];
                     let sr = mr[frame];
@@ -563,6 +823,29 @@ mod live_tests {
         let mut out_r = [0.0_f32; 256];
         let mut peaks_l = [0.0_f32; 1];
         let mut peaks_r = [0.0_f32; 1];
+
+        // A frozen strip uses absolute frames and keeps downstream meters and pan live.
+        let pcm = Arc::new((vec![0.25; 300], vec![0.75; 300]));
+        exec.set_frozen_stem(NodeId(1), pcm);
+        let frozen_mix =
+            BTreeMap::from([(NodeId(1), LiveMixOverride::from_db_delta(0., 1., true))]);
+        exec.render_block_live(
+            &spine,
+            48_000,
+            298,
+            4,
+            |_, _, _| {},
+            &frozen_mix,
+            &[NodeId(1)],
+            &mut out_l,
+            &mut out_r,
+            &mut peaks_l,
+            &mut peaks_r,
+        );
+        assert_eq!(&out_l[..4], &[0.; 4]);
+        assert_eq!(&out_r[..4], &[0.75, 0.75, 0., 0.]);
+        assert_eq!(peaks_r[0], 0.75);
+        exec.clear_frozen_stem(NodeId(1));
 
         // Hard-pan right
         let mut ov = BTreeMap::new();

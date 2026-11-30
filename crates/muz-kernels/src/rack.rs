@@ -119,13 +119,12 @@ struct BranchMix {
     invert: bool,
 }
 impl BranchMix {
-    fn apply(self, sample: [f32; 2]) -> [f32; 2] {
-        let gain = if self.mute {
+    fn gain(self) -> f32 {
+        if self.mute {
             0.
         } else {
             db_gain(self.gain_db.clamp(-160., 48.)) * if self.invert { -1. } else { 1. }
-        };
-        balance(sample.map(|v| v * gain), self.pan)
+        }
     }
 }
 
@@ -306,6 +305,16 @@ impl AudioKernel for RackKernel {
         }
     }
     fn process(&mut self, t: TransportSlice, events: &[GestureEvent], a: &mut AudioBlock<'_>) {
+        if self.branches.is_empty() && events.is_empty() && self.mix.remaining == 0 {
+            for (ch, out) in a.outputs.iter_mut().enumerate() {
+                if let Some(input) = a.inputs.get(ch % 2).or(a.inputs.first()) {
+                    out[..a.frames].copy_from_slice(&input[..a.frames]);
+                } else {
+                    out[..a.frames].fill(0.);
+                }
+            }
+            return;
+        }
         let mut ev = events.iter().peekable();
         for start in (0..a.frames).step_by(TILE) {
             let n = TILE.min(a.frames - start);
@@ -379,6 +388,11 @@ impl AudioKernel for RackKernel {
                     m.spec.target.branch_index as usize == b
                         && !matches!(m.target, Target::Device(..))
                 });
+                let static_gain = branch_mods
+                    .clone()
+                    .next()
+                    .is_none()
+                    .then(|| self.branch_mix[b].gain());
                 for i in 0..n {
                     let mut mix = self.branch_mix[b];
                     for m in branch_mods.clone() {
@@ -391,10 +405,11 @@ impl AudioKernel for RackKernel {
                             Target::Device(..) => unreachable!(),
                         }
                     }
+                    let gain = static_gain.unwrap_or_else(|| mix.gain());
                     let y = aligned(
                         &mut self.align[b],
                         &mut self.cursors[b],
-                        mix.apply([input[0][i], input[1][i]]),
+                        balance([input[0][i] * gain, input[1][i] * gain], mix.pan),
                     );
                     for ch in 0..2 {
                         sum[ch][i] += y[ch];

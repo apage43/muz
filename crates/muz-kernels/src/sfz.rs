@@ -160,6 +160,8 @@ pub struct Sfz {
     keys: [Vec<u32>; 128],
     cc_regions: [Vec<u32>; 128],
     voices: Vec<SampleVoice>,
+    active_slots: Vec<usize>,
+    voices_changed: bool,
     dsp: Vec<VoiceDsp>,
     held: Vec<Held>,
     rr: Vec<Sequence>,
@@ -526,6 +528,8 @@ impl SfzKernel {
                 samples,
                 keys,
                 cc_regions,
+                active_slots: Vec::with_capacity(n),
+                voices_changed: false,
                 voices: vec![Default::default(); n],
                 dsp: vec![Default::default(); n],
                 held: vec![Default::default(); 1024.max(n)],
@@ -804,6 +808,7 @@ impl Sfz {
 impl Unit for Sfz {
     const MAGIC: u32 = 0x53465a33;
     fn reset(&mut self, _: u32) {
+        self.active_slots.clear();
         self.voices.fill(Default::default());
         self.dsp.fill(Default::default());
         self.held.fill(Default::default());
@@ -819,7 +824,24 @@ impl Unit for Sfz {
         self.clock = 0;
         self.musical_keys = 0;
     }
+    fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
+        let frames = audio.frames;
+        if self.voices_changed || !self.active_slots.is_empty() {
+            return false;
+        }
+        self.frame = self.frame.wrapping_add(frames as u64);
+        true
+    }
+    fn restored(&mut self) {
+        self.voices_changed = true;
+    }
     fn event(&mut self, e: GestureKind, rate: u32) {
+        self.voices_changed |= !matches!(
+            e,
+            GestureKind::PitchBend { .. }
+                | GestureKind::Keyswitch { .. }
+                | GestureKind::VoiceExpression { .. }
+        );
         match e {
             GestureKind::NoteOn {
                 voice_slot,
@@ -1009,12 +1031,27 @@ impl Unit for Sfz {
     fn tick(&mut self, p: &[f32], rate: f32, _: [f32; 2]) -> [f32; 2] {
         self.frame = self.frame.wrapping_add(1);
         let mut out = [0.; 2];
-        for (i, v) in self.voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
+        if self.voices_changed {
+            self.active_slots.clear();
+            self.active_slots.extend(
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.active.then_some(i)),
+            );
+            self.voices_changed = false;
+        }
+        if self.active_slots.is_empty() {
+            return out;
+        }
+        for &i in &self.active_slots {
+            let v = &mut self.voices[i];
             if v.delay > 0 {
                 v.delay -= 1;
                 continue;
             }
             let Some(r) = self.regions.get(v.region as usize) else {
+                self.voices_changed = true;
                 v.active = false;
                 continue;
             };
@@ -1027,6 +1064,7 @@ impl Unit for Sfz {
             }
             let j = v.cursor as usize;
             if j >= r.end {
+                self.voices_changed = true;
                 v.active = false;
                 continue;
             }
@@ -1066,6 +1104,7 @@ impl Unit for Sfz {
             v.cursor += v.step;
             v.fade -= v.fade_step;
             if dsp.finished() || v.fade <= 0. {
+                self.voices_changed = true;
                 v.active = false
             }
         }

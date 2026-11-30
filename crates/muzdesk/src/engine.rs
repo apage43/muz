@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{GraphExecutor, LiveMixOverride};
 use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
-use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
+use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
 use muz_plugins::{
     ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
     synthesize_vocals,
@@ -623,6 +623,29 @@ pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
     tick
 }
 
+fn desk_gestures(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    rate: u32,
+) -> (
+    GestureSchedule,
+    BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+) {
+    let mut schedule = GestureSchedule::new(&topo.automations, &topo.spine, rate);
+    let mut lowered = BTreeMap::new();
+    for tr in &topo.tracks {
+        if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(part) = ws.parts.get(part_id)
+            && let Ok(performed) =
+                lower_part_performed(part, ws.part_performance.get(part_id), &topo.spine)
+        {
+            schedule.add_part(node, &performed);
+            lowered.insert(node, (performed.tones, performed.allocations));
+        }
+    }
+    (schedule, lowered)
+}
+
 /// Render a `TickSpan` of a `CompiledWorkspace` offline into a `BounceClip` (for live-vs-staged A/B/X).
 pub fn render_workspace_span_clip(
     label: impl Into<String>,
@@ -631,17 +654,7 @@ pub fn render_workspace_span_clip(
     sample_rate: u32,
 ) -> Result<BounceClip> {
     let topo = ensure_renderable_topology(ws);
-    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
-        BTreeMap::new();
-    for tr in &topo.tracks {
-        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
-            && let Some(part) = ws.parts.get(part_id)
-            && let Ok(tones) = lower_part(part, &topo.spine)
-        {
-            let allocs = allocate_voices(&tones);
-            lowered_by_inst.insert(inst_node, (tones, allocs));
-        }
-    }
+    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
     let mut plugin_host = MainThreadHost::new();
     let mut plugin_handles = Vec::new();
     let mut warnings = Vec::new();
@@ -667,30 +680,18 @@ pub fn render_workspace_span_clip(
             return Err(err);
         }
     };
+    exec.reserve_gestures(&schedule);
     let start_sec = topo.spine.ticks_to_seconds(span.start).0;
     let end_sec = topo.spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
     let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
-    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as usize).clamp(256, sample_rate as usize * 30);
-    let (l, r) = exec.render(
-        &topo.spine,
+    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as usize)
+        .clamp(256, sample_rate as usize * 30);
+    let (l, r) = exec.render_with_events(
+        &schedule.tempo,
         sample_rate,
         start_frame,
         frames,
-        |node_id, slice| {
-            let (tones, allocs) = lowered_by_inst
-                .get(&node_id)
-                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-            lower_to_gestures(
-                tones,
-                allocs,
-                &topo.automations,
-                Some(node_id),
-                &topo.spine,
-                sample_rate,
-                slice.start_frame,
-                slice.frames,
-            )
-        },
+        schedule.render_events(),
         None,
     );
     drop(exec);
@@ -707,6 +708,7 @@ pub enum EngineCmd {
     Pause,
     Toggle,
     SeekTick(ScoreTick),
+    SetFrozenStem(NodeId, Option<Arc<(Vec<f32>, Vec<f32>)>>),
     SetLoop(Option<TickSpan>),
     SetLooping(bool),
     SetTrackMix {
@@ -1131,7 +1133,8 @@ struct EngineWorker {
     plugin_host: MainThreadHost,
     plugin_handles: Vec<PluginHandle>,
     vocal_playing_flag: Arc<AtomicBool>,
-    lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    schedule: GestureSchedule,
+    chase: bool,
     strip_nodes: Vec<NodeId>,
     mix_overrides: BTreeMap<NodeId, LiveMixOverride>,
     pending_gestures: Vec<(NodeId, GestureEvent)>,
@@ -1144,6 +1147,7 @@ struct EngineWorker {
     playing: bool,
     looping: bool,
     loop_span: Option<TickSpan>,
+    loop_frames: Option<(u64, u64)>,
     current_frame: u64,
     total_frames: u64,
     seq: u64,
@@ -1186,7 +1190,8 @@ impl EngineWorker {
             plugin_host: MainThreadHost::new(),
             plugin_handles: Vec::new(),
             vocal_playing_flag: Arc::new(AtomicBool::new(false)),
-            lowered_by_inst: BTreeMap::new(),
+            schedule: GestureSchedule::default(),
+            chase: true,
             strip_nodes: Vec::new(),
             mix_overrides: BTreeMap::new(),
             pending_gestures: Vec::new(),
@@ -1199,6 +1204,7 @@ impl EngineWorker {
             playing: false,
             looping: true,
             loop_span: None,
+            loop_frames: None,
             current_frame: 0,
             total_frames: sample_rate as u64 * 8,
             seq: 1,
@@ -1231,17 +1237,7 @@ impl EngineWorker {
         }
 
         let topo = ensure_renderable_topology(ws);
-        let mut lowered = BTreeMap::new();
-        for tr in &topo.tracks {
-            if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
-                && let Some(part) = ws.parts.get(part_id)
-                && let Ok(tones) = lower_part(part, &topo.spine)
-            {
-                let allocs = allocate_voices(&tones);
-                lowered.insert(inst_node, (tones, allocs));
-            }
-        }
-
+        let (schedule, lowered) = desk_gestures(ws, &topo, self.sample_rate);
         let mut warnings = Vec::new();
         let kernels = instantiate_desk_kernels(
             ws,
@@ -1260,7 +1256,10 @@ impl EngineWorker {
                 *slot = Some(first_warn.clone());
             }
         }
-        let executor = GraphExecutor::new(&topo, kernels).ok();
+        let mut executor = GraphExecutor::new(&topo, kernels).ok();
+        if let Some(exec) = &mut executor {
+            exec.reserve_gestures(&schedule);
+        }
 
         let mut strip_nodes = Vec::new();
         for tr in &topo.tracks {
@@ -1284,7 +1283,9 @@ impl EngineWorker {
         let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
         self.total_frames = ((total_secs * self.sample_rate as f64).ceil() as u64).max(256);
         self.topo = topo;
-        self.lowered_by_inst = lowered;
+        self.update_loop_frames();
+        self.schedule = schedule;
+        self.chase = true;
         self.executor = executor;
         self.strip_nodes = strip_nodes;
 
@@ -1379,6 +1380,17 @@ impl EngineWorker {
     /// Returns `true` on Shutdown.
     fn handle_cmd(&mut self, cmd: EngineCmd) -> bool {
         match cmd {
+            EngineCmd::SetFrozenStem(id, stem) => {
+                if let Some(exec) = &mut self.executor {
+                    match stem {
+                        Some(pcm) => exec.set_frozen_stem(id, pcm),
+                        None => {
+                            exec.clear_frozen_stem(id);
+                            self.chase = true;
+                        }
+                    }
+                }
+            }
             EngineCmd::Play => {
                 self.playing = true;
                 self.publish_snapshot(0);
@@ -1387,6 +1399,7 @@ impl EngineWorker {
                 self.playing = false;
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
+                    self.chase = true;
                 }
                 self.publish_snapshot(0);
             }
@@ -1396,6 +1409,7 @@ impl EngineWorker {
                     && let Some(exec) = self.executor.as_mut()
                 {
                     exec.reset_all(self.sample_rate);
+                    self.chase = true;
                 }
                 self.publish_snapshot(0);
             }
@@ -1406,11 +1420,13 @@ impl EngineWorker {
                 self.bounce_player.seek_secs(secs);
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
+                    self.chase = true;
                 }
                 self.publish_snapshot(0);
             }
             EngineCmd::SetLoop(span) => {
                 self.loop_span = span;
+                self.update_loop_frames();
             }
             EngineCmd::SetLooping(l) => {
                 self.looping = l;
@@ -1521,81 +1537,88 @@ impl EngineWorker {
 
     fn render_one_block(&mut self) {
         let t_start = Instant::now();
-        let n = ENGINE_BLOCK_FRAMES;
+        let mut n = ENGINE_BLOCK_FRAMES;
+        if self.playing && !self.bounce_player.enabled {
+            let end = if self.looping {
+                self.loop_frames.map_or(self.total_frames, |(_, end)| end)
+            } else {
+                self.total_frames
+            };
+            n = (n as u64).min(end.saturating_sub(self.current_frame).max(1)) as usize;
+        }
         let sample_rate = self.sample_rate;
         self.vocal_playing_flag
             .store(self.playing, Ordering::Relaxed);
 
-        let (master_l, master_r) = if self.playing && self.bounce_player.enabled && self.bounce_player.has_clips() {
-            let (ml, mr) = self.bounce_player.render_block(
-                sample_rate,
-                &mut self.out_l[..n],
-                &mut self.out_r[..n],
-                self.looping,
-            );
-            let piece_secs = self.bounce_player.offset_secs + self.bounce_player.pos_secs;
-            self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
-            self.strip_peaks_l.fill(0.0);
-            self.strip_peaks_r.fill(0.0);
-            (ml, mr)
-        } else if let Some(exec) = self.executor.as_mut() {
-            let playing = self.playing;
-            let frame_pos = self.current_frame;
-            let lowered = &self.lowered_by_inst;
-            let topo = &self.topo;
-            let pending = std::mem::take(&mut self.pending_gestures);
+        let (master_l, master_r) =
+            if self.playing && self.bounce_player.enabled && self.bounce_player.has_clips() {
+                let (ml, mr) = self.bounce_player.render_block(
+                    sample_rate,
+                    &mut self.out_l[..n],
+                    &mut self.out_r[..n],
+                    self.looping,
+                );
+                let piece_secs = self.bounce_player.offset_secs + self.bounce_player.pos_secs;
+                self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
+                self.strip_peaks_l.fill(0.0);
+                self.strip_peaks_r.fill(0.0);
+                (ml, mr)
+            } else if let Some(exec) = self.executor.as_mut() {
+                let playing = self.playing;
+                let frame_pos = self.current_frame;
+                let schedule = &self.schedule;
+                let chase = playing && std::mem::take(&mut self.chase);
+                let pending = &self.pending_gestures;
 
-            let (ml, mr) = exec.render_block_live(
-                &topo.spine,
-                sample_rate,
-                frame_pos,
-                n,
-                |node_id, slice, out_events| {
-                    if playing {
-                        let (tones, allocs) = lowered
-                            .get(&node_id)
-                            .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-                        let score_evs = lower_to_gestures(
-                            tones,
-                            allocs,
-                            &topo.automations,
-                            Some(node_id),
-                            &topo.spine,
-                            sample_rate,
-                            slice.start_frame,
-                            slice.frames,
-                        );
-                        out_events.extend(score_evs);
-                    }
-                    for &(target_node, ev) in &pending {
-                        if target_node == node_id {
-                            out_events.push(ev);
+                let (ml, mr) = exec.render_block_live(
+                    &schedule.tempo,
+                    sample_rate,
+                    frame_pos,
+                    n,
+                    |node_id, slice, out_events| {
+                        if playing {
+                            if chase && slice.start_frame == frame_pos {
+                                schedule.append_initial_state(node_id, frame_pos, out_events);
+                            }
+                            schedule.events_for_block(
+                                node_id,
+                                slice.start_frame,
+                                slice.frames,
+                                out_events,
+                            );
                         }
-                    }
-                },
-                &self.mix_overrides,
-                &self.strip_nodes,
-                &mut self.out_l[..n],
-                &mut self.out_r[..n],
-                &mut self.strip_peaks_l[..self.strip_nodes.len()],
-                &mut self.strip_peaks_r[..self.strip_nodes.len()],
-            );
+                        for &(target_node, ev) in pending {
+                            if target_node == node_id {
+                                let at = out_events
+                                    .partition_point(|e| e.sample_offset <= ev.sample_offset);
+                                out_events.insert(at, ev);
+                            }
+                        }
+                    },
+                    &self.mix_overrides,
+                    &self.strip_nodes,
+                    &mut self.out_l[..n],
+                    &mut self.out_r[..n],
+                    &mut self.strip_peaks_l[..self.strip_nodes.len()],
+                    &mut self.strip_peaks_r[..self.strip_nodes.len()],
+                );
+                self.pending_gestures.clear();
 
-            if playing {
-                self.advance_playhead(n as u64);
-            }
-            if self.active_live_voices.is_empty() && self.audition_tail_frames > 0 {
-                self.audition_tail_frames = self.audition_tail_frames.saturating_sub(n);
-            }
-            (ml, mr)
-        } else {
-            self.out_l[..n].fill(0.0);
-            self.out_r[..n].fill(0.0);
-            if self.playing {
-                self.advance_playhead(n as u64);
-            }
-            (0.0, 0.0)
-        };
+                if playing {
+                    self.advance_playhead(n as u64);
+                }
+                if self.active_live_voices.is_empty() && self.audition_tail_frames > 0 {
+                    self.audition_tail_frames = self.audition_tail_frames.saturating_sub(n);
+                }
+                (ml, mr)
+            } else {
+                self.out_l[..n].fill(0.0);
+                self.out_r[..n].fill(0.0);
+                if self.playing {
+                    self.advance_playhead(n as u64);
+                }
+                (0.0, 0.0)
+            };
 
         // Push stereo block into SPSC ring buffer
         let mut written = 0u64;
@@ -1620,36 +1643,40 @@ impl EngineWorker {
 
         let block_budget_us = (n as f64 / sample_rate as f64) * 1_000_000.0;
         let elapsed_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
-        let cpu_permille = ((elapsed_us / block_budget_us.max(1.0)) * 1000.0)
-            .clamp(0.0, 9999.0) as u32;
+        let cpu_permille =
+            ((elapsed_us / block_budget_us.max(1.0)) * 1000.0).clamp(0.0, 9999.0) as u32;
 
         self.publish_snapshot(cpu_permille);
+    }
+
+    fn update_loop_frames(&mut self) {
+        let frame =
+            |t| (self.topo.spine.ticks_to_seconds(t).0 * self.sample_rate as f64).round() as u64;
+        self.loop_frames = self.loop_span.filter(|s| s.end > s.start).map(|s| {
+            let start = frame(s.start);
+            (start, frame(s.end).max(start.saturating_add(1)))
+        });
     }
 
     fn advance_playhead(&mut self, frames: u64) {
         let next = self.current_frame.saturating_add(frames);
         if self.looping
-            && let Some(span) = self.loop_span
-            && span.end > span.start
+            && let Some((loop_start, loop_end)) = self.loop_frames
+            && next >= loop_end
         {
-            let start_s = self.topo.spine.ticks_to_seconds(span.start).0;
-            let end_s = self.topo.spine.ticks_to_seconds(span.end).0;
-            let loop_start = (start_s * self.sample_rate as f64).round().max(0.0) as u64;
-            let loop_end = ((end_s * self.sample_rate as f64).round().max(0.0) as u64)
-                .max(loop_start + ENGINE_BLOCK_FRAMES as u64);
-            if next >= loop_end {
-                self.current_frame = loop_start;
-                if let Some(exec) = self.executor.as_mut() {
-                    exec.reset_all(self.sample_rate);
-                }
-                return;
+            self.current_frame = loop_start;
+            if let Some(exec) = self.executor.as_mut() {
+                exec.reset_all(self.sample_rate);
+                self.chase = true;
             }
+            return;
         }
         if next >= self.total_frames {
             if self.looping {
                 self.current_frame = 0;
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
+                    self.chase = true;
                 }
             } else {
                 self.current_frame = self.total_frames;
@@ -1663,7 +1690,7 @@ impl EngineWorker {
     fn publish_snapshot(&mut self, cpu_permille: u32) {
         self.seq = self.seq.wrapping_add(1);
         let secs = Seconds(self.current_frame as f64 / self.sample_rate as f64);
-        let tick = seconds_to_tick(&self.topo.spine, secs);
+        let tick = self.schedule.tempo.seconds_to_tick(secs);
         let mut snap = ShmTelemetrySnapshot {
             sequence: self.seq,
             playing: u32::from(self.playing),

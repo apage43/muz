@@ -11,9 +11,10 @@ use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 use std::{f32::consts::TAU, f64::consts::PI};
 
 macro_rules! effect {
-    ($name:ty, $magic:expr, $state:ident, $rate:ident, $reset:block) => {
+    ($name:ty, $magic:expr, $state:ident, $rate:ident, $reset:block $(, $hook:item)?) => {
         impl Unit for $name {
             const MAGIC: u32 = $magic;
+            $($hook)?
             fn reset(&mut self, $rate: u32) {
                 let $state = self;
                 $reset
@@ -69,8 +70,11 @@ struct Limiter {
     prev2: [f32; 2],
     delay: u32,
     initial_ms: f32,
+    gains: Option<(f32, f32, f32, f32)>,
 }
-payload!(Limiter, line, queue, head, count, time, gain, prev0, prev1, prev2);
+payload!(
+    Limiter, line, queue, head, count, time, gain, prev0, prev1, prev2
+);
 effect!(Limiter, 0x4c494d32, s, rate, {
     s.delay = frames(s.initial_ms, rate) as u32;
     s.line.reset(s.delay as usize + 3);
@@ -102,8 +106,16 @@ fn intersample_peak(x0: [f32; 2], x1: [f32; 2], x2: [f32; 2], x3: [f32; 2]) -> f
 }
 impl Limiter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let input = x.map(|v| safe(v * db_gain(p[3].clamp(-96., 48.))));
-        let ceiling = db_gain(p[0].clamp(-96., 0.));
+        let (gain, ceiling) = match self.gains {
+            Some((a, b, g, c)) if a == p[3] && b == p[0] => (g, c),
+            _ => {
+                let g = db_gain(p[3].clamp(-96., 48.));
+                let c = db_gain(p[0].clamp(-96., 0.));
+                self.gains = Some((p[3], p[0], g, c));
+                (g, c)
+            }
+        };
+        let input = x.map(|v| safe(v * gain));
         let isp = intersample_peak(self.prev0, self.prev1, self.prev2, input);
         self.prev0 = self.prev1;
         self.prev1 = self.prev2;
@@ -131,8 +143,8 @@ impl Limiter {
             // Guaranteed-convergence linear lookahead ramp: reaches `window_gain` smoothly
             // within `ramp_frames <= delay - 2` (accounting for 4-tap intersample lookahead)
             // so peaks never experience exponential shortfall or hard-clip flat-topping.
-            let lookahead_frames = frames(p[2].clamp(0., self.initial_ms), rate as u32)
-                .min(self.delay as usize);
+            let lookahead_frames =
+                frames(p[2].clamp(0., self.initial_ms), rate as u32).min(self.delay as usize);
             let ramp_frames = lookahead_frames.saturating_sub(2).max(1) as f32;
             let step = (1.0 - window_gain) / ramp_frames;
             self.gain = (self.gain - step).max(window_gain);
@@ -212,23 +224,46 @@ impl Chorus {
     }
 }
 
-state!(
-    struct Disperser {
-        stages: [[f32; 32]; 2],
-        last: [f32; 2],
+#[derive(Default)]
+struct Disperser {
+    stages: [[f32; 32]; 2],
+    last: [f32; 2],
+    coeff: [f32; 32],
+    coeff_key: Option<(f32, usize, f32, f32)>,
+}
+payload!(Disperser, stages, last);
+effect!(
+    Disperser,
+    0x41505032,
+    s,
+    _rate,
+    {
+        *s = Self::default();
+    },
+    fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
+        self.last == [0.; 2]
+            && self.stages.iter().flatten().all(|&v| v == 0.)
+            && audio
+                .inputs
+                .iter()
+                .take(2)
+                .all(|ch| ch[..audio.frames].iter().all(|&v| v == 0.))
     }
 );
-effect!(Disperser, 0x41505032, s, _rate, {
-    *s = Self::default();
-});
 impl Disperser {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let n = (p[1].round() as usize).clamp(1, 32);
+        let key = (p[0], n, p[4], rate);
+        if self.coeff_key != Some(key) {
+            for (i, c) in self.coeff[..n].iter_mut().enumerate() {
+                let octave = (2. * i as f32 / (n - 1).max(1) as f32 - 1.) * p[4].clamp(-4., 4.);
+                *c = allpass_coeff(p[0] * octave.exp2(), rate);
+            }
+            self.coeff_key = Some(key);
+        }
         let y = std::array::from_fn(|ch| {
             let mut wet = x[ch] + p[2].clamp(-0.95, 0.95) * self.last[ch];
-            for (i, z) in self.stages[ch][..n].iter_mut().enumerate() {
-                let octave = (2. * i as f32 / (n - 1).max(1) as f32 - 1.) * p[4].clamp(-4., 4.);
-                let c = allpass_coeff(p[0] * octave.exp2(), rate);
+            for (z, &c) in self.stages[ch][..n].iter_mut().zip(&self.coeff) {
                 wet = allpass(z, wet, c);
             }
             self.last[ch] = wet;

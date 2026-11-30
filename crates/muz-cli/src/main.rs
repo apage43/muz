@@ -9,7 +9,11 @@ use muz_kernels::{
     GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel, write_wav_stereo,
     write_wavpack_stereo,
 };
-use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
+#[cfg(test)]
+use muz_perform::lower_to_gestures;
+use muz_perform::{
+    GestureSchedule, PerformedTone, allocate_voices, lower_part, lower_part_performed,
+};
 use muz_plugins::{
     ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
     inspect_plugin_params, resolve_plugin, synthesize_vocals,
@@ -483,19 +487,8 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     }
 
     // Audio mode: render master + stems through exact RenderHorizon graph and run acoustic checks
-    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
-        BTreeMap::new();
-    for tr in &topo.tracks {
-        if tr.mute {
-            continue;
-        }
-        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
-            && let Some(pair) = performed_by_part.get(part_id)
-        {
-            lowered_by_inst.insert(inst_node, pair.clone());
-        }
-    }
-
+    let (schedule, lowered_by_inst) = render_gestures(&ws, &topo)?;
+    let mut emit = schedule.render_events();
     let mut prepared = prepare_graph(
         &ws,
         &topo,
@@ -504,6 +497,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         true,
         false,
     )?;
+    prepared.executor.reserve_gestures(&schedule);
 
     let resolved_section: Option<&str> = match opts.section {
         Some(raw) => Some(resolve_section_id(&topo.spine, raw)?),
@@ -518,26 +512,12 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
         if plan.render_from_frame < plan.start_frame {
             let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
-            let _ = prepared.executor.render(
-                &topo.spine,
+            let _ = prepared.executor.render_with_events(
+                &schedule.tempo,
                 DEFAULT_SAMPLE_RATE,
                 plan.render_from_frame,
                 pre_frames,
-                |node_id, slice| {
-                    let (tones, allocs) = lowered_by_inst
-                        .get(&node_id)
-                        .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-                    lower_to_gestures(
-                        tones,
-                        allocs,
-                        &topo.automations,
-                        Some(node_id),
-                        &topo.spine,
-                        DEFAULT_SAMPLE_RATE,
-                        slice.start_frame,
-                        slice.frames,
-                    )
-                },
+                &mut emit,
                 None,
             );
         }
@@ -550,26 +530,12 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     };
 
     let mut stems = BTreeMap::new();
-    let (master_l, master_r) = prepared.executor.render(
-        &topo.spine,
+    let (master_l, master_r) = prepared.executor.render_with_events(
+        &schedule.tempo,
         DEFAULT_SAMPLE_RATE,
         start_frame,
         render_frames,
-        |node_id, slice| {
-            let (tones, allocs) = lowered_by_inst
-                .get(&node_id)
-                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-            lower_to_gestures(
-                tones,
-                allocs,
-                &topo.automations,
-                Some(node_id),
-                &topo.spine,
-                DEFAULT_SAMPLE_RATE,
-                slice.start_frame,
-                slice.frames,
-            )
-        },
+        &mut emit,
         Some(&mut stems),
     );
     drop(prepared);
@@ -1013,6 +979,29 @@ fn build_vocal_synth_request(
     })
 }
 
+fn render_gestures(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+) -> Result<(
+    GestureSchedule,
+    BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+)> {
+    let mut schedule = GestureSchedule::new(&topo.automations, &topo.spine, DEFAULT_SAMPLE_RATE);
+    let mut lowered = BTreeMap::new();
+    for tr in topo.tracks.iter().filter(|tr| !tr.mute) {
+        if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(part) = ws.parts.get(part_id)
+        {
+            let performed =
+                lower_part_performed(part, ws.part_performance.get(part_id), &topo.spine)
+                    .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+            schedule.add_part(node, &performed);
+            lowered.insert(node, (performed.tones, performed.allocations));
+        }
+    }
+    Ok((schedule, lowered))
+}
+
 fn prepare_graph(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
@@ -1162,22 +1151,8 @@ pub fn run_render(
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
-        BTreeMap::new();
-    for tr in &topo.tracks {
-        if tr.mute {
-            continue;
-        }
-        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
-            && let Some(part) = ws.parts.get(part_id)
-        {
-            let tones = lower_part(part, &topo.spine)
-                .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
-            let allocs = allocate_voices(&tones);
-            lowered_by_inst.insert(inst_node, (tones, allocs));
-        }
-    }
-
+    let (schedule, lowered_by_inst) = render_gestures(&ws, &topo)?;
+    let mut emit = schedule.render_events();
     let mut prepared = prepare_graph(
         &ws,
         &topo,
@@ -1186,6 +1161,7 @@ pub fn run_render(
         true,
         fresh,
     )?;
+    prepared.executor.reserve_gestures(&schedule);
 
     let (start_frame, render_frames) = if let Some(raw_sec) = section {
         let sec_id = resolve_section_id(&topo.spine, raw_sec)?;
@@ -1196,26 +1172,12 @@ pub fn run_render(
             .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
         if plan.render_from_frame < plan.start_frame {
             let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
-            let _ = prepared.executor.render(
-                &topo.spine,
+            let _ = prepared.executor.render_with_events(
+                &schedule.tempo,
                 DEFAULT_SAMPLE_RATE,
                 plan.render_from_frame,
                 pre_frames,
-                |node_id, slice| {
-                    let (tones, allocs) = lowered_by_inst
-                        .get(&node_id)
-                        .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-                    lower_to_gestures(
-                        tones,
-                        allocs,
-                        &topo.automations,
-                        Some(node_id),
-                        &topo.spine,
-                        DEFAULT_SAMPLE_RATE,
-                        slice.start_frame,
-                        slice.frames,
-                    )
-                },
+                &mut emit,
                 None,
             );
         }
@@ -1227,26 +1189,12 @@ pub fn run_render(
         (0, total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize)
     };
 
-    let (left, right) = prepared.executor.render(
-        &topo.spine,
+    let (left, right) = prepared.executor.render_with_events(
+        &schedule.tempo,
         DEFAULT_SAMPLE_RATE,
         start_frame,
         render_frames,
-        |node_id, slice| {
-            let (tones, allocs) = lowered_by_inst
-                .get(&node_id)
-                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-            lower_to_gestures(
-                tones,
-                allocs,
-                &topo.automations,
-                Some(node_id),
-                &topo.spine,
-                DEFAULT_SAMPLE_RATE,
-                slice.start_frame,
-                slice.frames,
-            )
-        },
+        &mut emit,
         None,
     );
     drop(prepared);
@@ -1277,22 +1225,8 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
         .unwrap_or_else(|| ws.root_dir.join("stems"));
     std::fs::create_dir_all(&stems_dir)?;
 
-    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
-        BTreeMap::new();
-    for tr in &topo.tracks {
-        if tr.mute {
-            continue;
-        }
-        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
-            && let Some(part) = ws.parts.get(part_id)
-        {
-            let tones = lower_part(part, &topo.spine)
-                .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
-            let allocs = allocate_voices(&tones);
-            lowered_by_inst.insert(inst_node, (tones, allocs));
-        }
-    }
-
+    let (schedule, lowered_by_inst) = render_gestures(&ws, &topo)?;
+    let mut emit = schedule.render_events();
     let mut prepared = prepare_graph(
         &ws,
         &topo,
@@ -1301,29 +1235,16 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
         true,
         false,
     )?;
+    prepared.executor.reserve_gestures(&schedule);
     let total_frames = total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize;
 
     let mut stems = BTreeMap::new();
-    let _ = prepared.executor.render(
-        &topo.spine,
+    let _ = prepared.executor.render_with_events(
+        &schedule.tempo,
         DEFAULT_SAMPLE_RATE,
         0,
         total_frames,
-        |node_id, slice| {
-            let (tones, allocs) = lowered_by_inst
-                .get(&node_id)
-                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-            lower_to_gestures(
-                tones,
-                allocs,
-                &topo.automations,
-                Some(node_id),
-                &topo.spine,
-                DEFAULT_SAMPLE_RATE,
-                slice.start_frame,
-                slice.frames,
-            )
-        },
+        &mut emit,
         Some(&mut stems),
     );
     drop(prepared);

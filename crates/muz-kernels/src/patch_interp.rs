@@ -1314,6 +1314,10 @@ pub struct Patch<B> {
     assets: Assets,
     regs: Vec<f32>,
     notes: [Note; 16],
+    active_mask: u16,
+    dirty_params: u16,
+    ticks_per_frame: f64,
+    effective_rate: f32,
     keys: [Key; 64],
     key_cursor: u32,
     clock: u64,
@@ -1394,7 +1398,7 @@ impl<B: Backend> PatchKernel<B> {
         self.0.configure(param, value);
     }
     pub(crate) fn active(&self) -> bool {
-        self.0.unit.program.is_fx || self.0.unit.notes.iter().any(|n| n.active != 0)
+        self.0.unit.program.is_fx || self.0.unit.active_mask != 0
     }
 
     pub(crate) fn choke(&mut self, rate: u32) {
@@ -1434,6 +1438,9 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
     ) {
+        self.0.unit.ticks_per_frame = (transport.end_tick.0 as i128
+            - transport.start_tick.0 as i128) as f64
+            / f64::from(transport.frames.max(1));
         self.0.unit.transport = transport;
         self.0.unit.frame = 0;
         self.0.process(transport, events, audio);
@@ -1529,6 +1536,10 @@ fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> Patc
             assets,
             backend,
             regs,
+            active_mask: 0,
+            dirty_params: u16::MAX,
+            ticks_per_frame: 0.,
+            effective_rate: rate.max(1) as f32 * factor as f32,
             notes: Default::default(),
             keys: [Key::default(); 64],
             key_cursor: 0,
@@ -1537,7 +1548,7 @@ fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> Patc
             nodes,
             expression: vec![f32::NAN; expression_stride * voices],
             expression_stride,
-            params: vec![0.; count],
+            params: vec![0.; count * voices],
             release,
             one_shot,
             factor,
@@ -1590,32 +1601,38 @@ impl<B: Backend> Patch<B> {
     }
     fn render(&mut self, params: &[f32], rate: f32, input: [f32; 2], sub: u32) -> [f32; 2] {
         let mut sum = [0.; 2];
+        if !self.program.is_fx && self.active_mask == 0 {
+            return sum;
+        }
         let t = self.transport;
         let subframe = self.frame as f64 + f64::from(sub) / f64::from(self.factor);
-        let ticks_per_frame =
-            (t.end_tick.0 as i128 - t.start_tick.0 as i128) as f64 / f64::from(t.frames.max(1));
+        let ticks_per_frame = self.ticks_per_frame;
         let ppq = CANONICAL_PPQ as f64;
         let frames = t.start_frame as f64 + subframe;
-        let effective_rate = rate * self.factor as f32;
-        for i in 0..if self.program.is_fx {
+        let effective_rate = self.effective_rate;
+        let mut mask = if self.program.is_fx {
             1
         } else {
-            self.notes.len()
-        } {
+            self.active_mask
+        };
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let n = &mut self.notes[i];
-            if n.active == 0 && !self.program.is_fx {
-                continue;
-            }
             let begin = i * self.expression_stride;
             let expression = &self.expression[begin..begin + self.expression_stride];
-            for (j, param) in self.params.iter_mut().enumerate() {
-                let x = expression[j];
-                let is_note_expr = self.plan.note_expr.get(j).copied().unwrap_or(false);
-                *param = if x.is_nan() || is_note_expr {
-                    params[j]
-                } else {
-                    x
-                };
+            let voice_params = &mut self.params[i * params.len()..(i + 1) * params.len()];
+            if self.dirty_params & (1 << i) != 0 {
+                self.dirty_params &= !(1 << i);
+                for (j, param) in voice_params.iter_mut().enumerate() {
+                    let x = expression[j];
+                    let is_note_expr = self.plan.note_expr.get(j).copied().unwrap_or(false);
+                    *param = if x.is_nan() || is_note_expr {
+                        params[j]
+                    } else {
+                        x
+                    };
+                }
             }
             let freq = |pitch: f32| 440. * ((pitch - 69.) / 12.).exp2();
             let note = [
@@ -1630,7 +1647,7 @@ impl<B: Backend> Patch<B> {
                 assets: &self.assets,
                 s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
                 nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
-                params: &self.params,
+                params: voice_params,
                 c: Context {
                     note,
                     pitch: n.pitch.value + self.bend,
@@ -1664,13 +1681,37 @@ impl<B: Backend> Patch<B> {
 
 impl<B: Backend> Unit for Patch<B> {
     const MAGIC: u32 = 0x50415433;
+    fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
+        let frames = audio.frames;
+        // Oversampled voices still have a decimation filter tail.
+        if self.factor != 1 || self.program.is_fx || self.active_mask != 0 {
+            return false;
+        }
+        self.clock += frames as u64;
+        self.frame += frames as u64;
+        true
+    }
+    fn parameters_changed(&mut self) {
+        self.dirty_params = u16::MAX;
+    }
+    fn restored(&mut self) {
+        self.active_mask = 0;
+        for (i, n) in self.notes.iter().enumerate() {
+            if n.active != 0 {
+                self.active_mask |= 1 << i;
+            }
+        }
+        self.dirty_params = u16::MAX;
+    }
     fn reset(&mut self, rate: u32) {
+        self.effective_rate = rate.max(1) as f32 * self.factor as f32;
         let rate = rate.saturating_mul(self.factor);
         if rate != self.plan.rate {
             self.plan = Plan::new(&self.program, rate);
             let voices = if self.program.is_fx { 1 } else { 16 };
             self.memory.resize(voices * self.plan.stride, 0.);
         }
+        self.active_mask = 0;
         self.notes = Default::default();
         self.keys.fill(Key::default());
         self.key_cursor = 0;
@@ -1731,6 +1772,8 @@ impl<B: Backend> Unit for Patch<B> {
                 n.choke_total = 0;
                 n.choke = 0;
                 n.pitch.set(pitch_midi as f32, frames);
+                self.active_mask |= 1 << i;
+                self.dirty_params |= 1 << i;
                 n.active = 1;
                 n.tone = tone_id.0;
                 n.velocity = velocity;
@@ -1764,6 +1807,7 @@ impl<B: Backend> Unit for Patch<B> {
                         ((self.release * rate as f32).max(remaining).ceil()) as u32
                     };
                     if n.tail == 0 {
+                        self.active_mask &= !(1 << i);
                         n.active = 0;
                     }
                 }
@@ -1780,6 +1824,7 @@ impl<B: Backend> Unit for Patch<B> {
                     voice_slot as usize % 16
                 };
                 if (param.0 as usize) < k && value.is_finite() {
+                    self.dirty_params |= 1 << i;
                     self.expression[i * k + param.0 as usize] = value;
                 }
             }
@@ -1832,16 +1877,16 @@ impl<B: Backend> Unit for Patch<B> {
                 y = self.down[0].read(&self.coeff);
             }
         }
-        for (i, n) in self
-            .notes
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, n)| n.active != 0)
-        {
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let n = &mut self.notes[i];
             n.pitch.advance();
             if n.choke_total != 0 {
                 n.choke = n.choke.saturating_sub(1);
                 if n.choke == 0 {
+                    self.active_mask &= !(1 << i);
                     n.active = 0;
                 }
             }
@@ -1865,6 +1910,7 @@ impl<B: Backend> Unit for Patch<B> {
                     n.tail = n.tail.saturating_sub(1);
                 }
                 if n.tail == 0 {
+                    self.active_mask &= !(1 << i);
                     n.active = 0;
                 }
             }

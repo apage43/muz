@@ -39,6 +39,31 @@ impl Native {
     }
 
     fn compile_inner(p: &PatchProgram) -> Result<Self, PatchError> {
+        use PatchOp::*;
+        let callbacks = p
+            .ops
+            .iter()
+            .filter(|op| {
+                !matches!(
+                    op,
+                    Const(_)
+                        | Param(_)
+                        | NoteFreq
+                        | NoteVelocity
+                        | NoteGate
+                        | DetuneRatio { .. }
+                        | Add(..)
+                        | Sub(..)
+                        | Mul(..)
+                        | Div(..)
+                        | Abs(_)
+                )
+            })
+            .count();
+        // Prefer the interpreter when more than one in eight ops would call back into it.
+        if callbacks.saturating_mul(8) > p.ops.len() {
+            return Err(PatchError::UnsupportedTarget);
+        }
         let err = |_| PatchError::UnsupportedTarget;
         let mut flags = settings::builder();
         flags.set("use_colocated_libcalls", "false").map_err(err)?;

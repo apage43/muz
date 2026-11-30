@@ -4,42 +4,187 @@ use muz_types::{
     AutomationSegment, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, ScoreTick, Seconds,
     TransportSlice,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
-    let mut lo = 0;
-    let mut hi = spine.sections.last().map_or(0, |s| s.span.end.0.max(0));
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if spine.ticks_to_seconds(ScoreTick(mid)).0 < target.0 {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+/// Time-domain index over section boundaries and piecewise tempo breakpoints.
+#[derive(Default)]
+pub struct TempoMap {
+    segments: Vec<TempoSegment>,
+}
+// FormSpine uses mean BPM for section ramps and integrates piecewise ramps.
+enum TempoLaw {
+    Constant,
+    AverageRamp,
+    IntegratedRamp,
+}
+struct TempoSegment {
+    start: ScoreTick,
+    end: ScoreTick,
+    seconds: f64,
+    end_seconds: f64,
+    bpm: f64,
+    delta: f64,
+    law: TempoLaw,
+}
+impl TempoMap {
+    pub fn new(spine: &FormSpine) -> Self {
+        let mut segments = Vec::new();
+        Self::visit_segments(spine, |s| segments.push(s));
+        Self { segments }
+    }
+
+    fn visit_segments(spine: &FormSpine, mut visit: impl FnMut(TempoSegment)) {
+        use muz_types::{CANONICAL_PPQ, TempoCurve};
+        let mut seconds = 0.;
+        let mut push = |start: ScoreTick, end: ScoreTick, bpm: f64, last: f64, law: TempoLaw| {
+            if end <= start {
+                return;
+            }
+            let beats = (end.0 - start.0) as f64 / CANONICAL_PPQ as f64;
+            let delta = last - bpm;
+            let duration = match law {
+                TempoLaw::Constant => beats * 60. / bpm,
+                TempoLaw::AverageRamp => beats * 60. / (0.5 * (bpm + bpm + delta)),
+                TempoLaw::IntegratedRamp if delta.abs() >= 1e-9 => {
+                    beats * 60. * (last / bpm).ln() / delta
+                }
+                TempoLaw::IntegratedRamp => beats * 60. / bpm,
+            };
+            let end_seconds = seconds + duration;
+            visit(TempoSegment {
+                start,
+                end,
+                seconds,
+                end_seconds,
+                bpm,
+                delta,
+                law,
+            });
+            seconds = end_seconds;
+        };
+        for sec in &spine.sections {
+            let (start, end) = (sec.span.start, sec.span.end);
+            match &sec.tempo {
+                TempoCurve::ConstantBpm(b) => push(start, end, *b, *b, TempoLaw::Constant),
+                TempoCurve::LinearRamp { start_bpm, end_bpm } => {
+                    push(start, end, *start_bpm, *end_bpm, TempoLaw::AverageRamp)
+                }
+                TempoCurve::PiecewisePoints(points) if points.is_empty() => {
+                    push(start, end, 120., 120., TempoLaw::Constant)
+                }
+                TempoCurve::PiecewisePoints(points) => {
+                    let (t, b, _) = points[0];
+                    push(
+                        start,
+                        end.min(t),
+                        b.max(1e-6),
+                        b.max(1e-6),
+                        TempoLaw::Constant,
+                    );
+                    for pair in points.windows(2) {
+                        let (t0, b0, smooth) = pair[0];
+                        let (t1, b1, _) = pair[1];
+                        let a = start.max(t0);
+                        let b = end.min(t1);
+                        if b <= a {
+                            continue;
+                        }
+                        if smooth {
+                            let at = |t: ScoreTick| {
+                                (b0 + (b1 - b0) * ((t.0 - t0.0) as f64 / (t1.0 - t0.0) as f64))
+                                    .max(1e-6)
+                            };
+                            push(a, b, at(a), at(b), TempoLaw::IntegratedRamp);
+                        } else {
+                            push(a, b, b0.max(1e-6), b0.max(1e-6), TempoLaw::Constant);
+                        }
+                    }
+                    let &(t, b, _) = points.last().unwrap();
+                    push(
+                        start.max(t),
+                        end,
+                        b.max(1e-6),
+                        b.max(1e-6),
+                        TempoLaw::Constant,
+                    );
+                }
+            }
         }
     }
-    let prev = ScoreTick(lo.saturating_sub(1).max(0));
-    if (spine.ticks_to_seconds(prev).0 - target.0).abs()
-        < (spine.ticks_to_seconds(ScoreTick(lo)).0 - target.0).abs()
-    {
-        prev
-    } else {
-        ScoreTick(lo)
+
+    pub fn seconds_to_tick(&self, target: Seconds) -> ScoreTick {
+        if target.0 <= 0. {
+            return ScoreTick(0);
+        }
+        let i = self.segments.partition_point(|s| s.end_seconds < target.0);
+        let Some(s) = self.segments.get(i) else {
+            return self.segments.last().map_or(ScoreTick(0), |s| s.end);
+        };
+        s.tick_at(target)
     }
+}
+impl TempoSegment {
+    fn tick_at(&self, target: Seconds) -> ScoreTick {
+        let per_tick = 60. / muz_types::CANONICAL_PPQ as f64;
+        let ticks = (self.end.0 - self.start.0) as f64;
+        let slope = self.delta / ticks;
+        let dt = target.0 - self.seconds;
+        let offset = match self.law {
+            TempoLaw::AverageRamp => dt * self.bpm / (per_tick - 0.5 * dt * slope),
+            TempoLaw::IntegratedRamp if self.delta.abs() >= 1e-9 => {
+                self.bpm * (dt * slope / per_tick).exp_m1() / slope
+            }
+            _ => dt * self.bpm / per_tick,
+        };
+        ScoreTick(self.start.0 + offset.round().clamp(0., ticks) as i64)
+    }
+}
+
+pub trait TransportClock {
+    fn tick_at(&self, seconds: Seconds) -> ScoreTick;
+    fn block(&self, rate: u32, start: u64, frames: u32) -> TransportSlice {
+        let tick = |f| self.tick_at(Seconds(f as f64 / rate.max(1) as f64));
+        TransportSlice {
+            start_frame: start,
+            frames,
+            start_tick: tick(start),
+            end_tick: tick(start.saturating_add(frames.into())),
+        }
+    }
+}
+impl TransportClock for TempoMap {
+    fn tick_at(&self, seconds: Seconds) -> ScoreTick {
+        self.seconds_to_tick(seconds)
+    }
+}
+impl TransportClock for FormSpine {
+    fn tick_at(&self, seconds: Seconds) -> ScoreTick {
+        seconds_to_tick(self, seconds)
+    }
+}
+
+pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
+    if target.0 <= 0. {
+        return ScoreTick(0);
+    }
+    let mut result = ScoreTick(0);
+    let mut found = false;
+    TempoMap::visit_segments(spine, |seg| {
+        if !found {
+            found = target.0 <= seg.end_seconds;
+            result = if found { seg.tick_at(target) } else { seg.end };
+        }
+    });
+    result
 }
 
 pub fn frame_to_transport_slice(
     spine: &FormSpine,
-    sample_rate: u32,
-    start_frame: u64,
+    rate: u32,
+    start: u64,
     frames: u32,
 ) -> TransportSlice {
-    let tick = |f: u64| seconds_to_tick(spine, Seconds(f as f64 / sample_rate.max(1) as f64));
-    TransportSlice {
-        start_tick: tick(start_frame),
-        end_tick: tick(start_frame.saturating_add(frames.into())),
-        start_frame,
-        frames,
-    }
+    spine.block(rate, start, frames)
 }
 
 fn emit_automations(
@@ -47,23 +192,9 @@ fn emit_automations(
     target_node: Option<NodeId>,
     spine: &FormSpine,
     sample_rate: u32,
-    start_frame: u64,
-    frames: u32,
-    events: &mut Vec<GestureEvent>,
+    mut emit: impl FnMut(u64, GestureKind),
 ) {
     let frame = |t: Seconds| (t.0 * sample_rate as f64).round() as u64;
-    let mut emit = |at: u64, kind| {
-        if let Some(offset) = at
-            .checked_sub(start_frame)
-            .filter(|o| *o < u64::from(frames))
-        {
-            events.push(GestureEvent {
-                sample_offset: offset as u32,
-                kind,
-            });
-        }
-    };
-
     for a in automations
         .iter()
         .filter(|a| target_node.is_none_or(|id| id == a.target_node))
@@ -136,7 +267,6 @@ pub fn lower_to_gestures(
     start_frame: u64,
     frames: u32,
 ) -> Vec<GestureEvent> {
-    let frame = |t: Seconds| (t.0 * sample_rate as f64).round() as u64;
     let mut events = Vec::new();
     let mut emit = |at: u64, kind| {
         if let Some(offset) = at
@@ -149,6 +279,19 @@ pub fn lower_to_gestures(
             });
         }
     };
+    emit_tones(tones, allocations, sample_rate, &mut emit);
+    emit_automations(automations, target_node, spine, sample_rate, emit);
+    events.sort_by_key(|e| e.sample_offset);
+    events
+}
+
+fn emit_tones(
+    tones: &[PerformedTone],
+    allocations: &[(u16, bool)],
+    sample_rate: u32,
+    mut emit: impl FnMut(u64, GestureKind),
+) {
+    let frame = |t: Seconds| (t.0 * sample_rate as f64).round() as u64;
     let sustained: BTreeSet<_> = tones
         .iter()
         .zip(allocations)
@@ -202,17 +345,6 @@ pub fn lower_to_gestures(
             );
         }
     }
-    emit_automations(
-        automations,
-        target_node,
-        spine,
-        sample_rate,
-        start_frame,
-        frames,
-        &mut events,
-    );
-    events.sort_by_key(|e| e.sample_offset);
-    events
 }
 
 fn gesture_priority(kind: &GestureKind) -> u8 {
@@ -238,17 +370,7 @@ pub fn lower_performed_to_gestures(
     start_frame: u64,
     frames: u32,
 ) -> Vec<GestureEvent> {
-    let mut events = lower_to_gestures(
-        &performed.tones,
-        &performed.allocations,
-        automations,
-        target_node,
-        spine,
-        sample_rate,
-        start_frame,
-        frames,
-    );
-    let frame = |t: Seconds| (t.0 * sample_rate as f64).round() as u64;
+    let mut events = Vec::new();
     let mut emit = |at: u64, kind| {
         if let Some(offset) = at
             .checked_sub(start_frame)
@@ -260,7 +382,24 @@ pub fn lower_performed_to_gestures(
             });
         }
     };
+    emit_performed(performed, sample_rate, &mut emit);
+    emit_automations(automations, target_node, spine, sample_rate, emit);
+    events.sort_by_key(|e| (e.sample_offset, gesture_priority(&e.kind)));
+    events
+}
 
+fn emit_performed(
+    performed: &PerformedPart,
+    sample_rate: u32,
+    mut emit: impl FnMut(u64, GestureKind),
+) {
+    emit_tones(
+        &performed.tones,
+        &performed.allocations,
+        sample_rate,
+        &mut emit,
+    );
+    let frame = |t: Seconds| (t.0 * sample_rate as f64).round() as u64;
     // Emit timed CC / PitchBend / Keyswitch gestures
     for &(at_s, kind) in &performed.extra_gestures {
         emit(frame(at_s), kind);
@@ -305,9 +444,160 @@ pub fn lower_performed_to_gestures(
             }
         }
     }
+}
 
-    events.sort_by_key(|e| (e.sample_offset, gesture_priority(&e.kind)));
-    events
+#[derive(Default)]
+pub struct GestureSchedule {
+    pub tempo: TempoMap,
+    rate: u32,
+    events: BTreeMap<NodeId, Vec<(u64, GestureKind)>>,
+    lanes: BTreeMap<NodeId, BTreeMap<ParamIdx, Vec<AutomationPoint>>>,
+}
+
+struct AutomationPoint {
+    frame: u64,
+    value: f32,
+    target: f32,
+    duration: u32,
+}
+
+impl GestureSchedule {
+    pub fn new(automations: &[AutomationSegment], spine: &FormSpine, rate: u32) -> Self {
+        let mut schedule = Self {
+            rate,
+            tempo: TempoMap::new(spine),
+            ..Self::default()
+        };
+        for a in automations {
+            let list = schedule.events.entry(a.target_node).or_default();
+            emit_automations(std::slice::from_ref(a), None, spine, rate, |f, k| {
+                list.push((f, k))
+            });
+        }
+        for (&id, list) in &mut schedule.events {
+            list.sort_by_key(|e| e.0);
+            let lanes = schedule.lanes.entry(id).or_default();
+            for &(frame, kind) in list.iter() {
+                match kind {
+                    GestureKind::ParamSet { param, value } => {
+                        lanes.entry(param).or_default().push(AutomationPoint {
+                            frame,
+                            value,
+                            target: value,
+                            duration: 0,
+                        })
+                    }
+                    GestureKind::ParamLinearRamp {
+                        param,
+                        target,
+                        duration_frames,
+                    } => {
+                        let p = lanes.get_mut(&param).unwrap().last_mut().unwrap();
+                        p.target = target;
+                        p.duration = duration_frames;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        schedule
+    }
+
+    pub fn add_part(&mut self, node: NodeId, part: &PerformedPart) {
+        let list = self.events.entry(node).or_default();
+        emit_performed(part, self.rate, |frame, kind| list.push((frame, kind)));
+        list.sort_by_key(|(frame, kind)| (*frame, gesture_priority(kind)));
+    }
+
+    /// Maximum simultaneous scratch demand including automation chase on a seek.
+    pub fn block_capacity(&self, node: NodeId, frames: u32) -> usize {
+        let mut peak = 0;
+        if let Some(list) = self.events.get(&node) {
+            let mut start = 0;
+            for (end, &(frame, _)) in list.iter().enumerate() {
+                while start <= end && frame - list[start].0 >= u64::from(frames) {
+                    start += 1;
+                }
+                peak = peak.max(end + 1 - start);
+            }
+        }
+        peak + self.lanes.get(&node).map_or(0, |lanes| lanes.len() * 2)
+    }
+
+    /// Appends events in `[start, start + frames)`, preserving simultaneous-event order.
+    /// Reserve `block_capacity` on the caller’s scratch buffer before playback.
+    pub fn events_for_block(
+        &self,
+        node: NodeId,
+        start: u64,
+        frames: u32,
+        out: &mut Vec<GestureEvent>,
+    ) {
+        if let Some(list) = self.events.get(&node) {
+            let index = list.partition_point(|e| e.0 < start);
+            for &(at, kind) in &list[index..] {
+                let offset = at - start;
+                if offset >= u64::from(frames) {
+                    break;
+                }
+                out.push(GestureEvent {
+                    sample_offset: offset as u32,
+                    kind,
+                });
+            }
+        }
+    }
+
+    /// Event reader for a contiguous render, including its optional pre-roll.
+    pub fn render_events(&self) -> impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>) + '_ {
+        let mut first = None;
+        move |id, slice, out| {
+            if *first.get_or_insert(slice.start_frame) == slice.start_frame
+                && slice.start_frame != 0
+            {
+                self.append_initial_state(id, slice.start_frame, out);
+            }
+            self.events_for_block(id, slice.start_frame, slice.frames, out);
+        }
+    }
+
+    pub fn initial_state_at(&self, node: NodeId, frame: u64) -> Vec<GestureEvent> {
+        let mut out = Vec::new();
+        self.append_initial_state(node, frame, &mut out);
+        out
+    }
+
+    pub fn append_initial_state(&self, node: NodeId, frame: u64, out: &mut Vec<GestureEvent>) {
+        if let Some(lanes) = self.lanes.get(&node) {
+            for (&param, points) in lanes {
+                let end = points.partition_point(|p| p.frame < frame);
+                let Some(p) = points[..end].last() else {
+                    continue;
+                };
+                let elapsed = frame - p.frame;
+                let ramp = elapsed < u64::from(p.duration);
+                let value = if ramp {
+                    p.value + (p.target - p.value) * (elapsed as f32 / p.duration as f32)
+                } else {
+                    p.target
+                };
+                out.push(GestureEvent {
+                    sample_offset: 0,
+                    kind: GestureKind::ParamSet { param, value },
+                });
+                if ramp {
+                    out.push(GestureEvent {
+                        sample_offset: 0,
+                        kind: GestureKind::ParamLinearRamp {
+                            param,
+                            target: p.target,
+                            duration_frames: p.duration - elapsed as u32,
+                        },
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -421,6 +711,119 @@ mod tests {
     }
 
     #[test]
+    fn tempo_map_inverts_all_section_laws() {
+        let beat = CANONICAL_PPQ;
+        let mut spine = FormSpine::default();
+        for (i, tempo) in [
+            TempoCurve::ConstantBpm(90.),
+            TempoCurve::LinearRamp {
+                start_bpm: 135.,
+                end_bpm: 62.,
+            },
+            TempoCurve::PiecewisePoints(vec![
+                (ScoreTick(9 * beat), 100., true),
+                (ScoreTick(10 * beat), 172., false),
+                (ScoreTick(11 * beat), 105., false),
+            ]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = i as i64 * 4 * beat;
+            spine.sections.push(SectionSpine {
+                id: i.to_string(),
+                span: TickSpan {
+                    start: ScoreTick(start),
+                    end: ScoreTick(start + 4 * beat),
+                },
+                meter: Meter { beats: 4, unit: 4 },
+                meter_changes: vec![],
+                harmony: vec![],
+                tempo,
+            });
+        }
+        let map = TempoMap::new(&spine);
+        for t in (0..12 * beat)
+            .step_by(9151)
+            .chain((0..=12).map(|n| n * beat))
+        {
+            let tick = ScoreTick(t);
+            assert_eq!(map.seconds_to_tick(spine.ticks_to_seconds(tick)), tick);
+        }
+    }
+
+    #[test]
+    fn schedule_chases_ramps_and_indexes_long_timelines() {
+        let spine = FormSpine {
+            sections: vec![SectionSpine {
+                id: "s".into(),
+                span: TickSpan {
+                    start: ScoreTick(0),
+                    end: ScoreTick(CANONICAL_PPQ),
+                },
+                meter: Meter { beats: 4, unit: 4 },
+                meter_changes: vec![],
+                harmony: vec![],
+                tempo: TempoCurve::ConstantBpm(60.),
+            }],
+            ..Default::default()
+        };
+        let node = NodeId(1);
+        let param = ParamIdx(3);
+        let automation = AutomationSegment {
+            target_node: node,
+            node_path: String::new(),
+            param,
+            span: spine.sections[0].span,
+            from_value: 2.,
+            to_value: 6.,
+            smooth: true,
+            waypoints: vec![],
+        };
+        let mut schedule = GestureSchedule::new(&[automation], &spine, 1000);
+        assert!(schedule.initial_state_at(node, 0).is_empty());
+        assert_eq!(
+            schedule.initial_state_at(node, 250),
+            vec![
+                GestureEvent {
+                    sample_offset: 0,
+                    kind: GestureKind::ParamSet { param, value: 3. }
+                },
+                GestureEvent {
+                    sample_offset: 0,
+                    kind: GestureKind::ParamLinearRamp {
+                        param,
+                        target: 6.,
+                        duration_frames: 750
+                    }
+                }
+            ]
+        );
+        assert_eq!(
+            schedule.initial_state_at(node, 1200)[0].kind,
+            GestureKind::ParamSet { param, value: 6. }
+        );
+        let frame = u64::from(u32::MAX) + 33;
+        let kind = GestureKind::Keyswitch { key: 32 };
+        let part = PerformedPart {
+            extra_gestures: vec![(Seconds(frame as f64 / 1000.), kind)],
+            ..Default::default()
+        };
+        schedule.add_part(node, &part);
+        let mut out = Vec::with_capacity(schedule.block_capacity(node, 256));
+        schedule.events_for_block(node, frame - 256, 256, &mut out);
+        assert!(out.is_empty());
+        schedule.events_for_block(node, frame - 1, 256, &mut out);
+        assert_eq!(
+            out,
+            [GestureEvent {
+                sample_offset: 1,
+                kind
+            }]
+        );
+    }
+
+    #[test]
     fn full_perform_modifiers_mpe_and_gestures_lower_cleanly() {
         let src = r#"piece perf_demo
 meter 4/4
@@ -460,10 +863,45 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
             0,
             48_000 * 4,
         );
-        assert!(gestures.iter().any(|g| matches!(g.kind, GestureKind::ControlChange { cc: 64, .. })));
-        assert!(gestures.iter().any(|g| matches!(g.kind, GestureKind::PitchBend { .. })));
-        assert!(gestures.iter().any(|g| matches!(g.kind, GestureKind::VoiceExpression { param: ParamIdx(1), .. })));
-        assert!(gestures.iter().any(|g| matches!(g.kind, GestureKind::ParamLinearRamp { .. })));
+        let node = ws.topology.tracks[0].instrument_node.unwrap();
+        let mut schedule =
+            GestureSchedule::new(&ws.topology.automations, &ws.topology.spine, 48000);
+        schedule.add_part(node, &performed_lead);
+        let mut block = Vec::with_capacity(schedule.block_capacity(node, 256));
+        let capacity = block.capacity();
+        let mut combined = Vec::new();
+        for start in (0..48000 * 4).step_by(256) {
+            block.clear();
+            schedule.events_for_block(node, start, 256, &mut block);
+            combined.extend(block.iter().map(|e| GestureEvent {
+                sample_offset: start as u32 + e.sample_offset,
+                ..*e
+            }));
+        }
+        assert_eq!(combined, gestures);
+        assert_eq!(capacity, block.capacity());
+        assert!(
+            gestures
+                .iter()
+                .any(|g| matches!(g.kind, GestureKind::ControlChange { cc: 64, .. }))
+        );
+        assert!(
+            gestures
+                .iter()
+                .any(|g| matches!(g.kind, GestureKind::PitchBend { .. }))
+        );
+        assert!(gestures.iter().any(|g| matches!(
+            g.kind,
+            GestureKind::VoiceExpression {
+                param: ParamIdx(1),
+                ..
+            }
+        )));
+        assert!(
+            gestures
+                .iter()
+                .any(|g| matches!(g.kind, GestureKind::ParamLinearRamp { .. }))
+        );
 
         let performed_ks = lower_part_performed(
             &ws.parts["ks_part"],
