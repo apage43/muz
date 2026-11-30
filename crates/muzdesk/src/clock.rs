@@ -107,6 +107,7 @@ impl LiveBar {
 #[derive(Clone)]
 pub struct LiveBindings {
     pub arr_playhead: Live<[f32; 2]>,
+    pub overview_playhead: Live<[f32; 2]>,
     pub sketch_playhead: Live<[f32; 2]>,
     pub clock_text: LiveText,
     pub secs_text: LiveText,
@@ -141,6 +142,7 @@ impl LiveBindings {
         let count = strip_count.max(1);
         Self {
             arr_playhead: Live::new([0.0, 0.0]),
+            overview_playhead: Live::new([0.0, 0.0]),
             sketch_playhead: Live::new([0.0, 0.0]),
             clock_text: LiveText::new("01:1.0"),
             secs_text: LiveText::new("0.00s"),
@@ -174,12 +176,14 @@ impl LiveBindings {
         bar_beat: &str,
         secs: f64,
         arr_playhead_x: f32,
+        overview_playhead_x: f32,
         sketch_playhead_x: Option<f32>,
         lane_meter_w: f32,
         fader_h: f32,
         top_master_w: f32,
     ) {
         self.arr_playhead.set([arr_playhead_x, 0.0]);
+        self.overview_playhead.set([overview_playhead_x, 0.0]);
         if let Some(sx) = sketch_playhead_x {
             self.sketch_playhead.set([sx, 0.0]);
         } else {

@@ -215,6 +215,36 @@ pub fn track_dim(index: usize) -> Color {
     bus_hue_dim(index)
 }
 
+// ---- Drum Percussion Band Accents ----
+
+/// Kick / Sub / Low percussion band (warm punchy amber/coral).
+pub fn drum_kick() -> Color {
+    oklch(0.76, 0.17, 36.0)
+}
+/// Snare / Clap / Tom mid percussion band (crisp bright warm-white/gold).
+pub fn drum_snare() -> Color {
+    oklch(0.92, 0.09, 86.0)
+}
+/// Hats / Ride / Crash / Shaker high percussion band (cool cyan/ice).
+pub fn drum_hat() -> Color {
+    oklch(0.82, 0.12, 205.0)
+}
+
+// ---- Signal Flow Graph Connector Accents ----
+
+/// Main audio bus routing arrow.
+pub fn flow_main() -> Color {
+    oklch(0.78, 0.05, 250.0)
+}
+/// Aux send routing arrow (distinct muted violet-cyan).
+pub fn flow_aux() -> Color {
+    oklch(0.74, 0.13, 295.0)
+}
+/// Sidechain key routing arrow (crisp studio amber).
+pub fn flow_sidechain() -> Color {
+    oklch(0.80, 0.16, 58.0)
+}
+
 /// Plain musician wording for staged change edit grades (no `Iso`/`Proj`/`Opaque` jargon).
 pub fn lens_colors(kind: LensKind) -> (Color, Color, &'static str) {
     match kind {
