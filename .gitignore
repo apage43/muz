@@ -1,0 +1,19 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Generated media & local plugin bundles
+*.wav
+*.wv
+*.flac
+*.mp3
+*.ogg
+*.mp4
+*.webm
+*.clap
+*.vst3
+
+# Local studio & editor state
+.muzdesk/
+.DS_Store
+*.swp

@@ -1,0 +1,12 @@
+[package]
+name = "muz-interchange"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+muz-graph = { workspace = true }
+muz-perform = { workspace = true }
+muz-types = { workspace = true }
+serde = { workspace = true, features = ["std"] }

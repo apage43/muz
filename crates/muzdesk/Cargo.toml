@@ -1,0 +1,13 @@
+[package]
+name = "muzdesk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+muz-kb = { workspace = true }
+muz-proto = { workspace = true }
+muz-sketch = { workspace = true }
+muz-types = { workspace = true }
+muz-workspace = { workspace = true }

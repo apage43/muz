@@ -1,0 +1,14 @@
+[package]
+name = "muz-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+muz-gates = { workspace = true }
+muz-interchange = { workspace = true }
+muz-kernels = { workspace = true }
+muz-plugins = { workspace = true }
+muz-proto = { workspace = true }
+muz-types = { workspace = true }

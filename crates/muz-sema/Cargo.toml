@@ -1,0 +1,10 @@
+[package]
+name = "muz-sema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+muz-syntax = { workspace = true }
+muz-types = { workspace = true }

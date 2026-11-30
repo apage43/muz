@@ -1,0 +1,23 @@
+[package]
+name = "muz-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mz"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+muz-gates = { workspace = true }
+muz-interchange = { workspace = true }
+muz-proto = { workspace = true }
+muz-score = { workspace = true }
+muz-sema = { workspace = true }
+muz-syntax = { workspace = true }
+muz-types = { workspace = true }
+muz-workspace = { workspace = true }
+muzdesk = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "muz-perform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+muz-score = { workspace = true }
+muz-types = { workspace = true }
+serde = { workspace = true, features = ["std"] }
