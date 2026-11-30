@@ -1,6 +1,6 @@
 // Single-File Electronic Synth & Sidechain Example (`examples/midnight_arpeggio.mz`)
 // Demonstrates multiple custom lexical-`node` synth patches, step drums,
-// sidechained synth bus ducking against the kick, filter sweeps, and mastering gates.
+// sidechained synth bus ducking against the kick, filter sweeps, and mastering checks.
 
 piece midnight_arpeggio
 
@@ -107,4 +107,4 @@ bus synth_bus = [comp(thresh = -16dB, ratio = 3.5, sidechain = drums_trk @ -4dB)
 automate pad_trk.shimmer_pad.cutoff in chorus#2 [bars 1..9]: 1.2kHz -> 4.2kHz smooth
 automate bass_trk.pulse_bass.cutoff in chorus#2 [bars 1..9]: 580Hz -> 1.35kHz linear
 
-gate master: lufs(-10.5LUFS .. -8.0LUFS), lra(< 8.5LU), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.96)
+check master: lufs(-10.5LUFS .. -8.0LUFS), lra(< 8.5LU), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.96)

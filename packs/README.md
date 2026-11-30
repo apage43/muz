@@ -1,9 +1,10 @@
-# Sample Pack Schemas (`packs/`)
+# Sample-Pack & Plugin Wrappers (`packs/`)
 
-Typed `.mz` instrument wrappers resolving local sample vault assets from `$XDG_DATA_HOME/mz/packs/` (`~/.local/share/mz/packs/`). Never commit audio binaries to this directory.
+Calibrated `.mz` wrapper modules for external sample vaults and hosted CLAP/VST3 studio plugins. No sample binaries or commercial plugin assets are committed to git; sample paths resolve against `$XDG_DATA_HOME/mz/packs/` (`~/.local/share/mz/packs/`), and plugin aliases resolve through `$XDG_CONFIG_HOME/mz/plugins.json` (`$MZ_PLUGIN_CONFIG`).
 
-- [`virtuosity_drums.mz`](virtuosity_drums.mz) — Acoustic multi-mic SFZ drum kits (`01-basic-kit.sfz` through `08-vintage-mic.sfz`).
-- [`unreal.mz`](unreal.mz) — Standard Guitar (`KSOP`, `VSOP`, `XTracking`) and Metal-GTX (`Full`, `Lite`, `XTracking`) multi-articulation SFZ electric guitars.
-- [`sonatina.mz`](sonatina.mz) — Sonatina Symphonic Orchestra SFZ strings, woodwinds, brass, grand piano, harp, harpsichord, organ, chorus, and percussion.
-- [`karoryfer.mz`](karoryfer.mz) — Multi-velocity electric bass, electric guitar, and acoustic guitar sample sets.
-- [`vsco2.mz`](vsco2.mz) — VSCO 2 Community Edition strings, woodwinds, brass, harp, and orchestral percussion sample sets.
+- [`karoryfer.mz`](karoryfer.mz) — Karoryfer Black & Blue Basses (`bass_zones` with exact 20–24 ms preroll `offset_s`) + Shinyguitar (`acoustic_zones`, `electric_zones`, `electric_left_zones`, `electric_right_zones`, `electric_release_zones`, `release_pattern`) + all 12 SFZ programs with `defines` and `max_voices: 256`.
+- [`sonatina.mz`](sonatina.mz) — Complete 558-program Sonatina Symphonic Orchestra SFZ catalog (Notation & Performance strings, brass, woodwinds, chorus, percussion, harp, piano, harpsichord, organ) plus CC1/CC21/keyswitch helpers.
+- [`vsco2.mz`](vsco2.mz) — VSCO 2 Community Edition cent-calibrated `sampler.zones` instruments with measured fractional `root_midi`, onset-trimmed `offset_s`, body-RMS `gain_db` normalization, spiccato shorts, winds, brass, harp, timpani, cymbals, and `zone_reader` expressive patches.
+- [`virtuosity_drums.mz`](virtuosity_drums.mz) — Virtuosity Drums v0.925 calibrated multi-mic `sampler.zones` kits (`acoustic`, `room`, `room_light`, `overheads`, `full_overheads`, `closed_hat`, `snare_room`, `kick_attack`, `metal`) with GM key maps and hi-hat choke groups (`choke_group: 1`), plus all 8 SFZ mic programs.
+- [`unreal.mz`](unreal.mz) — Unreal Instruments METAL-GTX dual-tracked L/R mono articulation zone sets (`sustain_down/up_{0,1}`, `palm_down/up_{0,1}`, `release_{0,1}`), Standard Guitar chromatic E2–E4 8-RR zone sets, and all 11 SFZ programs.
+- [`plugins.mz`](plugins.mz) — Hosted CLAP/VST3 studio plugin wrappers (`orbitcab`, `pianoteq`, `chowtape`, `chowtape_driven`, `surge`) using `plugin(...)`, `.state` presets, numeric CLAP parameter IDs, and `offline: true` (`CLAP_RENDER_OFFLINE`).

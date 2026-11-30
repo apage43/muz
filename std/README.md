@@ -1,11 +1,18 @@
 # `.mz` Standard Library (`std/`)
 
-Idiomatic `.mz` building blocks that keep core compiler primitives small and express musical policies, mix recipes, and physical-modeling instruments in clean `.mz` source:
+Pure musical policies, calibrated physical-modeling instruments, procedural wavetable banks, loop slicing, creative rack FX, performance modifiers, and verification check presets written directly in `.mz`:
 
-- [`arrange.mz`](arrange.mz) — Section/bar sizing constants, transition swells, drop-out scalers, and octave doubling helpers.
-- [`perform.mz`](perform.mz) — Bounded-radius (`r`) groove, humanize, pocket, strum, swing, legato, and metric accent presets.
-- [`mix.mz`](mix.mz) — Gain-staging targets, mastering gate bounds, reusable FX patches (`tape_warmth`, `clean_preamp`), and vocal/guitar/bass/drum/master channel strips.
-- [`vocals.mz`](vocals.mz) — Prosody phrase ceilings, vibrato presets, double-track offsets, and lexical-`node` `choir_pad` / `vocal_guide` synth patches.
-- [`physical.mz`](physical.mz) — Waveguide and modal physical-modeling instruments (`plucked_nylon`, `steel_acoustic`, `electric_finger_bass`, `struck_mallet`, `resonant_bell`).
-- [`woodwinds.mz`](woodwinds.mz) — Breath- and reed-modeled woodwinds (`concert_flute`, `warm_clarinet`, `expressive_oboe`, `bassoon_reed`).
-- [`strings.mz`](strings.mz) — Solo and ensemble bowed/plucked strings (`solo_violin`, `solo_cello`, `chamber_ensemble`, `pizzicato_strings`).
+- [`physical.mz`](physical.mz) — Calibrated waveguide bores (`clarinet_bore`, `conical_reed_bore`, `flue_pipe`, `lip_brass_bore`), hysteretic `bowed_waveguide`, ADAA nonlinearity builders (`bernoulli_points`, `edge_points`, `lip_points`), radiation filters, and plucked/mallet/bell patches (`plucked_nylon`, `steel_acoustic`, `electric_finger_bass`, `struck_mallet`, `resonant_bell`).
+- [`woodwinds.mz`](woodwinds.mz) & [`woodwind_calibration.mz`](woodwind_calibration.mz) — Measured speaking-threshold and cent-calibration tables powering `concert_flute`/`flute`, `warm_clarinet`/`clarinet`, `bass_clarinet`, `expressive_oboe`/`oboe`, `bassoon_reed`/`bassoon`, plus breath/slur/`niente` player helpers.
+- [`strings.mz`](strings.mz) — Calibrated wooden soundboard IRs (`body_ir`, `cello_body`, `violin_body`, `viola_body`, `bass_body`, `guitar_body`, `harp_body` via `plate_body_ir`), sympathetic open-string resonance (`sympathy_ir` via `modal_ir`), Friedlander bowed-string patches (`solo_violin`, `viola`, `solo_cello`, `contrabass`, `chamber_ensemble`), plucked strings (`concert_harp`, `pizzicato_strings`), and bow/articulation helpers.
+- [`wavetables.mz`](wavetables.mz) — Normalized procedural wavetable banks (`formant_bank`, `monster_growl`, `metallic_bell`, `acid_morph`, `hyper_chord`, `harmonic_bank`, `fm_bank`, `sync_bank`) for `wavetable(...)`.
+- [`slicer.mz`](slicer.mz) — Breakbeat & audio loop slicing (`slice_by_onsets`, `slice_grid`, `slice_zones`, `rearrange`, `warp_beats`, `warp_spectral`) built on `audio_info`, `audio_onsets`, and `sampler.zones`.
+- [`synthesis.mz`](synthesis.mz) — Synthesis building blocks (`modal_bank`, `struck`, `saw_bank`, `beat_lfo`) and studio synth patches (`studio_pad`, `legato_lead`, `wavetable_bass`, `fm_bell`, `damped_pluck`, `moving_texture`, `sub_sine`).
+- [`voicings.mz`](voicings.mz) — Chord voicing transforms (`drop2`, `drop3`, `drop24`, `shell`, `spread`, `power`, `invert`, `voicelead`, `extract_voice`, `split_section`) and horn gestures (`horn_scoop`, `horn_fall`, `horn_doit`, `fp_swell`, `horn_shake`).
+- [`patterns.mz`](patterns.mz) — Generative pattern combinators (`arpeggiate`, `ostinato`, `euclidean`, `polyrhythm`, `canon`, `retrograde`, `invert`, `humanize_accent`, `swing`).
+- [`piano.mz`](piano.mz) — Register-aware sustain & half-pedal CC64/66/67 helpers (`pedal`, `half_pedal`, `soft_pedal`, `sostenuto`) and L/R hand splitting & accompaniment helpers (`hands`, `accompaniment`, `arrange`, `singing`).
+- [`mix.mz`](mix.mz) — Full mix & creative FX suite over the 40 canonical `#50` devices (`hp`, `lp`, `eq`, `low_shelf`, `high_shelf`, `gain`, `duck`, `ott`, `phaser`, `disperser`, `shimmer`, `sympathetic_bed`, `glass_cloud`, `auto_filter`, `tremolo`, `widen`, `wide_above`, `parallel_compression`, `throws`, `master`), stereo `patch : Fx` (`tape_warmth`, `clean_preamp`), and channel strips.
+- [`perform.mz`](perform.mz) & [`gestures.mz`](gestures.mz) — Performance modifiers (`humanize_pattern`, `swing_pattern`, `groove`, `displace`, `rubato`, `flam`, `roll`, `dynamics`, `pedal`, `releases`, `slur`, `spread`, `voice_top`) and MPE expression curves (`bend`, `scoop`, `fall`, `swell`, `vibrato`, `vibrato_lfo`, `cc_ramp`, `follow`, `at`).
+- [`vocals.mz`](vocals.mz) — Vocal phrase/lyric/slur/prompt/control-mode helpers (`sing`, `synth_opts`, `control`, `scoop`, `fall`, `glide`, `dynamics`, `breath_gap`), prosody ceilings, and `choir_pad` / `vocal_guide` patches.
+- [`checks.mz`](checks.mz) — Reusable verification predicates (`monophonic`, `in_range`, `max_simultaneous`, `vocal_prosody`) and mastering target presets (`master_streaming`, `master_club`, `master_dynamic`).
+- [`arrange.mz`](arrange.mz) — Meter/bar math (`measures`, `bars`, `meter_changes`, `bar_at`), span checks, and arrangement constants.

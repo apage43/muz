@@ -1,0 +1,105 @@
+// Standard Library: Reusable Verification Check Presets (`std/checks.mz`)
+// Declarative bounds and pure boolean predicates for `.mz` `check` declarations
+// (`check <target>: ...` and `check <bool_expr>`).
+
+let _pitch_classes = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+// Format a MIDI note number as a readable note name (e.g. `60` -> `"C4"`).
+fn pitch_name(midi) {
+  let p = round(midi)
+  let idx = p - floor(p / 12) * 12
+  _pitch_classes[idx]
+}
+
+// Return true when no two notes in `pattern` overlap by more than `tolerance` beats.
+fn monophonic(pattern, tolerance = 0.03125beats) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  if len(ordered) <= 1 {
+    true
+  } else {
+    let state = fold(range(1, len(ordered)), { prev_end: ordered[0].at + ordered[0].dur * ordered[0].gate, ok: true }, fn(s, i) => {
+      let cur = ordered[i]
+      let cur_end = cur.at + cur.dur * cur.gate
+      let overlap = min(s.prev_end, cur_end) - cur.at
+      let next_end = max(s.prev_end, cur_end)
+      { prev_end: next_end, ok: s.ok && (overlap <= tolerance) }
+    })
+    state.ok
+  }
+}
+
+// Return true when every note pitch in `pattern` lies within `[low_midi, high_midi]` inclusive.
+fn in_range(pattern, low_midi, high_midi) {
+  let outside = filter(notes(pattern), fn(n) => n.pitch < low_midi || n.pitch > high_midi)
+  len(outside) == 0
+}
+
+// Return true when at most `max_count` notes start on any single `grid` step.
+fn max_simultaneous(pattern, max_count, grid = 0.25beats) {
+  let buckets = group_by(notes(pattern), fn(n) => floor(n.at / grid))
+  let bad = filter(buckets, fn(b) => len(b) > max_count)
+  len(bad) == 0
+}
+
+// Return true when every vocal phrase stays under `max_phrase_beats` without a breath rest
+// of at least `breath_gap_beats`.
+fn vocal_prosody(pattern, max_phrase_beats = 12beats, breath_gap_beats = 0.5beats) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  if len(ordered) == 0 {
+    true
+  } else {
+    let init = {
+      phrase_start: ordered[0].at,
+      prev_end: ordered[0].at + ordered[0].dur * ordered[0].gate,
+      ok: true
+    }
+    let final = fold(range(1, len(ordered)), init, fn(s, i) => {
+      let n = ordered[i]
+      let n_end = n.at + n.dur * n.gate
+      let gap = n.at - s.prev_end
+      if gap >= breath_gap_beats {
+        { phrase_start: n.at, prev_end: n_end, ok: s.ok }
+      } else {
+        let dur = n_end - s.phrase_start
+        { phrase_start: s.phrase_start, prev_end: max(s.prev_end, n_end), ok: s.ok && (dur <= max_phrase_beats) }
+      }
+    })
+    final.ok
+  }
+}
+
+// Quantitative master & vocal verification preset parameter records for `check` blocks.
+let master_streaming = {
+  lufs_min: -14.5LUFS,
+  lufs_max: -12.0LUFS,
+  lra_max: 11.0LU,
+  true_peak_max: -1.0dBTP,
+  crest_min: 8.5dB,
+  sub_mono_hz: 150Hz,
+  sub_mono_corr: 0.95
+}
+
+let master_club = {
+  lufs_min: -9.5LUFS,
+  lufs_max: -7.0LUFS,
+  lra_max: 7.5LU,
+  true_peak_max: -1.0dBTP,
+  crest_min: 6.5dB,
+  sub_mono_hz: 140Hz,
+  sub_mono_corr: 0.96
+}
+
+let master_dynamic = {
+  lufs_min: -16.5LUFS,
+  lufs_max: -13.0LUFS,
+  lra_max: 14.0LU,
+  true_peak_max: -1.0dBTP,
+  crest_min: 10.0dB,
+  sub_mono_hz: 120Hz,
+  sub_mono_corr: 0.92
+}
+
+let vocal_prosody_ballad = { max_phrase: 6.5s, low: 55, high: 77 }
+let vocal_prosody_pop = { max_phrase: 5.5s, low: 55, high: 79 }
+let vocal_prosody_rock = { max_phrase: 5.0s, low: 53, high: 81 }
+let vocal_prosody_rap = { max_phrase: 4.2s, low: 48, high: 72 }

@@ -1,0 +1,80 @@
+// Standard Library: Piano Performance, Pedaling & Hand Allocation (`std/piano.mz`)
+// Sustain/half-pedal/una-corda CC generators, L/R hand splitting & voicing helpers,
+// and singing legato phrasing presets for acoustic and virtual pianos.
+
+use "std/patterns.mz" as pat
+use "std/voicings.mz" as voicings
+
+// Default ergonomic piano hand centers (MIDI C3 = 48, C5 = 72).
+let left_hand_center = 48
+let right_hand_center = 72
+let default_split_pitch = 60
+
+// Generate register- and density-aware sustain pedal (CC64) lifts and catches on
+// every chord change in `harmony`. Lower bass notes and denser chords automatically
+// back off toward half-pedaling when `aware = true` to avoid low-end mud.
+fn pedal(harmony, depth = 0.65, cc_num = 64, catch_beats = 0.06beats, aware = true) {
+  let raw = sort_by(notes(harmony), fn(n) => n.at)
+  let groups = sort_by(group_by(raw, fn(n) => n.at), fn(g) => g[0].at)
+  let total = span(harmony)
+  let cc_events = flatten(map(groups, fn(grp) => {
+    let mean_pitch = fold(grp, 0.0, fn(s, n) => s + n.pitch) / max(1, len(grp))
+    let weight = if aware {
+      clamp(1.0 - max(0.0, 60.0 - mean_pitch) * 0.007 - max(0.0, len(grp) - 3.0) * 0.04, 0.4, 1.0)
+    } else {
+      1.0
+    }
+    let val = clamp(depth * weight, 0.0, 1.0)
+    let t0 = grp[0].at
+    [
+      { at: t0, cc: cc_num, value: 0.0 },
+      { at: t0 + catch_beats, cc: cc_num, value: val }
+    ]
+  }))
+  concat(cc_events, [{ at: total, cc: cc_num, value: 0.0 }])
+}
+
+// Explicit half-pedal CC64 curve (`depth` 0.35..0.55) for blurred impressionistic clarity.
+fn half_pedal(harmony, depth = 0.45, catch_beats = 0.05beats) = pedal(harmony, depth, 64, catch_beats, true)
+
+// Una corda (soft pedal, CC67) engagement over `[down, up]`.
+fn soft_pedal(down = 0beats, up = 4beats, depth = 0.7) = [
+  { at: down, cc: 67, value: clamp(depth, 0.0, 1.0) },
+  { at: up, cc: 67, value: 0.0 }
+]
+
+// Sostenuto pedal (CC66) engagement over `[down, up]`.
+fn sostenuto(down = 0beats, up = 4beats) = [
+  { at: down, cc: 66, value: 1.0 },
+  { at: up, cc: 66, value: 0.0 }
+]
+
+// Split a polyphonic piano pattern into `{ left, right }` hand patterns around
+// `split_pitch` (default C4 = 60), tagging each hand and balancing accompaniment velocity.
+fn hands(pattern, split_pitch = 60, left_scale = 0.88) {
+  let left = pattern
+    .filter_notes(fn(n) => n.pitch < split_pitch)
+    .map_notes(fn(n) => { velocity: clamp(n.velocity * left_scale, 0.05, 1.0), tag: "left" })
+  let right = pattern
+    .filter_notes(fn(n) => n.pitch >= split_pitch)
+    .map_notes(fn(n) => { tag: "right" })
+  { left: left, right: right }
+}
+
+// Arpeggiated left-hand piano accompaniment derived from a `harmony` pattern.
+fn accompaniment(harmony, order = [0, 2, 1, 2], step = 1beats, level = 0.52) {
+  pat.arpeggiate(harmony, order, step)
+    .map_notes(fn(n) => { velocity: level, tag: "left" })
+}
+
+// Voice-lead harmony into the left-hand register `[low, high]` and combine with a
+// singing right-hand melody.
+fn arrange(harmony, melody, low = 36, high = 60) {
+  let voiced = voicings.voicelead(harmony, low, high, (low + high) * 0.5)
+  let lh = accompaniment(voiced)
+  let rh = melody.map_notes(fn(n) => { tag: "right" })
+  stack([rh, lh])
+}
+
+// Expressive cantabile legato gate preset for lyrical right-hand lines.
+fn singing(material, gate_ratio = 0.96) = material.gate(gate_ratio)

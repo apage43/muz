@@ -1,6 +1,6 @@
 ---
 name: mz-ab
-description: Run deterministic stem-null checks, section LUFS/LTAS/true-peak delta tables, and blind A/B verification using `mz gate`, `mz render --section`, and `mz stems`.
+description: Run deterministic stem-null checks, section LUFS/LTAS/true-peak delta tables, and blind A/B verification using `mz check --audio`, `mz render --section`, and `mz stems`.
 ---
 
 # `mz-ab` — Stem-Null, Delta Tables, and Blind A/B Verification
@@ -9,21 +9,24 @@ Use this skill to verify that refactors, synthesis swaps, mix adjustments, or in
 
 ## Verification Modes
 
-### 1. Quantitative Gate Check (`mz gate`)
+### 1. Quantitative Verification (`mz check` / `mz check --audio`)
 
-Run all static and acoustic `gate` rules declared in a piece (or scoped to one section):
+Run all static `check` rules (`< 10 ms`) or both static and rendered acoustic `check` rules (optionally scoped to one section):
 
 ```bash
-mz gate <piece_or_dir>
-mz gate <piece_or_dir> --section chorus#2
+mz check <piece_or_dir>
+mz check --audio <piece_or_dir>
+mz check --audio <piece_or_dir> --section chorus#2
 ```
 
-Core metrics emitted as typed `muz_types::GateMetric` records:
-- **Static (< 10 ms):**
+Core metrics emitted as typed `muz_types::CheckMetric` (`GateMetric`) records:
+- **Static (`mz check`, `< 10 ms`):**
+  - `check <bool_expr>` — programmatic pure `.mz` assertions (e.g., `check disjoint(a, b)`).
+  - `monophonic(1/32beats)` — overlap check on monophonic lines.
   - `prosody(max_phrase = 5.5s)` — embedded CMUdict syllable/slur alignment and breath-phrase duration check.
   - `range(G3..F5)` — pitch-range envelope check on melodic/vocal parts.
   - `overrun` — variable-speed sample duration integral check against sustained notes.
-- **Acoustic (rendered PCM):**
+- **Acoustic (`mz check --audio`, rendered PCM):**
   - `lufs(min..max)` — BS.1770-4 integrated loudness (`LUFS`).
   - `lra(< max)` — loudness range (`LU`).
   - `true_peak(< -1.0dBTP)` — 4x oversampled true-peak ceiling (`dBTP`).
@@ -38,13 +41,13 @@ Core metrics emitted as typed `muz_types::GateMetric` records:
 When tuning a mix or arrangement change, compare baseline vs candidate on the exact same section (`--section <sec#k>`), never using `--preview`:
 
 ```bash
-# 1. Baseline render & gates
+# 1. Baseline render & acoustic checks
 mz render <piece_dir> --section chorus#1 -o /tmp/ab_base.wav
-mz gate   <piece_dir> --section chorus#1
+mz check --audio <piece_dir> --section chorus#1
 
-# 2. Apply candidate edit, then render & gate again
+# 2. Apply candidate edit, then render & check again
 mz render <piece_dir> --section chorus#1 -o /tmp/ab_cand.wav
-mz gate   <piece_dir> --section chorus#1
+mz check --audio <piece_dir> --section chorus#1
 ```
 
 Summarize the delta cleanly in a compact table before deciding:
@@ -66,7 +69,7 @@ Use stem-null testing whenever a change is expected to be **observationally equi
    mz render <piece_dir> --fresh -o /tmp/full_fresh.wav
    mz render <piece_dir> --section chorus#2 -o /tmp/sec_checkpoint.wav
    ```
-2. Verify residual RMS/peak difference meets the `stem_null` gate threshold (typically `< -90 dB` for float DSP parity or `< -120 dB` for bit-exact checkpoint restores).
+2. Verify residual RMS/peak difference meets the `stem_null` check threshold (typically `< -90 dB` for float DSP parity or `< -120 dB` for bit-exact checkpoint restores).
 3. If an external CLAP/VST3 plugin is in the chain, note its `RenderHorizon::OpaqueCachedStem` status and pass `--fresh` when confirming uncached determinism.
 
 ### 4. Blind A/B Hand-Off
@@ -77,6 +80,6 @@ When objective metrics pass on both candidates and the difference is aesthetic:
 
 ## Rules
 
-- Never accept `--preview` (`ApproximateAudition`) renders for gate sign-off or stem-null claims.
-- Never report a pass if any `GateSeverity::Fail` metric remains unresolved.
+- Never accept `--preview` (`ApproximateAudition`) renders for check sign-off or stem-null claims.
+- Never report a pass if any `CheckSeverity::Fail` (`GateSeverity::Fail`) metric remains unresolved.
 - Clean up `/tmp` renders or keep generated audio outside git.

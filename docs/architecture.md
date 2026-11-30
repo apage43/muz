@@ -60,8 +60,8 @@ bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> 
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-gate vocal:  prosody(max_phrase = 5.5s), range(G3..F5)
-gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+check vocal:  prosody(max_phrase = 5.5s), range(G3..F5)
+check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
 ```
 
 ### Static Units, Effects, & Two-Stage `patch` Semantics
@@ -105,5 +105,5 @@ gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(<
    - `ExactFiniteHistory { frames }`: exact window replay from `max(0, start - frames)`.
    - `ExactCheckpoint { prefix_digest, max_interval_frames }`: exact restore from flat `SnapshotBlob` checkpoints on native synths, `voice_patch` interpreter/JIT, native FX, and native SFZ.
    - `OpaqueCachedStem { input_digest }`: automatic bounded WavPack LRU stem memoization in `$XDG_CACHE_HOME/mz/stems/` for external CLAP/VST3 subgraphs (`--fresh` bypasses).
-   - `ApproximateAudition { pre_roll_frames, noise_floor_db }`: explicit `--preview` mode only, never used for master exports or gates.
+   - `ApproximateAudition { pre_roll_frames, noise_floor_db }`: explicit `--preview` mode only, never used for master exports or `mz check --audio`.
 4. **Multi-Client Fenced Daemon (`muz-workspace`):** One `mz-daemon` serves `mz desk` and concurrent CLI invocations over `muz-proto`, fencing state changes with `(client_id, lease_epoch, expected_revision, op_id)` and running offline renders and plugin scans in supervised out-of-process workers.

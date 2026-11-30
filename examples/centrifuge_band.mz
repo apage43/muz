@@ -1,7 +1,7 @@
 // Single-File Full-Band + Vocal Example (`examples/centrifuge_band.mz`)
 // Exercises FormSpine meter/tempo changes, structured harmony, lexical-node patch,
 // chord-degree guitar strums, vocal slurs + lyrics, scoped overrides, sidechain
-// bus routing, parameter automation, and static + acoustic verification gates.
+// bus routing, parameter automation, and static + acoustic verification checks.
 
 piece centrifuge
 
@@ -93,5 +93,5 @@ bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> 
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-gate vocal: prosody(max_phrase = 5.5s), range(G3..F5)
-gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+check vocal: prosody(max_phrase = 5.5s), range(G3..F5)
+check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)

@@ -66,21 +66,21 @@ Group notes before editing `.mz` source files:
 
 3. **Arrangement, Harmony, or Mix-Bus Note (`part_id` absent or shared bus):**
    - Check `ControlOwner` before modifying shared buses (`band_bus`, `drums_bus`, `master`) so unrelated tracks are not disturbed unexpectedly.
-   - Run full piece validation and gates after edits:
+   - Run full piece static and acoustic verification after edits:
      ```bash
      mz check <piece_dir>
-     mz gate <piece_dir> --section <section>
+     mz check --audio <piece_dir> --section <section>
      ```
 
 ### 3. Verify and Close the Loop
 
-1. Render the affected section (never use `--preview` for gate verification):
+1. Render the affected section (never use `--preview` for acoustic check verification):
    ```bash
    mz render <piece_dir> --section <section> -o /tmp/verify_<section>.wav
    ```
-2. Run `mz gate <piece_dir> --section <section>` and confirm all loudness, true-peak, prosody, and balance gates pass.
+2. Run `mz check --audio <piece_dir> --section <section>` and confirm all loudness, true-peak, prosody, monophonic, and balance checks pass.
 3. If the change involves a subjective creative trade-off (such as voicings, tone balance, or vocal phrasing), create a loudness-matched A/B checkpoint via `mz-request` rather than guessing.
-4. Record a concise response note or summarize the applied revision, affected sections, and gate deltas back to the composer.
+4. Record a concise response note or summarize the applied revision, affected sections, and check deltas back to the composer.
 
 ## Rules
 

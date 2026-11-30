@@ -1,0 +1,122 @@
+// Standard Library: Generative Rhythmic & Melodic Pattern Combinators (`std/patterns.mz`)
+// Pure first-class `Pattern` transformations: arpeggiator, ostinato, Euclidean
+// rhythms, polyrhythm layering, canon, retrograde, melodic inversion, and metric accents.
+
+// Arpeggiate a chord progression (`harmony` pattern) using `order` voice indices
+// (wrapping into upper octaves when index >= chord size) at `step` intervals.
+fn arpeggiate(harmony, order = [0, 2, 1, 2], step = 0.5beats) {
+  let raw = sort_by(notes(harmony), fn(n) => n.at)
+  if len(raw) == 0 {
+    harmony
+  } else {
+    let groups = sort_by(group_by(raw, fn(n) => n.at), fn(g) => g[0].at)
+    let total_span = span(harmony)
+    let out_notes = flatten(map(range(len(groups)), fn(i) => {
+      let chord_notes = sort_by(groups[i], fn(n) => n.pitch)
+      let start = chord_notes[0].at
+      let end = if i + 1 < len(groups) { groups[i + 1][0].at } else { total_span }
+      let count = max(0, ceil((end - start) / step))
+      map(range(count), fn(j) => {
+        let k = order[j % len(order)]
+        let oct = floor(k / len(chord_notes))
+        let idx = k - oct * len(chord_notes)
+        let orig = chord_notes[idx]
+        let pos = start + j * step
+        merge(orig, {
+          pitch: orig.pitch + 12 * oct,
+          at: pos,
+          dur: min(step, end - pos)
+        })
+      })
+    }))
+    from_notes(out_notes, total_span)
+  }
+}
+
+// Repeat a motif pattern across `total_span` beats, truncating cleanly at the boundary.
+fn ostinato(motif, total_span) {
+  let motif_len = max(0.0625beats, span(motif))
+  let reps = max(1, ceil(total_span / motif_len))
+  motif.repeat(reps).slice(0beats, total_span)
+}
+
+// Bjorklund / Bresenham Euclidean rhythm generator: distributes `pulses` hits as
+// evenly as possible across `steps` grid slots, rotated by `rotation`.
+fn euclidean(pulses, steps, pitch = 60, step = 0.25beats, rotation = 0, vel = 0.85, accent = 1.0) {
+  let items = map(range(steps), fn(i) => {
+    let idx = (i + rotation) % steps
+    let prev = floor((idx * pulses) / steps)
+    let curr = floor(((idx + 1) * pulses) / steps)
+    if curr > prev {
+      let v = if i == 0 { accent } else { vel }
+      note(pitch, step, velocity = v)
+    } else {
+      rest(step)
+    }
+  })
+  seq(items)
+}
+
+// Layer two or more patterns of differing cycle lengths over a shared `total_span`
+// (each pattern repeats seamlessly to fill `total_span`).
+fn polyrhythm(patterns, total_span) = stack(map(patterns, fn(p) => ostinato(p, total_span)))
+
+// Strict or transposed canon: layers `voices` entries of `subject`, each delayed by
+// `delay` beats and transposed by `interval_st` semitones per voice.
+fn canon(subject, delay = 4beats, voices = 2, interval_st = 0) {
+  stack(map(range(voices), fn(i) => subject.transpose(i * interval_st).shift(i * delay)))
+}
+
+// Retrograde: reverses note onset order within the pattern's span while preserving
+// each note's duration, pitch, velocity, and expression.
+fn retrograde(pattern) {
+  let total = span(pattern)
+  let rev = map(notes(pattern), fn(n) => {
+    let new_at = max(0beats, total - (n.at + n.dur))
+    merge(n, { at: new_at })
+  })
+  from_notes(sort_by(rev, fn(n) => n.at), total)
+}
+
+// Melodic inversion around `axis_pitch` (defaults to the first note's pitch if `axis_pitch < 0`).
+fn invert(pattern, axis_pitch = -1) {
+  let raw = sort_by(notes(pattern), fn(n) => n.at)
+  if len(raw) == 0 {
+    pattern
+  } else {
+    let pivot = if axis_pitch < 0 { raw[0].pitch } else { axis_pitch }
+    pattern.map_notes(fn(n) => { pitch: 2 * pivot - n.pitch })
+  }
+}
+
+// Apply metric accent scaling across a repeating bar cycle (`bar_beats`), boosting
+// strong beats and softening offbeats/subdivisions with subtle deterministic variation.
+fn humanize_accent(pattern, bar_beats = 4beats, downbeat = 1.12, backbeat = 1.04, offbeat = 0.88) {
+  pattern.map_notes(fn(n) => {
+    let pos = n.at % bar_beats
+    let scale = if pos < 0.05beats {
+      downbeat
+    } else {
+      if abs(pos - bar_beats * 0.5) < 0.05beats {
+        backbeat
+      } else {
+        offbeat
+      }
+    }
+    { velocity: clamp(n.velocity * scale, 0.05, 1.0) }
+  })
+}
+
+// Apply swing displacement to offbeat subdivisions on `grid` (0.50 = straight, 0.66 = triplet).
+fn swing(pattern, ratio = 0.57, grid = 0.5beats) {
+  let pair = grid * 2.0
+  let shift = (ratio - 0.5) * pair
+  pattern.map_notes(fn(n) => {
+    let phase = n.at % pair
+    if abs(phase - grid) < grid * 0.15 {
+      { at: n.at + shift }
+    } else {
+      {}
+    }
+  })
+}

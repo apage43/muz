@@ -19,7 +19,7 @@
 | `muz-workspace` | Multi-client lease-fenced `mz-daemon`, shm ring, out-of-process render/scan workers, bounded LRU `~/.cache/mz/{stems,vocals}`, anchor `rebase` | Supervised worker crash isolation |
 | `muz-clap` | `Muz2.clap` (`com.plausiblyreliable.muz2.{instrument,fx}`) | Shares `muz-kernels` + `muz-rt` directly |
 | `muz-sketch` / `muz-kb` / `muzdesk` | Native `rune` + `wgpu` studio companion (`mz desk`), `FormSpine` sketch roll, virtual keyboard, A/B/X comparator | Headless `--check-render` verification |
-| `muz-cli` | Single `mz` binary (`check`, `eval`, `fmt`, `render`, `stems`, `gate`, `dawproject`, `vocals`, `desk`, `note`, `request`, `apply`, `docs`) | In-process or daemon-attached execution |
+| `muz-cli` | Single `mz` binary (`check` with `--audio`, `eval`, `fmt`, `render`, `stems`, `dawproject`, `vocals`, `desk`, `note`, `request`, `apply`, `docs`) | In-process or daemon-attached execution |
 
 ## Phased Milestones
 
@@ -37,4 +37,4 @@
 4. **Milestone 3 (`mz-daemon` & `mz desk` Companion):**
    - **3A (`muz-workspace`):** Lease-fenced multi-client `mz-daemon`, shm telemetry ring, out-of-process render/scan workers, `.muzdesk/` ULID CAS store & `rebase`.
    - **3B (`muzdesk`, `muz-sketch`, `muz-kb`, collab CLI):** `rune` + `wgpu` UI port, signal-flow/list dock, A/B/X comparator, `FormSpine` sketch roll, `mz note/request/apply`, headless `--check-render` at `1680x980` and `1280x800`.
-5. **Milestone 4 (End-to-End Qualification):** Multi-part band + vocal composition exercising spine-first parallel authoring, checkpoint/LRU section renders, `mz gate` delta tables, `mz desk` `Change → mz apply`, and `mz dawproject --strict` + `Muz2.clap`.
+5. **Milestone 4 (End-to-End Qualification):** Multi-part band + vocal composition exercising spine-first parallel authoring, checkpoint/LRU section renders, `mz check --audio` delta tables, `mz desk` `Change → mz apply`, and `mz dawproject --strict` + `Muz2.clap`.

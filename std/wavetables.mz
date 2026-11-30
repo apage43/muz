@@ -1,0 +1,203 @@
+// Standard Library: Procedural Wavetable Banks (`std/wavetables.mz`)
+// Pure-source wavetable frame generators normalized for consistent loudness
+// across the 0..1 morph `position` range, ready for `wavetable(frames, ...)`.
+
+let _pi = 3.141592653589793
+let _tau = 6.283185307179586
+
+fn _lerp(a, b, t) = a + (b - a) * t
+fn _gauss(x, center, width) = exp(-0.5 * pow((x - center) / width, 2.0))
+
+// Remove DC and RMS-normalize a time-domain sample frame, soft-limiting peaks.
+fn normalize_frame(samples, target_rms = 0.65) {
+  let n = len(samples)
+  let mean = fold(samples, 0.0, fn(a, x) => a + x) / n
+  let centered = map(samples, fn(x) => x - mean)
+  let energy = fold(centered, 0.0, fn(a, x) => a + x * x) / n
+  let scale = if energy > 0.000000000001 { target_rms / sqrt(energy) } else { 1.0 }
+  let peak = fold(centered, 0.000001, fn(m, x) => max(m, abs(x * scale)))
+  let gain = if peak > 0.98 { scale * (0.98 / peak) } else { scale }
+  map(centered, fn(x) => x * gain)
+}
+
+// Synthesize a list of `[harmonic, amplitude, phase]` partials into a single
+// time-domain wavetable frame of `size` samples, normalized to `target_rms`.
+fn partials_to_frame(partials, size = 128, target_rms = 0.65) {
+  let raw = map(range(size), fn(si) => {
+    let p = si / size
+    fold(partials, 0.0, fn(acc, part) => acc + part[1] * sin(_tau * part[0] * p + part[2]))
+  })
+  normalize_frame(raw, target_rms)
+}
+
+// Talking vowel morph bank: `oo -> ah -> ee -> yoi` (16 frames, 128 samples/frame).
+fn formant_bank(frames = 16, size = 128) {
+  let harmonics = 32
+  let f1s = [3.2, 8.2, 3.4, 5.2]
+  let f2s = [8.5, 14.5, 24.5, 19.5]
+  let f3s = [24.0, 28.5, 36.5, 34.0]
+  let w1s = [1.4, 2.2, 1.3, 1.5]
+  let w2s = [2.0, 2.8, 2.6, 2.1]
+  let w3s = [3.0, 3.5, 3.2, 2.5]
+  let buzz = [0.08, 0.16, 0.22, 0.34]
+  map(range(frames), fn(fi) => {
+    let u = (fi * 3.0) / max(1, frames - 1)
+    let seg = min(floor(u), 2)
+    let frac = u - seg
+    let f1 = _lerp(f1s[seg], f1s[seg + 1], frac)
+    let f2 = _lerp(f2s[seg], f2s[seg + 1], frac)
+    let f3 = _lerp(f3s[seg], f3s[seg + 1], frac)
+    let w1 = _lerp(w1s[seg], w1s[seg + 1], frac)
+    let w2 = _lerp(w2s[seg], w2s[seg + 1], frac)
+    let w3 = _lerp(w3s[seg], w3s[seg + 1], frac)
+    let b = _lerp(buzz[seg], buzz[seg + 1], frac)
+    let yoi_mix = max(0.0, u - 2.0)
+    let partials = map(range(harmonics), fn(i) => {
+      let k = i + 1
+      let base = 1.0 / pow(k, 0.55)
+      let formants = 1.15 * _gauss(k, f1, w1) + 0.95 * _gauss(k, f2, w2) + 0.55 * _gauss(k, f3, w3)
+      let fundamental = if k == 1 { 0.85 } else { 0.0 }
+      let amp = fundamental + base * (formants + b)
+      let phase = (k * k * 0.013) * (0.25 + 0.75 * yoi_mix)
+      [k, amp, phase]
+    })
+    partials_to_frame(partials, size, 0.65)
+  })
+}
+
+// Aggressive FM / phase-folded bass growl bank (16 frames, 128 samples/frame).
+fn monster_growl(frames = 16, size = 128) {
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let idx1 = _lerp(1.0, 3.8, t)
+    let idx2 = _lerp(0.35, 2.2, t * t)
+    let formant_h = _lerp(5.0, 17.0, t)
+    let fold_gain = _lerp(1.0, 2.4, pow(t, 1.4))
+    let samples = map(range(size), fn(si) => {
+      let p = si / size
+      let mod2 = sin(_tau * 2.0 * p + 0.4 * t)
+      let mod1 = sin(_tau * 3.0 * p + idx2 * mod2)
+      let fm_core = sin(_tau * p + idx1 * mod1)
+      let win = 0.5 - 0.5 * cos(_tau * p)
+      let throat = win * sin(_tau * formant_h * p)
+      let raw = 0.72 * fm_core + (0.35 + 0.35 * t) * throat
+      let folded = sin(_pi * 0.5 * fold_gain * raw)
+      _lerp(raw, folded, 0.3 + 0.65 * t)
+    })
+    normalize_frame(samples, 0.65)
+  })
+}
+
+// Glassy inharmonic-cluster-to-bright metallic bell bank (16 frames, 128 samples/frame).
+fn metallic_bell(frames = 16, size = 128) {
+  let harmonics = 32
+  let clangs = [1, 2, 3, 5, 7, 10, 11, 13, 17, 19, 23, 29, 31]
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let partials = map(range(harmonics), fn(i) => {
+      let k = i + 1
+      let hit = fold(clangs, 0.0, fn(acc, c) => if c == k { 1.0 } else { acc })
+      let glass = if k == 1 {
+        1.0
+      } else {
+        if hit > 0.5 {
+          let slope = _lerp(1.65, 0.45, t)
+          let shimmer = _gauss(k, _lerp(7.0, 25.0, t), _lerp(4.0, 10.0, t))
+          (0.35 + 1.15 * shimmer) / pow(k, slope * 0.55)
+        } else {
+          (0.06 * t * t) / pow(k, 0.8)
+        }
+      }
+      let phase = (k * 0.173) + 0.25 * hit * t
+      [k, glass, phase]
+    })
+    partials_to_frame(partials, size, 0.62)
+  })
+}
+
+// Warm 303 sawtooth morphing into squelchy resonant narrow pulse (16 frames, 128 samples/frame).
+fn acid_morph(frames = 16, size = 128) {
+  let harmonics = 32
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let duty = _lerp(0.5, 0.16, t)
+    let res_center = _lerp(4.0, 18.0, t)
+    let res_width = _lerp(3.5, 1.8, t)
+    let res_boost = _lerp(0.15, 1.85, pow(t, 0.85))
+    let partials = map(range(harmonics), fn(i) => {
+      let k = i + 1
+      let saw_amp = 1.0 / k
+      let pulse_amp = abs(sin(_pi * k * duty)) / k
+      let base = _lerp(saw_amp, pulse_amp * 1.45, t)
+      let squelch = 1.0 + res_boost * _gauss(k, res_center, res_width)
+      let tilt = 1.0 / (1.0 + pow(k / _lerp(18.0, 32.0, t), 2.0))
+      let phase = 0.04 * k * t
+      [k, base * squelch * tilt, phase]
+    })
+    partials_to_frame(partials, size, 0.65)
+  })
+}
+
+// Stacked harmonic / supersaw chord frames (16 frames, 128 samples/frame).
+fn hyper_chord(frames = 16, size = 128) {
+  let harmonics = 32
+  let chord_tones = [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 30, 32]
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let partials = map(range(harmonics), fn(i) => {
+      let k = i + 1
+      let is_chord = fold(chord_tones, 0.0, fn(acc, c) => if c == k { 1.0 } else { acc })
+      let power = if k == 1 || k == 2 || k == 3 || k == 4 || k == 6 || k == 8 { 1.0 } else { 0.0 }
+      let saw = (0.15 + 0.85 * t * t) / pow(k, _lerp(1.2, 0.55, t))
+      let stack_amp = (0.9 * power * (1.0 - 0.35 * t) + 1.1 * is_chord * (0.25 + 0.75 * t)) / pow(k, 0.45)
+      let air = if k >= 12 { 0.25 * t * t / pow(k / 12.0, 0.6) } else { 0.0 }
+      let phase = (k * 0.381966) + 0.12 * sin(k * 1.1 + t * _tau)
+      [k, saw + stack_amp + air, phase]
+    })
+    partials_to_frame(partials, size, 0.65)
+  })
+}
+
+// Additive harmonic tilt bank: morphs smoothly from pure sine to bright saw/odd spectrum.
+fn harmonic_bank(frames = 16, max_harmonics = 24, odd_only = false, size = 128) {
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let slope = _lerp(3.2, 0.75, t)
+    let partials = map(range(max_harmonics), fn(i) => {
+      let k = i + 1
+      let active = if odd_only && (k % 2 == 0) { 0.0 } else { 1.0 }
+      let amp = active / pow(k, slope)
+      [k, amp, 0.0]
+    })
+    partials_to_frame(partials, size, 0.65)
+  })
+}
+
+// 2-operator FM index sweep bank (`ratio` modulator sweeping from index 0 to `max_index`).
+fn fm_bank(ratio = 2.0, max_index = 4.5, frames = 16, size = 128) {
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let idx = max_index * t
+    let samples = map(range(size), fn(si) => {
+      let p = si / size
+      sin(_tau * p + idx * sin(_tau * ratio * p))
+    })
+    normalize_frame(samples, 0.65)
+  })
+}
+
+// Hard-sync oscillator sweep bank (`slave_ratio` sweeping from 1.0 to `max_ratio`).
+fn sync_bank(max_ratio = 6.0, frames = 16, size = 128) {
+  map(range(frames), fn(fi) => {
+    let t = fi / max(1, frames - 1)
+    let ratio = _lerp(1.0, max_ratio, t)
+    let samples = map(range(size), fn(si) => {
+      let p = si / size
+      let sp = p * ratio
+      let frac = sp - floor(sp)
+      let win = sin(_pi * p)
+      (2.0 * frac - 1.0) * (0.35 + 0.65 * win)
+    })
+    normalize_frame(samples, 0.65)
+  })
+}

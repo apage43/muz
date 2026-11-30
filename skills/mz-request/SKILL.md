@@ -57,7 +57,7 @@ mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_B.wav
 
 Louder renders bias human preference. Before publishing a request:
 
-1. Run `mz gate <piece_dir> --section <sec#k>` on each candidate and check integrated LUFS (`lufs`) and true peak (`true_peak`).
+1. Run `mz check --audio <piece_dir> --section <sec#k>` on each candidate and check integrated LUFS (`lufs`) and true peak (`true_peak`).
 2. Trim candidate output gain so all candidates sit within `±0.2 LUFS` of each other while staying below `-1.0 dBTP`.
 3. Confirm identical start/end `ScoreTick` bounds so `mz desk`'s A/B/X switcher can toggle seamlessly mid-playback without phase or timing jumps.
 
@@ -80,7 +80,7 @@ Inspect `.muzdesk/answers/*.toml` matching `request_ulid`:
 
 1. Read `chosen_candidate_id` and any `comment` nuance.
 2. Promote the winning candidate into the `.mz` source (or apply its staged `ChangeRecord` with `mz apply <ulid>`).
-3. Re-run `mz check`, `mz fmt --check`, and `mz gate` on the updated piece to verify no regressions were introduced.
+3. Re-run `mz check --audio` and `mz fmt --check` on the updated piece to verify no regressions were introduced.
 
 ## Rules
 

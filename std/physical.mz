@@ -1,14 +1,216 @@
-// Standard Library: Physical-Modeling Instruments (`std/physical.mz`)
-// Expressive lexical-`node` waveguide and modal synthesis patches supporting
-// Cranelift `patch_jit` compilation and exact `SnapshotBlob` checkpoints.
+// Standard Library: Physical-Modeling Primitives & Instruments (`std/physical.mz`)
+// Calibrated waveguide strings, cylindrical & conical bores, flue pipes, brass
+// lip bores, modal bars & bells, ADAA nonlinearities (Bernoulli reed, jet edge,
+// lip valve, Friedlander bow), and radiation filters.
 
-// Warm nylon-string plucked guitar using Karplus-Strong waveguide synthesis.
+let _tau = 6.283185307179586
+
+// --- Pure acoustic nonlinearity & phase-compensation table builders -------------------
+
+// Phase lag of a one-pole lowpass filter `atan(ratio) / 2pi` in cycles (for loop tuning).
+let lag_points = map(range(64), fn(i) => {
+  let x = 16.0 * pow(i / 63.0, 2.0)
+  [x, atan(x) / _tau]
+})
+
+// Asymmetric air-jet edge transfer curve `tanh(sharpness * (x + offset))` normalized
+// to unity slope at rest so the pipe hears authentic even + odd flute harmonics.
+fn edge_points(offset = 0.22, sharpness = 1.35) {
+  let rest_val = tanh(sharpness * offset)
+  let slope = max(0.05, sharpness * (1.0 - rest_val * rest_val))
+  map(range(64), fn(i) => {
+    let x = -3.0 + (6.0 * i) / 63.0
+    [x, (tanh(sharpness * (x + offset)) - rest_val) / slope]
+  })
+}
+
+// Quasi-static Bernoulli reed flow `u(x) = zeta * (1 - x) * sqrt(x)` (0 when shut at x >= 1).
+fn bernoulli_flow(x, zeta = 0.42) {
+  if x >= 1.0 {
+    0.0
+  } else {
+    if x >= 0.0 {
+      zeta * (1.0 - x) * sqrt(x)
+    } else {
+      0.0 - zeta * (1.0 - x) * sqrt(0.0 - x)
+    }
+  }
+}
+
+// Prepared waveguide reed lookup table `[x + u(x) - staple * u(x)^2, u(x)]` mapping
+// incident wave difference `h` to acoustic flow `u` for `shape(..., adaa = true)`.
+fn bernoulli_points(zeta = 0.42, staple_recovery = 0.0) {
+  let rev = map(range(8), fn(k) => 0.0 - pow((8.0 - k) / 8.0, 2.0) * 1.5)
+  let open = map(range(44), fn(k) => pow(k / 44.0, 2.0))
+  let xs = concat(concat(rev, open), [1.0, 4.0])
+  map(xs, fn(x) => {
+    let u = bernoulli_flow(x, zeta)
+    let u_pos = max(u, 0.0)
+    [x + u - staple_recovery * u_pos * u_pos, u]
+  })
+}
+
+// Soft-beating brass lip-valve nonlinearity curve (`stiffness` controls upper brass bite).
+fn lip_points(stiffness = 1.6) {
+  map(range(48), fn(i) => {
+    let x = -2.0 + (4.0 * i) / 47.0
+    let open = max(0.0, 1.0 + x * 0.65)
+    let flow = tanh(stiffness * x) * clamp(open, 0.0, 1.4)
+    [x, clamp(flow, -1.0, 1.0)]
+  })
+}
+
+// Minimum-phase open-bell radiation FIR filter via `minphase_ir(...)`.
+fn radiation_ir(cutoff_hz = 1200.0, taps = 256) = minphase_ir(
+  [
+    [40.0, -14.0],
+    [120.0, -9.0],
+    [cutoff_hz * 0.5, -4.0],
+    [cutoff_hz, 0.0],
+    [cutoff_hz * 2.5, 2.5],
+    [8000.0, 1.5],
+    [16000.0, -3.0]
+  ],
+  taps
+)
+
+// --- Acoustic radiation FX patch (`patch : Fx`) ---------------------------------------
+
+// Open-end bell & soundhole acoustic radiation filter (high-pass derivative + warm air).
+patch radiation_filter(cutoff: Freq = 1.1kHz, direct_leak: Ratio = 18%) : Fx {
+  node rad_l = filter.one_pole_hp(audio.in_l, cutoff)
+  node rad_r = filter.one_pole_hp(audio.in_r, cutoff)
+  node warm_l = filter.one_pole_lp(rad_l + audio.in_l * direct_leak, 12kHz)
+  node warm_r = filter.one_pole_lp(rad_r + audio.in_r * direct_leak, 12kHz)
+  out stereo(warm_l, warm_r)
+}
+
+// --- Calibrated Waveguide Bore & Nonlinear Wind Models --------------------------------
+
+// Cylindrical single-reed waveguide bore (clarinet family: odd harmonics, half-period tube).
+patch clarinet_bore(
+  embouchure: Ratio = 45%,
+  tone: Freq = 2.4kHz,
+  loss: Ratio = 95%
+) : Instrument {
+  oversample(2)
+  let reed_tbl = bernoulli_points(0.42, 0.0)
+  node breath_env = env.adsr(24ms, 90ms, 88%, 110ms)
+  node turb = noise.white()
+  node turb_f = filter.one_pole_lp(turb, 3.2kHz)
+  node mouth = clamp((0.36 + 0.42 * note.vel + note.pressure * 0.16) * breath_env, 0.0, 0.94)
+  node half_period = clamp(0.5 * recip(max(note.freq, 40Hz)), 0.00015s, 0.045s)
+  node bore = delay.read(half_period, max_s = 0.05s, interp = "allpass")
+  node ref1 = filter.one_pole_lp(bore, tone)
+  node back = filter.one_pole_lp(ref1, tone) * (0.0 - loss)
+  node across = mouth - back * 2.0
+  node flow_raw = shape(across, reed_tbl, adaa = true)
+  node flow = flow_raw * (1.0 + turb_f * 0.055) * (0.8 + embouchure * 0.4)
+  delay.write(bore, back + flow, feedback = 1.0, damping = 0.0)
+  node rad = filter.one_pole_hp(bore, tone * 0.7)
+  node dc = filter.one_pole_hp(rad + (back * 2.0 + flow) * 0.12, 45Hz)
+  out stereo(tanh(dc * 1.15) * note.vel)
+}
+
+// Conical double-reed waveguide bore (oboe/bassoon family: full harmonic series).
+patch conical_reed_bore(
+  apex: Ratio = 27%,
+  tone: Freq = 3.2kHz,
+  loss: Ratio = 94%
+) : Instrument {
+  oversample(2)
+  let reed_tbl = bernoulli_points(0.38, 0.25)
+  node breath_env = env.adsr(20ms, 80ms, 86%, 100ms)
+  node turb = noise.white()
+  node turb_f = filter.one_pole_lp(turb, 3.6kHz)
+  node mouth = clamp((0.44 + 0.38 * note.vel + note.pressure * 0.14) * breath_env, 0.0, 0.95)
+  node period = clamp(recip(max(note.freq, 40Hz)), 0.00025s, 0.045s)
+  node long_dl = delay.read(period * (1.0 - apex), max_s = 0.05s, interp = "allpass")
+  node tip_dl = delay.read(period * apex, max_s = 0.025s, interp = "allpass")
+  node long_back = filter.one_pole_lp(long_dl, tone) * (0.0 - loss)
+  node tip_back = filter.one_pole_lp(tip_dl, tone * 1.6) * 0.96
+  node bore_in = long_back + tip_back * 0.45
+  node flow = shape(mouth - bore_in * 1.6, reed_tbl, adaa = true) * (1.0 + turb_f * 0.05)
+  delay.write(long_dl, long_back * 0.4 + tip_back * 0.6 + flow, feedback = 1.0, damping = 0.0)
+  delay.write(tip_dl, long_back * 0.65 + flow * 0.8, feedback = 1.0, damping = 0.0)
+  node bell = filter.one_pole_hp(long_dl, tone * 0.45)
+  node dc = filter.one_pole_hp(bell + bore_in * 0.14, 55Hz)
+  out stereo(tanh(dc * 1.1) * note.vel)
+}
+
+// Open-open air-jet flue pipe (flute/recorder family: asymmetric ADAA edge jet).
+patch flue_pipe(
+  jet_offset: Float = 0.22,
+  breath_noise: Ratio = 14%,
+  tone: Freq = 4.5kHz
+) : Instrument {
+  oversample(2)
+  let jet_tbl = edge_points(jet_offset, 1.35)
+  node breath_env = env.adsr(42ms, 120ms, 86%, 150ms)
+  node air = noise.white()
+  node air_bp = filter.svf_bp(air, clamp(note.freq * 2.0, 250Hz, 6kHz), q = 2.0)
+  node pressure = clamp((0.55 + 0.55 * note.vel + note.pressure * 0.2) * breath_env, 0.0, 1.25)
+  node period = clamp(recip(max(note.freq, 120Hz)), 0.0002s, 0.02s)
+  node bore = delay.read(period, max_s = 0.025s, interp = "allpass")
+  node ref = filter.one_pole_lp(bore, tone) * 0.94
+  node jet_del = delay.read(period * 0.34, max_s = 0.01s, interp = "cubic")
+  delay.write(jet_del, ref, feedback = 1.0, damping = 0.0)
+  node jet_flow = shape(jet_del * 1.15 + air_bp * breath_noise, jet_tbl, adaa = true) * pressure
+  delay.write(bore, ref * 0.82 + jet_flow * 0.32, feedback = 1.0, damping = 0.0)
+  node rad = filter.one_pole_hp(bore, 380Hz)
+  out stereo(tanh((rad + air_bp * breath_noise * 0.35) * 1.1) * breath_env * note.vel)
+}
+
+// Lip-driven flared brass waveguide bore with ADAA lip nonlinearity and bell radiation.
+patch lip_brass_bore(brightness: Freq = 2.8kHz, lip_bite: Ratio = 45%) : Instrument {
+  oversample(2)
+  let lip_tbl = lip_points(1.6)
+  node breath_env = env.adsr(30ms, 110ms, 88%, 120ms)
+  node period = clamp(recip(max(note.freq, 40Hz)), 0.00025s, 0.045s)
+  node bore = delay.read(period, max_s = 0.05s, interp = "allpass")
+  node ref = filter.one_pole_lp(bore, brightness) * 0.93
+  node buzz = osc.saw(note.freq) * 0.35
+  node lip_in = (breath_env * (0.5 + 0.5 * note.vel) + buzz * lip_bite) - ref * 0.85
+  node lip_out = shape(lip_in, lip_tbl, adaa = true)
+  delay.write(bore, ref * 0.75 + lip_out * 0.45, feedback = 1.0, damping = 0.0)
+  node bell = filter.svf_bp(bore, clamp(brightness * 0.65, 300Hz, 4kHz), q = 0.85)
+  node dc = filter.one_pole_hp(bore * 0.65 + bell * 0.55, 50Hz)
+  out stereo(tanh(dc * 1.2) * breath_env * note.vel)
+}
+
+// Hysteretic Friedlander stick-slip bowed waveguide string (`bow_junction` + split delay lines).
+patch bowed_waveguide(
+  bow_force: Float = 0.45,
+  bow_pos: Ratio = 14%,
+  damping: Freq = 4.2kHz
+) : Instrument {
+  oversample(2)
+  node bow_env = env.adsr(65ms, 180ms, 88%, 220ms)
+  node period = clamp(recip(max(note.freq, 35Hz)), 0.00025s, 0.045s)
+  node bridge_dl = delay.read(period * bow_pos, max_s = 0.015s, interp = "allpass")
+  node nut_dl = delay.read(period * (1.0 - bow_pos), max_s = 0.045s, interp = "allpass")
+  node v_bridge = filter.one_pole_lp(bridge_dl, damping) * -0.975
+  node v_nut = filter.one_pole_lp(nut_dl, damping * 1.4) * -0.985
+  node v_h = v_bridge + v_nut
+  node v_bow = (0.18 + 0.34 * note.vel + note.pressure * 0.22) * bow_env
+  node force = clamp(bow_force * (0.65 + 0.55 * note.vel + note.brightness * 0.3), 0.05, 1.5)
+  node f_bow = bow_junction(v_h, v_bow, force, 0.08, 0.5, mu_s = 0.82, mu_d = 0.34, v0 = 0.02, noise = 0.025)
+  delay.write(bridge_dl, v_nut + f_bow * 0.5, feedback = 1.0, damping = 0.0)
+  delay.write(nut_dl, v_bridge + f_bow * 0.5, feedback = 1.0, damping = 0.0)
+  node bridge_out = filter.one_pole_hp(bridge_dl, 65Hz)
+  out stereo(tanh(bridge_out * 1.35) * bow_env * note.vel)
+}
+
+// --- Calibrated Plucked Strings, Bars & Bells (preserving existing v2 API) ------------
+
+// Warm nylon-string plucked guitar using waveguide string + dispersion allpass + body filter.
 patch plucked_nylon(damping: Ratio = 42%, body_tone: Freq = 2.4kHz) : Instrument {
   node burst = noise.white()
   node exc_env = env.adsr(1ms, 14ms, 0%, 10ms)
   node excite = filter.svf_lp(burst * exc_env, 3.6kHz, q = 0.75)
   node str = waveguide.string(excite, note.freq, 99%, damping)
-  node body = filter.svf_lp(str, body_tone, q = 0.85)
+  node disp = filter.allpass1(str, 1.6kHz)
+  node body = filter.svf_lp(str * 0.7 + disp * 0.3, body_tone, q = 0.85)
   node amp_env = env.adsr(2ms, 320ms, 48%, 380ms)
   out stereo(tanh(body * 1.4) * amp_env * note.vel)
 }
@@ -20,8 +222,10 @@ patch steel_acoustic(damping: Ratio = 28%, brilliance: Freq = 4.2kHz) : Instrume
   node exc = filter.svf_bp(pick_noise * pick_env, 3.2kHz, q = 0.9)
   node str_l = waveguide.string(exc, note.freq * detune(-2c), 99%, damping)
   node str_r = waveguide.string(exc, note.freq * detune(+2c), 99%, damping)
-  node body_l = filter.svf_lp(str_l, brilliance, q = 0.75)
-  node body_r = filter.svf_lp(str_r, brilliance, q = 0.75)
+  node disp_l = filter.allpass1(str_l, 2.2kHz)
+  node disp_r = filter.allpass1(str_r, 2.4kHz)
+  node body_l = filter.svf_lp(str_l * 0.7 + disp_l * 0.3, brilliance, q = 0.75)
+  node body_r = filter.svf_lp(str_r * 0.7 + disp_r * 0.3, brilliance, q = 0.75)
   node env = env.adsr(2ms, 280ms, 55%, 420ms)
   out stereo(tanh(body_l * 1.35) * env * note.vel, tanh(body_r * 1.35) * env * note.vel)
 }
@@ -35,30 +239,38 @@ patch electric_finger_bass(tone: Freq = 920Hz, drive: Ratio = 18%) : Instrument 
   node fund = osc.sine(note.freq)
   node cab = filter.svf_lp(string_sig * 0.7 + fund * 0.45, tone, q = 0.85)
   node env = env.adsr(4ms, 220ms, 70%, 160ms)
-  out stereo(tanh(cab * (1 + drive * 2.2)) * env * note.vel)
+  out stereo(tanh(cab * (1.0 + drive * 2.2)) * env * note.vel)
 }
 
-// Struck wooden mallet (marimba/vibraphone character) with harmonic overtone partials.
+// Struck wooden mallet (marimba/vibraphone bar) using calibrated modal `resonator` modes.
 patch struck_mallet(hardness: Freq = 3.2kHz, decay_tone: Freq = 1.9kHz) : Instrument {
   node strike = noise.white()
-  node strike_env = env.adsr(1ms, 7ms, 0%, 5ms)
-  node click = filter.svf_bp(strike * strike_env, hardness, q = 1.4)
-  node p1 = osc.sine(note.freq)
-  node p2 = osc.sine(note.freq * 4.0)
-  node p2_env = env.adsr(1ms, 95ms, 0%, 60ms)
-  node bar = filter.one_pole_lp(p1 + p2 * 0.22 * p2_env + click * 0.35, decay_tone)
-  node main_env = env.adsr(2ms, 340ms, 10%, 420ms)
-  out stereo(bar * main_env * note.vel)
+  node strike_env = env.adsr(1ms, 6ms, 0%, 5ms)
+  node exc = filter.svf_bp(strike * strike_env, hardness, q = 1.2)
+  node m1 = resonator(exc, note.freq, 0.95s)
+  node m2 = resonator(exc, note.freq * 3.98, 0.32s)
+  node m3 = resonator(exc, note.freq * 9.20, 0.12s)
+  node bar = filter.one_pole_lp(m1 * 0.72 + m2 * 0.24 + m3 * 0.08 + exc * 0.18, decay_tone)
+  node main_env = env.adsr(1ms, 340ms, 15%, 480ms)
+  out stereo(tanh(bar * 1.2) * main_env * note.vel)
 }
 
-// Resonant metallic bell with detuned stereo shimmer partials.
+// Resonant bronze bell built from calibrated inharmonic modal `resonator` partials.
 patch resonant_bell(shimmer: Ratio = 32%, brightness: Freq = 5.4kHz) : Instrument {
-  node fund = osc.sine(note.freq)
-  node over_l = osc.triangle(note.freq * 2.756)
-  node over_r = osc.triangle(note.freq * 2.764)
-  node upper_env = env.adsr(1ms, 420ms, 8%, 720ms)
-  node body_env = env.adsr(2ms, 850ms, 12%, 1.2s)
-  node filt_l = filter.svf_lp(fund * body_env + over_l * shimmer * upper_env, brightness, q = 0.7)
-  node filt_r = filter.svf_lp(fund * body_env + over_r * shimmer * upper_env, brightness, q = 0.7)
-  out stereo(filt_l * note.vel, filt_r * note.vel)
+  node strike = noise.white()
+  node strike_env = env.adsr(1ms, 5ms, 0%, 4ms)
+  node exc = filter.svf_lp(strike * strike_env, brightness, q = 0.75)
+  node hum = resonator(exc, note.freq * 0.5, 2.2s)
+  node prime = resonator(exc, note.freq, 1.8s)
+  node tierce = resonator(exc, note.freq * 1.188, 1.3s)
+  node quint = resonator(exc, note.freq * 1.506, 1.1s)
+  node nom_l = resonator(exc, note.freq * 2.0 * detune(-2c), 1.4s)
+  node nom_r = resonator(exc, note.freq * 2.0 * detune(+2c), 1.4s)
+  node upper = resonator(exc, note.freq * 2.756, 0.75s)
+  node sig_l = hum * 0.22 + prime * 0.45 + tierce * 0.24 + quint * 0.16 + nom_l * shimmer + upper * shimmer * 0.4
+  node sig_r = hum * 0.22 + prime * 0.45 + tierce * 0.24 + quint * 0.16 + nom_r * shimmer + upper * shimmer * 0.4
+  node filt_l = filter.svf_lp(sig_l, brightness, q = 0.7)
+  node filt_r = filter.svf_lp(sig_r, brightness, q = 0.7)
+  node env = env.adsr(1ms, 850ms, 20%, 1.6s)
+  out stereo(tanh(filt_l * 1.15) * env * note.vel, tanh(filt_r * 1.15) * env * note.vel)
 }
