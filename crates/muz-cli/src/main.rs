@@ -1,8 +1,16 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use muz_graph::GraphExecutor;
+use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
+use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
+use muz_rt::AudioKernel;
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
-use muz_types::{Diagnostic, DiagnosticSeverity};
+use muz_types::{
+    AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic,
+    DiagnosticSeverity, NodeId, SessionTopology, TrackBinding, VoiceMode,
+};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Parser)]
@@ -107,19 +115,14 @@ fn main() -> Result<()> {
             out,
             section,
             fresh: _,
-            preview: _,
+            preview,
         } => {
-            // Compile workspace via spine-first loader; ready for Stream 1B engine wiring at Wave 1 merge.
-            let ws = compile_or_report(&path)?;
-            let out_path = out.unwrap_or_else(|| PathBuf::from(format!("{}.wav", ws.topology.piece_name)));
-            bail!(
-                "compiled `{}` ({} parts, {} tracks) targeting `{}` (section: {:?}); audio render backend plugs in with Stream 1B merge",
-                ws.topology.piece_name,
-                ws.parts.len(),
-                ws.topology.tracks.len(),
-                out_path.display(),
-                section
-            );
+            let msg = run_render(&path, out.as_deref(), section.as_deref(), preview)?;
+            println!("{msg}");
+        }
+        Command::Stems { path } => {
+            let msg = run_stems(&path)?;
+            println!("{msg}");
         }
         Command::Docs { topic } => {
             println!("mz docs ({})", topic.as_deref().unwrap_or("index"));
@@ -145,6 +148,310 @@ pub fn run_check(path: &Path) -> Result<String> {
         ws.patches.len(),
         ws.topology.tracks.len(),
         ws.topology.gates.len(),
+    ))
+}
+
+const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
+fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
+    let mut topo = ws.topology.clone();
+    if topo.tracks.is_empty() && !ws.parts.is_empty() {
+        let specs = builtin_device_specs();
+        let find_spec = |type_id: &str, cat: DeviceCategory| -> DeviceSpec {
+            specs
+                .iter()
+                .find(|s| s.type_id == type_id)
+                .cloned()
+                .unwrap_or(DeviceSpec {
+                    type_id: type_id.to_owned(),
+                    category: cat,
+                    audio_in_channels: if cat == DeviceCategory::Instrument { 0 } else { 2 },
+                    audio_out_channels: 2,
+                    sidechain_in_channels: 0,
+                    params: Vec::new(),
+                    supports_exact_checkpoint: true,
+                })
+        };
+
+        let mut next_id = topo
+            .devices
+            .iter()
+            .map(|d| d.node_id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let master_node = if let Some(b) = topo.buses.iter().find(|b| b.bus_id == "master") {
+            b.node_id
+        } else {
+            let id = NodeId(next_id);
+            next_id += 1;
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: id,
+                path: "master".to_owned(),
+                spec: find_spec("bus.stereo", DeviceCategory::BusFx),
+                param_values: Vec::new(),
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+            });
+            topo.buses.push(BusBinding {
+                bus_id: "master".to_owned(),
+                node_id: id,
+                insert_nodes: Vec::new(),
+                output_bus: None,
+                gain_db: 0.0,
+            });
+            id
+        };
+
+        for part_id in ws.parts.keys() {
+            let inst_id = NodeId(next_id);
+            next_id += 1;
+            let is_drum = part_id.contains("drum");
+            let type_id = if is_drum { "synth.drums" } else { "synth.studio" };
+            let vm = ws
+                .part_voice_modes
+                .get(part_id)
+                .cloned()
+                .unwrap_or(VoiceMode::Poly);
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: inst_id,
+                path: format!("{part_id}.inst"),
+                spec: find_spec(type_id, DeviceCategory::Instrument),
+                param_values: Vec::new(),
+                voice_mode: vm,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+            });
+            topo.edges.push(AudioEdge {
+                from: inst_id,
+                to: master_node,
+                gain_db: -3.0,
+                is_sidechain: false,
+            });
+            topo.tracks.push(TrackBinding {
+                track_id: part_id.clone(),
+                part_id: Some(part_id.clone()),
+                instrument_node: Some(inst_id),
+                insert_nodes: Vec::new(),
+                output_bus: "master".to_owned(),
+                send_gain_db: -3.0,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            });
+        }
+    }
+    topo
+}
+
+pub fn run_render(
+    path: &Path,
+    out: Option<&Path>,
+    section: Option<&str>,
+    preview: bool,
+) -> Result<String> {
+    let ws = compile_or_report(path)?;
+    let topo = ensure_renderable_topology(&ws);
+    let out_path = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(format!("{}.wav", topo.piece_name)));
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
+        BTreeMap::new();
+    for tr in &topo.tracks {
+        if tr.mute {
+            continue;
+        }
+        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(part) = ws.parts.get(part_id)
+        {
+            let tones = lower_part(part, &topo.spine)
+                .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+            let allocs = allocate_voices(&tones);
+            lowered_by_inst.insert(inst_node, (tones, allocs));
+        }
+    }
+
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for dev in &topo.devices {
+        let mut k = instantiate_kernel(dev, DEFAULT_SAMPLE_RATE);
+        k.reset(DEFAULT_SAMPLE_RATE);
+        kernels.insert(dev.node_id, k);
+    }
+
+    let mut executor = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
+
+    let (start_frame, render_frames) = if let Some(sec_id) = section {
+        let plan = executor
+            .graph()
+            .plan_section_render(&topo.spine, sec_id, DEFAULT_SAMPLE_RATE, preview)
+            .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
+        if plan.render_from_frame < plan.start_frame {
+            let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
+            let _ = executor.render(
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                plan.render_from_frame,
+                pre_frames,
+                |node_id, slice| {
+                    let (tones, allocs) = lowered_by_inst
+                        .get(&node_id)
+                        .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+                    lower_to_gestures(
+                        tones,
+                        allocs,
+                        &topo.automations,
+                        Some(node_id),
+                        &topo.spine,
+                        DEFAULT_SAMPLE_RATE,
+                        slice.start_frame,
+                        slice.frames,
+                    )
+                },
+                None,
+            );
+        }
+        (
+            plan.start_frame,
+            plan.end_frame.saturating_sub(plan.start_frame) as usize,
+        )
+    } else {
+        let end_tick = topo
+            .spine
+            .sections
+            .last()
+            .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+        let tail_seconds = 0.25;
+        let total_seconds = topo.spine.ticks_to_seconds(end_tick).0 + tail_seconds;
+        let total_frames = ((total_seconds * DEFAULT_SAMPLE_RATE as f64).ceil() as usize).max(256);
+        (0, total_frames)
+    };
+
+    let (left, right) = executor.render(
+        &topo.spine,
+        DEFAULT_SAMPLE_RATE,
+        start_frame,
+        render_frames,
+        |node_id, slice| {
+            let (tones, allocs) = lowered_by_inst
+                .get(&node_id)
+                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+            lower_to_gestures(
+                tones,
+                allocs,
+                &topo.automations,
+                Some(node_id),
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                slice.start_frame,
+                slice.frames,
+            )
+        },
+        None,
+    );
+
+    write_wav_stereo(&out_path, DEFAULT_SAMPLE_RATE, &left, &right)
+        .with_context(|| format!("failed writing WAV `{}`", out_path.display()))?;
+
+    let peak = left
+        .iter()
+        .chain(right.iter())
+        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    Ok(format!(
+        "rendered `{}` -> {} ({} frames @ {}Hz, {:.2}s, peak {:.4})",
+        topo.piece_name,
+        out_path.display(),
+        left.len(),
+        DEFAULT_SAMPLE_RATE,
+        left.len() as f64 / DEFAULT_SAMPLE_RATE as f64,
+        peak
+    ))
+}
+
+pub fn run_stems(path: &Path) -> Result<String> {
+    let ws = compile_or_report(path)?;
+    let topo = ensure_renderable_topology(&ws);
+    let stems_dir = ws.root_dir.join("stems");
+    std::fs::create_dir_all(&stems_dir)?;
+
+    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
+        BTreeMap::new();
+    for tr in &topo.tracks {
+        if tr.mute {
+            continue;
+        }
+        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(part) = ws.parts.get(part_id)
+        {
+            let tones = lower_part(part, &topo.spine)
+                .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+            let allocs = allocate_voices(&tones);
+            lowered_by_inst.insert(inst_node, (tones, allocs));
+        }
+    }
+
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for dev in &topo.devices {
+        let mut k = instantiate_kernel(dev, DEFAULT_SAMPLE_RATE);
+        k.reset(DEFAULT_SAMPLE_RATE);
+        kernels.insert(dev.node_id, k);
+    }
+
+    let mut executor = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
+    let end_tick = topo
+        .spine
+        .sections
+        .last()
+        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+    let total_frames =
+        (((topo.spine.ticks_to_seconds(end_tick).0 + 0.25) * DEFAULT_SAMPLE_RATE as f64).ceil()
+            as usize)
+            .max(256);
+
+    let mut stems = BTreeMap::new();
+    let _ = executor.render(
+        &topo.spine,
+        DEFAULT_SAMPLE_RATE,
+        0,
+        total_frames,
+        |node_id, slice| {
+            let (tones, allocs) = lowered_by_inst
+                .get(&node_id)
+                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+            lower_to_gestures(
+                tones,
+                allocs,
+                &topo.automations,
+                Some(node_id),
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                slice.start_frame,
+                slice.frames,
+            )
+        },
+        Some(&mut stems),
+    );
+
+    for (track_id, (l, r)) in &stems {
+        let stem_path = stems_dir.join(format!("{track_id}.wav"));
+        write_wav_stereo(&stem_path, DEFAULT_SAMPLE_RATE, l, r)?;
+    }
+
+    Ok(format!(
+        "exported {} stem(s) to {}",
+        stems.len(),
+        stems_dir.display()
     ))
 }
 
@@ -393,5 +700,16 @@ mod tests {
         let formatted_bass = std::fs::read_to_string(&bass).unwrap();
         assert!(formatted_bass.contains("// Bass part comment"));
         run_fmt(&[bass.clone()], true).unwrap();
+
+        // End-to-end `.mz -> WAV` render beside broken sibling produces valid non-silent WAV!
+        let wav_path = dir.path().join("bass.wav");
+        let render_msg = run_render(&bass, Some(&wav_path), None, false).unwrap();
+        assert!(render_msg.contains("rendered `cli_demo`"));
+        let reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 48_000);
+        assert_eq!(reader.spec().channels, 2);
+        let samples: Vec<f32> = reader.into_samples::<f32>().map(|s| s.unwrap()).collect();
+        let peak = samples.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!(peak > 0.01, "expected audible WAV output, got peak={peak}");
     }
 }
