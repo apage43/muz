@@ -1,26 +1,31 @@
 //! Piece Switcher (`Ctrl+K` modal overlay with `text_input` + `virtual_rows`)
 //! and grouped collapsible Library / Revision (`revisions/v*`) drawer.
+//!
+//! All typography strictly adheres to the `11.0px` floor via `theme::type_*()`.
 
 use crate::state::DeskState;
 use crate::theme;
-use crate::view::{badge, mono, ui_text};
-use rune::{Cursor, El, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text_input};
+use crate::widgets::{
+    body_bold, body_text, close_button, compact_button, control_text, heading_text, meta_bold,
+    meta_mono, meta_text, tag,
+};
+use rune::{Cursor, El, GrowthSpec, ScrollSpec, col, el, row, text_input};
 
-const ROW_H: f32 = 40.0;
+const ROW_H: f32 = 48.0;
 
 /// Collapsible left Library & Revisions drawer grouped cleanly by relative category.
 pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
-    let pad = if compact { 7.0 } else { 9.0 };
-    let inner_w = (w - pad * 2.0).max(130.0);
+    let pad = if compact { 8.0 } else { 10.0 };
+    let inner_w = (w - pad * 2.0).max(160.0);
 
     let open_canon = s
         .compile_target_path
         .as_ref()
         .and_then(|p| p.canonicalize().ok());
 
-    let mut list = col().w(inner_w).gap(4.0);
+    let mut list = col().w(inner_w).gap(5.0);
     if s.library.entries.is_empty() {
-        list = list.child(mono("No .mz pieces discovered.", 9.0, 500.0, theme::faint()));
+        list = list.child(body_text("No .mz pieces discovered.", theme::faint()));
     } else {
         let mut last_category: Option<&str> = None;
         for (i, entry) in s.library.entries.iter().enumerate() {
@@ -30,69 +35,75 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     row()
                         .key(format!("lib-cat-{i}"))
                         .w(inner_w)
-                        .pt(if i == 0 { 0.0 } else { 6.0 })
+                        .pt(if i == 0 { 0.0 } else { 8.0 })
                         .pb(2.0)
-                        .px(2.0)
-                        .justify_between()
+                        .px(4.0)
                         .items_center()
                         .child(
-                            mono(
-                                entry.category.to_ascii_uppercase(),
-                                7.5,
-                                700.0,
-                                theme::faint(),
-                            )
-                            .truncate(),
+                            meta_bold(&entry.category, theme::dim())
+                                .truncate()
+                                .help_when_truncated(&entry.category),
                         ),
                 );
             }
 
             let is_open = open_canon.as_ref() == Some(&entry.path);
             let path = entry.path.clone();
+
+            // Piece open button (sibling of any revision buttons — zero nested pressables!)
+            let main_btn = row()
+                .key(format!("lib-entry-btn-{i}"))
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .items_center()
+                .justify_between()
+                .radius(5.0)
+                .hover(theme::hover())
+                .press(theme::press())
+                .cursor(Cursor::Default)
+                .help(format!("Open {}", entry.name))
+                .on_press(move |st: &mut DeskState| st.open_piece_path(&path))
+                .child(
+                    body_bold(
+                        &entry.name,
+                        if is_open { theme::text() } else { theme::dim() },
+                    )
+                    .min_w(0.0)
+                    .truncate()
+                    .help_when_truncated(&entry.name),
+                )
+                .children((entry.open_requests > 0).then(|| {
+                    tag(
+                        format!("{}", entry.open_requests),
+                        theme::cta_fill(),
+                        theme::cta(),
+                    )
+                }));
+
             let mut item = col()
                 .key(format!("lib-entry-{i}"))
                 .w(inner_w)
-                .px(7.0)
-                .py(5.0)
                 .gap(3.0)
-                .radius(5.0)
+                .radius(6.0)
                 .fill(if is_open {
-                    theme::accent_fill()
+                    theme::focus_card()
                 } else {
                     theme::bg()
                 })
-                .border(1.0, if is_open { theme::accent() } else { theme::line() })
-                .hover(theme::hover())
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut DeskState| st.open_piece_path(&path))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(4.0)
-                        .child(
-                            ui_text(
-                                &entry.name,
-                                if compact { 9.5 } else { 10.5 },
-                                if is_open { 660.0 } else { 560.0 },
-                                theme::text(),
-                            )
-                            .min_w(0.0)
-                            .truncate(),
-                        )
-                        .children((entry.open_requests > 0).then(|| {
-                            badge(
-                                &format!("{} req", entry.open_requests),
-                                theme::warn_fill(),
-                                theme::warn(),
-                                7.0,
-                            )
-                        })),
-                );
+                .border(
+                    1.0,
+                    if is_open {
+                        theme::accent()
+                    } else {
+                        theme::line()
+                    },
+                )
+                .child(main_btn);
 
             if !entry.revisions.is_empty() {
-                let mut revs = row().gap(3.0);
+                let mut revs = row().px(8.0).pb(6.0).gap(4.0);
                 for (ri, rev_path) in entry.revisions.iter().take(4).enumerate() {
                     let rev_lbl = rev_path
                         .file_name()
@@ -100,15 +111,15 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         .unwrap_or("v?");
                     let rp = rev_path.clone();
                     revs = revs.child(
-                        el().key(format!("lib-rev-{i}-{ri}"))
-                            .px(4.0)
-                            .py(1.0)
-                            .radius(3.0)
-                            .fill(theme::surface())
-                            .cursor(Cursor::Pointer)
-                            .hover(theme::hover())
-                            .on_press(move |st: &mut DeskState| st.open_piece_path(&rp))
-                            .child(mono(rev_lbl, 7.5, 600.0, theme::accent())),
+                        compact_button(
+                            format!("lib-rev-{i}-{ri}"),
+                            rev_lbl,
+                            format!("Open revision {rev_lbl} of {}", entry.name),
+                        )
+                        .h(24.0)
+                        .px(6.0)
+                        .hover_alone()
+                        .on_press(move |st: &mut DeskState| st.open_piece_path(&rp)),
                     );
                 }
                 item = item.child(revs);
@@ -121,79 +132,74 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .w(inner_w)
         .justify_between()
         .items_center()
-        .gap(4.0)
+        .gap(6.0)
         .child(
             row()
                 .items_center()
-                .gap(5.0)
+                .gap(6.0)
                 .min_w(0.0)
                 .grow(1.0)
-                .child(mono("LIBRARY", 9.0, 700.0, theme::faint()))
+                .child(heading_text("Library"))
                 .children(
                     s.library
                         .primary_root_label
                         .as_deref()
-                        .map(|lbl| badge(lbl, theme::surface(), theme::accent(), 7.5)),
+                        .map(|lbl| tag(lbl, theme::surface(), theme::dim())),
                 ),
         )
         .child(
             row()
-                .gap(3.0)
+                .gap(4.0)
                 .child(
-                    el().key("lib-refresh-btn")
-                        .px(5.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(theme::raised())
-                        .cursor(Cursor::Pointer)
-                        .hover(theme::hover())
-                        .on_press(|st: &mut DeskState| st.refresh_library())
-                        .child(mono("↻", 9.0, 700.0, theme::dim())),
+                    compact_button("lib-refresh-btn", "↻", "Rescan library folders for pieces")
+                        .size(26.0, 24.0)
+                        .px(0.0)
+                        .on_press(|st: &mut DeskState| st.refresh_library()),
                 )
                 .child(
-                    el().key("lib-drawer-close")
-                        .px(5.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(theme::raised())
-                        .cursor(Cursor::Pointer)
-                        .hover(theme::hover())
-                        .on_press(|st: &mut DeskState| st.toggle_library_drawer())
-                        .child(mono("×", 9.5, 700.0, theme::dim())),
+                    close_button("lib-drawer-close", "Close Library sidebar")
+                        .on_press(|st: &mut DeskState| st.toggle_library_drawer()),
                 ),
         );
 
     let quick_switch = row()
         .key("lib-open-switcher")
         .w(inner_w)
-        .px(7.0)
-        .py(5.0)
-        .radius(5.0)
+        .h(28.0)
+        .px(10.0)
+        .radius(6.0)
         .justify_between()
         .items_center()
-        .fill(theme::surface())
-        .border(1.0, theme::line())
-        .cursor(Cursor::Pointer)
+        .fill(theme::raised())
+        .border(1.0, theme::line_strong())
         .hover(theme::hover())
+        .press(theme::press())
+        .cursor(Cursor::Default)
+        .help("Search and switch pieces")
+        .help_keys(["Ctrl", "K"])
         .on_press(|st: &mut DeskState| st.library.open_picker())
-        .child(mono("Search pieces…", 8.5, 560.0, theme::dim()))
-        .child(mono("Ctrl+K", 7.5, 600.0, theme::faint()));
+        .child(control_text("Search pieces…", theme::dim()))
+        .child(meta_mono("Ctrl+K", theme::faint()));
 
     col()
         .key("library-drawer")
         .size(w, h)
         .padding(pad)
-        .gap(6.0)
+        .gap(8.0)
         .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
+        .clip_rounded(8.0)
         .child(title_row)
         .child(
             el().key("lib-scroll")
                 .w(inner_w)
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .clip_rounded(4.0)
                 .child(list),
         )
         .child(quick_switch)
@@ -211,7 +217,7 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
     let results = if hits_len == 0 {
         el().px(10.0)
             .py(12.0)
-            .child(mono("No matching pieces found.", 10.0, 500.0, theme::dim()))
+            .child(body_text("No matching pieces found.", theme::dim()))
     } else {
         col()
             .key("switcher-results")
@@ -233,8 +239,7 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                     let is_current = open_canon.as_ref() == Some(&entry.path);
                     let path = entry.path.clone();
                     let display_sub = {
-                        let comps: Vec<_> =
-                            entry.path.components().rev().take(2).collect();
+                        let comps: Vec<_> = entry.path.components().rev().take(2).collect();
                         comps
                             .into_iter()
                             .rev()
@@ -245,13 +250,13 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                     row()
                         .w_full()
                         .h(ROW_H - 4.0)
-                        .px(9.0)
+                        .px(10.0)
                         .gap(8.0)
-                        .radius(5.0)
+                        .radius(6.0)
                         .items_center()
                         .justify_between()
                         .fill(if selected {
-                            theme::accent_fill()
+                            theme::focus_card()
                         } else {
                             theme::bg()
                         })
@@ -264,7 +269,9 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                             },
                         )
                         .hover(theme::hover())
-                        .cursor(Cursor::Pointer)
+                        .press(theme::press())
+                        .cursor(Cursor::Default)
+                        .help(format!("Open {}", entry.name))
                         .on_press(move |state: &mut DeskState| {
                             state.library.close_picker();
                             state.open_piece_path(&path);
@@ -273,46 +280,44 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                             col()
                                 .min_w(0.0)
                                 .grow(1.0)
-                                .gap(1.0)
+                                .gap(2.0)
                                 .child(
-                                    ui_text(&entry.name, 11.0, 640.0, theme::text()).truncate(),
+                                    body_bold(&entry.name, theme::text())
+                                        .truncate()
+                                        .help_when_truncated(&entry.name),
                                 )
                                 .child(
-                                    mono(display_sub, 8.5, 450.0, theme::faint()).truncate(),
+                                    meta_text(&display_sub, theme::faint())
+                                        .truncate()
+                                        .help_when_truncated(&display_sub),
                                 ),
                         )
                         .child(
                             row()
                                 .items_center()
-                                .gap(5.0)
-                                .children(is_current.then(|| {
-                                    mono("Current", 8.0, 650.0, theme::accent())
-                                }))
+                                .gap(6.0)
+                                .children(is_current.then(|| meta_bold("Current", theme::accent())))
                                 .children((entry.open_requests > 0).then(|| {
-                                    badge(
-                                        &format!("{} req", entry.open_requests),
-                                        theme::warn_fill(),
-                                        theme::warn(),
-                                        7.5,
+                                    tag(
+                                        format!("{} open", entry.open_requests),
+                                        theme::cta_fill(),
+                                        theme::cta(),
                                     )
                                 }))
-                                .child(badge(&entry.category, theme::surface(), theme::dim(), 8.0)),
+                                .child(tag(&entry.category, theme::surface(), theme::dim())),
                         )
                 },
             )
     };
 
-    let search_input = text_input(&picker.query, TextStyle::new(13.0, 500.0))
+    let search_input = text_input(&picker.query, theme::type_body())
         .key("switcher-query")
         .label("Search pieces")
         .autofocus()
         .single_line()
         .w_full()
         .min_w(0.0)
-        .placeholder(
-            "Search pieces by name or category… (Enter to open, Esc to close)",
-            theme::faint(),
-        )
+        .placeholder("Search pieces by name or category…", theme::faint())
         .color(theme::text())
         .on_edit(|st: &mut DeskState| &mut st.library.picker.as_mut().unwrap().query)
         .on_input_change(|st: &mut DeskState, _| {
@@ -344,46 +349,48 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                 col()
                     .key("switcher-modal")
                     .modal(true, |st: &mut DeskState| st.library.close_picker())
-                    .w(560.0)
-                    .max_h(410.0)
-                    .padding(12.0)
-                    .gap(8.0)
+                    .w(580.0)
+                    .max_h(430.0)
+                    .padding(14.0)
+                    .gap(10.0)
                     .radius(10.0)
                     .fill(theme::panel())
                     .border(1.0, theme::accent())
+                    .clip_rounded(10.0)
                     .child(
                         row()
                             .w_full()
                             .justify_between()
                             .items_center()
-                            .child(ui_text("Switch Piece", 14.0, 680.0, theme::text()))
-                            .child(mono(
+                            .child(heading_text("Switch piece"))
+                            .child(meta_text(
                                 format!("{} pieces · Ctrl+K", s.library.entries.len()),
-                                9.0,
-                                600.0,
-                                theme::faint(),
+                                theme::dim(),
                             )),
                     )
                     .child(
                         el().w_full()
-                            .px(8.0)
-                            .py(6.0)
+                            .px(10.0)
+                            .py(7.0)
                             .radius(6.0)
                             .fill(theme::well())
                             .border(1.0, theme::line_strong())
+                            .focus_visible_within_ring(2.0, 1.0, theme::accent())
+                            .cursor(Cursor::Text)
                             .child(search_input),
                     )
                     .child(
                         el().key("switcher-scroll")
-                            .scroll(ScrollSpec { stick_bottom: false })
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
                             .w_full()
-                            .h(250.0)
+                            .h(256.0)
+                            .clip_rounded(4.0)
                             .child(results),
                     )
-                    .child(mono(
-                        "↑ ↓ Select   ·   Enter Open   ·   Esc Close",
-                        8.5,
-                        500.0,
+                    .child(meta_text(
+                        "↑ ↓ Select · Enter Open · Esc Close",
                         theme::faint(),
                     )),
             ),

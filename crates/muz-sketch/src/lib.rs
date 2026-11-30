@@ -965,6 +965,128 @@ impl SketchRoll {
         }
     }
 
+    /// Compute the MIDI pitch range `[lo, hi]` across loaded notes and incoming sustains.
+    pub fn pitch_range_midi(&self) -> Option<(i16, i16)> {
+        let mut lo = i16::MAX;
+        let mut hi = i16::MIN;
+        for note in &self.notes {
+            if let Ok(midi) = self.resolve_note_midi(note) {
+                let m = midi.round().clamp(0.0, 127.0) as i16;
+                lo = lo.min(m);
+                hi = hi.max(m);
+            }
+        }
+        for sus in &self.incoming_sustains {
+            let m = sus.pitch_midi.round().clamp(0.0, 127.0) as i16;
+            lo = lo.min(m);
+            hi = hi.max(m);
+        }
+        if lo <= hi {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+
+    /// Scale degree label (`"1"`, `"3"`, `"5"`, ...) if `midi` belongs to the active key.
+    pub fn scale_degree_label_for_midi(&self, midi: i16) -> Option<String> {
+        let key = self.spine.key?;
+        let pc = midi.rem_euclid(12) as u8;
+        let root_pc = key.root.semitone();
+        let rel = (pc + 12 - root_pc) % 12;
+        key.mode
+            .intervals_semitones()
+            .iter()
+            .position(|&iv| iv % 12 == rel)
+            .map(|deg| format!("{}", deg + 1))
+    }
+
+    /// Chord tone label (`"root"`, `"3rd"`, `"5th"`, `"7th"`, ...) if `midi` is in the active chord.
+    pub fn chord_tone_label_for_midi(&self, ref_tick: ScoreTick, midi: i16) -> Option<String> {
+        let chord = self.spine.chord_at(&self.part_id, ref_tick)?;
+        let pc = midi.rem_euclid(12) as u8;
+        let root_pc = chord.root.semitone();
+        let rel = (pc + 12 - root_pc) % 12;
+        chord
+            .intervals_semitones
+            .iter()
+            .find(|&&iv| iv % 12 == rel)
+            .map(|&iv| match interval_to_degree_number(iv) {
+                1 => "root".to_owned(),
+                2 => "2nd".to_owned(),
+                3 => "3rd".to_owned(),
+                n => format!("{n}th"),
+            })
+    }
+
+    /// Build a fitted chromatic piano-roll gutter covering every loaded note's actual pitch
+    /// range `± pad_semitones` (at least `min_rows` semitones), highest pitch first.
+    ///
+    /// Scale and chord memberships are annotated on each [`RowDescriptor`] so UI overlays
+    /// can tint and badge rows without ever folding or removing chromatic semitones.
+    pub fn describe_chromatic_rows_fitted(
+        &self,
+        ref_tick: ScoreTick,
+        pad_semitones: i16,
+        min_rows: usize,
+    ) -> Vec<RowDescriptor> {
+        let chord = self.spine.chord_at(&self.part_id, ref_tick);
+        let chord_pcs: Vec<u8> = chord.map(ChordSpec::pitch_classes).unwrap_or_default();
+        let chord_root = chord.map(|c| c.root.semitone());
+        let scale_pcs: Vec<u8> = self
+            .spine
+            .key
+            .map(|k| {
+                k.mode
+                    .intervals_semitones()
+                    .iter()
+                    .map(|iv| (k.root.semitone() + iv) % 12)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let pad = pad_semitones.max(0);
+        let min_span = min_rows.max(1) as i16;
+        let (mut lo, mut hi) = if let Some((n_lo, n_hi)) = self.pitch_range_midi() {
+            ((n_lo - pad).clamp(0, 127), (n_hi + pad).clamp(0, 127))
+        } else {
+            (60, 75) // C4..D#5 default when empty
+        };
+
+        let cur_count = hi - lo + 1;
+        if cur_count < min_span {
+            let deficit = min_span - cur_count;
+            let add_lo = deficit / 2;
+            let add_hi = deficit - add_lo;
+            lo = (lo - add_lo).clamp(0, 127);
+            hi = (hi + add_hi).clamp(0, 127);
+            let after = hi - lo + 1;
+            if after < min_span {
+                if lo == 0 {
+                    hi = (min_span - 1).min(127);
+                } else if hi == 127 {
+                    lo = (127 - (min_span - 1)).max(0);
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity((hi - lo + 1).max(1) as usize);
+        for midi in (lo..=hi).rev() {
+            let pc = midi.rem_euclid(12) as u8;
+            let is_black = matches!(pc, 1 | 3 | 6 | 8 | 10);
+            rows.push(RowDescriptor {
+                row_index: midi,
+                label: format_midi_name(midi as f64),
+                midi_hint: midi as f64,
+                is_root: chord_root == Some(pc),
+                is_chord_tone: chord_pcs.contains(&pc),
+                is_scale_tone: scale_pcs.contains(&pc),
+                is_black_key: is_black,
+            });
+        }
+        rows
+    }
+
     /// Build labeled gutter rows (highest pitch/degree first) for UI rendering.
     pub fn describe_rows(&self, ref_tick: ScoreTick, row_count: usize) -> Vec<RowDescriptor> {
         let chord = self.spine.chord_at(&self.part_id, ref_tick);
@@ -985,7 +1107,13 @@ impl SketchRoll {
         let mut rows = Vec::with_capacity(row_count);
         match self.space {
             SketchCoordinateSpace::Chromatic => {
-                let hi = 76i16; // E5 down
+                let hi = if let Some((n_lo, n_hi)) = self.pitch_range_midi() {
+                    let mid = (n_lo + n_hi) / 2;
+                    let target_hi = (mid + row_count as i16 / 2).max(n_hi + 3);
+                    target_hi.clamp((row_count as i16 - 1).max(0), 127)
+                } else {
+                    76i16 // E5 down
+                };
                 for i in 0..row_count {
                     let midi = (hi - i as i16).clamp(0, 127);
                     let pc = (midi.rem_euclid(12)) as u8;
@@ -1455,5 +1583,51 @@ mod tests {
         let preview = roll.preview_mz_override();
         assert!(preview.contains("override chorus#1 / gtr_rhythm [bars 1..3]"));
         assert!(preview.contains("^1:q"));
+    }
+
+    #[test]
+    fn chromatic_rows_fit_low_bass_part_without_collapsing() {
+        let spine = sample_spine();
+        let bar = Meter { beats: 4, unit: 4 }.bar_ticks().0;
+        let mut roll = SketchRoll::new(
+            "bass",
+            OccurrencePath(vec!["chorus#1".into()]),
+            TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(bar * 2),
+            },
+            spine,
+            SketchCoordinateSpace::Chromatic,
+        );
+        // E1 (28), G1 (31), B1 (35), E2 (40)
+        for (i, midi) in [28.0, 31.0, 35.0, 40.0].into_iter().enumerate() {
+            roll.add_note_midi(
+                midi,
+                ScoreTick(i as i64 * CANONICAL_PPQ),
+                ScoreTick(CANONICAL_PPQ),
+                0.85,
+                true,
+            )
+            .unwrap();
+        }
+        let rows = roll.describe_chromatic_rows_fitted(ScoreTick(0), 3, 12);
+        // Must cover [25..=43] -> 19 semitones, highest first
+        assert_eq!(rows.first().unwrap().row_index, 43);
+        assert_eq!(rows.last().unwrap().row_index, 25);
+        assert_eq!(rows.len(), 19);
+        // Every note sits on its exact MIDI row (zero collapsing!)
+        for note in &roll.notes {
+            let m = roll.resolve_note_midi(note).unwrap().round() as i16;
+            assert!(
+                rows.iter().any(|r| r.row_index == m),
+                "missing exact chromatic row for MIDI {m}"
+            );
+        }
+        // Chord root (E) is annotated cleanly without removing non-chord rows
+        let e1 = rows.iter().find(|r| r.row_index == 28).unwrap();
+        assert!(e1.is_root && e1.is_chord_tone);
+        assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 28).as_deref(), Some("root"));
+        assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 31).as_deref(), Some("3rd"));
+        assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 35).as_deref(), Some("5th"));
     }
 }

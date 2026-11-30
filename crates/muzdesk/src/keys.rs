@@ -3,14 +3,15 @@
 //! Routing priority:
 //! 1. `Ctrl+K` toggles Piece Switcher modal; `Ctrl+B` toggles Library sidebar.
 //! 2. When a `TextEdit` is focused (`tx.focused().is_some()`), let text editing run (`Esc` blurs).
-//! 3. `Esc` panics live audition (`AllNotesOff`), disarms QWERTY keyboard, closes modals/popovers.
-//! 4. `Space` always toggles Play/Pause (even when QWERTY piano is armed).
-//! 5. When `Keys` / QWERTY noodling (`s.qwerty_armed`) is enabled, physical keys drive `muz_kb`.
-//! 6. Studio drawer shortcuts (`1` Listen-only, `2` Mix, `3` Sketch, `4` Keys, `5` Source, `6` Review),
-//!    transport, loop (`L`), section nav (`[`/`]`, `Home`), zoom (`+`/`-`/`0`), A/B/X (`a`/`b`/`x`),
-//!    and sketch undo/redo/delete.
+//! 3. `Esc` follows the Esc ladder (one step per press): close popup -> disarm Keys ->
+//!    clear selection -> close rail -> close dock / exit Source.
+//! 4. `Space` always toggles Play/Pause (even when QWERTY keyboard is armed).
+//! 5. When QWERTY noodling (`s.qwerty_armed`) is enabled, physical keys drive `muz_kb`.
+//! 6. Studio shortcuts: `1` Listen, `2` Mix, `3` Flow, `4` Sketch, `K` Keys, `5` Source,
+//!    `6` Review, `G` Go to source, `L` Loop, `D` Sketch draw mode, `Backspace` Flow drill up,
+//!    `[`/`]` sections, `Home` bar 1, `+`/`-`/`0` zoom, `a`/`b`/`x` A/B/X, `?` shortcuts.
 
-use crate::state::{AbxSide, DeskState};
+use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode, Rail};
 use muz_kb::handle_code;
 use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
 
@@ -76,15 +77,10 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // 3. Escape panics audition voices, disarms QWERTY keyboard, closes drawers/inspectors
+    // 3. Esc ladder (one step per press)
     if matches!(e.key, Key::Escape) {
         if !repeat {
-            s.panic_audition();
-            s.qwerty_armed = false;
-            s.library.drawer_open = false;
-            s.selected_flow_node = None;
-            s.sync_live_bindings();
-            s.last_status = "All notes off · QWERTY disarmed".into();
+            s.handle_escape_step();
         }
         return true;
     }
@@ -97,7 +93,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // 4. QWERTY live noodling via muz-kb when armed (physical key layout independent)
+    // 4. QWERTY live noodling via muz-kb when armed
     if s.qwerty_armed
         && !e.mods.ctrl
         && !e.mods.cmd
@@ -114,16 +110,15 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 5. Global transport, progressive-disclosure panel toggles, A/B/X, section, zoom, and sketch shortcuts
-    // Ctrl+Z / Ctrl+Shift+Z for sketch undo / redo
+    // 5. Ctrl+Z / Ctrl+Shift+Z for sketch undo / redo
     if matches!(e.key, Key::Command('z' | 'Z')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
             if e.mods.shift {
                 if s.sketch.redo() {
-                    s.last_status = "Sketch redo".into();
+                    s.set_status("Sketch redo");
                 }
             } else if s.sketch.undo() {
-                s.last_status = "Sketch undo".into();
+                s.set_status("Sketch undo");
             }
         }
         return true;
@@ -144,11 +139,31 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.step_bars(1);
             true
         }
-        Key::Delete | Key::Backspace if s.panels.sketch => {
+        Key::Backspace if s.dock == Some(Dock::Flow) && s.flow_mode == FlowMode::Graph => {
+            if !repeat {
+                match &s.flow_drill {
+                    FlowDrill::Device(_) => {
+                        s.flow_drill = FlowDrill::Track(s.selected_track);
+                    }
+                    FlowDrill::Track(ti) => {
+                        if let Some(tr) = s.topology.tracks.get(*ti) {
+                            s.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
+                        } else {
+                            s.flow_drill = FlowDrill::Piece;
+                        }
+                    }
+                    FlowDrill::Bus(_) | FlowDrill::Piece => {
+                        s.flow_drill = FlowDrill::Piece;
+                    }
+                }
+            }
+            true
+        }
+        Key::Delete | Key::Backspace if s.dock == Some(Dock::Sketch) => {
             if !repeat {
                 let removed = s.sketch.delete_selected();
                 if removed > 0 {
-                    s.last_status = format!("Deleted {removed} sketch note(s)");
+                    s.set_status(format!("Deleted {removed} sketch note(s)"));
                 }
             }
             true
@@ -168,11 +183,17 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "3" => {
                 if !repeat {
-                    s.toggle_sketch();
+                    s.toggle_flow();
                 }
                 true
             }
             "4" => {
+                if !repeat {
+                    s.toggle_sketch();
+                }
+                true
+            }
+            "k" | "K" => {
                 if !repeat {
                     s.toggle_keys();
                 }
@@ -190,25 +211,43 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
+            "g" | "G" => {
+                if !repeat {
+                    let id = s.selected_track_name().to_owned();
+                    s.jump_to_source_for_id(&id);
+                }
+                true
+            }
+            "d" | "D" if s.dock == Some(Dock::Sketch) => {
+                if !repeat {
+                    s.sketch_draw_mode = !s.sketch_draw_mode;
+                    s.set_status(if s.sketch_draw_mode {
+                        "Sketch draw mode on"
+                    } else {
+                        "Sketch select mode"
+                    });
+                }
+                true
+            }
             "l" | "L" => {
                 if !repeat {
                     s.toggle_loop();
                 }
                 true
             }
-            "a" | "A" if s.abx.compare_active || s.panels.review => {
+            "a" | "A" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::A);
                 }
                 true
             }
-            "b" | "B" if s.abx.compare_active || s.panels.review => {
+            "b" | "B" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::B);
                 }
                 true
             }
-            "x" | "X" if s.abx.compare_active || s.panels.review => {
+            "x" | "X" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::X);
                 }
@@ -237,6 +276,12 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             "0" => {
                 if !repeat {
                     s.reset_arrangement_zoom();
+                }
+                true
+            }
+            "?" => {
+                if !repeat {
+                    s.show_shortcuts_popup = !s.show_shortcuts_popup;
                 }
                 true
             }

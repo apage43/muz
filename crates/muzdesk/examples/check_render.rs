@@ -2,10 +2,13 @@
 //!
 //! Never opens a desktop window or hardware audio device.
 
-use muzdesk::{DeskLaunchOptions, DeskState, DockMode, render_check_png};
+use muzdesk::{DeskLaunchOptions, DeskState, Dock, FlowMode, render_check_png};
+use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
     let mut out_path = String::from("desk_check_render.png");
+    let mut project_path: Option<String> = None;
+    let mut scene: Option<String> = None;
     let mut width = 1680u32;
     let mut height = 980u32;
     let mut signal_flow = false;
@@ -17,6 +20,12 @@ fn main() -> anyhow::Result<()> {
                 if let Some(p) = args.next() {
                     out_path = p;
                 }
+            }
+            "--project" => {
+                project_path = args.next();
+            }
+            "--scene" => {
+                scene = args.next();
             }
             "--size" => {
                 if let Some(sz) = args.next()
@@ -33,18 +42,25 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut state = DeskState::demo_session(true);
+    let mut state = match project_path.as_deref() {
+        Some(p) => DeskState::load_project_dir(Path::new(p), true),
+        None => DeskState::demo_session(true),
+    };
     if signal_flow {
-        state.panels.mix = true;
-        state.dock_mode = DockMode::SignalFlow;
+        state.dock = Some(Dock::Flow);
+        state.flow_mode = FlowMode::Graph;
     }
-    let opts = DeskLaunchOptions::check_render(&out_path, width, height);
+    let mut opts = DeskLaunchOptions::check_render(&out_path, width, height);
+    if let Some(sc) = scene {
+        opts = opts.with_scene(sc);
+    }
     let report = render_check_png(&state, &opts)?;
     println!(
-        "rendered {} ({}x{}, backend={:?}, instances={})",
+        "rendered {} ({}x{}, scene={}, backend={:?}, instances={})",
         report.out_path.display(),
         report.width,
         report.height,
+        report.scene,
         report.backend,
         report.instance_count
     );

@@ -1,83 +1,108 @@
-//! Explicit Right Drawers for `mz desk`:
-//! - `collab_rail` (`Review` drawer): timestamped/section-anchored `.muzdesk/notes`,
-//!   A/B/X level-matched `BouncePlayer` requests + one-click `Pick` answers, and
-//!   staged `.muzdesk/changes` (`Apply (CAS)`, `Rebase`, `Revert`).
-//! - `source_drawer` (`Source` drawer): multi-file `.mz` Source Viewer with syntax
-//!   highlighting across `ws.sources` + live CST override diff preview.
+//! Truthful `Review` right rail (`Rail::Review`) and `Source changes` panel.
+//!
+//! Fixes all review trust defects:
+//! - Lists ALL requests (oldest first) and ALL notes (newest first, scrollable) — zero hidden items!
+//! - Explicit editable scope chip on new notes (`Bars 17–24 · gtr_open_l ×`), NEVER hidden Sketch window!
+//! - Honest A/B/X: missing candidate audio disables Compare with clear reason (NEVER substitutes!),
+//!   "Level matched" only appears when LUFS is actually measured, and answering is a clear
+//!   "Choose A/B" -> optional comment -> "Send answer" flow.
+//! - Plain musician wording everywhere (`Apply to source`, `Update to current source`, `Discard`,
+//!   `Source changes`, `Value edit`, `Passage rewrite`, `Pinned`).
 
-use crate::state::{AbxSide, DeskState, RailTab, SourceTab};
+use crate::source_view::mz_line_color;
+use crate::state::{AbxSide, DeskState, ReviewTab};
 use crate::theme;
-use crate::view::{badge, mono, ui_text};
-use rune::{Cursor, El, GrowthSpec, ScrollSpec, TextStyle, auto_grow, col, el, row, text, text_input};
+use crate::widgets::{
+    body_bold, body_text, button_disabled, button_ok, close_button, compact_button, compact_toggle,
+    control_text, heading_text, link, meta_bold, meta_mono, meta_text, styled_text, tab, tag,
+};
+use rune::{Cursor, El, ScrollSpec, auto_grow, col, el, row, text, text_input};
 
-/// Explicit **NOTES & REVIEW** right drawer (`panels.review`).
+/// Truthful **Review** right rail (`To answer` · `Notes` · `Pending edits`).
 pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let pad = if compact { 8.0 } else { 10.0 };
-    let gap = if compact { 6.0 } else { 8.0 };
+    let gap = 8.0;
     let inner_w = (w - pad * 2.0).max(200.0);
 
-    let tab_btn = |tab: RailTab, lbl: &str| {
-        let active = s.rail_tab == tab;
-        el().key(format!("rail-tab-{lbl}"))
-            .px(6.0)
-            .h(20.0)
-            .radius(4.0)
-            .center()
-            .fill(if active { theme::accent() } else { theme::raised() })
-            .hover(theme::hover())
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut DeskState| st.rail_tab = tab)
-            .child(mono(
-                lbl,
-                if compact { 8.0 } else { 8.5 },
-                650.0,
-                if active { theme::well() } else { theme::dim() },
-            ))
+    let open_reqs = s.open_requests_count();
+    let req_tab_lbl = if open_reqs > 0 {
+        format!("To answer ({open_reqs})")
+    } else {
+        "To answer".into()
+    };
+    let notes_tab_lbl = if !s.notes.is_empty() {
+        format!("Notes ({})", s.notes.len())
+    } else {
+        "Notes".into()
+    };
+    let edits_tab_lbl = if !s.changes.is_empty() {
+        format!("Edits ({})", s.changes.len())
+    } else {
+        "Edits".into()
     };
 
     let rail_header = row()
-        .size(inner_w, 24.0)
+        .size(inner_w, 28.0)
         .items_center()
         .justify_between()
-        .child(mono("NOTES & REVIEW", 9.5, 700.0, theme::faint()))
+        .child(heading_text("Review"))
         .child(
-            row()
-                .gap(3.0)
-                .items_center()
-                .child(tab_btn(RailTab::Overview, "All"))
-                .child(tab_btn(RailTab::Collab, "A/B/X"))
-                .child(tab_btn(RailTab::CstInspector, "Changes"))
-                .child(
-                    el().key("review-close-btn")
-                        .px(5.0)
-                        .h(20.0)
-                        .radius(4.0)
-                        .center()
-                        .fill(theme::raised())
-                        .cursor(Cursor::Pointer)
-                        .hover(theme::hover())
-                        .on_press(|st: &mut DeskState| st.toggle_review())
-                        .child(mono("×", 9.5, 700.0, theme::dim())),
-                ),
+            close_button("review-close-btn", "Close Review")
+                .on_press(|st: &mut DeskState| st.close_rail()),
+        );
+
+    let tabs_row = row()
+        .w(inner_w)
+        .h(30.0)
+        .gap(4.0)
+        .items_center()
+        .border(1.0, theme::line())
+        .radius(6.0)
+        .fill(theme::bg())
+        .px(4.0)
+        .child(
+            tab(
+                "rail-tab-answer",
+                req_tab_lbl,
+                s.review_tab == ReviewTab::ToAnswer,
+                open_reqs > 0,
+                "Listening requests waiting for your answer",
+            )
+            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::ToAnswer),
+        )
+        .child(
+            tab(
+                "rail-tab-notes",
+                notes_tab_lbl,
+                s.review_tab == ReviewTab::Notes,
+                false,
+                "Timestamped and scoped listening notes",
+            )
+            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::Notes),
+        )
+        .child(
+            tab(
+                "rail-tab-edits",
+                edits_tab_lbl,
+                s.review_tab == ReviewTab::PendingEdits,
+                false,
+                "Pending mix and sketch edits to compare or apply to source",
+            )
+            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::PendingEdits),
         );
 
     let mut body_col = col().w(inner_w).gap(gap);
-    match s.rail_tab {
-        RailTab::Overview | RailTab::Source => {
-            body_col = body_col
-                .child(requests_card(s, inner_w, compact))
-                .child(notes_card(s, inner_w, compact))
-                .child(changes_card(s, inner_w, compact));
+    match s.review_tab {
+        ReviewTab::ToAnswer => {
+            body_col = body_col.child(requests_section(s, inner_w, compact));
         }
-        RailTab::Collab => {
-            body_col = body_col
-                .child(requests_card(s, inner_w, compact))
-                .child(notes_card(s, inner_w, compact));
+        ReviewTab::Notes => {
+            body_col = body_col.child(notes_section(s, inner_w, compact));
         }
-        RailTab::CstInspector => {
+        ReviewTab::PendingEdits => {
             body_col = body_col
-                .child(changes_card(s, inner_w, compact))
-                .child(cst_preview_card(s, inner_w, compact));
+                .child(changes_section(s, inner_w, compact))
+                .child(source_preview_card(s, inner_w));
         }
     }
 
@@ -89,187 +114,520 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
+        .clip_rounded(8.0)
         .child(rail_header)
+        .child(tabs_row)
         .child(
             el().key("collab-scroll")
                 .w(inner_w)
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .clip_rounded(4.0)
                 .child(body_col),
         )
 }
 
-/// Dedicated **SOURCE & CST** right drawer (`panels.source`).
-pub fn source_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
-    let pad = if compact { 8.0 } else { 10.0 };
-    let gap = if compact { 6.0 } else { 8.0 };
-    let inner_w = (w - pad * 2.0).max(240.0);
-    let body_h = (h - pad * 2.0 - 24.0 - gap).max(200.0);
+/// Source changes sub-view rendered inside `Stage::Source` when `SourceTab::Changes` is selected.
+pub fn source_changes_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
+    let content = col()
+        .w(w)
+        .gap(10.0)
+        .child(changes_section(s, w, compact))
+        .child(source_preview_card(s, w));
 
-    let sub_btn = |tab: SourceTab, lbl: &str| {
-        let active = s.source_tab == tab;
-        el().key(format!("src-mode-{lbl}"))
-            .px(7.0)
-            .h(20.0)
-            .radius(4.0)
-            .center()
-            .fill(if active { theme::accent() } else { theme::raised() })
-            .hover(theme::hover())
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut DeskState| st.source_tab = tab)
-            .child(mono(
-                lbl,
-                if compact { 8.0 } else { 8.5 },
-                650.0,
-                if active { theme::well() } else { theme::dim() },
-            ))
-    };
-
-    let header = row()
-        .size(inner_w, 24.0)
-        .items_center()
-        .justify_between()
-        .child(mono("SOURCE & CST", 9.5, 700.0, theme::faint()))
-        .child(
-            row()
-                .gap(4.0)
-                .items_center()
-                .child(sub_btn(SourceTab::Source, ".mz Files"))
-                .child(sub_btn(SourceTab::CstDiff, "CST Diff"))
-                .child(
-                    el().key("source-close-btn")
-                        .px(5.0)
-                        .h(20.0)
-                        .radius(4.0)
-                        .center()
-                        .fill(theme::raised())
-                        .cursor(Cursor::Pointer)
-                        .hover(theme::hover())
-                        .on_press(|st: &mut DeskState| st.toggle_source())
-                        .child(mono("×", 9.5, 700.0, theme::dim())),
-                ),
-        );
-
-    let content = match s.source_tab {
-        SourceTab::Source => source_viewer_card(s, inner_w, body_h, compact),
-        SourceTab::CstDiff => col()
-            .w(inner_w)
-            .h(body_h)
-            .gap(gap)
-            .child(cst_preview_card(s, inner_w, compact))
-            .child(changes_card(s, inner_w, compact)),
-    };
-
-    col()
-        .key("source-drawer")
+    el().key("src-changes-scroll")
         .size(w, h)
-        .padding(pad)
-        .gap(gap)
-        .radius(8.0)
-        .fill(theme::panel())
-        .border(1.0, theme::line())
-        .child(header)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .clip_rounded(4.0)
         .child(content)
 }
 
-fn notes_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
-    let sec_lbl = s
-        .active_section()
-        .map(|sec| sec.id.as_str())
-        .unwrap_or("section");
-    let anchor_lbl = format!("{sec_lbl} · {}", s.selected_track_name());
+// ============================================================================
+// 1. All Listening Requests & Honest A/B/X Comparison
+// ============================================================================
 
-    let note_field = text_input(
-        &s.note_draft,
-        TextStyle::new(if compact { 10.0 } else { 10.5 }, 450.0),
-    )
-    .key("note-draft")
-    .label("Add listening note")
-    .placeholder("Write note anchored to section & track…", theme::faint())
-    .color(theme::text())
-    .w_full()
-    .min_w(0.0)
-    .on_edit(|st: &mut DeskState| &mut st.note_draft)
-    .on_submit(|st: &mut DeskState, _| st.save_note());
+fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
+    let mut container = col().key("requests-section").w(inner_w).gap(8.0);
 
-    let composer = row()
-        .w_full()
-        .gap(5.0)
-        .items_center()
-        .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .px(6.0)
-                .py(4.0)
-                .radius(4.0)
+    // Active A/B/X comparator banner when clips are loaded
+    if s.abx.clips_loaded || s.abx.rendering {
+        let abx_btn = |side: AbxSide| {
+            let active = s.abx.active == side;
+            compact_toggle(
+                format!("abx-{}", side.label()),
+                side.label(),
+                active,
+                format!("Switch comparison playback to {}", side.label()),
+            )
+            .w(34.0)
+            .h(28.0)
+            .help_keys([side.label()])
+            .on_press(move |st: &mut DeskState| st.switch_abx(side))
+        };
+
+        let lufs_chip = if s.abx.is_level_matched() {
+            Some(tag("Level matched", theme::ok_fill(), theme::ok()))
+        } else {
+            None
+        };
+
+        container = container.child(
+            col()
+                .key("abx-active-bar")
+                .w(inner_w)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(6.0)
                 .fill(theme::well())
-                .border(1.0, theme::line())
-                .child(auto_grow(note_field, 1, 3)),
-        )
-        .child(
-            el().key("save-note-btn")
-                .px(8.0)
-                .h(24.0)
-                .radius(4.0)
-                .center()
-                .fill(theme::accent_fill())
-                .border(1.0, theme::accent())
-                .hover(theme::hover())
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut DeskState| st.save_note())
-                .child(mono("Save", 8.5, 650.0, theme::text())),
+                .border(
+                    1.0,
+                    if s.abx.compare_active {
+                        theme::ok()
+                    } else {
+                        theme::line_strong()
+                    },
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(meta_bold(
+                            if s.abx.rendering {
+                                "Rendering A/B/X in background…".into()
+                            } else if s.abx.compare_active {
+                                format!("Listening to {}, a render", s.abx.active.label())
+                            } else {
+                                "A/B/X ready (live engine active)".into()
+                            },
+                            if s.abx.compare_active {
+                                theme::ok()
+                            } else {
+                                theme::dim()
+                            },
+                        ))
+                        .children(lufs_chip),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(4.0)
+                                .child(abx_btn(AbxSide::A))
+                                .child(abx_btn(AbxSide::B))
+                                .child(abx_btn(AbxSide::X))
+                                .child(
+                                    compact_toggle(
+                                        "abx-reveal",
+                                        if s.abx.revealed {
+                                            s.abx.status_text()
+                                        } else {
+                                            "Reveal X".into()
+                                        },
+                                        s.abx.revealed,
+                                        "Reveal whether blind X is A or B",
+                                    )
+                                    .h(28.0)
+                                    .on_press(|st: &mut DeskState| st.toggle_abx_reveal()),
+                                ),
+                        )
+                        .child(if s.abx.compare_active {
+                            compact_button(
+                                "abx-back-live",
+                                "Back to live",
+                                "Stop rendered comparison and return to live synthesis",
+                            )
+                            .h(28.0)
+                            .on_press(|st: &mut DeskState| st.stop_abx_compare())
+                        } else {
+                            compact_button(
+                                "abx-resume",
+                                "Play render",
+                                "Switch back to rendered A/B/X comparison",
+                            )
+                            .h(28.0)
+                            .on_press(|st: &mut DeskState| st.toggle_abx_compare())
+                        }),
+                ),
         );
+    }
 
-    let mut c = col()
-        .key("notes-card")
+    if s.requests.is_empty() {
+        return container.child(
+            col()
+                .w(inner_w)
+                .padding(12.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(theme::bg())
+                .border(1.0, theme::line())
+                .child(body_bold("No listening requests", theme::text()))
+                .child(body_text(
+                    "When a collaborator or agent asks you to compare two options, requests appear here.",
+                    theme::dim(),
+                )),
+        );
+    }
+
+    // List ALL requests (oldest first — zero hidden requests!)
+    for (ri, req) in s.requests.iter().enumerate() {
+        let answer = s.answer_for_request(&req.ulid);
+        let is_answered = answer.is_some();
+        let is_expanded = s.expanded_request_idx == ri && !is_answered;
+
+        let status_tag = if let Some(ans) = answer {
+            tag(
+                format!(
+                    "Answered: {}",
+                    ans.chosen_candidate_id.as_deref().unwrap_or("Done")
+                ),
+                theme::ok_fill(),
+                theme::ok(),
+            )
+        } else {
+            tag("Needs answer", theme::cta_fill(), theme::cta())
+        };
+
+        let mut card = col()
+            .key(format!("req-card-{ri}"))
+            .w(inner_w)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(if is_expanded {
+                theme::focus_card()
+            } else {
+                theme::bg()
+            })
+            .border(
+                1.0,
+                if !is_answered {
+                    theme::cta()
+                } else {
+                    theme::line()
+                },
+            )
+            .child(
+                row()
+                    .key(format!("req-hdr-{ri}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .hover(theme::hover_subtle())
+                    .cursor(Cursor::Default)
+                    .help("Expand or focus this listening request")
+                    .on_press(move |st: &mut DeskState| st.expanded_request_idx = ri)
+                    .child(meta_mono(format!("Request #{}", ri + 1), theme::dim()))
+                    .child(status_tag),
+            )
+            .child(
+                text(req.prompt.clone())
+                    .font(theme::type_body_bold())
+                    .color(theme::text())
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+
+        if is_answered {
+            if let Some(comment) = answer.and_then(|a| a.comment.as_deref()) {
+                card = card.child(
+                    text(comment.to_owned())
+                        .font(theme::type_meta())
+                        .color(theme::dim())
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            container = container.child(card);
+            continue;
+        }
+
+        // Unanswered request: show honest audio comparison button + candidate choices + send step
+        let audio_check = s.request_audio_status(ri);
+        let compare_row = match audio_check {
+            Ok(_) => row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    compact_button(
+                        format!("req-compare-{ri}"),
+                        "Compare A/B/X",
+                        "Load candidate audio files for level-matched blind A/B/X comparison",
+                    )
+                    .on_press(move |st: &mut DeskState| st.load_abx_for_request(ri)),
+                )
+                .child(meta_text("Keys A / B / X", theme::faint())),
+            Err(why) => row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(button_disabled(
+                    format!("req-compare-dis-{ri}"),
+                    "Compare A/B/X",
+                    &why,
+                ))
+                .child(
+                    meta_text(&why, theme::faint())
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(&why),
+                ),
+        };
+        card = card.child(compare_row);
+
+        let pending_choice = s
+            .pending_request_choice
+            .as_ref()
+            .filter(|(idx, _)| *idx == ri)
+            .map(|(_, cid)| cid.as_str());
+
+        let mut cands_col = col().w_full().gap(6.0);
+        for cand in &req.candidates {
+            let chosen = pending_choice == Some(cand.id.as_str());
+            let cid = cand.id.clone();
+            cands_col = cands_col.child(
+                row()
+                    .key(format!("req-{ri}-cand-{}", cand.id))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .justify_between()
+                    .radius(5.0)
+                    .fill(if chosen {
+                        theme::accent_fill()
+                    } else {
+                        theme::surface()
+                    })
+                    .border(
+                        1.0,
+                        if chosen {
+                            theme::accent()
+                        } else {
+                            theme::line()
+                        },
+                    )
+                    .child(
+                        col()
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(
+                                control_text(&cand.label, theme::text())
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help_when_truncated(&cand.label),
+                            )
+                            .children(cand.recommended.then(|| {
+                                meta_bold("Recommended", theme::warn())
+                            })),
+                    )
+                    .child(
+                        compact_toggle(
+                            format!("req-{ri}-choose-{}", cand.id),
+                            if chosen {
+                                format!("Chosen {}", cand.id)
+                            } else {
+                                format!("Choose {}", cand.id)
+                            },
+                            chosen,
+                            format!("Select candidate {} (press Send answer to confirm)", cand.id),
+                        )
+                        .hover_alone()
+                        .on_press(move |st: &mut DeskState| {
+                            st.select_request_candidate(ri, &cid)
+                        }),
+                    ),
+            );
+        }
+        card = card.child(cands_col);
+
+        if is_expanded || pending_choice.is_some() {
+            let comment_field = text_input(&s.answer_comment, theme::type_body())
+                .key(format!("answer-comment-{ri}"))
+                .label("Optional comment")
+                .single_line()
+                .placeholder("Add a note with your answer…", theme::faint())
+                .color(theme::text())
+                .w_full()
+                .min_w(0.0)
+                .on_edit(|st: &mut DeskState| &mut st.answer_comment);
+
+            let send_btn = if let Some(cid) = pending_choice {
+                let lbl = if s.confirm_unauditioned_req == Some(ri) {
+                    format!("Confirm send ({cid})")
+                } else {
+                    format!("Send answer ({cid})")
+                };
+                button_ok(
+                    format!("req-send-{ri}"),
+                    lbl,
+                    "Submit your selected answer to this listening request",
+                )
+                .on_press(move |st: &mut DeskState| st.send_pending_request_answer(ri))
+            } else {
+                button_disabled(
+                    format!("req-send-dis-{ri}"),
+                    "Send answer",
+                    "Choose a candidate above before sending your answer",
+                )
+            };
+
+            card = card
+                .child(
+                    el().w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(5.0)
+                        .fill(theme::well())
+                        .border(1.0, theme::line_strong())
+                        .focus_visible_within_ring(2.0, 1.0, theme::accent())
+                        .cursor(Cursor::Text)
+                        .child(comment_field),
+                )
+                .child(row().w_full().justify_end().child(send_btn));
+        }
+
+        container = container.child(card);
+    }
+
+    container
+}
+
+// ============================================================================
+// 2. All Listening Notes + Explicit Editable Scope Chip
+// ============================================================================
+
+fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
+    let scope_chip = if let Some(lbl) = s.note_scope_label() {
+        row()
+            .key("note-scope-chip")
+            .px(8.0)
+            .h(24.0)
+            .gap(6.0)
+            .items_center()
+            .radius(5.0)
+            .fill(theme::surface())
+            .border(1.0, theme::accent())
+            .child(meta_bold(&lbl, theme::text()).truncate())
+            .child(
+                link(
+                    "note-scope-clear",
+                    "×",
+                    "Remove scope anchor from this note",
+                )
+                .on_press(|st: &mut DeskState| st.clear_note_scope()),
+            )
+    } else {
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(meta_text("Piece-wide note", theme::faint()))
+            .child(
+                link(
+                    "note-scope-attach",
+                    "Attach to selection",
+                    "Anchor this note to the current bar selection and track",
+                )
+                .on_press(|st: &mut DeskState| st.reset_note_scope_to_selection()),
+            )
+    };
+
+    let note_field = text_input(&s.note_draft, theme::type_body())
+        .key("note-draft")
+        .label("Add listening note")
+        .placeholder("Write a note about the mix or arrangement…", theme::faint())
+        .color(theme::text())
+        .w_full()
+        .min_w(0.0)
+        .on_edit(|st: &mut DeskState| &mut st.note_draft)
+        .on_submit(|st: &mut DeskState, _| st.save_note());
+
+    let composer = col()
+        .key("notes-composer")
         .w(inner_w)
-        .padding(if compact { 7.0 } else { 8.0 })
-        .gap(6.0)
+        .padding(10.0)
+        .gap(8.0)
         .radius(6.0)
         .fill(theme::bg())
         .border(1.0, theme::line())
         .child(
             row()
                 .w_full()
-                .items_center()
                 .justify_between()
-                .child(mono(
-                    format!("LISTENING NOTES ({})", s.notes.len()),
-                    8.5,
-                    700.0,
-                    theme::faint(),
-                ))
-                .child(badge(&anchor_lbl, theme::surface(), theme::accent(), 7.5)),
+                .items_center()
+                .gap(6.0)
+                .child(meta_bold("Scope", theme::dim()))
+                .child(scope_chip),
         )
-        .child(composer);
+        .child(
+            el().w_full()
+                .px(8.0)
+                .py(6.0)
+                .radius(5.0)
+                .fill(theme::well())
+                .border(1.0, theme::line_strong())
+                .focus_visible_within_ring(2.0, 1.0, theme::accent())
+                .cursor(Cursor::Text)
+                .child(auto_grow(note_field, 2, 4)),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(meta_text("Enter saves note", theme::faint()))
+                .child(
+                    button_ok("save-note-btn", "Save note", "Save note anchored to the scope chip above")
+                        .on_press(|st: &mut DeskState| st.save_note()),
+                ),
+        );
+
+    let mut list = col().key("notes-list").w(inner_w).gap(8.0).child(composer);
 
     if s.notes.is_empty() {
-        c = c.child(mono(
-            "No listening notes yet. Add a note anchored to the current section.",
-            8.5,
-            450.0,
-            theme::faint(),
-        ));
+        list = list.child(body_text("No listening notes yet.", theme::faint()));
     }
 
-    for (ni, n) in s.notes.iter().take(6).enumerate() {
+    // Render ALL notes (newest first — NO `.take(6)` cap!)
+    for (ni, n) in s.notes.iter().enumerate() {
         let note_sec = n.section.clone();
         let note_span = n.span;
-        let meta = match (&n.section, &n.part_id) {
-            (Some(sec), Some(part)) => format!("{sec} · {part} · rev {}", n.base_revision),
-            (Some(sec), None) => format!("{sec} · rev {}", n.base_revision),
-            (None, Some(part)) => format!("{part} · rev {}", n.base_revision),
-            (None, None) => format!("rev {}", n.base_revision),
-        };
-        c = c.child(
+        let span_str = note_span.map(|sp| format!("Bars {}", s.format_span_bars(sp)));
+        let sec_str = note_sec.as_deref().map(|id| s.humanized_section_name(id));
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(sp) = span_str {
+            parts.push(sp);
+        } else if let Some(sec) = sec_str {
+            parts.push(sec);
+        }
+        if let Some(p) = &n.part_id {
+            parts.push(p.clone());
+        }
+        parts.push(format!("Revision {}", n.base_revision));
+        let meta = parts.join(" · ");
+
+        list = list.child(
             col()
                 .key(format!("note-item-{ni}"))
-                .w_full()
-                .px(7.0)
-                .py(5.0)
-                .gap(3.0)
-                .radius(5.0)
+                .w(inner_w)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(6.0)
                 .fill(theme::surface())
                 .border(1.0, theme::line())
                 .child(
@@ -277,37 +635,40 @@ fn notes_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
                         .w_full()
                         .justify_between()
                         .items_center()
-                        .child(mono(meta, 7.5, 600.0, theme::accent()).truncate())
+                        .gap(6.0)
+                        .child(
+                            meta_bold(&meta, theme::accent())
+                                .min_w(0.0)
+                                .truncate()
+                                .help_when_truncated(&meta),
+                        )
                         .children((note_span.is_some() || note_sec.is_some()).then(|| {
-                            el().key(format!("note-jump-{ni}"))
-                                .px(5.0)
-                                .py(1.5)
-                                .radius(3.0)
-                                .fill(theme::raised())
-                                .cursor(Cursor::Pointer)
-                                .hover(theme::hover())
-                                .on_press(move |st: &mut DeskState| {
-                                    if let Some(span) = note_span {
-                                        st.looping = true;
-                                        st.set_loop_span(Some(span));
-                                        st.seek_to_tick(span.start);
-                                    } else if let Some(sec_id) = &note_sec
-                                        && let Some(si) = st
-                                            .topology
-                                            .spine
-                                            .sections
-                                            .iter()
-                                            .position(|sec| &sec.id == sec_id)
-                                    {
-                                        st.loop_section(si);
-                                    }
-                                })
-                                .child(mono("Loop scope", 7.5, 600.0, theme::dim()))
+                            link(
+                                format!("note-jump-{ni}"),
+                                "Play scope",
+                                "Seek and loop the bar range referenced by this note",
+                            )
+                            .on_press(move |st: &mut DeskState| {
+                                if let Some(span) = note_span {
+                                    st.looping = true;
+                                    st.set_loop_span(Some(span));
+                                    st.seek_to_tick(span.start);
+                                } else if let Some(sec_id) = &note_sec
+                                    && let Some(si) = st
+                                        .topology
+                                        .spine
+                                        .sections
+                                        .iter()
+                                        .position(|sec| &sec.id == sec_id)
+                                {
+                                    st.loop_section(si);
+                                }
+                            })
                         })),
                 )
                 .child(
                     text(n.body.clone())
-                        .font(TextStyle::new(if compact { 9.5 } else { 10.0 }, 450.0))
+                        .font(theme::type_body())
                         .color(theme::text())
                         .wrap()
                         .w_full()
@@ -315,287 +676,20 @@ fn notes_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
                 ),
         );
     }
-    c
+
+    list
 }
 
-fn requests_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
-    let abx_btn = |side: AbxSide| {
-        let active = s.abx.active == side;
-        el().key(format!("abx-{}", side.label()))
-            .size(24.0, 22.0)
-            .radius(4.0)
-            .center()
-            .fill(if active { theme::accent() } else { theme::raised() })
-            .hover(theme::hover())
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut DeskState| st.switch_abx(side))
-            .child(mono(
-                side.label(),
-                9.0,
-                700.0,
-                if active { theme::well() } else { theme::dim() },
-            ))
-    };
+// ============================================================================
+// 3. Pending Edits & Plain-Language Source Changes Preview
+// ============================================================================
 
-    let reveal_btn = el()
-        .key("abx-reveal")
-        .px(7.0)
-        .h(22.0)
-        .radius(4.0)
-        .center()
-        .fill(if s.abx.revealed {
-            theme::warn_fill()
-        } else {
-            theme::raised()
-        })
-        .border(
-            1.0,
-            if s.abx.revealed {
-                theme::warn()
-            } else {
-                theme::line()
-            },
-        )
-        .hover(theme::hover())
-        .cursor(Cursor::Pointer)
-        .on_press(|st: &mut DeskState| st.toggle_abx_reveal())
-        .child(mono(
-            if s.abx.revealed {
-                s.abx.status_text()
-            } else {
-                "Reveal".into()
-            },
-            8.5,
-            620.0,
-            if s.abx.revealed {
-                theme::warn()
-            } else {
-                theme::dim()
-            },
-        ));
-
-    let abx_bar = row()
-        .w_full()
-        .px(6.0)
-        .py(4.0)
-        .gap(5.0)
-        .radius(5.0)
-        .items_center()
-        .justify_between()
-        .fill(theme::well())
-        .border(
-            1.0,
-            if s.abx.compare_active {
-                theme::ok()
-            } else {
-                theme::line()
-            },
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(4.0)
-                .child(abx_btn(AbxSide::A))
-                .child(abx_btn(AbxSide::B))
-                .child(abx_btn(AbxSide::X))
-                .child(reveal_btn),
-        )
-        .child(
-            el().key("abx-compare-btn")
-                .px(7.0)
-                .h(22.0)
-                .radius(4.0)
-                .center()
-                .fill(if s.abx.compare_active {
-                    theme::ok_fill()
-                } else {
-                    theme::raised()
-                })
-                .border(
-                    1.0,
-                    if s.abx.compare_active {
-                        theme::ok()
-                    } else {
-                        theme::line()
-                    },
-                )
-                .hover(theme::hover())
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut DeskState| st.toggle_abx_compare())
-                .child(mono(
-                    if s.abx.compare_active { "Live A/B ON" } else { "Compare A/B" },
-                    8.0,
-                    650.0,
-                    if s.abx.compare_active {
-                        theme::ok()
-                    } else {
-                        theme::dim()
-                    },
-                )),
-        );
-
-    let open_count = s.open_requests_count();
-    let mut c = col()
-        .key("requests-card")
-        .w(inner_w)
-        .padding(if compact { 7.0 } else { 8.0 })
-        .gap(6.0)
-        .radius(6.0)
-        .fill(theme::bg())
-        .border(1.0, theme::line())
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(mono("A/B/X & LISTENING REQUESTS", 8.5, 700.0, theme::faint()))
-                .child(badge(
-                    &format!("{open_count} open"),
-                    if open_count > 0 {
-                        theme::warn_fill()
-                    } else {
-                        theme::surface()
-                    },
-                    if open_count > 0 {
-                        theme::warn()
-                    } else {
-                        theme::faint()
-                    },
-                    7.5,
-                )),
-        )
-        .child(abx_bar);
-
-    if let Some(req) = s.requests.first() {
-        c = c.child(
-            text(req.prompt.clone())
-                .font(TextStyle::new(if compact { 9.5 } else { 10.5 }, 560.0))
-                .color(theme::text())
-                .wrap()
-                .w_full()
-                .min_w(0.0),
-        );
-        let mut cands = row().gap(5.0).w_full();
-        for (ci, cand) in req.candidates.iter().enumerate() {
-            let side = if ci == 0 || cand.id == "A" {
-                AbxSide::A
-            } else {
-                AbxSide::B
-            };
-            let selected = s.abx.active == side;
-            let cand_id = cand.id.clone();
-            cands = cands.child(
-                col()
-                    .key(format!("req-cand-{}", cand.id))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .padding(6.0)
-                    .radius(5.0)
-                    .fill(if selected {
-                        theme::accent_fill()
-                    } else {
-                        theme::surface()
-                    })
-                    .border(1.0, if selected { theme::accent() } else { theme::line() })
-                    .child(
-                        el().cursor(Cursor::Pointer)
-                            .on_press(move |st: &mut DeskState| {
-                                if !st.abx.clips_loaded {
-                                    st.load_abx_for_request(0);
-                                }
-                                st.switch_abx(side);
-                            })
-                            .child(
-                                mono(
-                                    &cand.label,
-                                    if compact { 8.0 } else { 8.5 },
-                                    580.0,
-                                    theme::text(),
-                                )
-                                .truncate(),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                el().key(format!("req-pick-{}", cand.id))
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(3.0)
-                                    .fill(theme::ok_fill())
-                                    .border(1.0, theme::ok())
-                                    .cursor(Cursor::Pointer)
-                                    .hover(theme::hover())
-                                    .on_press(move |st: &mut DeskState| {
-                                        st.submit_request_answer(0, &cand_id)
-                                    })
-                                    .child(mono(
-                                        format!("Pick {}", cand.id),
-                                        7.5,
-                                        650.0,
-                                        theme::ok(),
-                                    )),
-                            )
-                            .children(cand.recommended.then(|| {
-                                mono("rec", 7.5, 600.0, theme::warn())
-                            })),
-                    ),
-            );
-        }
-        c = c.child(cands);
-
-        let comment_field = text_input(&s.answer_comment, TextStyle::new(9.5, 450.0))
-            .key("answer-comment")
-            .label("Request answer comment")
-            .single_line()
-            .placeholder("Optional answer note…", theme::faint())
-            .color(theme::text())
-            .w_full()
-            .min_w(0.0)
-            .on_edit(|st: &mut DeskState| &mut st.answer_comment);
-
-        c = c.child(
-            el().w_full()
-                .px(6.0)
-                .py(4.0)
-                .radius(4.0)
-                .fill(theme::well())
-                .border(1.0, theme::line())
-                .child(comment_field),
-        );
-    } else {
-        c = c.child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(mono(
-                    format!("A: {} ({:.1} LUFS)", s.abx.label_a, s.abx.lufs_a),
-                    8.5,
-                    500.0,
-                    theme::dim(),
-                ))
-                .child(mono(
-                    format!("B: {} ({:.1} LUFS)", s.abx.label_b, s.abx.lufs_b),
-                    8.5,
-                    500.0,
-                    theme::dim(),
-                )),
-        );
-    }
-    c
-}
-
-fn changes_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
+fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     let mut c = col()
         .key("changes-card")
         .w(inner_w)
-        .padding(if compact { 7.0 } else { 8.0 })
-        .gap(5.0)
+        .padding(10.0)
+        .gap(8.0)
         .radius(6.0)
         .fill(theme::bg())
         .border(1.0, theme::line())
@@ -604,117 +698,92 @@ fn changes_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(mono("STAGED CHANGES", 8.5, 700.0, theme::faint()))
+                .gap(6.0)
+                .child(body_bold(
+                    format!("Pending edits ({})", s.changes.len()),
+                    theme::text(),
+                ))
                 .child(
                     row()
                         .gap(5.0)
                         .items_center()
-                        .child(mono(
-                            format!("{} staged", s.changes.len()),
-                            8.5,
-                            550.0,
-                            theme::ok(),
-                        ))
+                        .children((!s.changes.is_empty()).then(|| {
+                            compact_button(
+                                "changes-compare-btn",
+                                "Compare",
+                                "Render A/B comparison of current source vs pending edits",
+                            )
+                            .on_press(|st: &mut DeskState| st.prepare_live_vs_staged_abx())
+                        }))
                         .child(
-                            el().key("rebase-all-btn")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(theme::raised())
-                                .border(1.0, theme::line())
-                                .cursor(Cursor::Pointer)
-                                .hover(theme::hover())
-                                .on_press(|st: &mut DeskState| st.rebase_all_changes())
-                                .child(mono("Rebase", 8.0, 600.0, theme::dim())),
+                            compact_button(
+                                "rebase-all-btn",
+                                "Update to current source",
+                                "Re-base pending edits onto the latest saved revision",
+                            )
+                            .on_press(|st: &mut DeskState| st.rebase_all_changes()),
                         ),
                 ),
         );
 
     if s.changes.is_empty() {
-        c = c.child(mono(
-            "Adjust a mixer param or click Stage Override in Sketch Roll.",
-            8.5,
-            450.0,
+        c = c.child(body_text(
+            "Adjust a fader, pan, device parameter, or attach a sketch draft to stage an edit.",
             theme::faint(),
         ));
     }
 
-    for (ci, ch) in s.changes.iter().take(6).enumerate() {
+    for (ci, ch) in s.changes.iter().enumerate() {
         let (lbg, lfg, llbl) = theme::lens_colors(ch.lens_grade);
         c = c.child(
-            row()
+            col()
                 .key(format!("chg-{ci}"))
                 .w_full()
-                .px(6.0)
-                .py(5.0)
-                .gap(5.0)
+                .padding(8.0)
+                .gap(6.0)
                 .radius(5.0)
-                .items_center()
-                .justify_between()
                 .fill(theme::surface())
                 .border(1.0, theme::line())
                 .child(
                     row()
+                        .w_full()
                         .items_center()
-                        .gap(5.0)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .child(badge(llbl, lbg, lfg, 7.5))
+                        .justify_between()
+                        .gap(6.0)
+                        .child(tag(llbl, lbg, lfg))
                         .child(
-                            col()
+                            control_text(&ch.record.summary, theme::text())
                                 .min_w(0.0)
                                 .grow(1.0)
-                                .child(
-                                    mono(
-                                        &ch.record.summary,
-                                        if compact { 8.5 } else { 9.0 },
-                                        600.0,
-                                        theme::text(),
-                                    )
-                                    .truncate(),
-                                )
-                                .child(
-                                    mono(
-                                        if ch.needs_generalize {
-                                            format!("{} · generalize", ch.target_file)
-                                        } else {
-                                            ch.target_file.clone()
-                                        },
-                                        7.5,
-                                        450.0,
-                                        theme::faint(),
-                                    )
-                                    .truncate(),
-                                ),
+                                .truncate()
+                                .help_when_truncated(&ch.record.summary),
                         ),
                 )
                 .child(
                     row()
-                        .gap(3.0)
+                        .w_full()
+                        .justify_end()
+                        .gap(6.0)
                         .child(
-                            el().key(format!("chg-rev-{ci}"))
-                                .px(5.0)
-                                .py(2.0)
-                                .radius(3.0)
-                                .fill(theme::raised())
-                                .cursor(Cursor::Pointer)
-                                .hover(theme::hover())
-                                .on_press(move |st: &mut DeskState| st.revert_change_card(ci))
-                                .child(mono("Revert", 7.5, 600.0, theme::dim())),
+                            compact_button(
+                                format!("chg-rev-{ci}"),
+                                "Discard",
+                                "Discard this pending edit and restore the source value",
+                            )
+                            .hover_alone()
+                            .on_press(move |st: &mut DeskState| st.revert_change_card(ci)),
                         )
                         .child(
-                            el().key(format!("chg-apply-{ci}"))
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(3.0)
-                                .fill(theme::ok_fill())
-                                .border(1.0, theme::ok())
-                                .cursor(Cursor::Pointer)
-                                .hover(theme::hover())
-                                .on_press(move |st: &mut DeskState| {
-                                    let _ = st.apply_change_card(ci);
-                                })
-                                .child(mono("Apply (CAS)", 7.5, 680.0, theme::ok())),
+                            button_ok(
+                                format!("chg-apply-{ci}"),
+                                "Apply to source",
+                                "Write this edit cleanly into the piece .mz source",
+                            )
+                            .h(24.0)
+                            .hover_alone()
+                            .on_press(move |st: &mut DeskState| {
+                                let _ = st.apply_change_card(ci);
+                            }),
                         ),
                 ),
         );
@@ -722,20 +791,19 @@ fn changes_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
     c
 }
 
-fn cst_preview_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
+fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
     let preview_src = s.sketch.preview_mz_override();
     let mut code_lines = col()
         .w_full()
-        .padding(if compact { 6.0 } else { 8.0 })
+        .padding(8.0)
         .gap(2.0)
         .radius(5.0)
         .fill(theme::well())
         .border(1.0, theme::line());
 
-    for line in preview_src.lines().take(if compact { 8 } else { 14 }) {
-        let color = mz_line_color(line);
+    for line in preview_src.lines().take(12) {
         code_lines = code_lines.child(
-            mono(line, if compact { 8.5 } else { 9.5 }, 520.0, color)
+            styled_text(line, theme::type_code(), mz_line_color(line))
                 .wrap()
                 .w_full()
                 .min_w(0.0),
@@ -743,10 +811,10 @@ fn cst_preview_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
     }
 
     col()
-        .key("cst-preview-card")
+        .key("source-changes-preview")
         .w(inner_w)
-        .padding(if compact { 7.0 } else { 8.0 })
-        .gap(6.0)
+        .padding(10.0)
+        .gap(8.0)
         .radius(6.0)
         .fill(theme::bg())
         .border(1.0, theme::line())
@@ -755,189 +823,40 @@ fn cst_preview_card(s: &DeskState, inner_w: f32, compact: bool) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(mono("CST OVERRIDE PREVIEW", 8.5, 700.0, theme::faint()))
-                .child(badge("Proj · CAS Ready", theme::ok_fill(), theme::ok(), 7.5)),
+                .child(body_bold("Source changes", theme::text()))
+                .child(meta_text(format!("Revision {}", s.revision), theme::faint())),
         )
         .child(code_lines)
         .child(
             row()
                 .w_full()
-                .items_center()
-                .justify_between()
-                .child(mono(format!("rev {}", s.revision), 8.0, 500.0, theme::faint()))
+                .justify_end()
+                .gap(6.0)
                 .child(
-                    row()
-                        .gap(4.0)
-                        .child(
-                            el().key("cst-stage-btn")
-                                .px(7.0)
-                                .py(3.0)
-                                .radius(4.0)
-                                .fill(theme::raised())
-                                .border(1.0, theme::line())
-                                .cursor(Cursor::Pointer)
-                                .hover(theme::hover())
-                                .on_press(|st: &mut DeskState| {
-                                    let _ = st.stage_sketch_override();
-                                })
-                                .child(mono("Stage", 8.5, 620.0, theme::dim())),
-                        )
-                        .child(
-                            el().key("cst-apply-btn")
-                                .px(7.0)
-                                .py(3.0)
-                                .radius(4.0)
-                                .fill(theme::ok_fill())
-                                .border(1.0, theme::ok())
-                                .cursor(Cursor::Pointer)
-                                .hover(theme::hover())
-                                .on_press(|st: &mut DeskState| {
-                                    if st.changes.is_empty() {
-                                        let _ = st.stage_sketch_override();
-                                    }
-                                    if !st.changes.is_empty() {
-                                        let _ = st.apply_change_card(0);
-                                    }
-                                })
-                                .child(mono("Apply (CAS)", 8.5, 680.0, theme::ok())),
-                        ),
+                    compact_button(
+                        "src-preview-stage",
+                        "Attach to note",
+                        "Stage this sketch passage as a pending edit",
+                    )
+                    .on_press(|st: &mut DeskState| {
+                        let _ = st.stage_sketch_override();
+                    }),
+                )
+                .child(
+                    button_ok(
+                        "src-preview-apply",
+                        "Apply to source",
+                        "Apply the top pending edit to the piece source",
+                    )
+                    .h(24.0)
+                    .on_press(|st: &mut DeskState| {
+                        if st.changes.is_empty() {
+                            let _ = st.stage_sketch_override();
+                        }
+                        if !st.changes.is_empty() {
+                            let _ = st.apply_change_card(0);
+                        }
+                    }),
                 ),
         )
-}
-
-fn source_viewer_card(s: &DeskState, inner_w: f32, avail_h: f32, compact: bool) -> El {
-    let files: Vec<(&std::path::PathBuf, &String)> = s.workspace.sources.iter().collect();
-    let idx = s.source_file_idx.min(files.len().saturating_sub(1));
-
-    let mut tabs = row().w_full().gap(4.0);
-    for (fi, (path, _)) in files.iter().enumerate() {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("piece.mz");
-        let active = fi == idx;
-        tabs = tabs.child(
-            el().key(format!("src-tab-{fi}"))
-                .px(7.0)
-                .py(3.0)
-                .radius(4.0)
-                .fill(if active { theme::accent_fill() } else { theme::raised() })
-                .border(1.0, if active { theme::accent() } else { theme::line() })
-                .hover(theme::hover())
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut DeskState| st.source_file_idx = fi)
-                .child(mono(name, 8.5, 620.0, theme::text())),
-        );
-    }
-
-    let active_file_path = files
-        .get(idx)
-        .map(|(p, _)| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "piece.mz".into());
-    let lines_count = files
-        .get(idx)
-        .map(|(_, src)| src.lines().count())
-        .unwrap_or(0);
-    let row_h = if compact { 15.0 } else { 16.5 };
-
-    let code_view = col()
-        .key("mz-source-rows")
-        .w_full()
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            lines_count,
-            row_h,
-            |_st: &DeskState, row_i| format!("src-line-{row_i}").into(),
-            move |st: &DeskState, row_i| {
-                let line = st
-                    .workspace
-                    .sources
-                    .values()
-                    .nth(idx)
-                    .and_then(|src| src.lines().nth(row_i))
-                    .unwrap_or("");
-                row()
-                    .w_full()
-                    .h(row_h)
-                    .gap(8.0)
-                    .items_center()
-                    .child(mono(format!("{:>3}", row_i + 1), 8.5, 450.0, theme::faint()))
-                    .child(
-                        mono(
-                            line,
-                            if compact { 9.0 } else { 9.5 },
-                            500.0,
-                            mz_line_color(line),
-                        )
-                        .truncate(),
-                    )
-            },
-        );
-
-    col()
-        .key("source-viewer-card")
-        .size(inner_w, avail_h)
-        .padding(7.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(theme::bg())
-        .border(1.0, theme::line())
-        .child(tabs)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(ui_text(active_file_path, 8.5, 500.0, theme::faint()).truncate())
-                .child(mono(
-                    format!("{lines_count} lines · {} file(s)", files.len()),
-                    8.0,
-                    500.0,
-                    theme::faint(),
-                )),
-        )
-        .child(
-            el().key("mz-source-scroll")
-                .scroll(ScrollSpec { stick_bottom: false })
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .padding(6.0)
-                .radius(5.0)
-                .fill(theme::well())
-                .border(1.0, theme::line())
-                .child(code_view),
-        )
-}
-
-fn mz_line_color(line: &str) -> rune::Color {
-    let t = line.trim_start();
-    if t.starts_with("//") {
-        theme::code_comment()
-    } else if t.starts_with("piece ")
-        || t.starts_with("meter ")
-        || t.starts_with("tempo ")
-        || t.starts_with("key ")
-        || t.starts_with("form ")
-        || t.starts_with("harmony ")
-        || t.starts_with("patch ")
-        || t.starts_with("part ")
-        || t.starts_with("track ")
-        || t.starts_with("bus ")
-        || t.starts_with("override ")
-        || t.starts_with("automate ")
-        || t.starts_with("gate ")
-        || t.starts_with("check ")
-        || t.starts_with("score")
-        || t.starts_with("drums")
-        || t.starts_with("import ")
-    {
-        theme::code_keyword()
-    } else if t.starts_with('|') {
-        theme::code_ident()
-    } else if t.contains('"') {
-        theme::code_string()
-    } else {
-        theme::dim()
-    }
 }
