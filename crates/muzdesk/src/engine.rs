@@ -6,11 +6,14 @@
 //! - When `silent == true`: runs [`NullSink`] draining 480-frame blocks at real-time
 //!   48kHz pace without ever touching `cpal` or `/dev/snd`.
 
+mod profile;
+pub use profile::{DeskBlockProfile, profile_workspace};
+
 use crate::player::{BounceClip, BouncePlayer};
 use crate::state::AbxSide;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use muz_graph::{GraphExecutor, LiveMixOverride};
+use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
 use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
 use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
 use muz_plugins::{
@@ -507,14 +510,10 @@ fn instantiate_desk_kernels(
             let cfg = ActivationConfig {
                 sample_rate,
                 max_block_frames: ENGINE_BLOCK_FRAMES as u32,
-                offline: offline_render
-                    || resolved_dev
-                        .extra
-                        .as_ref()
-                        .is_some_and(|e| e.offline_render),
+                offline: offline_render,
             };
             match plugin_host.load_device(&resolved_dev) {
-                Ok(handle) => match plugin_host.activate(handle, cfg, dev.node_id, 0) {
+                Ok(handle) => match plugin_host.activate_in_mode(handle, cfg, dev.node_id, 0) {
                     Ok(mut hosted) => {
                         hosted.reset(sample_rate);
                         plugin_handles.push(handle);
@@ -1027,7 +1026,11 @@ impl SharedTelemetry {
     }
 
     fn publish_node_cpu(&self, map: &BTreeMap<NodeId, f32>) {
-        *self.node_cpu_pct.lock().unwrap() = map.clone();
+        if let Ok(mut published) = self.node_cpu_pct.try_lock() {
+            for (out, value) in published.values_mut().zip(map.values()) {
+                *out = *value;
+            }
+        }
     }
 
     pub fn sequence(&self) -> u64 {
@@ -1404,6 +1407,9 @@ struct EngineWorker {
     vocal_playing_flag: Arc<AtomicBool>,
     schedule: GestureSchedule,
     chase: bool,
+    audition_cache: AuditionCache,
+    warm_next: Option<u64>,
+    warm_completed: Option<u64>,
     strip_nodes: Vec<NodeId>,
     mix_overrides: BTreeMap<NodeId, LiveMixOverride>,
     pending_gestures: Vec<(NodeId, GestureEvent)>,
@@ -1463,6 +1469,9 @@ impl EngineWorker {
             vocal_playing_flag: Arc::new(AtomicBool::new(false)),
             schedule: GestureSchedule::default(),
             chase: true,
+            audition_cache: AuditionCache::default(),
+            warm_next: None,
+            warm_completed: None,
             strip_nodes: Vec::new(),
             mix_overrides: BTreeMap::new(),
             pending_gestures: Vec::new(),
@@ -1512,7 +1521,7 @@ impl EngineWorker {
         let topo = ensure_renderable_topology(ws);
         let (schedule, lowered) = desk_gestures(ws, &topo, self.sample_rate);
         let mut warnings = Vec::new();
-        let kernels = instantiate_desk_kernels(
+        let mut kernels = instantiate_desk_kernels(
             ws,
             &topo,
             &lowered,
@@ -1529,6 +1538,16 @@ impl EngineWorker {
                 *slot = Some(first_warn.clone());
             }
         }
+        let end_tick = topo
+            .spine
+            .sections
+            .last()
+            .map(|s| s.span.end)
+            .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+        let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
+        self.total_frames = ((total_secs * self.sample_rate as f64).ceil() as u64).max(256);
+        self.audition_cache =
+            AuditionCache::attach(&topo, &mut kernels, &schedule, self.total_frames as usize);
         let mut executor = GraphExecutor::new(&topo, kernels).ok();
         if let Some(exec) = &mut executor {
             exec.reserve_gestures(&schedule);
@@ -1547,22 +1566,19 @@ impl EngineWorker {
         }
         strip_nodes.truncate(64);
 
-        let end_tick = topo
-            .spine
-            .sections
-            .last()
-            .map(|s| s.span.end)
-            .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
-        let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
-        self.total_frames = ((total_secs * self.sample_rate as f64).ceil() as u64).max(256);
         self.topo = topo;
         self.update_loop_frames();
         self.schedule = schedule;
         self.chase = true;
         self.executor = executor;
         self.strip_nodes = strip_nodes;
-        self.smooth_node_cpu.clear();
-        self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
+        self.smooth_node_cpu = self
+            .executor
+            .iter()
+            .flat_map(|exec| exec.node_micros())
+            .map(|&(id, _)| (id, 0.))
+            .collect();
+        *self.telemetry.node_cpu_pct.lock().unwrap() = self.smooth_node_cpu.clone();
         self.render_player.clear();
 
         if let Some(t) = seek_to {
@@ -1572,6 +1588,72 @@ impl EngineWorker {
         } else {
             self.current_frame = self.current_frame.min(self.total_frames.saturating_sub(1));
         }
+        self.warm_completed = None;
+        self.warm_next = None;
+        self.start_warming();
+    }
+
+    fn start_warming(&mut self) {
+        if !self.playing
+            && self.pending_gestures.is_empty()
+            && self.active_live_voices.is_empty()
+            && !self.audition_cache.is_empty()
+            && self.warm_completed != Some(self.current_frame)
+        {
+            self.audition_cache.set_transport_active(true);
+            self.warm_next = Some(self.current_frame);
+        }
+    }
+
+    fn finish_warming(&mut self) {
+        if self
+            .warm_next
+            .take()
+            .is_some_and(|frame| frame != self.current_frame)
+            && let Some(exec) = &mut self.executor
+        {
+            exec.reset_all(self.sample_rate);
+            self.chase = true;
+        }
+    }
+
+    // Render one idle block at a time so a transport command can interrupt warmup.
+    fn warm_one(&mut self) -> bool {
+        let (Some(frame), Some(exec)) = (self.warm_next, self.executor.as_mut()) else {
+            return false;
+        };
+        let frames = self
+            .total_frames
+            .saturating_sub(frame)
+            .min(ENGINE_BLOCK_FRAMES as u64) as usize;
+        if frames == 0 {
+            self.warm_completed = Some(self.current_frame);
+            self.finish_warming();
+            return false;
+        }
+        self.vocal_playing_flag.store(true, Ordering::Relaxed);
+        exec.render_block_live(
+            &self.schedule.tempo,
+            self.sample_rate,
+            frame,
+            frames,
+            |id, slice, events| {
+                if frame == self.current_frame {
+                    self.schedule.append_initial_state(id, frame, events);
+                }
+                self.schedule
+                    .events_for_block(id, frame, slice.frames, events);
+            },
+            &self.mix_overrides,
+            &[],
+            &mut self.out_l,
+            &mut self.out_r,
+            &mut [],
+            &mut [],
+        );
+        self.vocal_playing_flag.store(false, Ordering::Relaxed);
+        self.warm_next = Some(frame + frames as u64);
+        true
     }
 
     fn run(&mut self, cmd_rx: mpsc::Receiver<EngineCmd>, stop_flag: Arc<AtomicBool>) {
@@ -1602,6 +1684,9 @@ impl EngineWorker {
             let active = self.playing || audition_active;
 
             if !active {
+                if self.warm_one() {
+                    continue;
+                }
                 // Smoothly decay meters to 0 when paused & idle
                 let mut changed = false;
                 if self.smooth_master_l > 0.001 || self.smooth_master_r > 0.001 {
@@ -1655,8 +1740,43 @@ impl EngineWorker {
 
     /// Returns `true` on Shutdown.
     fn handle_cmd(&mut self, cmd: EngineCmd) -> bool {
+        let changed_mix = match &cmd {
+            EngineCmd::SetTrackMix { node_id, mix } => {
+                self.mix_overrides.get(node_id).copied().unwrap_or_default() != *mix
+            }
+            EngineCmd::SetAllMix(map) => map.iter().chain(&self.mix_overrides).any(|(id, _)| {
+                map.get(id).copied().unwrap_or_default()
+                    != self.mix_overrides.get(id).copied().unwrap_or_default()
+            }),
+            _ => false,
+        };
+        let edits_audio = changed_mix
+            || matches!(
+                &cmd,
+                EngineCmd::SetFrozenStem(..)
+                    | EngineCmd::SetDeviceParam { .. }
+                    | EngineCmd::LiveGesture { .. }
+            );
+        let transport_changed = matches!(
+            &cmd,
+            EngineCmd::Play
+                | EngineCmd::Pause
+                | EngineCmd::Toggle
+                | EngineCmd::SeekTick(_)
+                | EngineCmd::AllNotesOff
+                | EngineCmd::Shutdown
+                | EngineCmd::LoadWorkspace(_)
+        );
+        let restart = self.warm_next.is_some() && changed_mix;
+        if edits_audio {
+            self.warm_completed = None;
+        }
+        if edits_audio || transport_changed {
+            self.finish_warming();
+        }
         match cmd {
             EngineCmd::SetFrozenStem(id, stem) => {
+                self.audition_cache.invalidate(id, true);
                 if let Some(exec) = &mut self.executor {
                     match stem {
                         Some(pcm) => exec.set_frozen_stem(id, pcm),
@@ -1699,6 +1819,7 @@ impl EngineWorker {
                     exec.reset_all(self.sample_rate);
                     self.chase = true;
                 }
+                self.start_warming();
                 self.publish_snapshot(0);
             }
             EngineCmd::SetLoop(span) => {
@@ -1709,9 +1830,19 @@ impl EngineWorker {
                 self.looping = l;
             }
             EngineCmd::SetTrackMix { node_id, mix } => {
+                if changed_mix {
+                    self.audition_cache.invalidate(node_id, false);
+                }
                 self.mix_overrides.insert(node_id, mix);
             }
             EngineCmd::SetAllMix(map) => {
+                for (id, _) in map.iter().chain(&self.mix_overrides) {
+                    if map.get(id).copied().unwrap_or_default()
+                        != self.mix_overrides.get(id).copied().unwrap_or_default()
+                    {
+                        self.audition_cache.invalidate(*id, false);
+                    }
+                }
                 self.mix_overrides = map;
             }
             EngineCmd::SetDeviceParam {
@@ -1719,6 +1850,7 @@ impl EngineWorker {
                 param,
                 value,
             } => {
+                self.audition_cache.invalidate(node_id, true);
                 self.pending_gestures.push((
                     node_id,
                     GestureEvent {
@@ -1729,6 +1861,7 @@ impl EngineWorker {
                 self.audition_tail_frames = self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES);
             }
             EngineCmd::LiveGesture { node_id, kind } => {
+                self.audition_cache.invalidate(node_id, true);
                 match kind {
                     GestureKind::NoteOn {
                         voice_slot,
@@ -1814,6 +1947,9 @@ impl EngineWorker {
             },
             EngineCmd::Shutdown => return true,
         }
+        if restart {
+            self.start_warming();
+        }
         false
     }
 
@@ -1871,6 +2007,7 @@ impl EngineWorker {
                 (ml, mr)
             } else if let Some(exec) = self.executor.as_mut() {
                 let playing = self.playing;
+                self.audition_cache.set_transport_active(playing);
                 let frame_pos = self.current_frame;
                 let schedule = &self.schedule;
                 let chase = playing && std::mem::take(&mut self.chase);
@@ -1911,8 +2048,9 @@ impl EngineWorker {
                 let block_budget = ((n as f64 / sample_rate as f64) * 1_000_000.0).max(1.0);
                 for &(nid, us) in exec.node_micros() {
                     let pct = ((us as f64 / block_budget) * 100.0).clamp(0.0, 999.0) as f32;
-                    let entry = self.smooth_node_cpu.entry(nid).or_insert(pct);
-                    *entry = *entry * 0.75 + pct * 0.25;
+                    if let Some(entry) = self.smooth_node_cpu.get_mut(&nid) {
+                        *entry = *entry * 0.75 + pct * 0.25;
+                    }
                 }
                 self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
                 self.pending_gestures.clear();

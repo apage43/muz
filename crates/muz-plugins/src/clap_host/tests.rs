@@ -10,6 +10,7 @@ use muz_types::{DefId, GestureEvent, GestureKind, NodeId, ScoreTick, TransportSl
 use std::cell::RefCell;
 
 thread_local! {
+    static STATUS: Cell<i32> = const { Cell::new(clap_sys::process::CLAP_PROCESS_CONTINUE) };
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static QUIET: Cell<bool> = const { Cell::new(false) };
     /// `Some(hard_realtime)` exposes `clap.render`.
@@ -163,7 +164,7 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, data: *const clap_proce
     };
     let out = unsafe { &*data.out_events };
     unsafe { out.try_push.unwrap()(out, &report.header) };
-    clap_sys::process::CLAP_PROCESS_CONTINUE
+    STATUS.get()
 }
 
 unsafe extern "C" fn param_count(_: *const clap_plugin) -> u32 {
@@ -778,6 +779,12 @@ fn a_device_can_force_offline_rendering() {
         Err(PluginError::Host(HostError::AlreadyActive))
     );
     drop(kernel);
+    host.deactivate(handle).unwrap();
+    take_log();
+    let realtime = host.activate_in_mode(handle, live, NodeId(1), 1).unwrap();
+    assert!(!realtime.is_offline());
+    assert_eq!(take_log()[0], "render 0");
+    drop(realtime);
     RENDER.set(None);
 }
 
@@ -1036,4 +1043,56 @@ fn midi_forwarding_stays_off_the_heap() {
     QUIET.set(false);
     DIALECTS.set(0);
     assert_eq!(ops, 0);
+}
+
+#[test]
+fn sleeping_effect_wakes_on_signal_transport_and_host_request() {
+    let mut host = MainThreadHost::new();
+    let controller = ClapController::from_module(module(), "test.gain").unwrap();
+    let instance = controller.instance.clone();
+    let handle = host.attach(Box::new(controller)).unwrap();
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(1), 0)
+        .unwrap();
+    take_log();
+    STATUS.set(clap_sys::process::CLAP_PROCESS_CONTINUE_IF_NOT_QUIET);
+    let mut render = |frame, sample| {
+        let input = [sample; 64];
+        let mut left = [1.; 64];
+        let mut right = [1.; 64];
+        kernel.process(
+            TransportSlice {
+                start_frame: frame,
+                start_tick: ScoreTick((frame * 40) as i64),
+                end_tick: ScoreTick(((frame + 64) * 40) as i64),
+                frames: 64,
+            },
+            &[],
+            &mut AudioBlock {
+                inputs: &[&input, &input],
+                sidechain: &[],
+                outputs: &mut [&mut left, &mut right],
+                frames: 64,
+                sample_rate: 48_000,
+            },
+        );
+        left[0]
+    };
+    assert_eq!(render(0, 0.), 0.);
+    assert_eq!(take_log(), ["start audio=true", "stop"]);
+    assert_eq!(render(64, 0.), 0.);
+    assert!(take_log().is_empty());
+    let clap_host = &instance.shared.host;
+    unsafe { clap_host.request_process.unwrap()(clap_host) };
+    render(128, 0.);
+    assert_eq!(take_log(), ["start audio=true", "stop"]);
+    render(256, 0.);
+    assert_eq!(take_log(), ["start audio=true", "stop"]);
+    render(320, 1.);
+    assert_eq!(take_log(), ["start audio=true"]);
+    STATUS.set(clap_sys::process::CLAP_PROCESS_CONTINUE);
+    drop(kernel);
+    drop(instance);
+    host.unload(handle).unwrap();
+    take_log();
 }

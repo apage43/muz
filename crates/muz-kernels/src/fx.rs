@@ -16,6 +16,9 @@ impl FilterState {
     pub(crate) fn filter(&mut self, input: f32, cutoff: f32, q: f32, mode: u32, rate: f32) -> f32 {
         let g = (std::f32::consts::PI * (cutoff / rate).clamp(0.00001, 0.48)).tan();
         let k = q.clamp(0.1, 30.).recip();
+        self.with_coefficients(input, g, k, mode)
+    }
+    pub(crate) fn with_coefficients(&mut self, input: f32, g: f32, k: f32, mode: u32) -> f32 {
         let band = (self.ic1 + g * (input - self.ic2)) / (1. + g * (g + k));
         let low = self.ic2 + g * band;
         self.ic1 = 2. * band - self.ic1;
@@ -29,6 +32,7 @@ impl FilterState {
 }
 state!(
     pub struct Svf {
+        coeff: crate::state::Derived<(f32, f32, u32)>,
         filters: [FilterState; 2],
     }
 );
@@ -39,9 +43,25 @@ impl Processor<Svf> {
     }
 }
 impl Dsp for Svf {
+    fn settled(&self) -> bool {
+        self.filters
+            .iter()
+            .all(|s| s.ic1.abs() < 1e-30 && s.ic2.abs() < 1e-30)
+    }
+    fn clear_tail(&mut self) {
+        self.filters = Default::default();
+    }
     const MAGIC: u32 = 0x53564631;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
-        std::array::from_fn(|i| self.filters[i].filter(x[i], p[0], p[1], p[2].round() as u32, rate))
+    fn prepare(&mut self, p: &[f32; 12], rate: f32) {
+        self.coeff.0 = (
+            (std::f32::consts::PI * (p[0] / rate).clamp(0.00001, 0.48)).tan(),
+            p[1].clamp(0.1, 30.).recip(),
+            p[2].round() as u32,
+        );
+    }
+    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+        let (g, k, mode) = self.coeff.0;
+        std::array::from_fn(|i| self.filters[i].with_coefficients(x[i], g, k, mode))
     }
 }
 state!(
@@ -123,7 +143,9 @@ impl Dsp for Crunch {
     }
 }
 state!(
-    pub struct Bus {}
+    pub struct Bus {
+        coeff: crate::state::Derived<[f32; 3]>,
+    }
 );
 pub type StereoBusKernel = Processor<Bus>;
 impl Processor<Bus> {
@@ -133,10 +155,13 @@ impl Processor<Bus> {
 }
 impl Dsp for Bus {
     const MAGIC: u32 = 0x42555331;
-    fn sample(&mut self, p: &[f32; 12], _rate: f32, x: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
-        let g = db_gain(p[0]);
+    fn prepare(&mut self, p: &[f32; 12], _: f32) {
         let pan = p[1].clamp(-1., 1.);
-        [x[0] * g * (1. - pan.max(0.)), x[1] * g * (1. + pan.min(0.))]
+        self.coeff.0 = [db_gain(p[0]), 1. - pan.max(0.), 1. + pan.min(0.)];
+    }
+    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+        let [gain, l, r] = self.coeff.0;
+        [x[0] * gain * l, x[1] * gain * r]
     }
 }
 
@@ -168,13 +193,17 @@ pub(crate) fn balance(x: [f32; 2], pan: f32) -> [f32; 2] {
 }
 
 state!(
-    pub(crate) struct PolarityGain {}
+    pub(crate) struct PolarityGain {
+        gain: crate::state::Derived<f32>,
+    }
 );
 impl Dsp for PolarityGain {
     const MAGIC: u32 = 0x47414932;
-    fn sample(&mut self, p: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
-        let g = db_gain(p[0].clamp(-160., 60.)) * if p[1] >= 0.5 { -1. } else { 1. };
-        x.map(|v| v * g)
+    fn prepare(&mut self, p: &[f32; 12], _: f32) {
+        self.gain.0 = db_gain(p[0].clamp(-160., 60.)) * if p[1] >= 0.5 { -1. } else { 1. };
+    }
+    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+        x.map(|v| v * self.gain.0)
     }
 }
 
@@ -236,13 +265,25 @@ pub(crate) fn eq_coeff(freq: f32, q: f32, gain: f32, mode: u32, rate: f32) -> [f
 
 state!(
     pub(crate) struct Eq {
+        coefficients: crate::state::Derived<[f32; 5]>,
         filters: [Biquad; 2],
     }
 );
 impl Dsp for Eq {
+    fn settled(&self) -> bool {
+        self.filters
+            .iter()
+            .all(|s| s.z1.abs() < 1e-30 && s.z2.abs() < 1e-30)
+    }
+    fn clear_tail(&mut self) {
+        self.filters = Default::default();
+    }
     const MAGIC: u32 = 0x45514233;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
-        let c = eq_coeff(p[0], p[1], p[2], p[3].round() as u32, rate);
+    fn prepare(&mut self, p: &[f32; 12], rate: f32) {
+        self.coefficients.0 = eq_coeff(p[0], p[1], p[2], p[3].round() as u32, rate);
+    }
+    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+        let c = self.coefficients.0;
         std::array::from_fn(|i| self.filters[i].tick(x[i], c))
     }
 }
@@ -254,6 +295,12 @@ pub(crate) struct DelayLine {
 }
 payload!(DelayLine, ring, cursor);
 impl DelayLine {
+    pub(crate) fn silent(&self) -> bool {
+        self.ring.iter().all(|s| *s == [0.; 2])
+    }
+    pub(crate) fn advance_zeros(&mut self, frames: usize) {
+        self.cursor = ((self.cursor as usize + frames % self.ring.len()) % self.ring.len()) as u32;
+    }
     pub(crate) fn reset(&mut self, frames: usize) {
         self.ring.resize(frames.max(4), [0.; 2]);
         self.ring.fill([0.; 2]);

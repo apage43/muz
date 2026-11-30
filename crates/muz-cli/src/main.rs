@@ -1,3 +1,4 @@
+mod render_profile;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use muz_gates::{
@@ -305,7 +306,20 @@ fn main() -> Result<()> {
                 viewport: (w, h),
                 scale: 1.0,
             };
-            if check_engine {
+            if check_engine
+                && matches!(
+                    std::env::var("MZ_PROFILE").as_deref(),
+                    Ok("full" | "audition")
+                )
+            {
+                let path = opts.project_path.as_deref().map(Path::new);
+                let (ws, _, _) = muzdesk::engine::compile_default_or_target(path);
+                let profile = muzdesk::engine::profile_workspace(
+                    ws,
+                    std::env::var("MZ_PROFILE").as_deref() == Ok("audition"),
+                )?;
+                render_profile::report_desk(profile);
+            } else if check_engine {
                 let rep = run_check_engine(&opts)?;
                 println!(
                     "desk check-engine ok: piece=`{}` frames={} master_peak={:.3} strip_peak={:.3} loop_wrap={} noodle_peak={:.3} cas_rev={} abx={} snd_fds={}",
@@ -496,6 +510,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         DEFAULT_SAMPLE_RATE,
         true,
         false,
+        None,
     )?;
     prepared.executor.reserve_gestures(&schedule);
 
@@ -758,15 +773,21 @@ fn render_full_piece(
         .last_event_frame()
         .map_or(end, |last| end.max(last.saturating_add(1)));
     let quiet_frames = (TAIL_SILENCE_SECONDS * f64::from(rate)) as usize;
-    let mut emit = schedule.render_events();
-    let (mut left, mut right) = executor.render_with_events(
-        &schedule.tempo,
-        rate,
-        0,
-        end as usize,
-        &mut emit,
-        stems.as_deref_mut(),
-    );
+    let mut emit = |id, t: muz_types::TransportSlice, out: &mut Vec<_>| {
+        schedule.events_for_block(id, t.start_frame, t.frames, out)
+    };
+    let (mut left, mut right) = if stems.is_some() {
+        executor.render_with_events(
+            &schedule.tempo,
+            rate,
+            0,
+            end as usize,
+            &mut emit,
+            stems.as_deref_mut(),
+        )
+    } else {
+        executor.render_scheduled(schedule, rate, 0, end as usize)
+    };
     let mut position = end;
     let mut quiet = 0;
     while position < limit {
@@ -1001,6 +1022,7 @@ struct PreparedGraph {
     // before `_plugin_session` deactivates & destroys main-thread plugin controllers.
     executor: GraphExecutor,
     _plugin_session: HostedPluginSession,
+    audition: Option<muz_graph::AuditionCache>,
 }
 
 fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
@@ -1113,6 +1135,7 @@ fn prepare_graph(
     sample_rate: u32,
     offline_render: bool,
     fresh_vocals: bool,
+    audition: Option<&GestureSchedule>,
 ) -> Result<PreparedGraph> {
     let instrument_nodes: BTreeSet<NodeId> = topo
         .tracks
@@ -1140,34 +1163,42 @@ fn prepare_graph(
             let cfg = ActivationConfig {
                 sample_rate,
                 max_block_frames: 256,
-                offline: offline_render
-                    || resolved_dev
-                        .extra
-                        .as_ref()
-                        .is_some_and(|e| e.offline_render),
+                offline: offline_render,
             };
             match plugin_session.host.load_device(&resolved_dev) {
-                Ok(handle) => match plugin_session.host.activate(handle, cfg, dev.node_id, 0) {
-                    Ok(mut hosted) => {
-                        hosted.reset(sample_rate);
-                        plugin_session.handles.push(handle);
-                        kernels.insert(dev.node_id, Box::new(hosted));
-                        continue;
-                    }
-                    Err(err) => {
-                        let _ = plugin_session.host.unload(handle);
-                        eprintln!(
-                            "warning[plugin]: failed activating external plugin `{}` on node `{}` ({err}); falling back to {}",
-                            plugin_reference_label(dev),
-                            dev.path,
-                            if is_inst {
-                                "builtin synth"
-                            } else {
-                                "unity passthrough"
+                Ok(handle) => {
+                    match plugin_session
+                        .host
+                        .activate_in_mode(handle, cfg, dev.node_id, 0)
+                    {
+                        Ok(mut hosted) => {
+                            if matches!(std::env::var("MZ_PROFILE").as_deref(), Ok("1" | "full")) {
+                                let mode = plugin_session.host.render_mode(handle)?;
+                                eprintln!(
+                                    "node={} requested_offline={} accepted_mode={mode:?}",
+                                    dev.node_id.0, cfg.offline
+                                );
                             }
-                        );
+                            hosted.reset(sample_rate);
+                            plugin_session.handles.push(handle);
+                            kernels.insert(dev.node_id, Box::new(hosted));
+                            continue;
+                        }
+                        Err(err) => {
+                            let _ = plugin_session.host.unload(handle);
+                            eprintln!(
+                                "warning[plugin]: failed activating external plugin `{}` on node `{}` ({err}); falling back to {}",
+                                plugin_reference_label(dev),
+                                dev.path,
+                                if is_inst {
+                                    "builtin synth"
+                                } else {
+                                    "unity passthrough"
+                                }
+                            );
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     eprintln!(
                         "warning[plugin]: external plugin `{}` on node `{}` unavailable ({err}); falling back to {}",
@@ -1229,11 +1260,20 @@ fn prepare_graph(
         kernels.insert(dev.node_id, k);
     }
 
+    let audition = audition.map(|schedule| {
+        muz_graph::AuditionCache::attach(
+            topo,
+            &mut kernels,
+            schedule,
+            song_end_frame(topo, sample_rate) as usize,
+        )
+    });
     let executor = GraphExecutor::new(topo, kernels)
         .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
     Ok(PreparedGraph {
         executor,
         _plugin_session: plugin_session,
+        audition,
     })
 }
 
@@ -1257,6 +1297,28 @@ pub fn run_render(
 
     let (schedule, lowered_by_inst) = render_gestures(&ws, &topo)?;
     let mut emit = schedule.render_events();
+    if let Ok(mode) = std::env::var("MZ_PROFILE")
+        && matches!(mode.as_str(), "1" | "full" | "audition")
+    {
+        let mut live = prepare_graph(
+            &ws,
+            &topo,
+            &lowered_by_inst,
+            DEFAULT_SAMPLE_RATE,
+            false,
+            fresh,
+            (mode == "audition").then_some(&schedule),
+        )?;
+        live.executor.reserve_gestures(&schedule);
+        render_profile::measure(
+            &mut live.executor,
+            &topo,
+            &schedule,
+            mode != "1",
+            mode == "audition",
+            live.audition.as_ref(),
+        );
+    }
     let mut prepared = prepare_graph(
         &ws,
         &topo,
@@ -1264,6 +1326,7 @@ pub fn run_render(
         DEFAULT_SAMPLE_RATE,
         true,
         fresh,
+        None,
     )?;
     prepared.executor.reserve_gestures(&schedule);
 
@@ -1305,6 +1368,9 @@ pub fn run_render(
     } else {
         render_full_piece(&mut prepared.executor, &topo, &schedule, None)
     };
+    if std::env::var("MZ_PROFILE").as_deref() == Ok("offline") {
+        render_profile::offline(&prepared.executor, &topo);
+    }
     drop(prepared);
 
     write_wav_stereo(&out_path, DEFAULT_SAMPLE_RATE, &left, &right)
@@ -1341,6 +1407,7 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
         DEFAULT_SAMPLE_RATE,
         true,
         false,
+        None,
     )?;
     prepared.executor.reserve_gestures(&schedule);
     let mut stems = BTreeMap::new();
@@ -2397,7 +2464,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
         lowered.insert(inst_id, (tones, allocs));
 
         let mut prepared =
-            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false).unwrap();
+            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false, None).unwrap();
         let (l, r) = prepared.executor.render(
             &topo.spine,
             DEFAULT_SAMPLE_RATE,
@@ -2467,7 +2534,7 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
         lowered.insert(inst_id, (tones, allocs));
 
         let mut prepared =
-            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false).unwrap();
+            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false, None).unwrap();
         let (l, r) = prepared.executor.render(
             &topo.spine,
             DEFAULT_SAMPLE_RATE,

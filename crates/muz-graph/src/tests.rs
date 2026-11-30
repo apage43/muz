@@ -237,3 +237,112 @@ fn sidechain_is_isolated_from_main_and_stems() {
     assert_eq!(stems["a"].0[0], 1.);
     assert_eq!(master.0[64], 10f32.powf(-6. / 20.));
 }
+
+#[test]
+fn scheduled_pipeline_preserves_compensation_and_continuation() {
+    let t = session();
+    let schedule = muz_perform::GestureSchedule::new(&[], &t.spine, 48_000);
+    let frames = 256 * 32 * 5 + 3;
+    let mut sequential = executor(&t);
+    let mut parallel = executor(&t);
+    assert_eq!(
+        parallel.render_scheduled(&schedule, 48_000, 0, frames),
+        sequential.render_with_events(
+            &schedule.tempo,
+            48_000,
+            0,
+            frames,
+            schedule.render_events(),
+            None
+        )
+    );
+    assert_eq!(
+        parallel.render_scheduled(&schedule, 48_000, frames as u64, 257),
+        sequential.render_with_events(
+            &schedule.tempo,
+            48_000,
+            frames as u64,
+            257,
+            schedule.render_events(),
+            None
+        )
+    );
+}
+
+#[test]
+fn independent_opaque_processors_can_overlap() {
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return;
+    }
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    struct Peer {
+        id: NodeId,
+        send: SyncSender<()>,
+        receive: Receiver<()>,
+    }
+    impl SnapshotBlob for Peer {
+        fn snapshot_byte_len(&self) -> usize {
+            0
+        }
+        fn write_snapshot(&self, _: u32, _: &mut [u8]) -> Result<usize, SnapshotError> {
+            Err(SnapshotError::UnsupportedByKernel)
+        }
+        fn read_snapshot(&mut self, _: u32, _: &[u8]) -> Result<(), SnapshotError> {
+            Err(SnapshotError::UnsupportedByKernel)
+        }
+    }
+    impl AudioKernel for Peer {
+        fn node_id(&self) -> NodeId {
+            self.id
+        }
+        fn horizon(&self) -> RenderHorizon {
+            RenderHorizon::OpaqueCachedStem { input_digest: 0 }
+        }
+        fn reset(&mut self, _: u32) {}
+        fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+            self.send.send(()).unwrap();
+            self.receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("independent processor was not dispatched");
+        }
+    }
+    let mut t = session();
+    for d in &mut t.devices[..2] {
+        d.spec.category = DeviceCategory::ExternalPlugin;
+    }
+    let (tx1, rx1) = sync_channel(1);
+    let (tx2, rx2) = sync_channel(1);
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    kernels.insert(
+        NodeId(0),
+        Box::new(Peer {
+            id: NodeId(0),
+            send: tx1,
+            receive: rx2,
+        }),
+    );
+    kernels.insert(
+        NodeId(1),
+        Box::new(Peer {
+            id: NodeId(1),
+            send: tx2,
+            receive: rx1,
+        }),
+    );
+    kernels.insert(
+        NodeId(2),
+        Box::new(Probe {
+            id: NodeId(2),
+            latency: 0,
+            counter: 0,
+        }),
+    );
+    GraphExecutor::new(&t, kernels).unwrap().render(
+        &t.spine,
+        48_000,
+        0,
+        256,
+        |_, _| Vec::new(),
+        None,
+    );
+}

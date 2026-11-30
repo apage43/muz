@@ -14,6 +14,8 @@ pub struct GraphNode {
     pub latency_frames: u32,
 }
 
+mod audition;
+pub use audition::AuditionCache;
 mod executor;
 pub use executor::*;
 use muz_rt::{AudioKernel, SnapshotError};

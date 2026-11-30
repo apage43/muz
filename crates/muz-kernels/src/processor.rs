@@ -32,6 +32,11 @@ pub(crate) trait Dsp: State + Copy + Default + Send {
     const MAGIC: u32;
     const SIDECHAIN_CHANNELS: usize = 1;
     fn event(&mut self, _event: GestureKind) {}
+    fn settled(&self) -> bool {
+        false
+    }
+    fn clear_tail(&mut self) {}
+    fn prepare(&mut self, _params: &[f32; 12], _rate: f32) {}
     fn sample(
         &mut self,
         params: &[f32; 12],
@@ -127,7 +132,24 @@ impl<D: Dsp> AudioKernel for Processor<D> {
     ) {
         let rate = audio.sample_rate.max(1);
         self.rate = rate;
+        if events.is_empty()
+            && self.dsp.settled()
+            && self.params.iter().all(|r| r.remaining == 0)
+            && audio
+                .inputs
+                .iter()
+                .chain(audio.sidechain)
+                .all(|ch| ch[..audio.frames].iter().all(|&v| v == 0.))
+        {
+            self.dsp.clear_tail();
+            for out in &mut *audio.outputs {
+                out[..audio.frames].fill(0.);
+            }
+            return;
+        }
         let mut events = events.iter().peekable();
+        let mut refresh = true;
+        let mut values = [0.; 12];
         for i in 0..audio.frames {
             while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
                 let (param, value, frames) = match e.kind {
@@ -144,6 +166,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
                 };
                 if let Some(p) = self.params.get_mut(param.0 as usize) {
                     p.set(value, frames);
+                    refresh = true;
                 }
             }
             let read = |channels: &[&[f32]]| {
@@ -155,13 +178,18 @@ impl<D: Dsp> AudioKernel for Processor<D> {
             } else {
                 read(audio.sidechain)
             };
-            let values = self.params.each_ref().map(|p| p.value);
+            if refresh {
+                refresh = false;
+                for (value, ramp) in values.iter_mut().zip(&mut self.params) {
+                    *value = ramp.value;
+                    refresh |= ramp.remaining != 0;
+                    ramp.advance();
+                }
+                self.dsp.prepare(&values, rate as f32);
+            }
             let sample = self.dsp.sample(&values, rate as f32, main, detector);
             for (ch, out) in audio.outputs.iter_mut().enumerate() {
                 out[i] = sample[ch % 2];
-            }
-            for p in &mut self.params {
-                p.advance();
             }
         }
     }
