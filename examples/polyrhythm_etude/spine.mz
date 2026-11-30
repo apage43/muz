@@ -1,6 +1,6 @@
 // Multi-File Spine-First Example: Polyrhythm Etude (`examples/polyrhythm_etude/spine.mz`)
 // Shared FormSpine anchoring meter changes, tempo ramps, key, form, harmony,
-// shared buses, and mastering gates for drums.mz, bass.mz, and lead.mz.
+// shared buses, and mastering checks for drums.mz, bass.mz, and lead.mz.
 
 piece polyrhythm_etude
 
@@ -17,4 +17,4 @@ harmony outro = | Dm9 | Cmaj7 | Dm9 | Dm9 |
 
 bus band_bus = [hp(28Hz), comp(thresh = -14dB, ratio = 2.2)] -> master @ -1.0dB
 
-gate master: lufs(-12.5LUFS .. -9.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+check master: lufs(-12.5LUFS .. -9.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)

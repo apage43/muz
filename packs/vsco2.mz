@@ -1,105 +1,405 @@
-// Sample Pack Wrapper: VSCO 2 Community Edition (`packs/vsco2.mz`)
-// Resolves orchestral multi-sample directories relative to `$XDG_DATA_HOME/mz/packs/`.
+// Sample Pack: VSCO 2 Community Edition (`packs/vsco2.mz`)
+// Cent-calibrated `sampler.zones` instruments with measured fractional `root_midi`,
+// onset-trimmed `offset_s`, body-RMS `gain_db` normalization, velocity layers, and
+// round-robin ordering. Resolves paths relative to `$XDG_DATA_HOME/mz/packs/`.
+
+let cello_zones = [
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_C1_v1_1.wav", root_midi: 36.1641, lokey: 34, hikey: 38, lovel: 0, hivel: 89, offset_s: 0.473873, gain_db: 8.847811 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_C1_v3_1.wav", root_midi: 36.0091, lokey: 34, hikey: 38, lovel: 89, hivel: 127, offset_s: 0.024908, gain_db: -6.433621 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_E1_v1_1.wav", root_midi: 40.0227, lokey: 39, hikey: 41, lovel: 0, hivel: 89, offset_s: 0.054839, gain_db: 14.813264 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_E1_v1_2.wav", root_midi: 40.0229, lokey: 39, hikey: 41, lovel: 0, hivel: 89, offset_s: 0.194517, gain_db: 15.491505 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_E1_v3_1.wav", root_midi: 40.0757, lokey: 39, hikey: 41, lovel: 89, hivel: 127, offset_s: 0.004954, gain_db: -5.056144 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_G1_v1_1.wav", root_midi: 42.9543, lokey: 42, hikey: 45, lovel: 0, hivel: 89, offset_s: 0.154609, gain_db: 5.578232 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_G1_v3_1.wav", root_midi: 42.9841, lokey: 42, hikey: 45, lovel: 89, hivel: 127, offset_s: 0.014931, gain_db: -8.595107 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_B1_v1_1.wav", root_midi: 46.9776, lokey: 46, hikey: 48, lovel: 0, hivel: 89, offset_s: 0.214471, gain_db: 5.52187 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_B1_v3_1.wav", root_midi: 47.0601, lokey: 46, hikey: 48, lovel: 89, hivel: 127, offset_s: 0.004954, gain_db: -7.86804 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_D2_v1_1.wav", root_midi: 50.0629, lokey: 49, hikey: 51, lovel: 0, hivel: 89, offset_s: 0.134655, gain_db: 9.387232 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_D2_v3_1.wav", root_midi: 49.9937, lokey: 49, hikey: 51, lovel: 89, hivel: 127, gain_db: -7.303087 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_F2_v1_1.wav", root_midi: 52.9923, lokey: 52, hikey: 55, lovel: 0, hivel: 89, offset_s: 0.194517, gain_db: 11.240655 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_F2_v3_1.wav", root_midi: 53.0506, lokey: 52, hikey: 55, lovel: 89, hivel: 127, gain_db: -2.015916 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_A2_v1_1.wav", root_midi: 56.9901, lokey: 56, hikey: 58, lovel: 0, hivel: 89, offset_s: 0.134655, gain_db: 10.439057 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_A2_v3_1.wav", root_midi: 56.9835, lokey: 56, hikey: 58, lovel: 89, hivel: 127, offset_s: 0.014931, gain_db: -3.112594 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_C3_v1_1.wav", root_midi: 60.0424, lokey: 59, hikey: 62, lovel: 0, hivel: 89, offset_s: 0.074793, gain_db: 10.019126 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_C3_v3_1.wav", root_midi: 59.9701, lokey: 59, hikey: 62, lovel: 89, hivel: 127, gain_db: -3.856801 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_E3_v1_1.wav", root_midi: 64.0405, lokey: 63, hikey: 65, lovel: 0, hivel: 89, offset_s: 0.024908, gain_db: 10.978997 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_E3_v3_1.wav", root_midi: 63.6753, lokey: 63, hikey: 65, lovel: 89, hivel: 127, gain_db: -5.707849 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_G3_v1_1.wav", root_midi: 67.0064, lokey: 66, hikey: 69, lovel: 0, hivel: 89, offset_s: 0.024908, gain_db: 10.08004 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_G3_v3_1.wav", root_midi: 67.0212, lokey: 66, hikey: 69, lovel: 89, hivel: 127, gain_db: -2.733838 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_B3_v1_1.wav", root_midi: 70.9865, lokey: 70, hikey: 72, lovel: 0, hivel: 89, offset_s: 0.044862, gain_db: 15.184927 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_B3_v3_1.wav", root_midi: 70.9865, lokey: 70, hikey: 72, lovel: 89, hivel: 127, gain_db: -0.130177 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_D4_v1_1.wav", root_midi: 73.949, lokey: 73, hikey: 75, lovel: 0, hivel: 89, offset_s: 0.154609, gain_db: 16.052106 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_D4_v3_1.wav", root_midi: 73.9614, lokey: 73, hikey: 75, lovel: 89, hivel: 127, gain_db: 0.104603 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_F4_v1_1.wav", root_midi: 77.034, lokey: 76, hikey: 79, lovel: 0, hivel: 89, offset_s: 0.144632, gain_db: 14.119524 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib/susvib_F4_v3_1.wav", root_midi: 76.9566, lokey: 76, hikey: 79, lovel: 89, hivel: 127, gain_db: 0.995081 }
+]
+
+let viola_zones = [
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_C2_v1_1.wav", root_midi: 47.998, lokey: 46, hikey: 49, lovel: 0, hivel: 89, offset_s: 0.174563, gain_db: 15.118465 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_C2_v2_1.wav", root_midi: 47.9868, lokey: 46, hikey: 49, lovel: 89, hivel: 127, offset_s: 0.054839, gain_db: -0.794012 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_D2_v1_1.wav", root_midi: 50.0432, lokey: 50, hikey: 51, lovel: 0, hivel: 89, offset_s: 0.104724, gain_db: 14.759144 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_D2_v2_1.wav", root_midi: 49.9639, lokey: 50, hikey: 51, lovel: 89, hivel: 127, offset_s: 0.004954, gain_db: -1.456999 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_E2_v1_1.wav", root_midi: 51.9964, lokey: 52, hikey: 53, lovel: 0, hivel: 89, offset_s: 0.344172, gain_db: 15.627295 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_E2_v2_1.wav", root_midi: 51.9964, lokey: 52, hikey: 53, lovel: 89, hivel: 127, gain_db: -0.225798 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_G2_v1_1.wav", root_midi: 55.0138, lokey: 54, hikey: 57, lovel: 0, hivel: 89, offset_s: 0.394057, gain_db: 17.70793 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_G2_v2_1.wav", root_midi: 54.9841, lokey: 54, hikey: 57, lovel: 89, hivel: 127, offset_s: 0.014931, gain_db: 0.485964 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_B2_v1_1.wav", root_midi: 59.0071, lokey: 58, hikey: 60, lovel: 0, hivel: 89, offset_s: 0.08477, gain_db: 18.26319 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_B2_v2_1.wav", root_midi: 59.0424, lokey: 58, hikey: 60, lovel: 89, hivel: 127, offset_s: 0.004954, gain_db: -2.211959 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_D3_v1_1.wav", root_midi: 61.9092, lokey: 61, hikey: 63, lovel: 0, hivel: 89, offset_s: 0.443942, gain_db: 16.781749 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_D3_v2_1.wav", root_midi: 61.9391, lokey: 61, hikey: 63, lovel: 89, hivel: 127, offset_s: 0.034885, gain_db: -1.631554 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_F3_v1_1.wav", root_midi: 64.9756, lokey: 64, hikey: 67, lovel: 0, hivel: 89, offset_s: 0.234425, gain_db: 15.767896 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_F3_v2_1.wav", root_midi: 64.9798, lokey: 64, hikey: 67, lovel: 89, hivel: 127, gain_db: 0.141392 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_A3_v1_1.wav", root_midi: 69.0166, lokey: 68, hikey: 70, lovel: 0, hivel: 89, offset_s: 0.164586, gain_db: 13.415945 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_A3_v2_1.wav", root_midi: 69.0727, lokey: 68, hikey: 70, lovel: 89, hivel: 127, offset_s: 0.054839, gain_db: -5.160786 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_C4_v1_1.wav", root_midi: 71.9589, lokey: 71, hikey: 74, lovel: 0, hivel: 89, offset_s: 0.234425, gain_db: 13.329215 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_C4_v2_1.wav", root_midi: 71.9645, lokey: 71, hikey: 74, lovel: 89, hivel: 127, offset_s: 0.004954, gain_db: 0.06528 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_E4_v1_1.wav", root_midi: 75.9743, lokey: 75, hikey: 77, lovel: 0, hivel: 89, offset_s: 0.344172, gain_db: 16.498083 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_E4_v2_1.wav", root_midi: 76.0603, lokey: 75, hikey: 77, lovel: 89, hivel: 127, gain_db: 0.374701 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_G4_v1_1.wav", root_midi: 79.0749, lokey: 78, hikey: 81, lovel: 0, hivel: 89, offset_s: 0.234425, gain_db: 9.847541 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_G4_v2_1.wav", root_midi: 79.0842, lokey: 78, hikey: 81, lovel: 89, hivel: 127, gain_db: -0.081341 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_B4_v1_1.wav", root_midi: 83.0101, lokey: 82, hikey: 84, lovel: 0, hivel: 89, offset_s: 0.174563, gain_db: 21.047516 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_B4_v2_1.wav", root_midi: 83.051, lokey: 82, hikey: 84, lovel: 89, hivel: 127, offset_s: 0.08477, gain_db: 3.009678 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_D5_v1_1.wav", root_midi: 85.9378, lokey: 85, hikey: 88, lovel: 0, hivel: 89, offset_s: 0.274333, gain_db: 16.96734 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib/ViolaEns_susvib_D5_v2_1.wav", root_midi: 86.0098, lokey: 85, hikey: 88, lovel: 89, hivel: 127, offset_s: 0.124678, gain_db: -0.406162 }
+]
+
+let violin_zones = [
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_G2_v1.wav", root_midi: 54.9841, lokey: 53, hikey: 56, lovel: 0, hivel: 89, offset_s: 0.234425, gain_db: 19.27966 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_G2_v2.wav", root_midi: 55.0286, lokey: 53, hikey: 56, lovel: 89, hivel: 127, offset_s: 0.064816, gain_db: 10.256288 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_A2_v1.wav", root_midi: 57.0496, lokey: 57, hikey: 58, lovel: 0, hivel: 89, offset_s: 0.653459, gain_db: 16.23063 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_A2_v2.wav", root_midi: 56.9302, lokey: 57, hikey: 58, lovel: 89, hivel: 127, offset_s: 0.08477, gain_db: 7.816256 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_B2_v1.wav", root_midi: 58.9953, lokey: 59, hikey: 60, lovel: 0, hivel: 89, offset_s: 0.374103, gain_db: 20.923952 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_B2_v2.wav", root_midi: 59.0012, lokey: 59, hikey: 60, lovel: 89, hivel: 127, offset_s: 0.044862, gain_db: 8.412639 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_D3_v1.wav", root_midi: 61.9689, lokey: 61, hikey: 64, lovel: 0, hivel: 89, offset_s: 0.334195, gain_db: 19.253114 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_D3_v2.wav", root_midi: 62.053, lokey: 61, hikey: 64, lovel: 89, hivel: 127, offset_s: 0.08477, gain_db: 9.430157 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_F#3_v1.wav", root_midi: 65.9893, lokey: 65, hikey: 67, lovel: 0, hivel: 89, offset_s: 0.443942, gain_db: 14.917999 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_F#3_v2.wav", root_midi: 65.9932, lokey: 65, hikey: 67, lovel: 89, hivel: 127, offset_s: 0.114701, gain_db: 9.342304 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_A3_v1.wav", root_midi: 68.9603, lokey: 68, hikey: 70, lovel: 0, hivel: 89, offset_s: 0.244402, gain_db: 14.542203 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_A3_v2.wav", root_midi: 68.9437, lokey: 68, hikey: 70, lovel: 89, hivel: 127, offset_s: 0.054839, gain_db: 6.823287 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_C4_v1.wav", root_midi: 72.0452, lokey: 71, hikey: 74, lovel: 0, hivel: 89, offset_s: 0.254379, gain_db: 10.638166 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_C4_v2.wav", root_midi: 72.0285, lokey: 71, hikey: 74, lovel: 89, hivel: 127, offset_s: 0.024908, gain_db: 1.823008 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_E4_v1.wav", root_midi: 76.0449, lokey: 75, hikey: 77, lovel: 0, hivel: 89, offset_s: 0.364126, gain_db: 19.222653 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_E4_v2.wav", root_midi: 75.9211, lokey: 75, hikey: 77, lovel: 89, hivel: 127, offset_s: 0.064816, gain_db: 8.916682 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_G4_v1.wav", root_midi: 79.0064, lokey: 78, hikey: 81, lovel: 0, hivel: 89, offset_s: 0.503804, gain_db: 16.977566 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_G4_v2.wav", root_midi: 78.9133, lokey: 78, hikey: 81, lovel: 89, hivel: 127, offset_s: 0.114701, gain_db: 6.367716 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_B4_v1.wav", root_midi: 83.0498, lokey: 82, hikey: 84, lovel: 0, hivel: 89, offset_s: 0.324218, gain_db: 18.855121 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_B4_v2.wav", root_midi: 82.8931, lokey: 82, hikey: 84, lovel: 89, hivel: 127, offset_s: 0.094747, gain_db: 8.231082 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_D5_v1.wav", root_midi: 86.0839, lokey: 85, hikey: 88, lovel: 0, hivel: 89, offset_s: 0.374103, gain_db: 15.022714 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib/VlnEns_susVib_D5_v2.wav", root_midi: 86.1357, lokey: 85, hikey: 88, lovel: 89, hivel: 127, offset_s: 0.134655, gain_db: 4.945508 }
+]
+
+let flute_zones = [
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C3_v1_1.wav", root_midi: 59.9701, lokey: 58, hikey: 62, lovel: 0, hivel: 127, offset_s: 0.154609, gain_db: 12.524755 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_E3_v1_1.wav", root_midi: 63.9787, lokey: 63, hikey: 66, lovel: 0, hivel: 127, offset_s: 0.094747, gain_db: 10.151587 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_A3_v1_1.wav", root_midi: 68.9901, lokey: 67, hikey: 70, lovel: 0, hivel: 127, offset_s: 0.044862, gain_db: 9.351933 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C4_v1_1.wav", root_midi: 72.0174, lokey: 71, hikey: 74, lovel: 0, hivel: 127, offset_s: 0.014931, gain_db: 6.319193 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_E4_v1_1.wav", root_midi: 75.9699, lokey: 75, hikey: 78, lovel: 0, hivel: 127, offset_s: 0.014931, gain_db: 2.815365 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_A4_v1_1.wav", root_midi: 80.9951, lokey: 79, hikey: 82, lovel: 0, hivel: 127, offset_s: 0.014931, gain_db: 1.505853 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C5_v1_1.wav", root_midi: 84.0063, lokey: 83, hikey: 86, lovel: 0, hivel: 127, offset_s: 0.034885, gain_db: -3.403646 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_E5_v1_1.wav", root_midi: 88.0405, lokey: 87, hikey: 90, lovel: 0, hivel: 127, offset_s: 0.014931, gain_db: -4.058678 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_A5_v1_1.wav", root_midi: 92.9792, lokey: 91, hikey: 94, lovel: 0, hivel: 127, offset_s: 0.024908, gain_db: -8.82498 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C6_v1_1.wav", root_midi: 96.0306, lokey: 95, hikey: 98, lovel: 0, hivel: 127, offset_s: 0.064816, gain_db: -10.186443 }
+]
+
+let cello_short_zones = [
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_A2_v2_RR1.wav", root_midi: 57, lokey: 56, hikey: 58, offset_s: 0.024625, gain_db: -8.9677 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_A2_v2_RR2.wav", root_midi: 57, lokey: 56, hikey: 58, offset_s: 0.002875, gain_db: -11.508 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_B1_v2_RR1.wav", root_midi: 47, lokey: 46, hikey: 48, offset_s: 0.004292, gain_db: -3.9884 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_B1_v2_RR2.wav", root_midi: 47, lokey: 46, hikey: 48, offset_s: 0.002375, gain_db: -4.9916 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_B3_v2_RR1.wav", root_midi: 71, lokey: 70, hikey: 72, offset_s: 0.005896, gain_db: -8.6868 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_B3_v2_RR2.wav", root_midi: 71, lokey: 70, hikey: 72, gain_db: -6.4307 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_C1_v2_RR1.wav", root_midi: 36, lokey: 36, hikey: 38, offset_s: 0.003938, gain_db: -9.9096 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_C1_v2_RR2.wav", root_midi: 36, lokey: 36, hikey: 38, offset_s: 0.005583, gain_db: -8.2293 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_C3_v2_RR1.wav", root_midi: 60, lokey: 59, hikey: 62, gain_db: -3.5394 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_C3_v2_RR2.wav", root_midi: 60, lokey: 59, hikey: 62, offset_s: 0.002875, gain_db: -5.4928 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_D2_v2_RR1.wav", root_midi: 50, lokey: 49, hikey: 51, offset_s: 0.001625, gain_db: -6.0543 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_D2_v2_RR2.wav", root_midi: 50, lokey: 49, hikey: 51, offset_s: 0.008708, gain_db: -6.5963 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_D4_v2_RR1.wav", root_midi: 74, lokey: 73, hikey: 75, gain_db: -3.6478 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_D4_v2_RR2.wav", root_midi: 74, lokey: 73, hikey: 75, gain_db: -3.9805 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_E1_v2_RR1.wav", root_midi: 40, lokey: 39, hikey: 41, offset_s: 0.001854, gain_db: -4.4852 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_E1_v2_RR2.wav", root_midi: 40, lokey: 39, hikey: 41, offset_s: 0.005938, gain_db: -4.6373 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_E3_v2_RR1.wav", root_midi: 64, lokey: 63, hikey: 65, gain_db: -4.6115 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_E3_v2_RR2.wav", root_midi: 64, lokey: 63, hikey: 65, gain_db: -5.8349 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_F2_v2_RR1.wav", root_midi: 53, lokey: 52, hikey: 55, offset_s: 0.00475, gain_db: -6.169 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_F2_v2_RR2.wav", root_midi: 53, lokey: 52, hikey: 55, gain_db: -5.4839 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_F4_v2_RR1.wav", root_midi: 77, lokey: 76, hikey: 77, gain_db: -0.3025 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_F4_v2_RR2.wav", root_midi: 77, lokey: 76, hikey: 77, offset_s: 0.000146, gain_db: -5.213 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_G1_v2_RR1.wav", root_midi: 43, lokey: 42, hikey: 45, offset_s: 0.003333, gain_db: -2.4741 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_G1_v2_RR2.wav", root_midi: 43, lokey: 42, hikey: 45, gain_db: -6.6795 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_G3_v2_RR1.wav", root_midi: 67, lokey: 66, hikey: 69, offset_s: 0.003458, gain_db: -8.1366 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Cello Section/spic/spic_G3_v2_RR2.wav", root_midi: 67, lokey: 66, hikey: 69, offset_s: 0.003229, gain_db: -7.4882 }
+]
+
+let violin_short_zones = [
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_A2_v2_rr1.wav", root_midi: 57, lokey: 57, hikey: 58, offset_s: 0.002833, gain_db: -2.6878 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_A2_v2_rr2.wav", root_midi: 57, lokey: 57, hikey: 58, offset_s: 0.003208, gain_db: -5.2216 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_A3_v2_rr1.wav", root_midi: 69, lokey: 68, hikey: 70, offset_s: 0.004708, gain_db: -1.6703 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_A3_v2_rr2.wav", root_midi: 69, lokey: 68, hikey: 70, offset_s: 0.014125, gain_db: -3.5288 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_B2_v2_rr1.wav", root_midi: 59, lokey: 59, hikey: 60, offset_s: 0.009938, gain_db: -5.8192 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_B2_v2_rr2.wav", root_midi: 59, lokey: 59, hikey: 60, offset_s: 0.002292, gain_db: -8.286 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_B4_v2_rr1.wav", root_midi: 83, lokey: 82, hikey: 84, offset_s: 0.017771, gain_db: -7.6284 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_B4_v2_rr2.wav", root_midi: 83, lokey: 82, hikey: 84, offset_s: 0.004646, gain_db: -4.2082 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_C4_v2_rr1.wav", root_midi: 72, lokey: 71, hikey: 74, offset_s: 0.0075, gain_db: -2.8343 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_C4_v2_rr2.wav", root_midi: 72, lokey: 71, hikey: 74, offset_s: 0.015458, gain_db: -5.5753 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_D3_v2_rr1.wav", root_midi: 62, lokey: 61, hikey: 64, offset_s: 0.002437, gain_db: -3.981 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_D3_v2_rr2.wav", root_midi: 62, lokey: 61, hikey: 64, offset_s: 0.008396, gain_db: -2.7373 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_D5_v2_rr1.wav", root_midi: 86, lokey: 85, hikey: 86, offset_s: 0.005875, gain_db: -7.4326 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_D5_v2_rr2.wav", root_midi: 86, lokey: 85, hikey: 86, offset_s: 0.008, gain_db: -8.5988 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_E4_v2_rr1.wav", root_midi: 76, lokey: 75, hikey: 77, offset_s: 0.001229, gain_db: 0.1336 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_E4_v2_rr2.wav", root_midi: 76, lokey: 75, hikey: 77, gain_db: 0.7712 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_F#3_v2_rr1.wav", root_midi: 66, lokey: 65, hikey: 67, offset_s: 0.007083, gain_db: -2.8604 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_F#3_v2_rr2.wav", root_midi: 66, lokey: 65, hikey: 67, offset_s: 0.004667, gain_db: -0.6696 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_G2_v2_rr1.wav", root_midi: 55, lokey: 55, hikey: 56, gain_db: 8.5257 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_G2_v2_rr2.wav", root_midi: 55, lokey: 55, hikey: 56, offset_s: 0.003667, gain_db: 6.1188 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_G4_v2_rr1.wav", root_midi: 79, lokey: 78, hikey: 81, gain_db: -4.3987 },
+  { path: "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic/VlnEns_Spic_G4_v2_rr2.wav", root_midi: 79, lokey: 78, hikey: 81, offset_s: 0.002146, gain_db: -5.5514 }
+]
+
+let horn_zones = [
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_G1_v1_1.wav", root_midi: 43.1203, lokey: 43, hikey: 44, lovel: 0, hivel: 89, offset_s: 0.034887, gain_db: 19.935438 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_G1_v3_1.wav", root_midi: 42.9977, lokey: 43, hikey: 44, lovel: 89, hivel: 127, offset_s: 0.004955, gain_db: 4.597547 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_A#1_v1_1.wav", root_midi: 46.0215, lokey: 45, hikey: 48, lovel: 0, hivel: 89, gain_db: 25.00864 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_A#1_v3_1.wav", root_midi: 46.0213, lokey: 45, hikey: 48, lovel: 89, hivel: 127, offset_s: 0.054841, gain_db: 9.421839 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_D2_v1_1.wav", root_midi: 49.9864, lokey: 49, hikey: 51, lovel: 0, hivel: 89, offset_s: 0.084773, gain_db: 25.166796 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_D2_v3_1.wav", root_midi: 50.0324, lokey: 49, hikey: 51, lovel: 89, hivel: 127, gain_db: 2.415549 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_F2_v1_1.wav", root_midi: 52.9951, lokey: 52, hikey: 55, lovel: 0, hivel: 89, gain_db: 19.251082 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_F2_v3_1.wav", root_midi: 53.0042, lokey: 52, hikey: 55, lovel: 89, hivel: 127, offset_s: 0.024909, gain_db: 1.541212 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_A2_v1_1.wav", root_midi: 56.9699, lokey: 56, hikey: 58, lovel: 0, hivel: 89, offset_s: 0.034887, gain_db: 10.489786 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_A2_v3_1.wav", root_midi: 56.9918, lokey: 56, hikey: 58, lovel: 89, hivel: 127, gain_db: -1.015958 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_C3_v1_1.wav", root_midi: 60.019, lokey: 59, hikey: 67, lovel: 0, hivel: 89, offset_s: 0.084773, gain_db: 12.246887 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_C3_v3_1.wav", root_midi: 59.9919, lokey: 59, hikey: 67, lovel: 89, hivel: 127, offset_s: 0.014932, gain_db: 1.165986 },
+  { path: "vsco-2-ce/assets/vsco/Brass/F Horn/sus/MOHorn_sus_D4_v1_1.wav", root_midi: 74.0062, lokey: 68, hikey: 72, lovel: 0, hivel: 127, offset_s: 0.004955, gain_db: -5.309665 }
+]
+
+let oboe_zones = [
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_A#2_v1_Main.wav", root_midi: 58.0101, lokey: 57, hikey: 60, lovel: 0, hivel: 89, offset_s: 0.014932, gain_db: 11.008489 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_A#2_v3_Main.wav", root_midi: 58.028, lokey: 57, hikey: 60, lovel: 89, hivel: 127, gain_db: 10.00032 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_D3_v1_Main.wav", root_midi: 61.9939, lokey: 61, hikey: 63, lovel: 0, hivel: 89, offset_s: 0.004955, gain_db: 8.09101 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_D3_v3_Main.wav", root_midi: 62.0034, lokey: 61, hikey: 63, lovel: 89, hivel: 127, offset_s: 0.004955, gain_db: 9.182295 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_F3_v1_Main.wav", root_midi: 64.9847, lokey: 64, hikey: 67, lovel: 0, hivel: 89, gain_db: 10.224247 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_F3_v3_Main.wav", root_midi: 65.003, lokey: 64, hikey: 67, lovel: 89, hivel: 127, gain_db: 6.368721 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_A#3_v1_Main.wav", root_midi: 69.9974, lokey: 68, hikey: 72, lovel: 0, hivel: 89, offset_s: 0.004955, gain_db: 13.175441 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_A#3_v3_Main.wav", root_midi: 69.9922, lokey: 68, hikey: 72, lovel: 89, hivel: 127, offset_s: 0.014932, gain_db: 4.913038 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_D4_v1_Main.wav", root_midi: 74.0035, lokey: 73, hikey: 75, lovel: 0, hivel: 89, gain_db: 17.02927 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_D4_v3_Main.wav", root_midi: 74.006, lokey: 73, hikey: 75, lovel: 89, hivel: 127, offset_s: 0.004955, gain_db: 5.135035 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_F4_v1_Main.wav", root_midi: 76.9785, lokey: 76, hikey: 79, lovel: 0, hivel: 89, offset_s: 0.034887, gain_db: 2.77734 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_F4_v3_Main.wav", root_midi: 76.9745, lokey: 76, hikey: 79, lovel: 89, hivel: 127, offset_s: 0.004955, gain_db: -0.491336 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_A#4_v1_Main.wav", root_midi: 82.064, lokey: 80, hikey: 81, lovel: 0, hivel: 89, gain_db: 10.797834 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib/Oboe_Vib_A#4_v3_Main.wav", root_midi: 82.0141, lokey: 80, hikey: 81, lovel: 89, hivel: 127, gain_db: 11.690488 }
+]
+
+let bass_zones = [
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_E0_v1_rr1.wav", root_midi: 28.0008, lokey: 24, hikey: 29, lovel: 0, hivel: 89, gain_db: 26.691479 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_E0_v3_rr1.wav", root_midi: 28.0071, lokey: 24, hikey: 29, lovel: 89, hivel: 127, offset_s: 0.004955, gain_db: 10.409348 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_G0_v1_rr1.wav", root_midi: 30.9837, lokey: 30, hikey: 32, lovel: 0, hivel: 89, gain_db: 25.952746 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_G0_v3_rr1.wav", root_midi: 31.0268, lokey: 30, hikey: 32, lovel: 89, hivel: 127, gain_db: 14.107348 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_A#0_v1_rr1.wav", root_midi: 33.9935, lokey: 33, hikey: 35, lovel: 0, hivel: 89, offset_s: 0.024909, gain_db: 16.120371 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_A#0_v3_rr1.wav", root_midi: 34.0051, lokey: 33, hikey: 35, lovel: 89, hivel: 127, offset_s: 0.054841, gain_db: -0.410259 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_C1_v1_rr1.wav", root_midi: 35.9688, lokey: 36, hikey: 38, lovel: 0, hivel: 89, gain_db: 18.118572 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_C1_v3_rr1.wav", root_midi: 35.9798, lokey: 36, hikey: 38, lovel: 89, hivel: 127, offset_s: 0.034887, gain_db: 6.03342 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_E1_v1_rr1.wav", root_midi: 39.9977, lokey: 39, hikey: 42, lovel: 0, hivel: 89, offset_s: 0.074796, gain_db: 27.448009 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_E1_v3_rr1.wav", root_midi: 40, lokey: 39, hikey: 42, lovel: 89, hivel: 127, gain_db: 12.6227 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_G#1_v1_rr1.wav", root_midi: 43.9944, lokey: 43, hikey: 43, lovel: 0, hivel: 89, offset_s: 0.054841, gain_db: 8.278996 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV/BKCtbss_SusNV_G#1_v3_rr1.wav", root_midi: 44.0062, lokey: 43, hikey: 43, lovel: 89, hivel: 127, offset_s: 0.054841, gain_db: -2.558075 }
+]
+
+let harp_zones = [
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_B1_mf.wav", root_midi: 34.8377, lokey: 36, hikey: 36, lovel: 0, hivel: 127, offset_s: 0.014932 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_D2_mf.wav", root_midi: 37.9379, lokey: 37, hikey: 39, lovel: 0, hivel: 127, offset_s: 0.024909 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_F2_mf.wav", root_midi: 40.9451, lokey: 40, hikey: 43, lovel: 0, hivel: 127, offset_s: 0.014932 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_A2_mf.wav", root_midi: 45.0261, lokey: 44, hikey: 46, lovel: 0, hivel: 127, offset_s: 0.014932 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_C3_mf.wav", root_midi: 47.9836, lokey: 47, hikey: 50, lovel: 0, hivel: 127 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_E3_mf.wav", root_midi: 51.9676, lokey: 51, hikey: 53, lovel: 0, hivel: 127, offset_s: 0.034887 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_G3_mf.wav", root_midi: 54.9276, lokey: 54, hikey: 57, lovel: 0, hivel: 127, offset_s: 0.044864 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_B3_mf.wav", root_midi: 58.8881, lokey: 58, hikey: 60, lovel: 0, hivel: 127, offset_s: 0.014932 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_D4_mf.wav", root_midi: 61.8744, lokey: 61, hikey: 63, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_F4_mf.wav", root_midi: 64.9955, lokey: 64, hikey: 67, lovel: 0, hivel: 127 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_A4_mf.wav", root_midi: 68.8995, lokey: 68, hikey: 70, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_C5_mf.wav", root_midi: 71.8946, lokey: 71, hikey: 74, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_E5_mf.wav", root_midi: 75.8867, lokey: 75, hikey: 77, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_G5_mf.wav", root_midi: 78.9482, lokey: 78, hikey: 81, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_B5_mf.wav", root_midi: 82.9235, lokey: 82, hikey: 84, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_D6_mf.wav", root_midi: 85.9291, lokey: 85, hikey: 87, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_F6_mf.wav", root_midi: 88.9409, lokey: 88, hikey: 91, lovel: 0, hivel: 127, offset_s: 0.004955 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_A6_mf.wav", root_midi: 92.8112, lokey: 92, hikey: 94, lovel: 0, hivel: 127, offset_s: 0.014932 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Harp/KSHarp_B6_mf.wav", root_midi: 94.8894, lokey: 95, hikey: 96, lovel: 0, hivel: 127, offset_s: 0.004955 }
+]
+
+let timpani_zones = [
+  { path: "vsco-2-ce/assets/vsco/Percussion/Timpani/Timpani1_Hit_v3_rr1_Sum.wav", root_midi: 41.4531, lokey: 31, hikey: 46, lovel: 0, hivel: 127 },
+  { path: "vsco-2-ce/assets/vsco/Percussion/Timpani/Timpani3_Hit_v1_rr1_Sum.wav", root_midi: 49.4819, lokey: 47, hikey: 54, lovel: 0, hivel: 89 },
+  { path: "vsco-2-ce/assets/vsco/Percussion/Timpani/Timpani3_Hit_v3_rr1_Sum.wav", root_midi: 49.4926, lokey: 47, hikey: 54, lovel: 89, hivel: 127 }
+]
+
+let timpani_roll_zones = [
+  { path: "vsco-2-ce/assets/vsco/Percussion/Timpani/Rolls/Timpani1_Roll_v3_rr1_Sum.wav", root_midi: 41.8808, lokey: 31, hikey: 45, lovel: 0, hivel: 127 }
+]
+
+let cymbal_zones = [
+  { path: "vsco-2-ce/assets/vsco/VSCO 1 Percussion/varMetal/Cymbals/susp/susp_hit_softmall_roll2_cresc.wav", root_midi: 60, lokey: 60, hikey: 60, lovel: 0, hivel: 127 }
+]
+
+let flute_sustain_zones = [
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C3_v1_1.wav", root_midi: 60, lokey: 60, hikey: 61, offset_s: 0.15376 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_E3_v1_1.wav", root_midi: 64, lokey: 62, hikey: 66, offset_s: 0.093714 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_A3_v1_1.wav", root_midi: 69, lokey: 67, hikey: 70, offset_s: 0.054757 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C4_v1_1.wav", root_midi: 72, lokey: 71, hikey: 73, offset_s: 0.009043 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_E4_v1_1.wav", root_midi: 76, lokey: 74, hikey: 78, offset_s: 0.018181 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_A4_v1_1.wav", root_midi: 81, lokey: 79, hikey: 82, offset_s: 0.018544 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_C5_v1_1.wav", root_midi: 84, lokey: 83, hikey: 85, offset_s: 0.03927 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib/LDFlute_susvib_E5_v1_1.wav", root_midi: 88, lokey: 86, hikey: 90, offset_s: 0.01215 }
+]
+
+let solo_violin_zones = [
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G3_f.wav", root_midi: 55, lokey: 53, hikey: 57 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C4_f.wav", root_midi: 60, lokey: 58, hikey: 62 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E4_f.wav", root_midi: 64, lokey: 63, hikey: 66 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A4_f.wav", root_midi: 69, lokey: 67, hikey: 71 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C5_f.wav", root_midi: 72, lokey: 72, hikey: 74 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E5_f.wav", root_midi: 76, lokey: 75, hikey: 78 },
+  { path: "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A5_f.wav", root_midi: 81, lokey: 79, hikey: 84 }
+]
+
+let flute_staccato_zones = [
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_A3_v2_rr1.wav", root_midi: 69, lokey: 60, hikey: 70, offset_s: 0.055111 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_A3_v2_rr2.wav", root_midi: 69, lokey: 60, hikey: 70, offset_s: 0.001302 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_C4_v2_rr1.wav", root_midi: 72, lokey: 71, hikey: 73, offset_s: 0.020621 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_C4_v2_rr2.wav", root_midi: 72, lokey: 71, hikey: 73, offset_s: 0.001778 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_E4_v2_rr1.wav", root_midi: 76, lokey: 74, hikey: 78, offset_s: 0.03493 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_E4_v2_rr2.wav", root_midi: 76, lokey: 74, hikey: 78, offset_s: 0.049238 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_A4_v2_rr1.wav", root_midi: 81, lokey: 79, hikey: 82, offset_s: 0.00917 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_A4_v2_rr2.wav", root_midi: 81, lokey: 79, hikey: 82, offset_s: 0.019533 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_C5_v2_rr1.wav", root_midi: 84, lokey: 83, hikey: 85, offset_s: 0.015633 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_C5_v2_rr2.wav", root_midi: 84, lokey: 83, hikey: 85, offset_s: 0.018649 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_E5_v2_rr1.wav", root_midi: 88, lokey: 86, hikey: 90, offset_s: 0.019125 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac/LDFlute_stac_E5_v2_rr2.wav", root_midi: 88, lokey: 86, hikey: 90, offset_s: 0.019714 }
+]
+
+let clarinet_zones = [
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_A#2_v1_rr1_sum.wav", root_midi: 58.041638, lokey: 55, hikey: 60, lovel: 0, hivel: 89, offset_s: 0.019921, gain_db: 13.8564 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_A#2_v3_rr1_sum.wav", root_midi: 58.004526, lokey: 55, hikey: 60, lovel: 89, hivel: 127, offset_s: 0.034887, gain_db: 3.4088 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_D3_v1_rr1_sum.wav", root_midi: 62.052776, lokey: 61, hikey: 63, lovel: 0, hivel: 89, offset_s: 0.064819, gain_db: 7.196 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_D3_v3_rr1_sum.wav", root_midi: 62.008, lokey: 61, hikey: 63, lovel: 89, hivel: 127, offset_s: 0.069807, gain_db: -3.109 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_F3_v1_rr1_sum.wav", root_midi: 65.000887, lokey: 64, hikey: 67, lovel: 0, hivel: 89, offset_s: 0.039875, gain_db: 5.3634 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_F3_v3_rr1_sum.wav", root_midi: 65.001349, lokey: 64, hikey: 67, lovel: 89, hivel: 127, offset_s: 0.049853, gain_db: -0.6265 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_A#3_v1_rr1_sum.wav", root_midi: 70.028967, lokey: 68, hikey: 71, lovel: 0, hivel: 89, offset_s: 0.084773, gain_db: 3.5825 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_A#3_v3_rr1_sum.wav", root_midi: 70.010353, lokey: 68, hikey: 71, lovel: 89, hivel: 127, offset_s: 0.084773, gain_db: -5.7006 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_D4_v1_rr1_sum.wav", root_midi: 74.025246, lokey: 72, hikey: 75, lovel: 0, hivel: 89, offset_s: 0.184546, gain_db: 4.4959 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_D4_v3_rr1_sum.wav", root_midi: 74.00737, lokey: 72, hikey: 75, lovel: 89, hivel: 127, offset_s: 0.05983, gain_db: -2.9175 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_F4_v1_rr1_sum.wav", root_midi: 77.017969, lokey: 76, hikey: 79, lovel: 0, hivel: 89, offset_s: 0.064819, gain_db: 9.6785 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong/DCClar_susLong_F4_v3_rr1_sum.wav", root_midi: 77.004016, lokey: 76, hikey: 79, lovel: 89, hivel: 127, offset_s: 0.05983, gain_db: 0.5075 }
+]
+
+let bassoon_zones = [
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_A#0_v1_1.wav", root_midi: 33.888812, lokey: 32, hikey: 35, lovel: 0, hivel: 89, gain_db: 8.3007 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_A#0_v2_1.wav", root_midi: 34.026671, lokey: 32, hikey: 35, lovel: 89, hivel: 127, gain_db: 2.0773 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_C#1_v1_1.wav", root_midi: 36.98684, lokey: 36, hikey: 38, lovel: 0, hivel: 89, gain_db: 0.8294 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_C#1_v2_1.wav", root_midi: 37.015177, lokey: 36, hikey: 38, lovel: 89, hivel: 127, gain_db: -7.9341 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_F1_v1_1.wav", root_midi: 40.997503, lokey: 39, hikey: 43, lovel: 0, hivel: 89, gain_db: -0.3778 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_F1_v2_1.wav", root_midi: 40.998353, lokey: 39, hikey: 43, lovel: 89, hivel: 127, gain_db: -5.5069 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_A1_v1_1.wav", root_midi: 44.997348, lokey: 44, hikey: 46, lovel: 0, hivel: 89, gain_db: 3.4654 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_A1_v2_1.wav", root_midi: 44.997868, lokey: 44, hikey: 46, lovel: 89, hivel: 127, gain_db: -7.4708 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_C2_v1_1.wav", root_midi: 48.000418, lokey: 47, hikey: 51, lovel: 0, hivel: 89, gain_db: -2.2423 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_C2_v2_1.wav", root_midi: 48.001549, lokey: 47, hikey: 51, lovel: 89, hivel: 127, gain_db: -5.0902 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_G2_v1_1.wav", root_midi: 55.004291, lokey: 52, hikey: 57, lovel: 0, hivel: 89, gain_db: 4.2285 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_G2_v2_1.wav", root_midi: 55.004514, lokey: 52, hikey: 57, lovel: 89, hivel: 127, gain_db: -3.6267 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_C3_v1_1.wav", root_midi: 60.003861, lokey: 58, hikey: 63, lovel: 0, hivel: 89, gain_db: -4.098 },
+  { path: "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus/PSBassoon_C3_v2_1.wav", root_midi: 60.000755, lokey: 58, hikey: 63, lovel: 89, hivel: 127, gain_db: -10.4887 }
+]
+
+let trumpet_zones = [
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_D#3_v1_rr1.wav", root_midi: 63.030762, lokey: 63, hikey: 65, lovel: 0, hivel: 89, gain_db: 10.5576 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_D#3_v3_rr1.wav", root_midi: 62.997895, lokey: 63, hikey: 65, lovel: 89, hivel: 127, gain_db: -6.0552 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_G3_v1_rr1.wav", root_midi: 67.069818, lokey: 66, hikey: 68, lovel: 0, hivel: 89, gain_db: 11.8211 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_G3_v3_rr1.wav", root_midi: 67.044888, lokey: 66, hikey: 68, lovel: 89, hivel: 127, gain_db: -8.8594 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_A#3_v1_rr1.wav", root_midi: 69.99578, lokey: 69, hikey: 72, lovel: 0, hivel: 89, gain_db: 9.5106 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_A#3_v3_rr1.wav", root_midi: 70.005639, lokey: 69, hikey: 72, lovel: 89, hivel: 127, gain_db: -5.0527 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_D4_v1_rr1.wav", root_midi: 73.995998, lokey: 73, hikey: 75, lovel: 0, hivel: 89, gain_db: 1.835 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_D4_v3_rr1.wav", root_midi: 74.0259, lokey: 73, hikey: 75, lovel: 89, hivel: 127, gain_db: -10.1717 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_F4_v1_rr1.wav", root_midi: 76.999933, lokey: 76, hikey: 79, lovel: 0, hivel: 89, gain_db: 1.68 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_F4_v3_rr1.wav", root_midi: 76.968122, lokey: 76, hikey: 79, lovel: 89, hivel: 127, gain_db: -7.6688 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_A4_v1_rr1.wav", root_midi: 80.976054, lokey: 80, hikey: 81, lovel: 0, hivel: 89, gain_db: -0.4956 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Trumpet/sus/Sum_SHTrumpet_sus_A4_v3_rr1.wav", root_midi: 81.021163, lokey: 80, hikey: 81, lovel: 89, hivel: 127, gain_db: -9.8996 }
+]
+
+let trombone_zones = [
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_A#1_v1_1.wav", root_midi: 45.99658, lokey: 47, hikey: 48, lovel: 0, hivel: 89, gain_db: 31.5383 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_A#1_v2_1.wav", root_midi: 45.993831, lokey: 47, hikey: 48, lovel: 89, hivel: 127, gain_db: 19.9133 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_D2_v1_1.wav", root_midi: 49.995989, lokey: 49, hikey: 51, lovel: 0, hivel: 89, offset_s: 0.014932, gain_db: 33.4256 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_D2_v2_1.wav", root_midi: 50.002353, lokey: 49, hikey: 51, lovel: 89, hivel: 127, offset_s: 0.004955, gain_db: 22.3459 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_F2_v1_1.wav", root_midi: 52.996735, lokey: 52, hikey: 56, lovel: 0, hivel: 89, gain_db: 31.0975 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_F2_v2_1.wav", root_midi: 52.998562, lokey: 52, hikey: 56, lovel: 89, hivel: 127, gain_db: 16.2637 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_C3_v1_1.wav", root_midi: 60.000794, lokey: 57, hikey: 61, lovel: 0, hivel: 89, offset_s: 0.029898, gain_db: 26.0151 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_C3_v2_1.wav", root_midi: 60.000846, lokey: 57, hikey: 61, lovel: 89, hivel: 127, gain_db: 13.1672 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_D#3_v1_1.wav", root_midi: 62.999772, lokey: 62, hikey: 64, lovel: 0, hivel: 89, gain_db: 26.7674 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_D#3_v2_1.wav", root_midi: 62.997428, lokey: 62, hikey: 64, lovel: 89, hivel: 127, gain_db: 13.1497 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_F3_v1_1.wav", root_midi: 64.999705, lokey: 65, hikey: 67, lovel: 0, hivel: 89, gain_db: 21.1562 },
+  { path: "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus/tenortbn_sus_F3_v2_1.wav", root_midi: 65.000577, lokey: 65, hikey: 67, lovel: 89, hivel: 127, gain_db: 7.1937 }
+]
+
+// --- Calibrated Sampler Builders ---------------------------------------------------
+fn instrument(zones, options = {}) = sampler.zones(zones, options)
+
+// Filter a zone table to a MIDI `[low, high]` range (for lean voice budgets).
+fn select_zones(zones, low = 0, high = 127) {
+  map(
+    filter(zones, fn(z) => z.lokey <= high && z.hikey >= low),
+    fn(z) => merge(z, { lokey: max(z.lokey, low), hikey: min(z.hikey, high) })
+  )
+}
+
+// Split dynamic-layered section strings into soft (lovel < 89) or loud (lovel >= 89) layers.
+fn soft_layer(zones, low = 0, high = 127) {
+  map(filter(select_zones(zones, low, high), fn(z) => z.hivel <= 90), fn(z) => merge(z, { lovel: 0, hivel: 127 }))
+}
+fn loud_layer(zones, low = 0, high = 127) {
+  map(filter(select_zones(zones, low, high), fn(z) => z.lovel >= 88), fn(z) => merge(z, { lovel: 0, hivel: 127 }))
+}
+
+// Expressive note-local lowpass-filtered sampler patch using `zone_reader` + `note.pressure`.
+patch expressive_cello(tone: Freq = 6.0kHz) : Instrument {
+  node sig_l = zone_reader(cello_zones, channel = 0, speed = 1.0)
+  node sig_r = zone_reader(cello_zones, channel = 1, speed = 1.0)
+  node cut = clamp(tone * exp2(note.pressure * 1.2 + note.brightness * 0.8), 180Hz, 14kHz)
+  node flt_l = filter.svf_lp(sig_l, cut, q = 0.72)
+  node flt_r = filter.svf_lp(sig_r, cut, q = 0.72)
+  node env = env.adsr(25ms, 220ms, 86%, 240ms)
+  out stereo(flt_l * env * note.vel, flt_r * env * note.vel)
+}
+
+patch expressive_violin(tone: Freq = 6.5kHz) : Instrument {
+  node sig_l = zone_reader(violin_zones, channel = 0, speed = 1.0)
+  node sig_r = zone_reader(violin_zones, channel = 1, speed = 1.0)
+  node cut = clamp(tone * exp2(note.pressure * 1.2 + note.brightness * 0.8), 220Hz, 15kHz)
+  node flt_l = filter.svf_lp(sig_l, cut, q = 0.72)
+  node flt_r = filter.svf_lp(sig_r, cut, q = 0.72)
+  node env = env.adsr(25ms, 200ms, 86%, 220ms)
+  out stereo(flt_l * env * note.vel, flt_r * env * note.vel)
+}
 
 // Strings
-asset violin_section_sus_dir = "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib"
-asset violin_section_spic_dir = "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic"
-asset solo_violin_vib_dir = "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib"
-asset viola_section_sus_dir = "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib"
-asset cello_section_sus_dir = "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib"
-asset cello_section_spic_dir = "vsco-2-ce/assets/shorts/Strings/Cello Section/spic"
-asset solo_contrabass_dir = "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV"
-asset harp_dir = "vsco-2-ce/assets/vsco/Strings/Harp"
+fn violin_section(gain: Db = 0.0dB) = sampler.zones(violin_zones, { gain_db: gain })
+fn violin_spiccato(gain: Db = 0.0dB) = sampler.zones(violin_short_zones, { gain_db: gain })
+fn solo_violin(gain: Db = 0.0dB) = sampler.zones(solo_violin_zones, { gain_db: gain })
+fn viola_section(gain: Db = -1.0dB) = sampler.zones(viola_zones, { gain_db: gain })
+fn cello_section(gain: Db = 0.0dB) = sampler.zones(cello_zones, { gain_db: gain })
+fn cello_spiccato(gain: Db = 0.0dB) = sampler.zones(cello_short_zones, { gain_db: gain })
+fn solo_contrabass(gain: Db = 0.0dB) = sampler.zones(bass_zones, { gain_db: gain })
+fn harp(gain: Db = -1.0dB) = sampler.zones(harp_zones, { gain_db: gain })
 
 // Woodwinds
-asset flute_sus_dir = "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib"
-asset flute_stac_dir = "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac"
-asset oboe_vib_dir = "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib"
-asset clarinet_sus_dir = "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong"
-asset bassoon_sus_dir = "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus"
+fn flute(gain: Db = 0.0dB) = sampler.zones(flute_zones, { gain_db: gain })
+fn flute_sustain(gain: Db = 0.0dB) = sampler.zones(flute_sustain_zones, { gain_db: gain })
+fn flute_staccato(gain: Db = 0.0dB) = sampler.zones(flute_staccato_zones, { gain_db: gain })
+fn oboe(gain: Db = 0.0dB) = sampler.zones(oboe_zones, { gain_db: gain })
+fn clarinet(gain: Db = 0.0dB) = sampler.zones(clarinet_zones, { gain_db: gain })
+fn bassoon(gain: Db = 0.0dB) = sampler.zones(bassoon_zones, { gain_db: gain })
 
 // Brass
-asset french_horn_sus_dir = "vsco-2-ce/assets/vsco/Brass/F Horn/sus"
-asset trumpet_sus_dir = "vsco-2-ce/assets/vsco/Brass/Trumpet/sus"
-asset tenor_trombone_sus_dir = "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus"
+fn french_horn(gain: Db = -1.0dB) = sampler.zones(horn_zones, { gain_db: gain })
+fn trumpet(gain: Db = -1.0dB) = sampler.zones(trumpet_zones, { gain_db: gain })
+fn tenor_trombone(gain: Db = -1.0dB) = sampler.zones(trombone_zones, { gain_db: gain })
 
 // Percussion
-asset timpani_hits_dir = "vsco-2-ce/assets/vsco/Percussion/Timpani"
-asset timpani_rolls_dir = "vsco-2-ce/assets/vsco/Percussion/Timpani/Rolls"
-asset cymbals_dir = "vsco-2-ce/assets/vsco/VSCO 1 Percussion/varMetal/Cymbals"
-
-fn violin_section(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = violin_section_sus_dir, voice_mode = PolyLegato, gain = gain)
-}
-
-fn violin_spiccato(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = violin_section_spic_dir, voice_mode = Poly, gain = gain)
-}
-
-fn solo_violin(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = solo_violin_vib_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn viola_section(gain: Db = -1.0dB): Instrument {
-  sampler.dir(path = viola_section_sus_dir, voice_mode = PolyLegato, gain = gain)
-}
-
-fn cello_section(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = cello_section_sus_dir, voice_mode = PolyLegato, gain = gain)
-}
-
-fn cello_spiccato(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = cello_section_spic_dir, voice_mode = Poly, gain = gain)
-}
-
-fn solo_contrabass(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = solo_contrabass_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn harp(gain: Db = -1.0dB): Instrument {
-  sampler.dir(path = harp_dir, voice_mode = Poly, gain = gain)
-}
-
-fn flute_sustain(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = flute_sus_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn flute_staccato(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = flute_stac_dir, voice_mode = Poly, gain = gain)
-}
-
-fn oboe(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = oboe_vib_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn clarinet(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = clarinet_sus_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn bassoon(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = bassoon_sus_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn french_horn(gain: Db = -1.0dB): Instrument {
-  sampler.dir(path = french_horn_sus_dir, voice_mode = PolyLegato, gain = gain)
-}
-
-fn trumpet(gain: Db = -1.0dB): Instrument {
-  sampler.dir(path = trumpet_sus_dir, voice_mode = MonoLegato, gain = gain)
-}
-
-fn tenor_trombone(gain: Db = -1.0dB): Instrument {
-  sampler.dir(path = tenor_trombone_sus_dir, voice_mode = PolyLegato, gain = gain)
-}
-
-fn timpani_hits(gain: Db = 0.0dB): Instrument {
-  sampler.dir(path = timpani_hits_dir, voice_mode = Poly, gain = gain)
-}
-
-fn timpani_rolls(gain: Db = -1.0dB): Instrument {
-  sampler.dir(path = timpani_rolls_dir, voice_mode = Poly, gain = gain)
-}
-
-fn cymbals(gain: Db = -3.0dB): Instrument {
-  sampler.dir(path = cymbals_dir, voice_mode = Poly, gain = gain)
-}
+fn timpani_hits(gain: Db = 0.0dB) = sampler.zones(timpani_zones, { gain_db: gain })
+fn timpani_rolls(gain: Db = -1.0dB) = sampler.zones(timpani_roll_zones, { gain_db: gain })
+fn cymbals(gain: Db = -3.0dB) = sampler.zones(cymbal_zones, { gain_db: gain })

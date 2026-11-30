@@ -1,0 +1,65 @@
+// External Studio Plugin Wrappers (`packs/plugins.mz`)
+// Alias-backed CLAP and VST3 wrappers resolved through `$XDG_CONFIG_HOME/mz/plugins.json`
+// (`$MZ_PLUGIN_CONFIG`), with `.state` preset support, numeric CLAP parameter IDs,
+// and offline render flags (`CLAP_EXT_RENDER` -> `CLAP_RENDER_OFFLINE`).
+
+// Canonical plugin aliases configured in `$XDG_CONFIG_HOME/mz/plugins.json`.
+let orbitcab_alias = "orbitcab"
+let pianoteq_alias = "default"
+let chowtape_alias = "chowtape"
+let surge_alias = "surge"
+
+// OrbitCab CLAP amp/cabinet insert (`com.darwinscat.orbitcab`).
+// Tone decisions (preamp capture, power stage, cabinet IR) live in the project's
+// JUCE `VC2!` `.state` preset (authored/verified via `scripts/juce_state.py`).
+fn orbitcab(state_path = "", offline = true, params = {}) = plugin(orbitcab_alias, {
+  state: state_path,
+  offline: offline,
+  params: params
+})
+
+// Pianoteq VST3 physical-modeling piano/guitar/mallet instrument (`alias: "default"`).
+// Capture/verify project `.state` files with `scripts/pianoteq_state.py`.
+fn pianoteq(state_path = "", offline = true, params = {}) = plugin(pianoteq_alias, {
+  state: state_path,
+  offline: offline,
+  params: params
+})
+
+// Surge XT CLAP hybrid synthesizer (`org.surge-synth-team.surge-xt`).
+// Author/verify `sub3` `.state` patches with `scripts/juce_state.py --magic sub3`.
+fn surge(state_path = "", offline = true, params = {}) = plugin(surge_alias, {
+  state: state_path,
+  offline: offline,
+  params: params
+})
+
+// CHOWTapeModel CLAP analog tape machine (`org.chowdsp.CHOWTapeModel`).
+// Pins numeric CLAP parameter IDs with 2x live / 4x offline render oversampling
+// (`offline: true` activates `CLAP_RENDER_OFFLINE` so exports use 4x oversampling).
+fn chowtape(mix = 0.32, drive = 0.20, saturation = 0.30, offline = true) = plugin(chowtape_alias, {
+  offline: offline,
+  params: {
+    // Dry/Wet blend
+    p2971918811: clamp(mix, 0.0, 1.0),
+    // Tape Drive
+    p95852938: clamp(drive, 0.0, 1.0),
+    // Tape Saturation
+    p113638: clamp(saturation, 0.0, 1.0),
+    // Tone On/Off (0 = bypass)
+    p620121635: 0.0,
+    // Loss On/Off (0 = bypass)
+    p1856496404: 0.0,
+    // Wow/Flutter On/Off (0 = bypass)
+    p1723790669: 0.0,
+    // Live oversampling factor (1 = 2x)
+    p1222066186: 1.0,
+    // Offline render oversampling factor (2 = 4x)
+    p3117129981: 2.0,
+    // Render-like-RT (0 = allow offline render oversampling factor)
+    p2468200869: 0.0
+  }
+})
+
+// Harder record-head drive/saturation CHOWTape preset with caller-selected wet mix.
+fn chowtape_driven(mix = 0.35, offline = true) = chowtape(mix, 0.42, 0.48, offline)

@@ -56,4 +56,4 @@ track flute_trk = melody -> concert_flute(breath_level = 14%, vib_rate = 5.2Hz)
 
 automate ostinato_trk.glass_ostinato.cutoff in chorus#2 [bars 1..9]: 1.4kHz -> 3.4kHz smooth
 
-gate flute_trk: range(D4..D6)
+check flute_trk: range(D4..D6)

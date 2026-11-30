@@ -1,8 +1,8 @@
-// Standard Library: Vocal Phrasing, Vibrato, Choir, & Prosody Defaults (`std/vocals.mz`)
-// Provides idiomatic vocal modulation profiles, double-tracking parameters,
-// prosody breath ceilings, and a lexical-node choir/guide synth patch.
+// Standard Library: Vocal Phrasing, Lyrics, Expression & Choir Synth (`std/vocals.mz`)
+// Phrase/breath/lyric/slur/prompt/control_mode helpers for `vocal.synth` and
+// `scripts/mz_vocal_worker.py`, plus prosody constants and lexical-node guide/choir patches.
 
-// Prosody phrase-duration ceilings by vocal style (for `gate ...: prosody(...)`)
+// Prosody phrase-duration ceilings by vocal style (for `check ...: prosody(...)`)
 let prosody_max_phrase_ballad: Time = 6.5s
 let prosody_max_phrase_pop: Time = 5.5s
 let prosody_max_phrase_rock: Time = 5.0s
@@ -27,22 +27,129 @@ let double_detune_right: Semitones = 7c
 let double_timing_spread: Time = 14ms
 let choir_trim_db: Db = -5.5dB
 
-// Vocal phrasing vibrato helper for intimate verses.
-fn vibrato_intimate() {
-  vibrato(rate = 4.8Hz, depth = 18c, delay = 280ms)
+// Default SoulX-Singer melody-control vibrato profile (sized for 20-cent F0 bins)
+let vibrato_defaults = {
+  rate_hz: 5.4,
+  depth_cents: 32.0,
+  delay_ms: 240.0,
+  ramp_ms: 250.0
 }
 
-// Vocal phrasing vibrato helper for warm lead choruses.
-fn vibrato_warm_lead() {
-  vibrato(rate = 5.4Hz, depth = 30c, delay = 220ms)
+// Build a `vocal.synth` option record configuring prompt WAV, control mode, and sampler params.
+fn synth_opts(
+  prompt_wav = "",
+  prompt_text = "ah",
+  control_mode = "score",
+  cfg = 3.5,
+  steps = 40,
+  seed = 42,
+  phrase_gap_s = 0.60
+) = {
+  prompt_wav: prompt_wav,
+  prompt_text: prompt_text,
+  control_mode: control_mode,
+  cfg: cfg,
+  steps: steps,
+  seed: seed,
+  phrase_gap_s: phrase_gap_s
 }
 
-// Vocal phrasing vibrato helper for sustained climax notes.
-fn vibrato_soaring() {
-  vibrato(rate = 5.8Hz, depth = 42c, delay = 160ms)
+// Attach a list of syllable strings (`"~"` or `"+"` marks melismatic slur continuation)
+// to the notes of `pattern` in onset order.
+fn sing(pattern, syllables, opts = {}) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  let total = span(pattern)
+  let count = len(ordered)
+  let out = map(range(count), fn(i) => {
+    let n = ordered[i]
+    let tok = if i < len(syllables) { syllables[i] } else { "~" }
+    let is_slur = tok == "~" || tok == "+"
+    merge(n, merge(opts, {
+      tag: if is_slur { "slur" } else { tok },
+      slur: is_slur || n.slur
+    }))
+  })
+  from_notes(out, total)
 }
 
-// Lush stereo choir pad built from detuned saw/triangle voices and vocal formant filters.
+// Tag a vocal pattern's notes with a prompt style label, explicit prompt path, seed, or control mode.
+fn style(pattern, name) = pattern.map_notes(fn(n) => { tag: name })
+fn prompt(pattern, wav_path) = pattern.map_notes(fn(n) => { articulation: wav_path })
+fn seed(pattern, value) = pattern.map_notes(fn(n) => { cc: value })
+fn control(pattern, mode = "score") = pattern.map_notes(fn(n) => { articulation: mode })
+
+// Mark an entrance scoop on the first note of `pattern` (melody control, cents < 0).
+fn scoop(pattern, cents = -65.0, ms = 90.0) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  if len(ordered) == 0 {
+    pattern
+  } else {
+    let first_at = ordered[0].at
+    let semitones = cents / 100.0
+    let dur_frac = clamp(ms / 600.0, 0.04, 0.45)
+    pattern.map_notes(fn(n) => {
+      if n.at == first_at {
+        { bend: semitones, express: merge(n.express, { tuning: [[0.0, semitones], [dur_frac, 0.0], [1.0, 0.0]] }) }
+      } else {
+        {}
+      }
+    })
+  }
+}
+
+// Mark a release pitch fall on the final note of `pattern` (melody control, cents < 0).
+fn fall(pattern, cents = -55.0, ms = 120.0) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  if len(ordered) == 0 {
+    pattern
+  } else {
+    let last_at = ordered[len(ordered) - 1].at
+    let semitones = cents / 100.0
+    let start_frac = clamp(1.0 - ms / 600.0, 0.55, 0.94)
+    pattern.map_notes(fn(n) => {
+      if n.at == last_at {
+        { express: merge(n.express, { tuning: [[0.0, 0.0], [start_frac, 0.0], [1.0, semitones]] }) }
+      } else {
+        {}
+      }
+    })
+  }
+}
+
+// Apply legato glide duration (`glide_s`) to consecutive notes in `pattern`.
+fn glide(pattern, ms = 65.0) {
+  let gs = clamp(ms / 1000.0, 0.0, 0.35)
+  pattern.map_notes(fn(n) => { glide_s: gs, slur: true })
+}
+
+// Apply smooth dynamic contour emphasis across a vocal phrase (`depth_db` 0..6 dB).
+fn dynamics(pattern, from_vel = 0.65, to_vel = 0.92) {
+  let total = max(0.001beats, span(pattern))
+  pattern.map_notes(fn(n) => {
+    let frac = clamp(n.at / total, 0.0, 1.0)
+    { velocity: clamp(from_vel + (to_vel - from_vel) * frac, 0.1, 1.0) }
+  })
+}
+
+// Trim phrase tail slightly to leave an explicit breath gap before the next phrase.
+fn breath_gap(pattern, trim_beats = 0.25beats) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  if len(ordered) == 0 {
+    pattern
+  } else {
+    let last_at = ordered[len(ordered) - 1].at
+    pattern.map_notes(fn(n) => {
+      if n.at == last_at { { dur: max(0.125beats, n.dur - trim_beats) } } else { {} }
+    })
+  }
+}
+
+// Declarative `with ...` vocal vibrato presets (compatible with part `with` clauses).
+fn vibrato_intimate() = vibrato(rate = 4.8Hz, depth = 18c, delay = 280ms)
+fn vibrato_warm_lead() = vibrato(rate = 5.4Hz, depth = 30c, delay = 220ms)
+fn vibrato_soaring() = vibrato(rate = 5.8Hz, depth = 42c, delay = 160ms)
+
+// Lush stereo choir pad built from detuned voices, formant filters, and breath air.
 patch choir_pad(formant_a: Freq = 720Hz, formant_b: Freq = 1.35kHz, warmth: Ratio = 40%) : Instrument {
   node vib = osc.sine(5.1Hz)
   node v_left = osc.saw(note.freq * detune(-8c) + vib * 1.4Hz)
@@ -61,7 +168,8 @@ patch choir_pad(formant_a: Freq = 720Hz, formant_b: Freq = 1.35kHz, warmth: Rati
 // Clean mono guide-vocal synth for sketching melodies before external GPU vocal renders.
 patch vocal_guide(brightness: Freq = 1.9kHz, vib_rate: Freq = 5.3Hz) : Instrument {
   node lfo = osc.sine(vib_rate)
-  node core = osc.saw(note.freq + lfo * 1.8Hz)
+  node vib_env = env.adsr(220ms, 120ms, 100%, 140ms)
+  node core = osc.saw(note.freq + lfo * vib_env * 1.8Hz)
   node sub = osc.sine(note.freq)
   node vowel = filter.svf_bp(core, 950Hz, q = 1.5)
   node body = filter.svf_lp(vowel * 0.6 + sub * 0.4, brightness, q = 0.8)

@@ -80,5 +80,5 @@ bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ -1.0
 
 automate str_trk.chamber_ensemble.cutoff in theme#2 [bars 1..9]: 1.8kHz -> 3.4kHz smooth
 
-gate flute_trk: range(C4..C6)
-gate master: lufs(-15.5LUFS .. -12.0LUFS), true_peak(< -1.0dBTP), crest(> 8.0dB)
+check flute_trk: range(C4..C6)
+check master: lufs(-15.5LUFS .. -12.0LUFS), true_peak(< -1.0dBTP), crest(> 8.0dB)

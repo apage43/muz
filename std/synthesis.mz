@@ -1,0 +1,134 @@
+// Standard Library: Synthesis Building Blocks & Instrument Patches (`std/synthesis.mz`)
+// Modal resonator banks, struck idiophones, supersaw/detuned saw banks, tempo-locked
+// beat LFOs, FM bells, wavetable basses, and subtractive studio synths.
+
+use "std/wavetables.mz" as wt
+
+// Pure helper: build an evenly spaced array of cent detune offsets for a `voices`-wide saw bank.
+fn saw_bank(voices = 5, spread_cents = 14.0) {
+  let n = max(1, round(voices))
+  if n == 1 {
+    [0.0]
+  } else {
+    map(range(n), fn(i) => -spread_cents + (2.0 * spread_cents * i) / (n - 1))
+  }
+}
+
+// Pure helper: build a modal partial table `[{ ratio, decay_s, gain }, ...]` for resonators/IRs.
+fn modal_bank(ratios = [1.0, 2.01, 3.9, 5.4], decays = [1.0, 0.7, 0.5, 0.3], gains = [0.5, 0.3, 0.2, 0.12]) {
+  let n = min(len(ratios), min(len(decays), len(gains)))
+  map(range(n), fn(i) => { ratio: ratios[i], decay_s: decays[i], gain: gains[i] })
+}
+
+// Pure helper: sample a tempo-locked LFO curve over `beats_span` for automation/modulation.
+fn beat_lfo(period_beats = 1beats, depth = 1.0, center = 0.0, phase = 0.0, beats_span = 4beats, steps = 32) {
+  let n = max(2, round(steps))
+  let pts = map(range(n + 1), fn(i) => {
+    let pos = (beats_span * i) / n
+    let cyc = (pos / period_beats) + phase
+    let val = center + depth * sin(6.283185307179586 * cyc)
+    [pos, val]
+  })
+  curve(pts, "smooth")
+}
+
+// Calibrated 4-mode struck idiophone (`resonator` modal bank driven by impulse noise).
+patch struck(decay: Time = 1.0s, brightness: Freq = 6.5kHz) : Instrument {
+  node exc_n = noise.white()
+  node exc_env = env.adsr(1ms, 2ms, 0%, 10ms)
+  node exc = filter.svf_lp(exc_n * exc_env, brightness, q = 0.71)
+  node m1 = resonator(exc, note.freq, decay)
+  node m2 = resonator(exc, note.freq * 2.01, decay * 0.7)
+  node m3 = resonator(exc, note.freq * 3.90, decay * 0.5)
+  node m4 = resonator(exc, note.freq * 5.40, decay * 0.3)
+  node body = m1 * 0.50 + m2 * 0.30 + m3 * 0.20 + m4 * 0.12
+  node tail_env = env.adsr(1ms, 10ms, 100%, decay * 1.5)
+  out stereo(tanh(body * 1.1) * tail_env * note.vel)
+}
+
+// Wide 6-voice supersaw stereo pad with slow drift and expression-tracked filter cutoff.
+patch studio_pad(tone: Freq = 1.8kHz, detune_c: Float = 9.0) : Instrument {
+  node drift_l = osc.sine(0.23Hz)
+  node drift_r = osc.sine(0.29Hz)
+  node s1 = osc.saw(note.freq * detune(-detune_c))
+  node s2 = osc.saw(note.freq * detune(-detune_c * 0.45))
+  node s3 = osc.saw(note.freq * detune(+detune_c * 0.45))
+  node s4 = osc.saw(note.freq * detune(+detune_c))
+  node cut_l = clamp(tone * exp2(note.brightness * 1.5) + drift_l * 140Hz, 80Hz, 14kHz)
+  node cut_r = clamp(tone * exp2(note.brightness * 1.5) + drift_r * 140Hz, 80Hz, 14kHz)
+  node flt_l = filter.svf_lp((s1 + s2) * 0.5, cut_l, q = 0.75)
+  node flt_r = filter.svf_lp((s3 + s4) * 0.5, cut_r, q = 0.75)
+  node env = env.adsr(420ms, 900ms, 74%, 1.1s)
+  out stereo(flt_l * env * note.vel * 0.75, flt_r * env * note.vel * 0.75)
+}
+
+// Expressive subtractive legato lead with sub-octave reinforcement and MPE filter motion.
+patch legato_lead(tone: Freq = 1.2kHz, sub_mix: Ratio = 30%, drive: Ratio = 20%) : Instrument {
+  node main = osc.saw(note.freq)
+  node sub = osc.sine(note.freq * 0.5)
+  node vib = osc.sine(5.4Hz)
+  node cut = clamp(tone * exp2(note.brightness * 2.0 + note.pressure * 0.6) + vib * 40Hz, 90Hz, 12kHz)
+  node body = filter.svf_lp(main + sub * sub_mix, cut, q = 1.15)
+  node env = env.adsr(8ms, 240ms, 65%, 180ms)
+  out stereo(tanh(body * (1.0 + drive * 2.2)) * env * note.vel * 0.8)
+}
+
+// Tempo-synced wavetable morph bass driven by `std/wavetables.mz::formant_bank()`.
+patch wavetable_bass(cutoff: Freq = 2.4kHz, morph_rate: Float = 0.5, warp_amt: Float = 0.25) : Instrument {
+  let frames = wt.formant_bank(16, 128)
+  node beat_lfo_sig = osc.sine(tempo / 60.0 * morph_rate)
+  node pos = clamp(0.5 + beat_lfo_sig * 0.45 + note.expression * 0.25, 0.0, 1.0)
+  node wt_osc = wavetable(frames, freq = note.freq, position = pos, warp_mode = "bend", warp = warp_amt)
+  node sub = osc.sine(note.freq)
+  node flt = filter.svf_lp(wt_osc * 0.75 + sub * 0.45, cutoff, q = 0.95)
+  node env = env.adsr(4ms, 180ms, 72%, 140ms)
+  out stereo(tanh(flt * 1.35) * env * note.vel)
+}
+
+// 2-operator FM bell with decaying modulation index and glassy stereo detune.
+patch fm_bell(mod_ratio: Float = 2.756, index: Float = 2.6, decay: Time = 1.2s) : Instrument {
+  node mod_env = env.adsr(1ms, decay * 0.65, 5%, decay * 0.8)
+  node mod_l = osc.sine(note.freq * mod_ratio * detune(-2c))
+  node mod_r = osc.sine(note.freq * mod_ratio * detune(+2c))
+  node car_l = osc("sine", note.freq, duty = 0.5, fm = mod_l * mod_env * index, phase = 0.0)
+  node car_r = osc("sine", note.freq, duty = 0.5, fm = mod_r * mod_env * index, phase = 0.0)
+  node amp_env = env.adsr(1ms, decay, 8%, decay * 1.1)
+  out stereo(car_l * amp_env * note.vel * 0.7, car_r * amp_env * note.vel * 0.7)
+}
+
+// Damped comb-waveguide pluck with arbitrary delay-line feedback closure.
+patch damped_pluck(damping: Freq = 6.0kHz, feedback: Float = 0.992) : Instrument {
+  node n_src = noise.white()
+  node exc_env = env.adsr(1ms, 3ms, 0%, 6ms)
+  node period = clamp(recip(max(note.freq, 25Hz)), 0.0001s, 0.045s)
+  node dl = delay.read(period, max_s = 0.05s, interp = "allpass")
+  node lp_loop = filter.one_pole_lp(dl, damping)
+  delay.write(dl, n_src * exc_env + lp_loop * feedback, feedback = 1.0, damping = 0.0)
+  node out_env = env.adsr(1ms, 50ms, 100%, 1.8s)
+  out stereo(tanh(dl * 1.2) * out_env * note.vel)
+}
+
+// Evolving nonlinear pad texture combining slow sample-and-hold drift, FM, and ADAA shaping.
+patch moving_texture(tone: Freq = 1.2kHz) : Instrument {
+  let curve_pts = [[-1.0, -0.6], [-0.3, -0.9], [0.0, 0.0], [0.4, 0.9], [1.0, 0.4]]
+  node slow_lfo = osc.sine(0.17Hz)
+  node rand_raw = noise.white()
+  node rand_hold = hold(rand_raw, 2.0Hz)
+  node drift = slew(rand_hold, 600ms, 600ms)
+  node motion = slow_lfo + drift * 0.25
+  node mod_osc = osc.sine(note.freq * 2.01)
+  node car = osc("sine", note.freq, duty = 0.5, fm = mod_osc * motion * 1.4, phase = 0.0)
+  node shaped = shape(car, curve_pts, adaa = true)
+  node cut = clamp(tone * exp2(motion * 0.8), 100Hz, 8kHz)
+  node flt = filter.svf_lp(shaped, cut, q = 0.85)
+  node env = env.adsr(800ms, 1.6s, 72%, 1.8s)
+  out stereo(flt * env * note.vel * 0.7)
+}
+
+// Pure sub-bass sine anchor with gentle second-harmonic warmth.
+patch sub_sine(warmth: Ratio = 12%) : Instrument {
+  node fund = osc.sine(note.freq)
+  node harm = osc.sine(note.freq * 2.0)
+  node env = env.adsr(6ms, 80ms, 92%, 90ms)
+  out stereo((fund + harm * warmth) * env * note.vel * 0.85)
+}

@@ -1,5 +1,5 @@
-// Standard Library: Arrangement Helpers (`std/arrange.mz`)
-// Pure musical constants and structural helpers for section lengths,
+// Standard Library: Arrangement Helpers & Meter Math (`std/arrange.mz`)
+// Pure musical constants, meter/bar math, and structural helpers for section lengths,
 // transition swells, drop-outs, and octave doublings.
 
 // Canonical bar and phrase sizing constants
@@ -33,11 +33,47 @@ let tight_staccato_gate: Ratio = 45%
 let groove_pocket_gate: Ratio = 78%
 let pad_legato_gate: Ratio = 98%
 
-// Tempo transition ratios
+// Tempo transition references
 let ballad_tempo: Bpm = 78bpm
 let midtempo_groove: Bpm = 108bpm
 let driving_rock_tempo: Bpm = 126bpm
 let uptempo_pulse: Bpm = 142bpm
+
+// Beat duration of `count` bars in `meter` (`[beats, unit]`, default `[4, 4]`).
+fn measures(count, meter = [4, 4]) = count * meter[0] * 4beats / meter[1]
+fn bars(count, meter = [4, 4]) = measures(count, meter)
+
+// Build a list of `[beat_pos, [beats, unit]]` meter changes from runs `[[bar_count, meter], ...]`.
+fn meter_changes(runs) {
+  let res = fold(runs, { at: 0beats, changes: [] }, fn(state, run) => {
+    at: state.at + measures(run[0], run[1]),
+    changes: concat(state.changes, [[state.at, run[1]]])
+  })
+  res.changes
+}
+
+// Resolve `{ bar, start, meter, position }` at song beat `at` under `meters`.
+fn bar_at(at, meters = [], default_meter = [4, 4]) {
+  let state = fold(meters, { bars: 0, start: 0beats, meter: default_meter }, fn(s, change) => {
+    if change[0] > at {
+      s
+    } else {
+      {
+        bars: s.bars + round((change[0] - s.start) / measures(1, s.meter)),
+        start: change[0],
+        meter: change[1]
+      }
+    }
+  })
+  let bar_len = measures(1, state.meter)
+  let index = floor((at - state.start) / bar_len)
+  let start = state.start + index * bar_len
+  { bar: state.bars + index + 1, start: start, meter: state.meter, position: at - start }
+}
+
+// Span verification predicates for `check <bool_expr>` assertions.
+fn has_span(pattern, expected_beats) = span(pattern) == expected_beats
+fn fits_within(pattern, max_beats) = span(pattern) <= max_beats
 
 // Compute total bars across a pair of consecutive sections.
 fn phrase_bars(a: Int, b: Int): Int {

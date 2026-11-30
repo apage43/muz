@@ -1,0 +1,158 @@
+// Standard Library: Chord Voicings & Section Arranging (`std/voicings.mz`)
+// Drop-2/drop-3/drop-2-4, shell, spread, power, inversion, voice-leading,
+// section voice splitting, and brass/horn performance gestures.
+
+use "std/gestures.mz" as g
+
+// Rank simultaneous chord notes bottom-to-top at each onset `n.at`.
+fn _rank_note(all_notes, target) {
+  let same = sort_by(filter(all_notes, fn(m) => m.at == target.at), fn(m) => m.pitch)
+  let size = len(same)
+  let rank = fold(range(size), 0, fn(acc, i) => if same[i].pitch == target.pitch { i } else { acc })
+  { rank: rank, size: size, from_top: size - 1 - rank }
+}
+
+// Drop-2 voicing: lowers the second-highest voice of each >= 4-note chord by an octave.
+fn drop2(pattern) {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    if r.size >= 4 && r.from_top == 1 { { pitch: n.pitch - 12 } } else { {} }
+  })
+}
+
+// Drop-3 voicing: lowers the third-highest voice of each >= 4-note chord by an octave.
+fn drop3(pattern) {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    if r.size >= 4 && r.from_top == 2 { { pitch: n.pitch - 12 } } else { {} }
+  })
+}
+
+// Drop-2-and-4 voicing: lowers the 2nd and 4th voices from the top by an octave.
+fn drop24(pattern) {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    if r.size >= 4 && (r.from_top == 1 || r.from_top == 3) { { pitch: n.pitch - 12 } } else { {} }
+  })
+}
+
+// Jazz shell voicing: retains root (rank 0), 3rd (rank 1), and 7th (top voice on >= 4-note chords).
+fn shell(pattern) {
+  let all = notes(pattern)
+  pattern.filter_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    r.rank == 0 || r.rank == 1 || (r.size >= 4 && r.from_top == 0)
+  })
+}
+
+// Wide spread voicing: drops the lowest voice an octave on >= 3-note chords and
+// opens the 2nd-highest voice down an octave on >= 4-note chords.
+fn spread(pattern) {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    if r.size >= 3 && r.rank == 0 {
+      { pitch: n.pitch - 12 }
+    } else {
+      if r.size >= 4 && r.from_top == 1 { { pitch: n.pitch - 12 } } else { {} }
+    }
+  })
+}
+
+// Alias for `spread` matching v1 `spread_voicing`.
+fn spread_voicing(pattern) = spread(pattern)
+
+// Power-chord voicing: keeps the lowest root note and stacks a perfect fifth (+7st)
+// and optional octave (+12st).
+fn power(pattern, octave = true) {
+  let all = notes(pattern)
+  let roots = pattern.filter_notes(fn(n) => _rank_note(all, n).rank == 0)
+  roots.flat_map_notes(fn(n) => {
+    let base = [n, merge(n, { pitch: n.pitch + 7 })]
+    if octave { concat(base, [merge(n, { pitch: n.pitch + 12 })]) } else { base }
+  })
+}
+
+// Invert every chord upward (`steps > 0`) or downward (`steps < 0`) by rotating
+// extreme voices across octaves.
+fn invert(pattern, steps = 1) {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    if steps > 0 {
+      let wraps = floor((steps + r.size - 1 - r.rank) / max(1, r.size))
+      let oct = if r.rank < (steps % max(1, r.size)) { floor(steps / max(1, r.size)) + 1 } else { floor(steps / max(1, r.size)) }
+      { pitch: n.pitch + 12 * oct }
+    } else {
+      if steps < 0 {
+        let down = abs(steps)
+        let oct = if r.from_top < (down % max(1, r.size)) { floor(down / max(1, r.size)) + 1 } else { floor(down / max(1, r.size)) }
+        { pitch: n.pitch - 12 * oct }
+      } else {
+        {}
+      }
+    }
+  })
+}
+
+// Smoothly fold every chord tone into the target pitch window `[low, high]`
+// minimizing leap distance to `center`.
+fn voicelead(pattern, low = 48, high = 72, center = 60) {
+  pattern.map_notes(fn(n) => {
+    let pc = n.pitch % 12
+    let base_oct = floor((center - pc + 6) / 12) * 12 + pc
+    let clamped = if base_oct < low {
+      base_oct + 12
+    } else {
+      if base_oct > high { base_oct - 12 } else { base_oct }
+    }
+    { pitch: clamp(clamped, low, high) }
+  })
+}
+
+// Extract the `index`-th voice counting from the top (0 = lead, 1 = 2nd, ...)
+// of every chord onset in `pattern`.
+fn extract_voice(pattern, index = 0, clamp_top = false) {
+  let all = notes(pattern)
+  pattern.filter_notes(fn(n) => {
+    let r = _rank_note(all, n)
+    let target = if clamp_top { min(index, r.size - 1) } else { index }
+    r.from_top == target
+  })
+}
+
+// Split a voiced chord progression top-down into a record keyed by voice name,
+// where each entry is `{ name, pattern }`.
+fn split_section(pattern, voice_names, clamp_top = false) {
+  let parts = map(range(len(voice_names)), fn(i) => {
+    name: voice_names[i],
+    pattern: extract_voice(pattern, i, clamp_top)
+  })
+  index_by(parts, fn(item) => item.name)
+}
+
+// Brass/horn expression gestures over MPE `tuning` and `expression` lanes.
+fn horn_scoop(pattern, semitones = -2.0, over = 0.075) = pattern.express({
+  tuning: g.bend(semitones, over, 0.0)
+})
+
+fn horn_fall(pattern, semitones = -7.0, start = 0.52, end_vol = 0.25) = pattern.express({
+  tuning: [[0.0, 0.0], [start, 0.0], [1.0, semitones]],
+  expression: [[0.0, 1.0], [start, 0.96], [1.0, end_vol]]
+})
+
+fn horn_doit(pattern, semitones = 5.0, start = 0.62, end_vol = 0.55) = pattern.express({
+  tuning: [[0.0, 0.0], [start, 0.0], [1.0, semitones]],
+  expression: [[0.0, 1.0], [start, 0.92], [1.0, end_vol]]
+})
+
+fn fp_swell(pattern, dip = 0.24, to = 1.0, dip_at = 0.12) = pattern.express({
+  expression: [[0.0, 0.92], [dip_at, dip], [0.92, to], [1.0, to * 0.94]]
+})
+
+fn horn_shake(pattern, rate = 6.5, depth = 0.85, delay = 0.13, fade = 0.11) = pattern.express({
+  tuning: g.vibrato_lfo(rate, depth, delay, fade)
+})

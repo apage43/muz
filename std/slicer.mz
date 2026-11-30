@@ -1,0 +1,132 @@
+// Standard Library: Breakbeat & Audio Loop Slicer (`std/slicer.mz`)
+// Bounded slice zones, choke groups, reverse playback, WSOLA/spectral warp,
+// and pattern rearrangement helpers over `audio_info`, `audio_onsets`, and `sampler.zones`.
+
+// Build bounded slice zone records from an ascending list of `[start_s, end_s]` pairs.
+fn slice_zones(path, bounds, opts = {}) {
+  let cfg = merge({
+    base_key: 36,
+    choke_group: 1,
+    one_shot: false,
+    gain_db: 0.0,
+    warp: "none",
+    stretch: 1.0,
+    reverse: false,
+    reverse_offset: -1
+  }, opts)
+
+  let forward = map(range(len(bounds)), fn(i) => {
+    let pair = bounds[i]
+    let key = cfg.base_key + i
+    {
+      path: path,
+      root_midi: key,
+      lokey: key,
+      hikey: key,
+      offset_s: pair[0],
+      end_s: pair[1],
+      choke_group: cfg.choke_group,
+      one_shot: cfg.one_shot,
+      gain_db: cfg.gain_db,
+      warp: cfg.warp,
+      stretch: cfg.stretch,
+      reverse: cfg.reverse
+    }
+  })
+
+  if cfg.reverse_offset < 0 {
+    forward
+  } else {
+    let reversed = map(range(len(bounds)), fn(i) => {
+      let pair = bounds[i]
+      let key = cfg.base_key + cfg.reverse_offset + i
+      {
+        path: path,
+        root_midi: key,
+        lokey: key,
+        hikey: key,
+        offset_s: pair[0],
+        end_s: pair[1],
+        choke_group: cfg.choke_group,
+        one_shot: cfg.one_shot,
+        gain_db: cfg.gain_db,
+        warp: cfg.warp,
+        stretch: cfg.stretch,
+        reverse: true
+      }
+    })
+    concat(forward, reversed)
+  }
+}
+
+// Build evenly spaced beat-grid slice zones across an audio file (or `[start_s, end_s]`).
+fn grid_zones(path, slices = 16, opts = {}) {
+  let info = audio_info(path)
+  let cfg = merge({ start_s: 0.0, end_s: info.duration_s }, opts)
+  let total = max(0.001, cfg.end_s - cfg.start_s)
+  let step = total / max(1, slices)
+  let bounds = map(range(slices), fn(i) => [cfg.start_s + step * i, cfg.start_s + step * (i + 1)])
+  slice_zones(path, bounds, opts)
+}
+
+// Build transient-aligned slice zones detected by `audio_onsets`.
+fn transient_zones(path, opts = {}) {
+  let info = audio_info(path)
+  let cfg = merge({ threshold: 0.22, min_gap_s: 0.055, max_slices: 32 }, opts)
+  let onsets = audio_onsets(path, cfg.threshold, cfg.min_gap_s, cfg.max_slices)
+  let n = len(onsets)
+  let bounds = map(range(n), fn(i) => {
+    let a = onsets[i]
+    let b = if i + 1 < n { onsets[i + 1] } else { info.duration_s }
+    [a, b]
+  })
+  slice_zones(path, bounds, opts)
+}
+
+// Create a ready-to-play beat-grid sliced `sampler.zones` instrument.
+fn slice_grid(path, slices = 16, opts = {}) {
+  let cfg = merge({ gain_db: 0.0, pan: 0.0 }, opts)
+  sampler.zones(grid_zones(path, slices, opts), { gain_db: cfg.gain_db, pan: cfg.pan })
+}
+
+// Create a ready-to-play transient-sliced `sampler.zones` instrument.
+fn slice_by_onsets(path, opts = {}) {
+  let cfg = merge({ gain_db: 0.0, pan: 0.0 }, opts)
+  sampler.zones(transient_zones(path, opts), { gain_db: cfg.gain_db, pan: cfg.pan })
+}
+
+// WSOLA time-stretched loop instrument preserving drum transients across tempo ratios.
+fn warp_beats(path, stretch = 1.0, slices = 16, opts = {}) {
+  slice_grid(path, slices, merge(opts, { warp: "beats", stretch: stretch }))
+}
+
+// Spectral phase-vocoder stretched loop instrument for harmonic/ambient material.
+fn warp_spectral(path, stretch = 1.0, slices = 8, opts = {}) {
+  slice_grid(path, slices, merge(opts, { warp: "spectral", stretch: stretch }))
+}
+
+// Sequence a list of slice indices (`-1` for rest, or records `{ slice, rev, vel, dur, gate }`)
+// into a first-class playable `Pattern`.
+fn rearrange(items, step = 0.5beats, base_key = 36, opts = {}) {
+  let cfg = merge({ reverse_offset: 24, vel: 0.9, gate: 0.98 }, opts)
+  seq(map(items, fn(item) => {
+    if has(item, "slice") {
+      let h = merge({ slice: -1, rev: false, vel: cfg.vel, dur: step, gate: cfg.gate }, item)
+      if h.slice < 0 {
+        rest(h.dur)
+      } else {
+        let key = base_key + h.slice + (if h.rev { cfg.reverse_offset } else { 0 })
+        note(key, h.dur, velocity = h.vel).gate(h.gate)
+      }
+    } else {
+      if item < 0 {
+        rest(step)
+      } else {
+        note(base_key + item, step, velocity = cfg.vel).gate(cfg.gate)
+      }
+    }
+  }))
+}
+
+// Alias for `rearrange` matching v1 `slicer.hits(...)`.
+fn hits(items, step = 0.5beats, base_key = 36, opts = {}) = rearrange(items, step, base_key, opts)

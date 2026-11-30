@@ -12,8 +12,8 @@ Every `.mz` piece compiles through three explicit, lossless layers:
 
 ## Entry Points
 
-- `mz check` / `mz eval` / `mz fmt` — Lossless CST parsing, static unit/type/effect & prosody verification, and canonical `.mz` formatting.
-- `mz render` / `mz stems` / `mz gate` — Sub-linear checkpointed rendering, content-addressed WavPack stem caching, and deterministic mix/arrangement gates.
+- `mz check` / `mz check --audio` / `mz eval` / `mz fmt` — Lossless CST parsing, static unit/type/effect/monophonic/prosody verification, acoustic BS.1770/true-peak/LTAS checks, and canonical `.mz` formatting.
+- `mz render` / `mz stems` — Sub-linear checkpointed rendering and content-addressed WavPack stem caching across 40 built-in devices and hosted CLAP/VST3 plugins.
 - `mz desk` — Native GPU companion (`rune` + `wgpu`) for live transport, signal-flow mixing, A/B/X blind listening, scale/chord-degree sketching, and CAS-fenced `.mz` overrides (`mz apply`).
 - `mz dawproject` & `Muz2.clap` — Full-fidelity session interchange (`com.plausiblyreliable.muz2.instrument` / `com.plausiblyreliable.muz2.fx`).
 

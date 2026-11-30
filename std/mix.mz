@@ -1,6 +1,7 @@
-// Standard Library: Mixing Strips, Bus Chains, & Mastering Targets (`std/mix.mz`)
-// Idiomatic channel strips, parallel compression settings, saturation FX patches,
-// and quantitative mastering gate targets.
+// Standard Library: Mixing Strips, Creative FX & Mastering Suite (`std/mix.mz`)
+// Full mixing & sound-design toolkit built on the 40 canonical `#50` devices,
+// `rack(...)` parallel/multiband routing with LFO & envelope-follower modulation,
+// `patch : Fx` custom stereo processors, and `curve(...)` automation helpers.
 
 // Standard gain-staging reference levels
 let track_headroom_db: Db = -6.0dB
@@ -18,7 +19,7 @@ let bass_hp_hz: Freq = 32Hz
 let drum_oh_hp_hz: Freq = 140Hz
 let sub_mono_cutoff_hz: Freq = 150Hz
 
-// Mastering gate reference bounds (modern full-band dynamic master)
+// Mastering check reference bounds (modern full-band dynamic master)
 let master_lufs_min: Db = -10.5LUFS
 let master_lufs_max: Db = -8.5LUFS
 let master_lra_max: Db = 9.0LU
@@ -30,51 +31,312 @@ let sub_mono_corr_min: Float = 0.95
 let dynamic_lufs_min: Db = -14.5LUFS
 let dynamic_lufs_max: Db = -12.5LUFS
 
-// Gentle analog-style soft-clip saturator FX patch with lexical node state.
+// --- Level conversions ----------------------------------------------------------------
+
+fn db_of(ratio) = lin_to_db(ratio)
+fn gain_of(level_db) = db_to_lin(level_db)
+
+// --- Core single-device mix builders (`#50` canonical device IDs & params) ------------
+
+fn hp(cutoff = 100Hz, q = 0.707) = fx("fx.hp", { cutoff_hz: cutoff, q: q })
+fn lp(cutoff = 12kHz, q = 0.707) = fx("fx.lp", { cutoff_hz: cutoff, q: q })
+fn bp(cutoff = 1.2kHz, q = 1.0) = fx("fx.bp", { cutoff_hz: cutoff, q: q })
+fn gain(gain_db = 0dB, invert = false) = fx("fx.gain", { gain_db: gain_db, invert: invert })
+
+// Parametric EQ helpers (`mode`: 0=bell, 1=low_shelf, 2=high_shelf, 3=notch).
+fn eq(freq = 1kHz, gain_db = 0dB, q = 1.0, mode = 0) =
+  fx("fx.eq", { frequency_hz: freq, q: q, gain_db: gain_db, mode: mode })
+
+fn low_shelf(freq = 120Hz, gain_db = 0dB, q = 0.707) =
+  fx("fx.eq", { frequency_hz: freq, q: q, gain_db: gain_db, mode: 1 })
+
+fn high_shelf(freq = 8kHz, gain_db = 0dB, q = 0.707) =
+  fx("fx.eq", { frequency_hz: freq, q: q, gain_db: gain_db, mode: 2 })
+
+fn notch(freq = 1kHz, q = 4.0) =
+  fx("fx.eq", { frequency_hz: freq, q: q, gain_db: 0dB, mode: 3 })
+
+// Sidechain or rhythmic ducking compressor.
+fn duck(thresh = -22dB, ratio = 5.0, attack = 6ms, release = 140ms, knee = 4dB) =
+  fx("fx.comp", {
+    threshold_db: thresh,
+    ratio: ratio,
+    attack_ms: attack,
+    release_ms: release,
+    makeup_db: 0dB,
+    knee_db: knee,
+    mix: 1.0
+  })
+
+fn clean(lowcut = 100Hz) = [hp(lowcut, 0.707)]
+
+fn space(size = 0.85, damping = 0.35, pre_delay = 24ms, mix = 1.0) = [
+  fx("fx.reverb", {
+    feedback: clamp(size, 0.1, 0.96),
+    damping: damping,
+    mix: mix,
+    size: size,
+    pre_delay_ms: pre_delay
+  })
+]
+
+// --- Rack-based creative & multiband FX -----------------------------------------------
+
+// Parallel heavy compression blended with the dry signal (`amount`: 0..1).
+fn parallel_compression(amount = 0.25, thresh = -25dB, ratio = 6.0, makeup = 8dB) = rack(
+  [[
+    fx("fx.comp", { threshold_db: thresh, ratio: ratio, attack_ms: 15ms, release_ms: 120ms, makeup_db: 0dB }),
+    fx("fx.gain", { gain_db: makeup })
+  ]],
+  mods = [],
+  mix = clamp(amount, 0.0, 1.0)
+)
+
+// Sinusoidal amplitude tremolo via `rack` LFO targeting `fx.gain.gain_db`.
+fn tremolo(rate = 2.0Hz, depth_db = 3.0) = rack(
+  [[fx("fx.gain", { gain_db: 0dB })]],
+  mods = [{
+    source: "lfo_sine",
+    target: "0.0.gain_db",
+    base: -depth_db,
+    rate_hz: rate,
+    depth: depth_db,
+    phase: 0.0
+  }],
+  mix = 1.0
+)
+
+// Envelope-follower resonant auto-filter via `rack` modulation targeting `fx.lp.cutoff_hz`.
+fn auto_filter(base = 400Hz, sensitivity = 5000.0, attack = 5ms, release = 150ms, q = 1.2) = rack(
+  [[fx("fx.lp", { cutoff_hz: base, q: q })]],
+  mods = [{
+    source: "envelope_follower",
+    target: "0.0.cutoff_hz",
+    base: base,
+    depth: sensitivity,
+    attack_ms: attack,
+    release_ms: release
+  }],
+  mix = 1.0
+)
+
+// Stereo multi-stage allpass phaser with optional L/R LFO phase `spread` (cycles).
+fn phaser(
+  rate = 0.4Hz,
+  center = 1000Hz,
+  depth = 700.0,
+  stages = 4,
+  feedback = 0.3,
+  spread = 0.25,
+  mix = 0.5
+) {
+  let cascade = fx("fx.allpass", { frequency_hz: center, stages: stages, feedback: feedback, mix: 1.0 })
+  if spread == 0.0 {
+    rack(
+      [[cascade]],
+      mods = [{
+        source: "lfo_sine",
+        target: "0.0.frequency_hz",
+        base: center,
+        rate_hz: rate,
+        depth: depth,
+        phase: 0.0
+      }],
+      mix = clamp(mix, 0.0, 1.0)
+    )
+  } else {
+    rack(
+      [
+        { devices: [cascade, fx("fx.stereo", { pan: -1.0 }), fx("fx.gain", { gain_db: -3.0103dB })] },
+        { devices: [cascade, fx("fx.stereo", { pan: 1.0 }), fx("fx.gain", { gain_db: -3.0103dB })] }
+      ],
+      mods = [
+        { source: "lfo_sine", target: "0.0.frequency_hz", base: center, rate_hz: rate, depth: depth, phase: 0.0 },
+        { source: "lfo_sine", target: "1.0.frequency_hz", base: center, rate_hz: rate, depth: depth, phase: spread }
+      ],
+      mix = clamp(mix, 0.0, 1.0)
+    )
+  }
+}
+
+// 3-band upward + downward multiband compressor (OTT-style) built on a flat
+// Linkwitz-Riley crossover (`fx.lp` / `fx.hp` + `fx.allpass` phase alignment +
+// `fx.gain` invert on mid band) and dual-action `fx.comp` inside `rack(...)`.
+fn ott(
+  depth = 0.5,
+  time = 1.0,
+  gain_db = 0dB,
+  low_hz = 88Hz,
+  high_hz = 2500Hz,
+  low_db = 0dB,
+  mid_db = 0dB,
+  high_db = 0dB
+) {
+  let t = max(0.1, time)
+  let low_band = [
+    fx("fx.lp", { cutoff_hz: low_hz, q: 0.5 }),
+    fx("fx.allpass", { frequency_hz: high_hz, stages: 1, feedback: 0.0, mix: 1.0 }),
+    fx("fx.comp", {
+      threshold_db: -28dB,
+      ratio: 6.0,
+      attack_ms: clamp(48.0 * t, 0.1, 200.0),
+      release_ms: clamp(280.0 * t, 10.0, 2000.0),
+      makeup_db: clamp(5.0 + low_db, -24.0, 24.0),
+      upward: 1.0,
+      upward_threshold_db: -42dB,
+      upward_ratio: 4.0,
+      knee_db: 6dB,
+      mix: 1.0
+    })
+  ]
+  let mid_band = [
+    fx("fx.hp", { cutoff_hz: low_hz, q: 0.5 }),
+    fx("fx.lp", { cutoff_hz: high_hz, q: 0.5 }),
+    fx("fx.gain", { gain_db: 0dB, invert: true }),
+    fx("fx.comp", {
+      threshold_db: -26dB,
+      ratio: 6.0,
+      attack_ms: clamp(22.0 * t, 0.1, 200.0),
+      release_ms: clamp(280.0 * t, 10.0, 2000.0),
+      makeup_db: clamp(5.0 + mid_db, -24.0, 24.0),
+      upward: 1.0,
+      upward_threshold_db: -40dB,
+      upward_ratio: 4.0,
+      knee_db: 6dB,
+      mix: 1.0
+    })
+  ]
+  let high_band = [
+    fx("fx.hp", { cutoff_hz: low_hz, q: 0.5 }),
+    fx("fx.hp", { cutoff_hz: high_hz, q: 0.5 }),
+    fx("fx.comp", {
+      threshold_db: -24dB,
+      ratio: 8.0,
+      attack_ms: clamp(13.0 * t, 0.1, 200.0),
+      release_ms: clamp(130.0 * t, 10.0, 2000.0),
+      makeup_db: clamp(6.0 + high_db, -24.0, 24.0),
+      upward: 1.0,
+      upward_threshold_db: -38dB,
+      upward_ratio: 4.0,
+      knee_db: 6dB,
+      mix: 1.0
+    })
+  ]
+  rack([low_band, mid_band, high_band], mods = [], mix = clamp(depth, 0.0, 1.0), gain_db = gain_db)
+}
+
+// Cascaded allpass phase-smear stack (Disperser style) around `frequency_hz`.
+fn disperser(frequency_hz = 200Hz, amount = 3, pinch = 0.0, mix = 1.0) {
+  let count = max(1, min(8, round(amount)))
+  let fb = clamp(pinch, -0.95, 0.95)
+  let unit = fx("fx.allpass", { frequency_hz: frequency_hz, stages: 12, feedback: fb, mix: 1.0, pinch: fb })
+  rack([map(range(count), fn(i) => unit)], mods = [], mix = clamp(mix, 0.0, 1.0))
+}
+
+// Cathedral shimmer reverb: HP cleanup -> allpass diffusion -> pitch shift -> reverb -> LP sheen.
+fn shimmer(decay = 0.88, pitch_st = 12.0, damping = 0.35, tone = 5500Hz, mix = 0.35) = rack(
+  [[
+    fx("fx.hp", { cutoff_hz: 250Hz, q: 0.707 }),
+    fx("fx.allpass", { frequency_hz: 900Hz, stages: 6, feedback: 0.25, mix: 1.0 }),
+    fx("fx.pitch_shift", { semitones: clamp(pitch_st, -24.0, 24.0), cents: 8.0, window_ms: 58ms, mix: 1.0 }),
+    fx("fx.reverb", { feedback: clamp(decay, 0.2, 0.96), damping: damping, mix: 1.0, size: 0.92, pre_delay_ms: 32ms }),
+    fx("fx.lp", { cutoff_hz: clamp(tone, 500.0, 18000.0), q: 0.707 })
+  ]],
+  mods = [],
+  mix = clamp(mix, 0.0, 1.0)
+)
+
+// Tuned sympathetic string resonance bed preset.
+fn sympathetic_bed(decay_s = 5.0s, damping = 0.35, mix = 0.3, gain_db = 0dB) = fx("fx.sympathetic", {
+  decay_s: decay_s,
+  damping: clamp(damping, 0.0, 1.0),
+  mix: clamp(mix, 0.0, 1.0),
+  gain_db: gain_db
+})
+
+// Crystalline granular cloud preset with gentle spray and stereo diffusion.
+fn glass_cloud(pitch_st = 0.0, spray = 0.35, density = 14.0, mix = 0.4, freeze = 0.0) = fx("fx.granular", {
+  grain_ms: 160ms,
+  density: clamp(density, 1.0, 40.0),
+  pitch_st: clamp(pitch_st, -24.0, 24.0),
+  spray: clamp(spray, 0.0, 1.0),
+  freeze: freeze,
+  mix: clamp(mix, 0.0, 1.0)
+})
+
+// Stereo widening with optional Haas micro-delay and mono-below bass anchor.
+fn widen(width = 1.35, haas_ms = 0ms, mono_below = 140Hz) = fx("fx.stereo", {
+  width: clamp(width, 0.0, 2.0),
+  haas_ms: haas_ms,
+  mono_below_hz: mono_below,
+  pan: 0.0
+})
+
+// Frequency-split stereo widener: keeps everything below `split_hz` solid mono while
+// widening air and presence above `split_hz`.
+fn wide_above(split_hz = 250Hz, width = 1.5, haas_ms = 0ms) = rack(
+  [
+    [fx("fx.lp", { cutoff_hz: split_hz, q: 0.5 }), fx("fx.stereo", { width: 0.0, mono_below_hz: split_hz, pan: 0.0 })],
+    [fx("fx.hp", { cutoff_hz: split_hz, q: 0.5 }), fx("fx.stereo", { width: clamp(width, 0.0, 2.0), haas_ms: haas_ms, pan: 0.0 })]
+  ],
+  mods = [],
+  mix = 1.0
+)
+
+// Build a step-curve automation window gating delay/reverb send throws around selected notes.
+fn throws(pattern, level_db = -12.0, base_db = -96.0, tail_beats = 0.5beats) {
+  let ordered = sort_by(notes(pattern), fn(n) => n.at)
+  let raw_windows = map(ordered, fn(n) => [n.at, n.at + n.dur * n.gate + tail_beats])
+  let merged = fold(raw_windows, [], fn(acc, w) => {
+    if len(acc) == 0 {
+      [w]
+    } else {
+      let last = acc[len(acc) - 1]
+      if w[0] <= last[1] {
+        concat(acc[0..(len(acc) - 1)], [[last[0], max(last[1], w[1])]])
+      } else {
+        concat(acc, [w])
+      }
+    }
+  })
+  let pts = flatten(map(merged, fn(w) => [[w[0], level_db], [w[1], base_db]]))
+  if len(pts) == 0 {
+    curve([[0beats, base_db]], "step")
+  } else {
+    curve(if pts[0][0] > 0beats { concat([[0beats, base_db]], pts) } else { pts }, "step")
+  }
+}
+
+// Mastering chain: sub-rumble HP + gentle glue compression + true-peak lookahead limiter.
+fn master(ceiling = -1.0dB, thresh = -16dB, ratio = 1.5) = [
+  fx("fx.hp", { cutoff_hz: 25Hz, q: 0.707 }),
+  fx("fx.comp", { threshold_db: thresh, ratio: ratio, attack_ms: 30ms, release_ms: 180ms, knee_db: 4dB }),
+  fx("fx.limiter", { ceiling_db: ceiling, release_ms: 60ms, lookahead_ms: 5ms, gain_db: 0dB })
+]
+
+// --- Custom stereo `patch : Fx` processors (`audio.in_l`, `audio.in_r`) ---------------
+
+// Gentle analog-style soft-clip saturator FX patch with oversampled warm rolloff.
 patch tape_warmth(drive: Ratio = 22%, tone: Freq = 11.5kHz) : Fx {
-  node input_l = osc.sine(0Hz)
-  node lpf = filter.one_pole_lp(input_l, tone)
-  out stereo(tanh(lpf * (1 + drive * 2.0)))
+  oversample(2)
+  node lpf_l = filter.one_pole_lp(audio.in_l, tone)
+  node lpf_r = filter.one_pole_lp(audio.in_r, tone)
+  out stereo(tanh(lpf_l * (1.0 + drive * 2.0)), tanh(lpf_r * (1.0 + drive * 2.0)))
 }
 
-// High-pass + warm saturation cleanup FX patch.
+// High-pass + warm transformer preamp FX patch.
 patch clean_preamp(hp_freq: Freq = 80Hz, warmth: Ratio = 15%) : Fx {
-  node input_sig = osc.sine(0Hz)
-  node hpf = filter.svf_hp(input_sig, hp_freq, q = 0.71)
-  out stereo(tanh(hpf * (1 + warmth * 1.6)))
+  node hpf_l = filter.svf_hp(audio.in_l, hp_freq, q = 0.71)
+  node hpf_r = filter.svf_hp(audio.in_r, hp_freq, q = 0.71)
+  out stereo(tanh(hpf_l * (1.0 + warmth * 1.6)), tanh(hpf_r * (1.0 + warmth * 1.6)))
 }
 
-// Lead vocal insert chain: high-pass cleanup + controlled 3.5:1 compression.
-fn vocal_strip(hp_cut: Freq = 105Hz, thresh: Db = -18dB) {
-  [hp(hp_cut), comp(thresh = thresh, ratio = 3.5)]
-}
+// --- Idiomatic channel strip presets (preserved v2 API) -------------------------------
 
-// Rhythm guitar crunch insert chain: low-end trim + musical amp drive.
-fn guitar_crunch_strip(hp_cut: Freq = 85Hz, gain: Ratio = 42%) {
-  [hp(hp_cut), amp.crunch(gain = gain)]
-}
-
-// Clean guitar insert chain: high-pass + gentle dynamic leveling.
-fn guitar_clean_strip(hp_cut: Freq = 90Hz, thresh: Db = -16dB) {
-  [hp(hp_cut), comp(thresh = thresh, ratio = 2.2)]
-}
-
-// Bass guitar / synth bass insert chain: sub-rumble filter + solid 4:1 glue.
-fn bass_strip(hp_cut: Freq = 32Hz, thresh: Db = -14dB) {
-  [hp(hp_cut), comp(thresh = thresh, ratio = 4.0)]
-}
-
-// Drum bus glue chain: light punchy compression.
-fn drum_bus_strip(thresh: Db = -12dB) {
-  [hp(28Hz), comp(thresh = thresh, ratio = 3.0)]
-}
-
-// Parallel drum crush bus chain: heavy compression for blended punch.
-fn parallel_drum_crush(thresh: Db = -26dB) {
-  [hp(60Hz), comp(thresh = thresh, ratio = 8.0)]
-}
-
-// Master bus polish chain: sub-rumble safety + subtle 1.8:1 bus glue.
-fn master_glue_strip(thresh: Db = -10dB) {
-  [hp(24Hz), comp(thresh = thresh, ratio = 1.8)]
-}
+fn vocal_strip(hp_cut: Freq = 105Hz, thresh: Db = -18dB) = [hp(hp_cut), comp(thresh = thresh, ratio = 3.5)]
+fn guitar_crunch_strip(hp_cut: Freq = 85Hz, gain: Ratio = 42%) = [hp(hp_cut), amp.crunch(gain = gain)]
+fn guitar_clean_strip(hp_cut: Freq = 90Hz, thresh: Db = -16dB) = [hp(hp_cut), comp(thresh = thresh, ratio = 2.2)]
+fn bass_strip(hp_cut: Freq = 32Hz, thresh: Db = -14dB) = [hp(hp_cut), comp(thresh = thresh, ratio = 4.0)]
+fn drum_bus_strip(thresh: Db = -12dB) = [hp(28Hz), comp(thresh = thresh, ratio = 3.0)]
+fn parallel_drum_crush(thresh: Db = -26dB) = [hp(60Hz), comp(thresh = thresh, ratio = 8.0)]
+fn master_glue_strip(thresh: Db = -10dB) = [hp(24Hz), comp(thresh = thresh, ratio = 1.8)]
