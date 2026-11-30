@@ -86,13 +86,13 @@ fn transient_zones(path, opts = {}) {
 // Create a ready-to-play beat-grid sliced `sampler.zones` instrument.
 fn slice_grid(path, slices = 16, opts = {}) {
   let cfg = merge({ gain_db: 0.0, pan: 0.0 }, opts)
-  sampler.zones(grid_zones(path, slices, opts), { gain_db: cfg.gain_db, pan: cfg.pan })
+  sampler.zones(grid_zones(path, slices, merge(opts, { gain_db: 0.0 })), { gain_db: cfg.gain_db, pan: cfg.pan })
 }
 
 // Create a ready-to-play transient-sliced `sampler.zones` instrument.
 fn slice_by_onsets(path, opts = {}) {
   let cfg = merge({ gain_db: 0.0, pan: 0.0 }, opts)
-  sampler.zones(transient_zones(path, opts), { gain_db: cfg.gain_db, pan: cfg.pan })
+  sampler.zones(transient_zones(path, merge(opts, { gain_db: 0.0 })), { gain_db: cfg.gain_db, pan: cfg.pan })
 }
 
 // WSOLA time-stretched loop instrument preserving drum transients across tempo ratios.

@@ -185,6 +185,7 @@ fn ott(
       upward: 1.0,
       upward_threshold_db: -42dB,
       upward_ratio: 4.0,
+      max_up_db: 18.0,
       knee_db: 6dB,
       mix: 1.0
     })
@@ -202,6 +203,7 @@ fn ott(
       upward: 1.0,
       upward_threshold_db: -40dB,
       upward_ratio: 4.0,
+      max_up_db: 18.0,
       knee_db: 6dB,
       mix: 1.0
     })
@@ -218,6 +220,7 @@ fn ott(
       upward: 1.0,
       upward_threshold_db: -38dB,
       upward_ratio: 4.0,
+      max_up_db: 20.0,
       knee_db: 6dB,
       mix: 1.0
     })
@@ -229,7 +232,7 @@ fn ott(
 fn disperser(frequency_hz = 200Hz, amount = 3, pinch = 0.0, mix = 1.0) {
   let count = max(1, min(8, round(amount)))
   let fb = clamp(pinch, -0.95, 0.95)
-  let unit = fx("fx.allpass", { frequency_hz: frequency_hz, stages: 12, feedback: fb, mix: 1.0, pinch: fb })
+  let unit = fx("fx.allpass", { frequency_hz: frequency_hz, stages: 12, feedback: fb, mix: 1.0, pinch: 0.0 })
   rack([map(range(count), fn(i) => unit)], mods = [], mix = clamp(mix, 0.0, 1.0))
 }
 

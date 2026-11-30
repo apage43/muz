@@ -30,9 +30,9 @@ fn partials_to_frame(partials, size = 128, target_rms = 0.65) {
   normalize_frame(raw, target_rms)
 }
 
-// Talking vowel morph bank: `oo -> ah -> ee -> yoi` (16 frames, 128 samples/frame).
+// Talking vowel morph bank: `oo -> ah -> ee -> yoi` (16 frames, 128 samples/frame, 48 harmonics).
 fn formant_bank(frames = 16, size = 128) {
-  let harmonics = 32
+  let harmonics = 48
   let f1s = [3.2, 8.2, 3.4, 5.2]
   let f2s = [8.5, 14.5, 24.5, 19.5]
   let f3s = [24.0, 28.5, 36.5, 34.0]
@@ -88,10 +88,10 @@ fn monster_growl(frames = 16, size = 128) {
   })
 }
 
-// Glassy inharmonic-cluster-to-bright metallic bell bank (16 frames, 128 samples/frame).
+// Glassy inharmonic-cluster-to-bright metallic bell bank (16 frames, 128 samples/frame, 48 harmonics).
 fn metallic_bell(frames = 16, size = 128) {
-  let harmonics = 32
-  let clangs = [1, 2, 3, 5, 7, 10, 11, 13, 17, 19, 23, 29, 31]
+  let harmonics = 48
+  let clangs = [1, 2, 3, 5, 7, 10, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
   map(range(frames), fn(fi) => {
     let t = fi / max(1, frames - 1)
     let partials = map(range(harmonics), fn(i) => {
@@ -102,7 +102,7 @@ fn metallic_bell(frames = 16, size = 128) {
       } else {
         if hit > 0.5 {
           let slope = _lerp(1.65, 0.45, t)
-          let shimmer = _gauss(k, _lerp(7.0, 25.0, t), _lerp(4.0, 10.0, t))
+          let shimmer = _gauss(k, _lerp(7.0, 29.0, t), _lerp(4.0, 12.0, t))
           (0.35 + 1.15 * shimmer) / pow(k, slope * 0.55)
         } else {
           (0.06 * t * t) / pow(k, 0.8)
@@ -115,13 +115,13 @@ fn metallic_bell(frames = 16, size = 128) {
   })
 }
 
-// Warm 303 sawtooth morphing into squelchy resonant narrow pulse (16 frames, 128 samples/frame).
+// Warm 303 sawtooth morphing into squelchy resonant narrow pulse (16 frames, 128 samples/frame, 48 harmonics).
 fn acid_morph(frames = 16, size = 128) {
-  let harmonics = 32
+  let harmonics = 48
   map(range(frames), fn(fi) => {
     let t = fi / max(1, frames - 1)
     let duty = _lerp(0.5, 0.16, t)
-    let res_center = _lerp(4.0, 18.0, t)
+    let res_center = _lerp(4.0, 20.0, t)
     let res_width = _lerp(3.5, 1.8, t)
     let res_boost = _lerp(0.15, 1.85, pow(t, 0.85))
     let partials = map(range(harmonics), fn(i) => {
@@ -130,7 +130,7 @@ fn acid_morph(frames = 16, size = 128) {
       let pulse_amp = abs(sin(_pi * k * duty)) / k
       let base = _lerp(saw_amp, pulse_amp * 1.45, t)
       let squelch = 1.0 + res_boost * _gauss(k, res_center, res_width)
-      let tilt = 1.0 / (1.0 + pow(k / _lerp(18.0, 32.0, t), 2.0))
+      let tilt = 1.0 / (1.0 + pow(k / _lerp(22.0, 44.0, t), 2.0))
       let phase = 0.04 * k * t
       [k, base * squelch * tilt, phase]
     })
@@ -138,9 +138,9 @@ fn acid_morph(frames = 16, size = 128) {
   })
 }
 
-// Stacked harmonic / supersaw chord frames (16 frames, 128 samples/frame).
+// Stacked harmonic / supersaw chord frames (16 frames, 128 samples/frame, 48 harmonics).
 fn hyper_chord(frames = 16, size = 128) {
-  let harmonics = 32
+  let harmonics = 48
   let chord_tones = [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 30, 32]
   map(range(frames), fn(fi) => {
     let t = fi / max(1, frames - 1)
