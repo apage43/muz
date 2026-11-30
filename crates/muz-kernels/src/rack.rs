@@ -1,4 +1,8 @@
-use crate::{processor::Ramp, state::State};
+use crate::{
+    fx::{balance, follow},
+    processor::{Ramp, db_gain},
+    state::State,
+};
 use muz_rt::*;
 use muz_types::*;
 
@@ -13,23 +17,15 @@ pub struct RackKernel {
     align: Vec<Vec<[f32; 2]>>,
     cursors: Vec<u32>,
     latency: u32,
+    branch_mix: Vec<BranchMix>,
+    mods: Vec<Modulation>,
+    mod_events: Vec<GestureEvent>,
 }
 impl RackKernel {
     pub fn new(id: NodeId, rate: u32, branches: Vec<RackBranch>) -> Self {
-        let delays: Vec<_> = branches
-            .iter()
-            .map(|b| {
-                b.iter()
-                    .fold(0u32, |n, k| n.saturating_add(k.latency_frames()))
-            })
-            .collect();
-        let latency = delays.iter().copied().max().unwrap_or(0);
-        let align = delays
-            .into_iter()
-            .chain([0])
-            .map(|d| vec![[0.; 2]; (latency - d) as usize])
-            .collect();
+        let (latency, align) = alignment(&branches);
         let cursors = vec![0; branches.len() + 1];
+        let branch_mix = vec![BranchMix::default(); branches.len()];
         Self {
             id,
             rate,
@@ -43,14 +39,171 @@ impl RackKernel {
             latency,
             align,
             cursors,
+            branch_mix,
+            mods: Vec::new(),
+            mod_events: Vec::new(),
         }
     }
+    pub fn from_spec(id: NodeId, rate: u32, spec: &RackSpec) -> Self {
+        let branches = spec
+            .branches
+            .iter()
+            .map(|b| {
+                b.devices
+                    .iter()
+                    .map(|d| crate::instantiate_kernel(d, rate))
+                    .collect()
+            })
+            .collect();
+        let mut rack = Self::new(id, rate, branches);
+        for (mix, b) in rack.branch_mix.iter_mut().zip(&spec.branches) {
+            mix.gain_db = b.gain_db;
+            mix.pan = b.pan;
+        }
+        for m in &spec.modulations {
+            let bi = m.target.branch_index as usize;
+            let di = m.target.device_index as usize;
+            let Some(branch) = spec.branches.get(bi) else {
+                continue;
+            };
+            let target = if let Some(d) = branch.devices.get(di) {
+                let param = if m.target.param_id.is_empty() {
+                    m.target.param
+                } else if let Some(p) = d.spec.params.iter().find(|p| p.id == m.target.param_id) {
+                    p.index
+                } else {
+                    continue;
+                };
+                Target::Device(di, param)
+            } else if di == u16::MAX as usize {
+                // The frozen branch schema has no device index for the branch's mix controls.
+                let name = if m.target.param_id.is_empty() {
+                    ["gain_db", "pan", "mute", "invert"]
+                        .get(m.target.param.0 as usize)
+                        .copied()
+                        .unwrap_or("")
+                } else {
+                    &m.target.param_id
+                };
+                match name {
+                    "gain_db" => Target::Gain,
+                    "pan" => Target::Pan,
+                    "mute" => Target::Mute,
+                    "invert" => Target::Invert,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            rack.mods.push(Modulation {
+                spec: m.clone(),
+                target,
+                envelope: 0.,
+                values: [0.; TILE],
+            });
+        }
+        rack.mod_events = Vec::with_capacity(rack.mods.len() * TILE);
+        rack
+    }
+
     pub(crate) fn configure(&mut self, mix: f32) {
         self.initial = mix;
         self.mix.set(mix, 0);
     }
 }
-fn aligned(buffer: &mut [[f32; 2]], cursor: &mut u32, input: [f32; 2]) -> [f32; 2] {
+#[derive(Clone, Copy, Default)]
+struct BranchMix {
+    gain_db: f32,
+    pan: f32,
+    mute: bool,
+    invert: bool,
+}
+impl BranchMix {
+    fn apply(self, sample: [f32; 2]) -> [f32; 2] {
+        let gain = if self.mute {
+            0.
+        } else {
+            db_gain(self.gain_db.clamp(-160., 48.)) * if self.invert { -1. } else { 1. }
+        };
+        balance(sample.map(|v| v * gain), self.pan)
+    }
+}
+
+enum Target {
+    Device(usize, ParamIdx),
+    Gain,
+    Pan,
+    Mute,
+    Invert,
+}
+struct Modulation {
+    spec: RackModSpec,
+    target: Target,
+    envelope: f32,
+    values: [f32; TILE],
+}
+payload!(Modulation, envelope);
+impl Modulation {
+    fn value(&mut self, frame: u64, rate: f32, input: f32) -> f32 {
+        use RackModSource::*;
+        let s = &self.spec;
+        let phase = ((frame as f64 * f64::from(s.rate_hz) / f64::from(rate) + f64::from(s.phase))
+            .rem_euclid(1.)) as f32;
+        let wave = match s.source {
+            LfoSine => (std::f32::consts::TAU * phase).sin(),
+            LfoTriangle => 1. - 4. * (phase - 0.5).abs(),
+            LfoSaw => 2. * phase - 1.,
+            LfoSquare => {
+                if phase < 0.5 {
+                    1.
+                } else {
+                    -1.
+                }
+            }
+            EnvelopeFollower => {
+                self.envelope = follow(self.envelope, input, s.attack_ms, s.release_ms, rate);
+                self.envelope
+            }
+        };
+        s.base_value + s.depth * wave
+    }
+}
+
+pub(crate) fn subslice(t: TransportSlice, start: usize, n: usize) -> TransportSlice {
+    let tick = |i: usize| {
+        ScoreTick(
+            (i128::from(t.start_tick.0)
+                + (i128::from(t.end_tick.0) - i128::from(t.start_tick.0)) * i as i128
+                    / i128::from(t.frames.max(1))) as i64,
+        )
+    };
+    TransportSlice {
+        start_frame: t.start_frame + start as u64,
+        frames: n as u32,
+        start_tick: tick(start),
+        end_tick: tick(start + n),
+    }
+}
+
+fn alignment(branches: &[RackBranch]) -> (u32, Vec<Vec<[f32; 2]>>) {
+    let delays: Vec<_> = branches
+        .iter()
+        .map(|branch| {
+            branch
+                .iter()
+                .fold(0u32, |sum, k| sum.saturating_add(k.latency_frames()))
+        })
+        .collect();
+    let latency = delays.iter().copied().max().unwrap_or(0);
+    let align = delays
+        .into_iter()
+        .chain([0])
+        .map(|delay| vec![[0.; 2]; (latency - delay) as usize])
+        .collect();
+    (latency, align)
+}
+
+pub(crate) fn aligned(buffer: &mut [[f32; 2]], cursor: &mut u32, input: [f32; 2]) -> [f32; 2] {
     if buffer.is_empty() {
         return input;
     }
@@ -63,6 +216,7 @@ impl SnapshotBlob for RackKernel {
         10 + self.mix.bytes()
             + self.cursors.bytes()
             + self.align.bytes()
+            + self.mods.bytes()
             + self
                 .branches
                 .iter()
@@ -84,10 +238,11 @@ impl SnapshotBlob for RackKernel {
             });
         }
         let mut w = SnapshotWriter::new(dst);
-        w.write_header(0x52434b32, 1, rate)?;
+        w.write_header(0x52434b32, 2, rate)?;
         self.mix.encode(&mut w)?;
         self.cursors.encode(&mut w)?;
         self.align.encode(&mut w)?;
+        self.mods.encode(&mut w)?;
         let mut pos = w.position();
         for k in self.branches.iter().flatten() {
             pos += k.write_snapshot(rate, &mut dst[pos..])?;
@@ -96,7 +251,13 @@ impl SnapshotBlob for RackKernel {
     }
     fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
         let mut r = SnapshotReader::new(src);
-        r.read_header(0x52434b32, 1, rate)?;
+        r.read_header(0x52434b32, 2, rate)?;
+        if rate != self.rate {
+            return Err(SnapshotError::SampleRateMismatch {
+                expected: self.rate,
+                found: rate,
+            });
+        }
         let required = self.snapshot_byte_len();
         if src.len() < required {
             return Err(SnapshotError::BufferTooSmall {
@@ -106,6 +267,7 @@ impl SnapshotBlob for RackKernel {
         self.mix.decode(&mut r)?;
         self.cursors.decode(&mut r)?;
         self.align.decode(&mut r)?;
+        self.mods.decode(&mut r)?;
         for k in self.branches.iter_mut().flatten() {
             k.read_snapshot(rate, r.read_bytes(k.snapshot_byte_len())?)?;
         }
@@ -126,14 +288,21 @@ impl AudioKernel for RackKernel {
         }
     }
     fn reset(&mut self, rate: u32) {
-        self.rate = rate;
         self.mix.set(self.initial, 0);
-        self.cursors.fill(0);
-        for b in &mut self.align {
-            b.fill([0.; 2]);
+        for m in &mut self.mods {
+            m.envelope = 0.;
         }
+        self.cursors.fill(0);
         for k in self.branches.iter_mut().flatten() {
             k.reset(rate);
+        }
+        if self.rate != rate {
+            self.rate = rate;
+            (self.latency, self.align) = alignment(&self.branches);
+        } else {
+            for b in &mut self.align {
+                b.fill([0.; 2]);
+            }
         }
     }
     fn process(&mut self, t: TransportSlice, events: &[GestureEvent], a: &mut AudioBlock<'_>) {
@@ -152,27 +321,50 @@ impl AudioKernel for RackKernel {
             let side: [_; 2] = std::array::from_fn(|i| channel(a.sidechain, i));
             let sc = [&side[0][..n], &side[1][..n]];
             let mut sum = [[0.; TILE]; 2];
-            let tick = |i: usize| {
-                ScoreTick(
-                    t.start_tick.0
-                        + (((t.end_tick.0 as i128 - t.start_tick.0 as i128) * i as i128
-                            / a.frames as i128) as i64),
-                )
-            };
-            let slice = TransportSlice {
-                start_frame: t.start_frame + start as u64,
-                frames: n as u32,
-                start_tick: tick(start),
-                end_tick: tick(start + n),
-            };
+            let slice = subslice(t, start, n);
+            let detector = if a.sidechain.is_empty() { &dry } else { &side };
+            for m in &mut self.mods {
+                for i in 0..n {
+                    let level = detector[0][i].abs().max(detector[1][i].abs());
+                    m.values[i] = m.value(
+                        slice.start_frame + i as u64,
+                        a.sample_rate.max(1) as f32,
+                        level,
+                    );
+                }
+            }
             for (b, chain) in self.branches.iter_mut().enumerate() {
                 let mut input = dry;
                 let mut output = [[0.; TILE]; 2];
-                for k in chain {
+                for (d, k) in chain.iter_mut().enumerate() {
+                    self.mod_events.clear();
+                    let sources = self.mods.iter().filter_map(|m| {
+                        if let Target::Device(di, param) = m.target
+                            && m.spec.target.branch_index as usize == b
+                            && di == d
+                        {
+                            Some((m, param))
+                        } else {
+                            None
+                        }
+                    });
+                    if sources.clone().next().is_some() {
+                        for i in 0..n {
+                            for (m, param) in sources.clone() {
+                                self.mod_events.push(GestureEvent {
+                                    sample_offset: i as u32,
+                                    kind: GestureKind::ParamSet {
+                                        param,
+                                        value: m.values[i],
+                                    },
+                                });
+                            }
+                        }
+                    }
                     let [l, r] = &mut output;
                     k.process(
                         slice,
-                        &[],
+                        &self.mod_events,
                         &mut AudioBlock {
                             inputs: &[&input[0][..n], &input[1][..n]],
                             outputs: &mut [&mut l[..n], &mut r[..n]],
@@ -183,11 +375,26 @@ impl AudioKernel for RackKernel {
                     );
                     std::mem::swap(&mut input, &mut output);
                 }
+                let branch_mods = self.mods.iter().filter(|m| {
+                    m.spec.target.branch_index as usize == b
+                        && !matches!(m.target, Target::Device(..))
+                });
                 for i in 0..n {
+                    let mut mix = self.branch_mix[b];
+                    for m in branch_mods.clone() {
+                        let value = m.values[i];
+                        match m.target {
+                            Target::Gain => mix.gain_db = value,
+                            Target::Pan => mix.pan = value,
+                            Target::Mute => mix.mute = value >= 0.5,
+                            Target::Invert => mix.invert = value >= 0.5,
+                            Target::Device(..) => unreachable!(),
+                        }
+                    }
                     let y = aligned(
                         &mut self.align[b],
                         &mut self.cursors[b],
-                        [input[0][i], input[1][i]],
+                        mix.apply([input[0][i], input[1][i]]),
                     );
                     for ch in 0..2 {
                         sum[ch][i] += y[ch];

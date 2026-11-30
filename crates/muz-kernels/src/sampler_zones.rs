@@ -52,6 +52,9 @@ payload!(Zones, voices, frame, next);
 pub struct SampleZoneKernel(Engine<Zones>);
 impl SampleZoneKernel {
     pub const DEVICE_ID: &'static str = "sampler.zones";
+    pub fn configure(&mut self, param: ParamIdx, value: f32) {
+        self.0.configure(param, value);
+    }
     pub fn new(id: NodeId, rate: u32, zones: Vec<SampleZoneSpec>) -> io::Result<Self> {
         Self::with_pans(id, rate, zones.into_iter().map(|z| (z, 0.)))
     }

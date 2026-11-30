@@ -1,0 +1,943 @@
+use crate::{
+    engine::{Engine, Unit},
+    fx::{
+        Biquad, DelayLine, FilterState, allpass, allpass_coeff, balance, eq_coeff, follow, lowpass,
+        make_unit, smoothing, wet_mix,
+    },
+    processor::db_gain,
+};
+use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
+use std::{f32::consts::TAU, f64::consts::PI};
+
+macro_rules! effect {
+    ($name:ty, $magic:expr, $state:ident, $rate:ident, $reset:block) => {
+        impl Unit for $name {
+            const MAGIC: u32 = $magic;
+            fn reset(&mut self, $rate: u32) {
+                let $state = self;
+                $reset
+            }
+            fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+                self.sample(p, rate.max(1.), x.map(safe)).map(safe)
+            }
+        }
+    };
+}
+fn safe(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(-1e6, 1e6)
+    } else {
+        0.
+    }
+}
+fn peak(x: [f32; 2]) -> f32 {
+    x[0].abs().max(x[1].abs())
+}
+fn level(x: f32) -> f32 {
+    20. * x.max(1e-12).log10()
+}
+fn phase_step(phase: &mut f64, frequency: f32, rate: f32) -> f32 {
+    let u = *phase as f32;
+    *phase = (*phase + f64::from(frequency) / f64::from(rate)).rem_euclid(1.);
+    u
+}
+fn random(state: &mut u32) -> f32 {
+    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    (*state >> 8) as f32 / 16_777_216.
+}
+fn frames(ms: f32, rate: u32) -> usize {
+    (f64::from(ms) * 0.001 * f64::from(rate)).ceil() as usize
+}
+
+state!(
+    struct Peak {
+        time: u64,
+        amplitude: f32,
+    }
+);
+#[derive(Default)]
+struct Limiter {
+    line: DelayLine,
+    queue: Vec<Peak>,
+    head: u32,
+    count: u32,
+    time: u64,
+    gain: f32,
+    delay: u32,
+    initial_ms: f32,
+}
+payload!(Limiter, line, queue, head, count, time, gain);
+effect!(Limiter, 0x4c494d32, s, rate, {
+    s.delay = frames(s.initial_ms, rate) as u32;
+    s.line.reset(s.delay as usize + 3);
+    s.queue.resize(s.delay as usize + 2, Peak::default());
+    s.queue.fill(Peak::default());
+    s.head = 0;
+    s.count = 0;
+    s.time = 0;
+    s.gain = 1.;
+});
+impl Limiter {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let input = x.map(|v| safe(v * db_gain(p[3].clamp(-96., 48.))));
+        let ceiling = db_gain(p[0].clamp(-96., 0.));
+        let incoming_peak = peak(input);
+        let len = self.queue.len();
+        let mut head = self.head as usize % len;
+        let mut count = (self.count as usize).min(len - 1);
+        while count > 0 && self.queue[head].time < self.time.saturating_sub(u64::from(self.delay)) {
+            head = (head + 1) % len;
+            count -= 1;
+        }
+        while count > 0 && self.queue[(head + count - 1) % len].amplitude <= incoming_peak {
+            count -= 1;
+        }
+        self.queue[(head + count) % len] = Peak {
+            time: self.time,
+            amplitude: incoming_peak,
+        };
+        self.head = head as u32;
+        self.count = (count + 1) as u32;
+        self.time += 1;
+        let window_gain = (ceiling / self.queue[head].amplitude.max(ceiling)).min(1.);
+        let attack = p[2].clamp(0., self.initial_ms) * 0.2;
+        self.gain = follow(self.gain, window_gain, p[1], attack, rate);
+        let delayed = if self.delay == 0 {
+            input
+        } else {
+            self.line.read(self.delay as f32)
+        };
+        self.line.push(input);
+        let gain = self.gain.min(ceiling / peak(delayed).max(ceiling));
+        delayed.map(|v| v * gain)
+    }
+}
+
+struct Lookahead(Engine<Limiter>);
+impl AudioKernel for Lookahead {
+    fn node_id(&self) -> NodeId {
+        self.0.node_id()
+    }
+    fn latency_frames(&self) -> u32 {
+        self.0.unit.delay
+    }
+    fn horizon(&self) -> RenderHorizon {
+        self.0.horizon()
+    }
+    fn reset(&mut self, rate: u32) {
+        self.0.reset(rate);
+    }
+    fn process(&mut self, t: TransportSlice, e: &[GestureEvent], a: &mut AudioBlock<'_>) {
+        self.0.process(t, e, a);
+    }
+}
+impl SnapshotBlob for Lookahead {
+    fn snapshot_byte_len(&self) -> usize {
+        self.0.snapshot_byte_len()
+    }
+    fn write_snapshot(&self, rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        self.0.write_snapshot(rate, dst)
+    }
+    fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        self.0.read_snapshot(rate, src)
+    }
+}
+
+#[derive(Default)]
+struct Chorus {
+    delay: DelayLine,
+    phase: f64,
+}
+payload!(Chorus, delay, phase);
+effect!(Chorus, 0x43485232, s, rate, {
+    s.delay.reset(frames(100., rate) + 3);
+    s.phase = 0.;
+});
+impl Chorus {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let phase = phase_step(&mut self.phase, p[0].clamp(0., 20.), rate);
+        let voices = (p[4].round() as usize).clamp(1, 8);
+        let offset = p[5].clamp(0., 1.) * 0.5;
+        let depth = p[1].clamp(0., 40.);
+        let center = p[2].clamp(1., 60.).max(depth + 0.5);
+        let mut y = [0.; 2];
+        for i in 0..voices {
+            let ph = phase + i as f32 / voices as f32;
+            for (ch, wet) in y.iter_mut().enumerate() {
+                let time = center + depth * (TAU * (ph + ch as f32 * offset)).sin();
+                *wet += self.delay.read(time * 0.001 * rate)[ch] / voices as f32;
+            }
+        }
+        self.delay.push(std::array::from_fn(|ch| {
+            x[ch] + p[3].clamp(-0.95, 0.95) * y[ch]
+        }));
+        wet_mix(x, y, p[6])
+    }
+}
+
+state!(
+    struct Disperser {
+        stages: [[f32; 32]; 2],
+        last: [f32; 2],
+    }
+);
+effect!(Disperser, 0x41505032, s, _rate, {
+    *s = Self::default();
+});
+impl Disperser {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let n = (p[1].round() as usize).clamp(1, 32);
+        let y = std::array::from_fn(|ch| {
+            let mut wet = x[ch] + p[2].clamp(-0.95, 0.95) * self.last[ch];
+            for (i, z) in self.stages[ch][..n].iter_mut().enumerate() {
+                let octave = (2. * i as f32 / (n - 1).max(1) as f32 - 1.) * p[4].clamp(-4., 4.);
+                let c = allpass_coeff(p[0] * octave.exp2(), rate);
+                wet = allpass(z, wet, c);
+            }
+            self.last[ch] = wet;
+            wet
+        });
+        wet_mix(x, y, p[3])
+    }
+}
+
+#[derive(Default)]
+struct PitchShift {
+    delay: DelayLine,
+    phase: f64,
+}
+payload!(PitchShift, delay, phase);
+effect!(PitchShift, 0x50534832, s, rate, {
+    s.delay.reset(frames(250., rate) + 4);
+    s.phase = 0.;
+});
+impl PitchShift {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let ratio = ((p[0] + p[1] * 0.01).clamp(-48., 48.) / 12.).exp2();
+        let window = p[2].clamp(5., 250.) * 0.001 * rate;
+        let phase = phase_step(&mut self.phase, (1. - ratio) * rate / window.max(1.), rate);
+        let other = (phase + 0.5).fract();
+        let a = self.delay.read(1. + phase * window);
+        let b = self.delay.read(1. + other * window);
+        let w = 0.5 - 0.5 * (TAU * phase).cos();
+        self.delay.push(x);
+        let shifted = wet_mix(b, a, w);
+        wet_mix(x, shifted, p[3] * ((ratio - 1.).abs() * 100.).min(1.))
+    }
+}
+
+state!(
+    struct Sympathetic {
+        modes: [[f32; 2]; 24],
+        low: f32,
+    }
+);
+effect!(Sympathetic, 0x53594d32, s, _rate, {
+    *s = Self::default();
+});
+impl Sympathetic {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let input = 0.5 * (x[0] + x[1]);
+        let low = lowpass(&mut self.low, input, 1800., rate);
+        let damping = p[1].clamp(0., 1.);
+        let input = input + damping * (low - input);
+        let mut y = [0.; 2];
+        for (i, z) in self.modes.iter_mut().enumerate() {
+            let f = 82.4069 * (i as f32 / 12.).exp2();
+            if f >= rate * 0.45 {
+                break;
+            }
+            let pole =
+                (-6.907755 * (1. + damping * i as f32 / 6.) / (p[0].clamp(0.01, 30.) * rate)).exp();
+            let (sin, cos) = (TAU * f / rate).sin_cos();
+            let re = pole * (cos * z[0] - sin * z[1]) + (1. - pole) * input;
+            z[1] = pole * (sin * z[0] + cos * z[1]);
+            z[0] = re;
+            let ch = i % 2;
+            y[ch] += re * 0.5;
+            y[1 - ch] += re * 0.2;
+        }
+        wet_mix(x, y.map(|v| v * db_gain(p[3].clamp(-96., 36.))), p[2])
+    }
+}
+
+state!(
+    struct Grain {
+        position: f64,
+        age: u32,
+        length: u32,
+        step: f64,
+        pan: f32,
+    }
+);
+#[derive(Default)]
+struct Granular {
+    line: DelayLine,
+    grains: [Grain; 16],
+    spawn: f64,
+    rng: u32,
+}
+payload!(Granular, line, grains, spawn, rng);
+effect!(Granular, 0x47524e32, s, rate, {
+    s.line.reset(frames(3000., rate) + 4);
+    s.grains.fill(Grain::default());
+    s.spawn = 1.;
+    s.rng = 0x8bbf3f11;
+});
+impl Granular {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let length = (p[0].clamp(5., 300.) * 0.001 * rate).round().max(2.) as u32;
+        if self.spawn >= 1. {
+            self.spawn = self.spawn.fract();
+            if let Some(grain) = self.grains.iter_mut().find(|g| g.length == 0) {
+                let step = f64::from((p[2].clamp(-24., 24.) / 12.).exp2());
+                let spray = f64::from(p[3].clamp(0., 1.) * rate * random(&mut self.rng));
+                let back = (step.max(1.) * f64::from(length) + spray + 2.)
+                    .min(self.line.capacity() as f64 - 2.);
+                *grain = Grain {
+                    position: self.line.position() - back,
+                    age: 0,
+                    length,
+                    step,
+                    pan: 0.6 * (2. * random(&mut self.rng) - 1.),
+                };
+            }
+        }
+        self.spawn += f64::from(p[1].clamp(0., 150.) / rate);
+        let mut wet = [0.; 2];
+        let mut weight = 0.;
+        for g in self.grains.iter_mut().filter(|g| g.length > 0) {
+            let phase = g.age as f32 / g.length as f32;
+            let window = 0.5 - 0.5 * (TAU * phase).cos();
+            let v = balance(self.line.at(g.position), g.pan);
+            for ch in 0..2 {
+                wet[ch] += v[ch] * window;
+            }
+            weight += window;
+            g.position += g.step;
+            g.age += 1;
+            if g.age >= g.length {
+                g.length = 0;
+            }
+        }
+        if p[4] < 0.5 {
+            self.line.push(x);
+        }
+        wet_mix(x, wet.map(|v| v / weight.max(1.)), p[5])
+    }
+}
+
+#[derive(Default)]
+struct Stereo {
+    delay: DelayLine,
+    side_low: f32,
+}
+payload!(Stereo, delay, side_low);
+effect!(Stereo, 0x53544532, s, rate, {
+    s.delay.reset(frames(60., rate) + 3);
+    s.side_low = 0.;
+});
+impl Stereo {
+    fn sample(&mut self, p: &[f32], rate: f32, mut x: [f32; 2]) -> [f32; 2] {
+        let delay = self.delay.read(p[1].abs().min(60.) * 0.001 * rate);
+        self.delay.push(x);
+        if p[1].abs() >= 0.001 {
+            let ch = usize::from(p[1] >= 0.);
+            x[ch] = delay[ch];
+        }
+        let mid = 0.5 * (x[0] + x[1]);
+        let side = 0.5 * (x[0] - x[1]);
+        let bass = lowpass(&mut self.side_low, side, p[2], rate);
+        let side = (side - if p[2] > 0. { bass } else { 0. }) * p[0].clamp(0., 4.);
+        balance([mid + side, mid - side], p[3])
+    }
+}
+
+fn shaper(x: f32, mode: u32) -> f32 {
+    match mode {
+        1 => {
+            if x >= 0. {
+                -(-x).exp_m1()
+            } else {
+                0.5 * (2. * x).exp_m1()
+            }
+        }
+        2 => x.clamp(-1., 1.),
+        3 => 1. - ((x + 1.).rem_euclid(4.) - 2.).abs(),
+        4 => x.abs().min(1.),
+        _ => x.tanh(),
+    }
+}
+state!(
+    struct Drive {
+        previous: [f32; 2],
+        tone: [f32; 2],
+        dc: [f32; 2],
+    }
+);
+effect!(Drive, 0x44525632, s, _rate, {
+    *s = Self::default();
+});
+impl Drive {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let mode = p[1].round() as u32;
+        let bias = p[3].clamp(-1., 1.);
+        let zero = shaper(bias, mode);
+        let drive = p[0].clamp(0., 64.);
+        let wet = std::array::from_fn(|ch| {
+            for sub in 1..=4 {
+                let v = self.previous[ch] + (x[ch] - self.previous[ch]) * sub as f32 * 0.25;
+                lowpass(
+                    &mut self.tone[ch],
+                    shaper(drive * v + bias, mode) - zero,
+                    p[2],
+                    rate * 4.,
+                );
+            }
+            self.previous[ch] = x[ch];
+            self.tone[ch] - lowpass(&mut self.dc[ch], self.tone[ch], 9., rate)
+        });
+        wet_mix(x, wet, p[4]).map(|v| v * db_gain(p[5].clamp(-96., 36.)))
+    }
+}
+
+#[derive(Default)]
+struct Tape {
+    delay: DelayLine,
+    phase: [f64; 2],
+    low: [f32; 2],
+    rng: u32,
+}
+payload!(Tape, delay, phase, low, rng);
+effect!(Tape, 0x54415032, s, rate, {
+    s.delay.reset(frames(40., rate) + 3);
+    s.phase = [0.; 2];
+    s.low = [0.; 2];
+    s.rng = 0xdd1f4831;
+});
+impl Tape {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let wow = TAU * phase_step(&mut self.phase[0], p[1].clamp(0., 20.), rate);
+        let flutter = TAU * phase_step(&mut self.phase[1], p[3].clamp(0., 150.), rate);
+        let depth = [p[2].clamp(0., 10.), p[4].clamp(0., 5.)];
+        let drive = p[0].clamp(0.01, 64.);
+        self.delay
+            .push(x.map(|v| (drive * v).tanh() / drive.tanh().max(0.01)));
+        let noise = db_gain(p[5].clamp(-160., -12.));
+        let wet = std::array::from_fn(|ch| {
+            let jitter = depth[0] * (wow + ch as f32 * 0.19).sin()
+                + depth[1] * (flutter + ch as f32 * 0.4).sin();
+            let back = (1. + (1. + depth[0] + depth[1] + jitter) * rate * 0.001).max(1.);
+            let dry = self.delay.read(back)[ch];
+            lowpass(&mut self.low[ch], dry, p[6], rate) + noise * (2. * random(&mut self.rng) - 1.)
+        });
+        wet_mix(x, wet, p[7])
+    }
+}
+
+const SPRINGS_MS: [f32; 3] = [31.7, 38.9, 44.3];
+
+#[derive(Default)]
+struct Spring {
+    lines: Vec<DelayLine>,
+    phase: [f64; 3],
+    dispersion: [[f32; 8]; 2],
+    damping: [f32; 3],
+    input_low: [f32; 2],
+}
+payload!(Spring, lines, phase, dispersion, damping, input_low);
+effect!(Spring, 0x53505232, s, rate, {
+    s.lines.resize_with(3, DelayLine::default);
+    for (line, ms) in s.lines.iter_mut().zip(SPRINGS_MS) {
+        line.reset(frames(ms + 2., rate) + 4);
+    }
+    s.phase = [0.; 3];
+    s.dispersion = [[0.; 8]; 2];
+    s.damping = [0.; 3];
+    s.input_low = [0.; 2];
+});
+impl Spring {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let boing = p[1].clamp(0., 1.);
+        let decay = p[0].clamp(0.05, 20.);
+        let damping = p[2].clamp(0., 1.);
+        let freq = 10_000. * (1. - 0.95 * damping).powi(2) + 350.;
+        let excitation: [f32; 2] = std::array::from_fn(|ch| {
+            let dry = x[ch] - lowpass(&mut self.input_low[ch], x[ch], 80., rate);
+            let mut y = (dry * 1.7).tanh();
+            let c = 0.16 + 0.56 * boing + ch as f32 * 0.018;
+            for z in &mut self.dispersion[ch] {
+                y = allpass(z, y, c);
+            }
+            y
+        });
+        let y: [f32; 3] = std::array::from_fn(|i| {
+            let phase = phase_step(&mut self.phase[i], [0.73, 1.07, 1.31][i], rate);
+            self.lines[i].read((SPRINGS_MS[i] + (TAU * phase).sin() * boing * 0.28) * rate * 0.001)
+                [0]
+        });
+        let cross = y.iter().sum::<f32>() / 3.;
+        let drives = [
+            excitation[0],
+            0.5 * (excitation[0] + excitation[1]),
+            excitation[1],
+        ];
+        for i in 0..3 {
+            let feedback = (-6.907755 * SPRINGS_MS[i] * 0.001 / decay).exp();
+            let v = lowpass(&mut self.damping[i], 0.9 * y[i] - 0.1 * cross, freq, rate);
+            self.lines[i].push([0.35 * drives[i] + feedback * v; 2]);
+        }
+        wet_mix(x, [y[0] + 0.45 * y[1], y[2] + 0.45 * y[1]], p[3])
+    }
+}
+
+#[derive(Default)]
+struct Rotary {
+    horn: DelayLine,
+    drum: DelayLine,
+    crossover: [f32; 2],
+    phase: [f64; 2],
+    speed: [f32; 2],
+}
+payload!(Rotary, horn, drum, crossover, phase, speed);
+effect!(Rotary, 0x524f5432, s, rate, {
+    s.horn.reset(frames(16., rate) + 3);
+    s.drum.reset(frames(16., rate) + 3);
+    s.crossover = [0.; 2];
+    s.phase = [0., 0.37];
+    s.speed = [0.; 2];
+});
+impl Rotary {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let drive = p[3].clamp(0., 32.);
+        let input = 0.5 * (x[0] + x[1]);
+        let input = if drive <= 0.001 {
+            input
+        } else {
+            (drive * input).tanh() / drive.tanh()
+        };
+        let low = lowpass(&mut self.crossover[0], input, 800., rate);
+        let low = lowpass(&mut self.crossover[1], low, 800., rate);
+        self.horn.push([input - low; 2]);
+        self.drum.push([low; 2]);
+        let mut y = [0.; 2];
+        for (i, line) in [&self.horn, &self.drum].into_iter().enumerate() {
+            let target = p[0].clamp(0., 16.) * [1., 0.79][i];
+            let accel = [7., 3.5][i] / rate;
+            self.speed[i] += (target - self.speed[i]).clamp(-accel, accel);
+            let ph = phase_step(&mut self.phase[i], self.speed[i], rate);
+            let depth = p[i + 1].clamp(0., 1.);
+            for (ch, v) in y.iter_mut().enumerate() {
+                let facing = (TAU * (ph + if ch == 0 { 0.16 } else { -0.16 })).cos();
+                let delay = 1. + (5. - facing * depth * [2.8, 1.6][i]) * 0.001 * rate;
+                *v += line.read(delay)[ch] * (1. - 0.42 * depth * (1. - facing));
+            }
+        }
+        wet_mix(x, y, p[4])
+    }
+}
+
+fn filter_mode(state: &mut FilterState, x: f32, f: f32, q: f32, mode: u32, rate: f32) -> f32 {
+    if mode == 3 {
+        x - state.filter(x, f, q, 2, rate) / q
+    } else {
+        state.filter(x, f, q, mode, rate)
+    }
+}
+state!(
+    struct EnvelopeFilter {
+        envelope: f32,
+        filters: [FilterState; 2],
+    }
+);
+effect!(EnvelopeFilter, 0x454e4632, s, _rate, {
+    *s = Self::default();
+});
+impl EnvelopeFilter {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        self.envelope = follow(self.envelope, peak(x), p[3], p[4], rate);
+        let f = p[0].clamp(0., rate)
+            + p[1].clamp(-rate, rate) * (p[5].clamp(0., 100.) * self.envelope).clamp(0., 1.);
+        let q = p[2].clamp(0.1, 30.);
+        let mode = p[6].round() as u32;
+        let y =
+            std::array::from_fn(|ch| filter_mode(&mut self.filters[ch], x[ch], f, q, mode, rate));
+        wet_mix(x, y, p[7])
+    }
+}
+
+state!(
+    struct Bitcrusher {
+        held: [f32; 2],
+        remaining: u32,
+    }
+);
+effect!(Bitcrusher, 0x42544332, s, _rate, {
+    *s = Self::default();
+});
+impl Bitcrusher {
+    fn sample(&mut self, p: &[f32], _: f32, x: [f32; 2]) -> [f32; 2] {
+        let period = p[1].round().clamp(1., 256.) as u32;
+        if self.remaining == 0 || self.remaining >= period {
+            let scale = (p[0].round().clamp(1., 24.) - 1.).exp2();
+            self.held = x.map(|v| (v * scale).round() / scale);
+            self.remaining = period;
+        }
+        self.remaining -= 1;
+        wet_mix(x, self.held, p[2])
+    }
+}
+
+state!(
+    struct DynamicEq {
+        detector: [FilterState; 2],
+        eq: [Biquad; 2],
+        cut: f32,
+    }
+);
+effect!(DynamicEq, 0x44595132, s, _rate, {
+    *s = Self::default();
+});
+impl DynamicEq {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let q = p[1].clamp(0.1, 30.);
+        let mode = (p[7].round() as u32).min(3);
+        let keyed = std::array::from_fn(|ch| {
+            let detect_mode = match mode {
+                1 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            self.detector[ch].filter(x[ch], p[0], q, detect_mode, rate)
+                / if detect_mode == 2 { q } else { 1. }
+        });
+        let over = (level(peak(keyed)) - p[2]).max(0.);
+        let cut = (over * (1. - p[3].clamp(1., 40.).recip())).min(p[4].abs().min(60.));
+        self.cut = follow(self.cut, cut, p[5], p[6], rate);
+        let coeff = eq_coeff(p[0], q, -self.cut, if mode == 3 { 0 } else { mode }, rate);
+        std::array::from_fn(|ch| self.eq[ch].tick(x[ch], coeff))
+    }
+}
+
+state!(
+    struct Transient {
+        envelopes: [f32; 3],
+    }
+);
+effect!(Transient, 0x54524132, s, _rate, {
+    *s = Self::default();
+});
+impl Transient {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let input = peak(x);
+        let fast = p[2].clamp(0.1, 100.);
+        let slow = p[3].clamp(fast, 2000.);
+        for (i, time) in [fast, (fast * slow).sqrt(), slow].into_iter().enumerate() {
+            self.envelopes[i] = follow(self.envelopes[i], input, time, time * 2., rate);
+        }
+        let [fast, medium, slow] = self.envelopes.map(level);
+        let a = ((fast - medium).max(0.) / 10.).tanh();
+        let s = ((slow - fast).max(0.) / 14.).tanh();
+        let gate = ((fast.max(slow) + 80.) / 20.).clamp(0., 1.);
+        let gain = db_gain(gate * (a * p[0].clamp(-36., 36.) + s * p[1].clamp(-36., 36.)));
+        wet_mix(x, x.map(|v| gain * v), p[4])
+    }
+}
+
+state!(
+    struct MorphFilter {
+        filters: [FilterState; 2],
+    }
+);
+effect!(MorphFilter, 0x4d4f5232, s, _rate, {
+    *s = Self::default();
+});
+impl MorphFilter {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let morph = p[2].clamp(0., 1.5) * 2.;
+        let i = (morph as usize).min(2);
+        let mix = morph - i as f32;
+        let q = p[1].clamp(0.1, 30.);
+        let drive = p[3].clamp(0., 32.);
+        let y = std::array::from_fn(|ch| {
+            let v = if drive <= 0.001 {
+                x[ch]
+            } else {
+                (x[ch] * drive).tanh() / drive.tanh()
+            };
+            let filter = &mut self.filters[ch];
+            let previous = *filter;
+            let low = filter.filter(v, p[0], q, 0, rate);
+            let band = 0.5 * (filter.ic1 + previous.ic1);
+            let high = v - band / q - low;
+            let modes = [low, band / q, high, high + low];
+            modes[i] + (modes[i + 1] - modes[i]) * mix
+        });
+        wet_mix(x, y, p[4])
+    }
+}
+
+const BRANCH_STAGES: usize = 6;
+/// Complete elliptic integral of the first kind K(m) via arithmetic-geometric mean.
+fn ellipk_agm(m: f64) -> f64 {
+    let mut a = 1.0_f64;
+    let mut b = (1.0 - m).max(1e-30).sqrt();
+    for _ in 0..32 {
+        let next_a = 0.5 * (a + b);
+        let next_b = (a * b).sqrt();
+        if (next_a - next_b).abs() <= 1e-15 * next_a {
+            a = next_a;
+            break;
+        }
+        a = next_a;
+        b = next_b;
+    }
+    PI / (2.0 * a)
+}
+
+/// Jacobi elliptic `cn(u, m) / sn(u, m)` via descending Landen transformation.
+fn ellip_cn_over_sn(u: f64, m: f64) -> f64 {
+    let mut a = [0.0_f64; 32];
+    let mut c = [0.0_f64; 32];
+    a[0] = 1.0;
+    let mut b_cur = (1.0 - m).max(1e-30).sqrt();
+    c[0] = m.max(0.0).sqrt();
+    let mut n = 0usize;
+    while n + 1 < a.len() && c[n].abs() > 1e-15 {
+        let an = a[n];
+        let bn = b_cur;
+        a[n + 1] = 0.5 * (an + bn);
+        b_cur = (an * bn).sqrt();
+        c[n + 1] = 0.5 * (an - bn);
+        n += 1;
+    }
+    let mut phi = (1u64 << n) as f64 * a[n] * u;
+    for k in (1..=n).rev() {
+        let ratio = (c[k] / a[k] * phi.sin()).clamp(-1.0, 1.0);
+        phi = 0.5 * (phi + ratio.asin());
+    }
+    let (sn, cn) = phi.sin_cos();
+    cn / sn.max(1e-30)
+}
+
+/// Design a 12-pole (6+6) equal-ripple 90-degree phase-splitting allpass pair
+/// over `[f_lo, f_hi]` warped through the bilinear transform at `sample_rate`.
+fn design_hilbert_12(sample_rate: f64) -> ([f64; BRANCH_STAGES], [f64; BRANCH_STAGES]) {
+    let f_lo = 20.0_f64.min(sample_rate * 0.05).max(1.0);
+    let f_hi = 20_000.0_f64.min(sample_rate * 0.47).max(f_lo * 2.0);
+    let f_min = (PI * f_lo / sample_rate).tan();
+    let f_max = (PI * f_hi / sample_rate).tan();
+    let kp = (f_min / f_max).clamp(1e-9, 0.999);
+    let m = 1.0 - kp * kp;
+    let big_k = ellipk_agm(m);
+
+    let mut gains_i = [0.0_f64; BRANCH_STAGES];
+    let mut gains_q = [0.0_f64; BRANCH_STAGES];
+    let total = (BRANCH_STAGES * 2) as f64;
+    for r in 1..=(BRANCH_STAGES * 2) {
+        let u = (2 * r - 1) as f64 * big_k / (2.0 * total);
+        let g = (f_max * ellip_cn_over_sn(u, m)).max(1e-12);
+        let alpha = g / (1.0 + g);
+        let idx = (r - 1) / 2;
+        if r % 2 == 1 {
+            gains_i[idx] = alpha;
+        } else {
+            gains_q[idx] = alpha;
+        }
+    }
+    (gains_i, gains_q)
+}
+
+#[inline]
+fn allpass_cascade(
+    gains: &[f64; BRANCH_STAGES],
+    state: &mut [f64; BRANCH_STAGES],
+    mut x: f64,
+) -> f64 {
+    for k in 0..BRANCH_STAGES {
+        let s = state[k];
+        let v = (x - s) * gains[k];
+        let lp = v + s;
+        state[k] = lp + v;
+        x = 2.0 * lp - x;
+    }
+    x
+}
+
+#[derive(Default)]
+struct FrequencyShift {
+    gains: [[f64; BRANCH_STAGES]; 2],
+    state_i: [[f64; BRANCH_STAGES]; 2],
+    state_q: [[f64; BRANCH_STAGES]; 2],
+    phase: [f64; 2],
+    last: [f32; 2],
+}
+payload!(FrequencyShift, state_i, state_q, phase, last);
+effect!(FrequencyShift, 0x46515332, s, rate, {
+    *s = Self::default();
+    let (i, q) = design_hilbert_12(f64::from(rate.max(1)));
+    s.gains = [i, q];
+});
+impl FrequencyShift {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let y = std::array::from_fn(|ch| {
+            let v = f64::from(x[ch] + p[2].clamp(-0.95, 0.95) * self.last[ch]);
+            let a = allpass_cascade(&self.gains[0], &mut self.state_i[ch], v);
+            let b = allpass_cascade(&self.gains[1], &mut self.state_q[ch], v);
+            let hz = p[0] + p[1] * if ch == 0 { 1. } else { -1. };
+            let phase = phase_step(
+                &mut self.phase[ch],
+                hz.clamp(-rate * 0.49, rate * 0.49),
+                rate,
+            );
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(phase)).sin_cos();
+            let wet = safe((a * cos - b * sin) as f32);
+            self.last[ch] = wet;
+            wet
+        });
+        wet_mix(x, y, p[3])
+    }
+}
+
+#[derive(Default)]
+struct Stutter {
+    line: DelayLine,
+    holding: u32,
+    anchor: f64,
+    phase: f64,
+    speed: f32,
+    blend: f32,
+    last: [f32; 2],
+}
+payload!(Stutter, line, holding, anchor, phase, speed, blend, last);
+effect!(Stutter, 0x53545532, s, rate, {
+    s.line.reset(frames(4100., rate) + 4);
+    s.holding = 0;
+    s.anchor = 0.;
+    s.phase = 0.;
+    s.speed = 1.;
+    s.blend = 0.;
+    s.last = [0.; 2];
+});
+impl Stutter {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let length = f64::from(p[1].clamp(0.005, 4.) * rate).max(4.);
+        let active = p[0] >= 0.5;
+        let reverse = p[3] >= 0.5;
+        let speed = p[2].clamp(-8., 8.) * if reverse { -1. } else { 1. };
+        if active && self.holding == 0 {
+            self.anchor = self.line.position();
+            self.phase = if speed >= 0. { 0. } else { length - 1. };
+            self.speed = speed;
+            self.holding = 1;
+        }
+        self.blend = follow(self.blend, if active { 1. } else { 0. }, 2., 3., rate);
+        let wet = if active {
+            let stop = p[4].clamp(0., 1.);
+            let target = speed * (1. - stop);
+            self.speed = follow(self.speed, target, 65., 85., rate);
+            self.phase = self.phase.rem_euclid(length);
+            let at = self.anchor - length + self.phase;
+            let mut wet = self.line.at(at);
+            let fade = (f64::from(rate) * 0.003).min(length * 0.25);
+            if self.speed > 0. && self.phase > length - fade {
+                let frac = (self.phase - length + fade) / fade;
+                let past = self.line.at(at - length);
+                wet = wet_mix(
+                    wet,
+                    past,
+                    (0.5 - 0.5 * (std::f64::consts::PI * frac).cos()) as f32,
+                );
+            }
+            let feedback = p[5].clamp(-0.95, 0.95);
+            if feedback != 0. {
+                // Rewrite the captured slice at its playback position so each repeat feeds the next.
+                self.line.add_at(at, wet.map(|v| v * feedback));
+            }
+            self.phase += f64::from(self.speed);
+            self.last = wet.map(|v| v * (self.speed.abs() * 30.).min(1.));
+            self.last
+        } else {
+            self.holding = 0;
+            self.line.push(x);
+            self.last
+        };
+        wet_mix(x, wet, p[6] * self.blend)
+    }
+}
+
+state!(
+    struct Gate {
+        gain: f32,
+        hold: u32,
+        initialized: u32,
+    }
+);
+effect!(Gate, 0x47415432, s, _rate, {
+    *s = Self::default();
+});
+impl Gate {
+    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let floor = -p[5].abs().min(120.);
+        let delta = level(peak(x)) - p[0];
+        if delta >= 0. {
+            self.hold = (p[3].clamp(0., 5000.) * 0.001 * rate) as u32;
+        }
+        let target = if self.hold > 0 {
+            self.hold -= 1;
+            1.
+        } else {
+            db_gain((delta.min(0.) * (p[1].clamp(1., 40.) - 1.)).max(floor))
+        };
+        if self.initialized == 0 {
+            self.gain = db_gain(floor);
+            self.initialized = 1;
+        }
+        self.gain +=
+            smoothing(if target > self.gain { p[2] } else { p[4] }, rate) * (target - self.gain);
+        x.map(|v| v * self.gain)
+    }
+}
+
+pub(crate) fn create(
+    kind: &str,
+    id: NodeId,
+    rate: u32,
+    params: Vec<f32>,
+) -> Option<Box<dyn AudioKernel>> {
+    macro_rules! boxed {
+        ($ty:ty) => {
+            Box::new(make_unit::<$ty>(id, rate, params))
+        };
+    }
+    Some(match kind {
+        "fx.limiter" => {
+            let mut limiter = Limiter {
+                initial_ms: params[2].clamp(0., 100.),
+                ..Limiter::default()
+            };
+            limiter.reset(rate);
+            Box::new(Lookahead(Engine::build(id, rate, limiter, params)))
+        }
+        "fx.chorus" => boxed!(Chorus),
+        "fx.allpass" => boxed!(Disperser),
+        "fx.pitch_shift" => boxed!(PitchShift),
+        "fx.sympathetic" => boxed!(Sympathetic),
+        "fx.granular" => boxed!(Granular),
+        "fx.stereo" => boxed!(Stereo),
+        "fx.drive" => boxed!(Drive),
+        "fx.tape" => boxed!(Tape),
+        "fx.spring" => boxed!(Spring),
+        "fx.rotary" => boxed!(Rotary),
+        "fx.envelope_filter" => boxed!(EnvelopeFilter),
+        "fx.bitcrusher" => boxed!(Bitcrusher),
+        "fx.dynamic_eq" => boxed!(DynamicEq),
+        "fx.transient" => boxed!(Transient),
+        "fx.morph_filter" => boxed!(MorphFilter),
+        "fx.freq_shift" => boxed!(FrequencyShift),
+        "fx.stutter" => boxed!(Stutter),
+        "fx.gate" => boxed!(Gate),
+        _ => return None,
+    })
+}
