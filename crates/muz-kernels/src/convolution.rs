@@ -3,7 +3,7 @@ use crate::{
     state::State,
 };
 use muz_rt::{SnapshotError, SnapshotReader, SnapshotWriter};
-use muz_types::{NodeId, RenderHorizon};
+use muz_types::{NodeId, ProceduralIrSpec, RenderHorizon};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32 as C};
 use std::sync::Arc;
 
@@ -114,6 +114,11 @@ pub struct Convolution {
 payload!(Convolution, channels);
 pub type ConvolutionKernel = Engine<Convolution>;
 impl ConvolutionKernel {
+    pub fn procedural(id: NodeId, rate: u32, spec: &ProceduralIrSpec) -> Self {
+        let (left, right) = crate::ir_gen::generate_procedural_ir(spec, f64::from(rate));
+        Self::new(id, rate, &left, &right)
+    }
+
     pub fn new(id: NodeId, rate: u32, left: &[f32], right: &[f32]) -> Self {
         let mut planner = FftPlanner::new();
         let forward = planner.plan_fft_forward(FFT);
@@ -134,7 +139,7 @@ impl ConvolutionKernel {
                 inverse,
                 frames: left.len().max(right.len()) as u64,
             },
-            vec![1.],
+            vec![1., 0.],
         )
     }
 }
@@ -152,7 +157,8 @@ impl Unit for Convolution {
     }
     fn tick(&mut self, p: &[f32], _: f32, x: [f32; 2]) -> [f32; 2] {
         std::array::from_fn(|i| {
-            let y = self.channels[i].tick(x[i], &*self.forward, &*self.inverse);
+            let y = self.channels[i].tick(x[i], &*self.forward, &*self.inverse)
+                * crate::processor::db_gain(p[1]);
             x[i] + p[0].clamp(0., 1.) * (y - x[i])
         })
     }

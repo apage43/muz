@@ -1,11 +1,12 @@
 use crate::{
+    fx::{Eq, PolarityGain, SizedReverb, StereoDelay, make_unit},
     processor::{Dsp, Processor, db_gain},
     *,
 };
 use muz_types::*;
 use std::{io, path::Path};
 
-const IDS: [&str; 19] = [
+const IDS: [&str; 40] = [
     "synth.studio",
     "synth.drums",
     "sampler.clean_strat",
@@ -25,6 +26,27 @@ const IDS: [&str; 19] = [
     "fx.delay",
     "fx.eq",
     "fx.rack",
+    "synth.kit",
+    "sampler.zones",
+    "fx.limiter",
+    "fx.chorus",
+    "fx.allpass",
+    "fx.pitch_shift",
+    "fx.sympathetic",
+    "fx.granular",
+    "fx.stereo",
+    "fx.drive",
+    "fx.tape",
+    "fx.spring",
+    "fx.rotary",
+    "fx.envelope_filter",
+    "fx.bitcrusher",
+    "fx.dynamic_eq",
+    "fx.transient",
+    "fx.morph_filter",
+    "fx.freq_shift",
+    "fx.stutter",
+    "fx.gate",
 ];
 fn linear(min: f32, max: f32) -> ParamScale {
     ParamScale::Linear { min, max }
@@ -37,6 +59,12 @@ const HZ: ParamScale = ParamScale::LogHz {
     min_hz: 20.,
     max_hz: 20000.,
 };
+const MIX: ParamScale = ParamScale::Linear { min: 0., max: 1. };
+const PAN: ParamScale = ParamScale::Linear { min: -1., max: 1. };
+const TOGGLE: ParamScale = ParamScale::Stepped { steps: 2 };
+fn stepped(steps: u16) -> ParamScale {
+    ParamScale::Stepped { steps }
+}
 fn device(id: &str) -> DeviceSpec {
     let category = match id {
         "vocal.synth" => DeviceCategory::VocalSynth,
@@ -46,7 +74,9 @@ fn device(id: &str) -> DeviceSpec {
         | "sampler.clean_strat"
         | "sampler.sfz"
         | "sampler.dir"
-        | "synth.waveguide" => DeviceCategory::Instrument,
+        | "synth.waveguide"
+        | "synth.kit"
+        | "sampler.zones" => DeviceCategory::Instrument,
         _ => DeviceCategory::InsertFx,
     };
     let params: Vec<(&str, f32, ParamScale)> = match id {
@@ -93,6 +123,11 @@ fn device(id: &str) -> DeviceSpec {
             ("attack_ms", 5., linear(0.01, 500.)),
             ("release_ms", 80., linear(0.01, 5000.)),
             ("makeup_db", 0., DB),
+            ("upward", 0., TOGGLE),
+            ("upward_threshold_db", -45., DB),
+            ("upward_ratio", 2., linear(1., 40.)),
+            ("knee_db", 0., linear(0., 60.)),
+            ("mix", 1., MIX),
         ],
         "fx.amp_crunch" => vec![
             ("drive", 3., linear(0., 32.)),
@@ -108,20 +143,168 @@ fn device(id: &str) -> DeviceSpec {
         "fx.delay" => vec![
             ("time_s", 0.25, linear(0., 2.)),
             ("feedback", 0.35, linear(-1., 1.)),
-            ("mix", 0.3, linear(0., 1.)),
+            ("mix", 0.3, MIX),
+            ("ping_pong", 0., TOGGLE),
+            ("damping", 0., MIX),
         ],
         "fx.reverb" => vec![
             ("feedback", 0.82, linear(0., 1.)),
             ("damping", 0.35, linear(0., 1.)),
-            ("mix", 0.18, linear(0., 1.)),
+            ("mix", 0.18, MIX),
+            ("size", 1., linear(0.25, 2.5)),
+            ("pre_delay_ms", 0., linear(0., 500.)),
         ],
-        "fx.convolution" | "fx.rack" => vec![("mix", 1., linear(0., 1.))],
+        "fx.convolution" => vec![("mix", 1., MIX), ("gain_db", 0., DB)],
+        "fx.rack" => vec![("mix", 1., MIX)],
         "fx.eq" => vec![
             ("frequency_hz", 1000., HZ),
             ("q", 0.707, linear(0.1, 32.)),
             ("gain_db", 0., DB),
+            ("mode", 0., stepped(4)),
         ],
-        "bus.stereo" => vec![("gain_db", 0., DB), ("pan", 0., linear(-1., 1.))],
+        "bus.stereo" | "synth.kit" | "sampler.zones" => vec![("gain_db", 0., DB), ("pan", 0., PAN)],
+        "fx.gain" => vec![("gain_db", 0., DB), ("invert", 0., TOGGLE)],
+        "fx.limiter" => vec![
+            ("ceiling_db", -1., linear(-96., 0.)),
+            ("release_ms", 50., linear(1., 5000.)),
+            ("lookahead_ms", 5., linear(0., 100.)),
+            ("gain_db", 0., DB),
+        ],
+        "fx.chorus" => vec![
+            ("rate_hz", 0.38, linear(0., 20.)),
+            ("depth_ms", 3., linear(0., 40.)),
+            ("delay_ms", 12., linear(1., 60.)),
+            ("feedback", 0.12, PAN),
+            ("voices", 3., linear(1., 8.)),
+            ("spread", 0.65, MIX),
+            ("mix", 0.4, MIX),
+        ],
+        "fx.allpass" => vec![
+            ("frequency_hz", 750., HZ),
+            ("stages", 6., linear(1., 32.)),
+            ("feedback", 0.25, PAN),
+            ("mix", 0.5, MIX),
+            ("pinch", 0.5, linear(-4., 4.)),
+        ],
+        "fx.pitch_shift" => vec![
+            ("semitones", 12., linear(-48., 48.)),
+            ("cents", 0., linear(-100., 100.)),
+            ("window_ms", 60., linear(5., 250.)),
+            ("mix", 0.5, MIX),
+        ],
+        "fx.sympathetic" => vec![
+            ("decay_s", 2., linear(0.01, 30.)),
+            ("damping", 0.3, MIX),
+            ("mix", 0.25, MIX),
+            ("gain_db", 0., DB),
+        ],
+        "fx.granular" => vec![
+            ("grain_ms", 60., linear(5., 300.)),
+            ("density", 20., linear(0., 150.)),
+            ("pitch_st", 0., linear(-24., 24.)),
+            ("spray", 0.1, MIX),
+            ("freeze", 0., TOGGLE),
+            ("mix", 0.5, MIX),
+        ],
+        "fx.stereo" => vec![
+            ("width", 1., linear(0., 4.)),
+            ("haas_ms", 0., linear(-60., 60.)),
+            ("mono_below_hz", 0., linear(0., 2000.)),
+            ("pan", 0., PAN),
+        ],
+        "fx.drive" => vec![
+            ("drive", 2., linear(0., 64.)),
+            ("mode", 0., stepped(5)),
+            ("tone_hz", 6500., HZ),
+            ("asymmetry", 0., PAN),
+            ("mix", 1., MIX),
+            ("output_db", 0., DB),
+        ],
+        "fx.tape" => vec![
+            ("drive", 1.35, linear(0.01, 64.)),
+            ("wow_hz", 0.43, linear(0., 20.)),
+            ("wow_depth", 0.25, linear(0., 10.)),
+            ("flutter_hz", 6.7, linear(0., 150.)),
+            ("flutter_depth", 0.06, linear(0., 5.)),
+            ("hiss_db", -74., DB),
+            ("tone_hz", 9000., HZ),
+            ("mix", 1., MIX),
+        ],
+        "fx.spring" => vec![
+            ("decay", 1.8, linear(0.05, 20.)),
+            ("boing", 0.5, MIX),
+            ("damping", 0.3, MIX),
+            ("mix", 0.25, MIX),
+        ],
+        "fx.rotary" => vec![
+            ("speed_hz", 3.2, linear(0., 16.)),
+            ("horn_depth", 0.6, MIX),
+            ("drum_depth", 0.35, MIX),
+            ("drive", 1.1, linear(0., 32.)),
+            ("mix", 0.55, MIX),
+        ],
+        "fx.envelope_filter" => vec![
+            ("base_hz", 250., HZ),
+            ("range_hz", 3600., linear(-20000., 20000.)),
+            ("q", 2., linear(0.1, 30.)),
+            ("attack_ms", 5., linear(0.01, 500.)),
+            ("release_ms", 90., linear(0.01, 5000.)),
+            ("sensitivity", 2., linear(0., 100.)),
+            ("mode", 0., stepped(4)),
+            ("mix", 1., MIX),
+        ],
+        "fx.bitcrusher" => vec![
+            ("bits", 8., linear(1., 24.)),
+            ("downsample", 4., linear(1., 256.)),
+            ("mix", 1., MIX),
+        ],
+        "fx.dynamic_eq" => vec![
+            ("frequency_hz", 1000., HZ),
+            ("q", 1., linear(0.1, 30.)),
+            ("threshold_db", -24., DB),
+            ("ratio", 3., linear(1., 40.)),
+            ("max_cut_db", 12., linear(0., 60.)),
+            ("attack_ms", 5., linear(0.01, 500.)),
+            ("release_ms", 100., linear(0.01, 5000.)),
+            ("mode", 0., stepped(4)),
+        ],
+        "fx.transient" => vec![
+            ("attack", 6., linear(-36., 36.)),
+            ("sustain", 0., linear(-36., 36.)),
+            ("fast_ms", 2., linear(0.1, 100.)),
+            ("slow_ms", 45., linear(0.1, 2000.)),
+            ("mix", 1., MIX),
+        ],
+        "fx.morph_filter" => vec![
+            ("cutoff_hz", 1200., HZ),
+            ("q", 0.707, linear(0.1, 30.)),
+            ("morph", 0., linear(0., 1.5)),
+            ("drive", 0., linear(0., 32.)),
+            ("mix", 1., MIX),
+        ],
+        "fx.freq_shift" => vec![
+            ("shift_hz", 37., linear(-20000., 20000.)),
+            ("stereo_offset_hz", 0., linear(-10000., 10000.)),
+            ("feedback", 0., PAN),
+            ("mix", 1., MIX),
+        ],
+        "fx.stutter" => vec![
+            ("active", 0., TOGGLE),
+            ("slice_s", 0.125, linear(0.005, 4.)),
+            ("rate", 1., linear(-8., 8.)),
+            ("reverse", 0., TOGGLE),
+            ("tape_stop", 0., MIX),
+            ("feedback", 0., PAN),
+            ("mix", 1., MIX),
+        ],
+        "fx.gate" => vec![
+            ("threshold_db", -40., DB),
+            ("ratio", 4., linear(1., 40.)),
+            ("attack_ms", 2., linear(0.01, 500.)),
+            ("hold_ms", 15., linear(0., 5000.)),
+            ("release_ms", 120., linear(0.01, 5000.)),
+            ("range_db", -72., linear(-120., 0.)),
+        ],
         _ => vec![("gain_db", 0., DB)],
     };
     DeviceSpec {
@@ -183,16 +366,35 @@ fn setup<U: engine::Unit + 'static>(
     }
     Box::new(k)
 }
-pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Box<dyn AudioKernel> {
-    let id = instance.node_id;
-    if let Some(p) = &instance.patch {
-        if let Ok(k) = PatchJitKernel::new(id, sample_rate, p.clone()) {
-            return setup(k, instance);
-        }
-        if let Ok(k) = VoicePatchKernel::new(id, sample_rate, p.clone()) {
-            return setup(k, instance);
+fn values(instance: &DeviceInstanceSpec) -> Vec<f32> {
+    let mut params: Vec<_> = device(&instance.spec.type_id)
+        .params
+        .iter()
+        .map(|p| p.default_value)
+        .collect();
+    for &(idx, value) in &instance.param_values {
+        if let Some(p) = params.get_mut(idx.0 as usize)
+            && value.is_finite()
+        {
+            *p = value;
         }
     }
+    params
+}
+pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Box<dyn AudioKernel> {
+    let id = instance.node_id;
+    if let Some(p) = &instance.patch
+        && let Ok(mut k) = PatchJitKernel::new(id, sample_rate, p.clone())
+    {
+        for p in &instance.spec.params {
+            k.configure(p.index, p.default_value);
+        }
+        for &(idx, value) in &instance.param_values {
+            k.configure(idx, value);
+        }
+        return Box::new(k);
+    }
+    let extra = instance.extra.as_deref();
     let asset = instance
         .asset_path
         .as_deref()
@@ -216,19 +418,43 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
             Box::new(k)
         }
         "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), instance),
-        "fx.delay" => setup(DelayKernel::new(id, sample_rate), instance),
-        "fx.reverb" => setup(ReverbKernel::new(id, sample_rate), instance),
-        "fx.eq" => configured(ParametricEqKernel::new(id, sample_rate), instance),
+        "fx.gain" => configured(
+            Processor::<PolarityGain>::build(id, sample_rate, &[0., 0.]),
+            instance,
+        ),
+        "fx.delay" => Box::new(make_unit::<StereoDelay>(id, sample_rate, values(instance))),
+        "fx.reverb" => Box::new(make_unit::<SizedReverb>(id, sample_rate, values(instance))),
+        "fx.eq" => configured(
+            Processor::<Eq>::build(id, sample_rate, &[1000., 0.707, 0., 0.]),
+            instance,
+        ),
         "fx.rack" => {
-            let mut k = RackKernel::new(id, sample_rate, vec![]);
-            for &(idx, v) in &instance.param_values {
-                if idx.0 == 0 {
-                    k.configure(v);
-                }
+            let mut k = extra.and_then(|e| e.rack.as_ref()).map_or_else(
+                || RackKernel::new(id, sample_rate, vec![]),
+                |spec| RackKernel::from_spec(id, sample_rate, spec),
+            );
+            k.configure(values(instance)[0]);
+            Box::new(k)
+        }
+        "synth.kit" | "sampler.zones" => {
+            let empty = KitSpec::default();
+            let mut k = KitKernel::new(
+                id,
+                sample_rate,
+                extra.and_then(|e| e.kit.as_ref()).unwrap_or(&empty),
+            );
+            for (idx, value) in values(instance).into_iter().enumerate() {
+                k.configure(ParamIdx(idx as u16), value);
             }
             Box::new(k)
         }
         "fx.convolution" => {
+            if let Some(spec) = extra.and_then(|e| e.procedural_ir.as_ref()) {
+                return setup(
+                    ConvolutionKernel::procedural(id, sample_rate, spec),
+                    instance,
+                );
+            }
             let (rate, left, right) = asset
                 .and_then(|p| samples::load(&p).ok())
                 .unwrap_or_else(|| (sample_rate, vec![1.], vec![1.]));
@@ -265,6 +491,10 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
         "fx.comp" => configured(CompressorKernel::new(id, sample_rate), instance),
         "fx.amp_crunch" => configured(AmpCrunchKernel::new(id, sample_rate), instance),
         "bus.stereo" => configured(StereoBusKernel::new(id, sample_rate), instance),
+        id_str if IDS.contains(&id_str) => {
+            creative_fx::create(id_str, id, sample_rate, values(instance))
+                .expect("registered creative effect")
+        }
         _ => Box::new(GainKernel::new(
             id,
             db_gain(

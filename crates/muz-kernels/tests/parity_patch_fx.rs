@@ -1,0 +1,1013 @@
+use muz_kernels::{
+    PatchJitKernel, VoicePatchKernel, builtin_device_specs, generate_procedural_ir,
+    instantiate_kernel, write_wav_stereo,
+};
+use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob};
+use muz_types::*;
+use std::f32::consts::TAU;
+
+const RATE: u32 = 16_000;
+const ID: NodeId = NodeId(7);
+
+fn transport(start: usize, n: usize) -> TransportSlice {
+    let ticks = |frames: usize| ScoreTick((2 * CANONICAL_PPQ * frames as i64) / i64::from(RATE));
+    TransportSlice {
+        start_frame: start as u64,
+        start_tick: ticks(start),
+        end_tick: ticks(start + n),
+        frames: n as u32,
+    }
+}
+
+fn render(
+    kernel: &mut dyn AudioKernel,
+    start: usize,
+    x: &[Vec<f32>; 2],
+    events: &[GestureEvent],
+) -> [Vec<f32>; 2] {
+    let n = x[0].len();
+    let [mut l, mut r] = [vec![0.; n], vec![0.; n]];
+    kernel.process(
+        transport(start, n),
+        events,
+        &mut AudioBlock {
+            inputs: &[&x[0], &x[1]],
+            sidechain: &[],
+            outputs: &mut [&mut l, &mut r],
+            frames: n,
+            sample_rate: RATE,
+        },
+    );
+    [l, r]
+}
+fn continuation(
+    kernel: &mut dyn AudioKernel,
+    start: usize,
+    x: &[Vec<f32>; 2],
+    events: &[GestureEvent],
+) -> [Vec<f32>; 2] {
+    let mut state = vec![0; kernel.snapshot_byte_len()];
+    assert_eq!(
+        kernel.write_snapshot(RATE, &mut state).unwrap(),
+        state.len()
+    );
+    let expected = render(kernel, start, x, events);
+    kernel.reset(RATE);
+    kernel.read_snapshot(RATE, &state).unwrap();
+    assert_eq!(expected, render(kernel, start, x, events));
+    expected
+}
+fn silence(n: usize) -> [Vec<f32>; 2] {
+    [vec![0.; n], vec![0.; n]]
+}
+fn impulse(n: usize) -> [Vec<f32>; 2] {
+    let mut x = silence(n);
+    x[0][0] = 1.;
+    x[1][0] = -0.5;
+    x
+}
+fn set(offset: u32, param: u16, value: f32) -> GestureEvent {
+    GestureEvent {
+        sample_offset: offset,
+        kind: GestureKind::ParamSet {
+            param: ParamIdx(param),
+            value,
+        },
+    }
+}
+fn note(offset: u32, key: u8, slot: u16) -> GestureEvent {
+    GestureEvent {
+        sample_offset: offset,
+        kind: GestureKind::NoteOn {
+            voice_slot: slot,
+            voicing_id: DefId(1),
+            tone_id: DefId(slot as u64 + 1),
+            pitch_midi: f64::from(key),
+            velocity: 0.8,
+        },
+    }
+}
+fn off(offset: u32, slot: u16) -> GestureEvent {
+    GestureEvent {
+        sample_offset: offset,
+        kind: GestureKind::NoteOff {
+            voice_slot: slot,
+            tone_id: DefId(slot as u64 + 1),
+            release_velocity: 0.,
+        },
+    }
+}
+fn at(offset: u32, kind: GestureKind) -> GestureEvent {
+    GestureEvent {
+        sample_offset: offset,
+        kind,
+    }
+}
+
+fn program(ops: Vec<PatchOp>, left: u16, right: u16) -> PatchProgram {
+    PatchProgram {
+        ops,
+        out_left: left,
+        out_right: right,
+        ..PatchProgram::default()
+    }
+}
+fn fx_patch(ops: Vec<PatchOp>, left: u16, right: u16) -> PatchProgram {
+    PatchProgram {
+        is_fx: true,
+        ..program(ops, left, right)
+    }
+}
+fn instance(id: &str) -> DeviceInstanceSpec {
+    DeviceInstanceSpec {
+        node_id: ID,
+        path: id.into(),
+        spec: builtin_device_specs()
+            .into_iter()
+            .find(|s| s.type_id == id)
+            .unwrap(),
+        param_values: vec![],
+        voice_mode: VoiceMode::Poly,
+        patch: None,
+        asset_path: None,
+        plugin_bundle_id: None,
+        extra: None,
+    }
+}
+fn parameters(device: &mut DeviceInstanceSpec, values: &[(u16, f32)]) {
+    device.param_values = values.iter().map(|&(i, v)| (ParamIdx(i), v)).collect();
+}
+fn close(a: f32, b: f32, epsilon: f32) {
+    assert!((a - b).abs() <= epsilon, "expected {b}, got {a}");
+}
+
+#[test]
+fn patch_fx_stereo_and_registry_dispatch() {
+    use PatchOp::*;
+    let p = fx_patch(vec![AudioInL, AudioInR, Const(-0.25), Mul(1, 2)], 3, 0);
+    let mut d = instance("fx.gain");
+    d.patch = Some(p.clone());
+    let mut registered = instantiate_kernel(&d, RATE);
+    let mut interpreted = VoicePatchKernel::new(ID, RATE, p).unwrap();
+    let input = [vec![0.5, 1.], vec![-1., 0.25]];
+    let expected = [vec![0.25, -0.0625], input[0].clone()];
+    assert_eq!(render(&mut *registered, 0, &input, &[]), expected);
+    assert_eq!(render(&mut interpreted, 0, &input, &[]), expected);
+}
+
+#[test]
+fn feedback_delay_edges_resolve_after_all_ops() {
+    use PatchOp::*;
+    for interp in [0, 1] {
+        let p = PatchProgram {
+            delay_line_slots: 2,
+            feedback_edges: vec![(4, 5)],
+            ..fx_patch(
+                vec![
+                    Const(4. / RATE as f32),
+                    Const(0.5),
+                    Const(0.),
+                    AudioInL,
+                    DelayRead {
+                        delay_slot: 0,
+                        delay_s: 0,
+                        max_s: 0.01,
+                        interp,
+                    },
+                    DelayWrite {
+                        delay_slot: 1,
+                        input: 6,
+                        feedback: 1,
+                        damping: 2,
+                    },
+                    Add(3, 2),
+                ],
+                4,
+                4,
+            )
+        };
+        let mut a = VoicePatchKernel::new(ID, RATE, p.clone()).unwrap();
+        let mut b = PatchJitKernel::new(ID, RATE, p).unwrap();
+        let x = render(&mut a, 0, &impulse(9), &[]);
+        assert_eq!(x[0], [0., 0., 0., 0., 1., 0., 0., 0., 0.5]);
+        let mut state = vec![0; a.snapshot_byte_len()];
+        a.write_snapshot(RATE, &mut state).unwrap();
+        b.read_snapshot(RATE, &state).unwrap();
+        assert_eq!(
+            render(&mut a, 9, &silence(16), &[]),
+            render(&mut b, 9, &silence(16), &[])
+        );
+    }
+}
+
+#[test]
+fn fractional_delay_thiran_preserves_impulse_energy() {
+    use PatchOp::*;
+    let make = |interp| PatchProgram {
+        delay_line_slots: 1,
+        ..fx_patch(
+            vec![
+                Const(4.5 / RATE as f32),
+                Const(0.),
+                AudioInL,
+                DelayRead {
+                    delay_slot: 0,
+                    delay_s: 0,
+                    max_s: 0.01,
+                    interp,
+                },
+                DelayWrite {
+                    delay_slot: 0,
+                    input: 2,
+                    feedback: 1,
+                    damping: 1,
+                },
+            ],
+            3,
+            3,
+        )
+    };
+    for (mode, energy) in [(0, 0.5), (1, 1.)] {
+        let mut k = VoicePatchKernel::new(ID, RATE, make(mode)).unwrap();
+        let y = render(&mut k, 0, &impulse(256), &[]);
+        close(y[0].iter().map(|v| v * v).sum(), energy, 1e-5);
+    }
+}
+
+#[test]
+fn bow_junction_drives_a_delayed_string_with_no_external_excitation() {
+    use PatchOp::*;
+    let p = PatchProgram {
+        state_f32_slots: 1,
+        delay_line_slots: 2,
+        feedback_edges: vec![(4, 14), (5, 15)],
+        ..program(
+            vec![
+                Const(14.5 / RATE as f32),
+                Const(39.5 / RATE as f32),
+                Const(0.),
+                Const(0.25),
+                DelayRead {
+                    delay_slot: 0,
+                    delay_s: 0,
+                    max_s: 0.02,
+                    interp: 1,
+                },
+                DelayRead {
+                    delay_slot: 1,
+                    delay_s: 1,
+                    max_s: 0.02,
+                    interp: 1,
+                },
+                Const(0.4),
+                Const(1.),
+                BowJunction {
+                    state_slot: 0,
+                    v_h: 4,
+                    v_bow: 3,
+                    force: 6,
+                    v_hr: 5,
+                    z_eff: 7,
+                    mu_s: 1.2,
+                    mu_d: 0.25,
+                    v0: 0.08,
+                    noise: 0.,
+                },
+                Const(-0.98),
+                Const(-0.49),
+                Mul(8, 10),
+                Mul(5, 9),
+                Mul(4, 9),
+                DelayWrite {
+                    delay_slot: 0,
+                    input: 16,
+                    feedback: 2,
+                    damping: 2,
+                },
+                DelayWrite {
+                    delay_slot: 1,
+                    input: 17,
+                    feedback: 2,
+                    damping: 2,
+                },
+                Add(11, 12),
+                Add(11, 13),
+            ],
+            8,
+            16,
+        )
+    };
+    let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+    let warm = render(&mut k, 0, &silence(2048), &[note(0, 60, 0)]);
+    let y = continuation(&mut k, 2048, &silence(2048), &[]);
+    assert!(warm[0].iter().chain(&y[0]).all(|x| x.is_finite()));
+    let range = y[0]
+        .iter()
+        .copied()
+        .fold((1f32, -1f32), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    assert!(range.1 - range.0 > 0.03, "{range:?}");
+}
+
+#[test]
+fn wavetable_morph_and_all_four_warps_change_output() {
+    use PatchOp::*;
+    let sine: Vec<_> = (0..128).map(|i| (TAU * i as f32 / 128.).sin()).collect();
+    let cosine: Vec<_> = (0..128).map(|i| (TAU * i as f32 / 128.).cos()).collect();
+    let mut renders = Vec::new();
+    for (mode, warp) in [(0, 0.), (1, 0.62), (2, 2.4), (3, 0.65), (4, -0.6)] {
+        let p = PatchProgram {
+            state_f32_slots: 1,
+            wavetables: vec![vec![sine.clone(), cosine.clone()]],
+            ..program(
+                vec![
+                    Const(131.),
+                    Param(ParamIdx(0)),
+                    Const(warp),
+                    Wavetable {
+                        state_slot: 0,
+                        table_idx: 0,
+                        freq: 0,
+                        position: 1,
+                        warp_mode: mode,
+                        warp: 2,
+                    },
+                ],
+                3,
+                3,
+            )
+        };
+        let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+        let y = render(&mut k, 0, &silence(512), &[note(0, 60, 0), set(200, 0, 1.)]);
+        assert!(y[0].iter().all(|v| v.is_finite() && v.abs() < 1.05));
+        assert!(renders.iter().all(|prior| prior != &y[0]));
+        if mode == 0 {
+            close(y[0][0], 0., 1e-6);
+            close(y[0][200], (TAU * 131. * 200. / RATE as f32).cos(), 1e-4);
+        }
+        continuation(&mut k, 512, &silence(777), &[]);
+        renders.push(y[0].clone());
+    }
+}
+
+#[test]
+fn adaa_integrates_piecewise_linear_shape_between_samples() {
+    use PatchOp::*;
+    let p = PatchProgram {
+        state_f32_slots: 2,
+        shape_tables: vec![vec![[-1., 1.], [0., 0.], [1., 1.]]],
+        ..fx_patch(
+            vec![
+                AudioInL,
+                Shape {
+                    state_slot: 0,
+                    table_idx: 0,
+                    src: 0,
+                    adaa: true,
+                },
+                Shape {
+                    state_slot: 1,
+                    table_idx: 0,
+                    src: 0,
+                    adaa: false,
+                },
+            ],
+            1,
+            2,
+        )
+    };
+    let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+    let y = render(&mut k, 0, &[vec![-1., 1., 1., 0.], vec![0.; 4]], &[]);
+    assert_eq!(y, [vec![1., 0.5, 1., 0.5], vec![1., 1., 1., 0.]]);
+    continuation(&mut k, 4, &impulse(65), &[]);
+}
+
+#[test]
+fn transport_expression_and_note_state_are_sample_accurate() {
+    use PatchOp::*;
+    let p = program(
+        vec![
+            SongBeats,
+            NoteExpr { slot: 0 },
+            Mul(0, 1),
+            NoteAge,
+            SongSeconds,
+            Tempo,
+            SampleRate,
+            TargetFreq,
+            NoteFreq,
+            Sub(7, 8),
+        ],
+        2,
+        9,
+    );
+    let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+    let y = render(
+        &mut k,
+        4000,
+        &silence(160),
+        &[
+            note(0, 69, 0),
+            at(
+                10,
+                GestureKind::VoiceExpression {
+                    voice_slot: 0,
+                    param: ParamIdx(0),
+                    value: 0.8,
+                },
+            ),
+            at(
+                20,
+                GestureKind::NoteGlide {
+                    voice_slot: 0,
+                    voicing_id: DefId(1),
+                    tone_id: DefId(2),
+                    target_pitch_midi: 81.,
+                    glide_frames: 20,
+                    velocity: 0.8,
+                },
+            ),
+        ],
+    );
+    close(y[0][9], 0.2505625, 1e-6);
+    close(y[0][10], 0.401, 1e-6);
+    close(y[1][20], 440., 1e-5);
+    assert_eq!(y[1][40], 0.);
+    continuation(&mut k, 4160, &silence(200), &[]);
+
+    let p = program(vec![KeysHeld { gap_s: 0.01 }, NoteAge], 0, 1);
+    let mut k = VoicePatchKernel::new(ID, RATE, p).unwrap();
+    let y = render(
+        &mut k,
+        0,
+        &silence(500),
+        &[
+            note(0, 60, 0),
+            off(4, 0),
+            note(8, 62, 1),
+            off(9, 1),
+            note(200, 64, 2),
+        ],
+    );
+    assert_eq!([y[0][0], y[0][8], y[0][200]], [0., 1., 0.]);
+    close(y[1][201], 1. / RATE as f32, 1e-7);
+
+    let mut k = VoicePatchKernel::new(
+        ID,
+        RATE,
+        fx_patch(vec![SongSeconds, Tempo, SampleRate, Sub(2, 1)], 0, 3),
+    )
+    .unwrap();
+    let y = render(&mut k, 8000, &silence(32), &[]);
+    assert_eq!(y[0][0], 0.5);
+    assert_eq!(y[1][0], RATE as f32 - 120.);
+}
+
+#[test]
+fn oversampling_preserves_dc_stereo_latency_and_checkpoints() {
+    use PatchOp::*;
+    for (factor, latency) in [(2, 16), (4, 24)] {
+        let mut p = fx_patch(vec![AudioInL, AudioInR], 0, 1);
+        p.oversample = factor;
+        let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+        assert_eq!(k.latency_frames(), latency);
+        let y = render(&mut k, 0, &impulse(128), &[]);
+        let peak = y[0]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(peak, latency as usize);
+        close(y[0].iter().sum(), 1., 1e-5);
+        assert!(y[0].iter().zip(&y[1]).all(|(&l, &r)| l * -0.5 == r));
+        let y = continuation(&mut k, 128, &[vec![0.7; 512], vec![0.2; 512]], &[]);
+        close(y[0][511], 0.7, 1e-6);
+        close(y[1][511], 0.2, 1e-6);
+    }
+}
+
+#[test]
+fn oscillator_filter_envelope_and_math_ops_execute() {
+    use PatchOp::*;
+    let p = PatchProgram {
+        state_f32_slots: 9,
+        ..program(
+            vec![
+                Const(340.),
+                Const(0.35),
+                Const(0.),
+                Const(0.7),
+                Const(0.01),
+                Osc {
+                    state_slot: 0,
+                    waveform: 2,
+                    freq: 0,
+                    duty: 1,
+                    fm: 3,
+                    phase: 2,
+                },
+                OnePoleHp {
+                    state_slot: 1,
+                    input: 5,
+                    cutoff_hz: 0,
+                },
+                Allpass1 {
+                    state_slot: 2,
+                    input: 6,
+                    freq_hz: 0,
+                },
+                FilterNotch {
+                    state_slot: 3,
+                    input: 7,
+                    cutoff_hz: 0,
+                    q: 3,
+                },
+                Resonator {
+                    state_slot: 4,
+                    input: 8,
+                    freq_hz: 0,
+                    decay_s: 4,
+                },
+                Hold {
+                    state_slot: 5,
+                    input: 9,
+                    rate_hz: 0,
+                },
+                Slew {
+                    state_slot: 6,
+                    input: 10,
+                    rise_s: 4,
+                    fall_s: 4,
+                },
+                Mseg {
+                    state_slot: 7,
+                    attack: vec![(0.004, 0.7, 1.)],
+                    release: vec![(0.01, 0., 2.)],
+                    sustain: 0.7,
+                    one_shot: false,
+                },
+                Abs(11),
+                Clamp {
+                    src: 13,
+                    min: 2,
+                    max: 3,
+                },
+                Mul(12, 14),
+                Const(4.),
+                Sqrt(16),
+                Recip(17),
+                Log2(18),
+                Exp2(19),
+            ],
+            15,
+            20,
+        )
+    };
+    let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+    let y = render(&mut k, 0, &silence(512), &[note(0, 60, 0), off(300, 0)]);
+    assert!(y[0].iter().all(|v| v.is_finite()));
+    assert!(y[0][20..300].iter().any(|&v| v > 0.01));
+    assert_eq!(y[0][480], 0.);
+    assert_eq!(&y[1][..300], &[0.5; 300]);
+}
+
+#[test]
+fn zone_reader_selects_and_interpolates_stereo_and_resumes_one_shot() {
+    use PatchOp::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zone.wav");
+    let left: Vec<_> = (0..30).map(|i| i as f32 / 32.).collect();
+    let right: Vec<_> = left.iter().map(|&x| -x).collect();
+    write_wav_stereo(&path, RATE, &left, &right).unwrap();
+    let p = PatchProgram {
+        state_f32_slots: 2,
+        sample_zones: vec![SampleZoneSpec {
+            path: path.to_string_lossy().into_owned(),
+            one_shot: true,
+            lokey: 60,
+            hikey: 60,
+            offset_s: 2. / f64::from(RATE),
+            ..SampleZoneSpec::default()
+        }],
+        ..program(
+            vec![
+                Const(0.5),
+                ZoneReader {
+                    state_slot: 0,
+                    channel: 1,
+                    speed: 0,
+                },
+                ZoneReader {
+                    state_slot: 1,
+                    channel: 2,
+                    speed: 0,
+                },
+            ],
+            1,
+            2,
+        )
+    };
+    let mut k = PatchJitKernel::new(ID, RATE, p).unwrap();
+    let y = render(&mut k, 0, &silence(5), &[note(0, 60, 0), off(1, 0)]);
+    assert_eq!(y[0], [2., 2.5, 3., 3.5, 4.].map(|v| v / 32.));
+    assert!(y[0].iter().zip(&y[1]).all(|(&l, &r)| l == -r));
+    let y = continuation(&mut k, 5, &silence(80), &[]);
+    assert_eq!(y[0][0], 4.5 / 32.);
+    assert_eq!(y[0][60], 0.);
+}
+
+#[test]
+fn procedural_irs_convolve_stereo_across_partition_checkpoints() {
+    let specs = [
+        ProceduralIrSpec::PlateBody {
+            low_modes: vec![[110., 0.3, 0.22, -0.7]],
+            f_lo: 420.,
+            f_hi: 6500.,
+            density: 0.004,
+            eta_curve: vec![[420., 0.01], [6500., 0.06]],
+            direct_ratio: vec![[420., 0.8], [6500., 0.2]],
+            taps: 361,
+            seed: 11,
+        },
+        ProceduralIrSpec::ModalBank {
+            modes: vec![[733., 0.4, 0.07, 0.85]],
+            taps: 361,
+            direct: 0.25,
+        },
+        ProceduralIrSpec::MinPhase {
+            points_hz_db: vec![[0., 0.], [300., 0.], [1700., -21.], [8000., -30.]],
+            taps: 361,
+        },
+    ];
+    for (i, spec) in specs.into_iter().enumerate() {
+        let (left, right) = generate_procedural_ir(&spec, f64::from(RATE));
+        assert_ne!(left, vec![0.; 361]);
+        assert_eq!(left == right, i == 2);
+        let mut d = instance("fx.convolution");
+        d.extra = Some(Box::new(DeviceExtraSpec {
+            procedural_ir: Some(spec),
+            ..DeviceExtraSpec::default()
+        }));
+        parameters(&mut d, &[(1, 6.0205999)]);
+        let mut k = instantiate_kernel(&d, RATE);
+        let y = render(&mut *k, 0, &impulse(71), &[]);
+        let rest = continuation(&mut *k, 71, &silence(350), &[]);
+        for (j, (&l, &r)) in left.iter().zip(&right).enumerate() {
+            let v = |ch: usize| if j < 71 { y[ch][j] } else { rest[ch][j - 71] };
+            close(v(0), 2. * l, 5e-6);
+            close(v(1), -r, 5e-6);
+        }
+    }
+    let flat = ProceduralIrSpec::MinPhase {
+        points_hz_db: vec![[0., -6.0205999]],
+        taps: 64,
+    };
+    let (left, _) = generate_procedural_ir(&flat, f64::from(RATE));
+    close(left[0], 0.5, 1e-6);
+    assert!(left[1..].iter().all(|v| v.abs() < 1e-7));
+}
+
+const CREATIVE: [&str; 19] = [
+    "fx.limiter",
+    "fx.chorus",
+    "fx.allpass",
+    "fx.pitch_shift",
+    "fx.sympathetic",
+    "fx.granular",
+    "fx.stereo",
+    "fx.drive",
+    "fx.tape",
+    "fx.spring",
+    "fx.rotary",
+    "fx.envelope_filter",
+    "fx.bitcrusher",
+    "fx.dynamic_eq",
+    "fx.transient",
+    "fx.morph_filter",
+    "fx.freq_shift",
+    "fx.stutter",
+    "fx.gate",
+];
+fn signal(start: usize, n: usize) -> [Vec<f32>; 2] {
+    std::array::from_fn(|ch| {
+        (start..start + n)
+            .map(|i| {
+                let f = i as f32 * TAU / RATE as f32;
+                let amp = if i % 2000 < 850 {
+                    0.85
+                } else if i % 2000 < 1700 {
+                    0.18
+                } else {
+                    0.005
+                };
+                amp * ((f * (735. + ch as f32 * 77.)).sin() + 0.33 * (f * 220.).cos())
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn canonical_registry_and_all_creative_fx_have_exact_stereo_checkpoints() {
+    let specs = builtin_device_specs();
+    assert_eq!(specs.len(), 40);
+    let mut ids: Vec<_> = specs.iter().map(|s| s.type_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 40);
+    for spec in specs {
+        assert!(
+            spec.params
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.index == ParamIdx(i as u16))
+        );
+        assert!(spec.supports_exact_checkpoint);
+    }
+    let zones = instance("sampler.zones");
+    assert_eq!(zones.spec.category, DeviceCategory::Instrument);
+    assert_eq!(
+        zones
+            .spec
+            .params
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["gain_db", "pan"]
+    );
+    let mut outputs = Vec::new();
+    for id in CREATIVE {
+        let mut d = instance(id);
+        match id {
+            "fx.limiter" => parameters(&mut d, &[(0, -12.), (2, 7.)]),
+            "fx.stereo" => parameters(&mut d, &[(0, 1.35), (1, 4.2), (2, 240.), (3, -0.18)]),
+            "fx.gate" => parameters(&mut d, &[(0, -16.), (3, 6.), (4, 15.)]),
+            _ => {}
+        }
+        let mut k = instantiate_kernel(&d, RATE);
+        let events = if id == "fx.stutter" {
+            vec![
+                set(2500, 0, 1.),
+                set(3000, 2, 1.3),
+                set(3400, 3, 1.),
+                set(3600, 4, 0.25),
+                set(3800, 5, -0.05),
+            ]
+        } else {
+            vec![]
+        };
+        render(&mut *k, 0, &signal(0, 4107), &events);
+        let x = signal(4107, 2531);
+        let y = continuation(&mut *k, 4107, &x, &[]);
+        assert!(y.iter().flatten().all(|v| v.is_finite()), "{id}");
+        assert!(y.iter().all(|ch| ch.iter().any(|v| v.abs() > 1e-4)), "{id}");
+        assert_ne!(y[0], y[1], "{id}");
+        let discrepancy: f32 = y
+            .iter()
+            .flatten()
+            .zip(x.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(discrepancy > 1., "{id}: {discrepancy}");
+        assert!(outputs.iter().all(|prior| prior != &y), "{id}");
+        if id == "fx.limiter" {
+            assert_eq!(k.latency_frames(), 112);
+            assert!(
+                y.iter()
+                    .flatten()
+                    .all(|&v| v.abs() <= 10f32.powf(-0.6) + 1e-6)
+            );
+        }
+        outputs.push(y);
+    }
+}
+
+#[test]
+fn frequency_shift_rejects_the_image_sideband() {
+    let mut d = instance("fx.freq_shift");
+    parameters(&mut d, &[(0, 70.), (1, 30.)]);
+    let mut k = instantiate_kernel(&d, RATE);
+    let input: Vec<_> = (0..RATE * 2)
+        .map(|i| (TAU * 1000. * i as f32 / RATE as f32).sin())
+        .collect();
+    let y = render(&mut *k, 0, &[input.clone(), input], &[]);
+    let energy = |samples: &[f32], hz: f32| {
+        let (re, im) = samples
+            .iter()
+            .enumerate()
+            .fold((0f64, 0f64), |(a, b), (i, &v)| {
+                let (sin, cos) =
+                    (std::f64::consts::TAU * f64::from(hz) * i as f64 / f64::from(RATE)).sin_cos();
+                (a + f64::from(v) * cos, b + f64::from(v) * sin)
+            });
+        re * re + im * im
+    };
+    for (ch, shift) in [100., 40.].into_iter().enumerate() {
+        let samples = &y[ch][RATE as usize..];
+        assert!(energy(samples, 1000. + shift) > 1000. * energy(samples, 1000. - shift));
+    }
+}
+
+#[test]
+fn gain_inverts_and_upward_compression_lifts_quiet_input() {
+    let mut d = instance("fx.gain");
+    parameters(&mut d, &[(0, 6.0205999), (1, 1.)]);
+    let mut k = instantiate_kernel(&d, RATE);
+    assert_eq!(render(&mut *k, 0, &impulse(4), &[])[0][0], -2.);
+    assert_eq!(render(&mut *k, 4, &impulse(4), &[set(0, 1, 0.)])[0][0], 2.);
+
+    let mut d = instance("fx.comp");
+    parameters(
+        &mut d,
+        &[(2, 0.01), (3, 0.01), (5, 1.), (6, -30.), (7, 4.), (8, 3.)],
+    );
+    let mut k = instantiate_kernel(&d, RATE);
+    let y = render(&mut *k, 0, &[vec![0.001; 150], vec![-0.001; 150]], &[]);
+    assert!(y[0][149] > 0.008);
+    assert_eq!(y[0][149], -y[1][149]);
+    let y = continuation(&mut *k, 150, &[vec![0.9; 20], vec![0.5; 20]], &[]);
+    assert!(y[0][19] < 0.4);
+    let y = render(&mut *k, 170, &impulse(4), &[set(0, 9, 0.)]);
+    assert_eq!(y, impulse(4));
+}
+
+#[test]
+fn delay_ping_pong_reverb_predelay_and_eq_modes() {
+    let mut d = instance("fx.delay");
+    parameters(&mut d, &[(0, 0.004), (1, 0.5), (2, 1.), (3, 1.), (4, 0.5)]);
+    let mut k = instantiate_kernel(&d, RATE);
+    let y = render(&mut *k, 0, &[impulse(200)[0].clone(), vec![0.; 200]], &[]);
+    close(y[0][64], 1., 1e-5);
+    close(y[1][128], 0.25, 1e-5);
+    assert_eq!(y[1][64], 0.);
+    continuation(&mut *k, 200, &silence(132), &[]);
+
+    let mut d = instance("fx.reverb");
+    parameters(&mut d, &[(2, 1.), (3, 0.8), (4, 23.)]);
+    let mut k = instantiate_kernel(&d, RATE);
+    let y = render(&mut *k, 0, &impulse(1500), &[]);
+    assert!(y[0][..700].iter().all(|&v| v == 0.));
+    assert!(y[0][700..].iter().any(|v| v.abs() > 0.01));
+    continuation(&mut *k, 1500, &silence(900), &[]);
+
+    let mut outputs = Vec::new();
+    for mode in 0..4 {
+        let mut d = instance("fx.eq");
+        parameters(
+            &mut d,
+            &[(0, 900.), (1, 0.707), (2, -12.), (3, mode as f32)],
+        );
+        let mut k = instantiate_kernel(&d, RATE);
+        outputs.push(render(&mut *k, 0, &impulse(350), &[]));
+    }
+    assert!(
+        outputs
+            .iter()
+            .enumerate()
+            .all(|(i, x)| !outputs[..i].contains(x))
+    );
+}
+
+#[test]
+fn rack_parallel_bands_use_lfo_and_envelope_modulation() {
+    let modulator =
+        |source, branch_index, device_index, param, param_id: &str, base_value, depth| {
+            RackModSpec {
+                source,
+                target: RackModTarget {
+                    branch_index,
+                    device_index,
+                    param: ParamIdx(param),
+                    param_id: param_id.into(),
+                },
+                base_value,
+                depth,
+                rate_hz: 25.,
+                phase: 0.,
+                attack_ms: 3.,
+                release_ms: 20.,
+            }
+        };
+    let mut gain_a = instance("fx.gain");
+    gain_a.param_values = vec![(ParamIdx(0), -3.)];
+    let mut rack = instance("fx.rack");
+    let spec = RackSpec {
+        branches: vec![
+            RackBranchSpec {
+                devices: vec![instance("fx.lp"), gain_a],
+                gain_db: -1.,
+                pan: -1.,
+            },
+            RackBranchSpec {
+                devices: vec![instance("fx.hp"), instance("fx.gain")],
+                gain_db: -2.,
+                pan: 1.,
+            },
+        ],
+        modulations: vec![
+            modulator(RackModSource::LfoSine, 0, 1, 999, "gain_db", -4., 5.),
+            modulator(RackModSource::EnvelopeFollower, 1, 1, 0, "", -12., 12.),
+            modulator(RackModSource::LfoSquare, 1, u16::MAX, 0, "invert", 0.5, 0.5),
+        ],
+    };
+    let snapshot = |spec| {
+        Some(Box::new(DeviceExtraSpec {
+            rack: Some(spec),
+            ..DeviceExtraSpec::default()
+        }))
+    };
+    rack.extra = snapshot(spec.clone());
+    let x = signal(0, 769);
+    let mut modulated = instantiate_kernel(&rack, RATE);
+    let y = render(&mut *modulated, 0, &x, &[]);
+    rack.extra = snapshot(RackSpec {
+        modulations: vec![],
+        ..spec
+    });
+    let mut baseline = instantiate_kernel(&rack, RATE);
+    let baseline = render(&mut *baseline, 0, &x, &[]);
+    assert_ne!(y[0], baseline[0]);
+    assert_ne!(y[1], baseline[1]);
+    assert!(y.iter().flatten().all(|x| x.is_finite()));
+    continuation(&mut *modulated, 769, &signal(769, 701), &[]);
+}
+
+#[test]
+fn kit_dispatches_samples_and_patches_with_pan_and_choke() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pad.wav");
+    write_wav_stereo(&path, RATE, &vec![0.125; 1024], &vec![0.25; 1024]).unwrap();
+    let sample = KitVoiceSource::Sample(Box::new(SampleZoneSpec {
+        path: path.to_string_lossy().into_owned(),
+        one_shot: true,
+        ..SampleZoneSpec::default()
+    }));
+    let voice = |midi_note, pan_bias, source| KitVoiceSpec {
+        name: String::new(),
+        midi_note,
+        pan_bias,
+        source,
+        gain_db: 0.,
+        choke_group: Some(1),
+    };
+    let patch = KitVoiceSource::Patch(Box::new(program(vec![PatchOp::Const(0.5)], 0, 0)));
+    let mut kit = instance("synth.kit");
+    kit.extra = Some(Box::new(DeviceExtraSpec {
+        kit: Some(KitSpec {
+            voices: vec![voice(36, -1., sample), voice(38, 1., patch)],
+        }),
+        ..DeviceExtraSpec::default()
+    }));
+    let mut k = instantiate_kernel(&kit, RATE);
+    let y = render(
+        &mut *k,
+        0,
+        &silence(200),
+        &[note(0, 36, 0), note(64, 38, 1)],
+    );
+    assert_eq!([y[0][0], y[1][0]], [0.125, 0.]);
+    assert_eq!(y[1][64], 0.5);
+    assert!(y[0][140] < 0.1);
+    assert_eq!(y[0][199], 0.);
+    let y = continuation(&mut *k, 200, &silence(81), &[off(55, 1)]);
+    assert_eq!(y[1][54], 0.5);
+    assert_eq!(y[1][55], 0.);
+}
+
+#[test]
+fn limiter_anticipates_a_peak_at_the_advertised_latency() {
+    let mut d = instance("fx.limiter");
+    parameters(&mut d, &[(0, -6.0205999), (1, 80.), (2, 7.)]);
+    let mut k = instantiate_kernel(&d, RATE);
+    let delayed = k.latency_frames() as usize;
+    let mut x = [vec![0.25; 512], vec![-0.125; 512]];
+    x[0][200] = 2.;
+    let y = render(&mut *k, 0, &x, &[]);
+    close(y[0][200 + delayed], 0.5, 1e-6);
+    assert!(y[0][199 + delayed] < 0.1);
+    assert!(y[0][200] < 0.25);
+    assert!(y[0][..delayed].iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn rack_recalculates_parallel_latency_when_sample_rate_changes() {
+    let mut limiter = instance("fx.limiter");
+    parameters(&mut limiter, &[(2, 5.)]);
+    let rack = RackSpec {
+        branches: vec![
+            RackBranchSpec {
+                devices: vec![limiter],
+                ..RackBranchSpec::default()
+            },
+            RackBranchSpec::default(),
+        ],
+        ..RackSpec::default()
+    };
+    let mut k = muz_kernels::RackKernel::from_spec(ID, RATE / 2, &rack);
+    assert_eq!(k.latency_frames(), 40);
+    k.reset(RATE);
+    assert_eq!(k.latency_frames(), 80);
+    let y = render(&mut k, 0, &impulse(160), &[]);
+    assert!(y[0][..80].iter().all(|&v| v == 0.));
+    assert!(y[0][80] > 1.5);
+    continuation(&mut k, 160, &signal(160, 240), &[]);
+}
