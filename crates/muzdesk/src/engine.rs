@@ -42,17 +42,17 @@ pub const RING_CAPACITY_FRAMES: usize = 4096;
 /// a project path and no local `.mz` files exist on disk.
 pub const EMBEDDED_CENTRIFUGE: &str = include_str!("../../../examples/centrifuge_band.mz");
 
-/// Resolve and compile the target `.mz` workspace:
-/// 1. Explicit `path` if provided (falling back to embedded piece if `path` has no `.mz` files).
-/// 2. Current working directory if it contains `spine.mz`, `piece.mz`, or any `*.mz`.
-/// 3. `examples/centrifuge_band.mz` on disk if present.
-/// 4. Embedded `examples/centrifuge_band.mz` compiled in-memory via `compile_source_str`.
-pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Option<PathBuf>, String) {
-    if let Some(p) = path {
+/// Compile a resolved concrete `.mz` file or piece directory (falling back to the
+/// embedded `examples/centrifuge_band.mz` piece when `target` is `None` or fails).
+pub fn compile_concrete_target(
+    target: Option<&Path>,
+    status_override: Option<String>,
+) -> (CompiledWorkspace, Option<PathBuf>, String) {
+    if let Some(p) = target {
         let has_mz = if p.is_file() {
             p.extension().is_some_and(|e| e == "mz")
         } else if p.is_dir() {
-            dir_has_mz(p)
+            crate::library::is_piece_dir(p) || crate::library::dir_has_direct_mz(p)
         } else {
             false
         };
@@ -64,7 +64,7 @@ pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Opt
                     } else {
                         p.to_path_buf()
                     };
-                    let msg = format!("Loaded {}", p.display());
+                    let msg = status_override.unwrap_or_else(|| format!("Loaded {}", p.display()));
                     return (ws, Some(root), msg);
                 }
                 Ok(ws) => {
@@ -73,7 +73,8 @@ pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Opt
                     } else {
                         p.to_path_buf()
                     };
-                    let msg = format!("Loaded {} (empty form)", p.display());
+                    let msg = status_override
+                        .unwrap_or_else(|| format!("Loaded {} (empty form)", p.display()));
                     return (ws, Some(root), msg);
                 }
                 Err(diags) => {
@@ -108,31 +109,29 @@ pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Opt
         }
     }
 
-    // 1. CWD has spine.mz, piece.mz, or *.mz
-    let cwd = Path::new(".");
-    if (cwd.join("spine.mz").is_file() || cwd.join("piece.mz").is_file() || dir_has_mz(cwd))
-        && let Ok(ws) = compile_target(cwd)
-        && !ws.topology.spine.sections.is_empty()
-    {
-        let abs = std::env::current_dir().ok();
-        return (ws, abs, "Loaded workspace from current directory".into());
-    }
-
-    // 2. examples/centrifuge_band.mz on disk
-    let example_path = Path::new("examples/centrifuge_band.mz");
-    if example_path.is_file()
-        && let Ok(ws) = compile_target(example_path)
-        && !ws.topology.spine.sections.is_empty()
-    {
-        let root = example_path
-            .parent()
-            .and_then(|p| p.canonicalize().ok());
-        return (ws, root, "Loaded examples/centrifuge_band.mz".into());
-    }
-
-    // 3. Embedded examples/centrifuge_band.mz
     let ws = compile_embedded_centrifuge();
     (ws, None, "Loaded embedded centrifuge_band.mz".into())
+}
+
+/// Resolve and compile the target `.mz` workspace:
+/// 1. Explicit `path` if provided (supports single `.mz` file, piece dir with
+///    `spine.mz`/`piece.mz`/`song.mz`, or a multi-piece library directory).
+/// 2. `default_library` in `$XDG_CONFIG_HOME/mz/desk.toml`.
+/// 3. `$MUZ_LIBRARY`.
+/// 4. Current working directory if it is a piece.
+/// 5. `examples/centrifuge_band.mz` on disk if present.
+/// 6. Embedded `examples/centrifuge_band.mz` compiled in-memory.
+pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Option<PathBuf>, String) {
+    let cfg = crate::library::DeskConfig::load();
+    let env_lib = crate::library::env_library_var();
+    let cwd = std::env::current_dir().ok();
+    let resolved = crate::library::resolve_launch_target(
+        path,
+        &cfg,
+        env_lib.as_deref(),
+        cwd.as_deref(),
+    );
+    compile_concrete_target(resolved.compile_target.as_deref(), resolved.status_hint)
 }
 
 pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
@@ -143,17 +142,6 @@ pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
             compile_source_str("examples/centrifuge_band.mz", &compat)
         })
         .expect("embedded examples/centrifuge_band.mz must compile cleanly")
-}
-
-fn dir_has_mz(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .is_some_and(|rd| {
-            rd.flatten().any(|e| {
-                let p = e.path();
-                p.is_file() && p.extension().is_some_and(|ext| ext == "mz")
-            })
-        })
 }
 
 /// Normalize device type names to builtin `DeviceSpec`s and ensure tracks + master bus exist.

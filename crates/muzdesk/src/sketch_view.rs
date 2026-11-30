@@ -177,7 +177,19 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .child(tool_btn("sketch-stage", "Stage Override", theme::ok_fill(), theme::ok(), |st| {
                     let _ = st.stage_sketch_override();
                 }))
-                .child(badge(&chord_summary, theme::surface(), theme::accent(), 8.5)),
+                .children((w >= 760.0).then(|| badge(&chord_summary, theme::surface(), theme::accent(), 8.5)))
+                .child(
+                    el().key("sketch-close-btn")
+                        .px(5.0)
+                        .h(20.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(theme::raised())
+                        .cursor(Cursor::Pointer)
+                        .hover(theme::hover())
+                        .on_press(|st: &mut DeskState| st.toggle_sketch())
+                        .child(mono("×", 9.5, 700.0, theme::dim())),
+                ),
         );
 
     let rows = s.sketch.describe_rows(span_start, row_count);

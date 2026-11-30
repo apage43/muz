@@ -114,6 +114,8 @@ pub struct LiveBindings {
     pub master_text: LiveText,
     pub master_l: LiveBar,
     pub master_r: LiveBar,
+    pub master_bar_l: LiveBar,
+    pub master_bar_r: LiveBar,
     pub strip_l: Vec<LiveBar>,
     pub strip_r: Vec<LiveBar>,
     pub lane_l: Vec<LiveBar>,
@@ -146,6 +148,8 @@ impl LiveBindings {
             master_text: LiveText::new("Master -inf dBFS"),
             master_l: LiveBar::default(),
             master_r: LiveBar::default(),
+            master_bar_l: LiveBar::default(),
+            master_bar_r: LiveBar::default(),
             strip_l: (0..count).map(|_| LiveBar::default()).collect(),
             strip_r: (0..count).map(|_| LiveBar::default()).collect(),
             lane_l: (0..count).map(|_| LiveBar::default()).collect(),
@@ -173,6 +177,7 @@ impl LiveBindings {
         sketch_playhead_x: Option<f32>,
         lane_meter_w: f32,
         fader_h: f32,
+        top_master_w: f32,
     ) {
         self.arr_playhead.set([arr_playhead_x, 0.0]);
         if let Some(sx) = sketch_playhead_x {
@@ -200,6 +205,10 @@ impl LiveBindings {
 
         self.master_l.set_vertical(snap.master_peak_l, 6.0, fader_h);
         self.master_r.set_vertical(snap.master_peak_r, 6.0, fader_h);
+        self.master_bar_l
+            .set_horizontal(snap.master_peak_l, top_master_w, 3.5);
+        self.master_bar_r
+            .set_horizontal(snap.master_peak_r, top_master_w, 3.5);
 
         let n = self.strip_l.len().min(snap.strip_peak_l.len());
         for i in 0..n {

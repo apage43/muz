@@ -1,25 +1,62 @@
-//! Interactive `FormSpine` arrangement timeline: clickable/double-clickable
-//! section blocks, harmony ruler, click-to-seek & drag-to-loop handles,
-//! wheel/pinch zoom & pan, real `PartScore` note clips, `RenderHorizon` badges,
-//! and zero-rebuild 60fps `Live` playhead & stereo meters.
+//! Interactive `FormSpine` arrangement timeline: spacious Listen-first landing view
+//! with clickable/double-clickable section pills, harmony chord bar, click-to-seek &
+//! drag-to-loop handles, wheel/pinch zoom & pan, real `PartScore` note previews,
+//! quick per-track M/S, and zero-rebuild 60fps `Live` playhead & stereo meters.
 
-use crate::state::DeskState;
+use crate::state::{DeskLayout, DeskState};
 use crate::theme;
 use crate::view::{badge, mono, ui_text};
 use muz_types::{CANONICAL_PPQ, ScoreTick, TickSpan};
-use rune::{Color, Cursor, Drag, El, MagnifyEvent, Phase, Tx, WheelEvent, col, el, row};
+use rune::{Color, Cursor, Drag, El, MagnifyEvent, Phase, ScrollSpec, Tx, WheelEvent, col, el, row};
 
-pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
-    let header_h = if compact { 22.0 } else { 24.0 };
-    let sec_h = if compact { 20.0 } else { 22.0 };
-    let chord_h = if compact { 17.0 } else { 19.0 };
-    let inner_pad = 6.0;
-    let lane_hdr_w = if compact { 148.0 } else { 164.0 };
-    let timeline_w = (w - inner_pad * 2.0 - lane_hdr_w).max(200.0);
+pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
+    let w = l.center_w;
+    let h = l.arr_h;
+    let compact = l.compact;
+    let listen_mode = !s.panels.any_open();
+    let inner_pad = l.arr_inner_pad;
+    let content_w = (w - inner_pad * 2.0).max(260.0);
+
+    let header_h = if listen_mode {
+        if compact { 26.0 } else { 30.0 }
+    } else if compact {
+        22.0
+    } else {
+        24.0
+    };
+    let sec_h = if listen_mode {
+        if compact { 24.0 } else { 28.0 }
+    } else if compact {
+        20.0
+    } else {
+        22.0
+    };
+    let chord_h = if listen_mode {
+        if compact { 20.0 } else { 22.0 }
+    } else if compact {
+        17.0
+    } else {
+        19.0
+    };
+    let footer_h = if listen_mode {
+        if compact { 22.0 } else { 24.0 }
+    } else {
+        0.0
+    };
+    let row_gap = if listen_mode { 4.0 } else { 2.0 };
+    let v_gaps = if listen_mode { row_gap * 4.0 } else { row_gap * 3.0 };
+
+    let lane_hdr_w = l.lane_hdr_w;
+    let timeline_w = l.timeline_w;
     let total_ticks = s.total_ticks().0.max(1) as f32;
     let track_count = s.topology.tracks.len().max(1);
-    let lanes_area_h = (h - header_h - sec_h - chord_h - inner_pad * 2.0 - 6.0).max(80.0);
-    let lane_h = (lanes_area_h / track_count as f32).floor().max(20.0);
+    let vertical_shared = s.panels.mix || s.panels.sketch;
+    let lanes_area_h = (h - header_h - sec_h - chord_h - footer_h - inner_pad * 2.0 - v_gaps).max(80.0);
+    let lane_h = if !vertical_shared {
+        (lanes_area_h / track_count as f32).floor().clamp(36.0, 128.0)
+    } else {
+        (lanes_area_h / track_count as f32).floor().clamp(24.0, 56.0)
+    };
     let cam = s.camera;
 
     let zoom_label = if (cam.zoom - 1.0).abs() < 0.05 {
@@ -27,16 +64,22 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     } else {
         format!("{:.0}%", cam.zoom * 100.0)
     };
+    let key_lbl = s.keyboard.guide.key_label();
 
     let panel_header = row()
-        .size(w - inner_pad * 2.0, header_h)
+        .size(content_w, header_h)
         .items_center()
         .justify_between()
         .child(
             row()
                 .items_center()
-                .gap(6.0)
-                .child(mono("ARRANGEMENT · FORMSPINE", 9.5, 700.0, theme::faint()))
+                .gap(if listen_mode { 8.0 } else { 6.0 })
+                .child(mono(
+                    if listen_mode { "ARRANGEMENT" } else { "ARRANGEMENT · FORMSPINE" },
+                    if listen_mode { 10.0 } else { 9.5 },
+                    700.0,
+                    theme::faint(),
+                ))
                 .child(badge(
                     s.active_section().map(|sec| sec.id.as_str()).unwrap_or("intro"),
                     theme::accent_fill(),
@@ -49,9 +92,10 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     theme::warn(),
                     9.5,
                 ))
+                .children(listen_mode.then(|| badge(&key_lbl, theme::surface(), theme::dim(), 9.0)))
                 .children(s.loop_span.map(|_| {
                     el().key("clear-loop-pill")
-                        .px(5.0)
+                        .px(6.0)
                         .py(2.0)
                         .radius(4.0)
                         .fill(theme::accent_fill())
@@ -68,14 +112,14 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .items_center()
                 .gap(6.0)
                 .child(mono(
-                    format!("{} bars · {} tracks · 960k PPQ", s.total_bars(), s.topology.tracks.len()),
+                    format!("{} bars · {} tracks", s.total_bars(), s.topology.tracks.len()),
                     9.0,
                     500.0,
                     theme::faint(),
                 ))
                 .child(
                     el().key("arr-zoom-reset")
-                        .px(5.0)
+                        .px(6.0)
                         .py(2.0)
                         .radius(4.0)
                         .fill(theme::surface())
@@ -91,8 +135,8 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .key("arr-sec-strip")
         .size(timeline_w, sec_h)
         .fill(theme::well())
-        .radius(3.0)
-        .clip_rounded(3.0)
+        .radius(4.0)
+        .clip_rounded(4.0)
         .cursor(Cursor::Pointer)
         .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
             let total = st.total_ticks().0.max(1) as f32;
@@ -132,7 +176,7 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         if x1 < 0.0 || x0 > timeline_w {
             continue;
         }
-        let sw = (x1 - x0 - 1.5).max(8.0);
+        let sw = (x1 - x0 - 2.0).max(8.0);
         let is_active = s.active_section().is_some_and(|a| a.id == sec.id);
         let suffix = if sec.meter.beats != 4 || sec.meter.unit != 4 {
             format!(" {}/{}", sec.meter.beats, sec.meter.unit)
@@ -145,9 +189,9 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             row()
                 .key(format!("sec-{idx}"))
                 .size(sw, sec_h)
-                .px(5.0)
+                .px(7.0)
                 .items_center()
-                .radius(3.0)
+                .radius(4.0)
                 .fill(if is_active {
                     theme::accent_fill()
                 } else {
@@ -162,7 +206,7 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .child(
                     mono(
                         format!("{}{}", sec.id, suffix),
-                        if compact { 8.5 } else { 9.5 },
+                        if listen_mode && !compact { 10.0 } else if compact { 8.5 } else { 9.5 },
                         650.0,
                         if is_active { theme::text() } else { theme::dim() },
                     )
@@ -257,17 +301,17 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     );
 
     let sec_row = row()
-        .size(w - inner_pad * 2.0, sec_h)
+        .size(content_w, sec_h)
         .child(
             row()
                 .size(lane_hdr_w, sec_h)
-                .px(6.0)
+                .px(8.0)
                 .items_center()
                 .child(mono("SECTIONS", 8.5, 650.0, theme::faint())),
         )
         .child(sec_strip);
 
-    // Chord ruler
+    // Harmony chord ruler
     let mut chord_strip = el()
         .key("arr-chord-strip")
         .size(timeline_w, chord_h)
@@ -282,7 +326,14 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .get(i + 1)
                 .map(|(t, _)| *t)
                 .unwrap_or(sec.span.end);
-            all_chords.push((*tick, end, ch.symbol.as_str()));
+            if let Some(prev) = all_chords.last_mut()
+                && prev.1 == *tick
+                && prev.2 == ch.symbol.as_str()
+            {
+                prev.1 = end;
+            } else {
+                all_chords.push((*tick, end, ch.symbol.as_str()));
+            }
         }
     }
     for (ci, (t0, t1, sym)) in all_chords.iter().enumerate() {
@@ -292,23 +343,47 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             continue;
         }
         let cw = (x1 - x0).max(10.0);
+        let chord_px = if cw < 30.0 { 1.5 } else { 4.0 };
+        let chord_font = if cw < 24.0 {
+            7.0
+        } else if cw < 36.0 {
+            7.5
+        } else if listen_mode && !compact {
+            9.5
+        } else {
+            8.5
+        };
+        let display_sym = if cw < 26.0 && sym.len() > 3 {
+            // Musically accurate compact chord cue when zoomed far out (`Cmaj7` -> `CM7`, `Em7` -> `Em`, `D/F#` -> `D`)
+            let bytes = sym.as_bytes();
+            let root_len = if bytes.len() >= 2 && (bytes[1] == b'#' || bytes[1] == b'b') {
+                2
+            } else {
+                1
+            };
+            let root = &sym[..root_len];
+            let qual = &sym[root_len..];
+            if qual.starts_with("maj7") {
+                format!("{root}M7")
+            } else if qual.starts_with("maj") {
+                root.to_owned()
+            } else if qual.starts_with('m') {
+                format!("{root}m")
+            } else {
+                root.to_owned()
+            }
+        } else {
+            (*sym).to_owned()
+        };
         chord_strip = chord_strip.child(
             row()
                 .key(format!("ch-{ci}"))
                 .size(cw, chord_h)
-                .px(4.0)
+                .px(chord_px)
                 .items_center()
                 .border(1.0, theme::line())
                 .absolute(x0, 0.0)
-                .child(
-                    mono(
-                        *sym,
-                        if compact { 8.5 } else { 9.0 },
-                        600.0,
-                        theme::warn(),
-                    )
-                    .truncate(),
-                ),
+                .child(mono(display_sym, chord_font, 600.0, theme::warn()).truncate()),
         );
     }
     chord_strip = chord_strip.child(
@@ -320,21 +395,22 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     );
 
     let chord_row = row()
-        .size(w - inner_pad * 2.0, chord_h)
+        .size(content_w, chord_h)
         .child(
             row()
                 .size(lane_hdr_w, chord_h)
-                .px(6.0)
+                .px(8.0)
                 .items_center()
                 .child(mono("HARMONY", 8.5, 650.0, theme::faint())),
         )
         .child(chord_strip);
 
-    // Track lanes
-    let lane_meter_w = if compact { 20.0 } else { 30.0 };
+    // Track lanes (scrollable if piece has many tracks so lanes never crush)
+    let lane_meter_w = l.lane_meter_w;
+    let total_lanes_h = lane_h * track_count as f32;
     let mut lanes_col = col()
         .key("arr-lanes-col")
-        .size(w - inner_pad * 2.0, lane_h * track_count as f32)
+        .size(content_w, total_lanes_h)
         .on_wheel(move |st: &mut DeskState, e: WheelEvent, _tx: &mut Tx| {
             if e.mods.ctrl || e.mods.cmd {
                 let factor = if e.dy < 0.0 { 1.15 } else { 0.87 };
@@ -358,27 +434,20 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     for (ti, tr) in s.topology.tracks.iter().enumerate() {
         let selected = s.selected_track == ti;
         let col_track = theme::track(ti);
-        let strip_opt = s.strips.get(ti);
-        let (h_bg, h_fg, h_short) = strip_opt
-            .map(|st| {
-                let (bg, fg, lbl) = theme::horizon_colors(&st.horizon);
-                let short = match lbl {
-                    "Checkpoint" => "CHK",
-                    "CachedStem" => "STM",
-                    "FiniteHist" => "FIN",
-                    _ => "PRV",
-                };
-                (bg, fg, short)
-            })
-            .unwrap_or((theme::surface(), theme::faint(), "CHK"));
+        let dev_sub = s
+            .strips
+            .get(ti)
+            .map(|st| st.device_label.as_str())
+            .unwrap_or("");
 
         let ms_btn = |lbl: &str, active: bool, active_col: Color, is_mute: bool| {
             el().key(format!("lane-{lbl}-{ti}"))
-                .size(16.0, 15.0)
+                .size(18.0, 17.0)
                 .radius(3.0)
                 .center()
                 .fill(if active { active_col } else { theme::raised() })
                 .cursor(Cursor::Pointer)
+                .hover(theme::hover())
                 .on_press(move |st: &mut DeskState| {
                     if is_mute {
                         st.toggle_mute(ti);
@@ -404,11 +473,32 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             el().size(lane_meter_w, 9.0)
         };
 
+        let show_sub = lane_h >= 46.0 && !dev_sub.is_empty();
+        let track_title = col()
+            .min_w(0.0)
+            .grow(1.0)
+            .gap(1.0)
+            .child(
+                ui_text(
+                    &tr.track_id,
+                    if listen_mode && !compact { 11.5 } else if compact { 9.5 } else { 10.5 },
+                    if selected { 650.0 } else { 540.0 },
+                    if selected { theme::text() } else { theme::dim() },
+                )
+                .min_w(0.0)
+                .truncate(),
+            )
+            .children(show_sub.then(|| {
+                mono(dev_sub, 8.0, 480.0, theme::faint())
+                    .min_w(0.0)
+                    .truncate()
+            }));
+
         let lane_header = row()
             .key(format!("lane-hdr-{ti}"))
             .size(lane_hdr_w, lane_h)
-            .px(5.0)
-            .gap(4.0)
+            .px(7.0)
+            .gap(6.0)
             .items_center()
             .justify_between()
             .fill(if selected { theme::surface() } else { theme::panel() })
@@ -418,26 +508,20 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             .child(
                 row()
                     .items_center()
-                    .gap(4.0)
+                    .gap(6.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(el().size(3.0, (lane_h - 8.0).max(8.0)).radius(1.5).fill(col_track))
                     .child(
-                        ui_text(
-                            &tr.track_id,
-                            if compact { 9.5 } else { 10.5 },
-                            if selected { 650.0 } else { 520.0 },
-                            if selected { theme::text() } else { theme::dim() },
-                        )
-                        .min_w(0.0)
-                        .truncate(),
-                    ),
+                        el().size(3.5, (lane_h - 12.0).max(10.0))
+                            .radius(2.0)
+                            .fill(if tr.mute { theme::track_dim(ti) } else { col_track }),
+                    )
+                    .child(track_title),
             )
             .child(
                 row()
                     .items_center()
-                    .gap(3.0)
-                    .child(badge(h_short, h_bg, h_fg, 7.0))
+                    .gap(4.0)
                     .child(stereo_meter)
                     .child(ms_btn("M", tr.mute, theme::bad(), true))
                     .child(ms_btn("S", tr.solo, theme::warn(), false)),
@@ -487,6 +571,23 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 }
             });
 
+        // Subtle pitch-register horizontal guides when lanes have generous vertical height
+        if lane_h >= 84.0 {
+            for frac in [0.25_f32, 0.5, 0.75] {
+                lane_body = lane_body.child(
+                    el().size(timeline_w, 1.0)
+                        .fill(theme::wash(if (frac - 0.5).abs() < 0.01 { 0.045 } else { 0.022 }))
+                        .absolute(0.0, (lane_h * frac).round()),
+                );
+            }
+        } else if lane_h >= 46.0 {
+            lane_body = lane_body.child(
+                el().size(timeline_w, 1.0)
+                    .fill(theme::wash(0.035))
+                    .absolute(0.0, (lane_h * 0.5).round()),
+            );
+        }
+
         // Loop span tint
         if let Some(span) = s.loop_span {
             let lx0 = cam.tick_to_x(span.start, total_ticks, timeline_w);
@@ -500,8 +601,8 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             }
         }
 
-        // Active sketch window highlight on selected track
-        if selected {
+        // Active sketch window highlight ONLY while Sketch Roll is open
+        if selected && s.panels.sketch {
             let sx0 = cam.tick_to_x(s.sketch.span.start, total_ticks, timeline_w);
             let sx1 = cam.tick_to_x(s.sketch.span.end, total_ticks, timeline_w);
             if sx1 > 0.0 && sx0 < timeline_w {
@@ -526,16 +627,17 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             }
         }
 
-        // Real PartScore clips for this track (decimate only if huge)
+        // Real PartScore clips for this track
         for clip in s.timeline_clips.iter().filter(|c| c.track_index == ti) {
             let cx0 = cam.tick_to_x(clip.start, total_ticks, timeline_w);
             let cx1 = cam.tick_to_x(ScoreTick(clip.start.0 + clip.dur.0), total_ticks, timeline_w);
             if cx1 < 0.0 || cx0 > timeline_w {
                 continue;
             }
-            let cw = (cx1 - cx0).max(3.0);
-            let note_h = (lane_h * 0.24).clamp(4.0, 7.0);
-            let ny = 3.0 + (1.0 - clip.pitch_norm) * (lane_h - note_h - 6.0).max(2.0);
+            let cw = (cx1 - cx0).max(3.5);
+            let note_h = (lane_h * 0.20).clamp(4.0, 9.0);
+            let pad_y = if lane_h >= 46.0 { 6.0 } else { 3.0 };
+            let ny = pad_y + (1.0 - clip.pitch_norm) * (lane_h - note_h - pad_y * 2.0).max(2.0);
             lane_body = lane_body.child(
                 el().size(cw, note_h)
                     .radius(2.0)
@@ -560,22 +662,52 @@ pub fn arrangement_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
 
         lanes_col = lanes_col.child(
             row()
-                .size(w - inner_pad * 2.0, lane_h)
+                .size(content_w, lane_h)
                 .child(lane_header)
                 .child(lane_body),
         );
     }
 
-    col()
+    let lanes_viewport = el()
+        .key("arr-lanes-scroll")
+        .size(content_w, lanes_area_h)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(lanes_col);
+
+    let mut panel = col()
         .key("arr-panel")
         .size(w, h)
         .padding(inner_pad)
-        .gap(2.0)
-        .radius(7.0)
+        .gap(row_gap)
+        .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
         .child(panel_header)
         .child(sec_row)
         .child(chord_row)
-        .child(lanes_col)
+        .child(lanes_viewport);
+
+    if listen_mode {
+        let hints = if compact {
+            "Space Play · L Loop · [ ] Section · 2 Mix · 3 Sketch · 4 Keys · 5 Source · 6 Review"
+        } else {
+            "Space Play/Pause  ·  Click lane to seek  ·  Double-click section to loop  ·  [ / ] Sections  ·  2 Mix  3 Sketch  4 Keys  5 Source  6 Review  ·  Ctrl+K Switch"
+        };
+        panel = panel.child(
+            row()
+                .key("arr-listen-footer")
+                .size(content_w, footer_h)
+                .px(4.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    mono(&s.last_status, 8.5, 500.0, theme::dim())
+                        .max_w(content_w * 0.38)
+                        .truncate(),
+                )
+                .child(mono(hints, 8.5, 480.0, theme::faint()).truncate()),
+        );
+    }
+
+    panel
 }

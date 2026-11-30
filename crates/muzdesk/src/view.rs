@@ -1,13 +1,15 @@
-//! Responsive native `rune` UI for `mz desk` supporting both desktop (`1680x980`)
-//! and compact laptop (`1280x800`) viewports with live 60fps playhead/meters,
-//! full pointer/drag/keyboard interaction, and zero overlapping labels.
+//! Progressive-disclosure native `rune` UI for `mz desk` ("Listen First, Studio Tools On Demand").
+//!
+//! Default landing view presents a calm, spacious Arrangement / Section / Harmony timeline
+//! with tactile transport controls and explicit top-bar toggles (`Mix`, `Sketch`, `Keys`,
+//! `Source`, `Review`, `Lib`) that open studio panels cleanly on demand.
 
-use crate::collab_view::collab_rail;
+use crate::collab_view::{collab_rail, source_drawer};
 use crate::keys;
 use crate::lanes_view::arrangement_panel;
 use crate::mixer_view::mixer_dock_panel;
 use crate::sketch_view::sketch_panel;
-use crate::state::{AbxSide, DeskState};
+use crate::state::{AbxSide, DeskLayout, DeskState};
 use crate::switcher_view::{library_drawer, switcher_overlay};
 use crate::theme;
 use muz_kb::ui::{StripBindings, StripOptions, view_strip};
@@ -29,8 +31,8 @@ pub fn pill(fill: Color, border: Color) -> El {
     row()
         .items_center()
         .gap(5.0)
-        .px(7.0)
-        .h(22.0)
+        .px(8.0)
+        .h(24.0)
         .radius(5.0)
         .fill(fill)
         .border(1.0, border)
@@ -50,48 +52,46 @@ pub fn dot(size: f32, color: Color) -> El {
 
 /// Top-level `rune` view for `mz desk`.
 pub fn desk_view(s: &DeskState, _cx: &mut Cx<DeskState>) -> El {
-    let (vw, vh) = s.viewport;
-    let compact = vw < 1420.0 || vh < 860.0;
-    let bar_h = if compact { 40.0 } else { 44.0 };
-    let pad = if compact { 6.0 } else { 8.0 };
-    let gap = if compact { 6.0 } else { 8.0 };
-    let drawer_w = if s.library.drawer_open { 220.0 } else { 0.0 };
-    let rail_w = if compact { 318.0 } else { 392.0 };
-    let body_h = (vh - bar_h - pad * 2.0).max(320.0);
-    let center_w = (vw
-        - rail_w
-        - drawer_w
-        - pad * 2.0
-        - gap * if s.library.drawer_open { 2.0 } else { 1.0 })
-    .max(520.0);
+    let l = s.layout();
 
-    // Compute exact panel heights inside Center Workspace so nothing ever overflows.
-    let kb_h = if compact { 96.0 } else { 108.0 };
-    let remaining = (body_h - kb_h - gap * 3.0).max(300.0);
-    let arr_h = (remaining * 0.33).round();
-    let sketch_h = (remaining * 0.35).round();
-    let dock_h = (remaining - arr_h - sketch_h).max(158.0);
-
-    let center_col = col()
+    let mut center_col = col()
         .key("center-col")
-        .size(center_w, body_h)
-        .gap(gap)
-        .child(arrangement_panel(s, center_w, arr_h, compact))
-        .child(sketch_panel(s, center_w, sketch_h, compact))
-        .child(mixer_dock_panel(s, center_w, dock_h, compact))
-        .child(keyboard_panel(s, center_w, kb_h, compact));
+        .size(l.center_w, l.body_h)
+        .gap(l.gap)
+        .child(arrangement_panel(s, &l));
 
-    let rail_col = collab_rail(s, rail_w, body_h, compact);
+    if s.panels.sketch && l.sketch_h > 0.0 {
+        center_col = center_col.child(sketch_panel(s, l.center_w, l.sketch_h, l.compact));
+    }
+    if s.panels.mix && l.mix_h > 0.0 {
+        center_col = center_col.child(mixer_dock_panel(
+            s,
+            l.center_w,
+            l.mix_h,
+            l.fader_h,
+            l.compact,
+        ));
+    }
+    if s.panels.keys && l.keys_h > 0.0 {
+        center_col = center_col.child(keyboard_panel(s, l.center_w, l.keys_h, l.compact));
+    }
 
     let mut body_row = row()
         .key("desk-body")
-        .size(vw, vh - bar_h)
-        .padding(pad)
-        .gap(gap);
-    if s.library.drawer_open {
-        body_row = body_row.child(library_drawer(s, drawer_w, body_h, compact));
+        .size(l.vw, l.vh - l.bar_h)
+        .padding(l.pad)
+        .gap(l.gap);
+
+    if s.library.drawer_open && l.drawer_w > 0.0 {
+        body_row = body_row.child(library_drawer(s, l.drawer_w, l.body_h, l.compact));
     }
-    body_row = body_row.child(center_col).child(rail_col);
+    body_row = body_row.child(center_col);
+
+    if s.panels.source && l.right_w > 0.0 {
+        body_row = body_row.child(source_drawer(s, l.right_w, l.body_h, l.compact));
+    } else if s.panels.review && l.right_w > 0.0 {
+        body_row = body_row.child(collab_rail(s, l.right_w, l.body_h, l.compact));
+    }
 
     let mut root = col()
         .key("desk-root")
@@ -99,7 +99,8 @@ pub fn desk_view(s: &DeskState, _cx: &mut Cx<DeskState>) -> El {
         .h_full()
         .fill(theme::bg())
         .on_layout_tx(|st: &mut DeskState, r: [f32; 4], tx: &mut Tx| {
-            if r[2] > 100.0 && r[3] > 100.0
+            if r[2] > 100.0
+                && r[3] > 100.0
                 && ((st.viewport.0 - r[2]).abs() > 0.5 || (st.viewport.1 - r[3]).abs() > 0.5)
             {
                 st.viewport = (r[2], r[3]);
@@ -109,7 +110,7 @@ pub fn desk_view(s: &DeskState, _cx: &mut Cx<DeskState>) -> El {
             }
         })
         .on_key_up(keys::on_key_up)
-        .child(top_transport_bar(s, vw, bar_h, compact))
+        .child(top_transport_bar(s, &l))
         .child(body_row);
 
     if let Some(modal) = switcher_overlay(s) {
@@ -119,19 +120,20 @@ pub fn desk_view(s: &DeskState, _cx: &mut Cx<DeskState>) -> El {
 }
 
 // ============================================================================
-// 1. Top Transport, Piece Switcher, Auto-Follow & A/B/X Bar
+// 1. Calm Top Bar: Library & Piece · Tactile Transport · Explicit Tool Pills
 // ============================================================================
 
-fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
+fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
+    let compact = l.compact;
     let meter = s.active_meter();
-    let key_lbl = s.keyboard.guide.key_label();
     let tempo_lbl = s.active_tempo_label();
 
+    // ---- Left Zone: Brand, Library drawer toggle, Piece Switcher pill ----
     let library_btn = pill(
         if s.library.drawer_open {
             theme::accent_fill()
         } else {
-            theme::raised()
+            theme::surface()
         },
         if s.library.drawer_open {
             theme::accent()
@@ -142,65 +144,72 @@ fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
     .key("toggle-library")
     .cursor(Cursor::Pointer)
     .hover(theme::hover())
-    .on_press(|st: &mut DeskState| st.library.drawer_open = !st.library.drawer_open)
-    .child(mono("Lib", 9.0, 650.0, theme::text()));
+    .on_press(|st: &mut DeskState| st.toggle_library_drawer())
+    .child(mono(
+        "Lib",
+        if compact { 9.0 } else { 9.5 },
+        650.0,
+        if s.library.drawer_open {
+            theme::text()
+        } else {
+            theme::dim()
+        },
+    ));
 
     let piece_btn = row()
         .key("piece-switcher-btn")
         .items_center()
-        .gap(5.0)
-        .px(7.0)
-        .h(24.0)
-        .radius(5.0)
+        .gap(6.0)
+        .px(9.0)
+        .h(26.0)
+        .max_w(if compact { 190.0 } else { 250.0 })
+        .radius(6.0)
         .fill(theme::surface())
         .border(1.0, theme::line())
         .hover(theme::hover())
         .cursor(Cursor::Pointer)
         .on_press(|st: &mut DeskState| st.library.toggle_picker())
-        .child(ui_text(
-            &s.topology.piece_name,
-            if compact { 12.0 } else { 13.5 },
-            680.0,
-            theme::text(),
-        ))
-        .child(mono("Ctrl+K", 8.0, 600.0, theme::faint()));
-
-    let brand = row()
-        .items_center()
-        .gap(5.0)
         .child(
-            el().px(6.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme::accent_fill())
-                .border(1.0, theme::accent())
-                .child(mono(
-                    "mz desk",
-                    if compact { 10.0 } else { 11.0 },
-                    700.0,
-                    theme::text(),
-                )),
+            ui_text(
+                &s.topology.piece_name,
+                if compact { 12.0 } else { 13.0 },
+                660.0,
+                theme::text(),
+            )
+            .min_w(0.0)
+            .truncate(),
         )
-        .child(library_btn)
-        .child(piece_btn)
-        .child(badge(&key_lbl, theme::surface(), theme::dim(), 9.0));
+        .child(mono("Ctrl+K", 8.0, 560.0, theme::faint()));
 
+    let left_group = row()
+        .items_center()
+        .gap(if compact { 5.0 } else { 7.0 })
+        .child(library_btn)
+        .child(piece_btn);
+
+    // ---- Center Zone: Play/Pause, Loop, Clock, Meter/BPM, Master Peak, Status ----
     let play_btn = pill(
         if s.playing {
             theme::ok_fill()
         } else {
             theme::raised()
         },
-        if s.playing { theme::ok() } else { theme::line() },
+        if s.playing { theme::ok() } else { theme::line_strong() },
     )
     .key("transport-play")
+    .px(if compact { 9.0 } else { 12.0 })
+    .h(26.0)
     .cursor(Cursor::Pointer)
     .hover(theme::hover())
     .on_press(|st: &mut DeskState| st.toggle_play())
+    .child(dot(
+        6.0,
+        if s.playing { theme::ok() } else { theme::accent() },
+    ))
     .child(mono(
         if s.playing { "PAUSE" } else { "PLAY" },
-        9.5,
-        650.0,
+        if compact { 9.5 } else { 10.0 },
+        700.0,
         theme::text(),
     ));
 
@@ -217,16 +226,22 @@ fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
         },
     )
     .key("transport-loop")
+    .h(26.0)
     .cursor(Cursor::Pointer)
     .hover(theme::hover())
     .on_press(|st: &mut DeskState| st.toggle_loop())
-    .child(mono("LOOP", 9.0, 650.0, theme::text()));
+    .child(mono(
+        "LOOP",
+        9.0,
+        650.0,
+        if s.looping { theme::text() } else { theme::dim() },
+    ));
 
     let clock_box = row()
         .items_center()
         .gap(7.0)
-        .px(7.0)
-        .h(24.0)
+        .px(8.0)
+        .h(26.0)
         .radius(5.0)
         .fill(theme::well())
         .border(1.0, theme::line())
@@ -239,12 +254,13 @@ fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
         .child(el().size(1.0, 12.0).fill(theme::line()))
         .child(
             text("000.00s")
-                .font(TextStyle::new(if compact { 10.0 } else { 11.0 }, 550.0).mono())
+                .font(TextStyle::new(if compact { 10.0 } else { 11.0 }, 520.0).mono())
                 .color(theme::dim())
                 .live_text(&s.live.secs_text),
         );
 
     let meter_tempo = pill(theme::surface(), theme::line())
+        .h(26.0)
         .child(mono(
             format!("{}/{}", meter.beats, meter.unit),
             9.5,
@@ -252,40 +268,42 @@ fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
             theme::text(),
         ))
         .child(el().size(1.0, 11.0).fill(theme::line()))
-        .child(mono(tempo_lbl, 9.5, 560.0, theme::dim()));
+        .child(mono(tempo_lbl, 9.5, 540.0, theme::dim()));
 
-    let left_group = row()
+    let master_mini = col()
+        .key("top-master-meter")
+        .px(5.0)
+        .h(26.0)
+        .justify_center()
+        .gap(2.0)
+        .radius(5.0)
+        .fill(theme::well())
+        .border(1.0, theme::line())
+        .child(
+            s.live
+                .master_bar_l
+                .horizontal_el(l.top_master_w, 3.5, theme::bg()),
+        )
+        .child(
+            s.live
+                .master_bar_r
+                .horizontal_el(l.top_master_w, 3.5, theme::bg()),
+        );
+
+    let mut center_group = row()
         .items_center()
-        .gap(if compact { 5.0 } else { 8.0 })
-        .child(brand)
-        .child(el().size(1.0, 18.0).fill(theme::line()))
+        .gap(if compact { 5.0 } else { 7.0 })
         .child(play_btn)
         .child(loop_btn)
         .child(clock_box)
-        .child(meter_tempo);
-
-    // Right side: silent indicator, auto-follow / rev ready badge, QWERTY arm, A/B/X switcher
-    let mut right_group = row()
-        .items_center()
-        .gap(if compact { 4.0 } else { 6.0 });
-
-    if s.silent {
-        right_group = right_group.child(
-            pill(theme::silent_pill(), theme::silent_ink())
-                .child(dot(5.5, theme::silent_ink()))
-                .child(mono(
-                    if compact { "silent" } else { "silent (no audio)" },
-                    9.0,
-                    650.0,
-                    theme::silent_ink(),
-                )),
-        );
-    }
+        .child(meter_tempo)
+        .child(master_mini);
 
     if s.pending_workspace.is_some() {
-        right_group = right_group.child(
+        center_group = center_group.child(
             pill(theme::warn_fill(), theme::warn())
                 .key("rev-ready-switch")
+                .h(26.0)
                 .cursor(Cursor::Pointer)
                 .hover(theme::hover())
                 .on_press(|st: &mut DeskState| st.apply_pending_workspace())
@@ -293,16 +311,34 @@ fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
                 .child(mono("rev ready · Switch", 9.0, 680.0, theme::warn())),
         );
     } else {
-        right_group = right_group.child(
+        let rev_label = if s.silent {
+            format!(
+                "rev {} · {} · silent",
+                s.revision,
+                if s.auto_follow { "follow" } else { "manual" }
+            )
+        } else {
+            format!(
+                "rev {} · {}",
+                s.revision,
+                if s.auto_follow { "follow" } else { "manual" }
+            )
+        };
+        center_group = center_group.child(
             pill(
-                if s.auto_follow {
-                    theme::surface()
+                if s.silent {
+                    theme::silent_pill()
                 } else {
-                    theme::bg()
+                    theme::surface()
                 },
-                theme::line(),
+                if s.silent {
+                    theme::silent_ink()
+                } else {
+                    theme::line()
+                },
             )
             .key("toggle-auto-follow")
+            .h(26.0)
             .cursor(Cursor::Pointer)
             .hover(theme::hover())
             .on_press(|st: &mut DeskState| {
@@ -313,136 +349,165 @@ fn top_transport_bar(s: &DeskState, vw: f32, h: f32, compact: bool) -> El {
                     "Auto-follow revisions OFF (manual switch)".into()
                 };
             })
-            .child(dot(5.5, if s.auto_follow { theme::ok() } else { theme::faint() }))
+            .child(dot(
+                5.0,
+                if s.silent {
+                    theme::silent_ink()
+                } else if s.auto_follow {
+                    theme::ok()
+                } else {
+                    theme::faint()
+                },
+            ))
             .child(mono(
-                format!(
-                    "rev {} · {}",
-                    s.revision,
-                    if s.auto_follow { "follow" } else { "manual" }
-                ),
+                rev_label,
                 if compact { 8.5 } else { 9.0 },
                 560.0,
-                theme::dim(),
+                if s.silent {
+                    theme::silent_ink()
+                } else {
+                    theme::dim()
+                },
             )),
         );
     }
 
-    let keys_btn = pill(
-        if s.qwerty_armed {
+    // Only surface active A/B/X mini-pill in the top bar while an A/B/X compare is running.
+    if s.abx.compare_active {
+        let abx_mini = |side: AbxSide| {
+            let active = s.abx.active == side;
+            el().key(format!("top-abx-{}", side.label()))
+                .size(19.0, 18.0)
+                .radius(3.0)
+                .center()
+                .fill(if active { theme::ok() } else { theme::raised() })
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut DeskState| st.switch_abx(side))
+                .child(mono(
+                    side.label(),
+                    8.5,
+                    700.0,
+                    if active { theme::well() } else { theme::dim() },
+                ))
+        };
+        center_group = center_group.child(
+            row()
+                .key("top-abx-pill")
+                .items_center()
+                .gap(3.0)
+                .px(5.0)
+                .h(26.0)
+                .radius(5.0)
+                .fill(theme::ok_fill())
+                .border(1.0, theme::ok())
+                .child(mono("ABX", 8.0, 700.0, theme::ok()))
+                .child(abx_mini(AbxSide::A))
+                .child(abx_mini(AbxSide::B))
+                .child(abx_mini(AbxSide::X)),
+        );
+    }
+
+    // ---- Right Zone: Explicit Studio Tool-Toggle Pills ----
+    let tool_pill = |key: &str, label: String, active: bool, attention: bool, action: fn(&mut DeskState)| {
+        let fill = if active {
             theme::accent_fill()
-        } else {
-            theme::surface()
-        },
-        if s.qwerty_armed {
-            theme::accent()
-        } else {
-            theme::line()
-        },
-    )
-    .key("toggle-qwerty-keys")
-    .cursor(Cursor::Pointer)
-    .hover(theme::hover())
-    .on_press(|st: &mut DeskState| {
-        st.qwerty_armed = !st.qwerty_armed;
-        if !st.qwerty_armed {
-            st.panic_audition();
-        }
-    })
-    .child(mono(
-        if s.qwerty_armed { "Keys ON" } else { "Keys" },
-        8.5,
-        650.0,
-        theme::text(),
-    ));
-    right_group = right_group.child(keys_btn);
-
-    let abx_btn = |side: AbxSide| {
-        let active = s.abx.active == side;
-        el().key(format!("abx-{}", side.label()))
-            .size(21.0, 20.0)
-            .radius(4.0)
-            .center()
-            .fill(if active {
-                theme::accent()
-            } else {
-                theme::raised()
-            })
-            .hover(theme::hover())
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut DeskState| st.switch_abx(side))
-            .child(mono(
-                side.label(),
-                9.0,
-                700.0,
-                if active { theme::well() } else { theme::dim() },
-            ))
-    };
-
-    let reveal_btn = el()
-        .key("abx-reveal")
-        .px(5.0)
-        .h(20.0)
-        .radius(4.0)
-        .center()
-        .fill(if s.abx.revealed {
+        } else if attention {
             theme::warn_fill()
         } else {
-            theme::raised()
-        })
-        .hover(theme::hover())
-        .cursor(Cursor::Pointer)
-        .on_press(|st: &mut DeskState| st.toggle_abx_reveal())
-        .child(mono(
-            if s.abx.revealed {
-                s.abx.status_text()
-            } else {
-                "Reveal".into()
-            },
-            8.5,
-            600.0,
-            if s.abx.revealed {
-                theme::warn()
-            } else {
-                theme::dim()
-            },
-        ));
+            theme::surface()
+        };
+        let border = if active {
+            theme::accent()
+        } else if attention {
+            theme::warn()
+        } else {
+            theme::line()
+        };
+        let fg = if active {
+            theme::text()
+        } else if attention {
+            theme::warn()
+        } else {
+            theme::dim()
+        };
+        pill(fill, border)
+            .key(key)
+            .h(26.0)
+            .px(if compact { 7.0 } else { 9.0 })
+            .cursor(Cursor::Pointer)
+            .hover(theme::hover())
+            .on_press(action)
+            .children(attention.then(|| dot(5.0, if active { theme::text() } else { theme::warn() })))
+            .child(mono(label, if compact { 8.5 } else { 9.5 }, 640.0, fg))
+    };
 
-    let abx_group = row()
+    let review_count = s.review_badge_count();
+    let review_label = if review_count > 0 {
+        format!("Review ({review_count})")
+    } else {
+        "Review".into()
+    };
+
+    let right_group = row()
         .items_center()
-        .gap(3.0)
-        .px(5.0)
-        .h(26.0)
-        .radius(6.0)
-        .fill(theme::well())
-        .border(1.0, if s.abx.compare_active { theme::ok() } else { theme::line() })
-        .child(mono("ABX", 8.5, 650.0, theme::faint()))
-        .child(abx_btn(AbxSide::A))
-        .child(abx_btn(AbxSide::B))
-        .child(abx_btn(AbxSide::X))
-        .child(reveal_btn);
-
-    right_group = right_group.child(abx_group);
+        .gap(if compact { 4.0 } else { 5.0 })
+        .child(tool_pill(
+            "toggle-mix",
+            "Mix".into(),
+            s.panels.mix,
+            false,
+            |st| st.toggle_mix(),
+        ))
+        .child(tool_pill(
+            "toggle-sketch",
+            "Sketch".into(),
+            s.panels.sketch,
+            false,
+            |st| st.toggle_sketch(),
+        ))
+        .child(tool_pill(
+            "toggle-keys",
+            "Keys".into(),
+            s.panels.keys,
+            false,
+            |st| st.toggle_keys(),
+        ))
+        .child(tool_pill(
+            "toggle-source",
+            "Source".into(),
+            s.panels.source,
+            false,
+            |st| st.toggle_source(),
+        ))
+        .child(tool_pill(
+            "toggle-review",
+            review_label,
+            s.panels.review,
+            s.has_pending_review_action(),
+            |st| st.toggle_review(),
+        ));
 
     row()
         .key("top-bar")
-        .size(vw, h)
-        .px(if compact { 8.0 } else { 10.0 })
+        .size(l.vw, l.bar_h)
+        .px(if compact { 8.0 } else { 12.0 })
         .items_center()
         .justify_between()
         .fill(theme::panel())
         .border(1.0, theme::line())
         .child(left_group)
+        .child(center_group)
         .child(right_group)
 }
 
 // ============================================================================
-// 5. Bottom `muz-kb` Virtual Keyboard Strip + Capture into Sketch
+// 2. Explicit `muz-kb` Virtual Keyboard Dock + Capture into Sketch
 // ============================================================================
 
 fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let pad = 6.0;
-    let action_w = if compact { 126.0 } else { 148.0 };
-    let strip_w = (w - pad * 2.0 - action_w - 8.0).max(320.0);
+    let action_w = if compact { 148.0 } else { 172.0 };
+    let strip_w = (w - pad * 2.0 - action_w - 8.0).max(280.0);
     let key_h = (h - pad * 2.0 - 30.0).clamp(48.0, 74.0);
     let mut opts = StripOptions::compact_dark(strip_w);
     opts.key_height = key_h;
@@ -460,22 +525,88 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .key("kb-actions")
         .size(action_w, h - pad * 2.0)
         .justify_between()
-        .padding(5.0)
+        .padding(6.0)
         .radius(5.0)
         .fill(theme::bg())
         .border(1.0, theme::line())
         .child(
-            col()
-                .gap(2.0)
-                .child(mono(
-                    format!("TARGET: {}", s.selected_track_name()),
-                    8.0,
-                    700.0,
-                    theme::accent(),
-                ))
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
                 .child(
-                    mono(&s.last_status, 8.0, 480.0, theme::faint()).truncate(),
+                    mono(
+                        format!("KEYS · {}", s.selected_track_name()),
+                        8.0,
+                        700.0,
+                        theme::accent(),
+                    )
+                    .min_w(0.0)
+                    .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(3.0)
+                        .child(
+                            el().key("toggle-qwerty-keys")
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(3.0)
+                                .fill(if s.qwerty_armed {
+                                    theme::accent_fill()
+                                } else {
+                                    theme::raised()
+                                })
+                                .border(
+                                    1.0,
+                                    if s.qwerty_armed {
+                                        theme::accent()
+                                    } else {
+                                        theme::line()
+                                    },
+                                )
+                                .cursor(Cursor::Pointer)
+                                .on_press(|st: &mut DeskState| {
+                                    st.qwerty_armed = !st.qwerty_armed;
+                                    if !st.qwerty_armed {
+                                        st.panic_audition();
+                                    }
+                                })
+                                .child(mono(
+                                    if s.qwerty_armed { "QWERTY" } else { "Muted" },
+                                    7.5,
+                                    650.0,
+                                    if s.qwerty_armed {
+                                        theme::text()
+                                    } else {
+                                        theme::dim()
+                                    },
+                                )),
+                        )
+                        .child(
+                            el().key("kb-close-btn")
+                                .px(4.0)
+                                .py(2.0)
+                                .radius(3.0)
+                                .fill(theme::raised())
+                                .cursor(Cursor::Pointer)
+                                .on_press(|st: &mut DeskState| st.toggle_keys())
+                                .child(mono("×", 8.5, 700.0, theme::dim())),
+                        ),
                 ),
+        )
+        .child(
+            mono(
+                format!(
+                    "Key {} · Chord {}",
+                    s.keyboard.guide.key_label(),
+                    s.active_chord_label()
+                ),
+                8.0,
+                500.0,
+                theme::faint(),
+            )
+            .truncate(),
         )
         .child(
             row()
@@ -502,7 +633,13 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         )
                         .hover(theme::hover())
                         .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut DeskState| st.capture_noodle_into_sketch())
+                        .on_press(|st: &mut DeskState| {
+                            st.capture_noodle_into_sketch();
+                            if !st.panels.sketch {
+                                st.panels.sketch = true;
+                                st.sync_live_bindings();
+                            }
+                        })
                         .child(mono(
                             if captured_count > 0 {
                                 format!("Capture ({captured_count})")

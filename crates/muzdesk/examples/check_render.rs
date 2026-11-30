@@ -35,6 +35,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut state = DeskState::demo_session(true);
     if signal_flow {
+        state.panels.mix = true;
         state.dock_mode = DockMode::SignalFlow;
     }
     let opts = DeskLaunchOptions::check_render(&out_path, width, height);

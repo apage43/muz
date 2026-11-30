@@ -28,7 +28,10 @@ pub use headless::{
     EngineCheckReport, RenderBackend, RenderReport, count_dev_snd_fds, render_check_png,
     run_check_engine,
 };
-pub use state::{AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskState, DockMode, RailTab};
+pub use state::{
+    AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskLayout, DeskPanels, DeskState, DockMode,
+    RailTab, SourceTab,
+};
 
 use anyhow::Result;
 use std::path::Path;
@@ -105,9 +108,11 @@ mod tests {
             (1680u32, 980u32, "default"),
             (1280u32, 800u32, "default"),
             (1680u32, 980u32, "playing-meters"),
+            (1680u32, 980u32, "mix-view"),
             (1680u32, 980u32, "signal-flow"),
-            (1680u32, 980u32, "sketch-chord"),
-            (1680u32, 980u32, "collab-abx"),
+            (1680u32, 980u32, "sketch-keys"),
+            (1680u32, 980u32, "review-abx"),
+            (1680u32, 980u32, "source-view"),
             (1680u32, 980u32, "switcher"),
         ] {
             let out = tmp.path().join(format!("{scene_name}_{w}x{h}.png"));
@@ -252,8 +257,10 @@ mod tests {
         }
         st.toggle_mute(bus_idx);
 
-        // 2. Keyboard shortcuts: Space plays even while QWERTY is armed, Ctrl+K toggles switcher
-        assert!(st.qwerty_armed);
+        // 2. Keyboard shortcuts: Keys dock arms QWERTY, Space still plays while armed, Ctrl+K toggles switcher
+        assert!(!st.qwerty_armed, "QWERTY starts disarmed in Listen-first landing view");
+        st.toggle_keys();
+        assert!(st.panels.keys && st.qwerty_armed);
         assert!(!st.playing);
         let mut tx = rune::Tx::default();
         let space_ev = rune::KeyEvent {
@@ -294,5 +301,233 @@ mod tests {
         assert_eq!(cb.frames.len(), 24_000);
         assert!(ca.integrated_lufs.is_some());
         assert!(cb.integrated_lufs.is_some());
+    }
+
+    fn minimal_piece_src(name: &str) -> String {
+        format!(
+            r#"piece {name}
+
+meter 4/4
+tempo 120bpm
+key C major
+form intro:2
+
+harmony intro = | Cmaj7 | G7 |
+
+part lead_part in intro : Poly {{
+  score {{
+    | c4:q e4:q g4:q c5:q | g4:h b4:h |
+  }}
+}}
+
+track lead = lead_part -> synth.studio() -> master @ -2.0dB
+"#
+        )
+    }
+
+    #[test]
+    fn recursive_library_scan_discovers_nested_projects_and_skips_ignored_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("muz2-projects");
+        let elec_a = projects.join("electronic/pulse_study");
+        let studio_b = projects.join("studio/quartet_sketch");
+        let deep_c = projects.join("studio/series/etude_song");
+        let skipped_git = projects.join(".git/hidden_piece");
+        let skipped_target = projects.join("target/build_piece");
+        let skipped_out = projects.join("electronic/out/render_piece");
+        let skipped_rev = elec_a.join("revisions/v1");
+        let examples = tmp.path().join("examples");
+
+        for d in [
+            &elec_a,
+            &studio_b,
+            &deep_c,
+            &skipped_git,
+            &skipped_target,
+            &skipped_out,
+            &skipped_rev,
+            &examples,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Recognize spine.mz, piece.mz, AND song.mz
+        std::fs::write(elec_a.join("spine.mz"), minimal_piece_src("pulse_study")).unwrap();
+        std::fs::write(studio_b.join("piece.mz"), minimal_piece_src("quartet_sketch")).unwrap();
+        std::fs::write(deep_c.join("song.mz"), minimal_piece_src("etude_song")).unwrap();
+        std::fs::write(skipped_rev.join("spine.mz"), minimal_piece_src("pulse_v1")).unwrap();
+        std::fs::write(skipped_git.join("spine.mz"), minimal_piece_src("git_ignored")).unwrap();
+        std::fs::write(skipped_target.join("piece.mz"), minimal_piece_src("target_ignored")).unwrap();
+        std::fs::write(skipped_out.join("song.mz"), minimal_piece_src("out_ignored")).unwrap();
+        std::fs::write(examples.join("sample_etude.mz"), minimal_piece_src("sample_etude")).unwrap();
+
+        let lib = library::LibraryState::scan_with_roots(
+            Some(&projects),
+            None,
+            &library::DeskConfig::default(),
+            None,
+            Some(tmp.path()),
+        );
+
+        let names: Vec<(&str, &str)> = lib
+            .entries
+            .iter()
+            .map(|e| (e.category.as_str(), e.name.as_str()))
+            .collect();
+
+        assert!(
+            names.contains(&("projects/electronic", "pulse_study")),
+            "expected projects/electronic/pulse_study in {names:?}"
+        );
+        assert!(
+            names.contains(&("projects/studio", "quartet_sketch")),
+            "expected projects/studio/quartet_sketch in {names:?}"
+        );
+        assert!(
+            names.contains(&("projects/studio/series", "etude_song")),
+            "expected projects/studio/series/etude_song in {names:?}"
+        );
+        assert!(
+            names.contains(&("examples", "sample_etude")),
+            "expected examples/sample_etude in {names:?}"
+        );
+        assert!(
+            !names.iter().any(|(_, n)| n.contains("ignored") || *n == "v1"),
+            "ignored dirs and revisions must not appear as top-level pieces: {names:?}"
+        );
+
+        let pulse = lib.entries.iter().find(|e| e.name == "pulse_study").unwrap();
+        assert_eq!(pulse.revisions.len(), 1, "revisions/v1 discovered on piece entry");
+    }
+
+    #[test]
+    fn launching_on_multi_piece_library_dir_loads_most_recent_piece_and_opens_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("muz2-projects");
+        let older_piece = projects.join("electronic/older_track");
+        let newer_piece = projects.join("studio/newer_track");
+        std::fs::create_dir_all(&older_piece).unwrap();
+        std::fs::create_dir_all(&newer_piece).unwrap();
+
+        std::fs::write(older_piece.join("spine.mz"), minimal_piece_src("older_track")).unwrap();
+        // Ensure distinct mtime across filesystems with coarse timestamp resolution
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(newer_piece.join("song.mz"), minimal_piece_src("newer_track")).unwrap();
+
+        let st = DeskState::load_with_env(
+            Some(&projects),
+            true,
+            &library::DeskConfig::default(),
+            None,
+            Some(tmp.path()),
+        );
+
+        assert_eq!(
+            st.topology.piece_name, "newer_track",
+            "launching on multi-piece library dir must load most recently modified nested piece, not centrifuge fallback"
+        );
+        assert!(
+            st.library.drawer_open,
+            "Library drawer opens cleanly when explicitly launched on a multi-piece library dir"
+        );
+        assert_eq!(st.library.primary_root_label.as_deref(), Some("muz2-projects"));
+        assert!(!st.panels.any_open(), "studio drawers stay collapsed in Listen-first mode");
+
+        // Launching with NO path argument prefers desk.toml default_library
+        let cfg = library::DeskConfig {
+            default_library: Some(projects.to_string_lossy().into_owned()),
+            libraries: Vec::new(),
+        };
+        let st_cfg = DeskState::load_with_env(None, true, &cfg, None, Some(tmp.path()));
+        assert_eq!(st_cfg.topology.piece_name, "newer_track");
+        assert!(!st_cfg.library.drawer_open, "no-arg launch starts with Library drawer collapsed");
+
+        // Launching with NO path argument and no desk.toml prefers $MUZ_LIBRARY
+        let st_env = DeskState::load_with_env(
+            None,
+            true,
+            &library::DeskConfig::default(),
+            Some(&projects.to_string_lossy()),
+            Some(tmp.path()),
+        );
+        assert_eq!(st_env.topology.piece_name, "newer_track");
+    }
+
+    #[test]
+    fn progressive_disclosure_defaults_and_panel_shortcuts_work() {
+        let mut st = DeskState::demo_session(true);
+
+        // Default landing state is calm Listen-first mode: all drawers off!
+        assert!(!st.panels.mix);
+        assert!(!st.panels.sketch);
+        assert!(!st.panels.keys);
+        assert!(!st.panels.source);
+        assert!(!st.panels.review);
+        assert!(!st.library.drawer_open);
+        assert!(!st.qwerty_armed);
+
+        let mut tx = rune::Tx::default();
+        let press_text = |st: &mut DeskState, ch: &str, tx: &mut rune::Tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Text(ch.into()),
+                mods: rune::Mods::default(),
+            };
+            assert!(keys::on_key(st, &ev, tx), "key `{ch}` should be handled");
+        };
+
+        // 2 -> Mix
+        press_text(&mut st, "2", &mut tx);
+        assert!(st.panels.mix);
+
+        // 3 -> Sketch
+        press_text(&mut st, "3", &mut tx);
+        assert!(st.panels.sketch);
+
+        // 5 -> Source
+        press_text(&mut st, "5", &mut tx);
+        assert!(st.panels.source);
+        assert!(!st.panels.review);
+
+        // 6 -> Review (switches right rail cleanly from Source to Review)
+        press_text(&mut st, "6", &mut tx);
+        assert!(st.panels.review);
+        assert!(!st.panels.source);
+
+        // Ctrl+B -> Library sidebar
+        let ctrl_b = rune::KeyEvent {
+            key: rune::Key::Command('b'),
+            mods: rune::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        assert!(keys::on_key(&mut st, &ctrl_b, &mut tx));
+        assert!(st.library.drawer_open);
+
+        // 1 -> Return to calm Listen-only mode (collapses all studio drawers)
+        press_text(&mut st, "1", &mut tx);
+        assert!(!st.panels.any_open());
+        assert!(!st.qwerty_armed);
+
+        // 4 -> Keys dock (opens Keys and arms QWERTY)
+        press_text(&mut st, "4", &mut tx);
+        assert!(st.panels.keys);
+        assert!(st.qwerty_armed);
+
+        // L / [ / ] / Home work cleanly when QWERTY is disarmed
+        st.toggle_keys();
+        assert!(!st.panels.keys && !st.qwerty_armed);
+        let was_looping = st.looping;
+        press_text(&mut st, "l", &mut tx);
+        assert_eq!(st.looping, !was_looping);
+        press_text(&mut st, "]", &mut tx);
+        let after_next = st.playhead_tick();
+        assert!(after_next.0 > 0);
+        let home_ev = rune::KeyEvent {
+            key: rune::Key::Home,
+            mods: rune::Mods::default(),
+        };
+        assert!(keys::on_key(&mut st, &home_ev, &mut tx));
+        assert_eq!(st.playhead_tick().0, 0);
     }
 }

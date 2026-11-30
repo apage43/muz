@@ -1,12 +1,14 @@
 //! Global keyboard routing (`AppSpec::on_key` + root `on_key_up`) for `mz desk`.
 //!
 //! Routing priority:
-//! 1. `Ctrl+K` toggles the Piece Switcher modal.
-//! 2. When a `TextEdit` is focused (`tx.focused().is_some()`), let text editing run (`Esc` blurs/closes).
-//! 3. `Esc` panics live audition (`AllNotesOff`), disarms QWERTY noodling, closes modals/popovers.
-//! 4. When QWERTY noodling (`s.qwerty_armed`) is enabled and nothing is focused:
-//!    physical key down/up drives `muz_kb::handle_code`, keeping `Space` free for Play/Pause.
-//! 5. Global transport, loop, A/B/X, section navigation, zoom, and sketch shortcuts.
+//! 1. `Ctrl+K` toggles Piece Switcher modal; `Ctrl+B` toggles Library sidebar.
+//! 2. When a `TextEdit` is focused (`tx.focused().is_some()`), let text editing run (`Esc` blurs).
+//! 3. `Esc` panics live audition (`AllNotesOff`), disarms QWERTY keyboard, closes modals/popovers.
+//! 4. `Space` always toggles Play/Pause (even when QWERTY piano is armed).
+//! 5. When `Keys` / QWERTY noodling (`s.qwerty_armed`) is enabled, physical keys drive `muz_kb`.
+//! 6. Studio drawer shortcuts (`1` Listen-only, `2` Mix, `3` Sketch, `4` Keys, `5` Source, `6` Review),
+//!    transport, loop (`L`), section nav (`[`/`]`, `Home`), zoom (`+`/`-`/`0`), A/B/X (`a`/`b`/`x`),
+//!    and sketch undo/redo/delete.
 
 use crate::state::{AbxSide, DeskState};
 use muz_kb::handle_code;
@@ -16,10 +18,16 @@ use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
 pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
     let repeat = tx.key_repeat();
 
-    // 1. Ctrl+K toggles Piece Switcher modal globally
+    // 1. Ctrl+K toggles Piece Switcher modal globally; Ctrl+B toggles Library drawer
     if matches!(e.key, Key::Command('k' | 'K')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
             s.library.toggle_picker();
+        }
+        return true;
+    }
+    if matches!(e.key, Key::Command('b' | 'B')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
+        if !repeat {
+            s.toggle_library_drawer();
         }
         return true;
     }
@@ -68,13 +76,14 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // 3. Escape panics audition voices, disarms QWERTY keyboard, closes drawers
+    // 3. Escape panics audition voices, disarms QWERTY keyboard, closes drawers/inspectors
     if matches!(e.key, Key::Escape) {
         if !repeat {
             s.panic_audition();
             s.qwerty_armed = false;
             s.library.drawer_open = false;
             s.selected_flow_node = None;
+            s.sync_live_bindings();
             s.last_status = "All notes off · QWERTY disarmed".into();
         }
         return true;
@@ -105,7 +114,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 5. Global transport, A/B/X, section, zoom, and sketch editing shortcuts
+    // 5. Global transport, progressive-disclosure panel toggles, A/B/X, section, zoom, and sketch shortcuts
     // Ctrl+Z / Ctrl+Shift+Z for sketch undo / redo
     if matches!(e.key, Key::Command('z' | 'Z')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
@@ -135,7 +144,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.step_bars(1);
             true
         }
-        Key::Delete | Key::Backspace => {
+        Key::Delete | Key::Backspace if s.panels.sketch => {
             if !repeat {
                 let removed = s.sketch.delete_selected();
                 if removed > 0 {
@@ -145,43 +154,61 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(t) if !e.mods.ctrl && !e.mods.cmd && !e.mods.alt => match t.as_str() {
+            "1" => {
+                if !repeat {
+                    s.enter_listen_mode();
+                }
+                true
+            }
+            "2" => {
+                if !repeat {
+                    s.toggle_mix();
+                }
+                true
+            }
+            "3" => {
+                if !repeat {
+                    s.toggle_sketch();
+                }
+                true
+            }
+            "4" => {
+                if !repeat {
+                    s.toggle_keys();
+                }
+                true
+            }
+            "5" => {
+                if !repeat {
+                    s.toggle_source();
+                }
+                true
+            }
+            "6" => {
+                if !repeat {
+                    s.toggle_review();
+                }
+                true
+            }
             "l" | "L" => {
                 if !repeat {
                     s.toggle_loop();
                 }
                 true
             }
-            "1" => {
+            "a" | "A" if s.abx.compare_active || s.panels.review => {
                 if !repeat {
                     s.switch_abx(AbxSide::A);
                 }
                 true
             }
-            "2" => {
+            "b" | "B" if s.abx.compare_active || s.panels.review => {
                 if !repeat {
                     s.switch_abx(AbxSide::B);
                 }
                 true
             }
-            "3" => {
-                if !repeat {
-                    s.switch_abx(AbxSide::X);
-                }
-                true
-            }
-            "a" | "A" if s.abx.compare_active => {
-                if !repeat {
-                    s.switch_abx(AbxSide::A);
-                }
-                true
-            }
-            "b" | "B" if s.abx.compare_active => {
-                if !repeat {
-                    s.switch_abx(AbxSide::B);
-                }
-                true
-            }
-            "x" | "X" if s.abx.compare_active => {
+            "x" | "X" if s.abx.compare_active || s.panels.review => {
                 if !repeat {
                     s.switch_abx(AbxSide::X);
                 }

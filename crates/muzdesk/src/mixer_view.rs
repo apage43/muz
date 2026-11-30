@@ -1,27 +1,28 @@
-//! Interactive Channel Strips & Signal-Flow DAG dock (`mixer_dock_panel`).
+//! Explicit Channel Strips, Signal-Flow DAG, and Device Parameter Inspector drawer (`mixer_dock_panel`).
 //!
 //! - Channel Strips: draggable vertical faders (`-60..+6 dB`), draggable pan
 //!   (`-1..+1`), draggable `DeviceSpec.params` sliders sending immediate live
 //!   `EngineCmd::SetDeviceParam` + coalescing `.muzdesk/changes/<ulid>.toml` on release,
-//!   bus-aware M/S buttons, `RenderHorizon` badges, and zero-rebuild `LiveBar` meters.
+//!   bus-aware M/S buttons, `RenderHorizon` badges, clickable Device Inspector, and
+//!   zero-rebuild `LiveBar` meters.
 //! - Signal-Flow DAG: renders real `topology.edges` (including sidechain callouts),
-//!   clickable nodes opening an inline parameter inspector, and live bus M/S routing.
+//!   clickable nodes opening the inline Device Parameter Inspector, and live bus M/S routing.
 
 use crate::state::{DeskState, DockMode, StripInfo};
 use crate::theme;
 use crate::view::{badge, mono, ui_text};
-use rune::{Color, Cursor, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
-pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
-    let pad = 6.0;
+pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bool) -> El {
+    let pad = 8.0;
     let header_h = if compact { 24.0 } else { 26.0 };
-    let body_w = w - pad * 2.0;
-    let body_h = (h - pad * 2.0 - header_h - 4.0).max(110.0);
+    let body_w = (w - pad * 2.0).max(260.0);
+    let body_h = (h - pad * 2.0 - header_h - 6.0).max(110.0);
 
     let mode_btn = |mode: DockMode, lbl: &str| {
         let active = s.dock_mode == mode;
         el().key(format!("dock-mode-{lbl}"))
-            .px(7.0)
+            .px(8.0)
             .h(20.0)
             .radius(4.0)
             .center()
@@ -52,7 +53,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(
             row()
                 .items_center()
-                .gap(8.0)
+                .gap(6.0)
                 .child(
                     text("CPU 00.0% · 48000Hz · 0 xruns")
                         .font(TextStyle::new(9.0, 520.0).mono())
@@ -70,22 +71,55 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                                 .color(theme::ok())
                                 .live_text(&s.live.master_text),
                         ),
+                )
+                .child(
+                    el().key("mixer-close-btn")
+                        .px(5.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(theme::raised())
+                        .cursor(Cursor::Pointer)
+                        .hover(theme::hover())
+                        .on_press(|st: &mut DeskState| st.toggle_mix())
+                        .child(mono("×", 9.5, 700.0, theme::dim())),
                 ),
         );
 
     let content = match s.dock_mode {
         DockMode::ChannelStrips => {
+            let has_inspector = s.selected_flow_node.is_some();
+            let inspector_w = if has_inspector {
+                if compact { 190.0 } else { 236.0 }
+            } else {
+                0.0
+            };
+            let strips_area_w = (body_w - inspector_w - if has_inspector { 8.0 } else { 0.0 }).max(260.0);
             let count = s.strips.len().max(1);
-            let gap = if compact { 4.0 } else { 6.0 };
-            let strip_w = ((body_w - gap * (count - 1) as f32) / count as f32)
+            let gap = if compact { 5.0 } else { 6.0 };
+            let strip_w = ((strips_area_w - gap * (count - 1) as f32) / count as f32)
                 .floor()
-                .max(96.0);
-            let mut strips_row = row().size(body_w, body_h).gap(gap);
+                .clamp(102.0, 290.0);
+            let mut strips_row = row().h(body_h).gap(gap);
             for (idx, strip) in s.strips.iter().enumerate() {
-                strips_row =
-                    strips_row.child(channel_strip_card(s, strip, idx, strip_w, body_h, compact));
+                strips_row = strips_row.child(channel_strip_card(
+                    s, strip, idx, strip_w, body_h, fader_h, compact,
+                ));
             }
-            strips_row
+            let strips_box = el()
+                .key("mixer-strips-scroll")
+                .size(strips_area_w, body_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(strips_row);
+
+            if let Some(insp) = device_inspector_panel(s, inspector_w, body_h, compact) {
+                row()
+                    .size(body_w, body_h)
+                    .gap(8.0)
+                    .child(strips_box)
+                    .child(insp)
+            } else {
+                strips_box
+            }
         }
         DockMode::SignalFlow => signal_flow_view(s, body_w, body_h, compact),
     };
@@ -94,20 +128,22 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .key("mixer-dock")
         .size(w, h)
         .padding(pad)
-        .gap(4.0)
-        .radius(7.0)
+        .gap(6.0)
+        .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
         .child(header)
         .child(content)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn channel_strip_card(
     s: &DeskState,
     strip: &StripInfo,
     idx: usize,
     w: f32,
     h: f32,
+    fader_h: f32,
     compact: bool,
 ) -> El {
     let accent = if strip.is_bus {
@@ -118,12 +154,14 @@ fn channel_strip_card(
     let (h_bg, h_fg, h_lbl) = theme::horizon_colors(&strip.horizon);
 
     let fader_norm = ((strip.gain_db + 60.0) / 66.0).clamp(0.0, 1.0);
-    let inner_w = (w - 12.0).max(64.0);
-    let fader_h = if compact { 44.0 } else { 62.0 };
+    let inner_w = (w - 14.0).max(74.0);
+    let inspected = s.selected_flow_node == Some(strip.node_id);
+    let strip_nid = strip.node_id;
 
     // Draggable DeviceSpec.params sliders (live update during drag, stage ISO change on release)
+    let param_slots = if h >= 260.0 { 3 } else { 2 };
     let mut params_col = col().w(inner_w).gap(if compact { 3.0 } else { 4.0 });
-    for (p_idx, p) in strip.params.iter().take(2).enumerate() {
+    for (p_idx, p) in strip.params.iter().take(param_slots).enumerate() {
         let fill_w = (inner_w * p.normalized.clamp(0.02, 1.0)).max(4.0);
         let init_norm = p.normalized;
         params_col = params_col.child(
@@ -157,6 +195,7 @@ fn channel_strip_card(
                         .justify_between()
                         .child(
                             mono(&p.label, if compact { 8.0 } else { 8.5 }, 500.0, theme::faint())
+                                .min_w(0.0)
                                 .truncate(),
                         )
                         .child(mono(
@@ -186,8 +225,8 @@ fn channel_strip_card(
 
     let pan_control = el()
         .key(format!("strip-pan-{idx}"))
-        .px(4.0)
-        .py(1.5)
+        .px(5.0)
+        .py(2.0)
         .radius(3.0)
         .fill(theme::well())
         .border(1.0, theme::line())
@@ -237,7 +276,7 @@ fn channel_strip_card(
     let fader_bar = {
         let fill_h = (fader_h * fader_norm).max(4.0);
         el().key(format!("strip-fader-{idx}"))
-            .size(14.0, fader_h)
+            .size(16.0, fader_h)
             .radius(3.0)
             .fill(theme::well())
             .border(1.0, theme::line())
@@ -257,13 +296,13 @@ fn channel_strip_card(
                 Phase::Up => {}
             })
             .child(
-                el().size(12.0, fill_h)
+                el().size(14.0, fill_h)
                     .radius(2.0)
                     .fill(theme::accent_fill())
                     .absolute(1.0, (fader_h - fill_h).max(0.0)),
             )
             .child(
-                el().size(14.0, 4.0)
+                el().size(16.0, 4.0)
                     .radius(2.0)
                     .fill(theme::text())
                     .absolute(0.0, (fader_h - fill_h).clamp(0.0, fader_h - 4.0)),
@@ -272,7 +311,7 @@ fn channel_strip_card(
 
     let ms_btn = |lbl: &str, active: bool, active_col: Color, is_mute: bool| {
         el().key(format!("strip-{lbl}-{idx}"))
-            .size(18.0, 16.0)
+            .size(19.0, 17.0)
             .radius(3.0)
             .center()
             .fill(if active { active_col } else { theme::raised() })
@@ -295,7 +334,7 @@ fn channel_strip_card(
     col()
         .key(format!("strip-card-{idx}"))
         .size(w, h)
-        .padding(6.0)
+        .padding(7.0)
         .justify_between()
         .radius(6.0)
         .fill(if strip.is_bus {
@@ -305,7 +344,7 @@ fn channel_strip_card(
         })
         .border(
             1.0,
-            if !strip.is_bus && idx == s.selected_track {
+            if inspected || (!strip.is_bus && idx == s.selected_track) {
                 theme::accent()
             } else {
                 theme::line()
@@ -317,32 +356,47 @@ fn channel_strip_card(
                 .gap(if compact { 3.0 } else { 4.0 })
                 .child(el().size(inner_w, 3.0).radius(1.5).fill(accent))
                 .child(
-                    col()
+                    row()
                         .w(inner_w)
-                        .gap(1.0)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut DeskState| {
-                            if idx < st.topology.tracks.len() {
-                                st.select_track(idx);
-                            }
-                        })
+                        .justify_between()
+                        .items_center()
+                        .gap(4.0)
                         .child(
-                            ui_text(
-                                &strip.id,
-                                if compact { 10.0 } else { 11.0 },
-                                660.0,
-                                theme::text(),
-                            )
-                            .truncate(),
-                        )
-                        .child(
-                            mono(
-                                &strip.device_label,
-                                if compact { 8.0 } else { 8.5 },
-                                500.0,
-                                theme::faint(),
-                            )
-                            .truncate(),
+                            col()
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .gap(1.0)
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |st: &mut DeskState| {
+                                    if idx < st.topology.tracks.len() {
+                                        st.select_track(idx);
+                                    }
+                                    st.selected_flow_node = if st.selected_flow_node == Some(strip_nid) {
+                                        None
+                                    } else {
+                                        Some(strip_nid)
+                                    };
+                                })
+                                .child(
+                                    ui_text(
+                                        &strip.id,
+                                        if compact { 10.0 } else { 11.0 },
+                                        660.0,
+                                        theme::text(),
+                                    )
+                                    .min_w(0.0)
+                                    .truncate(),
+                                )
+                                .child(
+                                    mono(
+                                        &strip.device_label,
+                                        if compact { 8.0 } else { 8.5 },
+                                        500.0,
+                                        if inspected { theme::accent() } else { theme::faint() },
+                                    )
+                                    .min_w(0.0)
+                                    .truncate(),
+                                ),
                         ),
                 )
                 .child(badge(h_lbl, h_bg, h_fg, if compact { 7.5 } else { 8.0 }))
@@ -351,7 +405,7 @@ fn channel_strip_card(
         .child(
             col()
                 .w(inner_w)
-                .gap(3.0)
+                .gap(4.0)
                 .child(
                     row()
                         .w(inner_w)
@@ -397,12 +451,12 @@ fn channel_strip_card(
 fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let has_inspector = s.selected_flow_node.is_some();
     let inspector_w = if has_inspector {
-        if compact { 170.0 } else { 210.0 }
+        if compact { 196.0 } else { 244.0 }
     } else {
         0.0
     };
-    let dag_w = (w - inspector_w - if has_inspector { 8.0 } else { 0.0 }).max(380.0);
-    let col_w = ((dag_w - 36.0) / 3.0).floor().max(120.0);
+    let dag_w = (w - inspector_w - if has_inspector { 8.0 } else { 0.0 }).max(360.0);
+    let col_w = ((dag_w - 40.0) / 3.0).floor().max(110.0);
 
     let sidechain_edges: Vec<_> = s
         .topology
@@ -418,8 +472,8 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         row()
             .key(format!("flow-node-{}", st.id))
             .w(col_w)
-            .px(7.0)
-            .py(if compact { 4.0 } else { 6.0 })
+            .px(8.0)
+            .py(if compact { 5.0 } else { 6.0 })
             .radius(5.0)
             .items_center()
             .justify_between()
@@ -444,7 +498,7 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         col()
                             .min_w(0.0)
                             .grow(1.0)
-                            .child(ui_text(&st.id, 9.5, 650.0, theme::text()).truncate())
+                            .child(ui_text(&st.id, 10.0, 650.0, theme::text()).truncate())
                             .child(mono(sub, 8.0, 500.0, theme::faint()).truncate()),
                     ),
             )
@@ -454,12 +508,17 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .gap(3.0)
                     .child(
                         el().key(format!("flow-m-{strip_idx}"))
-                            .size(14.0, 14.0)
+                            .size(15.0, 15.0)
                             .radius(3.0)
                             .center()
                             .fill(if st.mute { theme::bad() } else { theme::raised() })
                             .on_press(move |state: &mut DeskState| state.toggle_mute(strip_idx))
-                            .child(mono("M", 7.5, 700.0, if st.mute { theme::well() } else { theme::dim() })),
+                            .child(mono(
+                                "M",
+                                7.5,
+                                700.0,
+                                if st.mute { theme::well() } else { theme::dim() },
+                            )),
                     )
                     .child(badge(h_lbl, h_bg, h_fg, 7.5)),
             )
@@ -481,7 +540,7 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     for (i, st) in s.strips.iter().enumerate() {
         if st.is_bus && st.id != "master" {
             let sc_note = if !sidechain_edges.is_empty() {
-                format!("{} · SC - - -> ({})", st.device_label, sidechain_edges.len())
+                format!("{} · SC ({})", st.device_label, sidechain_edges.len())
             } else {
                 format!("{} -> {}", st.device_label, st.output_target)
             };
@@ -522,25 +581,116 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .size(dag_w, h)
         .items_center()
         .justify_between()
-        .child(sources)
+        .child(
+            el().size(col_w, h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(sources),
+        )
         .child(mono("->", 11.0, 700.0, theme::faint()))
         .child(buses)
         .child(mono("->", 11.0, 700.0, theme::faint()))
         .child(master_col);
 
-    if let Some(sel_nid) = s.selected_flow_node
-        && let Some((si, st)) = s
-            .strips
-            .iter()
-            .enumerate()
-            .find(|(_, st)| st.node_id == sel_nid)
-    {
-        let mut insp = col()
+    if let Some(insp) = device_inspector_panel(s, inspector_w, h, compact) {
+        row().size(w, h).gap(8.0).child(dag_row).child(insp)
+    } else {
+        dag_row
+    }
+}
+
+fn device_inspector_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> Option<El> {
+    let sel_nid = s.selected_flow_node?;
+    let (si, st) = s
+        .strips
+        .iter()
+        .enumerate()
+        .find(|(_, st)| st.node_id == sel_nid)?;
+
+    let bar_w = (w - 18.0).max(90.0);
+    let mut param_rows = col().w(bar_w).gap(6.0);
+    if st.params.is_empty() {
+        param_rows = param_rows.child(mono(
+            "No exposed device parameters.",
+            8.5,
+            500.0,
+            theme::faint(),
+        ));
+    } else {
+        for (pi, p) in st.params.iter().enumerate() {
+            let init_n = p.normalized;
+            let def_n = crate::mix::param_to_norm(p.default_value, p.scale);
+            param_rows = param_rows.child(
+                col()
+                    .key(format!("flow-p-{si}-{pi}"))
+                    .w(bar_w)
+                    .gap(2.0)
+                    .cursor(Cursor::ResizeColumn)
+                    .on_double_press(move |state: &mut DeskState| {
+                        state.set_strip_param_norm(si, pi, def_n, true);
+                    })
+                    .on_drag(move |state: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                        Phase::Down => {
+                            d.data = init_n;
+                            state.set_strip_param_norm(
+                                si,
+                                pi,
+                                (d.x / bar_w.max(1.0)).clamp(0.0, 1.0),
+                                false,
+                            );
+                        }
+                        Phase::Move => {
+                            state.set_strip_param_norm(
+                                si,
+                                pi,
+                                (d.x / bar_w.max(1.0)).clamp(0.0, 1.0),
+                                false,
+                            );
+                        }
+                        Phase::Up => {
+                            if d.cancelled() {
+                                state.set_strip_param_norm(si, pi, d.data, false);
+                            } else {
+                                state.set_strip_param_norm(
+                                    si,
+                                    pi,
+                                    (d.x / bar_w.max(1.0)).clamp(0.0, 1.0),
+                                    true,
+                                );
+                            }
+                        }
+                    })
+                    .child(
+                        row()
+                            .w(bar_w)
+                            .justify_between()
+                            .child(
+                                mono(&p.label, if compact { 8.0 } else { 8.5 }, 520.0, theme::dim())
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(mono(&p.formatted, 8.5, 650.0, theme::text())),
+                    )
+                    .child(
+                        el().size(bar_w, 5.0)
+                            .radius(2.5)
+                            .fill(theme::surface())
+                            .child(
+                                el().size((bar_w * p.normalized).max(3.0), 5.0)
+                                    .radius(2.5)
+                                    .fill(theme::accent()),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    Some(
+        col()
             .key("flow-inspector")
-            .size(inspector_w, h)
-            .padding(6.0)
-            .gap(4.0)
-            .radius(5.0)
+            .size(w, h)
+            .padding(8.0)
+            .gap(5.0)
+            .radius(6.0)
             .fill(theme::well())
             .border(1.0, theme::accent())
             .child(
@@ -548,7 +698,16 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .child(mono(format!("NODE {}", st.id), 8.5, 700.0, theme::accent()))
+                    .child(
+                        mono(
+                            format!("INSPECT · {}", st.id),
+                            8.5,
+                            700.0,
+                            theme::accent(),
+                        )
+                        .min_w(0.0)
+                        .truncate(),
+                    )
                     .child(
                         el().key("flow-insp-close")
                             .px(4.0)
@@ -560,61 +719,24 @@ fn signal_flow_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     ),
             )
             .child(mono(
-                format!("{} -> {}", st.device_label, st.output_target),
+                format!("{} -> {} ({:+.1} dB)", st.device_label, st.output_target, st.gain_db),
                 8.0,
                 500.0,
-                theme::dim(),
-            ));
-
-        let bar_w = (inspector_w - 14.0).max(80.0);
-        for (pi, p) in st.params.iter().take(4).enumerate() {
-            let init_n = p.normalized;
-            insp = insp.child(
-                col()
-                    .key(format!("flow-p-{si}-{pi}"))
-                    .w(bar_w)
-                    .gap(1.5)
-                    .cursor(Cursor::ResizeColumn)
-                    .on_drag(move |state: &mut DeskState, d: &mut Drag, _tx: &mut Tx| {
-                        match d.phase {
-                            Phase::Down => {
-                                d.data = init_n;
-                                state.set_strip_param_norm(si, pi, (d.x / bar_w.max(1.0)).clamp(0.0, 1.0), false);
-                            }
-                            Phase::Move => {
-                                state.set_strip_param_norm(si, pi, (d.x / bar_w.max(1.0)).clamp(0.0, 1.0), false);
-                            }
-                            Phase::Up => {
-                                if d.cancelled() {
-                                    state.set_strip_param_norm(si, pi, d.data, false);
-                                } else {
-                                    state.set_strip_param_norm(si, pi, (d.x / bar_w.max(1.0)).clamp(0.0, 1.0), true);
-                                }
-                            }
-                        }
-                    })
-                    .child(
-                        row()
-                            .w(bar_w)
-                            .justify_between()
-                            .child(mono(&p.label, 8.0, 500.0, theme::faint()).truncate())
-                            .child(mono(&p.formatted, 8.0, 620.0, theme::text())),
-                    )
-                    .child(
-                        el().size(bar_w, 4.0)
-                            .radius(2.0)
-                            .fill(theme::surface())
-                            .child(
-                                el().size((bar_w * p.normalized).max(3.0), 4.0)
-                                    .radius(2.0)
-                                    .fill(theme::accent()),
-                            ),
-                    ),
-            );
-        }
-
-        row().size(w, h).gap(8.0).child(dag_row).child(insp)
-    } else {
-        dag_row
-    }
+                theme::faint(),
+            ))
+            .child(
+                el().key("flow-insp-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(param_rows),
+            )
+            .child(mono(
+                "Drag to adjust · double-click resets",
+                7.5,
+                480.0,
+                theme::faint(),
+            )),
+    )
 }

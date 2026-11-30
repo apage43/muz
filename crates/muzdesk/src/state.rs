@@ -5,11 +5,11 @@
 
 use crate::clock::{Every, LiveBindings};
 use crate::engine::{
-    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_default_or_target,
-    compile_embedded_centrifuge, ensure_renderable_topology, first_sounding_tick,
-    render_workspace_span_clip,
+    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_concrete_target,
+    compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
+    first_sounding_tick, render_workspace_span_clip,
 };
-use crate::library::LibraryState;
+use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
 use crate::mix::{compute_live_mix_overrides, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
 use crate::player::BounceClip;
@@ -173,6 +173,155 @@ pub enum RailTab {
     Source,
 }
 
+/// Active sub-view inside the explicit `Source` drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceTab {
+    Source,
+    CstDiff,
+}
+
+/// Progressive-disclosure panel toggles. All studio drawers start collapsed (`false`)
+/// so `mz desk` opens in a calm Listen-first arrangement view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeskPanels {
+    pub mix: bool,
+    pub sketch: bool,
+    pub keys: bool,
+    pub source: bool,
+    pub review: bool,
+}
+
+impl DeskPanels {
+    pub fn any_open(self) -> bool {
+        self.mix || self.sketch || self.keys || self.source || self.review
+    }
+
+    pub fn close_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Single source of truth for responsive panel geometry shared by `view.rs`,
+/// individual views, and `DeskState::sync_live_bindings`.
+#[derive(Clone, Copy, Debug)]
+pub struct DeskLayout {
+    pub vw: f32,
+    pub vh: f32,
+    pub compact: bool,
+    pub bar_h: f32,
+    pub pad: f32,
+    pub gap: f32,
+    pub drawer_w: f32,
+    pub right_w: f32,
+    pub body_h: f32,
+    pub center_w: f32,
+    pub arr_h: f32,
+    pub sketch_h: f32,
+    pub mix_h: f32,
+    pub keys_h: f32,
+    pub arr_inner_pad: f32,
+    pub lane_hdr_w: f32,
+    pub timeline_w: f32,
+    pub sketch_gutter_w: f32,
+    pub sketch_grid_w: f32,
+    pub lane_meter_w: f32,
+    pub fader_h: f32,
+    pub top_master_w: f32,
+}
+
+impl DeskLayout {
+    pub fn compute(viewport: (f32, f32), drawer_open: bool, panels: DeskPanels) -> Self {
+        let (vw, vh) = viewport;
+        let compact = vw < 1420.0 || vh < 860.0;
+        let bar_h = if compact { 42.0 } else { 46.0 };
+        let pad = if compact { 8.0 } else { 10.0 };
+        let gap = if compact { 6.0 } else { 8.0 };
+        let drawer_w = if drawer_open {
+            if compact { 216.0 } else { 244.0 }
+        } else {
+            0.0
+        };
+        let right_w = if panels.source {
+            if compact { 370.0 } else { 460.0 }
+        } else if panels.review {
+            if compact { 326.0 } else { 392.0 }
+        } else {
+            0.0
+        };
+        let h_gaps = (if drawer_open { 1.0 } else { 0.0 }) + (if right_w > 0.0 { 1.0 } else { 0.0 });
+        let body_h = (vh - bar_h - pad * 2.0).max(320.0);
+        let center_w = (vw - drawer_w - right_w - pad * 2.0 - gap * h_gaps).max(460.0);
+
+        let keys_h = if panels.keys {
+            if compact { 96.0 } else { 108.0 }
+        } else {
+            0.0
+        };
+        let active_v_panels = 1
+            + usize::from(panels.sketch)
+            + usize::from(panels.mix)
+            + usize::from(panels.keys);
+        let v_gaps = (active_v_panels.saturating_sub(1)) as f32 * gap;
+        let avail = (body_h - keys_h - v_gaps).max(220.0);
+
+        let (arr_h, sketch_h, mix_h) = match (panels.mix, panels.sketch) {
+            (false, false) => (avail, 0.0, 0.0),
+            (true, false) => {
+                let mh = (avail * 0.44).round().clamp(210.0, 360.0).min(avail - 160.0).max(160.0);
+                ((avail - mh).max(160.0), 0.0, mh)
+            }
+            (false, true) => {
+                let sh = (avail * 0.56).round().clamp(220.0, 480.0).min(avail - 150.0).max(160.0);
+                ((avail - sh).max(150.0), sh, 0.0)
+            }
+            (true, true) => {
+                let ah = (avail * 0.32).round().max(148.0);
+                let sh = (avail * 0.36).round().max(164.0);
+                let mh = (avail - ah - sh).max(160.0);
+                (ah, sh, mh)
+            }
+        };
+
+        let arr_inner_pad = if panels.any_open() { 8.0 } else { 12.0 };
+        let lane_hdr_w = if compact { 156.0 } else { 180.0 };
+        let timeline_w = (center_w - arr_inner_pad * 2.0 - lane_hdr_w).max(200.0);
+        let sketch_gutter_w = if compact { 78.0 } else { 90.0 };
+        let sketch_grid_w = (center_w - 12.0 - sketch_gutter_w).max(220.0);
+        let lane_meter_w = if compact { 24.0 } else { 36.0 };
+        let fader_h = if mix_h > 0.0 {
+            ((mix_h - 156.0) * 0.60).round().clamp(44.0, 108.0)
+        } else {
+            58.0
+        };
+        let top_master_w = if compact { 38.0 } else { 48.0 };
+
+        Self {
+            vw,
+            vh,
+            compact,
+            bar_h,
+            pad,
+            gap,
+            drawer_w,
+            right_w,
+            body_h,
+            center_w,
+            arr_h,
+            sketch_h,
+            mix_h,
+            keys_h,
+            arr_inner_pad,
+            lane_hdr_w,
+            timeline_w,
+            sketch_gutter_w,
+            sketch_grid_w,
+            lane_meter_w,
+            fader_h,
+            top_master_w,
+        }
+    }
+}
+
 /// A staged `.muzdesk/changes/<ulid>.toml` record annotated with its static lens grade.
 #[derive(Clone, Debug)]
 pub struct ChangeCard {
@@ -279,6 +428,7 @@ pub struct DeskState {
     pub topology: SessionTopology,
     pub project_root: Option<PathBuf>,
     pub compile_target_path: Option<PathBuf>,
+    pub primary_library_root: Option<PathBuf>,
     pub telemetry: ShmTelemetrySnapshot,
     pub viewport: (f32, f32),
     pub silent: bool,
@@ -290,8 +440,10 @@ pub struct DeskState {
     pub loop_span: Option<TickSpan>,
     pub camera: ArrangementCamera,
     pub abx: AbxState,
+    pub panels: DeskPanels,
     pub dock_mode: DockMode,
     pub rail_tab: RailTab,
+    pub source_tab: SourceTab,
     pub selected_track: usize,
     pub selected_flow_node: Option<NodeId>,
     pub sketch: SketchRoll,
@@ -335,20 +487,49 @@ impl DeskState {
         Self::from_compiled_workspace(ws, None, None, silent, "Loaded centrifuge_band.mz".into())
     }
 
-    /// Resolve and load either an explicit path or the default piece (CWD `.mz` ->
-    /// `examples/centrifuge_band.mz` -> embedded `centrifuge_band.mz`).
+    /// Resolve and load either an explicit path (piece file, piece dir, or multi-piece
+    /// library dir) or the default target (`desk.toml` `default_library` -> `$MUZ_LIBRARY`
+    /// -> CWD piece -> `examples/centrifuge_band.mz` -> embedded fallback).
     pub fn load_default_or_path(path: Option<&Path>, silent: bool) -> Self {
-        let (ws, root, status) = compile_default_or_target(path);
-        let target_path = path
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                let p = PathBuf::from("examples/centrifuge_band.mz");
-                p.is_file().then_some(p)
-            });
+        let cfg = DeskConfig::load();
+        let env_lib = env_library_var();
+        let cwd = std::env::current_dir().ok();
+        Self::load_with_env(path, silent, &cfg, env_lib.as_deref(), cwd.as_deref())
+    }
+
+    /// Fully parameterized loader used by `load_default_or_path` and unit tests.
+    pub fn load_with_env(
+        path: Option<&Path>,
+        silent: bool,
+        config: &DeskConfig,
+        env_library: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Self {
+        let resolved = resolve_launch_target(path, config, env_library, cwd);
+        let (ws, root, status) =
+            compile_concrete_target(resolved.compile_target.as_deref(), resolved.status_hint);
+        let target_path = resolved.compile_target.clone().or_else(|| {
+            let p = PathBuf::from("examples/centrifuge_band.mz");
+            p.is_file().then_some(p)
+        });
         let mut st = Self::from_compiled_workspace(ws, root.clone(), target_path, silent, status);
+        st.primary_library_root = resolved.primary_library_root.clone();
+        st.library = LibraryState::scan_with_roots(
+            resolved.primary_library_root.as_deref(),
+            root.as_deref(),
+            config,
+            env_library,
+            cwd,
+        );
+        // When explicitly pointed at a multi-piece library directory, open the Library drawer
+        // so the user immediately sees their discovered pieces alongside the Listen canvas.
+        if resolved.launched_on_library_dir {
+            st.library.drawer_open = true;
+        }
         if let Some(dir) = &root {
             st.reload_collaboration_from_disk(dir);
         }
+        st.sync_live_bindings();
         st
     }
 
@@ -430,6 +611,7 @@ impl DeskState {
             topology: topo,
             project_root,
             compile_target_path,
+            primary_library_root: None,
             telemetry,
             viewport: (1680.0, 980.0),
             silent,
@@ -451,14 +633,16 @@ impl DeskState {
                 lufs_a: -14.0,
                 lufs_b: -14.0,
             },
+            panels: DeskPanels::default(),
             dock_mode: DockMode::ChannelStrips,
             rail_tab: RailTab::Overview,
+            source_tab: SourceTab::Source,
             selected_track,
             selected_flow_node: None,
             sketch,
             sketch_section_id,
             keyboard,
-            qwerty_armed: true,
+            qwerty_armed: false,
             noodle: NoodleBuffer::default(),
             notes: Vec::new(),
             requests: Vec::new(),
@@ -1524,36 +1708,134 @@ impl DeskState {
             .unwrap_or_else(|| "-".into())
     }
 
+    /// Return to pure Listen-first view (collapse all studio drawers and disarm QWERTY).
+    pub fn enter_listen_mode(&mut self) {
+        self.panels.close_all();
+        self.selected_flow_node = None;
+        if self.qwerty_armed {
+            self.qwerty_armed = false;
+            self.panic_audition();
+        }
+        self.last_status = "Listen mode".into();
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_mix(&mut self) {
+        self.panels.mix = !self.panels.mix;
+        if !self.panels.mix {
+            self.selected_flow_node = None;
+        }
+        self.last_status = if self.panels.mix {
+            "Mix & Signal Flow opened".into()
+        } else {
+            "Mix closed".into()
+        };
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_sketch(&mut self) {
+        self.panels.sketch = !self.panels.sketch;
+        self.last_status = if self.panels.sketch {
+            "Sketch Roll opened".into()
+        } else {
+            "Sketch Roll closed".into()
+        };
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_keys(&mut self) {
+        self.panels.keys = !self.panels.keys;
+        self.qwerty_armed = self.panels.keys;
+        if !self.panels.keys {
+            self.panic_audition();
+        }
+        self.last_status = if self.panels.keys {
+            "Keys dock opened (QWERTY armed)".into()
+        } else {
+            "Keys dock closed".into()
+        };
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_source(&mut self) {
+        if self.panels.source {
+            self.panels.source = false;
+            self.last_status = "Source viewer closed".into();
+        } else {
+            self.panels.source = true;
+            self.panels.review = false;
+            self.last_status = "Source & CST viewer opened".into();
+        }
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_review(&mut self) {
+        if self.panels.review {
+            self.panels.review = false;
+            self.last_status = "Notes & Review closed".into();
+        } else {
+            self.panels.review = true;
+            self.panels.source = false;
+            if self.rail_tab == RailTab::Source {
+                self.rail_tab = RailTab::Overview;
+            }
+            self.last_status = "Notes & Review opened".into();
+        }
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_library_drawer(&mut self) {
+        self.library.drawer_open = !self.library.drawer_open;
+        self.sync_live_bindings();
+    }
+
+    pub fn refresh_library(&mut self) {
+        let was_open = self.library.drawer_open;
+        self.library = LibraryState::scan_for_launch(
+            self.primary_library_root.as_deref(),
+            self.project_root.as_deref(),
+        );
+        self.library.drawer_open = was_open;
+        self.last_status = format!("Library refreshed ({} pieces)", self.library.entries.len());
+    }
+
+    pub fn open_requests_count(&self) -> usize {
+        self.requests
+            .iter()
+            .filter(|r| !self.answers.iter().any(|a| a.request_ulid == r.ulid))
+            .count()
+    }
+
+    pub fn review_badge_count(&self) -> usize {
+        self.open_requests_count() + self.changes.len() + self.notes.len()
+    }
+
+    pub fn has_pending_review_action(&self) -> bool {
+        self.open_requests_count() > 0 || !self.changes.is_empty()
+    }
+
+    pub fn layout(&self) -> DeskLayout {
+        DeskLayout::compute(self.viewport, self.library.drawer_open, self.panels)
+    }
+
     /// Compute arrangement timeline & sketch grid widths matching `view.rs` layout math
     /// so `Live` playhead offsets stay pixel-accurate during 60fps updates.
     pub fn layout_metrics(&self) -> (f32, f32, f32, f32) {
-        let (vw, vh) = self.viewport;
-        let compact = vw < 1420.0 || vh < 860.0;
-        let pad = if compact { 6.0 } else { 8.0 };
-        let gap = if compact { 6.0 } else { 8.0 };
-        let drawer_w = if self.library.drawer_open { 220.0 } else { 0.0 };
-        let rail_w = if compact { 318.0 } else { 392.0 };
-        let center_w = (vw - rail_w - drawer_w - pad * 2.0 - gap * if self.library.drawer_open { 2.0 } else { 1.0 }).max(520.0);
-        let lane_hdr_w = if compact { 148.0 } else { 164.0 };
-        let timeline_w = (center_w - 12.0 - lane_hdr_w).max(200.0);
-        let gutter_w = if compact { 78.0 } else { 90.0 };
-        let sketch_grid_w = (center_w - 12.0 - gutter_w).max(220.0);
-        let lane_meter_w = if compact { 20.0 } else { 30.0 };
-        let fader_h = if compact { 44.0 } else { 62.0 };
-        (timeline_w, sketch_grid_w, lane_meter_w, fader_h)
+        let l = self.layout();
+        (l.timeline_w, l.sketch_grid_w, l.lane_meter_w, l.fader_h)
     }
 
     pub fn sync_live_bindings(&self) {
-        let (timeline_w, sketch_grid_w, lane_meter_w, fader_h) = self.layout_metrics();
+        let l = self.layout();
         let total = self.total_ticks().0.max(1) as f32;
         let arr_x = self
             .camera
-            .tick_to_x(self.playhead_tick(), total, timeline_w)
-            .clamp(-10.0, timeline_w + 10.0);
+            .tick_to_x(self.playhead_tick(), total, l.timeline_w)
+            .clamp(-10.0, l.timeline_w + 10.0);
         let ph = self.playhead_tick().0;
         let sketch_x = if ph >= self.sketch.span.start.0 && ph <= self.sketch.span.end.0 {
             let span_t = (self.sketch.span.end.0 - self.sketch.span.start.0).max(1) as f32;
-            Some(((ph - self.sketch.span.start.0) as f32 / span_t) * sketch_grid_w)
+            Some(((ph - self.sketch.span.start.0) as f32 / span_t) * l.sketch_grid_w)
         } else {
             None
         };
@@ -1565,8 +1847,9 @@ impl DeskState {
             secs,
             arr_x,
             sketch_x,
-            lane_meter_w,
-            fader_h,
+            l.lane_meter_w,
+            l.fader_h,
+            l.top_master_w,
         );
     }
 }
