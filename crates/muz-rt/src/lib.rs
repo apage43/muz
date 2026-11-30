@@ -179,3 +179,27 @@ mod tests {
         assert_eq!(ring.underrun_count(), 1);
     }
 }
+
+mod snapshot;
+pub use snapshot::{SnapshotReader, SnapshotWriter};
+
+pub fn apply_strip_crossfade<const WORDS: usize>(
+    audio: &mut AudioBlock<'_>,
+    strip: usize,
+    mask: &FadeMask<WORDS>,
+    fade_in: bool,
+) {
+    if !mask.test(strip) {
+        return;
+    }
+    for channel in &mut *audio.outputs {
+        for (i, sample) in channel[..audio.frames].iter_mut().enumerate() {
+            let t = if audio.frames == 1 {
+                1.0
+            } else {
+                i as f32 / (audio.frames - 1) as f32
+            };
+            *sample *= if fade_in { t } else { 1.0 - t };
+        }
+    }
+}

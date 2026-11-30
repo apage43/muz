@@ -72,7 +72,9 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
         let covered_indices: Vec<usize> = tones_out
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.tick_span.start >= syl.span.start && t.tick_span.start < syl.span.end)
+            .filter(|(_, t)| {
+                t.tick_span.start >= syl.span.start && t.tick_span.start < syl.span.end
+            })
             .map(|(i, _)| i)
             .collect();
         let count = covered_indices.len();
@@ -238,3 +240,8 @@ mod tests {
         );
     }
 }
+
+mod gestures;
+mod program;
+pub use gestures::*;
+pub use program::*;

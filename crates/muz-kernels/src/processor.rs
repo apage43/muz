@@ -1,0 +1,170 @@
+use super::state::State;
+use muz_rt::*;
+use muz_types::*;
+state!(
+    pub(crate) struct Ramp {
+        value: f32,
+        target: f32,
+        remaining: u32,
+    }
+);
+impl Ramp {
+    pub fn set(&mut self, value: f32, frames: u32) {
+        if value.is_finite() {
+            self.target = value;
+            self.remaining = frames;
+            if frames == 0 {
+                self.value = value;
+            }
+        }
+    }
+    pub(crate) fn advance(&mut self) {
+        if self.remaining != 0 {
+            self.value += (self.target - self.value) / self.remaining as f32;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.value = self.target;
+            }
+        }
+    }
+}
+pub(crate) trait Dsp: State + Default + Send {
+    const MAGIC: u32;
+    fn event(&mut self, _event: GestureKind) {}
+    fn sample(
+        &mut self,
+        params: &[f32; 12],
+        rate: f32,
+        input: [f32; 2],
+        detector: [f32; 2],
+    ) -> [f32; 2];
+}
+
+pub struct Processor<D> {
+    pub(crate) id: NodeId,
+    initial: [f32; 12],
+    params: [Ramp; 12],
+    pub(crate) dsp: D,
+    rate: u32,
+}
+#[allow(private_bounds)]
+impl<D: Dsp> Processor<D> {
+    pub(crate) fn build(id: NodeId, rate: u32, defaults: &[f32]) -> Self {
+        let mut s = Self {
+            id,
+            rate,
+            initial: [0.; 12],
+            params: [Ramp::default(); 12],
+            dsp: D::default(),
+        };
+        for (i, &v) in defaults.iter().enumerate() {
+            s.configure(ParamIdx(i as u16), v);
+        }
+        s
+    }
+    pub(crate) fn configure(&mut self, idx: ParamIdx, v: f32) {
+        if let Some(p) = self.params.get_mut(idx.0 as usize)
+            && v.is_finite()
+        {
+            p.set(v, 0);
+            self.initial[idx.0 as usize] = v;
+        }
+    }
+}
+impl<D: Dsp> SnapshotBlob for Processor<D> {
+    fn snapshot_byte_len(&self) -> usize {
+        10 + D::SIZE + <[Ramp; 12]>::SIZE
+    }
+    fn write_snapshot(&self, rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        if self.rate != rate {
+            return Err(SnapshotError::SampleRateMismatch {
+                expected: self.rate,
+                found: rate,
+            });
+        }
+        let mut w = SnapshotWriter::new(dst);
+        w.write_header(D::MAGIC, 1, rate)?;
+        self.params.encode(&mut w)?;
+        self.dsp.encode(&mut w)?;
+        Ok(w.position())
+    }
+    fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        let mut r = SnapshotReader::new(src);
+        r.read_header(D::MAGIC, 1, rate)?;
+        let mut params = self.params;
+        let mut dsp = self.dsp;
+        params.decode(&mut r)?;
+        dsp.decode(&mut r)?;
+        self.rate = rate;
+        self.params = params;
+        self.dsp = dsp;
+        Ok(())
+    }
+}
+impl<D: Dsp> AudioKernel for Processor<D> {
+    fn node_id(&self) -> NodeId {
+        self.id
+    }
+    fn horizon(&self) -> RenderHorizon {
+        RenderHorizon::ExactCheckpoint {
+            prefix_digest: 0,
+            max_interval_frames: self.rate.max(1).into(),
+        }
+    }
+    fn reset(&mut self, rate: u32) {
+        self.rate = rate;
+        self.dsp = D::default();
+        for (p, &v) in self.params.iter_mut().zip(&self.initial) {
+            p.set(v, 0);
+        }
+    }
+    fn process(
+        &mut self,
+        _transport: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) {
+        let rate = audio.sample_rate.max(1);
+        self.rate = rate;
+        let mut events = events.iter().peekable();
+        for i in 0..audio.frames {
+            while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
+                let (param, value, frames) = match e.kind {
+                    GestureKind::ParamSet { param, value } => (param, value, 0),
+                    GestureKind::ParamLinearRamp {
+                        param,
+                        target,
+                        duration_frames,
+                    } => (param, target, duration_frames),
+                    kind => {
+                        self.dsp.event(kind);
+                        continue;
+                    }
+                };
+                if let Some(p) = self.params.get_mut(param.0 as usize) {
+                    p.set(value, frames);
+                }
+            }
+            let read = |channels: &[&[f32]]| {
+                std::array::from_fn(|ch| channels.get(ch).or(channels.first()).map_or(0., |x| x[i]))
+            };
+            let main = read(audio.inputs);
+            let detector = if audio.sidechain.is_empty() {
+                main
+            } else {
+                read(audio.sidechain)
+            };
+            let values = self.params.each_ref().map(|p| p.value);
+            let sample = self.dsp.sample(&values, rate as f32, main, detector);
+            for (ch, out) in audio.outputs.iter_mut().enumerate() {
+                out[i] = sample[ch % 2];
+            }
+            for p in &mut self.params {
+                p.advance();
+            }
+        }
+    }
+}
+pub(crate) fn db_gain(db: f32) -> f32 {
+    10f32.powf(db.clamp(-160., 60.) * 0.05)
+}

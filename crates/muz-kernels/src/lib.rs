@@ -8,6 +8,8 @@ use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 pub struct GainKernel {
     node_id: NodeId,
     linear_gain: f32,
+    initial: f32,
+    ramp: processor::Ramp,
 }
 
 impl GainKernel {
@@ -15,30 +17,41 @@ impl GainKernel {
         Self {
             node_id,
             linear_gain,
+            initial: linear_gain,
+            ramp: processor::Ramp {
+                value: 0.,
+                target: 0.,
+                remaining: 0,
+            },
         }
     }
 }
 
 impl SnapshotBlob for GainKernel {
     fn snapshot_byte_len(&self) -> usize {
-        4
+        26
     }
-
-    fn write_snapshot(&self, _sample_rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
-        if dst.len() < 4 {
-            return Err(SnapshotError::BufferTooSmall { required_bytes: 4 });
-        }
-        dst[..4].copy_from_slice(&self.linear_gain.to_le_bytes());
-        Ok(4)
+    fn write_snapshot(&self, rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        use state::State;
+        let mut w = muz_rt::SnapshotWriter::new(dst);
+        w.write_header(0x4741494e, 1, rate)?;
+        w.write_f32(self.linear_gain)?;
+        self.ramp.encode(&mut w)?;
+        Ok(w.position())
     }
-
-    fn read_snapshot(&mut self, _sample_rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
-        if src.len() < 4 {
-            return Err(SnapshotError::CorruptPayload);
+    fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        use state::State;
+        let mut r = muz_rt::SnapshotReader::new(src);
+        let mut ramp = processor::Ramp::default();
+        if src.len() != 4 {
+            r.read_header(0x4741494e, 1, rate)?;
         }
-        let mut bytes = [0_u8; 4];
-        bytes.copy_from_slice(&src[..4]);
-        self.linear_gain = f32::from_le_bytes(bytes);
+        let gain = r.read_f32()?;
+        if src.len() != 4 {
+            ramp.decode(&mut r)?;
+        }
+        self.linear_gain = gain;
+        self.ramp = ramp;
         Ok(())
     }
 }
@@ -52,23 +65,66 @@ impl AudioKernel for GainKernel {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
 
-    fn reset(&mut self, _sample_rate: u32) {}
+    fn reset(&mut self, _sample_rate: u32) {
+        self.linear_gain = self.initial;
+        self.ramp = Default::default();
+    }
 
     fn process(
         &mut self,
         _transport: TransportSlice,
-        _events: &[GestureEvent],
+        events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
     ) {
-        let g = self.linear_gain;
-        for (ch_idx, out_ch) in audio.outputs.iter_mut().enumerate() {
-            if let Some(in_ch) = audio.inputs.get(ch_idx) {
-                for (dst, &src) in out_ch[..audio.frames].iter_mut().zip(&in_ch[..audio.frames]) {
-                    *dst = src * g;
+        use muz_types::{GestureKind, ParamIdx};
+        let mut events = events.iter().peekable();
+        for i in 0..audio.frames {
+            while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
+                match e.kind {
+                    GestureKind::ParamSet {
+                        param: ParamIdx(0),
+                        value,
+                    } => {
+                        self.ramp.set(value, 0);
+                        self.linear_gain = processor::db_gain(value);
+                    }
+                    GestureKind::ParamLinearRamp {
+                        param: ParamIdx(0),
+                        target,
+                        duration_frames,
+                    } => {
+                        self.ramp.value = 20. * self.linear_gain.max(1e-8).log10();
+                        self.ramp.set(target, duration_frames);
+                        if duration_frames == 0 {
+                            self.linear_gain = processor::db_gain(target);
+                        }
+                    }
+                    _ => {}
                 }
-            } else {
-                out_ch[..audio.frames].fill(0.0);
+            }
+            for (ch, out) in audio.outputs.iter_mut().enumerate() {
+                out[i] = audio
+                    .inputs
+                    .get(ch)
+                    .map_or(0., |input| input[i] * self.linear_gain);
+            }
+            if self.ramp.remaining > 0 {
+                self.ramp.advance();
+                self.linear_gain = processor::db_gain(self.ramp.value);
             }
         }
     }
 }
+
+#[macro_use]
+mod state;
+mod fx;
+mod processor;
+mod registry;
+mod synth;
+pub use fx::{AmpCrunchKernel, CompressorKernel, FilterMode, StereoBusKernel, SvfFilterKernel};
+pub use registry::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
+pub use synth::{DrumSynthKernel, StudioSynthKernel};
+
+#[cfg(test)]
+mod tests;
