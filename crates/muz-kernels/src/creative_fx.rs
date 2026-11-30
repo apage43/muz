@@ -879,79 +879,140 @@ impl EnvelopeFilter {
 state!(
     struct Bitcrusher {
         held: [f32; 2],
-        remaining: u32,
+        remaining: f64,
+        period: f64,
     }
 );
-effect!(Bitcrusher, 0x42544332, s, _rate, {
+effect!(Bitcrusher, 0x42544333, s, _rate, {
     *s = Self::default();
+    s.period = 1.;
 });
 impl Bitcrusher {
     fn sample(&mut self, p: &[f32], _: f32, x: [f32; 2]) -> [f32; 2] {
-        let period = p[1].round().clamp(1., 256.) as u32;
-        if self.remaining == 0 || self.remaining >= period {
-            let scale = (p[0].round().clamp(1., 24.) - 1.).exp2();
-            self.held = x.map(|v| (v * scale).round() / scale);
-            self.remaining = period;
+        let period = f64::from(p[1].clamp(1., 256.));
+        if self.period != period {
+            self.remaining *= period / self.period;
+            self.period = period;
         }
-        self.remaining -= 1;
-        wet_mix(x, self.held, p[2])
+        if self.remaining <= 1e-9 {
+            self.held = x;
+            self.remaining += period;
+        }
+        self.remaining -= 1.;
+        let scale = (p[0].clamp(1., 24.) - 1.).exp2();
+        let wet = self.held.map(|v| (v * scale).round() / scale);
+        wet_mix(x, wet, p[2])
     }
 }
 
 state!(
     struct DynamicEq {
-        detector: [FilterState; 2],
         eq: [Biquad; 2],
-        cut: f32,
+        envelope: f64,
     }
 );
 impl Dsp for DynamicEq {
-    const MAGIC: u32 = 0x44595133;
+    const MAGIC: u32 = 0x44595134;
     const SIDECHAIN_CHANNELS: usize = 2;
     fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], key: [f32; 2]) -> [f32; 2] {
         let x = x.map(safe);
-        let key = key.map(safe);
+        let detector = f64::from(peak(key.map(safe)));
+        let ms = if detector > self.envelope { p[5] } else { p[6] };
+        self.envelope = envelope_step(
+            self.envelope,
+            detector,
+            time_coefficient(f64::from(ms), rate),
+        );
+        let over = db_level(self.envelope) - f64::from(p[2]);
+        let knee = if over <= -3. {
+            0.
+        } else if over >= 3. {
+            over
+        } else {
+            (over + 3.).powi(2) / 12.
+        };
+        let cut = (knee * (1. - f64::from(p[3].clamp(1., 40.)).recip()))
+            .min(f64::from(p[4].abs().min(60.)));
         let q = p[1].clamp(0.1, 30.);
         let mode = (p[7].round() as u32).min(3);
-        let keyed = std::array::from_fn(|ch| {
-            let detect_mode = match mode {
-                1 => 0,
-                2 => 1,
-                _ => 2,
-            };
-            self.detector[ch].filter(key[ch], p[0], q, detect_mode, rate)
-                / if detect_mode == 2 { q } else { 1. }
-        });
-        let over = (level(peak(keyed)) - p[2]).max(0.);
-        let cut = (over * (1. - p[3].clamp(1., 40.).recip())).min(p[4].abs().min(60.));
-        self.cut = follow(self.cut, cut, p[5], p[6], rate);
-        let coeff = eq_coeff(p[0], q, -self.cut, if mode == 3 { 0 } else { mode }, rate);
+        let coeff = eq_coeff(
+            p[0],
+            q,
+            -(cut as f32),
+            if mode == 3 { 0 } else { mode },
+            rate,
+        );
         std::array::from_fn(|ch| safe(self.eq[ch].tick(x[ch], coeff)))
     }
 }
 
+fn time_coefficient(ms: f64, rate: f32) -> f64 {
+    (-1. / (ms.max(0.05) * 0.001 * f64::from(rate))).exp()
+}
+
+fn envelope_step(previous: f64, input: f64, coefficient: f64) -> f64 {
+    let value = input + coefficient * (previous - input);
+    if value.abs() < 1e-24 { 0. } else { value }
+}
+
+fn db_level(x: f64) -> f64 {
+    20. * x.max(1e-12).log10()
+}
+
 state!(
     struct Transient {
-        envelopes: [f32; 3],
+        envelopes: [f64; 3],
+        gain_db: f64,
+        times: crate::state::Derived<[f32; 3]>,
+        coefficients: crate::state::Derived<[[f64; 2]; 3]>,
+        smooth: crate::state::Derived<f64>,
     }
 );
-effect!(Transient, 0x54524132, s, _rate, {
+effect!(Transient, 0x54524133, s, _rate, {
     *s = Self::default();
 });
 impl Transient {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let input = peak(x);
-        let fast = p[2].clamp(0.1, 100.);
-        let slow = p[3].clamp(fast, 2000.);
-        for (i, time) in [fast, (fast * slow).sqrt(), slow].into_iter().enumerate() {
-            self.envelopes[i] = follow(self.envelopes[i], input, time, time * 2., rate);
+        let times = [p[2], p[3], rate];
+        if self.times.0 != times {
+            self.times.0 = times;
+            let attack = f64::from(p[2].clamp(0.5, 50.));
+            let release = f64::from(p[3].clamp(10., 300.));
+            self.coefficients.0 = [
+                [0.15, attack],
+                [attack * 3.5, release],
+                [release * 0.45, release * 3.2],
+            ]
+            .map(|times| times.map(|ms| time_coefficient(ms, rate)));
+            self.smooth.0 = time_coefficient(3., rate);
         }
-        let [fast, medium, slow] = self.envelopes.map(level);
-        let a = ((fast - medium).max(0.) / 10.).tanh();
-        let s = ((slow - fast).max(0.) / 14.).tanh();
-        let gate = ((fast.max(slow) + 80.) / 20.).clamp(0., 1.);
-        let gain = db_gain(gate * (a * p[0].clamp(-36., 36.) + s * p[1].clamp(-36., 36.)));
-        wet_mix(x, x.map(|v| gain * v), p[4])
+        let input = f64::from(peak(x));
+        for (env, coefficients) in self.envelopes.iter_mut().zip(self.coefficients.0) {
+            *env = envelope_step(*env, input, coefficients[usize::from(input <= *env)]);
+        }
+        let [fast, medium, slow] = self.envelopes.map(db_level);
+        let attack = ((fast - medium).max(0.) / 10.).tanh();
+        let sustain = ((slow - fast).max(0.) / 14.).tanh();
+        let floor = ((fast.max(slow) + 78.) / 6.).clamp(0., 1.);
+        let gate = floor * floor * (3. - 2. * floor);
+        let target = gate
+            * (attack * f64::from(p[0].clamp(-36., 36.))
+                + sustain * f64::from(p[1].clamp(-36., 36.)));
+        self.gain_db = envelope_step(self.gain_db, target.clamp(-24., 24.), self.smooth.0);
+        let gain = 10f64.powf(self.gain_db / 20.);
+        wet_mix(
+            x,
+            x.map(|v| {
+                let wet = f64::from(v) * gain;
+                let amplitude = wet.abs();
+                if amplitude <= 2. {
+                    wet as f32
+                } else {
+                    (wet.signum() * (2. + (amplitude - 2.).tanh())) as f32
+                }
+            }),
+            p[4],
+        )
     }
 }
 
@@ -1114,156 +1175,259 @@ impl FrequencyShift {
     }
 }
 
+state!(
+    struct FrozenFrame {
+        epoch: u64,
+        sample: [f32; 2],
+    }
+);
+state!(
+    struct StutterGhost {
+        position: f64,
+        speed: f64,
+        gain: f32,
+        remaining: f64,
+        length: f64,
+        live: bool,
+        frozen: bool,
+    }
+);
+
 #[derive(Default)]
 struct Stutter {
     line: DelayLine,
-    holding: u32,
+    frozen: Vec<FrozenFrame>,
+    epoch: u64,
+    holding: bool,
     anchor: f64,
+    initial_loop_len: f64,
     phase: f64,
-    speed: f32,
-    blend: f32,
-    last: [f32; 2],
+    speed: f64,
     live_delay: f64,
-    ghost_position: f64,
-    ghost_speed: f64,
-    ghost_gain: f32,
-    ghost_remaining: u32,
-    ghost_total: u32,
+    ghost: StutterGhost,
 }
 payload!(
     Stutter,
     line,
+    frozen,
+    epoch,
     holding,
     anchor,
+    initial_loop_len,
     phase,
     speed,
-    blend,
-    last,
     live_delay,
-    ghost_position,
-    ghost_speed,
-    ghost_gain,
-    ghost_remaining,
-    ghost_total
+    ghost
 );
-effect!(Stutter, 0x53545533, s, rate, {
+effect!(Stutter, 0x53545534, s, rate, {
     s.line.reset(frames(16100., rate) + 16);
-    s.holding = 0;
+    s.frozen.resize(s.line.capacity(), FrozenFrame::default());
+    s.frozen.fill(FrozenFrame::default());
+    s.epoch = 0;
+    s.holding = false;
     s.anchor = 0.;
+    s.initial_loop_len = 0.;
     s.phase = 0.;
     s.speed = 1.;
-    s.blend = 0.;
-    s.last = [0.; 2];
     s.live_delay = 0.;
-    s.ghost_remaining = 0;
-    s.ghost_total = 0;
+    s.ghost = StutterGhost::default();
 });
+
+fn stop_fade(speed: f64) -> f32 {
+    (speed.abs() / 0.02).min(1.) as f32
+}
+
+fn hann(fraction: f64) -> f32 {
+    (0.5 * (1. - (PI * fraction).cos())) as f32
+}
+
 impl Stutter {
-    fn ghost(&mut self, position: f64, speed: f64, gain: f32, fade: u32) {
-        self.ghost_position = position;
-        self.ghost_speed = speed;
-        self.ghost_gain = gain;
-        self.ghost_remaining = fade;
-        self.ghost_total = fade;
+    fn start_ghost(&mut self, ghost: StutterGhost, fade: f64) {
+        if fade >= 1. {
+            self.ghost = StutterGhost {
+                length: fade,
+                remaining: fade,
+                ..ghost
+            };
+        }
     }
 
-    fn live(&mut self, x: [f32; 2], speed: f64, length: f64, fade: u32) -> [f32; 2] {
-        let write = self.line.position();
+    fn start_live_ghost(&mut self, fade: f64) {
+        self.start_ghost(
+            StutterGhost {
+                live: true,
+                gain: 1.,
+                ..Default::default()
+            },
+            fade,
+        );
+    }
+
+    fn start_buffer_ghost(&mut self, position: f64, speed: f64, frozen: bool, fade: f64) {
+        self.start_ghost(
+            StutterGhost {
+                position,
+                speed,
+                frozen,
+                gain: stop_fade(speed),
+                ..Default::default()
+            },
+            fade,
+        );
+    }
+
+    fn captured_frame(&self, i: usize) -> [f32; 2] {
+        let frame = self.frozen[i];
+        if frame.epoch == self.epoch {
+            frame.sample
+        } else {
+            self.line.frame_at(i)
+        }
+    }
+
+    fn captured(&self, position: f64) -> [f32; 2] {
+        self.line.cubic_with(position, |i| self.captured_frame(i))
+    }
+
+    fn push(&mut self, x: [f32; 2]) {
+        if self.holding || (self.ghost.frozen && self.ghost.remaining > 0.) {
+            // Save each captured frame before the live write head first overwrites it.
+            let i = self.line.position() as usize;
+            if self.frozen[i].epoch != self.epoch {
+                self.frozen[i] = FrozenFrame {
+                    epoch: self.epoch,
+                    sample: self.line.frame_at(i),
+                };
+            }
+        }
         self.line.push(x);
-        let max = (self.line.capacity() - 16) as f64;
-        let gain = (speed.abs() / 0.02).min(1.) as f32;
-        let wet = if speed == 1. {
+    }
+
+    fn live(&mut self, x: [f32; 2], speed: f64, length: f64, fade: f64, max: f64) -> [f32; 2] {
+        let write = self.line.position();
+        self.push(x);
+        if speed == 1. {
             if self.live_delay > 0. {
-                self.ghost(write - self.live_delay, 1., 1., fade);
+                self.start_buffer_ghost(write - self.live_delay, 1., false, fade);
                 self.live_delay = 0.;
             }
-            x
-        } else {
-            self.live_delay += 1. - speed;
-            if speed > 1. && self.live_delay < 0. {
-                let wrap = (length * (speed - 1.)).clamp(16., max);
-                self.live_delay = (self.live_delay + wrap).clamp(0., max);
-                self.ghost(write, 1., 1., fade);
-            } else if speed < 0. {
-                let wrap = (length * (1. - speed)).clamp(16., max);
-                if self.live_delay >= wrap {
-                    self.ghost(write - self.live_delay, speed, gain, fade);
-                    self.live_delay = self.live_delay.rem_euclid(wrap);
-                }
-            } else {
-                self.live_delay = self.live_delay.min(max);
-            }
-            self.line
-                .cubic_at(write - self.live_delay)
-                .map(|v| v * gain)
-        };
-        if self.ghost_remaining == 0 {
-            wet
-        } else {
-            let ghost = self
-                .line
-                .cubic_at(self.ghost_position)
-                .map(|v| v * self.ghost_gain);
-            self.ghost_position += self.ghost_speed;
-            let t = 1. - f64::from(self.ghost_remaining) / f64::from(self.ghost_total);
-            self.ghost_remaining -= 1;
-            wet_mix(ghost, wet, (0.5 - 0.5 * (PI * t).cos()) as f32)
+            return x;
         }
+
+        self.live_delay += 1. - speed;
+        if speed > 1. && self.live_delay < 0. {
+            self.start_live_ghost(fade);
+            let wrap = (length * (speed - 1.)).clamp(16., max);
+            self.live_delay = (self.live_delay + wrap).clamp(0., max);
+        } else if speed < 0. {
+            let wrap = (length * (1. - speed)).clamp(16., max);
+            if self.live_delay >= wrap {
+                self.start_buffer_ghost(write - self.live_delay, speed, false, fade);
+                self.live_delay = self.live_delay.rem_euclid(wrap);
+            }
+        } else {
+            self.live_delay = self.live_delay.min(max);
+        }
+        self.line
+            .cubic_at(write - self.live_delay)
+            .map(|v| v * stop_fade(speed))
+    }
+
+    fn crossfade(&mut self, x: [f32; 2], wet: [f32; 2], speed: f64) -> [f32; 2] {
+        let ghost = self.ghost;
+        if ghost.remaining <= 0. {
+            return wet;
+        }
+        let outgoing = if ghost.live {
+            x
+        } else if ghost.frozen {
+            self.captured(ghost.position)
+        } else {
+            self.line.cubic_at(ghost.position)
+        };
+        self.ghost.position =
+            (ghost.position + ghost.speed).rem_euclid(self.line.capacity() as f64);
+        self.ghost.remaining = (ghost.remaining - 1.).max(0.);
+        let gain = ghost.gain.min(stop_fade(speed));
+        let weight = hann(1. - ghost.remaining / ghost.length);
+        core::array::from_fn(|ch| outgoing[ch] * gain * (1. - weight) + wet[ch] * weight)
     }
 
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let length = f64::from(p[1].clamp(0.005, 4.) * rate).max(4.);
+        let capacity = self.line.capacity() as f64;
+        let max = capacity - 16.;
+        let length = (f64::from(p[1].clamp(0.005, 4.)) * f64::from(rate)).clamp(16., max);
+        let fade = (0.004 * f64::from(rate)).min(length * 0.45);
+        let reverse = if p[3] >= 0.5 { -1. } else { 1. };
+        let speed = f64::from(p[2].clamp(-2., 4.) * reverse * (1. - p[4].clamp(0., 1.)));
         let active = p[0] >= 0.5;
-        let reverse = p[3] >= 0.5;
-        let speed = p[2].clamp(-8., 8.) * if reverse { -1. } else { 1. };
-        if active && self.holding == 0 {
-            self.anchor = self.line.position();
-            self.phase = if speed >= 0. { 0. } else { length - 1. };
-            self.speed = speed;
-            self.holding = 1;
-        }
-        self.blend = follow(self.blend, if active { 1. } else { 0. }, 2., 3., rate);
-        let fade = (0.004 * f64::from(rate)).min(length * 0.45) as u32;
-        let wet = if active {
-            let stop = p[4].clamp(0., 1.);
-            let target = speed * (1. - stop);
-            self.speed = follow(self.speed, target, 65., 85., rate);
-            self.phase = self.phase.rem_euclid(length);
-            let at = self.anchor - length + self.phase;
-            let mut wet = self.line.cubic_at(at);
-            let fade = (f64::from(rate) * 0.003).min(length * 0.25);
-            if self.speed > 0. && self.phase > length - fade {
-                let frac = (self.phase - length + fade) / fade;
-                let past = self.line.cubic_at(at - length);
-                wet = wet_mix(
-                    wet,
-                    past,
-                    (0.5 - 0.5 * (std::f64::consts::PI * frac).cos()) as f32,
-                );
+
+        if active && !self.holding {
+            let write = self.line.position();
+            if self.live_delay == 0. {
+                self.start_live_ghost(fade);
+            } else {
+                self.start_buffer_ghost(write - self.live_delay, speed, false, fade);
             }
+            self.epoch = self.epoch.wrapping_add(1);
+            self.anchor = write;
+            self.initial_loop_len = length;
+            self.phase = if speed < 0. { length - 1. } else { 0. };
+            self.holding = true;
+        }
+
+        let start = self.anchor - self.initial_loop_len.max(length);
+        let wet = if active {
+            if self.phase >= length || self.phase < 0. {
+                self.phase = self.phase.rem_euclid(length);
+            }
+            let position = start + self.phase;
+            let mut wet = self.captured(position);
+            if speed > 0. && fade >= 1. && self.phase >= length - fade {
+                let weight = hann((self.phase - (length - fade)) / fade);
+                let pre = self.captured(position - length);
+                wet = core::array::from_fn(|ch| wet[ch] * (1. - weight) + pre[ch] * weight);
+            }
+
             let feedback = p[5].clamp(-0.95, 0.95);
             if feedback != 0. {
-                // Rewrite the captured slice at its playback position so each repeat feeds the next.
-                self.line.add_at(at, wet.map(|v| v * feedback));
+                let i = position.round().rem_euclid(capacity) as usize % self.frozen.len();
+                let sample = self.captured_frame(i);
+                self.frozen[i] = FrozenFrame {
+                    epoch: self.epoch,
+                    sample: core::array::from_fn(|ch| {
+                        (sample[ch] + wet[ch] * feedback).clamp(-16., 16.)
+                    }),
+                };
             }
-            self.phase += f64::from(self.speed);
-            self.last = wet.map(|v| v * (self.speed.abs() * 30.).min(1.));
-            self.last
+
+            self.phase += speed;
+            if self.phase < 0. {
+                self.start_buffer_ghost(start + self.phase, speed, true, fade);
+            }
+            if self.phase >= length || self.phase < 0. {
+                self.phase = self.phase.rem_euclid(length);
+            }
+            self.push(x);
+            wet.map(|v| v * stop_fade(speed))
         } else {
-            if self.holding != 0 {
-                self.ghost(
-                    self.anchor - length + self.phase,
-                    f64::from(self.speed),
-                    1.,
+            if self.holding {
+                self.start_buffer_ghost(
+                    start + self.phase.rem_euclid(length),
+                    self.speed,
+                    true,
                     fade,
                 );
-                self.holding = 0;
+                self.holding = false;
                 self.live_delay = 0.;
             }
-            let target = speed * (1. - p[4].clamp(0., 1.));
-            return wet_mix(x, self.live(x, f64::from(target), length, fade), p[6]);
+            self.live(x, speed, length, fade, max)
         };
-        wet_mix(x, wet, p[6] * self.blend)
+
+        let wet = self.crossfade(x, wet, speed);
+        self.speed = speed;
+        let mix = p[6].clamp(0., 1.);
+        core::array::from_fn(|ch| x[ch] * (1. - mix) + wet[ch] * mix)
     }
 }
 

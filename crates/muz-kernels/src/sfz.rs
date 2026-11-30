@@ -988,8 +988,8 @@ impl Sfz {
                 for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
                     if v.active && v.slot == s as u32 && v.tone == self.held[s].tone {
                         match param.0 {
-                            0 => dsp.note_controller(74, value),
-                            1 => dsp.note_controller(129, value),
+                            0 | 6 => dsp.note_controller(74, value),
+                            1 | 7 => dsp.note_controller(129, value),
                             2 | 4 => v.expression = if value.is_finite() { value } else { 1. },
                             3 => {
                                 v.tuning = if value.is_finite() {
@@ -1064,7 +1064,7 @@ impl Sfz {
     }
 }
 impl Unit for Sfz {
-    const MAGIC: u32 = 0x53465a34;
+    const MAGIC: u32 = 0x53465a35;
     fn reset(&mut self, _: u32) {
         self.active_slots.clear();
         self.voices.fill(Default::default());

@@ -704,6 +704,8 @@ mod schema {
             decay_s: f32,
             sustain: f32,
             release_s: f32,
+            #[serde(default)]
+            one_shot: bool,
         },
         /// Short per-voice Karplus-Strong / waveguide delay line keyed by `delay_slot`.
         WaveguideString {

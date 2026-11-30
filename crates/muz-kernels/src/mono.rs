@@ -7,7 +7,7 @@ state!(
         pitch: f64,
         velocity: f32,
         slot: u32,
-        expression: [f32; 4],
+        expression: [f32; 8],
     }
 );
 
@@ -23,7 +23,7 @@ pub(crate) fn is_mono(mode: &VoiceMode) -> bool {
 }
 
 impl HeldNotes {
-    pub(crate) fn expression(&self) -> Option<[f32; 4]> {
+    pub(crate) fn expression(&self) -> Option<[f32; 8]> {
         self.current().map(|n| n.expression)
     }
 
@@ -72,7 +72,7 @@ impl HeldNotes {
             } => {
                 let had_note = self.count > 0;
                 let tied = matches!(event, NoteGlide { .. });
-                let mut expression = [f32::NAN; 4];
+                let mut expression = [f32::NAN; 8];
                 if let Some(i) = self.notes[..self.count as usize]
                     .iter()
                     .rposition(|n| n.tone == tone_id.0 || tied && n.slot == u32::from(voice_slot))
@@ -155,10 +155,11 @@ impl HeldNotes {
     }
 }
 
-pub(crate) fn expression_events(values: [f32; 4]) -> impl Iterator<Item = GestureKind> {
+pub(crate) fn expression_events(values: [f32; 8]) -> impl Iterator<Item = GestureKind> {
     values
         .into_iter()
         .enumerate()
+        .filter(|(i, value)| *i < 6 || value.is_finite())
         .map(|(i, value)| GestureKind::VoiceExpression {
             voice_slot: 0,
             param: ParamIdx(i as u16),

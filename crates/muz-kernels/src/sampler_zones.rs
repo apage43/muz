@@ -43,7 +43,8 @@ state!(
         expression: f32,
         sustained: bool,
         level: f32,
-        gain: f32,
+        velocity: f32,
+        velocity_gain: crate::state::Derived<Option<(f32, f32, f32)>>,
         age: u64,
     }
 );
@@ -193,12 +194,12 @@ impl SampleZoneKernel {
                 frame: 0,
                 next: 0,
             },
-            vec![0., 0., 0.035],
+            vec![0., 0., 0.035, 1., 2.],
         )))
     }
 }
 impl Unit for Zones {
-    const MAGIC: u32 = 0x5a4f4e46;
+    const MAGIC: u32 = 0x5a4f4e47;
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
         if !self.timeline.is_empty() || self.voices.iter().any(|v| v.stage != 0) {
             return false;
@@ -244,7 +245,7 @@ impl Unit for Zones {
                     GestureKind::NoteGlide { glide_frames, .. } => glide_frames,
                     _ => 0,
                 };
-                let lanes = self.held.expression().unwrap_or([f32::NAN; 4]);
+                let lanes = self.held.expression().unwrap_or([f32::NAN; 8]);
                 let existing = self
                     .voices
                     .iter()
@@ -255,7 +256,7 @@ impl Unit for Zones {
                 if let Some(i) = existing.filter(|_| preserve) {
                     let v = &mut self.voices[i];
                     v.pitch.set(pitch_midi as f32, frames);
-                    v.gain = velocity.clamp(0., 1.);
+                    v.velocity = velocity.clamp(0., 1.);
                     v.tone = tone_id.0;
                     v.sustained = false;
                     v.tuning = if lanes[3].is_finite() { lanes[3] } else { 0. };
@@ -320,7 +321,8 @@ impl Unit for Zones {
                     tuning: if lanes[3].is_finite() { lanes[3] } else { 0. },
                     expression: if lanes[2].is_finite() { lanes[2] } else { 1. },
                     sustained: false,
-                    gain: velocity.clamp(0., 1.),
+                    velocity: velocity.clamp(0., 1.),
+                    velocity_gain: Default::default(),
                     level: 0.,
                     age: self.next,
                 };
@@ -385,6 +387,8 @@ impl Unit for Zones {
     }
     fn tick(&mut self, p: &[f32], rate: f32, _: [f32; 2]) -> [f32; 2] {
         let mut out = [0.; 2];
+        let attack = 1. / (p[4].clamp(0., 500.) * rate / 1000.).max(1.);
+        let tracking = p[3].clamp(0., 2.);
         for &i in &self.timeline {
             let z = &self.zones[i];
             let elapsed =
@@ -422,7 +426,7 @@ impl Unit for Zones {
                 continue;
             }
             v.level = match v.stage {
-                1 => (v.level + 1. / (0.002 * rate).max(1.)).min(1.),
+                1 => (v.level + attack).min(1.),
                 2 => v.level - 1. / (p[2].clamp(0., 20.) * rate).max(1.),
                 _ => v.level - 1. / (0.006 * rate).max(1.),
             };
@@ -437,8 +441,18 @@ impl Unit for Zones {
             } else {
                 1.
             };
+            let velocity_gain = match v.velocity_gain.0 {
+                Some((velocity, track, gain)) if velocity == v.velocity && track == tracking => {
+                    gain
+                }
+                _ => {
+                    let gain = v.velocity.powf(tracking);
+                    v.velocity_gain.0 = Some((v.velocity, tracking, gain));
+                    gain
+                }
+            };
             for ch in 0..2 {
-                out[ch] += edge * v.gain * v.expression * v.level * y[ch]
+                out[ch] += edge * velocity_gain * v.expression * v.level * y[ch]
             }
             let pitch = v.pitch.value + v.tuning + self.bend;
             if pitch != v.step_pitch {
@@ -448,7 +462,12 @@ impl Unit for Zones {
             v.pos += if z.spec.reverse { -v.step } else { v.step };
             v.pitch.advance();
         }
-        out.map(|v| v * db_gain(p[0]))
+        let gain = db_gain(p[0]);
+        let pan = p[1].clamp(-1., 1.);
+        [
+            out[0] * gain * (1. - pan).sqrt(),
+            out[1] * gain * (1. + pan).sqrt(),
+        ]
     }
 }
 impl SnapshotBlob for SampleZoneKernel {

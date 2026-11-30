@@ -111,7 +111,7 @@ pub enum PerformModifier {
 pub struct TonePerformanceMeta {
     pub articulation: Option<String>,
     pub tags: Vec<String>,
-    /// Named expression lanes (`brightness`->slot 0, `pressure`->slot 1, `expression`->slot 2, `tuning`->slot 3).
+    /// Named per-note expression lanes.
     pub express: BTreeMap<String, ExpressCurve>,
     pub cc: Vec<(u8, f32)>,
     pub bend_semitones: Option<f32>,
@@ -172,10 +172,13 @@ pub fn articulation_effect(name: &str) -> (f32, f32, Option<u8>) {
 /// Convert named MPE expression lane to canonical `PatchOp::NoteExpr` / `VoiceExpression` `ParamIdx`.
 pub fn expression_lane_slot(name: &str) -> Option<u16> {
     match name {
-        "brightness" | "timbre" => Some(0),
-        "pressure" | "aftertouch" => Some(1),
+        "volume" => Some(0),
+        "pan" => Some(1),
         "expression" | "expr" => Some(2),
         "tuning" | "pitch" => Some(3),
+        "level" => Some(4),
+        "brightness" | "timbre" => Some(6),
+        "pressure" | "aftertouch" => Some(7),
         _ => None,
     }
 }

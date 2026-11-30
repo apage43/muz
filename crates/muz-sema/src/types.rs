@@ -477,8 +477,8 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
         mk("fx.transient", DeviceCategory::InsertFx, 0, vec![
             param(0, "attack", "attack", ParamScale::Decibel { min_db: -36.0, max_db: 36.0 }, 0.0),
             param(1, "sustain", "sustain", ParamScale::Decibel { min_db: -36.0, max_db: 36.0 }, 0.0),
-            param(2, "fast_ms", "fast_ms", lin(0.5, 50.0), 5.0),
-            param(3, "slow_ms", "slow_ms", lin(10.0, 300.0), 50.0),
+            param(2, "fast_ms", "fast_ms", lin(0.5, 50.0), 4.0),
+            param(3, "slow_ms", "slow_ms", lin(10.0, 300.0), 120.0),
             param(4, "mix", "mix", lin(0.0, 1.0), 1.0),
         ]),
         mk("fx.morph_filter", DeviceCategory::InsertFx, 0, vec![

@@ -285,12 +285,29 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
         .expect("ramp start");
     assert_eq!(ramp.1["time"], "0");
 
-    // Faders are in dB and exactly one channel is the unrouted master.
-    assert!(
-        elements
-            .iter()
-            .any(|(n, a)| n == "Volume" && a["unit"] == "decibel" && a["value"] == "-4.5")
-    );
+    let lead_track = elements
+        .iter()
+        .position(|(n, a)| n == "Track" && a["name"] == "lead_trk")
+        .unwrap();
+    let lead_out = elements[lead_track..]
+        .iter()
+        .position(|(n, a)| n == "ClapPlugin" && a["name"] == "lead_trk.out")
+        .unwrap()
+        + lead_track;
+    let lead_volume = elements[lead_out..]
+        .iter()
+        .position(|(n, _)| n == "Volume")
+        .unwrap()
+        + lead_out;
+    // The post-insert fader carries the track gain once, in dB.
+    assert!(elements[lead_out..lead_volume].iter().any(|(n, a)| {
+        n == "RealParameter"
+            && a["parameterID"] == "0"
+            && a["unit"] == "decibel"
+            && a["value"] == "-4.5"
+    }));
+    assert_eq!(elements[lead_volume].1["value"], "0");
+
     let masters: Vec<_> = elements
         .iter()
         .filter(|(n, a)| n == "Channel" && a["role"] == "master")

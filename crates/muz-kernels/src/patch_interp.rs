@@ -46,12 +46,63 @@ pub(crate) fn string_step(
     y
 }
 
+#[inline]
+fn triangle(low: &mut f32, phase: f32, step: f32) -> f32 {
+    let square = (if phase < 0.5 { 1. } else { -1. }) + blep(phase, step)
+        - blep((phase + 0.5).fract(), step);
+    let leak = 4. * step;
+    *low = leak * square + (1. - leak) * *low;
+    *low
+}
+
+#[inline]
+fn adsr_step(
+    state: &mut [f32],
+    [attack, decay, sustain, release]: [f32; 4],
+    one_shot: bool,
+    gate: f32,
+    age: u64,
+    rate: f32,
+) -> f32 {
+    if gate > 0. || one_shot {
+        let t = age as f32 / rate;
+        let attack = attack.clamp(0., 30.);
+        let decay = decay.clamp(0.0001, 60.);
+        let sustain = sustain.clamp(0., 1.);
+        state[0] = if t < attack {
+            t / attack
+        } else {
+            sustain + (1. - sustain) * (-5. * (t - attack) / decay).exp()
+        };
+        state[1] = 0.;
+        state[0]
+    } else {
+        // Store an integer frame count in the existing ADSR state slots.
+        let elapsed = state[1].to_bits().saturating_add(1);
+        state[1] = f32::from_bits(elapsed);
+        let t_rel = elapsed as f32 / rate;
+        state[0] * (-5. * t_rel / release.clamp(0.0001, 30.)).exp()
+    }
+}
+
+fn voice_gains(expression: &[f32]) -> [f32; 2] {
+    let volume = expression[0];
+    let level = expression[4];
+    let gain = if volume.is_nan() { 1. } else { volume } * if level.is_nan() { 1. } else { level };
+    let pan = expression[1];
+    if pan == 0. || pan.is_nan() {
+        [gain; 2]
+    } else {
+        let pan = pan.clamp(-1., 1.);
+        [gain * (1. - pan).sqrt(), gain * (1. + pan).sqrt()]
+    }
+}
+
 fn node(
     op: &PatchOp,
     v: impl Fn(u16) -> f32,
     s: &mut [f32],
     base: usize,
-    gate: f32,
     rate: f32,
 ) -> f32 {
     use PatchOp::*;
@@ -60,7 +111,6 @@ fn node(
         &Clip { src, min, max } => v(src).clamp(min, max),
         &OscSine { state_slot, freq }
         | &OscSaw { state_slot, freq }
-        | &OscTriangle { state_slot, freq }
         | &OscSquare {
             state_slot, freq, ..
         } => {
@@ -70,7 +120,6 @@ fn node(
             *phase = advance_phase(x, step);
             match op {
                 OscSine { .. } => (x * TAU).sin(),
-                OscTriangle { .. } => 1. - 4. * (x - 0.5).abs(),
                 &OscSquare { duty, .. } => {
                     let width = finite(v(duty)).clamp(0.02, 0.98);
                     (if x < width { 1. } else { -1. }) + blep(x, step)
@@ -126,31 +175,6 @@ fn node(
             let p = &mut s[state_slot as usize];
             *p += (v(input) - *p) * -(-TAU * (v(cutoff_hz) / rate).clamp(0., 0.5)).exp_m1();
             *p
-        }
-        &EnvAdsr {
-            state_slot,
-            attack_s,
-            decay_s,
-            sustain,
-            release_s,
-        } => {
-            let i = state_slot as usize;
-            let sustain = sustain.clamp(0., 1.);
-            if gate > 0. {
-                if s[i + 1] == 0. {
-                    s[i] = (s[i] + 1. / (rate * attack_s).max(1.)).min(1.);
-                    if s[i] >= 1. {
-                        s[i + 1] = 1.;
-                    }
-                } else {
-                    s[i] = (s[i] - (1. - sustain) / (rate * decay_s).max(1.)).max(sustain);
-                }
-                s[i + 2] = s[i];
-            } else {
-                s[i] = (s[i] - s[i + 2] / (rate * release_s).max(1.)).max(0.);
-                s[i + 1] = 0.;
-            }
-            s[i]
         }
         &WaveguideString {
             delay_slot,
@@ -370,6 +394,7 @@ state!(
         tone: u64,
         pitch: Ramp,
         velocity: f32,
+        gains: [f32; 2],
         gate: f32,
         tail: u32,
         age: u64,
@@ -460,6 +485,7 @@ impl Plan {
             if matches!(
                 op,
                 Osc { .. }
+                    | OscTriangle { .. }
                     | Shape { adaa: true, .. }
                     | BowJunction { .. }
                     | Resonator { .. }
@@ -554,17 +580,21 @@ impl Shape {
     }
 }
 
+// Harmonic limits for the half-octave bands.
+const MIP_MAX_HARMONIC: [usize; 19] = [
+    1023, 724, 512, 362, 256, 181, 128, 90, 64, 45, 32, 22, 16, 11, 8, 5, 4, 2, 1,
+];
+
 #[derive(Default, Clone, Copy)]
 struct BandSelection {
-    harmonics: usize,
     step: f32,
     index: usize,
     blend: f32,
 }
 
 struct MipFrame {
-    harmonics: usize,
     levels: Vec<Vec<[f32; 4]>>,
+    level_indices: [usize; MIP_MAX_HARMONIC.len()],
 }
 impl MipFrame {
     fn new(samples: &[f32], planner: &mut FftPlanner<f32>) -> Self {
@@ -574,21 +604,28 @@ impl MipFrame {
             bin.re = finite(sample);
         }
         planner.plan_fft_forward(n).process(&mut spectrum);
-        let inverse = planner.plan_fft_inverse(n);
-        let harmonics = (n / 2).max(1);
         let mut levels = Vec::new();
-        for level in 0..=harmonics.ilog2() + 1 {
-            let keep = (harmonics >> level).max(1);
-            let mut band = spectrum.clone();
-            for (i, bin) in band.iter_mut().enumerate() {
-                if i.min(n - i) > keep {
-                    *bin = Complex32::default();
-                }
+        let mut level_indices = [0; MIP_MAX_HARMONIC.len()];
+        let mut previous = 0;
+        for (level, max_harmonic) in level_indices.iter_mut().zip(MIP_MAX_HARMONIC) {
+            let keep = (n / 2).min(max_harmonic);
+            if keep == previous {
+                *level = levels.len() - 1;
+                continue;
             }
-            inverse.process(&mut band);
+            previous = keep;
+            *level = levels.len();
+            let length = n.min((keep * 4).next_power_of_two().max(64));
+            let mut band = vec![Complex32::default(); length];
+            band[0] = spectrum[0];
+            for k in 1..=keep {
+                band[k] = spectrum[k];
+                band[length - k] = spectrum[n - k];
+            }
+            planner.plan_fft_inverse(length).process(&mut band);
             let cycle: Vec<_> = band.iter().map(|z| z.re / n as f32).collect();
-            let mut padded = Vec::with_capacity(n + 3);
-            padded.push(cycle[n - 1]);
+            let mut padded = Vec::with_capacity(length + 3);
+            padded.push(cycle[length - 1]);
             padded.extend_from_slice(&cycle);
             padded.extend_from_slice(&cycle[..2]);
             levels.push(
@@ -600,26 +637,19 @@ impl MipFrame {
                     })
                     .collect(),
             );
-            if keep == 1 {
-                break;
-            }
         }
-        Self { harmonics, levels }
+        Self {
+            levels,
+            level_indices,
+        }
     }
     fn select_band(&self, step: f32, band_selection: &mut BandSelection) {
-        if band_selection.harmonics != self.harmonics || band_selection.step != step {
-            let band = (2. * self.harmonics as f32 * step).max(1.).log2();
-            let level = if band > 0. {
-                (band + 1.).min((self.levels.len() - 1) as f32)
-            } else {
-                // Crossfade into the next band before the widest band reaches Nyquist.
-                (4. * self.harmonics as f32 * step - 1.)
-                    .clamp(0., 1.)
-                    .min((self.levels.len() - 1) as f32)
-            };
+        if band_selection.step != step {
+            // Finish fading each band before its highest partial reaches Nyquist.
+            let level = (2. * (step * (1024. / 0.48)).log2() + 1.)
+                .clamp(0., (MIP_MAX_HARMONIC.len() - 1) as f32);
             let index = level as usize;
             *band_selection = BandSelection {
-                harmonics: self.harmonics,
                 step,
                 index,
                 blend: level - index as f32,
@@ -632,21 +662,26 @@ impl MipFrame {
     }
     #[inline]
     fn sample_band(&self, phase: f32, band_selection: BandSelection) -> f32 {
-        let n = self.levels[0].len();
-        let position = f64::from(phase) * n as f64;
-        let whole = position as usize;
-        let i = if whole < n { whole } else { 0 };
-        let t = (position - whole as f64) as f32;
         let read = |wave: &[[f32; 4]]| {
+            let n = wave.len();
+            let position = f64::from(phase) * n as f64;
+            let whole = position as usize;
+            let i = if whole < n { whole } else { 0 };
+            let t = (position - whole as f64) as f32;
             let [b, c1, c2, c3] = wave[i];
             b + 0.5 * t * (c1 + t * (c2 + t * c3))
         };
         let i = band_selection.index;
-        let a = read(&self.levels[i]);
+        let first = self.level_indices[i];
+        let a = read(&self.levels[first]);
         if band_selection.blend == 0. {
             return a;
         }
-        let b = read(&self.levels[(i + 1).min(self.levels.len() - 1)]);
+        let second = self.level_indices[i + 1];
+        if first == second {
+            return a;
+        }
+        let b = read(&self.levels[second]);
         a + (b - a) * band_selection.blend
     }
 }
@@ -904,11 +939,13 @@ struct Context<'a> {
     pitch: f32,
     target: f32,
     age: f32,
+    voice_age: u64,
     beats: f32,
     seconds: f32,
     tempo: f32,
     input: [f32; 2],
     expression: &'a [f32],
+    gains: [f32; 2],
 }
 
 pub(crate) struct StepContext<'a> {
@@ -974,11 +1011,33 @@ impl StepContext<'_> {
                 .copied()
                 .filter(|v| v.is_finite())
                 .unwrap_or(match slot {
-                    0 => vel,
+                    0 | 6 => vel,
                     5 => 0.5,
                     2 | 4 => 1.,
                     _ => 0.,
                 }),
+            EnvAdsr {
+                state_slot,
+                attack_s,
+                decay_s,
+                sustain,
+                release_s,
+                one_shot,
+            } => adsr_step(
+                &mut s[state_slot as usize..],
+                [attack_s, decay_s, sustain, release_s],
+                one_shot,
+                gate,
+                c.voice_age,
+                rate,
+            ),
+            OscTriangle { state_slot, freq } => {
+                let step = (finite(at(freq)) / rate).clamp(0., 0.45);
+                let phase = &mut s[state_slot as usize];
+                let u = *phase;
+                *phase = advance_phase(u, step);
+                triangle(&mut nodes[plan.slots[i]].data[0], u, step)
+            }
             Osc {
                 state_slot,
                 waveform,
@@ -994,22 +1053,12 @@ impl StepContext<'_> {
                 match waveform {
                     0 => (TAU * u).sin(),
                     1 => 2. * u - 1. - blep(u, step),
-                    _ => {
-                        let width = if waveform == 2 {
-                            finite(at(duty)).clamp(0.02, 0.98)
-                        } else {
-                            0.5
-                        };
-                        let square = (if u < width { 1. } else { -1. }) + blep(u, step)
-                            - blep((u + 1. - width).fract(), step);
-                        if waveform == 2 {
-                            square
-                        } else {
-                            let low = &mut nodes[plan.slots[i]].data[0];
-                            *low += 4. * step * (square - *low);
-                            *low
-                        }
+                    2 => {
+                        let width = finite(at(duty)).clamp(0.02, 0.98);
+                        (if u < width { 1. } else { -1. }) + blep(u, step)
+                            - blep((u + 1. - width).fract(), step)
                     }
+                    _ => triangle(&mut nodes[plan.slots[i]].data[0], u, step),
                 }
             }
             Wavetable {
@@ -1246,7 +1295,7 @@ impl StepContext<'_> {
                         zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
                     })
             }
-            _ => node(op, at, s, p.state_f32_slots as usize, gate, rate),
+            _ => node(op, at, s, p.state_f32_slots as usize, rate),
         }
     }
 
@@ -1668,12 +1717,17 @@ fn build<B: Backend>(
             _ => None,
         })
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(5);
     let release = p
         .ops
         .iter()
         .map(|op| match op {
-            PatchOp::EnvAdsr { release_s, .. } => *release_s,
+            PatchOp::EnvAdsr {
+                release_s,
+                one_shot: false,
+                ..
+            } => release_s.clamp(0., 30.),
             PatchOp::Mseg {
                 release,
                 one_shot: false,
@@ -1686,6 +1740,12 @@ fn build<B: Backend>(
         .ops
         .iter()
         .filter_map(|op| match op {
+            PatchOp::EnvAdsr {
+                attack_s,
+                decay_s,
+                one_shot: true,
+                ..
+            } => Some(attack_s.clamp(0., 30.) + decay_s.clamp(0.0001, 60.)),
             PatchOp::Mseg {
                 attack,
                 one_shot: true,
@@ -1845,11 +1905,13 @@ impl<B: Backend> Patch<B> {
                     pitch: n.pitch.value + self.bend,
                     target: freq(1, target),
                     age: (n.age - n.start) as f32 / effective_rate,
+                    voice_age: n.age,
                     beats: ((t.start_tick.0 as f64 + subframe * ticks_per_frame) / ppq) as f32,
                     seconds: (frames / f64::from(rate)) as f32,
                     tempo: (ticks_per_frame * 60. * f64::from(rate) / ppq) as f32,
                     input,
                     expression,
+                    gains: n.gains,
                 },
             };
             if !self.backend.try_step(&mut self.regs, &mut frame) {
@@ -1858,13 +1920,17 @@ impl<B: Backend> Patch<B> {
                 }
             }
             frame.finish(&self.regs);
-            let gain = if n.choke_total == 0 {
-                1.
+            let mut gains = if self.program.is_fx {
+                [1.; 2]
             } else {
-                n.choke as f32 / n.choke_total as f32
+                n.gains
             };
-            sum[0] += finite(self.regs[self.program.out_left as usize]) * gain;
-            sum[1] += finite(self.regs[self.program.out_right as usize]) * gain;
+            if n.choke_total != 0 {
+                let choke = n.choke as f32 / n.choke_total as f32;
+                gains = gains.map(|gain| gain * choke);
+            }
+            sum[0] += finite(self.regs[self.program.out_left as usize]) * gains[0];
+            sum[1] += finite(self.regs[self.program.out_right as usize]) * gains[1];
             n.age += 1;
         }
         sum
@@ -1872,7 +1938,7 @@ impl<B: Backend> Patch<B> {
 }
 
 impl<B: Backend> Unit for Patch<B> {
-    const MAGIC: u32 = 0x50415434;
+    const MAGIC: u32 = 0x50415435;
     fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
         let frames = audio.frames;
         // Oversampled voices still have a decimation filter tail.
@@ -2007,6 +2073,8 @@ impl<B: Backend> Unit for Patch<B> {
                 n.active = 1;
                 n.tone = tone_id.0;
                 n.velocity = velocity;
+                let k = self.expression_stride;
+                n.gains = voice_gains(&self.expression[i * k..(i + 1) * k]);
                 n.start = n.age;
                 n.gate = 1.;
             }
@@ -2055,7 +2123,11 @@ impl<B: Backend> Unit for Patch<B> {
                 let k = self.expression_stride;
                 let i = voice_slot as usize % self.notes.len();
                 if (param.0 as usize) < k && value.is_finite() {
-                    self.expression[i * k + param.0 as usize] = value;
+                    let expression = &mut self.expression[i * k..(i + 1) * k];
+                    expression[param.0 as usize] = value;
+                    if matches!(param.0, 0 | 1 | 4) {
+                        self.notes[i].gains = voice_gains(expression);
+                    }
                 }
             }
             PitchBend { semitones } => self.bend = finite(semitones),

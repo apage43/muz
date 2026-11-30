@@ -132,7 +132,6 @@ impl Tiles {
                 }
                 _ if scalar[i] => dest.fill(frame.eval_with(i, op, |j| prior[usize::from(j)][0])),
                 OscSaw { state_slot, freq }
-                | OscTriangle { state_slot, freq }
                 | OscSine { state_slot, freq }
                     if scalar[freq as usize] =>
                 {
@@ -143,9 +142,17 @@ impl Tiles {
                         *phase = advance_phase(x, step);
                         *v = match op {
                             OscSaw { .. } => 2. * x - 1. - blep(x, step),
-                            OscTriangle { .. } => 1. - 4. * (x - 0.5).abs(),
                             _ => (x * TAU).sin(),
                         };
+                    }
+                }
+                OscTriangle { state_slot, freq } if scalar[freq as usize] => {
+                    let step = (finite(prior[freq as usize][0]) / frame.c.note[3]).clamp(0., 0.45);
+                    let phase = &mut frame.s[state_slot as usize];
+                    let low = &mut frame.nodes[frame.plan.slots[i]].data[0];
+                    for v in dest {
+                        *v = triangle(low, *phase, step);
+                        *phase = advance_phase(*phase, step);
                     }
                 }
                 Wavetable {
@@ -276,37 +283,19 @@ impl Tiles {
                     decay_s,
                     sustain,
                     release_s,
+                    one_shot,
                 } => {
-                    let rate = frame.c.note[3];
-                    let sustain = sustain.clamp(0., 1.);
-                    let state = &mut frame.s[state_slot as usize..][..3];
-                    let mut value = state[0];
-                    if frame.c.note[2] > 0. {
-                        let attack = 1. / (rate * attack_s).max(1.);
-                        let decay = (1. - sustain) / (rate * decay_s).max(1.);
-                        let mut i = 0;
-                        while state[1] == 0. && i < dest.len() {
-                            value = (value + attack).min(1.);
-                            dest[i] = value;
-                            if value >= 1. {
-                                state[1] = 1.;
-                            }
-                            i += 1;
-                        }
-                        for v in &mut dest[i..] {
-                            value = (value - decay).max(sustain);
-                            *v = value;
-                        }
-                        state[2] = value;
-                    } else {
-                        let release = state[2] / (rate * release_s).max(1.);
-                        for v in dest {
-                            value = (value - release).max(0.);
-                            *v = value;
-                        }
-                        state[1] = 0.;
+                    let state = &mut frame.s[state_slot as usize..];
+                    for (k, v) in dest.iter_mut().enumerate() {
+                        *v = adsr_step(
+                            state,
+                            [attack_s, decay_s, sustain, release_s],
+                            one_shot,
+                            frame.c.note[2],
+                            frame.c.voice_age + k as u64,
+                            frame.c.note[3],
+                        );
                     }
-                    state[0] = value;
                 }
                 Resonator {
                     input,
@@ -361,9 +350,10 @@ impl Tiles {
                 }
             }
         }
+        let [left, right] = frame.c.gains;
         for (k, pair) in mix[..n].iter_mut().enumerate() {
-            pair[0] += finite(self.values[usize::from(p.out_left)][k]);
-            pair[1] += finite(self.values[usize::from(p.out_right)][k]);
+            pair[0] += finite(self.values[usize::from(p.out_left)][k]) * left;
+            pair[1] += finite(self.values[usize::from(p.out_right)][k]) * right;
         }
     }
 }
@@ -435,12 +425,14 @@ impl<B: Backend> Patch<B> {
                         pitch,
                         target: hz(note.pitch.target + self.bend),
                         age: 0.,
+                        voice_age: note.age,
                         beats: 0.,
                         seconds: 0.,
                         input: [0.; 2],
                         tempo: (self.ticks_per_frame * 60. * f64::from(rate) / ppq) as f32,
                         expression: &self.expression
                             [i * self.expression_stride..(i + 1) * self.expression_stride],
+                        gains: note.gains,
                     },
                 };
                 let live_count = if note.gate == 0. {
@@ -504,97 +496,122 @@ mod tests {
     #[test]
     fn tiled_automation_and_release_match_scalar_state() {
         use PatchOp::*;
-        let program = PatchProgram {
-            state_f32_slots: 5,
-            oversample: 4,
-            ops: vec![
-                NoteFreq,
-                OscSaw {
-                    state_slot: 0,
-                    freq: 0,
-                },
-                Param(ParamIdx(0)),
-                Mul(1, 2),
-                EnvAdsr {
-                    state_slot: 1,
-                    attack_s: 0.001,
-                    decay_s: 0.002,
-                    sustain: 0.6,
-                    release_s: 0.001,
-                },
-                Mul(3, 4),
-                SongSeconds,
-                Add(5, 6),
-            ],
-            out_left: 5,
-            out_right: 7,
-            ..Default::default()
-        };
-        let mut tiled = VoicePatchKernel::new(NodeId(1), 48_000, program.clone()).unwrap();
-        let mut scalar = VoicePatchKernel::new(NodeId(1), 48_000, program).unwrap();
-        scalar.0.unit.tiles = None;
-        let event = |sample_offset, kind| GestureEvent {
-            sample_offset,
-            kind,
-        };
-        let note = event(
-            13,
-            GestureKind::NoteOn {
-                voice_slot: 0,
-                voicing_id: DefId(2),
-                tone_id: DefId(2),
-                pitch_midi: 61.25,
-                velocity: 0.7,
-            },
-        );
-        let off = event(
-            31,
-            GestureKind::NoteOff {
-                voice_slot: 0,
-                tone_id: DefId(2),
-                release_velocity: 0.,
-            },
-        );
-        let automation = event(
-            42,
-            GestureKind::ParamLinearRamp {
-                param: ParamIdx(0),
-                target: 0.8,
-                duration_frames: 337,
-            },
-        );
-        for (b, events) in [vec![note, automation], vec![], vec![off], vec![]]
-            .into_iter()
-            .enumerate()
-        {
-            let render = |k: &mut VoicePatchKernel| {
-                let mut l = [0.; 256];
-                let mut r = l;
-                k.process(
-                    TransportSlice {
-                        start_frame: 256 * b as u64,
-                        frames: 256,
-                        start_tick: ScoreTick(10000 * b as i64),
-                        end_tick: ScoreTick(10000 * (b + 1) as i64),
+        for one_shot in [false, true] {
+            let program = PatchProgram {
+                state_f32_slots: 5,
+                oversample: 4,
+                ops: vec![
+                    NoteFreq,
+                    OscTriangle {
+                        state_slot: 0,
+                        freq: 0,
                     },
-                    &events,
-                    &mut AudioBlock {
-                        inputs: &[],
-                        sidechain: &[],
-                        outputs: &mut [&mut l, &mut r],
-                        frames: 256,
-                        sample_rate: 48_000,
+                    Param(ParamIdx(0)),
+                    Mul(1, 2),
+                    EnvAdsr {
+                        state_slot: 1,
+                        attack_s: 0.001,
+                        decay_s: 0.002,
+                        sustain: 0.6,
+                        release_s: 0.001,
+                        one_shot,
                     },
-                );
-                (l, r)
+                    Mul(3, 4),
+                    SongSeconds,
+                    Add(5, 6),
+                ],
+                out_left: 5,
+                out_right: 7,
+                ..Default::default()
             };
-            assert_eq!(render(&mut tiled), render(&mut scalar));
-            let snapshot = |k: &VoicePatchKernel| {
-                let mut bytes = vec![0; k.snapshot_byte_len()];
-                k.write_snapshot(48_000, &mut bytes).unwrap();
-                bytes
+            let mut tiled = VoicePatchKernel::new(NodeId(1), 48_000, program.clone()).unwrap();
+            let mut scalar = VoicePatchKernel::new(NodeId(1), 48_000, program).unwrap();
+            scalar.0.unit.tiles = None;
+            let event = |sample_offset, kind| GestureEvent {
+                sample_offset,
+                kind,
             };
-            assert_eq!(snapshot(&tiled), snapshot(&scalar));
+            let note = event(
+                13,
+                GestureKind::NoteOn {
+                    voice_slot: 0,
+                    voicing_id: DefId(2),
+                    tone_id: DefId(2),
+                    pitch_midi: 61.25,
+                    velocity: 0.7,
+                },
+            );
+            let off = event(
+                31,
+                GestureKind::NoteOff {
+                    voice_slot: 0,
+                    tone_id: DefId(2),
+                    release_velocity: 0.,
+                },
+            );
+            let automation = event(
+                42,
+                GestureKind::ParamLinearRamp {
+                    param: ParamIdx(0),
+                    target: 0.8,
+                    duration_frames: 337,
+                },
+            );
+            let expression = |offset, slot, value| {
+                event(
+                    offset,
+                    GestureKind::VoiceExpression {
+                        voice_slot: 0,
+                        param: ParamIdx(slot),
+                        value,
+                    },
+                )
+            };
+            let events = if one_shot {
+                [
+                    vec![note, expression(13, 0, 0.5), off, automation],
+                    vec![],
+                    vec![],
+                    vec![],
+                ]
+            } else {
+                [
+                    vec![note, expression(13, 0, 0.5), automation],
+                    vec![expression(16, 1, -0.3), expression(16, 4, 0.4)],
+                    vec![off],
+                    vec![],
+                ]
+            };
+            for (b, events) in events.into_iter().enumerate() {
+                let render = |k: &mut VoicePatchKernel| {
+                    let mut l = [0.; 256];
+                    let mut r = l;
+                    k.process(
+                        TransportSlice {
+                            start_frame: 256 * b as u64,
+                            frames: 256,
+                            start_tick: ScoreTick(10000 * b as i64),
+                            end_tick: ScoreTick(10000 * (b + 1) as i64),
+                        },
+                        &events,
+                        &mut AudioBlock {
+                            inputs: &[],
+                            sidechain: &[],
+                            outputs: &mut [&mut l, &mut r],
+                            frames: 256,
+                            sample_rate: 48_000,
+                        },
+                    );
+                    (l.map(f32::to_bits), r.map(f32::to_bits))
+                };
+                assert_eq!(render(&mut tiled), render(&mut scalar));
+                let snapshot = |k: &VoicePatchKernel| {
+                    let mut bytes = vec![0; k.snapshot_byte_len()];
+                    k.write_snapshot(48_000, &mut bytes).unwrap();
+                    bytes
+                };
+                assert_eq!(snapshot(&tiled), snapshot(&scalar));
+            }
         }
     }
 }

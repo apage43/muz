@@ -453,10 +453,10 @@ impl<'a> PatchLowerer<'a> {
                                 "gate" => (self.push_op(PatchOp::NoteGate), DimType::Signal),
                                 "age" => (self.push_op(PatchOp::NoteAge), DimType::Seconds),
                                 "brightness" => {
-                                    (self.push_op(PatchOp::NoteExpr { slot: 0 }), DimType::Signal)
+                                    (self.push_op(PatchOp::NoteExpr { slot: 6 }), DimType::Signal)
                                 }
                                 "pressure" => {
-                                    (self.push_op(PatchOp::NoteExpr { slot: 1 }), DimType::Signal)
+                                    (self.push_op(PatchOp::NoteExpr { slot: 7 }), DimType::Signal)
                                 }
                                 "expression" => {
                                     (self.push_op(PatchOp::NoteExpr { slot: 2 }), DimType::Signal)
@@ -1090,7 +1090,10 @@ impl<'a> PatchLowerer<'a> {
                     self.const_arg_by_pos_or_name(args, 2, "sustain", 0.7, DimType::Ratio);
                 let (release_s, rdim) =
                     self.const_arg_by_pos_or_name(args, 3, "release", 0.2, DimType::Seconds);
+                let (one_shot, shot_dim) =
+                    self.const_arg_by_pos_or_name(args, 4, "one_shot", 0.0, DimType::Bool);
                 for (lbl, actual, expected) in [
+                    ("one_shot", shot_dim, DimType::Bool),
                     ("attack", adim, DimType::Seconds),
                     ("decay", ddim, DimType::Seconds),
                     ("sustain", sdim, DimType::Ratio),
@@ -1112,6 +1115,7 @@ impl<'a> PatchLowerer<'a> {
                         decay_s: decay_s as f32,
                         sustain: sustain as f32,
                         release_s: release_s as f32,
+                        one_shot: one_shot != 0.0,
                     }),
                     DimType::Signal,
                 )

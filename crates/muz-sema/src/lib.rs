@@ -73,6 +73,28 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
 "#;
 
     #[test]
+    fn adsr_lowers_boolean_one_shot_argument() {
+        for (args, expected) in [
+            ("", false),
+            ("one_shot = false", false),
+            ("one_shot = true", true),
+        ] {
+            let src = format!(
+                "patch shape() : Instrument {{ node env = env.adsr({args})\n out stereo(env) }}"
+            );
+            let analysis = QueryDb::check_source_once("shape.mz", &src);
+            assert!(
+                analysis.diagnostics.is_empty(),
+                "{:?}",
+                analysis.diagnostics
+            );
+            assert!(analysis.patches["shape"].program.ops.iter().any(|op| {
+                matches!(op, PatchOp::EnvAdsr { one_shot, .. } if *one_shot == expected)
+            }));
+        }
+    }
+
+    #[test]
     fn canonical_architecture_example_typechecks_and_lowers_patch() {
         let analysis = QueryDb::check_source_once("piece.mz", CANONICAL_ARCH_SRC);
         assert!(
@@ -296,8 +318,8 @@ patch full_inst() : Instrument {
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Tempo)));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::SampleRate)));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::KeysHeld { .. })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 0 })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 1 })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 6 })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 7 })));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 2 })));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 3 })));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Osc { waveform: 1, .. })));

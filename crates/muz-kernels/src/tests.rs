@@ -251,6 +251,7 @@ fn patch_native_cross_restore_all_ops_and_voice_events() {
             decay_s: 0.01,
             sustain: 0.8,
             release_s: 0.099,
+            one_shot: false,
         },
         Mul(24, 25),
         Div(26, 16),

@@ -102,8 +102,7 @@ impl Dsp for Compressor {
             }
         };
         let reduction = knee(level - p[0]) * (1. - p[1].max(1.).recip());
-        // Use the v1 smooth floor taper with the requested -75 dB cutoff.
-        let taper = ((level + 75.) / 6.).clamp(0., 1.);
+        let taper = ((level + 78.) / 6.).clamp(0., 1.);
         let upward = if p[5] >= 0.5 && taper > 0. {
             let boost = knee(p[6] - level) * (1. - p[7].max(1.).recip());
             boost.min(p[10].clamp(0., 36.)) * taper * taper * (3. - 2. * taper)
@@ -330,11 +329,17 @@ impl DelayLine {
             self.ring[i][ch] + t * (self.ring[(i + 1) % n][ch] - self.ring[i][ch])
         })
     }
+    pub(crate) fn frame_at(&self, index: usize) -> [f32; 2] {
+        self.ring[index]
+    }
     pub(crate) fn cubic_at(&self, pos: f64) -> [f32; 2] {
+        self.cubic_with(pos, |i| self.ring[i])
+    }
+    pub(crate) fn cubic_with(&self, pos: f64, sample: impl Fn(usize) -> [f32; 2]) -> [f32; 2] {
         let n = self.ring.len();
         let pos = pos.rem_euclid(n as f64);
         let i = pos as usize % n;
-        let [y0, y1, y2, y3] = [n - 1, 0, 1, 2].map(|d| self.ring[(i + d) % n]);
+        let [y0, y1, y2, y3] = [n - 1, 0, 1, 2].map(|d| sample((i + d) % n));
         let f = pos.fract() as f32;
         std::array::from_fn(|ch| {
             let (a, b, c, d) = (y0[ch], y1[ch], y2[ch], y3[ch]);
@@ -343,13 +348,6 @@ impl DelayLine {
             let a2 = -0.5 * a + 0.5 * c;
             ((a0 * f + a1) * f + a2) * f + b
         })
-    }
-    pub(crate) fn add_at(&mut self, pos: f64, x: [f32; 2]) {
-        let n = self.ring.len();
-        let i = pos.round().rem_euclid(n as f64) as usize % n;
-        for (sample, feedback) in self.ring[i].iter_mut().zip(x) {
-            *sample = (*sample + feedback).clamp(-16., 16.);
-        }
     }
 }
 
@@ -367,8 +365,13 @@ impl Unit for StereoDelay {
     }
     fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let wet = self.line.read(p[0].clamp(0., 2.) * rate);
-        for (ch, v) in self.filtered.iter_mut().enumerate() {
-            *v += (1. - p[4].clamp(0., 0.999)) * (wet[ch] - *v);
+        let damping = p.get(4).copied().unwrap_or(0.).clamp(0., 0.999);
+        if damping == 0. {
+            self.filtered = wet;
+        } else {
+            for (ch, v) in self.filtered.iter_mut().enumerate() {
+                *v += (1. - damping) * (wet[ch] - *v);
+            }
         }
         let ping = p[3].clamp(0., 1.);
         let feedback = p[1].clamp(-0.999, 0.999);

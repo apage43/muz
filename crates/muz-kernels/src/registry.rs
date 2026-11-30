@@ -160,7 +160,7 @@ fn device(id: &str) -> DeviceSpec {
             ("feedback", 0.35, PAN),
             ("mix", 0.3, MIX),
             ("ping_pong", 0.0, TOGGLE),
-            ("damping", 0.2, MIX),
+            ("damping", 0.0, MIX),
         ],
         "fx.eq" => vec![
             ("frequency_hz", 1000.0, HZ),
@@ -173,6 +173,8 @@ fn device(id: &str) -> DeviceSpec {
             ("gain_db", 0.0, DB),
             ("pan", 0.0, PAN),
             ("release_s", 0.035, linear(0.0, 20.0)),
+            ("velocity_track", 1.0, linear(0.0, 2.0)),
+            ("attack_ms", 2.0, linear(0.0, 500.0)),
         ],
         "synth.kit" => vec![("gain_db", 0.0, DB), ("pan", 0.0, PAN)],
         "fx.limiter" => vec![
@@ -281,10 +283,24 @@ fn device(id: &str) -> DeviceSpec {
             ("mode", 0.0, stepped(3)),
         ],
         "fx.transient" => vec![
-            ("attack", 0.0, PAN),
-            ("sustain", 0.0, PAN),
-            ("fast_ms", 5.0, linear(0.5, 50.0)),
-            ("slow_ms", 50.0, linear(10.0, 300.0)),
+            (
+                "attack",
+                0.0,
+                ParamScale::Decibel {
+                    min_db: -36.0,
+                    max_db: 36.0,
+                },
+            ),
+            (
+                "sustain",
+                0.0,
+                ParamScale::Decibel {
+                    min_db: -36.0,
+                    max_db: 36.0,
+                },
+            ),
+            ("fast_ms", 4.0, linear(0.5, 50.0)),
+            ("slow_ms", 120.0, linear(10.0, 300.0)),
             ("mix", 1.0, MIX),
         ],
         "fx.morph_filter" => vec![
@@ -305,7 +321,7 @@ fn device(id: &str) -> DeviceSpec {
         "fx.stutter" => vec![
             ("active", 0.0, TOGGLE),
             ("slice_s", 0.125, linear(0.01, 2.0)),
-            ("rate", 1.0, linear(0.25, 4.0)),
+            ("rate", 1.0, linear(-2.0, 4.0)),
             ("reverse", 0.0, TOGGLE),
             ("tape_stop", 0.0, MIX),
             ("feedback", 0.0, linear(0.0, 0.95)),
@@ -480,12 +496,11 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
         }
         "sampler.zones" => {
             let params = values(instance);
-            let pan = params.get(1).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
             let zones = extra.map(|e| e.zones.clone()).unwrap_or_default();
             let mut k = SampleZoneKernel::with_voice_mode(
                 id,
                 sample_rate,
-                zones.into_iter().map(|z| (z, pan)),
+                zones.into_iter().map(|z| (z, 0.)),
                 instance.voice_mode.clone(),
             )
             .unwrap_or_else(|err| {

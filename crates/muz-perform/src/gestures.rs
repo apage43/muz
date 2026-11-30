@@ -893,7 +893,7 @@ tempo 120bpm
 form verse:2
 
 let mel = seq([
-  note(E4, 2beats, velocity = 0.75).express({ brightness: [[0, 0.2], [1, 0.9]], pressure: 0.5, expression: 0.6, tuning: -0.25 }),
+  note(E4, 2beats, velocity = 0.75).express({ brightness: [[0, 0.2], [1, 0.9]], pressure: 0.5, expression: 0.6, tuning: -0.25, volume: [[0, 0.5], [1, 1]], pan: -0.5, level: 0.8 }),
   note(G4, 2beats, velocity = 0.85)
 ]).with(humanize(timing = 6ms, velocity = 0.05, seed = 9), vibrato(rate = 5Hz, depth = 30c, delay = 100ms), pedal(gap = 30ms), releases(offset = 0, velocity = 0.4, dur = 50ms))
 
@@ -955,7 +955,7 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
         assert!(gestures.iter().any(|g| matches!(
             g.kind,
             GestureKind::VoiceExpression {
-                param: ParamIdx(1),
+                param: ParamIdx(7),
                 ..
             }
         )));
@@ -974,7 +974,10 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
                 )
             })
         };
-        assert!(scalar(0, 0.2));
+        assert!(scalar(6, 0.2));
+        assert!(scalar(0, 0.5));
+        assert!(scalar(1, -0.5));
+        assert!(scalar(4, 0.8));
         assert!(scalar(2, 0.6));
         assert!(scalar(3, -0.25));
         let unexpressed = performed_lead
