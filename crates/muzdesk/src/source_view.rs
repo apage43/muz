@@ -538,7 +538,8 @@ fn source_file_tree(s: &DeskState, w: f32, h: f32) -> El {
         }
     }
 
-    el().key("src-tree-scroll")
+    col()
+        .key("src-tree-scroll")
         .size(w, h)
         .padding(6.0)
         .radius(6.0)
@@ -687,8 +688,10 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
             },
         );
 
-    el().key("mz-source-scroll")
+    col()
+        .key("mz-source-scroll")
         .size(w, h)
+        .items_start()
         .radius(6.0)
         .fill(theme::well())
         .border(1.0, theme::line())

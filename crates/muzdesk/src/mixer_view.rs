@@ -928,7 +928,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             },
         );
 
-    let scroll_list = el()
+    let scroll_list = col()
         .key("flow-list-scroll")
         .size(w, list_h)
         .scroll(ScrollSpec {
@@ -2543,7 +2543,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                 );
 
             for &(pi, p) in &set_params {
-                card = card.child(inspector_param_slider(si, pi, p, slider_w));
+                let is_auto = s.is_param_automated(p.node_id, p.param_idx);
+                card = card.child(inspector_param_slider(si, pi, p, slider_w, is_auto));
             }
 
             if !other_params.is_empty() {
@@ -2570,7 +2571,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                 }
                 if expanded {
                     for &(pi, p) in &other_params {
-                        card = card.child(inspector_param_slider(si, pi, p, slider_w));
+                        let is_auto = s.is_param_automated(p.node_id, p.param_idx);
+                        card = card.child(inspector_param_slider(si, pi, p, slider_w, is_auto));
                     }
                 }
             }
@@ -2591,7 +2593,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         .child(header)
         .child(summary)
         .child(
-            el().key("inspector-scroll")
+            col()
+                .key("inspector-scroll")
                 .w(inner_w)
                 .grow(1.0)
                 .min_h(0.0)
@@ -2612,6 +2615,7 @@ fn inspector_param_slider(
     pi: usize,
     p: &crate::state::StripParamReadout,
     bar_w: f32,
+    is_automated: bool,
 ) -> El {
     let init_n = p.normalized;
     let def_n = param_to_norm(p.default_value, p.scale);
@@ -2623,10 +2627,17 @@ fn inspector_param_slider(
         .w(bar_w)
         .gap(4.0)
         .cursor(Cursor::ResizeColumn)
-        .help(format!(
-            "{}: {} (source {}) · drag left/right, Shift for fine, double-click to reset",
-            p.label, p.formatted, def_fmt
-        ))
+        .help(if is_automated {
+            format!(
+                "{}: {} (automated · source {}) · drag left/right, Shift for fine, double-click to reset",
+                p.label, p.formatted, def_fmt
+            )
+        } else {
+            format!(
+                "{}: {} (source {}) · drag left/right, Shift for fine, double-click to reset",
+                p.label, p.formatted, def_fmt
+            )
+        })
         .on_double_press(move |state: &mut DeskState| {
             state.set_strip_param_norm(si, pi, def_n, true);
         })
@@ -2655,18 +2666,24 @@ fn inspector_param_slider(
                 .w(bar_w)
                 .justify_between()
                 .items_center()
+                .gap(4.0)
                 .child(
                     row()
                         .items_center()
                         .gap(5.0)
                         .min_w(0.0)
+                        .grow(1.0)
                         .children(dirty.then(|| dot(5.0, theme::accent())))
                         .child(
                             meta_text(&p.label, theme::dim())
                                 .min_w(0.0)
                                 .truncate()
                                 .help_when_truncated(&p.label),
-                        ),
+                        )
+                        .children(is_automated.then(|| {
+                            tag("Auto", theme::accent_fill(), theme::accent())
+                                .help("Automated on the Arrangement timeline (press A to view curves)")
+                        })),
                 )
                 .child(meta_mono(&p.formatted, theme::text())),
         )

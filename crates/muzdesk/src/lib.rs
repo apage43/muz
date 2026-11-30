@@ -1175,6 +1175,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
                 midi: 48.0 + (i % 12) as f32,
                 velocity: 0.8,
                 drum_band: None,
+                contour_idx: None,
             });
         }
         let bars = lanes_view::collect_melodic_lane_bars(&dense_clips, &[0], geom, 52.0);
@@ -1698,5 +1699,326 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         assert_eq!(st.source_tab, SourceTab::Changes);
         st.source_tab = SourceTab::Source;
         assert_eq!(st.source_tab, SourceTab::Source);
+    }
+
+    #[test]
+    fn arrangement_lanes_scroll_vertically_on_plain_and_diagonal_wheel() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let spine_path = build_25_track_12_bus_fixture(tmp.path());
+        let mut st = DeskState::load_project_dir(&spine_path, true);
+        st.viewport = (1680.0, 980.0);
+        // Expand ALL bus groups so 25 tracks overflow the Arrangement viewport vertically!
+        st.collapsed_buses.clear();
+        st.lane_zoom_level = 1; // 52px tracks
+
+        let mut rt = Runtime::new(
+            st,
+            view::desk_view,
+            (1680.0, 980.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (scroll_box, _) = rt
+            .presented("arr-lanes-scroll")
+            .expect("arr-lanes-scroll must be presented");
+        let (lane0_before_rect, _) = rt
+            .presented("lane-row-0")
+            .expect("lane-row-0 must be presented");
+        let lane0_before = lane0_before_rect[1];
+
+        // Point inside the timeline lanes area (NOT the header!) so on_wheel fires first
+        let cx = scroll_box[0] + scroll_box[2] * 0.55;
+        let cy = scroll_box[1] + scroll_box[3] * 0.50;
+
+        // 1. Plain vertical wheel scroll down (negative dy moves content UP)
+        rt.wheel(cx, cy, -180.0);
+        rt.frame(0.032);
+        rt.frame(0.048);
+
+        let (lane0_after_rect, _) = rt
+            .presented("lane-row-0")
+            .expect("lane-row-0 after plain wheel");
+        let lane0_after = lane0_after_rect[1];
+        assert!(
+            lane0_after < lane0_before - 20.0,
+            "plain vertical wheel over Arrangement lanes must scroll lanes upward: before={lane0_before:.1}, after={lane0_after:.1}"
+        );
+
+        // 2. Slightly diagonal trackpad vertical scroll (dx=4, dy=-140) must NOT be hijacked as horizontal pan
+        let scroll_beats_before = rt.state.camera.scroll_beat;
+        rt.wheel_xy(cx, cy, 4.0, -140.0);
+        rt.frame(0.064);
+        rt.frame(0.080);
+
+        let (lane0_diag_rect, _) = rt
+            .presented("lane-row-0")
+            .expect("lane-row-0 after diagonal wheel");
+        let lane0_diag = lane0_diag_rect[1];
+        assert!(
+            lane0_diag < lane0_after - 10.0,
+            "slightly diagonal vertical trackpad scroll must continue scrolling vertically: prev={lane0_after:.1}, diag={lane0_diag:.1}"
+        );
+        assert!(
+            (rt.state.camera.scroll_beat - scroll_beats_before).abs() < 1e-4,
+            "slightly diagonal vertical scroll must not pan horizontally"
+        );
+    }
+
+    #[test]
+    fn automation_lanes_extract_evaluate_toggle_and_render_curves() {
+        let src = r#"piece auto_curve_check
+
+meter 4/4
+tempo 120bpm
+key D major
+form main:4
+
+harmony main = | Dmaj9 | Gmaj9 | Bm7 | A |
+
+part lead_part in main : Mono {
+  score {
+    | d4:w@cc(64, 1.0)@bend(+2st) | g4:w@cc(64, 0.0) | f#4:w | e4:w |
+  }
+  with vibrato(rate = 5.5Hz, depth = 35c, delay = 150ms), pedal(gap = 30ms)
+}
+
+part pad_part in main : Poly {
+  score {
+    | d3:w | g3:w | b3:w | a3:w |
+  }
+}
+
+bus pad_bus = master @ 0.0dB
+track lead = lead_part -> synth.studio() -> master @ -2.0dB
+track pad = pad_part -> synth.studio() -> pad_bus @ -4.0dB
+
+automate pad_bus.gain in main [bars 1..5]: -8dB -> 0dB smooth
+automate lead.gain in main [bars 1..3]: -6dB -> -1dB
+"#;
+        let ws = muz_score::compile_source_str("auto_curve_check.mz", src).unwrap();
+        let mut st = DeskState::from_compiled_workspace(ws, None, None, true, "ok".into());
+
+        // 1. Parameter automation extracted for both track and bus, plus CC64 & Pitch Bend
+        let pad_bus_lanes = st.automation_lanes_for_bus("pad_bus");
+        assert!(
+            !pad_bus_lanes.is_empty(),
+            "pad_bus gain automation must be indexed on pad_bus"
+        );
+        let lead_lanes = st.automation_lanes_for_track("lead");
+        assert!(
+            lead_lanes.len() >= 2,
+            "lead track must index gain automation + pedal/bend curves, got {}",
+            lead_lanes.len()
+        );
+
+        // 2. Inspector automated-parameter indicator matches compiled automation
+        let lead_auto = lead_lanes
+            .iter()
+            .find(|l| matches!(l.kind, state::AutoLaneKind::Param { .. }))
+            .expect("lead param automation lane");
+        if let state::AutoLaneKind::Param {
+            target_node,
+            param_idx,
+        } = lead_auto.kind
+        {
+            assert!(st.is_param_automated(target_node, param_idx));
+        }
+
+        // 3. Exact interpolation evaluation: Hermite smoothstep vs Linear vs Step
+        let bar = CANONICAL_PPQ * 4;
+        let smooth_lane = state::AutomationLane {
+            owner: state::AutoOwner::Track("lead".into()),
+            kind: state::AutoLaneKind::Param {
+                target_node: muz_types::NodeId(1),
+                param_idx: muz_types::ParamIdx(0),
+            },
+            label: "Cutoff".into(),
+            scale: muz_types::ParamScale::Linear {
+                min: 0.0,
+                max: 100.0,
+            },
+            bipolar: false,
+            default_value: 0.0,
+            min_val: 0.0,
+            max_val: 100.0,
+            points: vec![
+                state::AutoPoint {
+                    tick: ScoreTick(0),
+                    value: 0.0,
+                    interp_to_next: state::AutoInterp::Smooth,
+                },
+                state::AutoPoint {
+                    tick: ScoreTick(bar),
+                    value: 100.0,
+                    interp_to_next: state::AutoInterp::Linear,
+                },
+                state::AutoPoint {
+                    tick: ScoreTick(bar * 2),
+                    value: 20.0,
+                    interp_to_next: state::AutoInterp::Step,
+                },
+                state::AutoPoint {
+                    tick: ScoreTick(bar * 3),
+                    value: 80.0,
+                    interp_to_next: state::AutoInterp::Linear,
+                },
+            ],
+        };
+        // Smoothstep at u=0.25 -> u*u*(3 - 2u) = 0.0625 * 2.5 = 0.15625 -> 15.625
+        let v_smooth_q = smooth_lane.evaluate(ScoreTick(bar / 4));
+        assert!(
+            (v_smooth_q - 15.625).abs() < 0.05,
+            "Hermite smoothstep at u=0.25 must be 15.625, got {v_smooth_q:.3}"
+        );
+        // Linear at midpoint of [bar..2*bar] (100 -> 20) -> 60.0
+        let v_lin_mid = smooth_lane.evaluate(ScoreTick(bar + bar / 2));
+        assert!(
+            (v_lin_mid - 60.0).abs() < 0.05,
+            "Linear midpoint must be 60.0, got {v_lin_mid:.3}"
+        );
+        // Step inside [2*bar..3*bar) holds 20.0 until 3*bar
+        let v_step = smooth_lane.evaluate(ScoreTick(bar * 2 + bar / 2));
+        assert!(
+            (v_step - 20.0).abs() < 0.05,
+            "Step segment must hold 20.0, got {v_step:.3}"
+        );
+
+        // 4. Global `Auto` toggle (`A` shortcut) & per-owner `~N` toggle
+        assert!(!st.show_all_automation);
+        let owner = state::AutoOwner::Track("lead".into());
+        assert!(!st.is_owner_automation_open(&owner));
+        st.toggle_owner_automation(owner.clone());
+        assert!(st.is_owner_automation_open(&owner));
+        st.toggle_owner_automation(owner.clone());
+        assert!(!st.is_owner_automation_open(&owner));
+
+        // Pressing `A` outside Review rail toggles global automation
+        let mut tx = rune::Tx::default();
+        let a_ev = rune::KeyEvent {
+            key: rune::Key::Text("a".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(keys::on_key(&mut st, &a_ev, &mut tx));
+        assert!(st.show_all_automation);
+        assert!(st.is_owner_automation_open(&owner));
+
+        // 5. GPU curve shape renders cleanly for both unipolar and bipolar curves
+        let geom = st.camera.geometry(16.0, 0.0, 1000.0);
+        let shape = lanes_view::build_automation_curve_shape(
+            &smooth_lane,
+            geom,
+            34.0,
+            theme::accent(),
+        );
+        let _ = shape;
+
+        // 6. Scene `auto-lanes` activates cleanly in Runtime without panicking
+        let mut rt_st = st.clone();
+        rt_st.viewport = (1680.0, 980.0);
+        assert!(scenes::apply_scene(&mut rt_st, "auto-lanes"));
+        assert!(rt_st.show_all_automation);
+        let mut rt = Runtime::new(
+            rt_st,
+            view::desk_view,
+            (1680.0, 980.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("arr-toggle-auto").is_some());
+    }
+
+    #[test]
+    fn performed_note_contour_bends_wobbles_and_swells() {
+        let at = ScoreTick(CANONICAL_PPQ * 4);
+        let dur = ScoreTick(CANONICAL_PPQ * 4); // 4-beat sustained note (2.0s at 120bpm)
+
+        // 1. Plain note with zero pitch/vibrato/slur/swell metadata returns None (fast flat rect!)
+        assert!(
+            state::sample_note_contour(at, dur, 2.0, None, None, None, &[]).is_none(),
+            "plain uninflected notes must return None for fast flat-bar rendering"
+        );
+
+        // 2. Performed note with vibrato + slur glide + bend + expression swell + brightness
+        let mut meta = muz_score::TonePerformanceMeta::default();
+        meta.bend_semitones = Some(1.5);
+        meta.express.insert(
+            "expression".into(),
+            muz_score::ExpressCurve::Piecewise(vec![(0.0, 0.25), (0.5, 0.95), (1.0, 0.35)]),
+        );
+        meta.express.insert(
+            "brightness".into(),
+            muz_score::ExpressCurve::Piecewise(vec![(0.0, 0.2), (0.6, 0.9), (1.0, 0.4)]),
+        );
+        let pts = state::sample_note_contour(
+            at,
+            dur,
+            2.0,
+            Some(&meta),
+            Some((5.5, 0.45, 0.25)), // 5.5 Hz, ±0.45 st vibrato after 0.25s delay
+            Some((-3.0, 0.20)),      // slur up 3 semitones over first 20%
+            &[(ScoreTick(at.0 + dur.0 / 2), 1.0)],
+        )
+        .expect("performed note must sample a multi-point contour");
+
+        assert!(
+            pts.len() >= 10,
+            "contoured note must have >= 10 sample points, got {}",
+            pts.len()
+        );
+        // Starts at -1.5 st (-3.0st slur entry + 1.5st bend) and climbs above +1st due to bend + vibrato
+        assert!(
+            pts.first().unwrap().pitch_offset_st <= -1.4,
+            "slur entry must start below target pitch: {:?}",
+            pts.first()
+        );
+        let max_pitch = pts
+            .iter()
+            .map(|p| p.pitch_offset_st)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_pitch > 1.0,
+            "bend + vibrato must reach above +1.0 semitones, got {max_pitch:.2}"
+        );
+        // Thickness modulates clearly with expression swell (thin -> thick -> thin)
+        let min_thick = pts
+            .iter()
+            .map(|p| p.thickness)
+            .fold(f32::INFINITY, f32::min);
+        let max_thick = pts
+            .iter()
+            .map(|p| p.thickness)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_thick < 0.75 && max_thick > 1.25,
+            "expression swell must modulate ribbon thickness clearly: [{min_thick:.2}..{max_thick:.2}]"
+        );
+        // Brightness varies away from neutral 0.5
+        let max_bright = pts
+            .iter()
+            .map(|p| p.brightness)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_bright > 0.75,
+            "brightness contour must exceed 0.75, got {max_bright:.2}"
+        );
+
+        // 3. GPU-vector trapezoid ribbon helper populates Shape cleanly without panicking
+        let shape = lanes_view::push_contoured_note_ribbon(
+            rune::Shape::new(),
+            &pts,
+            40.0,
+            340.0,
+            40.0,
+            10.0,
+            3.5,
+            2.0,
+            78.0,
+            theme::track(0),
+            0.9,
+        );
+        let _ = shape;
     }
 }

@@ -248,6 +248,12 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
+            "a" | "A" => {
+                if !repeat {
+                    s.toggle_all_automation();
+                }
+                true
+            }
             "b" | "B" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::B);

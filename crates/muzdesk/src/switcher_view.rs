@@ -192,7 +192,8 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .clip_rounded(8.0)
         .child(title_row)
         .child(
-            el().key("lib-scroll")
+            col()
+                .key("lib-scroll")
                 .w(inner_w)
                 .grow(1.0)
                 .min_h(0.0)
@@ -380,7 +381,8 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                             .child(search_input),
                     )
                     .child(
-                        el().key("switcher-scroll")
+                        col()
+                            .key("switcher-scroll")
                             .scroll(ScrollSpec {
                                 stick_bottom: false,
                             })

@@ -9,6 +9,7 @@ use muz_types::{CANONICAL_PPQ, ScoreTick};
 
 pub const SCENES: &[(&str, fn(&mut DeskState))] = &[
     ("default", scene_default),
+    ("auto-lanes", scene_auto_lanes),
     ("playing-meters", scene_playing_meters),
     ("mix-view", scene_mix_view),
     ("signal-flow", scene_signal_flow_list),
@@ -63,6 +64,12 @@ pub fn scene_default(s: &mut DeskState) {
         s.reload_sketch_for_target(false);
     }
     seed_demo_collab_if_empty(s);
+}
+
+/// Arrangement timeline with all automation, CC, pitch-bend, and expression curves expanded.
+pub fn scene_auto_lanes(s: &mut DeskState) {
+    scene_default(s);
+    s.show_all_automation = true;
 }
 
 /// Listen-first view during active playback with live master & track stereo meters.

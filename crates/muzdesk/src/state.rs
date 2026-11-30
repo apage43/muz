@@ -22,11 +22,15 @@ use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
     ShmTelemetrySnapshot, SketchCoordinateSpace,
 };
-use muz_score::{CompiledWorkspace, ScoreEvent, apply_change_to_workspace, resolve_pitch};
+use muz_score::{
+    CompiledWorkspace, ExpressCurve, PerformModifier, ScoreEvent, ScoreGesture,
+    apply_change_to_workspace, resolve_pitch,
+};
 use muz_sketch::{GridDivision, SketchNote, SketchRoll};
 use muz_types::{
-    BoundaryPolicy, CANONICAL_PPQ, LensKind, Meter, NodeId, OccurrencePath, ParamIdx, ParamScale,
-    RenderHorizon, ScoreTick, Seconds, SectionSpine, SessionTopology, TempoCurve, TickSpan,
+    AutomationSegment, BoundaryPolicy, CANONICAL_PPQ, LensKind, Meter, NodeId, OccurrencePath,
+    ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds, SectionSpine, SessionTopology,
+    TempoCurve, TickSpan,
 };
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
 use rune::{TextEdit, Tx, Waker};
@@ -613,6 +617,20 @@ pub enum DrumBand {
     High,
 }
 
+/// One sampled control point along a performed note's bent, wobbled, or swelling contour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteContourPt {
+    /// Normalized time along the note (`0.0..=1.0`).
+    pub t: f32,
+    /// Pitch offset in semitones relative to the note's nominal MIDI pitch
+    /// (pitch bend + slur glide + vibrato wobble + MPE `pitch`/`tuning` curve).
+    pub pitch_offset_st: f32,
+    /// Visual ribbon thickness multiplier (`0.35..=1.65`, driven by expression/volume swells).
+    pub thickness: f32,
+    /// Brightness factor (`0.0..=1.0`, `0.5` = neutral, driven by MPE brightness/timbre).
+    pub brightness: f32,
+}
+
 /// Simplified note/clip block for rendering the arrangement timeline lanes.
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineClip {
@@ -623,6 +641,132 @@ pub struct TimelineClip {
     pub midi: f32,
     pub velocity: f32,
     pub drum_band: Option<DrumBand>,
+    /// Optional index into `DeskState::clip_contours` for bent/wobbled/swelling notes.
+    pub contour_idx: Option<u32>,
+}
+
+/// Ownership key for an automation or performance curve sub-lane in Arrangement.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AutoOwner {
+    Track(String),
+    Bus(String),
+}
+
+/// Interpolation mode from one automation waypoint to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoInterp {
+    Step,
+    Linear,
+    Smooth,
+}
+
+/// One time-ordered waypoint on an automation or performance curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoPoint {
+    pub tick: ScoreTick,
+    pub value: f32,
+    pub interp_to_next: AutoInterp,
+}
+
+/// Kind of automation / performance curve displayed in an Arrangement sub-lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoLaneKind {
+    Param {
+        target_node: NodeId,
+        param_idx: ParamIdx,
+    },
+    Expression {
+        lane_name: String,
+    },
+    PitchBend,
+    ControlChange {
+        cc: u8,
+    },
+}
+
+/// Unified compiled automation or performance curve (param automation, MPE expression,
+/// pitch bend, or MIDI CC) ready for Arrangement sub-lanes and Inspector badges.
+#[derive(Clone, Debug)]
+pub struct AutomationLane {
+    pub owner: AutoOwner,
+    pub kind: AutoLaneKind,
+    pub label: String,
+    pub scale: ParamScale,
+    pub bipolar: bool,
+    pub default_value: f32,
+    pub min_val: f32,
+    pub max_val: f32,
+    pub points: Vec<AutoPoint>,
+}
+
+impl AutomationLane {
+    /// Evaluate the exact curve value at `tick` (honoring Step, Linear, and Hermite Smooth).
+    pub fn evaluate(&self, tick: ScoreTick) -> f32 {
+        if self.points.is_empty() {
+            return self.default_value;
+        }
+        if tick <= self.points[0].tick {
+            return self.points[0].value;
+        }
+        for pair in self.points.windows(2) {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            if tick < p1.tick {
+                let dt = (p1.tick.0 - p0.tick.0).max(1) as f64;
+                let u = ((tick.0 - p0.tick.0) as f64 / dt).clamp(0.0, 1.0);
+                return match p0.interp_to_next {
+                    AutoInterp::Step => p0.value,
+                    AutoInterp::Linear => {
+                        (f64::from(p0.value) + (f64::from(p1.value) - f64::from(p0.value)) * u)
+                            as f32
+                    }
+                    AutoInterp::Smooth => {
+                        let s = u * u * (3.0 - 2.0 * u);
+                        (f64::from(p0.value) + (f64::from(p1.value) - f64::from(p0.value)) * s)
+                            as f32
+                    }
+                };
+            }
+        }
+        self.points.last().map_or(self.default_value, |p| p.value)
+    }
+
+    /// Normalize a curve value into `0.0..=1.0` for sub-lane Y plotting (center `0.5` for bipolar,
+    /// log-scaled for Hz parameters).
+    pub fn norm_value(&self, val: f32) -> f32 {
+        if self.bipolar {
+            let r = self.max_val.abs().max(self.min_val.abs()).max(1e-3);
+            ((val / r) * 0.5 + 0.5).clamp(0.0, 1.0)
+        } else if matches!(self.scale, ParamScale::LogHz { .. }) {
+            let lo = self.min_val.max(20.0).ln();
+            let hi = self.max_val.max(self.min_val.max(20.0) + 1.0).ln();
+            ((val.max(20.0).ln() - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0)
+        } else {
+            let span = (self.max_val - self.min_val).max(1e-6);
+            ((val - self.min_val) / span).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Format a live readout value for the sub-lane header at the playhead.
+    pub fn format_value(&self, val: f32) -> String {
+        match &self.kind {
+            AutoLaneKind::PitchBend => {
+                if val.abs() < 0.05 {
+                    "0.0 st".into()
+                } else {
+                    format!("{val:+.1} st")
+                }
+            }
+            AutoLaneKind::Expression { .. } | AutoLaneKind::ControlChange { .. } => {
+                if self.bipolar {
+                    format_pan_short(val)
+                } else {
+                    format!("{:.0}%", (val * 100.0).clamp(0.0, 100.0))
+                }
+            }
+            AutoLaneKind::Param { .. } => format_param_value(val, self.scale),
+        }
+    }
 }
 
 /// Single source of truth for timeline coordinate transforms shared by Song Map,
@@ -881,6 +1025,11 @@ pub struct DeskState {
     pub collapsed_buses: BTreeSet<String>,
     pub bus_collapse_memory: BTreeMap<String, BTreeSet<String>>,
 
+    // Automation, Expression, Pitch Bend, & CC sub-lanes
+    pub automation_lanes: Vec<AutomationLane>,
+    pub show_all_automation: bool,
+    pub expanded_auto_owners: BTreeSet<AutoOwner>,
+
     // Track / Inspector selection
     pub selected_track: usize,
     pub selected_flow_node: Option<NodeId>,
@@ -927,9 +1076,11 @@ pub struct DeskState {
     pub confirm_unauditioned_req: Option<usize>,
     pub auditioned_requests: BTreeSet<String>,
 
-    // Strips, clips, drum flags, per-node CPU, Freeze, Render & Play
+    // Strips, clips, performed contours, drum flags, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
     pub timeline_clips: Vec<TimelineClip>,
+    pub clip_contours: Vec<Vec<NoteContourPt>>,
+    pub track_pitch_ranges: Vec<(f32, f32)>,
     pub drum_tracks: Vec<bool>,
     pub node_cpu_pct: BTreeMap<NodeId, f32>,
     pub measured_cpu_pct: BTreeMap<NodeId, f32>,
@@ -1025,7 +1176,9 @@ impl DeskState {
 
         let strips = build_strips_from_topology(&topo);
         let drum_tracks = detect_drum_tracks(&ws, &topo);
-        let timeline_clips = build_timeline_clips(&ws, &topo, &drum_tracks);
+        let (timeline_clips, clip_contours, track_pitch_ranges) =
+            build_timeline_clips(&ws, &topo, &drum_tracks);
+        let automation_lanes = build_automation_lanes(&ws, &topo);
 
         let selected_track = topo
             .tracks
@@ -1162,6 +1315,9 @@ impl DeskState {
             collapsed_source_groups,
             collapsed_buses,
             bus_collapse_memory: BTreeMap::new(),
+            automation_lanes,
+            show_all_automation: false,
+            expanded_auto_owners: BTreeSet::new(),
             selected_track,
             selected_flow_node: None,
             hovered_flow_node: None,
@@ -1199,6 +1355,8 @@ impl DeskState {
             auditioned_requests: BTreeSet::new(),
             strips,
             timeline_clips,
+            clip_contours,
+            track_pitch_ranges,
             drum_tracks,
             node_cpu_pct: BTreeMap::new(),
             measured_cpu_pct: BTreeMap::new(),
@@ -1607,13 +1765,18 @@ impl DeskState {
             }
         }
         let new_drum_tracks = detect_drum_tracks(&ws, &topo);
-        let new_clips = build_timeline_clips(&ws, &topo, &new_drum_tracks);
+        let (new_clips, new_contours, new_pitch_ranges) =
+            build_timeline_clips(&ws, &topo, &new_drum_tracks);
+        let new_auto_lanes = build_automation_lanes(&ws, &topo);
 
         self.workspace = ws.clone();
         self.topology = topo;
         self.strips = new_strips;
         self.drum_tracks = new_drum_tracks;
         self.timeline_clips = new_clips;
+        self.clip_contours = new_contours;
+        self.track_pitch_ranges = new_pitch_ranges;
+        self.automation_lanes = new_auto_lanes;
         self.live.ensure_strip_count(self.strips.len());
         self.pending_workspace = None;
         self.error_banner = None;
@@ -1676,6 +1839,7 @@ impl DeskState {
             self.sketch_camera = ArrangementCamera::default();
             self.sketch_scroll_y = 0.0;
             self.sketch_scroll_needs_center = true;
+            self.expanded_auto_owners.clear();
             self.sync_note_scope_from_context();
         } else {
             self.selected_track = self
@@ -2190,6 +2354,102 @@ impl DeskState {
             self.topology.piece_name.clone(),
             self.collapsed_buses.clone(),
         );
+    }
+
+    // ---- Automation, Expression, Pitch Bend & CC Sub-Lanes ----
+
+    pub fn toggle_all_automation(&mut self) {
+        self.show_all_automation = !self.show_all_automation;
+        if !self.show_all_automation {
+            self.expanded_auto_owners.clear();
+        }
+        self.set_status(if self.show_all_automation {
+            format!("Showing {} automation curve(s)", self.automation_lanes.len())
+        } else {
+            "Automation curves hidden".into()
+        });
+    }
+
+    pub fn toggle_owner_automation(&mut self, owner: AutoOwner) {
+        if self.show_all_automation {
+            // Turning off one lane while global Auto is ON switches to per-owner mode keeping others open
+            self.show_all_automation = false;
+            for lane in &self.automation_lanes {
+                if lane.owner != owner {
+                    self.expanded_auto_owners.insert(lane.owner.clone());
+                }
+            }
+            self.expanded_auto_owners.remove(&owner);
+            return;
+        }
+        if !self.expanded_auto_owners.remove(&owner) {
+            self.expanded_auto_owners.insert(owner);
+        }
+    }
+
+    pub fn is_owner_automation_open(&self, owner: &AutoOwner) -> bool {
+        self.show_all_automation || self.expanded_auto_owners.contains(owner)
+    }
+
+    pub fn automation_lanes_for_track(&self, track_id: &str) -> Vec<&AutomationLane> {
+        self.automation_lanes
+            .iter()
+            .filter(|l| matches!(&l.owner, AutoOwner::Track(id) if id == track_id))
+            .collect()
+    }
+
+    pub fn automation_lanes_for_bus(&self, bus_id: &str) -> Vec<&AutomationLane> {
+        self.automation_lanes
+            .iter()
+            .filter(|l| matches!(&l.owner, AutoOwner::Bus(id) if id == bus_id))
+            .collect()
+    }
+
+    /// Return automation lanes attached to a bus folder header:
+    /// when collapsed, includes both the bus's own curves and its child tracks' curves;
+    /// when expanded, includes only the bus's own curves (child tracks show theirs below each child!).
+    pub fn automation_lanes_for_group(
+        &self,
+        group: &BusGroup,
+        collapsed: bool,
+    ) -> Vec<&AutomationLane> {
+        let mut out = self.automation_lanes_for_bus(&group.bus_id);
+        if collapsed {
+            for &ti in &group.track_indices {
+                if let Some(tr) = self.topology.tracks.get(ti) {
+                    out.extend(self.automation_lanes_for_track(&tr.track_id));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_param_automated(&self, node_id: NodeId, param_idx: ParamIdx) -> bool {
+        self.automation_lanes.iter().any(|l| {
+            matches!(
+                l.kind,
+                AutoLaneKind::Param {
+                    target_node,
+                    param_idx: pi,
+                } if target_node == node_id && pi == param_idx
+            )
+        })
+    }
+
+    /// Look up the performed bent/wobbled/swelling contour for a Sketch note on `track_idx`.
+    pub fn note_contour_for_sketch_note(
+        &self,
+        track_idx: usize,
+        at: ScoreTick,
+        midi: f64,
+    ) -> Option<&[NoteContourPt]> {
+        let clip = self.timeline_clips.iter().find(|c| {
+            c.track_index == track_idx
+                && (c.start.0 - at.0).abs() <= CANONICAL_PPQ / 64
+                && (c.midi as f64 - midi).abs() < 0.6
+        })?;
+        let idx = clip.contour_idx? as usize;
+        self.clip_contours.get(idx).map(Vec::as_slice)
     }
 
     pub fn toggle_bus_group_mute(&mut self, bus_id: &str) {
@@ -5130,8 +5390,11 @@ fn build_timeline_clips(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
     drum_tracks: &[bool],
-) -> Vec<TimelineClip> {
+) -> (Vec<TimelineClip>, Vec<Vec<NoteContourPt>>, Vec<(f32, f32)>) {
     let mut clips = Vec::new();
+    let mut contours: Vec<Vec<NoteContourPt>> = Vec::new();
+    let mut track_pitch_ranges = vec![(48.0_f32, 72.0_f32); topo.tracks.len()];
+
     for (ti, tr) in topo.tracks.iter().enumerate() {
         let Some(part_id) = tr.part_id.as_deref() else {
             continue;
@@ -5141,8 +5404,6 @@ fn build_timeline_clips(
         };
         let is_drum = drum_tracks.get(ti).copied().unwrap_or(false);
         if is_drum {
-            // Check whether this drum track uses a single trigger pitch (e.g. dedicated kick/snare/hat track)
-            // vs multiple GM drum pitches (full kit).
             let name_band = drum_band_from_name(&tr.track_id)
                 .or_else(|| drum_band_from_name(part_id))
                 .or_else(|| drum_band_from_name(&tr.output_bus));
@@ -5187,15 +5448,49 @@ fn build_timeline_clips(
                         midi: midi as f32,
                         velocity: tone.velocity.clamp(0.15, 1.0),
                         drum_band: Some(band),
+                        contour_idx: None,
                     });
                 }
             }
             continue;
         }
 
-        let mut raw_notes: Vec<(ScoreTick, ScoreTick, f32, f32)> = Vec::new();
+        let perf = ws.part_performance.get(part_id);
+        let vibrato = perf.and_then(|p| {
+            p.modifiers.iter().find_map(|m| match m {
+                PerformModifier::Vibrato {
+                    rate_hz,
+                    depth_cents,
+                    delay_s,
+                } if *depth_cents > 0.1 && *rate_hz > 0.05 => {
+                    Some((*rate_hz, *depth_cents, *delay_s))
+                }
+                _ => None,
+            })
+        });
+        let slur_glide_s = perf.and_then(|p| {
+            p.modifiers.iter().find_map(|m| match m {
+                PerformModifier::Slur { glide_s } if *glide_s > 1e-4 => Some(*glide_s),
+                _ => None,
+            })
+        });
+        let mut score_bends: Vec<(ScoreTick, f32)> = perf
+            .map(|p| {
+                p.gestures
+                    .iter()
+                    .filter_map(|g| match g {
+                        ScoreGesture::PitchBend { at, semitones } => Some((*at, *semitones)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        score_bends.sort_by_key(|(t, _)| t.0);
+
+        let mut raw_notes: Vec<(ScoreTick, ScoreTick, f32, f32, Option<u32>)> = Vec::new();
         let mut min_midi = f32::INFINITY;
         let mut max_midi = f32::NEG_INFINITY;
+        let mut prev_note_end_midi: Option<(ScoreTick, f32)> = None;
 
         for ev in &part.events {
             let ScoreEvent::Voicing {
@@ -5204,12 +5499,17 @@ fn build_timeline_clips(
             if tones.is_empty() {
                 continue;
             }
+            let note_end = ScoreTick(at.0 + dur.0);
+            let t0_s = topo.spine.ticks_to_seconds(*at).0;
+            let t1_s = topo.spine.ticks_to_seconds(note_end).0;
+            let dur_s = (t1_s - t0_s).max(1e-4);
+
             // Preserve individual chord tones (up to 6 distinct semitones per voicing)
-            // so chords render as crisp stacked horizontal note bars rather than flat averages!
             let mut emitted_semitones: [i32; 6] = [i32::MIN; 6];
             let mut emitted_n = 0usize;
             for tone in tones {
-                let midi = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(60.0) as f32;
+                let midi =
+                    resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(60.0) as f32;
                 let semi = midi.round() as i32;
                 if emitted_semitones[..emitted_n].contains(&semi) {
                     continue;
@@ -5219,9 +5519,45 @@ fn build_timeline_clips(
                 }
                 emitted_semitones[emitted_n] = semi;
                 emitted_n += 1;
+
+                let meta = perf.and_then(|p| p.tone_meta.get(&tone.id));
+                let slur_from_delta = if let Some(glide_s) = slur_glide_s
+                    && tones.len() == 1
+                    && let Some((prev_end, prev_m)) = prev_note_end_midi
+                    && (at.0 - prev_end.0).abs() <= CANONICAL_PPQ / 2
+                    && (prev_m - midi).abs() > 0.2
+                    && (prev_m - midi).abs() <= 14.0
+                {
+                    Some((prev_m - midi, glide_s))
+                } else {
+                    None
+                };
+
+                let contour_opt = sample_note_contour(
+                    *at,
+                    *dur,
+                    dur_s,
+                    meta,
+                    vibrato,
+                    slur_from_delta,
+                    &score_bends,
+                );
+                let contour_idx = contour_opt.map(|pts| {
+                    for pt in &pts {
+                        min_midi = min_midi.min(midi + pt.pitch_offset_st);
+                        max_midi = max_midi.max(midi + pt.pitch_offset_st);
+                    }
+                    let idx = contours.len() as u32;
+                    contours.push(pts);
+                    idx
+                });
+
                 min_midi = min_midi.min(midi);
                 max_midi = max_midi.max(midi);
-                raw_notes.push((*at, *dur, midi, tone.velocity.clamp(0.2, 1.0)));
+                raw_notes.push((*at, *dur, midi, tone.velocity.clamp(0.2, 1.0), contour_idx));
+                if tones.len() == 1 {
+                    prev_note_end_midi = Some((note_end, midi));
+                }
             }
         }
 
@@ -5229,8 +5565,9 @@ fn build_timeline_clips(
             continue;
         }
         let (lo_midi, hi_midi) = compute_fitted_pitch_range(min_midi, max_midi);
+        track_pitch_ranges[ti] = (lo_midi, hi_midi);
         let span = (hi_midi - lo_midi).max(1.0);
-        for (at, dur, midi, velocity) in raw_notes {
+        for (at, dur, midi, velocity, contour_idx) in raw_notes {
             let pitch_norm = ((midi - lo_midi) / span).clamp(0.04, 0.96);
             clips.push(TimelineClip {
                 track_index: ti,
@@ -5240,10 +5577,652 @@ fn build_timeline_clips(
                 midi,
                 velocity,
                 drum_band: None,
+                contour_idx,
             });
         }
     }
-    clips
+    (clips, contours, track_pitch_ranges)
+}
+
+/// Sample a compact performed contour `(t, pitch_offset_st, thickness, brightness)` for a note
+/// that carries pitch bend, slur glide, vibrato, expression swell, or brightness shaping.
+/// Returns `None` for plain flat notes so they render as fast single rectangles.
+pub fn sample_note_contour(
+    at: ScoreTick,
+    dur: ScoreTick,
+    dur_s: f64,
+    meta: Option<&muz_score::TonePerformanceMeta>,
+    vibrato: Option<(f64, f64, f64)>,
+    slur_from: Option<(f32, f64)>,
+    score_bends: &[(ScoreTick, f32)],
+) -> Option<Vec<NoteContourPt>> {
+    let note_end = ScoreTick(at.0 + dur.0);
+    let pitch_expr = meta.and_then(|m| m.express.get("pitch").or_else(|| m.express.get("tuning")));
+    let swell_expr = meta.and_then(|m| {
+        m.express
+            .get("expression")
+            .or_else(|| m.express.get("expr"))
+            .or_else(|| m.express.get("volume"))
+            .or_else(|| m.express.get("level"))
+            .or_else(|| m.express.get("pressure"))
+            .or_else(|| m.express.get("aftertouch"))
+    });
+    let bright_expr =
+        meta.and_then(|m| m.express.get("brightness").or_else(|| m.express.get("timbre")));
+    let tone_bend = meta.and_then(|m| m.bend_semitones).filter(|b| b.abs() > 0.02);
+
+    // Check whether any ScoreGesture::PitchBend is active during this note
+    let mut active_bends: Vec<(ScoreTick, f32)> = Vec::new();
+    let mut initial_bend = 0.0_f32;
+    for &(bt, st) in score_bends {
+        if bt <= at {
+            initial_bend = st;
+        } else if bt < note_end {
+            active_bends.push((bt, st));
+        } else {
+            break;
+        }
+    }
+    let has_score_bend = initial_bend.abs() > 0.02 || !active_bends.is_empty();
+    let has_vibrato = vibrato.is_some_and(|(_, depth, delay)| depth > 0.1 && dur_s > delay + 0.03);
+    let has_slur = slur_from.is_some();
+    let has_pitch_expr = pitch_expr.is_some();
+    let has_swell = swell_expr.is_some();
+    let has_bright = bright_expr.is_some();
+
+    if !(tone_bend.is_some()
+        || has_score_bend
+        || has_vibrato
+        || has_slur
+        || has_pitch_expr
+        || has_swell
+        || has_bright)
+    {
+        return None;
+    }
+
+    let vib_cycles = vibrato
+        .map(|(rate, _, delay)| ((dur_s - delay).max(0.0) * rate).ceil() as usize)
+        .unwrap_or(0);
+    let num_pts = if has_vibrato {
+        (vib_cycles * 6).clamp(10, 28)
+    } else if has_slur || has_pitch_expr || has_score_bend {
+        12
+    } else {
+        8
+    };
+
+    let eval_score_bend = |tick: ScoreTick| -> f32 {
+        let mut cur = initial_bend;
+        for &(bt, st) in &active_bends {
+            if tick >= bt {
+                cur = st;
+            } else {
+                break;
+            }
+        }
+        cur
+    };
+
+    let mut pts = Vec::with_capacity(num_pts + 1);
+    for i in 0..=num_pts {
+        let t = i as f32 / num_pts as f32;
+        let t_sec = t as f64 * dur_s;
+        let tick = ScoreTick(at.0 + (t as f64 * dur.0 as f64).round() as i64);
+
+        let mut offset_st = tone_bend.unwrap_or(0.0) + eval_score_bend(tick);
+        if let Some(pe) = pitch_expr {
+            offset_st += pe.sample(t);
+        }
+        if let Some((delta_st, glide_s)) = slur_from {
+            let glide_frac = (glide_s / dur_s.max(1e-4)).clamp(0.05, 0.75) as f32;
+            if t < glide_frac {
+                let u = (t / glide_frac).clamp(0.0, 1.0);
+                // Smooth ease-out from previous note pitch into target note pitch
+                let ease = 1.0 - u * u * (3.0 - 2.0 * u);
+                offset_st += delta_st * ease;
+            }
+        }
+        if let Some((rate_hz, depth_cents, delay_s)) = vibrato
+            && t_sec > delay_s
+        {
+            let elapsed = t_sec - delay_s;
+            let fade = (elapsed / 0.10).clamp(0.0, 1.0);
+            let phase = std::f64::consts::TAU * rate_hz * elapsed;
+            offset_st += ((depth_cents / 100.0) * fade * phase.sin()) as f32;
+        }
+
+        let thickness = match swell_expr {
+            Some(se) => {
+                let v = se.sample(t).clamp(0.0, 1.0);
+                (0.35 + 1.30 * v).clamp(0.35, 1.65)
+            }
+            None => 1.0,
+        };
+        let brightness = match bright_expr {
+            Some(be) => be.sample(t).clamp(0.0, 1.0),
+            None => 0.5,
+        };
+
+        pts.push(NoteContourPt {
+            t,
+            pitch_offset_st: offset_st,
+            thickness,
+            brightness,
+        });
+    }
+    Some(pts)
+}
+
+/// Extract and index ALL compiled parameter automation curves (`topo.automations`) plus
+/// per-track CC, score-level pitch-bend, and MPE expression curves for Arrangement sub-lanes.
+pub fn build_automation_lanes(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<AutomationLane> {
+    let mut lanes = Vec::new();
+
+    // Map node_id -> AutoOwner for tracks & buses
+    let mut node_owner: BTreeMap<NodeId, AutoOwner> = BTreeMap::new();
+    let track_ids: BTreeSet<&str> = topo.tracks.iter().map(|t| t.track_id.as_str()).collect();
+    let bus_ids: BTreeSet<&str> = topo.buses.iter().map(|b| b.bus_id.as_str()).collect();
+
+    for tr in &topo.tracks {
+        let owner = AutoOwner::Track(tr.track_id.clone());
+        if let Some(inst) = tr.instrument_node {
+            node_owner.insert(inst, owner.clone());
+        }
+        for &ins in &tr.insert_nodes {
+            node_owner.insert(ins, owner.clone());
+        }
+    }
+    for bus in &topo.buses {
+        let owner = AutoOwner::Bus(bus.bus_id.clone());
+        node_owner.insert(bus.node_id, owner.clone());
+        for &ins in &bus.insert_nodes {
+            node_owner.insert(ins, owner.clone());
+        }
+    }
+
+    let resolve_owner = |target_node: NodeId, node_path: &str| -> AutoOwner {
+        if let Some(o) = node_owner.get(&target_node) {
+            return o.clone();
+        }
+        let head = node_path.split('.').next().unwrap_or(node_path);
+        if track_ids.contains(head) {
+            return AutoOwner::Track(head.to_owned());
+        }
+        if bus_ids.contains(head) {
+            return AutoOwner::Bus(head.to_owned());
+        }
+        // Fallback: inspect incoming edge to find owning track/bus
+        for edge in &topo.edges {
+            if edge.to == target_node
+                && !edge.is_sidechain
+                && let Some(o) = node_owner.get(&edge.from)
+            {
+                return o.clone();
+            }
+        }
+        AutoOwner::Bus("master".into())
+    };
+
+    // 1. Group `topo.automations` by `(target_node, param)`
+    let mut grouped: BTreeMap<(NodeId, ParamIdx), Vec<&AutomationSegment>> = BTreeMap::new();
+    for seg in &topo.automations {
+        grouped
+            .entry((seg.target_node, seg.param))
+            .or_default()
+            .push(seg);
+    }
+
+    for ((target_node, param_idx), mut segs) in grouped {
+        segs.sort_by_key(|s| s.span.start.0);
+        let first = segs[0];
+        let owner = resolve_owner(target_node, &first.node_path);
+        let dev = topo.devices.iter().find(|d| d.node_id == target_node);
+        let pspec = dev.and_then(|d| d.spec.params.iter().find(|p| p.index == param_idx));
+        let param_id = pspec
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| format!("p{}", param_idx.0));
+        let owner_prefix = match &owner {
+            AutoOwner::Track(id) | AutoOwner::Bus(id) => id.as_str(),
+        };
+        let suffix = first
+            .node_path
+            .strip_prefix(owner_prefix)
+            .and_then(|r| r.strip_prefix('.'))
+            .unwrap_or("");
+        let label = format_automation_param_label(suffix, &param_id);
+
+        let mut points: Vec<AutoPoint> = Vec::new();
+        for seg in &segs {
+            let seg_interp = if seg.smooth {
+                AutoInterp::Smooth
+            } else {
+                AutoInterp::Linear
+            };
+            if !seg.waypoints.is_empty() {
+                for (wi, &(tick, val, ramp)) in seg.waypoints.iter().enumerate() {
+                    let interp = if wi + 1 < seg.waypoints.len() {
+                        if ramp { seg_interp } else { AutoInterp::Step }
+                    } else {
+                        AutoInterp::Step
+                    };
+                    if let Some(last) = points.last_mut()
+                        && last.tick == tick
+                    {
+                        last.value = val;
+                        last.interp_to_next = interp;
+                    } else {
+                        points.push(AutoPoint {
+                            tick,
+                            value: val,
+                            interp_to_next: interp,
+                        });
+                    }
+                }
+            } else {
+                if let Some(last) = points.last_mut()
+                    && last.tick == seg.span.start
+                {
+                    last.value = seg.from_value;
+                    last.interp_to_next = seg_interp;
+                } else {
+                    points.push(AutoPoint {
+                        tick: seg.span.start,
+                        value: seg.from_value,
+                        interp_to_next: seg_interp,
+                    });
+                }
+                points.push(AutoPoint {
+                    tick: seg.span.end,
+                    value: seg.to_value,
+                    interp_to_next: AutoInterp::Step,
+                });
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        let mut p_min = f32::INFINITY;
+        let mut p_max = f32::NEG_INFINITY;
+        for pt in &points {
+            p_min = p_min.min(pt.value);
+            p_max = p_max.max(pt.value);
+        }
+        let default_value = dev
+            .and_then(|d| {
+                d.param_values
+                    .iter()
+                    .find(|(idx, _)| *idx == param_idx)
+                    .map(|(_, v)| *v)
+            })
+            .or_else(|| pspec.map(|p| p.default_value))
+            .unwrap_or(points[0].value);
+
+        let scale = pspec.map(|p| p.scale).unwrap_or_else(|| {
+            if param_id.contains("db") || param_id.contains("gain") || label == "mute" {
+                ParamScale::Decibel {
+                    min_db: p_min.min(-60.0),
+                    max_db: p_max.max(6.0),
+                }
+            } else if param_id.contains("hz") || param_id.contains("freq") || param_id.contains("cutoff") {
+                ParamScale::LogHz {
+                    min_hz: p_min.max(20.0).min(80.0),
+                    max_hz: p_max.max(16_000.0),
+                }
+            } else {
+                ParamScale::Linear {
+                    min: p_min.min(0.0),
+                    max: p_max.max(1.0),
+                }
+            }
+        });
+        let (min_val, max_val) = match scale {
+            ParamScale::Linear { min, max } => (min.min(p_min), max.max(p_max)),
+            ParamScale::LogHz { min_hz, max_hz } => {
+                (min_hz.min(p_min.max(20.0)), max_hz.max(p_max))
+            }
+            ParamScale::Decibel { min_db, max_db } => (min_db.min(p_min), max_db.max(p_max)),
+            ParamScale::Stepped { steps } => (0.0, steps.saturating_sub(1).max(1) as f32),
+            ParamScale::Boolean => (0.0, 1.0),
+        };
+        let bipolar = param_id == "pan" || (min_val < -0.01 && max_val > 0.01 && (min_val + max_val).abs() < 0.05);
+
+        lanes.push(AutomationLane {
+            owner,
+            kind: AutoLaneKind::Param {
+                target_node,
+                param_idx,
+            },
+            label,
+            scale,
+            bipolar,
+            default_value,
+            min_val,
+            max_val,
+            points,
+        });
+    }
+
+    // 2. Per-track CC, Pitch Bend, and MPE Expression sub-lanes from `PartPerformanceData`
+    for tr in &topo.tracks {
+        let Some(part_id) = tr.part_id.as_deref() else {
+            continue;
+        };
+        let Some(perf) = ws.part_performance.get(part_id) else {
+            continue;
+        };
+        let part = ws.parts.get(part_id);
+        let owner = AutoOwner::Track(tr.track_id.clone());
+
+        // 2a. Control Change (CC) lanes (`CC64 sustain`, `CC1 mod`, etc.)
+        let mut cc_map: BTreeMap<u8, Vec<AutoPoint>> = BTreeMap::new();
+        for g in &perf.gestures {
+            if let ScoreGesture::ControlChange { at, cc, value } = g {
+                let norm_v = if *value > 1.0 {
+                    (*value / 127.0).clamp(0.0, 1.0)
+                } else {
+                    value.clamp(0.0, 1.0)
+                };
+                cc_map.entry(*cc).or_default().push(AutoPoint {
+                    tick: *at,
+                    value: norm_v,
+                    interp_to_next: if *cc == 64 || *cc == 67 {
+                        AutoInterp::Step
+                    } else {
+                        AutoInterp::Linear
+                    },
+                });
+            }
+        }
+        if let Some(part) = part {
+            for ev in &part.events {
+                let ScoreEvent::Voicing { at, tones, .. } = ev;
+                for tone in tones {
+                    if let Some(meta) = perf.tone_meta.get(&tone.id) {
+                        for &(cc, value) in &meta.cc {
+                            let norm_v = if value > 1.0 {
+                                (value / 127.0).clamp(0.0, 1.0)
+                            } else {
+                                value.clamp(0.0, 1.0)
+                            };
+                            cc_map.entry(cc).or_default().push(AutoPoint {
+                                tick: *at,
+                                value: norm_v,
+                                interp_to_next: AutoInterp::Step,
+                            });
+                        }
+                    }
+                }
+            }
+            // Also materialize `PerformModifier::Pedal` as CC sustain pulses when no explicit CC exists
+            for m in &perf.modifiers {
+                if let PerformModifier::Pedal { cc, half_pedal, .. } = m
+                    && !cc_map.contains_key(cc)
+                {
+                    let mut pts = Vec::new();
+                    let mut last_at = i64::MIN;
+                    let mut last_end = ScoreTick::ZERO;
+                    for ev in &part.events {
+                        let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+                        if tones.is_empty() {
+                            continue;
+                        }
+                        if at.0 - last_at >= CANONICAL_PPQ / 2 {
+                            if !pts.is_empty() {
+                                let lift = ScoreTick((at.0 - CANONICAL_PPQ / 16).max(last_at + 1));
+                                pts.push(AutoPoint {
+                                    tick: lift,
+                                    value: 0.0,
+                                    interp_to_next: AutoInterp::Step,
+                                });
+                            }
+                            pts.push(AutoPoint {
+                                tick: *at,
+                                value: half_pedal.clamp(0.0, 1.0),
+                                interp_to_next: AutoInterp::Step,
+                            });
+                            last_at = at.0;
+                        }
+                        last_end = last_end.max(ScoreTick(at.0 + dur.0));
+                    }
+                    if !pts.is_empty() {
+                        pts.push(AutoPoint {
+                            tick: last_end,
+                            value: 0.0,
+                            interp_to_next: AutoInterp::Step,
+                        });
+                        cc_map.insert(*cc, pts);
+                    }
+                }
+            }
+        }
+        for (cc, mut pts) in cc_map {
+            pts.sort_by_key(|p| p.tick.0);
+            if pts.is_empty() {
+                continue;
+            }
+            let label = match cc {
+                1 => "CC1 mod".into(),
+                7 => "CC7 vol".into(),
+                11 => "CC11 expr".into(),
+                64 => "CC64 sustain".into(),
+                67 => "CC67 soft".into(),
+                n => format!("CC{n}"),
+            };
+            lanes.push(AutomationLane {
+                owner: owner.clone(),
+                kind: AutoLaneKind::ControlChange { cc },
+                label,
+                scale: ParamScale::Linear { min: 0.0, max: 1.0 },
+                bipolar: false,
+                default_value: 0.0,
+                min_val: 0.0,
+                max_val: 1.0,
+                points: pts,
+            });
+        }
+
+        // 2b. Pitch Bend sub-lane (when part has explicit ScoreGesture::PitchBend or tone bends)
+        let mut bend_pts: Vec<AutoPoint> = Vec::new();
+        for g in &perf.gestures {
+            if let ScoreGesture::PitchBend { at, semitones } = g {
+                bend_pts.push(AutoPoint {
+                    tick: *at,
+                    value: *semitones,
+                    interp_to_next: AutoInterp::Linear,
+                });
+            }
+        }
+        if let Some(part) = part {
+            for ev in &part.events {
+                let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+                for tone in tones {
+                    if let Some(meta) = perf.tone_meta.get(&tone.id) {
+                        if let Some(st) = meta.bend_semitones
+                            && st.abs() > 0.02
+                        {
+                            bend_pts.push(AutoPoint {
+                                tick: *at,
+                                value: st,
+                                interp_to_next: AutoInterp::Step,
+                            });
+                            bend_pts.push(AutoPoint {
+                                tick: ScoreTick(at.0 + dur.0),
+                                value: 0.0,
+                                interp_to_next: AutoInterp::Step,
+                            });
+                        }
+                        if let Some(pe) = meta
+                            .express
+                            .get("pitch")
+                            .or_else(|| meta.express.get("tuning"))
+                        {
+                            append_express_curve_points(&mut bend_pts, *at, *dur, pe);
+                        }
+                    }
+                }
+            }
+        }
+        if !bend_pts.is_empty() {
+            bend_pts.sort_by_key(|p| p.tick.0);
+            let max_abs = bend_pts
+                .iter()
+                .map(|p| p.value.abs())
+                .fold(2.0_f32, f32::max)
+                .ceil();
+            lanes.push(AutomationLane {
+                owner: owner.clone(),
+                kind: AutoLaneKind::PitchBend,
+                label: "pitch bend".into(),
+                scale: ParamScale::Linear {
+                    min: -max_abs,
+                    max: max_abs,
+                },
+                bipolar: true,
+                default_value: 0.0,
+                min_val: -max_abs,
+                max_val: max_abs,
+                points: bend_pts,
+            });
+        }
+
+        // 2c. Per-note MPE Expression sub-lanes (`expression`, `volume`, `level`, `brightness`, etc.)
+        if let Some(part) = part {
+            let mut expr_map: BTreeMap<String, Vec<AutoPoint>> = BTreeMap::new();
+            for ev in &part.events {
+                let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+                for tone in tones {
+                    if let Some(meta) = perf.tone_meta.get(&tone.id) {
+                        for (ename, curve) in &meta.express {
+                            if matches!(
+                                ename.as_str(),
+                                "pitch" | "tuning" | "nudge_ms" | "timing_ms" | "offset_ms"
+                            ) {
+                                continue;
+                            }
+                            let pts = expr_map.entry(ename.clone()).or_default();
+                            append_express_curve_points(pts, *at, *dur, curve);
+                        }
+                    }
+                }
+            }
+            for (ename, mut pts) in expr_map {
+                pts.sort_by_key(|p| p.tick.0);
+                if pts.is_empty() {
+                    continue;
+                }
+                let bipolar = ename == "pan";
+                let (min_val, max_val) = if bipolar { (-1.0, 1.0) } else { (0.0, 1.0) };
+                lanes.push(AutomationLane {
+                    owner: owner.clone(),
+                    kind: AutoLaneKind::Expression {
+                        lane_name: ename.clone(),
+                    },
+                    label: ename,
+                    scale: ParamScale::Linear {
+                        min: min_val,
+                        max: max_val,
+                    },
+                    bipolar,
+                    default_value: if bipolar { 0.0 } else { 0.5 },
+                    min_val,
+                    max_val,
+                    points: pts,
+                });
+            }
+        }
+    }
+
+    lanes
+}
+
+/// Format a clean, stutter-free automation lane label from a stripped `node_path` suffix and
+/// parameter ID (e.g. `out.gain_db` + `gain_db` -> `gain`, `morph.cutoff_hz` + `cutoff_hz` ->
+/// `morph · cutoff`, `morph.morph` + `morph` -> `morph`).
+fn format_automation_param_label(suffix: &str, param_id: &str) -> String {
+    if suffix == "mute" {
+        return "mute".to_owned();
+    }
+    if suffix.starts_with("send.") {
+        return suffix.trim_end_matches(".gain_db").to_owned();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in suffix.split('.').filter(|s| !s.is_empty()) {
+        if parts.last().copied() != Some(seg) {
+            parts.push(seg);
+        }
+    }
+    if !param_id.is_empty() && parts.last().copied() != Some(param_id) {
+        parts.push(param_id);
+    }
+    // Collapse redundant leading `out` or `gain` wrapper before `gain_db`
+    if parts.len() == 2
+        && (parts[0] == "out" || parts[0] == "gain")
+        && (parts[1] == "gain_db" || parts[1] == "gain")
+    {
+        return "gain".to_owned();
+    }
+    if parts.len() == 1 && parts[0] == "gain_db" {
+        return "gain".to_owned();
+    }
+    let cleaned: Vec<&str> = parts
+        .into_iter()
+        .filter(|&p| p != "out")
+        .map(|p| match p {
+            "gain_db" => "gain",
+            "cutoff_hz" => "cutoff",
+            other => other,
+        })
+        .collect();
+    // Final consecutive dedup after normalizing `gain_db` -> `gain`
+    let mut final_parts: Vec<&str> = Vec::new();
+    for p in cleaned {
+        if final_parts.last().copied() != Some(p) {
+            final_parts.push(p);
+        }
+    }
+    if final_parts.is_empty() {
+        param_id.to_owned()
+    } else {
+        final_parts.join(" · ")
+    }
+}
+
+fn append_express_curve_points(
+    out: &mut Vec<AutoPoint>,
+    at: ScoreTick,
+    dur: ScoreTick,
+    curve: &ExpressCurve,
+) {
+    match curve {
+        ExpressCurve::Scalar(v) => {
+            out.push(AutoPoint {
+                tick: at,
+                value: *v,
+                interp_to_next: AutoInterp::Step,
+            });
+            out.push(AutoPoint {
+                tick: ScoreTick(at.0 + dur.0),
+                value: *v,
+                interp_to_next: AutoInterp::Step,
+            });
+        }
+        ExpressCurve::Piecewise(pts) => {
+            for (i, &(t_norm, v)) in pts.iter().enumerate() {
+                let tick = ScoreTick(at.0 + (t_norm.clamp(0.0, 1.0) as f64 * dur.0 as f64).round() as i64);
+                let interp = if i + 1 < pts.len() {
+                    AutoInterp::Linear
+                } else {
+                    AutoInterp::Step
+                };
+                out.push(AutoPoint {
+                    tick,
+                    value: v,
+                    interp_to_next: interp,
+                });
+            }
+        }
+    }
 }
 
 /// Compute a per-track (or per-group) auto-fitted pitch range `[lo, hi]` padded by `±2`

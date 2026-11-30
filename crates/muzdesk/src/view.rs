@@ -812,6 +812,7 @@ fn shortcuts_overlay() -> El {
         ("Space", "Play / Pause"),
         ("L", "Toggle loop on selection or section"),
         ("F", "Toggle Follow playhead during playback"),
+        ("A", "Toggle automation & expression curves"),
         ("1", "Return to calm Listen view"),
         ("2 / 3 / 4", "Open Mix / Signal flow / Sketch"),
         ("K", "Toggle playable Keys strip"),

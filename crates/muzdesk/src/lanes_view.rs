@@ -4,13 +4,13 @@
 //! `Live` playhead & stereo meters.
 
 use crate::state::{
-    DeskLayout, DeskState, Dock, DrumBand, FreezeStatus, TimelineGeometry,
-    compute_fitted_pitch_range,
+    AutoInterp, AutoOwner, AutomationLane, DeskLayout, DeskState, Dock, DrumBand, FreezeStatus,
+    NoteContourPt, TimelineGeometry, compute_fitted_pitch_range,
 };
 use crate::theme;
 use crate::widgets::{
-    body_bold, compact_button, control_text, heading_text, link, meta_bold, meta_text,
-    ms_toggle, tag,
+    body_bold, compact_button, compact_toggle, control_text, dot, heading_text, link, meta_bold,
+    meta_mono, meta_text, ms_toggle, tag,
 };
 use muz_types::{CANONICAL_PPQ, ScoreTick, TickSpan};
 use rune::{
@@ -20,6 +20,9 @@ use rune::{
 
 /// Slim height for an expanded multi-track bus folder divider bar.
 pub const EXPANDED_FOLDER_H: f32 = 28.0;
+
+/// Compact height for an automation / performance curve sub-lane.
+pub const AUTO_SUBLANE_H: f32 = 34.0;
 
 /// Minimum average visible chord width (px) before switching Harmony row to live Chord Grid.
 pub const CHORD_GRID_MIN_AVG_PX: f32 = 34.0;
@@ -65,8 +68,12 @@ fn handle_timeline_wheel(st: &mut DeskState, e: WheelEvent, origin_x: f32, timel
         };
         st.zoom_arrangement_at_x(factor, e.x, origin_x);
         true
-    } else if e.mods.shift || e.dx.abs() > 0.5 {
-        let delta = if e.dx.abs() > 0.5 { -e.dx } else { -e.dy };
+    } else if e.mods.shift || (e.dx.abs() > 1.0 && e.dx.abs() > e.dy.abs() * 1.4) {
+        let delta = if e.dx.abs() > 1.0 && !e.mods.shift {
+            -e.dx
+        } else {
+            -e.dy
+        };
         if delta.abs() > 0.05 {
             st.pan_arrangement(delta, timeline_w);
         }
@@ -328,6 +335,23 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     st.collapsed_buses.clone(),
                 );
             }),
+        );
+    }
+
+    if !s.automation_lanes.is_empty() {
+        header_right = header_right.child(
+            compact_toggle(
+                "arr-toggle-auto",
+                "Auto",
+                s.show_all_automation,
+                format!(
+                    "Show all {} automation & performance curve(s) (A)",
+                    s.automation_lanes.len()
+                ),
+            )
+            .px(7.0)
+            .help_keys(["A"])
+            .on_press(|st: &mut DeskState| st.toggle_all_automation()),
         );
     }
 
@@ -824,7 +848,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
     // ---- 4. Bus-Grouped Scrollable Track Lanes ----
     let lanes_area_h =
         (h - header_h - sec_h - harmony_h - hscroll_h - hint_h - inner_pad * 2.0 - v_gaps).max(80.0);
-    let lane_meter_w = l.lane_meter_w;
+    let lane_meter_w = (l.lane_meter_w - 8.0).max(20.0);
     let group_h = if listen_mode {
         s.lane_group_height()
     } else {
@@ -921,6 +945,19 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 el().size(lane_meter_w, 10.0)
             };
 
+            let bus_auto_lanes = s.automation_lanes_for_group(group, collapsed);
+            let bus_auto_owner = AutoOwner::Bus(group.bus_id.clone());
+            let bus_auto_open = !bus_auto_lanes.is_empty()
+                && s.is_owner_automation_open(&bus_auto_owner);
+            let bus_auto_pill = (!bus_auto_lanes.is_empty()).then(|| {
+                auto_badge_pill(
+                    format!("auto-pill-bus-{}", group.bus_id),
+                    bus_auto_lanes.len(),
+                    bus_auto_open,
+                    bus_auto_owner.clone(),
+                )
+            });
+
             let mut grp_header = el()
                 .key(format!("bus-grp-hdr-{}", group.bus_id))
                 .size(lane_hdr_w, row_h)
@@ -939,6 +976,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                         .items_center()
                         .justify_between()
                         .child(expand_select_btn)
+                        .children(bus_auto_pill)
                         .child(
                             row()
                                 .items_center()
@@ -1015,6 +1053,26 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .child(grp_header)
                     .child(grp_body),
             );
+
+            if bus_auto_open {
+                for (ai, lane) in bus_auto_lanes.iter().enumerate() {
+                    let owner_prefix = match &lane.owner {
+                        AutoOwner::Track(tid) if collapsed => Some(tid.as_str()),
+                        _ => None,
+                    };
+                    lanes_col = lanes_col.child(automation_sublane_row(
+                        s,
+                        format!("auto-bus-{}-{ai}", group.bus_id),
+                        lane,
+                        owner_prefix,
+                        content_w,
+                        lane_hdr_w,
+                        geom,
+                        group_color,
+                        10.0,
+                    ));
+                }
+            }
         }
 
         if !collapsed {
@@ -1048,7 +1106,24 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     )
                 };
 
-                // Siblings: [name select button] [meter] [M] [S] — zero nested pressables!
+                // Include single-track bus automation on the track row itself so no bus curves are hidden!
+                let mut tr_auto_lanes = s.automation_lanes_for_track(&tr.track_id);
+                if !is_folder && tr.output_bus != "master" {
+                    tr_auto_lanes.extend(s.automation_lanes_for_bus(&tr.output_bus));
+                }
+                let tr_auto_owner = AutoOwner::Track(tr.track_id.clone());
+                let tr_auto_open = !tr_auto_lanes.is_empty()
+                    && s.is_owner_automation_open(&tr_auto_owner);
+                let tr_auto_pill = (!tr_auto_lanes.is_empty()).then(|| {
+                    auto_badge_pill(
+                        format!("auto-pill-trk-{ti}"),
+                        tr_auto_lanes.len(),
+                        tr_auto_open,
+                        tr_auto_owner.clone(),
+                    )
+                });
+
+                // Siblings: [name select button] [~N auto pill] [meter] [M] [S] — zero nested pressables!
                 let name_btn = row()
                     .key(format!("lane-sel-{ti}"))
                     .grow(1.0)
@@ -1121,6 +1196,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                             .items_center()
                             .justify_between()
                             .child(name_btn)
+                            .children(tr_auto_pill)
                             .child(
                                 row()
                                     .items_center()
@@ -1166,11 +1242,55 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                         .child(lane_header)
                         .child(lane_body),
                 );
+
+                if tr_auto_open {
+                    for (ai, lane) in tr_auto_lanes.iter().enumerate() {
+                        lanes_col = lanes_col.child(automation_sublane_row(
+                            s,
+                            format!("auto-trk-{ti}-{ai}"),
+                            lane,
+                            None,
+                            content_w,
+                            lane_hdr_w,
+                            geom,
+                            track_col,
+                            indent + 10.0,
+                        ));
+                    }
+                }
             }
         }
     }
 
-    let lanes_viewport = el()
+    // Also surface any standalone aux/master bus automation curves when global `Auto` is ON
+    if s.show_all_automation {
+        let shown_buses: std::collections::BTreeSet<&str> = groups
+            .iter()
+            .filter(|g| g.bus_id != "master")
+            .map(|g| g.bus_id.as_str())
+            .collect();
+        for (bi, bus) in s.topology.buses.iter().enumerate() {
+            if shown_buses.contains(bus.bus_id.as_str()) {
+                continue;
+            }
+            let bus_lanes = s.automation_lanes_for_bus(&bus.bus_id);
+            for (ai, lane) in bus_lanes.iter().enumerate() {
+                lanes_col = lanes_col.child(automation_sublane_row(
+                    s,
+                    format!("auto-aux-{bi}-{ai}"),
+                    lane,
+                    Some(bus.bus_id.as_str()),
+                    content_w,
+                    lane_hdr_w,
+                    geom,
+                    theme::accent(),
+                    8.0,
+                ));
+            }
+        }
+    }
+
+    let lanes_viewport = col()
         .key("arr-lanes-scroll")
         .size(content_w, lanes_area_h)
         .scroll(ScrollSpec {
@@ -1451,7 +1571,7 @@ fn lane_timeline_body(
         // (`note_h = (lane_h * 0.10).clamp(2.2, 4.5)`) and pixel-bucket coalescing above 500 notes
         // so 100% of bars across all child tracks ALWAYS render truthfully!
         let shape = build_melodic_lane_shape(
-            &s.timeline_clips,
+            s,
             track_indices,
             geom,
             lane_h,
@@ -2018,8 +2138,63 @@ pub fn collect_melodic_lane_bars(
     out
 }
 
+fn brighten_color(c: Color, brightness: f32) -> Color {
+    let factor = (0.65 + 0.70 * brightness.clamp(0.0, 1.0)).clamp(0.45, 1.45);
+    Color {
+        r: (c.r * factor).clamp(0.0, 1.0),
+        g: (c.g * factor).clamp(0.0, 1.0),
+        b: (c.b * factor).clamp(0.0, 1.0),
+        a: c.a,
+    }
+}
+
+/// Append a GPU-vector chain of trapezoids representing a performed bent/wobbled/swelling note.
+#[allow(clippy::too_many_arguments)]
+pub fn push_contoured_note_ribbon(
+    mut shape: Shape,
+    contour: &[NoteContourPt],
+    x0: f32,
+    x1: f32,
+    base_center_y: f32,
+    base_h: f32,
+    px_per_st: f32,
+    min_y: f32,
+    max_y: f32,
+    base_col: Color,
+    alpha: f32,
+) -> Shape {
+    if contour.len() < 2 {
+        return shape;
+    }
+    let span_x = (x1 - x0).max(2.0);
+    for pair in contour.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let xa = x0 + a.t * span_x;
+        let xb = x0 + b.t * span_x;
+        if xb <= xa + 0.05 {
+            continue;
+        }
+        let ya = (base_center_y - a.pitch_offset_st * px_per_st).clamp(min_y, max_y);
+        let yb = (base_center_y - b.pitch_offset_st * px_per_st).clamp(min_y, max_y);
+        let ha = (base_h * a.thickness.clamp(0.32, 1.65) * 0.5).max(0.8);
+        let hb = (base_h * b.thickness.clamp(0.32, 1.65) * 0.5).max(0.8);
+        let top_a = (ya - ha).clamp(min_y, max_y);
+        let bot_a = (ya + ha).clamp(min_y, max_y);
+        let top_b = (yb - hb).clamp(min_y, max_y);
+        let bot_b = (yb + hb).clamp(min_y, max_y);
+        let mid_bright = (a.brightness + b.brightness) * 0.5;
+        let seg_col = brighten_color(base_col, mid_bright).alpha(alpha);
+        shape = shape.fill(
+            vec![[xa, top_a], [xb, top_b], [xb, bot_b], [xa, bot_a]],
+            seg_col,
+        );
+    }
+    shape
+}
+
 fn build_melodic_lane_shape(
-    clips: &[crate::state::TimelineClip],
+    s: &DeskState,
     track_indices: &[usize],
     geom: TimelineGeometry,
     lane_h: f32,
@@ -2027,21 +2202,343 @@ fn build_melodic_lane_shape(
     dim_color: Color,
     muted: bool,
 ) -> Shape {
-    let bars = collect_melodic_lane_bars(clips, track_indices, geom, lane_h);
+    let clips = &s.timeline_clips;
     let base = if muted { dim_color } else { color };
     let mut shape = Shape::new();
-    for bar in bars {
-        let alpha = (0.45 + 0.52 * bar.velocity) * if muted { 0.55 } else { 1.0 };
-        let col = base.alpha(alpha);
-        shape = shape.fill(
-            vec![
-                [bar.x0, bar.y],
-                [bar.x1, bar.y],
-                [bar.x1, bar.y + bar.h],
-                [bar.x0, bar.y + bar.h],
-            ],
-            col,
+
+    // Check if any visible clip on these tracks carries a performed bent/wobbled/swelling contour
+    let timeline_w = geom.width.max(1.0);
+    let note_h = (lane_h * 0.11).clamp(2.4, 5.2);
+    let pad_y = 4.0_f32;
+    let usable_h = (lane_h - note_h - pad_y * 2.0).max(2.0);
+    let has_any_contour = clips.iter().any(|c| {
+        c.contour_idx.is_some() && track_indices.contains(&c.track_index)
+    });
+
+    if !has_any_contour {
+        let bars = collect_melodic_lane_bars(clips, track_indices, geom, lane_h);
+        for bar in bars {
+            let alpha = (0.45 + 0.52 * bar.velocity) * if muted { 0.55 } else { 1.0 };
+            let col = base.alpha(alpha);
+            shape = shape.fill(
+                vec![
+                    [bar.x0, bar.y],
+                    [bar.x1, bar.y],
+                    [bar.x1, bar.y + bar.h],
+                    [bar.x0, bar.y + bar.h],
+                ],
+                col,
+            );
+        }
+        return shape;
+    }
+
+    // Compute group pitch range when rendering a collapsed multi-track group
+    let group_pitch_range = if track_indices.len() > 1 {
+        let mut min_m = f32::INFINITY;
+        let mut max_m = f32::NEG_INFINITY;
+        for clip in clips {
+            if track_indices.contains(&clip.track_index) && clip.drum_band.is_none() {
+                min_m = min_m.min(clip.midi);
+                max_m = max_m.max(clip.midi);
+            }
+        }
+        (min_m <= max_m).then(|| compute_fitted_pitch_range(min_m, max_m))
+    } else {
+        None
+    };
+
+    for clip in clips {
+        if !track_indices.contains(&clip.track_index) {
+            continue;
+        }
+        let cx0 = geom.tick_to_x(clip.start);
+        let cx1 = geom.tick_to_x(ScoreTick(clip.start.0 + clip.dur.0));
+        if cx1 < 0.0 || cx0 > timeline_w {
+            continue;
+        }
+        let alpha = (0.48 + 0.50 * clip.velocity) * if muted { 0.55 } else { 1.0 };
+        let (p_norm, range_st) = if let Some((lo, hi)) = group_pitch_range {
+            (((clip.midi - lo) / (hi - lo).max(1.0)).clamp(0.04, 0.96), (hi - lo).max(12.0))
+        } else {
+            let (lo, hi) = s
+                .track_pitch_ranges
+                .get(clip.track_index)
+                .copied()
+                .unwrap_or((48.0, 72.0));
+            (clip.pitch_norm, (hi - lo).max(12.0))
+        };
+        let center_y = pad_y + (1.0 - p_norm) * usable_h + note_h * 0.5;
+        let px_per_st = (usable_h / range_st).max(3.6);
+
+        if let Some(ci) = clip.contour_idx
+            && let Some(contour) = s.clip_contours.get(ci as usize)
+        {
+            shape = push_contoured_note_ribbon(
+                shape,
+                contour,
+                cx0,
+                cx1.max(cx0 + 2.0),
+                center_y,
+                note_h,
+                px_per_st,
+                2.0,
+                (lane_h - 2.0).max(4.0),
+                base,
+                alpha,
+            );
+        } else {
+            let x0 = cx0.max(0.0);
+            let x1 = cx1.max(cx0 + 2.0).min(timeline_w);
+            let y = center_y - note_h * 0.5;
+            shape = shape.fill(
+                vec![[x0, y], [x1, y], [x1, y + note_h], [x0, y + note_h]],
+                base.alpha(alpha),
+            );
+        }
+    }
+    shape
+}
+
+/// Compact `~N` automation badge pill sitting beside track/bus names.
+fn auto_badge_pill(key: String, count: usize, open: bool, owner: AutoOwner) -> El {
+    el().key(key)
+        .h(18.0)
+        .px(4.0)
+        .center()
+        .radius(4.0)
+        .fill(if open {
+            theme::accent()
+        } else {
+            theme::accent_fill().alpha(0.55)
+        })
+        .border(1.0, if open { theme::accent() } else { theme::line_strong() })
+        .hover(theme::hover())
+        .press(theme::press())
+        .hover_alone()
+        .cursor(Cursor::Default)
+        .help(format!(
+            "{count} automation curve(s) — click to toggle (A for all)"
+        ))
+        .on_press(move |st: &mut DeskState| st.toggle_owner_automation(owner.clone()))
+        .child(meta_mono(
+            format!("~{count}"),
+            if open { theme::well() } else { theme::text() },
+        ))
+}
+
+/// Render a `34px` automation / performance curve sub-lane aligned pixel-for-pixel with `TimelineGeometry`.
+#[allow(clippy::too_many_arguments)]
+fn automation_sublane_row(
+    s: &DeskState,
+    key: String,
+    lane: &AutomationLane,
+    owner_prefix: Option<&str>,
+    content_w: f32,
+    lane_hdr_w: f32,
+    geom: TimelineGeometry,
+    color: Color,
+    indent: f32,
+) -> El {
+    let timeline_w = geom.width;
+    let h = AUTO_SUBLANE_H;
+    let live_val = lane.evaluate(s.playhead_tick());
+    let live_fmt = lane.format_value(live_val);
+    let display_label = match owner_prefix {
+        Some(prefix) => format!("{prefix} · {}", lane.label),
+        None => lane.label.clone(),
+    };
+
+    let sub_hdr = row()
+        .size(lane_hdr_w, h)
+        .pl(8.0 + indent)
+        .pr(8.0)
+        .gap(6.0)
+        .items_center()
+        .justify_between()
+        .fill(theme::well())
+        .border(1.0, theme::line())
+        .radius(4.0)
+        .help(format!("{display_label} · current value {live_fmt}"))
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .child(dot(5.0, color))
+                .child(
+                    meta_text(&display_label, theme::dim())
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(&display_label),
+                ),
+        )
+        .child(meta_mono(live_fmt, theme::text()));
+
+    let curve_shape = build_automation_curve_shape(lane, geom, h, color);
+    let mut sub_body = el()
+        .size(timeline_w, h)
+        .fill(theme::well())
+        .border(1.0, theme::line())
+        .radius(4.0)
+        .clip_rounded(4.0);
+
+    // Section vertical rules aligned with parent lanes
+    for sec in &s.topology.spine.sections {
+        let x = geom.tick_to_x(sec.span.start);
+        if x >= 0.0 && x <= timeline_w {
+            sub_body = sub_body.child(
+                el().size(1.0, h)
+                    .fill(theme::line())
+                    .absolute(x, 0.0),
+            );
+        }
+    }
+
+    sub_body = sub_body
+        .child(canvas(curve_shape).size(timeline_w, h).absolute(0.0, 0.0))
+        .child(
+            el().size(2.0, h)
+                .fill(theme::playhead())
+                .absolute(0.0, 0.0)
+                .live_offset(&s.live.arr_playhead),
         );
+
+    row()
+        .key(key)
+        .size(content_w, h)
+        .child(sub_hdr)
+        .child(sub_body)
+}
+
+/// Build a GPU-vector `Shape` rendering a piecewise automation curve (Step, Linear, or Hermite Smooth)
+/// with translucent area fill, crisp colored stroke, optional bipolar midline, and breakpoint dots.
+pub fn build_automation_curve_shape(
+    lane: &AutomationLane,
+    geom: TimelineGeometry,
+    lane_h: f32,
+    color: Color,
+) -> Shape {
+    let timeline_w = geom.width.max(1.0);
+    let pad_y = 4.0_f32;
+    let usable_h = (lane_h - pad_y * 2.0).max(4.0);
+    let val_to_y = |v: f32| -> f32 { pad_y + (1.0 - lane.norm_value(v)) * usable_h };
+    let anchor_y = if lane.bipolar {
+        pad_y + usable_h * 0.5
+    } else {
+        pad_y + usable_h
+    };
+
+    let mut shape = Shape::new();
+    if lane.bipolar {
+        shape = shape.line(
+            [0.0, anchor_y],
+            [timeline_w, anchor_y],
+            1.0,
+            LineCap::Butt,
+            theme::wash(0.14),
+        );
+    }
+    if lane.points.is_empty() {
+        return shape;
+    }
+
+    let fill_col = color.alpha(0.16);
+    let stroke_col = color.alpha(0.95);
+    let dot_col = theme::text().alpha(0.90);
+
+    // Sample piecewise polyline across the visible `[0, timeline_w]` viewport
+    let mut poly: Vec<[f32; 2]> = Vec::new();
+    let first = lane.points[0];
+    let first_x = geom.tick_to_x(first.tick);
+    let first_y = val_to_y(first.value);
+    if first_x > 0.0 {
+        poly.push([0.0, first_y]);
+    }
+    poly.push([first_x, first_y]);
+
+    for pair in lane.points.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        let x0 = geom.tick_to_x(p0.tick);
+        let x1 = geom.tick_to_x(p1.tick);
+        let y0 = val_to_y(p0.value);
+        let y1 = val_to_y(p1.value);
+        if x1 < -20.0 && x0 < -20.0 {
+            poly.clear();
+            poly.push([x1, y1]);
+            continue;
+        }
+        if x0 > timeline_w + 20.0 {
+            break;
+        }
+        match p0.interp_to_next {
+            AutoInterp::Step => {
+                poly.push([x1, y0]);
+                poly.push([x1, y1]);
+            }
+            AutoInterp::Linear => {
+                poly.push([x1, y1]);
+            }
+            AutoInterp::Smooth => {
+                let steps = (((x1 - x0).abs() / 6.0).ceil() as usize).clamp(6, 28);
+                for s_idx in 1..=steps {
+                    let u = s_idx as f32 / steps as f32;
+                    let s = u * u * (3.0 - 2.0 * u);
+                    let v = p0.value + (p1.value - p0.value) * s;
+                    let x = x0 + (x1 - x0) * u;
+                    poly.push([x, val_to_y(v)]);
+                }
+            }
+        }
+    }
+
+    let last = *lane.points.last().unwrap();
+    let last_x = geom.tick_to_x(last.tick);
+    let last_y = val_to_y(last.value);
+    if last_x < timeline_w {
+        poly.push([timeline_w, last_y]);
+    }
+
+    // Draw translucent fill quads and crisp curve stroke
+    for seg in poly.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        if b[0] < -2.0 && a[0] < -2.0 {
+            continue;
+        }
+        if a[0] > timeline_w + 2.0 && b[0] > timeline_w + 2.0 {
+            break;
+        }
+        let xa = a[0].clamp(0.0, timeline_w);
+        let xb = b[0].clamp(0.0, timeline_w);
+        if (xb - xa).abs() > 0.25 {
+            shape = shape.fill(
+                vec![[xa, a[1]], [xb, b[1]], [xb, anchor_y], [xa, anchor_y]],
+                fill_col,
+            );
+        }
+        shape = shape.line([xa, a[1]], [xb, b[1]], 1.8, LineCap::Round, stroke_col);
+    }
+
+    // Crisp waypoint dots when visible waypoint count isn't overly dense
+    let visible_pts: Vec<[f32; 2]> = lane
+        .points
+        .iter()
+        .filter_map(|pt| {
+            let x = geom.tick_to_x(pt.tick);
+            (x >= 0.0 && x <= timeline_w).then_some([x, val_to_y(pt.value)])
+        })
+        .collect();
+    if visible_pts.len() <= 60 {
+        for [px, py] in visible_pts {
+            let r = 2.2;
+            shape = shape.fill(
+                vec![[px, py - r], [px + r, py], [px, py + r], [px - r, py]],
+                dot_col,
+            );
+        }
     }
     shape
 }

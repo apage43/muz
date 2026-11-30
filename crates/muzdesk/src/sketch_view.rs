@@ -4,6 +4,7 @@
 //! explicit Track & Range selectors, auto-locate sounding bars with inline notice, dirty
 //! draft pinning, and original-note ghosts.
 
+use crate::lanes_view::push_contoured_note_ribbon;
 use crate::state::{DeskState, SketchHighlight};
 use crate::theme;
 use crate::widgets::{
@@ -12,8 +13,8 @@ use crate::widgets::{
 };
 use muz_types::{BoundaryPolicy, CANONICAL_PPQ, ScoreTick};
 use rune::{
-    Align, Cursor, Drag, El, MagnifyEvent, Phase, PointerEvent, ScrollSpec, Side, Tx, WheelEvent,
-    col, el, row,
+    Align, Cursor, Drag, El, MagnifyEvent, Phase, PointerEvent, ScrollSpec, Shape, Side, Tx,
+    WheelEvent, col, el, row,
 };
 
 fn handle_sketch_wheel(
@@ -884,6 +885,69 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             }
         }
 
+        // GPU-vector performed ribbons for notes with pitch bend / vibrato / glide / swells
+        let mut sketch_contour_shape = Shape::new();
+        let mut has_contoured_notes = false;
+        for note in &s.sketch.notes {
+            let midi = s.sketch.resolve_note_midi(note).unwrap_or(60.0);
+            let Some(contour) =
+                s.note_contour_for_sketch_note(s.selected_track, note.atom.at, midi)
+            else {
+                continue;
+            };
+            let target_i = midi.round() as i16;
+            let Some((ri, _)) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, rd)| rd.row_index == target_i)
+                .or_else(|| {
+                    rows.iter()
+                        .enumerate()
+                        .min_by_key(|(_, rd)| (rd.row_index - target_i).abs())
+                })
+            else {
+                continue;
+            };
+            let nx = tick_to_x(note.atom.at);
+            let nx1 = tick_to_x(ScoreTick(note.atom.at.0 + note.atom.dur.0));
+            if nx1 < -4.0 || nx > grid_w + 4.0 {
+                continue;
+            }
+            let ny = ri as f32 * row_h - scroll_y + 2.0;
+            let nh = (row_h - 4.0).max(12.0);
+            if ny + nh < -row_h * 3.0 || ny > roll_h + row_h * 3.0 {
+                continue;
+            }
+            let note_col = if note.selected {
+                theme::playhead()
+            } else {
+                theme::track(s.selected_track)
+            };
+            let alpha = 0.72 + 0.28 * note.atom.velocity;
+            sketch_contour_shape = push_contoured_note_ribbon(
+                sketch_contour_shape,
+                contour,
+                nx,
+                nx1.max(nx + 8.0),
+                ny + nh * 0.5,
+                nh,
+                row_h,
+                1.0,
+                (roll_h - 1.0).max(2.0),
+                note_col,
+                alpha,
+            );
+            has_contoured_notes = true;
+        }
+        if has_contoured_notes {
+            canvas = canvas.child(
+                rune::canvas(sketch_contour_shape)
+                    .key("sketch-contoured-ribbons")
+                    .size(grid_w, roll_h)
+                    .absolute(0.0, 0.0),
+            );
+        }
+
         // Editable sketch notes sitting on their exact chromatic MIDI row
         for note in &s.sketch.notes {
             let midi = s.sketch.resolve_note_midi(note).unwrap_or(60.0);
@@ -911,6 +975,9 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 continue;
             }
             let nw = (nx1 - nx).max(8.0);
+            let is_contoured = s
+                .note_contour_for_sketch_note(s.selected_track, note.atom.at, midi)
+                .is_some();
             let note_col = if note.selected {
                 theme::playhead()
             } else {
@@ -954,10 +1021,22 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .items_center()
                 .justify_between()
                 .radius(3.0)
-                .fill(note_col)
-                .opacity(0.70 + 0.30 * note.atom.velocity)
+                .fill(if is_contoured {
+                    theme::shade(0.0)
+                } else {
+                    note_col
+                })
+                .opacity(if is_contoured {
+                    1.0
+                } else {
+                    0.70 + 0.30 * note.atom.velocity
+                })
                 .border(
-                    1.0,
+                    if is_contoured && !note.selected {
+                        0.0
+                    } else {
+                        1.0
+                    },
                     if note.selected {
                         theme::text()
                     } else {
@@ -1207,7 +1286,8 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             );
         }
         panel = panel.child(
-            el().key("sketch-track-popover")
+            col()
+                .key("sketch-track-popover")
                 .anchored_fit("sketch-track-picker-btn", Side::Bottom, Align::Start, 4.0)
                 .w(248.0)
                 .max_h(260.0)

@@ -118,7 +118,8 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(rail_header)
         .child(tabs_row)
         .child(
-            el().key("collab-scroll")
+            col()
+                .key("collab-scroll")
                 .w(inner_w)
                 .grow(1.0)
                 .min_h(0.0)
@@ -138,7 +139,8 @@ pub fn source_changes_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El 
         .child(changes_section(s, w, compact))
         .child(source_preview_card(s, w));
 
-    el().key("src-changes-scroll")
+    col()
+        .key("src-changes-scroll")
         .size(w, h)
         .scroll(ScrollSpec {
             stick_bottom: false,
