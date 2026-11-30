@@ -1,0 +1,809 @@
+//! Safe in-process form of the plugin: one `muz-kernels` device driven by
+//! note, expression and parameter events.
+//!
+//! `queue_param`, `push_event`, `render_with`, `process` and `reset` never
+//! allocate; construction and state serialisation do.
+
+use crate::{MUZ2_CLAP_FX_ID, MUZ2_CLAP_INSTRUMENT_ID};
+use muz_interchange::{DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError};
+use muz_kernels::{builtin_device_specs, instantiate_kernel};
+use muz_rt::{AudioBlock, AudioKernel, SnapshotError, SnapshotReader, SnapshotWriter};
+use muz_types::{
+    CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec, GestureEvent,
+    GestureKind, NodeId, ParamIdx, ParamScale, ParamSpec, ScoreTick, TransportSlice, VoiceMode,
+};
+use std::fmt;
+
+/// Internal processing quantum, matching the engine's graph executor.
+pub const MUZ2_BLOCK_FRAMES: usize = 256;
+/// Polyphony of the native instrument kernels.
+pub const MUZ2_VOICES: usize = 16;
+const EVENT_CAPACITY: usize = 4096;
+/// Releases may use the headroom so a flooded queue never strands a note.
+const EVENT_SOFT_LIMIT: usize = EVENT_CAPACITY - MUZ2_VOICES;
+const SNAPSHOT_MAGIC: &[u8; 4] = b"MZSB";
+const SNAPSHOT_VERSION: u32 = 1;
+/// Magic, version, rate, tone counter and the two section lengths.
+const SNAPSHOT_FIXED_BYTES: usize = 4 + 4 + 4 + 8 + 4 + 4;
+const SNAPSHOT_VOICE_BYTES: usize = 1 + 4 + 3 * 2 + 8 + 4 + 4 + 8;
+const SNAPSHOT_PARAM_BYTES: usize = 2 + 4;
+
+type Channels = [[f32; MUZ2_BLOCK_FRAMES]; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Muz2PluginKind {
+    Instrument,
+    Fx,
+}
+
+impl Muz2PluginKind {
+    pub const fn plugin_id(self) -> &'static str {
+        match self {
+            Self::Instrument => MUZ2_CLAP_INSTRUMENT_ID,
+            Self::Fx => MUZ2_CLAP_FX_ID,
+        }
+    }
+
+    pub const fn accepts(self, category: DeviceCategory) -> bool {
+        match self {
+            Self::Instrument => matches!(
+                category,
+                DeviceCategory::Instrument | DeviceCategory::VocalSynth
+            ),
+            Self::Fx => matches!(category, DeviceCategory::InsertFx | DeviceCategory::BusFx),
+        }
+    }
+
+    const fn default_type_id(self) -> &'static str {
+        match self {
+            Self::Instrument => "synth.studio",
+            Self::Fx => "fx.gain",
+        }
+    }
+}
+
+/// CLAP note identity; `-1` in any field of a query matches every note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteAddress {
+    pub note_id: i32,
+    pub port: i16,
+    pub channel: i16,
+    pub key: i16,
+}
+
+impl NoteAddress {
+    fn selects(self, note: Self) -> bool {
+        (self.note_id == -1 || self.note_id == note.note_id)
+            && (self.port == -1 || self.port == note.port)
+            && (self.channel == -1 || self.channel == note.channel)
+            && (self.key == -1 || self.key == note.key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Muz2Expression {
+    /// Linear gain relative to the attack velocity; 1 is unchanged.
+    Volume,
+    /// Semitones relative to the note's key.
+    Tuning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Muz2EventKind {
+    NoteOn {
+        note: NoteAddress,
+        velocity: f64,
+    },
+    NoteOff {
+        note: NoteAddress,
+        velocity: f64,
+    },
+    NoteChoke {
+        note: NoteAddress,
+    },
+    NoteExpression {
+        note: NoteAddress,
+        expression: Muz2Expression,
+        value: f64,
+    },
+    ParamValue {
+        param: ParamIdx,
+        value: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Muz2Event {
+    /// Frame offset within the block; events must be in non-decreasing order.
+    pub offset: u32,
+    pub kind: Muz2EventKind,
+}
+
+/// Host timeline position at the start of the next block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostTransport {
+    pub beats: f64,
+    pub bpm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Muz2Error {
+    State(DeviceStateError),
+    WrongPluginKind { type_id: String },
+    InvalidSampleRate,
+    Snapshot(SnapshotError),
+    CorruptSnapshot,
+}
+
+impl fmt::Display for Muz2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Muz2Error {}
+
+impl From<DeviceStateError> for Muz2Error {
+    fn from(e: DeviceStateError) -> Self {
+        Self::State(e)
+    }
+}
+
+impl From<SnapshotError> for Muz2Error {
+    fn from(e: SnapshotError) -> Self {
+        Self::Snapshot(e)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    held: bool,
+    note: NoteAddress,
+    /// Monotonic, so it also orders voices by age.
+    tone: u64,
+    velocity: f32,
+    gain: f32,
+    pitch: f64,
+}
+
+const SILENT_VOICE: Voice = Voice {
+    held: false,
+    note: NoteAddress {
+        note_id: -1,
+        port: -1,
+        channel: -1,
+        key: -1,
+    },
+    tone: 0,
+    velocity: 0.0,
+    gain: 1.0,
+    pitch: 0.0,
+};
+
+impl Voice {
+    fn sounding_velocity(&self) -> f32 {
+        (self.velocity * self.gain).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Param {
+    index: u16,
+    value: f32,
+    /// Differs from what the kernel restores on `reset`.
+    touched: bool,
+}
+
+pub struct Muz2ClapInstance {
+    kind: Muz2PluginKind,
+    /// State as loaded; live parameter values are overlaid by [`Self::state`].
+    document: DeviceState,
+    spec: DeviceSpec,
+    /// Host-visible parameters, ascending by index.
+    params: Vec<Param>,
+    kernel: Box<dyn AudioKernel>,
+    sample_rate: u32,
+    voices: [Voice; MUZ2_VOICES],
+    next_tone: u64,
+    frame: u64,
+    transport: Option<HostTransport>,
+    pending: Vec<GestureEvent>,
+    chunk: Vec<GestureEvent>,
+}
+
+/// Registry schema for native types; otherwise one synthesised from the state so
+/// unhosted devices survive a load/save cycle.
+fn device_spec(kind: Muz2PluginKind, state: &DeviceState) -> DeviceSpec {
+    if let Some(spec) = builtin_device_specs()
+        .into_iter()
+        .find(|s| s.type_id == state.type_id)
+    {
+        return spec;
+    }
+    let (category, audio_in_channels) = match kind {
+        Muz2PluginKind::Instrument => (DeviceCategory::Instrument, 0),
+        Muz2PluginKind::Fx => (DeviceCategory::InsertFx, 2),
+    };
+    DeviceSpec {
+        type_id: state.type_id.clone(),
+        category,
+        audio_in_channels,
+        audio_out_channels: 2,
+        sidechain_in_channels: 0,
+        params: state
+            .params
+            .iter()
+            .map(|(index, name, value)| ParamSpec {
+                index: ParamIdx(*index),
+                id: name.clone(),
+                label: name.clone(),
+                scale: ParamScale::Linear {
+                    min: value.min(0.0),
+                    max: value.max(1.0),
+                },
+                default_value: *value,
+                automatable: true,
+                per_voice: false,
+            })
+            .collect(),
+        supports_exact_checkpoint: false,
+    }
+}
+
+impl Muz2ClapInstance {
+    pub fn new(kind: Muz2PluginKind, sample_rate: u32) -> Result<Self, Muz2Error> {
+        let type_id = kind.default_type_id();
+        let state = DeviceState {
+            magic: DEVICE_STATE_MAGIC,
+            version: DEVICE_STATE_VERSION,
+            type_id: type_id.to_owned(),
+            params: Vec::new(),
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: None,
+        };
+        let mut instance = Self::from_state(kind, state, sample_rate)?;
+        // A fresh device persists its full schema.
+        instance.document.params = instance
+            .spec
+            .params
+            .iter()
+            .map(|p| (p.index.0, p.id.clone(), p.default_value))
+            .collect();
+        Ok(instance)
+    }
+
+    pub fn from_state(
+        kind: Muz2PluginKind,
+        state: DeviceState,
+        sample_rate: u32,
+    ) -> Result<Self, Muz2Error> {
+        if sample_rate == 0 {
+            return Err(Muz2Error::InvalidSampleRate);
+        }
+        state.validate()?;
+        let spec = device_spec(kind, &state);
+        if !kind.accepts(spec.category) {
+            return Err(Muz2Error::WrongPluginKind {
+                type_id: state.type_id,
+            });
+        }
+        let mut instance = DeviceInstanceSpec {
+            node_id: NodeId(1),
+            path: String::new(),
+            spec,
+            param_values: Vec::new(),
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: None,
+            plugin_bundle_id: None,
+        };
+        state.apply_to_instance(&mut instance)?;
+        let mut kernel = instantiate_kernel(&instance, sample_rate);
+        kernel.reset(sample_rate);
+        let mut params: Vec<Param> = instance
+            .spec
+            .params
+            .iter()
+            .map(|p| Param {
+                index: p.index.0,
+                value: state
+                    .params
+                    .iter()
+                    .find(|(index, ..)| *index == p.index.0)
+                    .map_or(p.default_value, |&(_, _, value)| value),
+                touched: false,
+            })
+            .collect();
+        params.sort_by_key(|p| p.index);
+        params.dedup_by_key(|p| p.index);
+        Ok(Self {
+            kind,
+            document: state,
+            spec: instance.spec,
+            params,
+            kernel,
+            sample_rate,
+            voices: [SILENT_VOICE; MUZ2_VOICES],
+            next_tone: 1,
+            frame: 0,
+            transport: None,
+            pending: Vec::with_capacity(EVENT_CAPACITY),
+            chunk: Vec::with_capacity(EVENT_CAPACITY),
+        })
+    }
+
+    pub fn kind(&self) -> Muz2PluginKind {
+        self.kind
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Schema driving the host-visible parameters.
+    pub fn spec(&self) -> &DeviceSpec {
+        &self.spec
+    }
+
+    pub fn param(&self, param: ParamIdx) -> Option<f32> {
+        let slot = self
+            .params
+            .binary_search_by_key(&param.0, |p| p.index)
+            .ok()?;
+        Some(self.params[slot].value)
+    }
+
+    /// Current device state, including parameter changes since loading.
+    pub fn state(&self) -> DeviceState {
+        let mut state = self.document.clone();
+        for param in &self.params {
+            match state.params.iter_mut().find(|p| p.0 == param.index) {
+                Some(entry) => entry.2 = param.value,
+                None if param.touched => {
+                    let name = self
+                        .spec
+                        .params
+                        .iter()
+                        .find(|p| p.index.0 == param.index)
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
+                    state.params.push((param.index, name, param.value));
+                }
+                None => {}
+            }
+        }
+        state.params.sort_by_key(|p| p.0);
+        state
+    }
+
+    /// Replaces the device. `self` is unchanged on error.
+    pub fn load_device_state(&mut self, state: DeviceState) -> Result<(), Muz2Error> {
+        *self = Self::from_state(self.kind, state, self.sample_rate)?;
+        Ok(())
+    }
+
+    /// Serialised `DeviceState` chunk.
+    pub fn save_state(&self) -> Result<Vec<u8>, Muz2Error> {
+        Ok(self.state().to_chunk()?)
+    }
+
+    /// `DeviceState` chunk followed by a DSP snapshot for exact continuation.
+    pub fn save_state_with_snapshot(&self) -> Result<Vec<u8>, Muz2Error> {
+        let mut out = self.save_state()?;
+        let mut kernel = vec![0; self.kernel.snapshot_byte_len()];
+        let used = self.kernel.write_snapshot(self.sample_rate, &mut kernel)?;
+        kernel.truncate(used);
+
+        // Header, voice table, unprocessed parameter changes, kernel arena.
+        let mut section = vec![
+            0;
+            SNAPSHOT_FIXED_BYTES
+                + MUZ2_VOICES * SNAPSHOT_VOICE_BYTES
+                + self.pending.len() * SNAPSHOT_PARAM_BYTES
+                + used
+        ];
+        let mut w = SnapshotWriter::new(&mut section);
+        w.write_bytes(SNAPSHOT_MAGIC)?;
+        w.write_u32(SNAPSHOT_VERSION)?;
+        w.write_u32(self.sample_rate)?;
+        w.write_u64(self.next_tone)?;
+        for v in &self.voices {
+            w.write_bytes(&[u8::from(v.held)])?;
+            w.write_u32(v.note.note_id as u32)?;
+            for field in [v.note.port, v.note.channel, v.note.key] {
+                w.write_bytes(&field.to_le_bytes())?;
+            }
+            w.write_u64(v.tone)?;
+            w.write_f32(v.velocity)?;
+            w.write_f32(v.gain)?;
+            w.write_f64(v.pitch)?;
+        }
+        let queued = |e: &GestureEvent| match e.kind {
+            GestureKind::ParamSet { param, value } => Some((param, value)),
+            _ => None,
+        };
+        w.write_u32(self.pending.iter().filter_map(queued).count() as u32)?;
+        for (param, value) in self.pending.iter().filter_map(queued) {
+            w.write_bytes(&param.0.to_le_bytes())?;
+            w.write_f32(value)?;
+        }
+        w.write_u32(used as u32)?;
+        w.write_bytes(&kernel)?;
+        let length = w.position();
+        section.truncate(length);
+        out.extend_from_slice(&section);
+        Ok(out)
+    }
+
+    /// Splits a saved stream into its state and optional snapshot section.
+    pub fn split_state(bytes: &[u8]) -> Result<(DeviceState, Option<&[u8]>), Muz2Error> {
+        let (state, used) = DeviceState::from_chunk_prefix(bytes)?;
+        let rest = &bytes[used..];
+        if !rest.is_empty() && !rest.starts_with(SNAPSHOT_MAGIC) {
+            return Err(Muz2Error::CorruptSnapshot);
+        }
+        Ok((state, (!rest.is_empty()).then_some(rest)))
+    }
+
+    /// Loads either saved form. `self` is unchanged on error.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), Muz2Error> {
+        let (state, snapshot) = Self::split_state(bytes)?;
+        let mut next = Self::from_state(self.kind, state, self.sample_rate)?;
+        if let Some(section) = snapshot {
+            next.restore_snapshot(section)?;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Restores a snapshot section onto a device built from the matching state.
+    /// `self` is unchanged on error.
+    pub fn restore_snapshot(&mut self, section: &[u8]) -> Result<(), Muz2Error> {
+        let mut r = SnapshotReader::new(section);
+        if r.read_bytes(4)? != SNAPSHOT_MAGIC || r.read_u32()? != SNAPSHOT_VERSION {
+            return Err(Muz2Error::CorruptSnapshot);
+        }
+        let found = r.read_u32()?;
+        if found != self.sample_rate {
+            return Err(SnapshotError::SampleRateMismatch {
+                expected: self.sample_rate,
+                found,
+            }
+            .into());
+        }
+        let next_tone = r.read_u64()?;
+        let mut voices = [SILENT_VOICE; MUZ2_VOICES];
+        let read_i16 = |r: &mut SnapshotReader<'_>| -> Result<i16, Muz2Error> {
+            let bytes = r.read_bytes(2)?;
+            Ok(i16::from_le_bytes([bytes[0], bytes[1]]))
+        };
+        for v in &mut voices {
+            v.held = r.read_bytes(1)?[0] != 0;
+            v.note.note_id = r.read_u32()? as i32;
+            v.note.port = read_i16(&mut r)?;
+            v.note.channel = read_i16(&mut r)?;
+            v.note.key = read_i16(&mut r)?;
+            v.tone = r.read_u64()?;
+            v.velocity = r.read_f32()?;
+            v.gain = r.read_f32()?;
+            v.pitch = r.read_f64()?;
+        }
+        let count = r.read_u32()? as usize;
+        if count > EVENT_CAPACITY {
+            return Err(Muz2Error::CorruptSnapshot);
+        }
+        let mut queued = Vec::with_capacity(count);
+        for _ in 0..count {
+            let index = read_i16(&mut r)? as u16;
+            queued.push((ParamIdx(index), r.read_f32()?));
+        }
+        let length = r.read_u32()? as usize;
+        let kernel = r.read_bytes(length)?;
+        if r.read_bytes(1).is_ok() {
+            return Err(Muz2Error::CorruptSnapshot);
+        }
+        self.kernel.read_snapshot(self.sample_rate, kernel)?;
+        self.voices = voices;
+        self.next_tone = next_tone;
+        self.pending.clear();
+        for (param, value) in queued {
+            self.pending.push(GestureEvent {
+                sample_offset: 0,
+                kind: GestureKind::ParamSet { param, value },
+            });
+        }
+        for param in &mut self.params {
+            param.touched = true;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the DSP at a new rate, keeping the current parameter values.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), Muz2Error> {
+        *self = Self::from_state(self.kind, self.state(), sample_rate)?;
+        Ok(())
+    }
+
+    /// Silences all voices and clears DSP history; parameter values persist.
+    pub fn reset(&mut self) {
+        self.kernel.reset(self.sample_rate);
+        self.voices = [SILENT_VOICE; MUZ2_VOICES];
+        self.frame = 0;
+        self.pending.clear();
+        for p in self.params.iter().filter(|p| p.touched) {
+            if self.pending.len() < EVENT_SOFT_LIMIT {
+                self.pending.push(GestureEvent {
+                    sample_offset: 0,
+                    kind: GestureKind::ParamSet {
+                        param: ParamIdx(p.index),
+                        value: p.value,
+                    },
+                });
+            }
+        }
+    }
+
+    pub fn set_transport(&mut self, transport: Option<HostTransport>) {
+        self.transport = transport;
+    }
+
+    fn set_param(&mut self, param: ParamIdx, value: f64) -> Option<f32> {
+        let value = value as f32;
+        if !value.is_finite() {
+            return None;
+        }
+        let slot = self
+            .params
+            .binary_search_by_key(&param.0, |p| p.index)
+            .ok()?;
+        self.params[slot].value = value;
+        self.params[slot].touched = true;
+        Some(value)
+    }
+
+    /// Applies a parameter change outside a block (CLAP `params.flush`).
+    pub fn queue_param(&mut self, param: ParamIdx, value: f64) {
+        let Some(value) = self.set_param(param, value) else {
+            return;
+        };
+        let kind = GestureKind::ParamSet { param, value };
+        let existing = self
+            .pending
+            .iter()
+            .position(|e| matches!(e.kind, GestureKind::ParamSet { param: p, .. } if p == param));
+        match existing {
+            Some(index) => self.pending[index].kind = kind,
+            None if self.pending.len() < EVENT_SOFT_LIMIT => self.pending.push(GestureEvent {
+                sample_offset: 0,
+                kind,
+            }),
+            None => {}
+        }
+    }
+
+    fn emit(&mut self, offset: u32, kind: GestureKind) {
+        if self.pending.len() < EVENT_CAPACITY {
+            self.pending.push(GestureEvent {
+                sample_offset: offset,
+                kind,
+            });
+        }
+    }
+
+    /// Translates one event of the upcoming `frames`-long block into gestures.
+    pub fn push_event(&mut self, event: Muz2Event, frames: u32) {
+        let floor = self.pending.last().map_or(0, |e| e.sample_offset);
+        let offset = event.offset.min(frames.saturating_sub(1)).max(floor);
+        let full = self.pending.len() >= EVENT_SOFT_LIMIT;
+        let instrument = self.kind == Muz2PluginKind::Instrument;
+        match event.kind {
+            Muz2EventKind::ParamValue { param, value } => {
+                if !full && let Some(value) = self.set_param(param, value) {
+                    self.emit(offset, GestureKind::ParamSet { param, value });
+                }
+            }
+            Muz2EventKind::NoteOn { note, velocity } => {
+                if full || !instrument || note.key < 0 || !velocity.is_finite() {
+                    return;
+                }
+                // Lowest released slot, as the engine allocates; else steal the oldest.
+                let slot = self
+                    .voices
+                    .iter()
+                    .position(|v| !v.held)
+                    .or_else(|| (0..MUZ2_VOICES).min_by_key(|&i| self.voices[i].tone))
+                    .unwrap_or(0);
+                let tone = self.next_tone;
+                self.next_tone = self.next_tone.wrapping_add(1);
+                let velocity = (velocity as f32).clamp(0.0, 1.0);
+                let pitch = f64::from(note.key);
+                self.voices[slot] = Voice {
+                    held: true,
+                    note,
+                    tone,
+                    velocity,
+                    gain: 1.0,
+                    pitch,
+                };
+                self.emit(
+                    offset,
+                    GestureKind::NoteOn {
+                        voice_slot: slot as u16,
+                        voicing_id: DefId(tone),
+                        tone_id: DefId(tone),
+                        pitch_midi: pitch,
+                        velocity,
+                    },
+                );
+            }
+            Muz2EventKind::NoteOff { note, velocity } => {
+                self.release(offset, note, velocity as f32);
+            }
+            Muz2EventKind::NoteChoke { note } => self.release(offset, note, 0.0),
+            Muz2EventKind::NoteExpression {
+                note,
+                expression,
+                value,
+            } => {
+                if !value.is_finite() {
+                    return;
+                }
+                // Released voices are left alone: a glide would re-open them.
+                for slot in 0..MUZ2_VOICES {
+                    let mut v = self.voices[slot];
+                    if !v.held || !note.selects(v.note) || self.pending.len() >= EVENT_SOFT_LIMIT {
+                        continue;
+                    }
+                    let kind = match expression {
+                        Muz2Expression::Tuning => {
+                            v.pitch = f64::from(v.note.key) + value;
+                            GestureKind::NoteGlide {
+                                voice_slot: slot as u16,
+                                voicing_id: DefId(v.tone),
+                                tone_id: DefId(v.tone),
+                                target_pitch_midi: v.pitch,
+                                glide_frames: 0,
+                                velocity: v.sounding_velocity(),
+                            }
+                        }
+                        Muz2Expression::Volume => {
+                            v.gain = (value as f32).max(0.0);
+                            GestureKind::VoiceExpression {
+                                voice_slot: slot as u16,
+                                param: ParamIdx(0),
+                                value: v.sounding_velocity(),
+                            }
+                        }
+                    };
+                    self.voices[slot] = v;
+                    self.emit(offset, kind);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, offset: u32, note: NoteAddress, velocity: f32) {
+        for slot in 0..MUZ2_VOICES {
+            let v = self.voices[slot];
+            if v.held && note.selects(v.note) {
+                self.voices[slot].held = false;
+                self.emit(
+                    offset,
+                    GestureKind::NoteOff {
+                        voice_slot: slot as u16,
+                        tone_id: DefId(v.tone),
+                        release_velocity: velocity,
+                    },
+                );
+            }
+        }
+    }
+
+    fn transport_slice(&self, start: usize, frames: usize) -> TransportSlice {
+        let tick = |offset: usize| {
+            self.transport.map_or(ScoreTick::ZERO, |t| {
+                let beats = t.beats + offset as f64 / f64::from(self.sample_rate) * t.bpm / 60.0;
+                ScoreTick((beats * CANONICAL_PPQ as f64).round() as i64)
+            })
+        };
+        TransportSlice {
+            start_tick: tick(start),
+            end_tick: tick(start + frames),
+            start_frame: self.frame.wrapping_add(start as u64),
+            frames: frames as u32,
+        }
+    }
+
+    /// Renders the block whose events were queued with [`Self::push_event`].
+    /// `load` fills the zeroed main and sidechain scratch for the chunk at
+    /// `start` and returns whether an external sidechain is present; `store`
+    /// consumes the rendered chunk. Chunks are at most [`MUZ2_BLOCK_FRAMES`].
+    pub fn render_with(
+        &mut self,
+        frames: usize,
+        mut load: impl FnMut(usize, usize, &mut Channels, &mut Channels) -> bool,
+        mut store: impl FnMut(usize, usize, &Channels),
+    ) {
+        if frames == 0 {
+            return;
+        }
+        let mut next = 0;
+        for start in (0..frames).step_by(MUZ2_BLOCK_FRAMES) {
+            let n = (frames - start).min(MUZ2_BLOCK_FRAMES);
+            self.chunk.clear();
+            while let Some(&event) = self.pending.get(next) {
+                if event.sample_offset as usize >= start + n {
+                    break;
+                }
+                self.chunk.push(GestureEvent {
+                    sample_offset: (event.sample_offset as usize).saturating_sub(start) as u32,
+                    ..event
+                });
+                next += 1;
+            }
+            let mut input = [[0.0; MUZ2_BLOCK_FRAMES]; 2];
+            let mut side = [[0.0; MUZ2_BLOCK_FRAMES]; 2];
+            let mut output = [[0.0; MUZ2_BLOCK_FRAMES]; 2];
+            let has_side = load(start, n, &mut input, &mut side);
+            let transport = self.transport_slice(start, n);
+            let sidechain = [&side[0][..n], &side[1][..n]];
+            let [left, right] = &mut output;
+            self.kernel.process(
+                transport,
+                &self.chunk,
+                &mut AudioBlock {
+                    inputs: &[&input[0][..n], &input[1][..n]],
+                    sidechain: if has_side { &sidechain } else { &[] },
+                    outputs: &mut [&mut left[..n], &mut right[..n]],
+                    frames: n,
+                    sample_rate: self.sample_rate,
+                },
+            );
+            store(start, n, &output);
+        }
+        self.pending.clear();
+        self.frame = self.frame.wrapping_add(frames as u64);
+    }
+
+    /// Processes one block. Its length is that of the shorter output channel;
+    /// missing or short inputs read as silence. `sidechain: None` keys any
+    /// detector from the main input, as an unconnected engine edge does.
+    pub fn process(
+        &mut self,
+        events: &[Muz2Event],
+        input: Option<[&[f32]; 2]>,
+        sidechain: Option<[&[f32]; 2]>,
+        output: [&mut [f32]; 2],
+    ) {
+        let [left, right] = output;
+        let frames = left.len().min(right.len());
+        let block = u32::try_from(frames).unwrap_or(u32::MAX);
+        for &event in events {
+            self.push_event(event, block);
+        }
+        let copy = |source: [&[f32]; 2], start: usize, n: usize, dst: &mut Channels| {
+            for (from, to) in source.iter().zip(dst) {
+                let available = from.get(start..).unwrap_or(&[]);
+                let len = available.len().min(n);
+                to[..len].copy_from_slice(&available[..len]);
+            }
+        };
+        self.render_with(
+            frames,
+            |start, n, main, side| {
+                if let Some(source) = input {
+                    copy(source, start, n, main);
+                }
+                if let Some(source) = sidechain {
+                    copy(source, start, n, side);
+                }
+                sidechain.is_some()
+            },
+            |start, n, out| {
+                left[start..start + n].copy_from_slice(&out[0][..n]);
+                right[start..start + n].copy_from_slice(&out[1][..n]);
+            },
+        );
+    }
+}
