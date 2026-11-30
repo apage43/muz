@@ -1,0 +1,78 @@
+use std::path::PathBuf;
+
+pub fn xdg_pack_vault_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|base| base.join("mz/packs"))
+}
+
+use sha2::{Digest, Sha256};
+use std::os::unix::ffi::OsStrExt;
+use std::{fs, io, path::Path};
+
+fn xdg(variable: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(fallback)))
+        .map(|p| p.join("mz"))
+}
+pub fn xdg_config_dir() -> Option<PathBuf> {
+    xdg("XDG_CONFIG_HOME", ".config")
+}
+pub fn xdg_cache_dir() -> Option<PathBuf> {
+    xdg("XDG_CACHE_HOME", ".cache")
+}
+pub fn xdg_runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("mz"))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("mz-{}", unsafe { libc::geteuid() })))
+}
+pub fn daemon_socket_path(runtime_dir: Option<&Path>) -> PathBuf {
+    runtime_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(xdg_runtime_dir)
+        .join("daemon.sock")
+}
+
+pub(crate) fn tree(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() && !matches!(entry.file_name().as_bytes(), b".muzdesk" | b".git") {
+                visit(&path, files)?;
+            } else if path.extension().is_some_and(|ext| ext == "mz") {
+                if !kind.is_file() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                files.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    visit(root, &mut files)?;
+    files.sort();
+    files
+        .into_iter()
+        .map(|p| Ok((p.strip_prefix(root).unwrap().to_owned(), fs::read(p)?)))
+        .collect()
+}
+pub(crate) fn digest(tree: &[(PathBuf, Vec<u8>)]) -> String {
+    let mut hash = Sha256::new();
+    for (path, data) in tree {
+        for bytes in [path.as_os_str().as_bytes(), data] {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+pub fn compute_mz_tree_digest(project_root: &Path) -> io::Result<String> {
+    Ok(digest(&tree(project_root)?))
+}

@@ -1,0 +1,325 @@
+use super::*;
+use muz_gates::{evaluate_acoustic_gates, evaluate_static_gates};
+use muz_graph::GraphExecutor;
+use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
+use muz_perform::{allocate_voices, lower_part, lower_to_gestures};
+use muz_score::CompiledWorkspace;
+use muz_types::{
+    AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, NodeId, SessionTopology,
+    TrackBinding, VoiceMode,
+};
+use std::collections::BTreeMap;
+fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
+    let mut topo = ws.topology.clone();
+    if topo.tracks.is_empty() && !ws.parts.is_empty() {
+        let specs = builtin_device_specs();
+        let find_spec = |type_id: &str, cat: DeviceCategory| -> DeviceSpec {
+            specs
+                .iter()
+                .find(|s| s.type_id == type_id)
+                .cloned()
+                .unwrap_or(DeviceSpec {
+                    type_id: type_id.to_owned(),
+                    category: cat,
+                    audio_in_channels: if cat == DeviceCategory::Instrument {
+                        0
+                    } else {
+                        2
+                    },
+                    audio_out_channels: 2,
+                    sidechain_in_channels: 0,
+                    params: Vec::new(),
+                    supports_exact_checkpoint: true,
+                })
+        };
+
+        let mut next_id = topo
+            .devices
+            .iter()
+            .map(|d| d.node_id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let master_node = if let Some(b) = topo.buses.iter().find(|b| b.bus_id == "master") {
+            b.node_id
+        } else {
+            let id = NodeId(next_id);
+            next_id += 1;
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: id,
+                path: "master".to_owned(),
+                spec: find_spec("bus.stereo", DeviceCategory::BusFx),
+                param_values: Vec::new(),
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+            });
+            topo.buses.push(BusBinding {
+                bus_id: "master".to_owned(),
+                node_id: id,
+                insert_nodes: Vec::new(),
+                output_bus: None,
+                gain_db: 0.0,
+            });
+            id
+        };
+
+        for part_id in ws.parts.keys() {
+            let inst_id = NodeId(next_id);
+            next_id += 1;
+            let is_drum = part_id.contains("drum");
+            let type_id = if is_drum {
+                "synth.drums"
+            } else {
+                "synth.studio"
+            };
+            let vm = ws
+                .part_voice_modes
+                .get(part_id)
+                .cloned()
+                .unwrap_or(VoiceMode::Poly);
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: inst_id,
+                path: format!("{part_id}.inst"),
+                spec: find_spec(type_id, DeviceCategory::Instrument),
+                param_values: Vec::new(),
+                voice_mode: vm,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+            });
+            topo.edges.push(AudioEdge {
+                from: inst_id,
+                to: master_node,
+                gain_db: -3.0,
+                is_sidechain: false,
+            });
+            topo.tracks.push(TrackBinding {
+                track_id: part_id.clone(),
+                part_id: Some(part_id.clone()),
+                instrument_node: Some(inst_id),
+                insert_nodes: Vec::new(),
+                output_bus: "master".to_owned(),
+                send_gain_db: -3.0,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            });
+        }
+    }
+    topo
+}
+
+pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse> {
+    const RATE: u32 = 48000;
+    let (path, section, preview) = match &req {
+        DaemonRequest::ScanPlugins { search_dirs } => {
+            return Ok(DaemonResponse::PluginScanCompleted {
+                discovered_count: muz_plugins::scan_plugin_paths(
+                    &search_dirs.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                )
+                .len(),
+            });
+        }
+        DaemonRequest::RenderTarget {
+            path,
+            section,
+            preview,
+            ..
+        } => (path, section.as_deref(), *preview),
+        DaemonRequest::RunGates { path, section } => (path, section.as_deref(), false),
+        DaemonRequest::CheckTarget { path } => (path, None, false),
+        _ => anyhow::bail!("worker.request"),
+    };
+    let (revision, ws) =
+        crate::CollaborationStore::open(root)?.compile_snapshot(Path::new(path))?;
+    let topo = ensure_renderable_topology(&ws);
+    let mut parts = BTreeMap::new();
+    for (id, part) in &ws.parts {
+        let tones = lower_part(part, &topo.spine).map_err(anyhow::Error::msg)?;
+        let voices = allocate_voices(&tones);
+        parts.insert(id.clone(), (tones, voices));
+    }
+    let gates = matches!(req, DaemonRequest::RunGates { .. });
+    let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
+        evaluate_static_gates(&topo.gates, &ws.parts, &parts, &topo.spine)
+    } else {
+        Vec::new()
+    };
+    if matches!(req, DaemonRequest::CheckTarget { .. }) {
+        return Ok(DaemonResponse::GateReport { revision, metrics });
+    }
+    let mut nodes = BTreeMap::new();
+    for track in &topo.tracks {
+        if !track.mute
+            && let (Some(node), Some(part)) = (
+                track.instrument_node,
+                track.part_id.as_ref().and_then(|id| parts.get(id)),
+            )
+        {
+            nodes.insert(node, part);
+        }
+    }
+    let mut kernels = BTreeMap::new();
+    for device in &topo.devices {
+        let mut kernel = instantiate_kernel(device, RATE);
+        kernel.reset(RATE);
+        kernels.insert(device.node_id, kernel);
+    }
+    let mut executor = GraphExecutor::new(&topo, kernels).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let (from, start, end) = if let Some(section) = section {
+        let plan = executor
+            .graph()
+            .plan_section_render(&topo.spine, section, RATE, preview)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        (plan.render_from_frame, plan.start_frame, plan.end_frame)
+    } else {
+        let tick = topo
+            .spine
+            .sections
+            .last()
+            .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+        (
+            0,
+            0,
+            ((topo.spine.ticks_to_seconds(tick).0 + 0.25) * f64::from(RATE)).ceil() as u64,
+        )
+    };
+    let mut stems = BTreeMap::new();
+    let mut render = |at, frames, capture| {
+        executor.render(
+            &topo.spine,
+            RATE,
+            at,
+            frames,
+            |node, slice| {
+                let (tones, voices) = nodes
+                    .get(&node)
+                    .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
+                lower_to_gestures(
+                    tones,
+                    voices,
+                    &topo.automations,
+                    Some(node),
+                    &topo.spine,
+                    RATE,
+                    slice.start_frame,
+                    slice.frames,
+                )
+            },
+            if capture { Some(&mut stems) } else { None },
+        )
+    };
+    if from < start {
+        render(from, (start - from) as usize, false);
+    }
+    let (left, right) = render(start, (end - start) as usize, gates);
+    if gates {
+        metrics.extend(evaluate_acoustic_gates(
+            &topo.gates,
+            "master",
+            section,
+            &left,
+            &right,
+            RATE,
+            None,
+        ));
+        for (id, (l, r)) in stems {
+            metrics.extend(evaluate_acoustic_gates(
+                &topo.gates,
+                &id,
+                section,
+                &l,
+                &r,
+                RATE,
+                None,
+            ));
+        }
+        return Ok(DaemonResponse::GateReport { revision, metrics });
+    }
+    let DaemonRequest::RenderTarget { out_path, .. } = req else {
+        unreachable!()
+    };
+    let path = PathBuf::from(out_path.unwrap_or_else(|| format!("{}.wav", topo.piece_name)));
+    ensure!(
+        path.extension().is_some_and(|s| s == "wav"),
+        "render.extension"
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", crate::generate_ulid()));
+    let result =
+        write_wav_stereo(&temp, RATE, &left, &right).and_then(|_| std::fs::rename(&temp, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result?;
+    Ok(DaemonResponse::RenderCompleted {
+        out_path: path.to_string_lossy().into_owned(),
+        frames: left.len() as u64,
+        sample_rate: RATE,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn headless_jobs_compile_gate_scan_and_render() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("piece.mz");
+        std::fs::write(
+            &file,
+            "piece test\nmeter 4/4\ntempo 120bpm\nform section_a:1\npart voice in section_a : Poly { score { | c4:w | } }\ngate master: true_peak(< -1dBTP)\n",
+        )?;
+        let path = file.to_string_lossy().into_owned();
+        let section = Some("section_a#1".to_owned());
+        assert!(matches!(
+            execute(
+                dir.path(),
+                DaemonRequest::CheckTarget { path: path.clone() }
+            )?,
+            DaemonResponse::GateReport { .. }
+        ));
+        assert!(
+            matches!(execute(dir.path(),DaemonRequest::RunGates{path:path.clone(),section:section.clone()})?,DaemonResponse::GateReport{metrics,..} if !metrics.is_empty())
+        );
+        let wav = dir.path().join("out.wav");
+        let response = execute(
+            dir.path(),
+            DaemonRequest::RenderTarget {
+                path,
+                section,
+                out_path: Some(wav.to_string_lossy().into_owned()),
+                preview: false,
+                fresh: true,
+            },
+        )?;
+        assert!(matches!(
+            response,
+            DaemonResponse::RenderCompleted {
+                frames: 96000,
+                sample_rate: 48000,
+                ..
+            }
+        ));
+        let bytes = std::fs::read(wav)?;
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(
+            execute(
+                dir.path(),
+                DaemonRequest::ScanPlugins {
+                    search_dirs: vec![dir.path().to_string_lossy().into_owned()]
+                }
+            )?,
+            DaemonResponse::PluginScanCompleted {
+                discovered_count: 0
+            }
+        );
+        Ok(())
+    }
+}
