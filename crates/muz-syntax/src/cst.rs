@@ -38,6 +38,8 @@ pub enum SyntaxKind {
     KwTrack,
     KwBus,
     KwAutomate,
+    KwCheck,
+    KwPickup,
     KwGate,
     KwRamp,
     KwSmooth,
@@ -77,7 +79,9 @@ pub enum SyntaxKind {
     Semi,
     Dot,
     DotDot,
+    DotDotDot,
     Arrow,
+    FatArrow,
     TildeArrow,
     Tilde,
     Eq,
@@ -87,6 +91,8 @@ pub enum SyntaxKind {
     LtEq,
     Gt,
     GtEq,
+    AmpAmp,
+    PipePipe,
     Plus,
     Minus,
     Star,
@@ -120,12 +126,17 @@ pub enum SyntaxKind {
     TrackDecl,
     BusDecl,
     AutomateDecl,
+    CheckDecl,
+    PickupDecl,
     GateDecl,
     ParamList,
     Param,
     ArgList,
     Arg,
     Block,
+    RecordExpr,
+    LambdaExpr,
+    IndexExpr,
     ScoreBlock,
     ScoreBar,
     ScoreChord,
@@ -180,6 +191,8 @@ impl SyntaxKind {
                 | Self::KwTrack
                 | Self::KwBus
                 | Self::KwAutomate
+                | Self::KwCheck
+                | Self::KwPickup
                 | Self::KwGate
                 | Self::KwRamp
                 | Self::KwSmooth

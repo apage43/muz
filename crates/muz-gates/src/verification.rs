@@ -386,3 +386,97 @@ fn baseline_deltas_match_gate_target_and_section_exactly() {
         [Some(-0.5), Some(2.5), None, Some(0.75)]
     );
 }
+
+#[test]
+fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord() {
+    let spine = FormSpine {
+        sections: vec![SectionSpine {
+            id: "s1".into(),
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(CANONICAL_PPQ * 4),
+            },
+            meter: Meter { beats: 4, unit: 4 },
+            tempo: TempoCurve::ConstantBpm(120.0),
+            harmony: Vec::new(),
+            meter_changes: Vec::new(),
+        }],
+        ..FormSpine::default()
+    };
+
+    // Slight overlap of 20,000 ticks (< 1/32 beat = 30,000 ticks) -> Pass
+    let ok_part = PartScore {
+        part_id: "bass".into(),
+        events: vec![
+            ScoreEvent::Voicing {
+                voicing_id: DefId(1),
+                at: ScoreTick(0),
+                dur: ScoreTick(CANONICAL_PPQ + 20_000),
+                tones: vec![ToneAtom {
+                    id: DefId(1),
+                    pitch: PitchSpec::Midi(40.0),
+                    velocity: 0.8,
+                    tie_from: None,
+                }],
+                strum: None,
+                gate: 1.0,
+            },
+            ScoreEvent::Voicing {
+                voicing_id: DefId(2),
+                at: ScoreTick(CANONICAL_PPQ),
+                dur: ScoreTick(CANONICAL_PPQ),
+                tones: vec![ToneAtom {
+                    id: DefId(2),
+                    pitch: PitchSpec::Midi(43.0),
+                    velocity: 0.8,
+                    tie_from: None,
+                }],
+                strum: None,
+                gate: 1.0,
+            },
+        ],
+        syllables: Vec::new(),
+    };
+    let ok_tones = lower_part(&ok_part, &spine).unwrap();
+    let decls = [GateDecl {
+        target: "bass".into(),
+        rules: vec![GateRule::Monophonic {
+            max_overlap_ticks: 30_000,
+        }],
+    }];
+    let metrics = evaluate_static_gates(
+        &decls,
+        &BTreeMap::from([("bass".into(), ok_part.clone())]),
+        &BTreeMap::from([("bass".into(), (ok_tones, vec![]))]),
+        &spine,
+    );
+    let m = find(&metrics, "monophonic");
+    assert_eq!(m.severity, GateSeverity::Pass);
+    assert_eq!(m.value, 20_000.0);
+
+    // Excessive overlap (240,000 ticks > 30,000) -> Fail
+    let mut bad_part = ok_part;
+    bad_part.events.push(ScoreEvent::Voicing {
+        voicing_id: DefId(3),
+        at: ScoreTick(CANONICAL_PPQ + CANONICAL_PPQ / 2),
+        dur: ScoreTick(CANONICAL_PPQ),
+        tones: vec![ToneAtom {
+            id: DefId(3),
+            pitch: PitchSpec::Midi(45.0),
+            velocity: 0.8,
+            tie_from: None,
+        }],
+        strum: None,
+        gate: 1.0,
+    });
+    let bad_tones = lower_part(&bad_part, &spine).unwrap();
+    let bad_metrics = evaluate_static_gates(
+        &decls,
+        &BTreeMap::from([("bass".into(), bad_part)]),
+        &BTreeMap::from([("bass".into(), (bad_tones, vec![]))]),
+        &spine,
+    );
+    let bm = find(&bad_metrics, "monophonic");
+    assert_eq!(bm.severity, GateSeverity::Fail);
+    assert_eq!(bm.value, (CANONICAL_PPQ / 2) as f64);
+}

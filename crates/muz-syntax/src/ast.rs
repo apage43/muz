@@ -18,6 +18,7 @@ pub enum Item {
     Asset(AssetDecl),
     Let(LetDecl),
     Fn(FnDecl),
+    Pickup(PickupDecl),
     Meter(MeterDecl),
     Tempo(TempoDecl),
     Key(KeyDecl),
@@ -29,7 +30,7 @@ pub enum Item {
     Track(TrackDecl),
     Bus(BusDecl),
     Automate(AutomateDecl),
-    Gate(GateDecl),
+    Check(CheckDecl),
 }
 
 impl Item {
@@ -40,6 +41,7 @@ impl Item {
             Self::Asset(d) => d.span,
             Self::Let(d) => d.span,
             Self::Fn(d) => d.span,
+            Self::Pickup(d) => d.span,
             Self::Meter(d) => d.span,
             Self::Tempo(d) => d.span,
             Self::Key(d) => d.span,
@@ -51,7 +53,7 @@ impl Item {
             Self::Track(d) => d.span,
             Self::Bus(d) => d.span,
             Self::Automate(d) => d.span,
-            Self::Gate(d) => d.span,
+            Self::Check(d) => d.span,
         }
     }
 }
@@ -150,8 +152,16 @@ pub enum Stmt {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PickupDecl {
+    pub duration: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeterOverride {
     pub section: SectionRef,
+    pub at_bar: Option<u32>,
+    pub at_offset: Option<Expr>,
     pub meter: Meter,
     pub span: ByteSpan,
 }
@@ -167,6 +177,7 @@ pub struct MeterDecl {
 pub enum TempoSpec {
     Constant(f64),
     Ramp { start_bpm: f64, end_bpm: f64 },
+    Curve(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -272,10 +283,12 @@ pub struct PartBody {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PartDecl {
+    pub is_pub: bool,
     pub name: Ident,
     pub section: Option<SectionRef>,
     pub kind: PartKind,
     pub body: PartBody,
+    pub pattern_expr: Option<Expr>,
     pub span: ByteSpan,
 }
 
@@ -290,48 +303,77 @@ pub struct OverrideDecl {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackDecl {
+    pub is_pub: bool,
     pub name: Ident,
     pub part: Option<Ident>,
     pub device: Expr,
     pub inserts: Vec<Expr>,
     pub output_bus: Ident,
     pub gain_db: Option<(f32, ByteSpan)>,
+    pub pan: Option<Expr>,
+    pub sends: Option<Expr>,
     pub span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BusDecl {
+    pub is_pub: bool,
     pub name: Ident,
     pub inserts: Vec<Expr>,
     pub output_bus: Option<Ident>,
     pub gain_db: Option<(f32, ByteSpan)>,
+    pub pan: Option<Expr>,
+    pub sends: Option<Expr>,
     pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AutomateBody {
+    Ramp {
+        from: Expr,
+        to: Expr,
+        smooth: bool,
+    },
+    Curve(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomateDecl {
     pub target_path: Vec<Ident>,
-    pub section: SectionRef,
+    pub section: Option<SectionRef>,
     pub bars: Option<BarRange>,
-    pub from: Expr,
-    pub to: Expr,
-    pub smooth: bool,
+    pub body: AutomateBody,
     pub span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GateRuleAst {
+pub struct CheckRuleAst {
     pub name: Ident,
     pub args: Vec<CallArg>,
     pub span: ByteSpan,
 }
 
+pub type GateRuleAst = CheckRuleAst;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GateDecl {
-    pub target: Ident,
-    pub rules: Vec<GateRuleAst>,
+pub enum CheckKind {
+    Rules {
+        target: Ident,
+        rules: Vec<CheckRuleAst>,
+    },
+    Assert {
+        expr: Expr,
+        message: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CheckDecl {
+    pub kind: CheckKind,
     pub span: ByteSpan,
 }
+
+pub type GateDecl = CheckDecl;
 
 // ============================================================================
 // Score & Drums Modal AST
@@ -393,7 +435,7 @@ pub enum NoteAnnotation {
     Dynamic { name: String, velocity: f32, span: ByteSpan },
     Velocity { expr: Expr, span: ByteSpan },
     Glide { expr: Expr, span: ByteSpan },
-    Articulation { name: String, span: ByteSpan },
+    Articulation { name: String, args: Vec<CallArg>, span: ByteSpan },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -489,12 +531,15 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Eq,
     NotEq,
     Lt,
     LtEq,
     Gt,
     GtEq,
+    And,
+    Or,
     Range,
     Arrow,
     SendAt,
@@ -505,6 +550,19 @@ pub struct CallArg {
     pub name: Option<Ident>,
     pub value: Expr,
     pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RecordEntry {
+    Field {
+        key: String,
+        value: Expr,
+        span: ByteSpan,
+    },
+    Spread {
+        expr: Expr,
+        span: ByteSpan,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -525,6 +583,10 @@ pub enum ExprKind {
         base: Box<Expr>,
         field: Ident,
     },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -539,6 +601,14 @@ pub enum ExprKind {
         args: Vec<CallArg>,
     },
     List(Vec<Expr>),
+    Spread(Box<Expr>),
+    Record(Vec<RecordEntry>),
+    Lambda {
+        params: Vec<ParamDecl>,
+        body: Box<Expr>,
+    },
+    Score(ScoreBlock),
+    Drums(DrumsBlock),
     PrefixCmp {
         op: BinaryOp,
         rhs: Box<Expr>,

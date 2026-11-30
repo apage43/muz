@@ -72,6 +72,7 @@ pub fn item_identity(item: &Item) -> (&'static str, String) {
         Item::Asset(d) => ("asset", d.name.name.clone()),
         Item::Let(d) => ("let", d.name.name.clone()),
         Item::Fn(d) => ("fn", d.name.name.clone()),
+        Item::Pickup(_) => ("pickup", "pickup".to_owned()),
         Item::Meter(_) => ("meter", "meter".to_owned()),
         Item::Tempo(_) => ("tempo", "tempo".to_owned()),
         Item::Key(_) => ("key", "key".to_owned()),
@@ -100,9 +101,17 @@ pub fn item_identity(item: &Item) -> (&'static str, String) {
         Item::Bus(d) => ("bus", d.name.name.clone()),
         Item::Automate(d) => {
             let p: Vec<&str> = d.target_path.iter().map(|i| i.name.as_str()).collect();
-            ("automate", format!("{}@{}", p.join("."), d.section.display_key()))
+            let sec = d
+                .section
+                .as_ref()
+                .map(SectionRef::display_key)
+                .unwrap_or_else(|| "global".to_owned());
+            ("automate", format!("{}@{sec}", p.join(".")))
         }
-        Item::Gate(d) => ("gate", d.target.name.clone()),
+        Item::Check(d) => match &d.kind {
+            CheckKind::Rules { target, .. } => ("check", target.name.clone()),
+            CheckKind::Assert { .. } => ("check_assert", "assert".to_owned()),
+        },
     }
 }
 
@@ -169,6 +178,10 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
                 h.u8(0);
             }
         }
+        Item::Pickup(d) => {
+            h.u8(18);
+            hash_expr(&d.duration, h);
+        }
         Item::Meter(d) => {
             h.u8(6);
             h.u8(d.default.beats);
@@ -176,6 +189,18 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             h.u32(d.overrides.len() as u32);
             for ov in &d.overrides {
                 hash_section_ref(&ov.section, h);
+                if let Some(b) = ov.at_bar {
+                    h.u8(1);
+                    h.u32(b);
+                } else {
+                    h.u8(0);
+                }
+                if let Some(e) = &ov.at_offset {
+                    h.u8(1);
+                    hash_expr(e, h);
+                } else {
+                    h.u8(0);
+                }
                 h.u8(ov.meter.beats);
                 h.u8(ov.meter.unit);
             }
@@ -226,6 +251,7 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
         }
         Item::Part(d) => {
             h.u8(12);
+            h.u8(d.is_pub as u8);
             h.str(&d.name.name);
             if let Some(s) = &d.section {
                 h.u8(1);
@@ -235,6 +261,12 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             }
             hash_part_kind(&d.kind, h);
             hash_part_body(&d.body, h);
+            if let Some(pe) = &d.pattern_expr {
+                h.u8(1);
+                hash_expr(pe, h);
+            } else {
+                h.u8(0);
+            }
         }
         Item::Override(d) => {
             h.u8(13);
@@ -251,6 +283,7 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
         }
         Item::Track(d) => {
             h.u8(14);
+            h.u8(d.is_pub as u8);
             h.str(&d.name.name);
             if let Some(p) = &d.part {
                 h.u8(1);
@@ -270,9 +303,22 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             } else {
                 h.u8(0);
             }
+            if let Some(p) = &d.pan {
+                h.u8(1);
+                hash_expr(p, h);
+            } else {
+                h.u8(0);
+            }
+            if let Some(s) = &d.sends {
+                h.u8(1);
+                hash_expr(s, h);
+            } else {
+                h.u8(0);
+            }
         }
         Item::Bus(d) => {
             h.u8(15);
+            h.u8(d.is_pub as u8);
             h.str(&d.name.name);
             h.u32(d.inserts.len() as u32);
             for ins in &d.inserts {
@@ -290,6 +336,18 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             } else {
                 h.u8(0);
             }
+            if let Some(p) = &d.pan {
+                h.u8(1);
+                hash_expr(p, h);
+            } else {
+                h.u8(0);
+            }
+            if let Some(s) = &d.sends {
+                h.u8(1);
+                hash_expr(s, h);
+            } else {
+                h.u8(0);
+            }
         }
         Item::Automate(d) => {
             h.u8(16);
@@ -297,7 +355,12 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             for p in &d.target_path {
                 h.str(&p.name);
             }
-            hash_section_ref(&d.section, h);
+            if let Some(sec) = &d.section {
+                h.u8(1);
+                hash_section_ref(sec, h);
+            } else {
+                h.u8(0);
+            }
             if let Some(b) = &d.bars {
                 h.u8(1);
                 h.u32(b.start_bar);
@@ -305,25 +368,49 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             } else {
                 h.u8(0);
             }
-            hash_expr(&d.from, h);
-            hash_expr(&d.to, h);
-            h.u8(d.smooth as u8);
+            match &d.body {
+                AutomateBody::Ramp { from, to, smooth } => {
+                    h.u8(1);
+                    hash_expr(from, h);
+                    hash_expr(to, h);
+                    h.u8(*smooth as u8);
+                }
+                AutomateBody::Curve(c) => {
+                    h.u8(2);
+                    hash_expr(c, h);
+                }
+            }
         }
-        Item::Gate(d) => {
+        Item::Check(d) => {
             h.u8(17);
-            h.str(&d.target.name);
-            h.u32(d.rules.len() as u32);
-            for r in &d.rules {
-                h.str(&r.name.name);
-                h.u32(r.args.len() as u32);
-                for a in &r.args {
-                    if let Some(n) = &a.name {
+            match &d.kind {
+                CheckKind::Rules { target, rules } => {
+                    h.u8(1);
+                    h.str(&target.name);
+                    h.u32(rules.len() as u32);
+                    for r in rules {
+                        h.str(&r.name.name);
+                        h.u32(r.args.len() as u32);
+                        for a in &r.args {
+                            if let Some(n) = &a.name {
+                                h.u8(1);
+                                h.str(&n.name);
+                            } else {
+                                h.u8(0);
+                            }
+                            hash_expr(&a.value, h);
+                        }
+                    }
+                }
+                CheckKind::Assert { expr, message } => {
+                    h.u8(2);
+                    hash_expr(expr, h);
+                    if let Some(m) = message {
                         h.u8(1);
-                        h.str(&n.name);
+                        h.str(m);
                     } else {
                         h.u8(0);
                     }
-                    hash_expr(&a.value, h);
                 }
             }
         }
@@ -373,6 +460,10 @@ fn hash_tempo_spec(t: &TempoSpec, h: &mut SemanticHasher) {
             h.u8(2);
             h.f64(*start_bpm);
             h.f64(*end_bpm);
+        }
+        TempoSpec::Curve(e) => {
+            h.u8(3);
+            hash_expr(e, h);
         }
     }
 }
@@ -584,9 +675,19 @@ fn hash_annotations(anns: &[NoteAnnotation], h: &mut SemanticHasher) {
                 h.u8(3);
                 hash_expr(expr, h);
             }
-            NoteAnnotation::Articulation { name, .. } => {
+            NoteAnnotation::Articulation { name, args, .. } => {
                 h.u8(4);
                 h.str(name);
+                h.u32(args.len() as u32);
+                for arg in args {
+                    if let Some(n) = &arg.name {
+                        h.u8(1);
+                        h.str(&n.name);
+                    } else {
+                        h.u8(0);
+                    }
+                    hash_expr(&arg.value, h);
+                }
             }
         }
     }
@@ -652,6 +753,66 @@ fn hash_expr(e: &Expr, h: &mut SemanticHasher) {
             h.u8(6);
             hash_expr(base, h);
             h.str(&field.name);
+        }
+        ExprKind::Index { base, index } => {
+            h.u8(14);
+            hash_expr(base, h);
+            hash_expr(index, h);
+        }
+        ExprKind::Spread(inner) => {
+            h.u8(15);
+            hash_expr(inner, h);
+        }
+        ExprKind::Record(entries) => {
+            h.u8(16);
+            h.u32(entries.len() as u32);
+            for e in entries {
+                match e {
+                    RecordEntry::Field { key, value, .. } => {
+                        h.u8(1);
+                        h.str(key);
+                        hash_expr(value, h);
+                    }
+                    RecordEntry::Spread { expr, .. } => {
+                        h.u8(2);
+                        hash_expr(expr, h);
+                    }
+                }
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            h.u8(17);
+            hash_params(params, h);
+            hash_expr(body, h);
+        }
+        ExprKind::Score(sc) => {
+            h.u8(18);
+            h.u32(sc.segments.len() as u32);
+            for seg in &sc.segments {
+                h.u32(seg.repeat);
+                h.u32(seg.bars.len() as u32);
+                for bar in &seg.bars {
+                    h.u32(bar.items.len() as u32);
+                    for it in &bar.items {
+                        hash_score_item(it, h);
+                    }
+                }
+            }
+        }
+        ExprKind::Drums(dr) => {
+            h.u8(19);
+            h.u32(dr.groups.len() as u32);
+            for g in &dr.groups {
+                h.u32(g.repeat);
+                h.u32(g.lanes.len() as u32);
+                for lane in &g.lanes {
+                    h.str(&lane.name.name);
+                    h.u32(lane.steps.len() as u32);
+                    for (st, _) in &lane.steps {
+                        h.u8(*st as u8);
+                    }
+                }
+            }
         }
         ExprKind::Unary { op, expr } => {
             h.u8(7);

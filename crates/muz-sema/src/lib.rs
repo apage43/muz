@@ -7,7 +7,9 @@ pub mod query;
 pub mod types;
 
 pub use hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
-pub use patch::{CompiledPatch, compile_patch, expr_dotted_name};
+pub use patch::{
+    CompiledPatch, PatchExternData, compile_patch, compile_patch_with_extern, expr_dotted_name,
+};
 pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb};
 pub use types::{
     DimType, EffectSet, builtin_device_specs, check_add_sub, check_div, check_mul,
@@ -66,8 +68,8 @@ bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> 
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-gate vocal: prosody(max_phrase = 5.5s), range(G3..F5)
-gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+check vocal: prosody(max_phrase = 5.5s), range(G3..F5)
+check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
 "#;
 
     #[test]
@@ -191,5 +193,117 @@ fn pure_scale(x: Freq) : Freq { x * 2 }
         let after_edit = db.set_source("piece.mz", edited_src).clone();
         assert_ne!(after_edit.summary.semantic_hash, initial_hash);
         assert!(db.re_eval_count() > evals_after_initial);
+    }
+
+    #[test]
+    fn canonical_40_builtin_device_specs_and_all_30_new_patch_ops() {
+        let specs = builtin_device_specs();
+        assert_eq!(specs.len(), 40, "expected exact 40 canonical device specs");
+        let ids: Vec<&str> = specs.iter().map(|s| s.type_id.as_str()).collect();
+        for expected in [
+            "fx.gain",
+            "fx.comp",
+            "fx.limiter",
+            "fx.chorus",
+            "fx.allpass",
+            "fx.pitch_shift",
+            "fx.sympathetic",
+            "fx.granular",
+            "fx.stereo",
+            "fx.drive",
+            "fx.tape",
+            "fx.spring",
+            "fx.rotary",
+            "fx.envelope_filter",
+            "fx.bitcrusher",
+            "fx.dynamic_eq",
+            "fx.transient",
+            "fx.morph_filter",
+            "fx.freq_shift",
+            "fx.stutter",
+            "fx.gate",
+            "sampler.zones",
+            "synth.kit",
+        ] {
+            assert!(ids.contains(&expected), "missing canonical device {expected}");
+        }
+        assert_eq!(resolve_builtin_type_id("limiter"), Some("fx.limiter"));
+        assert_eq!(resolve_builtin_type_id("fx.gate"), Some("fx.gate"));
+
+        let src = r#"
+patch phys_fx(amt: Ratio = 50%) : Fx {
+  oversample(2)
+  node dl = delay.read(1 / 220Hz, max_s = 0.05s, interp = "allpass")
+  node hp = filter.one_pole_hp(audio.in_l + dl * 0.5, 40Hz)
+  node ap = filter.allpass1(hp, 800Hz)
+  node nt = filter.notch(ap, 1200Hz, q = 2.0)
+  node sh = shape(nt, [[-1, -0.8], [0, 0], [1, 0.8]], quality = "adaa")
+  node res = resonator(sh, 440Hz, 0.4s)
+  node sl = slew(res, 2ms, 20ms)
+  node hd = hold(sl, 4000Hz)
+  delay.write(dl, hd, feedback = 0.9, damping = 0.2)
+  let m = clamp(abs(hd), 0, 1) + sqrt(exp2(log2(recip(2))))
+  out stereo(m * amt + audio.in_r * (1 - amt), audio.in_r)
+}
+
+patch full_inst() : Instrument {
+  node o1 = osc("saw", note.target_freq, duty = 0.5, fm = 0, phase = 0)
+  node wt = wavetable([[0, 1, 0, -1], [0, 0.5, 0, -0.5]], freq = note.freq, position = note.brightness, warp_mode = "bend", warp = note.pressure)
+  node bj = bow_junction(o1, note.expression, note.vel, wt, 1.0, mu_s = 0.8, mu_d = 0.35, v0 = 0.02, noise = 0.01)
+  node zr = zone_reader([{ path: "a.wav", root_midi: 60 }], channel = 0, speed = 1.0)
+  node eg = env.mseg(attack = [[10ms, 1.0, "smooth"]], release = [[80ms, 0.0, "exp"]], sustain = 0.7, one_shot = false)
+  let clk = song.beats + (song.seconds / 1s) + (tempo / 120bpm) + (sample_rate / 48kHz) + (note.age / 1s) + note.tuning + keys_held(gap = 40ms)
+  out stereo((bj + zr + clk * 0) * eg)
+}
+"#;
+        let analysis = QueryDb::check_source_once("ops.mz", src);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analysis.diagnostics
+        );
+        let fx = &analysis.patches["phys_fx"].program;
+        assert!(fx.is_fx);
+        assert_eq!(fx.oversample, 2);
+        assert_eq!(fx.feedback_edges.len(), 1);
+        assert_eq!(fx.shape_tables.len(), 1);
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::AudioInL)));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::AudioInR)));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::DelayRead { interp: 2, .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::DelayWrite { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::OnePoleHp { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Allpass1 { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::FilterNotch { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Shape { adaa: true, .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Resonator { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Slew { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Hold { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Clamp { .. })));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Abs(_))));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Recip(_))));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Exp2(_))));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Log2(_))));
+        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Sqrt(_))));
+
+        let inst = &analysis.patches["full_inst"].program;
+        assert!(!inst.is_fx);
+        assert_eq!(inst.wavetables.len(), 1);
+        assert_eq!(inst.sample_zones.len(), 1);
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::TargetFreq)));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteAge)));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::SongBeats)));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::SongSeconds)));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Tempo)));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::SampleRate)));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::KeysHeld { .. })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 0 })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 1 })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 2 })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 3 })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Osc { waveform: 1, .. })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Wavetable { warp_mode: 1, .. })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::BowJunction { .. })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Mseg { .. })));
+        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::ZoneReader { .. })));
     }
 }

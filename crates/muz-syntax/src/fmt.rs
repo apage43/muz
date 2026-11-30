@@ -214,21 +214,26 @@ fn needs_space(prev: &FlatTok<'_>, curr: &FlatTok<'_>, before_prev: Option<Synta
         SyntaxKind::LParen
             | SyntaxKind::LBracket
             | SyntaxKind::Dot
+            | SyntaxKind::DotDotDot
             | SyntaxKind::Hash
             | SyntaxKind::Bang
     ) {
         return false;
     }
 
-    // Function / constructor calls: `ident(`, `ramp(`, `Vocal(`
+    // Function / constructor calls: `ident(`, `ramp(`, `Vocal(`, `fn(`
     if ck == SyntaxKind::LParen
         && matches!(
             pk,
             SyntaxKind::Ident
                 | SyntaxKind::KwRamp
                 | SyntaxKind::KwGate
+                | SyntaxKind::KwCheck
                 | SyntaxKind::KwMeter
                 | SyntaxKind::KwTempo
+                | SyntaxKind::KwDrums
+                | SyntaxKind::KwScore
+                | SyntaxKind::KwFn
         )
     {
         return false;
