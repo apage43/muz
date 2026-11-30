@@ -16,7 +16,8 @@ use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
 use muz_types::{
     AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic,
-    DiagnosticSeverity, GateMetric, GateSeverity, NodeId, SessionTopology, TrackBinding, VoiceMode,
+    DiagnosticSeverity, FidelitySeverity, GateMetric, GateSeverity, NodeId, SessionTopology,
+    TrackBinding, VoiceMode,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -704,11 +705,21 @@ pub fn run_gate(
         }
     }
 
+    // Clamp non-finite telemetry/gate values (e.g. +inf Mid/Side on dual-mono mixes)
+    // so JSON baselines serialize as finite numbers rather than `null`.
+    for m in &mut metrics {
+        m.value = sanitize_json_f64(m.value);
+        m.threshold = m.threshold.map(sanitize_json_f64);
+    }
+
     if let Some(bp) = baseline_path {
         let raw = std::fs::read_to_string(bp)
             .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
         let prev: Vec<GateMetric> = serde_json::from_str(&raw)?;
         attach_baseline_deltas(&mut metrics, &prev);
+        for m in &mut metrics {
+            m.baseline_delta = m.baseline_delta.map(sanitize_json_f64);
+        }
     }
 
     if let Some(sp) = save_baseline_path {
@@ -779,18 +790,27 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool) -> Result<String> {
             report.issues.len()
         )),
         Err(InterchangeError::StrictFidelityRejected(report)) => {
+            let mut non_exact = 0usize;
             for issue in &report.issues {
-                eprintln!(
-                    "fidelity[{:?}:{}]: {}",
-                    issue.severity, issue.code, issue.node_path
-                );
+                if issue.severity != FidelitySeverity::Exact {
+                    non_exact += 1;
+                    eprintln!(
+                        "fidelity[{:?}:{}]: {}",
+                        issue.severity, issue.code, issue.node_path
+                    );
+                }
             }
-            bail!(
-                "`--strict` interchange rejected {} non-exact fidelity issue(s)",
-                report.issues.len()
-            );
+            bail!("`--strict` interchange rejected {non_exact} non-exact fidelity issue(s)");
         }
         Err(other) => bail!("interchange export failed: {other}"),
+    }
+}
+
+fn sanitize_json_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-240.0, 240.0)
     }
 }
 
@@ -1160,5 +1180,16 @@ mod tests {
         let samples: Vec<f32> = reader.into_samples::<f32>().map(|s| s.unwrap()).collect();
         let peak = samples.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
         assert!(peak > 0.01, "expected audible WAV output, got peak={peak}");
+
+        // Dual-mono `mz gate --save-baseline` -> `--baseline` roundtrips cleanly with +0.00 deltas!
+        let baseline_json = dir.path().join("baseline.json");
+        let (rep1, failed1) =
+            run_gate(&bass, None, None, Some(&baseline_json), false).unwrap();
+        assert!(!failed1);
+        assert!(rep1.contains("telemetry.mid_side_db"));
+        let (rep2, failed2) =
+            run_gate(&bass, None, Some(&baseline_json), None, false).unwrap();
+        assert!(!failed2);
+        assert!(rep2.contains("+0.00"));
     }
 }
