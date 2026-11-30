@@ -4,12 +4,14 @@
 use crate::editor::ResizeRequest;
 use crate::host::{
     Activation, ActivationConfig, Attachment, HostError, MAX_PORTS, ParamMapping, ParamSlot,
-    PluginBlock, PluginController, PluginEvent, PluginProcessor, PortBuffers, bundle_binary,
-    check_port_layout, lookup_native, native_index,
+    PluginBlock, PluginController, PluginEvent, PluginProcessor, PortBuffers, RenderMode,
+    bundle_binary, check_port_layout, lookup_native, native_index,
 };
+use crate::midi::{control_change_bytes, pitch_bend_bytes};
+use crate::state::{MAX_STATE_BYTES, decode_clap};
 use crate::{
     DiscoveredPlugin, EditorError, EditorMode, EditorRect, EditorView, ParamEvent,
-    ParentWindowHandle, PluginEditorSession,
+    ParentWindowHandle, PluginEditorSession, PluginParamSummary,
 };
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -25,6 +27,9 @@ use clap_sys::ext::note_ports::{
     clap_plugin_note_ports,
 };
 use clap_sys::ext::params::*;
+use clap_sys::ext::render::{
+    CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render,
+};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
@@ -47,8 +52,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
-/// Largest plugin state accepted from a save stream.
-const MAX_STATE_BYTES: usize = 256 << 20;
 const MAX_RAW_EVENTS: usize = 16_384;
 
 thread_local! {
@@ -426,15 +429,21 @@ impl Drop for ClapInstance {
 // Parameters, ports, discovery
 // ============================================================================
 
-fn read_params(instance: &ClapInstance) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
-    let mut specs = Vec::new();
-    let mut slots = Vec::new();
+#[derive(Default)]
+struct Params {
+    specs: Vec<ParamSpec>,
+    slots: Vec<ParamSlot>,
+    summaries: Vec<PluginParamSummary>,
+}
+
+fn read_params(instance: &ClapInstance) -> Params {
+    let mut params = Params::default();
     // SAFETY: the extension id matches the vtable type.
     let Some(ext) = (unsafe { instance.extension::<clap_plugin_params>(CLAP_EXT_PARAMS) }) else {
-        return (specs, slots);
+        return params;
     };
     let (Some(count), Some(get_info)) = (ext.count, ext.get_info) else {
-        return (specs, slots);
+        return params;
     };
     // SAFETY: calls follow the params extension contract on the main thread.
     let count = unsafe { count(instance.plugin) }.min(u32::from(u16::MAX) + 1);
@@ -457,8 +466,19 @@ fn read_params(instance: &ClapInstance) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
             }
         };
         let id = if ok { info.id } else { CLAP_INVALID_ID };
+        if ok && id != CLAP_INVALID_ID {
+            params.summaries.push(PluginParamSummary {
+                id,
+                name: fixed_string(&info.name),
+                module: fixed_string(&info.module),
+                min,
+                max,
+                default: info.default_value,
+                is_stepped: stepped,
+            });
+        }
         // A failed query still occupies its index so later ones stay aligned.
-        specs.push(ParamSpec {
+        params.specs.push(ParamSpec {
             index: ParamIdx(i as u16),
             id: id.to_string(),
             label: fixed_string(&info.name),
@@ -467,7 +487,7 @@ fn read_params(instance: &ClapInstance) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
             automatable: flag(CLAP_PARAM_IS_AUTOMATABLE),
             per_voice: flag(CLAP_PARAM_IS_AUTOMATABLE_PER_NOTE_ID),
         });
-        slots.push(ParamSlot {
+        params.slots.push(ParamSlot {
             native_id: id,
             cookie: info.cookie as usize,
             min,
@@ -481,7 +501,7 @@ fn read_params(instance: &ClapInstance) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
             per_voice: flag(CLAP_PARAM_IS_AUTOMATABLE_PER_NOTE_ID),
         });
     }
-    (specs, slots)
+    params
 }
 
 /// Channel counts per port, or `None` when the extension is absent.
@@ -521,11 +541,22 @@ enum NoteDialect {
     Midi,
 }
 
-fn note_dialect(instance: &ClapInstance, instrument: bool) -> NoteDialect {
-    let fallback = if instrument {
-        NoteDialect::Clap
-    } else {
-        NoteDialect::None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotePort {
+    /// How notes are sent.
+    dialect: NoteDialect,
+    /// The port also takes raw MIDI, for controllers and pitch bend.
+    midi: bool,
+}
+
+fn note_port(instance: &ClapInstance, instrument: bool) -> NotePort {
+    let fallback = NotePort {
+        dialect: if instrument {
+            NoteDialect::Clap
+        } else {
+            NoteDialect::None
+        },
+        midi: false,
     };
     // SAFETY: the extension id matches the vtable type.
     let Some(ext) = (unsafe { instance.extension::<clap_plugin_note_ports>(CLAP_EXT_NOTE_PORTS) })
@@ -539,14 +570,66 @@ fn note_dialect(instance: &ClapInstance, instrument: bool) -> NoteDialect {
     unsafe {
         let mut info: clap_note_port_info = std::mem::zeroed();
         if count(instance.plugin, true) == 0 || !get(instance.plugin, 0, true, &mut info) {
-            NoteDialect::None
-        } else if info.supported_dialects & CLAP_NOTE_DIALECT_CLAP != 0 {
+            return NotePort {
+                dialect: NoteDialect::None,
+                midi: false,
+            };
+        }
+        let midi = info.supported_dialects & CLAP_NOTE_DIALECT_MIDI != 0;
+        let dialect = if info.supported_dialects & CLAP_NOTE_DIALECT_CLAP != 0 {
             NoteDialect::Clap
-        } else if info.supported_dialects & CLAP_NOTE_DIALECT_MIDI != 0 {
+        } else if midi {
             NoteDialect::Midi
         } else {
             NoteDialect::None
-        }
+        };
+        NotePort { dialect, midi }
+    }
+}
+
+/// The note expression standing in for a controller on ports without MIDI,
+/// with the expression value for the seven-bit data.
+fn controller_expression(controller: u8, value: u8) -> Option<(clap_note_expression, f64)> {
+    let expression = match controller {
+        1 => CLAP_NOTE_EXPRESSION_VIBRATO,
+        7 => CLAP_NOTE_EXPRESSION_VOLUME,
+        10 => CLAP_NOTE_EXPRESSION_PAN,
+        11 => CLAP_NOTE_EXPRESSION_EXPRESSION,
+        74 => CLAP_NOTE_EXPRESSION_BRIGHTNESS,
+        _ => return None,
+    };
+    // All five accept `0..=1`; for volume that is silence to unity gain.
+    Some((expression, f64::from(value.min(127)) / 127.0))
+}
+
+/// The `clap.render` mode for an activation. Plugins with a hard real-time
+/// requirement (hardware proxies) stay in real-time mode.
+fn select_render_mode(offline: bool, hard_realtime: bool) -> RenderMode {
+    match (offline, hard_realtime) {
+        (false, _) => RenderMode::Realtime,
+        (true, false) => RenderMode::Offline,
+        (true, true) => RenderMode::RealtimeRequired,
+    }
+}
+
+/// Tells an inactive plugin how it will be driven. Main thread only. `None`
+/// when the plugin has no render extension or refused the mode.
+fn apply_render_mode(instance: &ClapInstance, offline: bool) -> Option<RenderMode> {
+    // SAFETY: the extension id matches the vtable type.
+    let ext = unsafe { instance.extension::<clap_plugin_render>(CLAP_EXT_RENDER) }?;
+    let set = ext.set?;
+    // SAFETY: main-thread calls on a live, inactive plugin.
+    unsafe {
+        let hard = ext
+            .has_hard_realtime_requirement
+            .is_some_and(|f| f(instance.plugin));
+        let mode = select_render_mode(offline, hard);
+        let raw = if mode == RenderMode::Offline {
+            CLAP_RENDER_OFFLINE
+        } else {
+            CLAP_RENDER_REALTIME
+        };
+        set(instance.plugin, raw).then_some(mode)
     }
 }
 
@@ -574,7 +657,12 @@ pub(crate) fn scan_module(module: &'static ClapModule, path: &str) -> Vec<Discov
             let spec = match ClapInstance::create(module, &descriptor.id) {
                 Ok(instance) => {
                     let (inputs, outputs) = port_layout(&instance, instrument);
-                    device_spec(&descriptor.id, &inputs, &outputs, read_params(&instance).0)
+                    device_spec(
+                        &descriptor.id,
+                        &inputs,
+                        &outputs,
+                        read_params(&instance).specs,
+                    )
                 }
                 Err(_) => {
                     let inputs: &[u32] = if instrument { &[] } else { &[2] };
@@ -597,6 +685,15 @@ pub(crate) fn scan_clap(path: &Path) -> Vec<DiscoveredPlugin> {
     scan_module(module, name)
 }
 
+/// The id of the first plugin a module lists.
+pub(crate) fn first_plugin_id(path: &Path) -> Result<Option<String>, HostError> {
+    Ok(ClapModule::load(path)?
+        .descriptors()
+        .into_iter()
+        .next()
+        .map(|d| d.id))
+}
+
 // ============================================================================
 // Controller (main thread)
 // ============================================================================
@@ -605,7 +702,9 @@ pub struct ClapController {
     instance: Arc<ClapInstance>,
     spec: DeviceSpec,
     slots: Arc<[ParamSlot]>,
+    summaries: Vec<PluginParamSummary>,
     instrument: bool,
+    render_mode: Option<RenderMode>,
     attached: Arc<AtomicBool>,
 }
 
@@ -630,12 +729,14 @@ impl ClapController {
         let instance = ClapInstance::create(module, bundle_id)?;
         let instrument = descriptor.is_instrument();
         let (inputs, outputs) = port_layout(&instance, instrument);
-        let (params, slots) = read_params(&instance);
+        let params = read_params(&instance);
         Ok(Self {
-            spec: device_spec(bundle_id, &inputs, &outputs, params),
+            spec: device_spec(bundle_id, &inputs, &outputs, params.specs),
             instance: Arc::new(instance),
-            slots: slots.into(),
+            slots: params.slots.into(),
+            summaries: params.summaries,
             instrument,
+            render_mode: None,
             attached: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -714,11 +815,13 @@ impl PluginController for ClapController {
         let (inputs, outputs) = port_layout(&self.instance, self.instrument);
         check_port_layout(&inputs)?;
         check_port_layout(&outputs)?;
-        let dialect = note_dialect(&self.instance, self.instrument);
+        let notes = note_port(&self.instance, self.instrument);
         self.instance
             .shared
             .restart_requested
             .store(false, Ordering::Release);
+        // Set while inactive so plugins that configure at activation see it.
+        self.render_mode = apply_render_mode(&self.instance, config.offline);
         if plugin_call!(
             self.instance,
             activate,
@@ -746,7 +849,7 @@ impl PluginController for ClapController {
             events: Vec::with_capacity(MAX_RAW_EVENTS),
             ids: native_index(&self.slots),
             slots: self.slots.clone(),
-            dialect,
+            notes,
             started: false,
             failed: false,
             steady_time: 0,
@@ -756,6 +859,7 @@ impl PluginController for ClapController {
         Ok(Activation {
             processor: Box::new(processor),
             latency_frames,
+            bend_by_expression: !notes.midi && notes.dialect == NoteDialect::Clap,
         })
     }
 
@@ -793,17 +897,24 @@ impl PluginController for ClapController {
     fn load_state(&mut self, state: &[u8]) -> Result<(), HostError> {
         let load = self.state_extension()?.load;
         let load = load.ok_or(HostError::StateUnsupported)?;
-        let mut rest = state;
+        let state = decode_clap(state)?;
+        let mut rest: &[u8] = &state;
         let stream = clap_istream {
             ctx: ptr::from_mut(&mut rest).cast(),
             read: Some(read_state),
         };
         // SAFETY: the stream and its context outlive the call.
-        if unsafe { load(self.instance.plugin, &stream) } {
-            Ok(())
-        } else {
-            Err(HostError::StateFailed)
+        if !unsafe { load(self.instance.plugin, &stream) } {
+            return Err(HostError::StateFailed);
         }
+        self.idle(&mut |_| {});
+        if !self.instance.active.load(Ordering::Acquire) {
+            let params = read_params(&self.instance);
+            self.spec.params = params.specs;
+            self.slots = params.slots.into();
+            self.summaries = params.summaries;
+        }
+        Ok(())
     }
 
     fn open_editor(
@@ -836,6 +947,36 @@ impl PluginController for ClapController {
         {
             plugin_call!(self.instance, on_main_thread);
         }
+    }
+
+    fn current_values(&mut self) -> Vec<(ParamIdx, f32)> {
+        // SAFETY: the extension id matches the vtable type.
+        let get = unsafe {
+            self.instance
+                .extension::<clap_plugin_params>(CLAP_EXT_PARAMS)
+                .and_then(|ext| ext.get_value)
+        };
+        let Some(get) = get else {
+            return Vec::new();
+        };
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let mut value = 0.0;
+                // SAFETY: main-thread query with an owned out-parameter.
+                unsafe { get(self.instance.plugin, slot.native_id, &mut value) }
+                    .then(|| (ParamIdx(i as u16), slot.from_native(value)))
+            })
+            .collect()
+    }
+
+    fn param_summaries(&self) -> Vec<PluginParamSummary> {
+        self.summaries.clone()
+    }
+
+    fn render_mode(&self) -> Option<RenderMode> {
+        self.render_mode
     }
 }
 
@@ -1024,7 +1165,7 @@ struct ClapProcessor {
     events: Vec<RawEvent>,
     ids: Box<[(u32, u16)]>,
     slots: Arc<[ParamSlot]>,
-    dialect: NoteDialect,
+    notes: NotePort,
     started: bool,
     failed: bool,
     steady_time: i64,
@@ -1097,22 +1238,48 @@ impl ClapProcessor {
         }
     }
 
-    fn push_tuning(&mut self, time: u32, note_id: i32, key: i16, semitones: f32) {
+    /// `note_id`, `channel` and `key` of `-1` address every voice.
+    fn push_expression(
+        &mut self,
+        time: u32,
+        expression_id: clap_note_expression,
+        (note_id, channel, key): (i32, i16, i16),
+        value: f64,
+    ) {
         self.push(RawEvent {
             expression: clap_event_note_expression {
                 header: header::<clap_event_note_expression>(time, CLAP_EVENT_NOTE_EXPRESSION),
-                expression_id: CLAP_NOTE_EXPRESSION_TUNING,
+                expression_id,
                 note_id,
                 port_index: 0,
-                channel: 0,
+                channel,
                 key,
-                value: f64::from(semitones.clamp(-120.0, 120.0)),
+                value,
+            },
+        });
+    }
+
+    fn push_tuning(&mut self, time: u32, note_id: i32, key: i16, semitones: f32) {
+        self.push_expression(
+            time,
+            CLAP_NOTE_EXPRESSION_TUNING,
+            (note_id, 0, key),
+            f64::from(semitones.clamp(-120.0, 120.0)),
+        );
+    }
+
+    fn push_midi(&mut self, time: u32, data: [u8; 3]) {
+        self.push(RawEvent {
+            midi: clap_event_midi {
+                header: header::<clap_event_midi>(time, CLAP_EVENT_MIDI),
+                port_index: 0,
+                data,
             },
         });
     }
 
     fn push_note(&mut self, time: u32, on: bool, note_id: i32, key: i16, velocity: f32) {
-        match self.dialect {
+        match self.notes.dialect {
             NoteDialect::None => {}
             NoteDialect::Clap => {
                 let kind = if on {
@@ -1135,13 +1302,7 @@ impl ClapProcessor {
                 let status = if on { 0x90 } else { 0x80 };
                 // A zero note-on velocity would read as note-off.
                 let velocity = ((velocity * 127.0).round() as u8).max(u8::from(on));
-                self.push(RawEvent {
-                    midi: clap_event_midi {
-                        header: header::<clap_event_midi>(time, CLAP_EVENT_MIDI),
-                        port_index: 0,
-                        data: [status, key as u8 & 0x7f, velocity.min(127)],
-                    },
-                });
+                self.push_midi(time, [status, key as u8 & 0x7f, velocity.min(127)]);
             }
         }
     }
@@ -1172,7 +1333,7 @@ impl ClapProcessor {
                 tuning_semitones,
             } => {
                 self.push_note(time, true, note.note_id, note.key, velocity);
-                if self.dialect == NoteDialect::Clap && tuning_semitones != 0.0 {
+                if self.notes.dialect == NoteDialect::Clap && tuning_semitones != 0.0 {
                     self.push_tuning(time, note.note_id, note.key, tuning_semitones);
                 }
             }
@@ -1184,8 +1345,23 @@ impl ClapProcessor {
                 semitones_from_key,
                 ..
             } => {
-                if self.dialect == NoteDialect::Clap {
+                if self.notes.dialect == NoteDialect::Clap {
                     self.push_tuning(time, note.note_id, note.key, semitones_from_key);
+                }
+            }
+            PluginEvent::ControlChange { controller, value } => {
+                if self.notes.midi {
+                    self.push_midi(time, control_change_bytes(controller, value));
+                } else if self.notes.dialect == NoteDialect::Clap
+                    && let Some((expression, value)) = controller_expression(controller, value)
+                {
+                    self.push_expression(time, expression, (-1, -1, -1), value);
+                }
+            }
+            // Without MIDI input the kernel bends through note tuning instead.
+            PluginEvent::PitchBend { value } => {
+                if self.notes.midi {
+                    self.push_midi(time, pitch_bend_bytes(value));
                 }
             }
         }

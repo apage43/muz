@@ -12,6 +12,8 @@ use vst3::{ComRef, uid};
 thread_local! {
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static QUIET: Cell<bool> = const { Cell::new(false) };
+    /// Whether the controller maps the pitch wheel.
+    static MAP_BEND: Cell<bool> = const { Cell::new(true) };
 }
 
 fn log(line: impl FnOnce() -> String) {
@@ -40,7 +42,26 @@ struct Plugin {
 }
 
 impl Class for Plugin {
-    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+    type Interfaces = (IComponent, IAudioProcessor, IEditController, IMidiMapping);
+}
+
+impl IMidiMappingTrait for Plugin {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus: int32,
+        channel: int16,
+        number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        // CC 1 drives a listed parameter; the wheel drives an unlisted one.
+        let target = match (bus, channel, number) {
+            (0, 0, 1) => 22,
+            (0, 0, 129) if MAP_BEND.get() => 99,
+            _ => return kResultFalse,
+        };
+        unsafe { *id = target };
+        kResultOk
+    }
 }
 
 impl Drop for Plugin {
@@ -683,4 +704,151 @@ fn editor_contract_and_ui_edits() {
     host.close_editor(handle).unwrap();
     assert_eq!(take_log(), ["view.removed", "view.setFrame false"]);
     host.unload(handle).unwrap();
+}
+
+fn midi_block(map_bend: bool) -> Vec<String> {
+    MAP_BEND.set(map_bend);
+    let module = module();
+    let mut host = MainThreadHost::new();
+    let controller = Vst3Controller::from_module(&module, CID_HEX).unwrap();
+    let handle = host.attach(Box::new(controller)).unwrap();
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(3), 5)
+        .unwrap();
+    take_log();
+    let gesture = |sample_offset, kind| GestureEvent {
+        sample_offset,
+        kind,
+    };
+    let events = [
+        gesture(
+            0,
+            GestureKind::NoteOn {
+                voice_slot: 0,
+                voicing_id: DefId(1),
+                tone_id: DefId(1),
+                pitch_midi: 60.0,
+                velocity: 1.0,
+            },
+        ),
+        gesture(1, GestureKind::ControlChange { cc: 1, value: 1.0 }),
+        gesture(2, GestureKind::ControlChange { cc: 64, value: 1.0 }),
+        gesture(3, GestureKind::PitchBend { semitones: 2.0 }),
+        gesture(4, GestureKind::Keyswitch { key: 24 }),
+    ];
+    let (mut left, mut right) = (vec![0.0; 128], vec![0.0; 128]);
+    let mut outputs = [&mut left[..], &mut right[..]];
+    let mut audio = AudioBlock {
+        inputs: &[],
+        sidechain: &[],
+        outputs: &mut outputs,
+        frames: 128,
+        sample_rate: 48_000,
+    };
+    let transport = TransportSlice {
+        start_tick: ScoreTick(0),
+        end_tick: ScoreTick(5_120),
+        start_frame: 0,
+        frames: 128,
+    };
+    kernel.process(transport, &events, &mut audio);
+    let log = take_log();
+    QUIET.set(true);
+    assert_eq!(
+        heap_ops_during(|| kernel.process(transport, &events, &mut audio)),
+        0
+    );
+    QUIET.set(false);
+    MAP_BEND.set(true);
+    log
+}
+
+#[test]
+fn midi_reaches_mapped_parameters_and_keyswitches_become_notes() {
+    assert_eq!(
+        midi_block(true),
+        [
+            "setProcessing 1",
+            "1 param 22 1",
+            "3 param 99 1",
+            "0 on 60 0",
+            "4 on 24 0",
+            "68 off 24",
+        ]
+    );
+    // Without a wheel mapping the bend becomes tuning expression.
+    assert_eq!(
+        midi_block(false),
+        [
+            "setProcessing 1",
+            "1 param 22 1",
+            "0 on 60 0",
+            // 0.5 + 2 / 240.
+            "3 tune 0.5083333333333333",
+            "4 on 24 0",
+            "68 off 24",
+        ]
+    );
+}
+
+#[test]
+fn state_files_in_every_encoding_and_parameter_summaries() {
+    let module = module();
+    let mut host = MainThreadHost::new();
+    let controller = Vst3Controller::from_module(&module, CID_HEX).unwrap();
+    let handle = host.attach(Box::new(controller)).unwrap();
+
+    let summaries = host.param_summaries(handle).unwrap();
+    let shape: Vec<_> = summaries
+        .iter()
+        .map(|p| (p.id, p.name.as_str(), p.default, p.is_stepped))
+        .collect();
+    assert_eq!(shape, [(11, "Gain", 1.0, false), (22, "Gain", 0.0, true)]);
+    assert_eq!(host.resolve_param(handle, "p22"), Ok(ParamIdx(1)));
+
+    let gain = 0.25_f64.to_le_bytes();
+    // A `.vstpreset` with component and controller chunks.
+    let mut preset = b"VST3\x01\0\0\0".to_vec();
+    preset.extend_from_slice(CID_HEX.as_bytes());
+    preset.extend_from_slice(&57_u64.to_le_bytes());
+    preset.extend_from_slice(&gain);
+    preset.push(7);
+    preset.extend_from_slice(b"List\x02\0\0\0");
+    for (id, offset, len) in [(b"Comp", 48_u64, 8_u64), (b"Cont", 56, 1)] {
+        preset.extend_from_slice(id);
+        preset.extend_from_slice(&offset.to_le_bytes());
+        preset.extend_from_slice(&len.to_le_bytes());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let load = |host: &mut MainThreadHost, bytes: &[u8]| {
+        let path = dir.path().join("plugin.state");
+        std::fs::write(&path, bytes).unwrap();
+        take_log();
+        host.load_state_file(handle, &path).unwrap();
+        take_log()
+    };
+    assert_eq!(
+        load(&mut host, &preset),
+        ["setComponentState", "controller.setState 7"]
+    );
+    assert_eq!(host.save_state(handle).unwrap()[8..16], gain);
+    // Raw component bytes, as earlier installations saved them.
+    assert_eq!(
+        load(&mut host, &0.75_f64.to_le_bytes()),
+        ["setComponentState"]
+    );
+    assert_eq!(
+        host.save_state(handle).unwrap()[8..16],
+        0.75_f64.to_le_bytes()
+    );
+    // 0.25 in a JSON envelope.
+    assert_eq!(
+        load(&mut host, br#"{"state_base64":"AAAAAAAA0D8="}"#),
+        ["setComponentState"]
+    );
+    assert_eq!(host.save_state(handle).unwrap()[8..16], gain);
+    assert_eq!(
+        host.load_state(handle, b"CcnK preset"),
+        Err(HostError::LegacyPresetState)
+    );
 }

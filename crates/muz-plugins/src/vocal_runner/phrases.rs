@@ -1,0 +1,290 @@
+//! Breath-phrase planning, content digests and the worker request payload.
+
+use crate::lru::key_digest;
+use muz_proto::{VocalNoteSegment, VocalSynthRequest};
+use serde::Serialize;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+/// Rest that separates two phrases when a request names none.
+pub const DEFAULT_PHRASE_GAP_S: f64 = 0.5;
+/// Phrases are also divided so that none sings for longer than this.
+pub const MAX_PHRASE_SECONDS: f64 = 22.0;
+/// Silence requested before a phrase's first note (less at the song start).
+pub const PHRASE_PAD_LEAD_S: f64 = 0.30;
+/// Silence requested after a phrase's last note.
+pub const PHRASE_PAD_TAIL_S: f64 = 0.35;
+/// Version of the batched `phrases` worker protocol.
+pub const WORKER_PROTOCOL_VERSION: u32 = 2;
+const WORKER_BACKEND: &str = "soulx";
+const DEFAULT_CONTROL: &str = "score";
+const DEFAULT_CFG: f32 = 3.5;
+const DEFAULT_STEPS: u32 = 40;
+const DEFAULT_SEED: u64 = 42;
+/// Absorbs floating-point error when comparing a rest against the gap.
+const GAP_TOLERANCE_S: f64 = 1e-9;
+
+/// One breath phrase of a vocal track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VocalPhrase {
+    /// Song frame at which the phrase's audio begins.
+    pub start_frame: u64,
+    /// A self-contained request: note times are relative to `start_frame`,
+    /// `total_frames` is the phrase length and `request_digest` identifies the
+    /// phrase's content wherever it sits in the song.
+    pub request: VocalSynthRequest,
+}
+
+/// Size and modification time of the voice prompt and of its sidecar metadata,
+/// so that replacing either file invalidates cached audio.
+fn prompt_revision(request: &VocalSynthRequest) -> Vec<u8> {
+    let Some(prompt) = request.prompt_wav.as_deref() else {
+        return Vec::new();
+    };
+    let prompt = Path::new(prompt);
+    let mut revision = Vec::new();
+    for path in [prompt.to_path_buf(), prompt.with_extension("meta.json")] {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                revision.push(1);
+                revision.extend_from_slice(&meta.len().to_le_bytes());
+                revision.extend_from_slice(&modified.to_le_bytes());
+            }
+            Err(_) => revision.push(0),
+        }
+    }
+    revision
+}
+
+/// SHA-256 over every field of `request` and the prompt files it names.
+pub(crate) fn content_digest(domain: &str, request: &VocalSynthRequest) -> String {
+    // Serialization covers all fields, including ones added to the protocol.
+    // It cannot fail: the type holds only strings, numbers and lists.
+    let body = serde_json::to_vec(request).unwrap_or_default();
+    key_digest(&[domain.as_bytes(), &body, &prompt_revision(request)])
+}
+
+/// Rounds to 0.1 ms so a phrase keeps its digest when moved within the song.
+fn tidy(seconds: f64) -> f64 {
+    (seconds * 1e4).round() / 1e4
+}
+
+/// Divides validated notes into phrases: a new one starts after a rest of at
+/// least `phrase_gap_s`, or when the phrase would exceed
+/// [`MAX_PHRASE_SECONDS`]. Slurs and the syllables of a hyphenated word are
+/// never separated.
+fn group(notes: &[VocalNoteSegment], gap_s: f64) -> Vec<Vec<&VocalNoteSegment>> {
+    let mut sorted: Vec<_> = notes.iter().collect();
+    sorted.sort_by(|a, b| a.onset_s.total_cmp(&b.onset_s));
+    let mut groups: Vec<Vec<&VocalNoteSegment>> = Vec::new();
+    // Latest release in the current phrase; notes may overlap.
+    let mut end = f64::NEG_INFINITY;
+    for note in sorted {
+        let joins = groups.last().is_some_and(|phrase| {
+            let tied = note.slur || phrase.last().is_some_and(|p| p.lyric.ends_with('-'));
+            tied || (note.onset_s - end < gap_s - GAP_TOLERANCE_S
+                && note.release_s - phrase[0].onset_s <= MAX_PHRASE_SECONDS)
+        });
+        if joins && let Some(phrase) = groups.last_mut() {
+            phrase.push(note);
+            end = end.max(note.release_s);
+        } else {
+            groups.push(vec![note]);
+            end = note.release_s;
+        }
+    }
+    groups
+}
+
+/// Plans the phrases of a validated request. Phrases starting at or after the
+/// end of the song are omitted.
+pub(crate) fn plan(request: &VocalSynthRequest) -> Vec<VocalPhrase> {
+    let rate = f64::from(request.sample_rate);
+    let gap = request.phrase_gap_s.unwrap_or(DEFAULT_PHRASE_GAP_S);
+    group(&request.notes, gap)
+        .into_iter()
+        .filter_map(|notes| {
+            let first = notes.first()?.onset_s;
+            let start_frame = ((first - PHRASE_PAD_LEAD_S).max(0.0) * rate).round() as u64;
+            if start_frame >= request.total_frames {
+                return None;
+            }
+            let start_s = start_frame as f64 / rate;
+            // A note held past the end of the song does not lengthen the phrase.
+            let song_end = request.total_frames as f64 / rate;
+            let release = notes
+                .iter()
+                .fold(first, |end, n| end.max(n.release_s))
+                .min(song_end);
+            let duration = tidy(release + PHRASE_PAD_TAIL_S - start_s).max(PHRASE_PAD_TAIL_S);
+            let mut phrase = VocalSynthRequest {
+                request_digest: String::new(),
+                voice_id: request.voice_id.clone(),
+                sample_rate: request.sample_rate,
+                total_frames: (duration * rate).round() as u64,
+                notes: notes
+                    .into_iter()
+                    .map(|note| VocalNoteSegment {
+                        onset_s: tidy(note.onset_s - start_s),
+                        release_s: tidy(note.release_s - start_s),
+                        ..note.clone()
+                    })
+                    .collect(),
+                prompt_wav: request.prompt_wav.clone(),
+                prompt_text: request.prompt_text.clone(),
+                control_mode: request.control_mode.clone(),
+                cfg: request.cfg,
+                steps: request.steps,
+                seed: request.seed,
+                phrase_gap_s: request.phrase_gap_s,
+            };
+            phrase.request_digest = content_digest("mz-vocal-phrase-1", &phrase);
+            Some(VocalPhrase {
+                start_frame,
+                request: phrase,
+            })
+        })
+        .collect()
+}
+
+/// One line of worker input. The flattened top level is a complete
+/// [`VocalSynthRequest`] for the first pending phrase; `phrases` describes every
+/// pending phrase in the batched SoulX-Singer worker form.
+#[derive(Serialize)]
+pub(crate) struct WorkerPayload<'a> {
+    #[serde(flatten)]
+    request: &'a VocalSynthRequest,
+    protocol: u32,
+    backend: &'static str,
+    phrases: Vec<WorkerPhrase<'a>>,
+}
+
+#[derive(Serialize)]
+struct WorkerPhrase<'a> {
+    id: &'a str,
+    output_path: String,
+    track: &'a str,
+    phrase_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_text: Option<&'a str>,
+    control: &'a str,
+    cfg: f32,
+    steps: u32,
+    seed: u64,
+    pad_lead_s: f64,
+    pad_tail_s: f64,
+    duration_s: f64,
+    options: serde_json::Map<String, serde_json::Value>,
+    notes: Vec<WorkerNote>,
+}
+
+#[derive(Serialize)]
+struct WorkerNote {
+    start_s: f64,
+    end_s: f64,
+    pitch: u8,
+    velocity: f64,
+    lyric: String,
+    slur: bool,
+    /// ARPAbet override, sent when the note carries no lyric.
+    phonemes: Option<String>,
+    expr: serde_json::Value,
+}
+
+impl WorkerNote {
+    fn new(note: &VocalNoteSegment) -> Self {
+        let written = note.lyric.trim();
+        let phones = note.phones.join("-");
+        let (lyric, phonemes) = match (written.is_empty(), note.slur) {
+            (false, true) => (written, None),
+            (true, true) => ("~", None),
+            (false, false) => (written, None),
+            (true, false) if phones.is_empty() => ("ah", None),
+            (true, false) => (phones.as_str(), Some(phones.clone())),
+        };
+        // Decimal rounding keeps `f32` noise out of the JSON.
+        let round = |v: f32| (f64::from(v) * 1000.0).round() / 1000.0;
+        let mut expr = serde_json::Map::new();
+        let vibrato = if note.vibrato_depth_cents > 0.0 {
+            serde_json::json!({
+                "rate_hz": round(note.vibrato_rate_hz),
+                "depth_cents": round(note.vibrato_depth_cents),
+                "delay_ms": (f64::from(note.vibrato_delay_s) * 1000.0).round(),
+            })
+        } else {
+            false.into()
+        };
+        expr.insert("vibrato".into(), vibrato);
+        for (key, cents) in [
+            ("scoop_cents", note.scoop_cents),
+            ("fall_cents", note.fall_cents),
+        ] {
+            if cents != 0.0 {
+                expr.insert(key.into(), round(cents).into());
+            }
+        }
+        if note.glide_from_midi.is_some() && note.glide_s > 0.0 {
+            expr.insert("glide_ms".into(), tidy(note.glide_s * 1000.0).into());
+        }
+        Self {
+            start_s: note.onset_s,
+            end_s: note.release_s,
+            pitch: note.pitch_midi.round().clamp(0.0, 127.0) as u8,
+            velocity: round(note.velocity),
+            lyric: lyric.to_owned(),
+            slur: note.slur,
+            phonemes,
+            expr: expr.into(),
+        }
+    }
+}
+
+/// A phrase awaiting synthesis.
+pub(crate) struct Pending<'a> {
+    pub(crate) index: usize,
+    pub(crate) request: &'a VocalSynthRequest,
+    pub(crate) output_path: &'a Path,
+}
+
+/// `None` when nothing is pending.
+pub(crate) fn payload<'a>(pending: &[Pending<'a>]) -> Option<WorkerPayload<'a>> {
+    let phrases = pending
+        .iter()
+        .map(|p| {
+            let request = p.request;
+            WorkerPhrase {
+                id: &request.request_digest,
+                output_path: p.output_path.to_string_lossy().into_owned(),
+                track: &request.voice_id,
+                phrase_index: p.index,
+                prompt: request.prompt_wav.as_deref().map(|prompt| {
+                    std::path::absolute(prompt)
+                        .map_or_else(|_| prompt.to_owned(), |p| p.to_string_lossy().into_owned())
+                }),
+                prompt_text: request.prompt_text.as_deref(),
+                control: request.control_mode.as_deref().unwrap_or(DEFAULT_CONTROL),
+                cfg: request.cfg.unwrap_or(DEFAULT_CFG),
+                steps: request.steps.unwrap_or(DEFAULT_STEPS),
+                seed: request.seed.unwrap_or(DEFAULT_SEED),
+                pad_lead_s: PHRASE_PAD_LEAD_S,
+                pad_tail_s: PHRASE_PAD_TAIL_S,
+                duration_s: tidy(request.total_frames as f64 / f64::from(request.sample_rate)),
+                options: serde_json::Map::new(),
+                notes: request.notes.iter().map(WorkerNote::new).collect(),
+            }
+        })
+        .collect();
+    Some(WorkerPayload {
+        request: pending.first()?.request,
+        protocol: WORKER_PROTOCOL_VERSION,
+        backend: WORKER_BACKEND,
+        phrases,
+    })
+}

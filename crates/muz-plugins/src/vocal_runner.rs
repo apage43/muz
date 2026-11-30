@@ -1,13 +1,36 @@
-//! Vocal synthesis through a JSON-stdio backend process or the built-in voice,
-//! memoized in a bounded LRU keyed by the request digest.
+//! Vocal synthesis through a JSON-stdio backend process or the built-in voice.
+//!
+//! An external backend receives a track one breath phrase at a time. Each run
+//! writes a single JSON request to its `stdin` whose top level is a
+//! [`VocalSynthRequest`] for the first pending phrase, extended with the
+//! batched SoulX-Singer form (`protocol`, `backend`, `phrases`). It answers on
+//! `stdout` with either
+//!
+//! * `{"ok": true, "audio_path": "..."}` (a [`VocalSynthResponse`]), having
+//!   rendered the top-level request; it is run again for the next phrase; or
+//! * `{"ok": true, "rendered": [id, ...]}`, having written each listed phrase
+//!   to its `output_path`.
+//!
+//! Phrases and whole tracks are memoized in a bounded LRU keyed by every request
+//! field.
 
-use crate::lru::{DiskLru, default_cache_dir, key_digest};
+mod phrases;
+
+use crate::lru::{DiskLru, default_cache_dir};
 use crate::vocal_formant;
 use muz_proto::{VocalSynthRequest, VocalSynthResponse};
+pub use phrases::{
+    DEFAULT_PHRASE_GAP_S, MAX_PHRASE_SECONDS, PHRASE_PAD_LEAD_S, PHRASE_PAD_TAIL_S, VocalPhrase,
+    WORKER_PROTOCOL_VERSION,
+};
+use phrases::{Pending, content_digest};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +46,12 @@ const MAX_RESPONSE_LINE: u64 = 1 << 20;
 const STDERR_TAIL: usize = 4096;
 /// Time allowed for a backend to exit after answering.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// Audio a backend may return beyond a phrase's requested length.
+const MAX_OVERRUN_SECONDS: u64 = 10;
+const STAGING_PREFIX: &str = ".mz-staging-";
+/// Each pending phrase after the first extends a run's timeout by this fraction
+/// of the base timeout (a minute at the default).
+const EXTRA_PHRASE_DIVISOR: u32 = 15;
 const EXTENSION: &str = "wav";
 const EXTERNAL_TAG: &str = "external";
 
@@ -54,6 +83,11 @@ pub enum VocalError {
     SampleRateMismatch {
         expected: u32,
         found: u32,
+    },
+    /// Stereo channels of different lengths.
+    ChannelLengthMismatch {
+        left: usize,
+        right: usize,
     },
 }
 
@@ -95,6 +129,18 @@ pub struct VocalRenderOutput {
     /// The cached WAV, absent when it could not be stored. It remains subject to
     /// later eviction.
     pub audio_path: Option<PathBuf>,
+    /// How each phrase was obtained. Empty for built-in renders and whole-track
+    /// cache hits.
+    pub phrases: Vec<VocalPhraseRender>,
+}
+
+/// One assembled phrase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VocalPhraseRender {
+    pub start_frame: u64,
+    /// Content digest, the phrase's cache key.
+    pub digest: String,
+    pub cache_hit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,16 +212,11 @@ impl VocalCache {
     }
 
     fn key(request: &VocalSynthRequest) -> String {
-        key_digest(&[
-            b"mz-vocal-1",
-            request.request_digest.as_bytes(),
-            &request.sample_rate.to_le_bytes(),
-            &request.total_frames.to_le_bytes(),
-        ])
+        content_digest("mz-vocal-2", request)
     }
 
-    /// A usable cached render. External renders satisfy any backend; built-in
-    /// renders only satisfy the same built-in voice.
+    /// A usable cached render of the whole track. External renders satisfy any
+    /// backend; built-in renders only satisfy the same built-in voice.
     fn lookup(
         &self,
         request: &VocalSynthRequest,
@@ -191,21 +232,62 @@ impl VocalCache {
             }
             _ => return None,
         };
-        match read_wav(Cursor::new(entry.data), request) {
-            Ok((left, right)) => Some(VocalRenderOutput {
-                sample_rate: request.sample_rate,
-                left,
-                right,
-                source,
-                cache_hit: true,
-                audio_path: Some(entry.path),
-            }),
+        let frames = request.total_frames as usize;
+        match decode_wav(Cursor::new(entry.data), request.sample_rate, frames) {
+            Ok((mut left, mut right)) => {
+                left.resize(frames, 0.0);
+                right.resize(frames, 0.0);
+                Some(VocalRenderOutput {
+                    sample_rate: request.sample_rate,
+                    left,
+                    right,
+                    source,
+                    cache_hit: true,
+                    audio_path: Some(entry.path),
+                    phrases: Vec::new(),
+                })
+            }
             Err(_) => {
                 let _ = self.lru.remove(&key);
                 None
             }
         }
     }
+
+    /// A cached external render of one phrase.
+    fn lookup_phrase(&self, request: &VocalSynthRequest) -> Option<Stereo> {
+        let key = &request.request_digest;
+        let entry = self.lru.get(key).ok()??;
+        if entry.tag != EXTERNAL_TAG {
+            return None;
+        }
+        let limit = phrase_limit(request);
+        decode_wav(Cursor::new(entry.data), request.sample_rate, limit)
+            .inspect_err(|_| {
+                let _ = self.lru.remove(key);
+            })
+            .ok()
+    }
+
+    /// Stores audio, returning its path. A cache write failure must not discard
+    /// a finished render.
+    fn store(
+        &self,
+        key: &str,
+        sample_rate: u32,
+        (left, right): (&[f32], &[f32]),
+        tag: &str,
+    ) -> Result<Option<PathBuf>, VocalError> {
+        let wav = encode_wav(sample_rate, left, right)?;
+        Ok(self.lru.put(key, &wav, tag).ok().flatten())
+    }
+}
+
+type Stereo = (Vec<f32>, Vec<f32>);
+
+fn phrase_limit(request: &VocalSynthRequest) -> usize {
+    let overrun = u64::from(request.sample_rate) * MAX_OVERRUN_SECONDS;
+    request.total_frames.saturating_add(overrun) as usize
 }
 
 fn validate(request: &VocalSynthRequest) -> Result<(), VocalError> {
@@ -213,30 +295,47 @@ fn validate(request: &VocalSynthRequest) -> Result<(), VocalError> {
     let finite = request.notes.iter().all(|n| {
         [n.onset_s, n.release_s, n.pitch_midi, n.glide_s]
             .iter()
+            .chain(&n.glide_from_midi)
+            .all(|v| v.is_finite())
+            && [
+                n.vibrato_rate_hz,
+                n.vibrato_depth_cents,
+                n.vibrato_delay_s,
+                n.velocity,
+                n.scoop_cents,
+                n.fall_cents,
+            ]
+            .iter()
             .all(|v| v.is_finite())
     });
+    let parameters = request.cfg.is_none_or(f32::is_finite)
+        && request
+            .phrase_gap_s
+            .is_none_or(|g| g.is_finite() && g >= 0.0);
     if request.request_digest.is_empty()
         || !(1_000..=384_000).contains(&rate)
         || request.total_frames > rate * MAX_SECONDS
         || request.notes.len() > MAX_NOTES
         || !finite
+        || !parameters
     {
         return Err(VocalError::InvalidRequest);
     }
     Ok(())
 }
 
-/// Reads at most `total_frames`, padding with silence. Mono is duplicated and
-/// extra channels are ignored.
-fn read_wav<R: Read>(
+/// Reads at most `max_frames`. Mono is duplicated, extra channels are ignored
+/// and non-finite samples become silence.
+pub(crate) fn decode_wav<R: Read>(
     source: R,
-    request: &VocalSynthRequest,
-) -> Result<(Vec<f32>, Vec<f32>), VocalError> {
+    sample_rate: u32,
+    max_frames: usize,
+) -> Result<Stereo, VocalError> {
     let mut reader = hound::WavReader::new(source)?;
     let spec = reader.spec();
-    if spec.sample_rate != request.sample_rate {
+    if spec.sample_rate != sample_rate {
         return Err(VocalError::SampleRateMismatch {
-            expected: request.sample_rate,
+            expected: sample_rate,
             found: spec.sample_rate,
         });
     }
@@ -248,8 +347,7 @@ fn read_wav<R: Read>(
     if channels == 0 {
         return Err(unsupported());
     }
-    let frames = request.total_frames as usize;
-    let wanted = frames.saturating_mul(channels);
+    let wanted = max_frames.saturating_mul(channels);
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float if spec.bits_per_sample == 32 => reader
             .samples::<f32>()
@@ -266,12 +364,10 @@ fn read_wav<R: Read>(
         _ => return Err(unsupported()),
     };
     let channel = |c: usize| {
-        let mut out: Vec<f32> = samples
+        samples
             .chunks_exact(channels)
             .map(|frame| if frame[c].is_finite() { frame[c] } else { 0.0 })
-            .collect();
-        out.resize(frames, 0.0);
-        out
+            .collect()
     };
     Ok((channel(0), channel(1.min(channels - 1))))
 }
@@ -319,8 +415,17 @@ impl Drop for Reaper {
     }
 }
 
+#[derive(Deserialize)]
+struct WorkerResponse {
+    #[serde(flatten)]
+    response: VocalSynthResponse,
+    /// Ids of the phrases a batching worker wrote.
+    #[serde(default)]
+    rendered: Option<Vec<String>>,
+}
+
 /// First line of `stdout` that parses as a response; log lines are skipped.
-fn read_response(mut stdout: impl BufRead) -> Option<VocalSynthResponse> {
+fn read_response(mut stdout: impl BufRead) -> Option<WorkerResponse> {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -348,14 +453,13 @@ fn keep_tail(mut source: impl Read) -> String {
     String::from_utf8_lossy(&tail).into_owned()
 }
 
-/// Sends one request line to a new backend process and returns its answer.
+/// Sends one JSON line to a new backend process and returns its answer.
 fn call_backend(
     program: &Path,
     args: &[OsString],
     timeout: Duration,
-    request: &VocalSynthRequest,
-) -> Result<(VocalSynthResponse, Reaper), VocalError> {
-    let mut line = serde_json::to_vec(request).map_err(io::Error::from)?;
+    mut line: Vec<u8>,
+) -> Result<(WorkerResponse, Reaper), VocalError> {
     line.push(b'\n');
     let mut child = Command::new(program)
         .args(args)
@@ -402,34 +506,174 @@ fn call_backend(
     }
 }
 
-fn run_external(
-    program: &Path,
-    args: &[OsString],
+/// Scratch directory for batch outputs, removed on drop. Its name keeps it
+/// outside the cache's managed files.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new(root: &Path) -> io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::path::absolute(root.join(format!(
+            "{STAGING_PREFIX}{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )))?;
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Job<'a> {
+    /// Position of the first phrase with this content.
+    index: usize,
+    request: &'a VocalSynthRequest,
+    output_path: PathBuf,
+}
+
+struct Backend<'a> {
+    program: &'a Path,
+    args: &'a [OsString],
     timeout: Duration,
+}
+
+fn load_phrase(
+    cache: &VocalCache,
+    path: &Path,
     request: &VocalSynthRequest,
-) -> Result<(Vec<f32>, Vec<f32>), VocalError> {
-    let (response, mut child) = call_backend(program, args, timeout, request)?;
-    let audio = if response.ok {
-        let path = response
-            .audio_path
-            .filter(|p| !p.is_empty())
-            .ok_or(VocalError::MissingAudioPath);
-        path.and_then(|path| {
-            let file = std::fs::File::open(path)?;
-            read_wav(BufReader::new(file), request)
-        })
-    } else {
-        Err(VocalError::Backend {
-            error: response.error,
-        })
-    };
-    // Let a well-behaved backend finish its own cleanup; `Reaper` stops the rest.
-    child.wait_until(Instant::now() + EXIT_GRACE);
-    audio
+) -> Result<Stereo, VocalError> {
+    let file = std::fs::File::open(path)?;
+    let audio = decode_wav(
+        BufReader::new(file),
+        request.sample_rate,
+        phrase_limit(request),
+    )?;
+    cache.store(
+        &request.request_digest,
+        request.sample_rate,
+        (&audio.0, &audio.1),
+        EXTERNAL_TAG,
+    )?;
+    Ok(audio)
+}
+
+/// Runs the backend until every job has audio. Each finished phrase is cached
+/// at once, so a later failure does not discard it.
+fn run_jobs(
+    command: &Backend<'_>,
+    cache: &VocalCache,
+    mut jobs: Vec<Job<'_>>,
+    done: &mut BTreeMap<String, Stereo>,
+) -> Result<(), VocalError> {
+    loop {
+        let pending: Vec<_> = jobs
+            .iter()
+            .map(|job| Pending {
+                index: job.index,
+                request: job.request,
+                output_path: &job.output_path,
+            })
+            .collect();
+        let Some(payload) = phrases::payload(&pending) else {
+            return Ok(());
+        };
+        let line = serde_json::to_vec(&payload).map_err(io::Error::from)?;
+        // One run may render every pending phrase, so allow for each extra one.
+        let extra = u32::try_from(jobs.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let timeout = command
+            .timeout
+            .saturating_add((command.timeout / EXTRA_PHRASE_DIVISOR).saturating_mul(extra));
+        let (reply, mut child) = call_backend(command.program, command.args, timeout, line)?;
+        let WorkerResponse { response, rendered } = reply;
+        let before = jobs.len();
+        let result = if !response.ok {
+            // Keep whatever a batch finished before failing.
+            for job in &jobs {
+                let _ = load_phrase(cache, &job.output_path, job.request);
+            }
+            Err(VocalError::Backend {
+                error: response.error,
+            })
+        } else if let Some(rendered) = rendered {
+            let mut remaining = Vec::new();
+            let mut result = Ok(());
+            for job in jobs.drain(..) {
+                if result.is_ok() && rendered.contains(&job.request.request_digest) {
+                    match load_phrase(cache, &job.output_path, job.request) {
+                        Ok(audio) => {
+                            done.insert(job.request.request_digest.clone(), audio);
+                        }
+                        Err(error) => result = Err(error),
+                    }
+                } else {
+                    remaining.push(job);
+                }
+            }
+            jobs = remaining;
+            result.and_then(|()| {
+                (jobs.len() < before)
+                    .then_some(())
+                    .ok_or(VocalError::MissingAudioPath)
+            })
+        } else {
+            let job = jobs.remove(0);
+            response
+                .audio_path
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(job.output_path.clone()).filter(|p| p.is_file()))
+                .ok_or(VocalError::MissingAudioPath)
+                .and_then(|path| load_phrase(cache, &path, job.request))
+                .map(|audio| {
+                    done.insert(job.request.request_digest.clone(), audio);
+                })
+        };
+        // Let a well-behaved backend finish its own cleanup; `Reaper` stops the
+        // rest.
+        child.wait_until(Instant::now() + EXIT_GRACE);
+        result?;
+    }
+}
+
+/// Sums phrase audio onto the song timeline; padding of neighbouring phrases
+/// may overlap.
+fn assemble(
+    total_frames: usize,
+    phrases: &[VocalPhrase],
+    audio: &BTreeMap<String, Stereo>,
+) -> Stereo {
+    let mut mix = (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
+    for phrase in phrases {
+        let Some((left, right)) = audio.get(&phrase.request.request_digest) else {
+            continue;
+        };
+        let start = (phrase.start_frame as usize).min(total_frames);
+        for (target, source) in [(&mut mix.0, left), (&mut mix.1, right)] {
+            for (out, &sample) in target[start..].iter_mut().zip(source) {
+                *out += sample;
+            }
+        }
+    }
+    mix
+}
+
+/// The phrases `request` is synthesized in by an external backend.
+pub fn plan_vocal_phrases(request: &VocalSynthRequest) -> Result<Vec<VocalPhrase>, VocalError> {
+    validate(request)?;
+    Ok(phrases::plan(request))
 }
 
 /// Renders `request` through `backend`, memoized in `cache`. `fresh` skips the
-/// lookup and overwrites the entry.
+/// lookups and overwrites the entries.
+///
+/// External backends are only asked for phrases missing from the cache. Without
+/// a backend, cached external phrases are used when they cover the whole track,
+/// and the built-in voice otherwise.
 pub fn synthesize_vocals_with(
     request: &VocalSynthRequest,
     cache: &VocalCache,
@@ -440,39 +684,94 @@ pub fn synthesize_vocals_with(
     if !fresh && let Some(hit) = cache.lookup(request, backend) {
         return Ok(hit);
     }
-    let (left, right, source, tag) = match backend {
+    let frames = request.total_frames as usize;
+    let phrases = phrases::plan(request);
+    let mut audio = BTreeMap::new();
+    if !fresh {
+        for phrase in &phrases {
+            if let Some(hit) = cache.lookup_phrase(&phrase.request) {
+                audio.insert(phrase.request.request_digest.clone(), hit);
+            }
+        }
+    }
+    let renders: Vec<_> = phrases
+        .iter()
+        .map(|p| VocalPhraseRender {
+            start_frame: p.start_frame,
+            digest: p.request.request_digest.clone(),
+            cache_hit: audio.contains_key(&p.request.request_digest),
+        })
+        .collect();
+    let all_cached = renders.iter().all(|r| r.cache_hit);
+
+    let external = match backend {
         VocalBackend::Command {
             program,
             args,
             timeout,
         } => {
-            let (left, right) = run_external(program, args, *timeout, request)?;
-            (left, right, VocalSource::ExternalBackend, EXTERNAL_TAG)
+            let staging = Staging::new(cache.root())?;
+            let mut jobs: Vec<Job<'_>> = Vec::new();
+            for (index, phrase) in phrases.iter().enumerate() {
+                let digest = &phrase.request.request_digest;
+                // Repeated phrases share one render.
+                if !audio.contains_key(digest)
+                    && !jobs.iter().any(|j| j.request.request_digest == *digest)
+                {
+                    jobs.push(Job {
+                        index,
+                        request: &phrase.request,
+                        output_path: staging.0.join(format!("{digest}.wav")),
+                    });
+                }
+            }
+            let command = Backend {
+                program,
+                args,
+                timeout: *timeout,
+            };
+            run_jobs(&command, cache, jobs, &mut audio)?;
+            true
         }
-        VocalBackend::Builtin => {
-            let mono = vocal_formant::render(request);
-            (
-                mono.clone(),
-                mono,
-                VocalSource::BuiltinFormant,
-                vocal_formant::VERSION,
-            )
-        }
+        VocalBackend::Builtin => !renders.is_empty() && all_cached,
     };
-    let wav = encode_wav(request.sample_rate, &left, &right)?;
-    // A cache write failure must not discard a finished render.
-    let audio_path = cache
-        .lru
-        .put(&VocalCache::key(request), &wav, tag)
-        .ok()
-        .flatten();
+
+    let (left, right, source, tag, phrases, cache_hit) = if external {
+        let (left, right) = assemble(frames, &phrases, &audio);
+        let cache_hit = !renders.is_empty() && all_cached;
+        (
+            left,
+            right,
+            VocalSource::ExternalBackend,
+            EXTERNAL_TAG,
+            renders,
+            cache_hit,
+        )
+    } else {
+        let mono = vocal_formant::render(request);
+        (
+            mono.clone(),
+            mono,
+            VocalSource::BuiltinFormant,
+            vocal_formant::VERSION,
+            Vec::new(),
+            false,
+        )
+    };
+    let audio_path = cache.store(
+        &VocalCache::key(request),
+        request.sample_rate,
+        (&left, &right),
+        tag,
+    )?;
     Ok(VocalRenderOutput {
         sample_rate: request.sample_rate,
         left,
         right,
         source,
-        cache_hit: false,
+        cache_hit,
         audio_path,
+        phrases,
     })
 }
 
