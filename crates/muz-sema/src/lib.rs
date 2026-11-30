@@ -306,4 +306,106 @@ patch full_inst() : Instrument {
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Mseg { .. })));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::ZoneReader { .. })));
     }
+
+    #[test]
+    fn stereo_misuse_errors_osc_triangle_bandlimited_and_device_metadata() {
+        // 1. `stereo(...)` outside top-level `out stereo(l, r)` must emit E0212
+        let bad_scaled = QueryDb::check_source_once(
+            "bad_stereo_scaled.mz",
+            r#"
+patch bad_scaled() : Instrument {
+  node o1 = osc.sine(note.freq)
+  node o2 = osc.sine(note.freq * 1.01)
+  out stereo(o1, o2) * 0.5
+}
+"#,
+        );
+        assert!(
+            bad_scaled.diagnostics.iter().any(|d| d.code == "E0212"),
+            "expected E0212 for `out stereo(l, r) * g`, got {:?}",
+            bad_scaled.diagnostics
+        );
+
+        let bad_bound = QueryDb::check_source_once(
+            "bad_stereo_bound.mz",
+            r#"
+patch bad_bound() : Instrument {
+  node o1 = osc.sine(note.freq)
+  node o2 = osc.sine(note.freq * 1.01)
+  node s = stereo(o1, o2)
+  out s
+}
+"#,
+        );
+        assert!(
+            bad_bound.diagnostics.iter().any(|d| d.code == "E0212"),
+            "expected E0212 for `node s = stereo(l, r)`, got {:?}",
+            bad_bound.diagnostics
+        );
+
+        // 2. `osc.triangle` lowers to band-limited `PatchOp::Osc { waveform: 3, .. }`
+        let tri = QueryDb::check_source_once(
+            "tri.mz",
+            r#"
+patch tri_synth() : Instrument {
+  node t = osc.triangle(note.freq)
+  out stereo(t * env.adsr(5ms, 50ms, 0.5, 50ms))
+}
+"#,
+        );
+        assert!(tri.diagnostics.is_empty(), "{:?}", tri.diagnostics);
+        let prog = &tri.patches["tri_synth"].program;
+        assert!(
+            prog.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Osc { waveform: 3, .. })),
+            "osc.triangle must lower to band-limited PatchOp::Osc {{ waveform: 3 }}"
+        );
+        assert!(
+            !prog
+                .ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::OscTriangle { .. })),
+            "osc.triangle must not emit naive PatchOp::OscTriangle"
+        );
+
+        // 3. Canonical DeviceSpec metadata updates
+        let specs = builtin_device_specs();
+        let find_spec = |id: &str| specs.iter().find(|s| s.type_id == id).unwrap();
+
+        let stutter = find_spec("fx.stutter");
+        assert_eq!(
+            stutter.params[2].scale,
+            muz_types::ParamScale::Linear { min: -2.0, max: 4.0 }
+        );
+
+        let transient = find_spec("fx.transient");
+        assert_eq!(
+            transient.params[0].scale,
+            muz_types::ParamScale::Decibel {
+                min_db: -36.0,
+                max_db: 36.0
+            }
+        );
+        assert_eq!(
+            transient.params[1].scale,
+            muz_types::ParamScale::Decibel {
+                min_db: -36.0,
+                max_db: 36.0
+            }
+        );
+
+        let delay = find_spec("fx.delay");
+        assert_eq!(delay.params[4].id, "damping");
+        assert_eq!(delay.params[4].default_value, 0.0);
+
+        let zones = find_spec("sampler.zones");
+        let zone_ids: Vec<&str> = zones.params.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            zone_ids,
+            vec!["gain_db", "pan", "release_s", "velocity_track", "attack_ms"]
+        );
+        assert_eq!(zones.params[3].default_value, 1.0);
+        assert_eq!(zones.params[4].default_value, 2.0);
+    }
 }

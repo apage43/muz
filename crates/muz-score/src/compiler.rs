@@ -18,7 +18,7 @@ use muz_sema::{
 use muz_syntax::*;
 use muz_types::{
     AudioEdge, AutomationSegment, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
-    DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
+    DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
     GateDecl as TypeGateDecl, GateRule, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
     ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology, StrumDirection, TempoCurve,
     TickSpan, TieFrom, TrackBinding, VoiceMode,
@@ -2220,24 +2220,12 @@ fn build_session_topology(
     let mut track_out_nodes: BTreeMap<String, NodeId> = BTreeMap::new();
     let mut track_inst_aliases: BTreeMap<String, NodeId> = BTreeMap::new();
     let mut bus_out_nodes: BTreeMap<String, NodeId> = bus_nodes.clone();
-    let mut pending_sidechains: Vec<(NodeId, String, f32)> = Vec::new();
+    let mut pending_sidechains: Vec<(NodeId, String, f32, String, ByteSpan)> = Vec::new();
     let track_names: BTreeSet<String> = track_decls.iter().map(|(_, t)| t.name.name.clone()).collect();
-    let mut automated_track_faders: BTreeSet<String> = BTreeSet::new();
     let mut automated_sends: BTreeSet<(String, String)> = BTreeSet::new();
     for (_, auto) in automate_decls {
         let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
-        if full_path.len() == 2
-            && track_names.contains(full_path[0])
-            && matches!(full_path[1], "gain" | "gain_db" | "level" | "pan")
-        {
-            automated_track_faders.insert(full_path[0].to_owned());
-        } else if full_path.len() == 3
-            && track_names.contains(full_path[0])
-            && full_path[1] == "out"
-            && matches!(full_path[2], "gain" | "gain_db" | "level" | "pan")
-        {
-            automated_track_faders.insert(full_path[0].to_owned());
-        } else if full_path.len() >= 3
+        if full_path.len() >= 3
             && (track_names.contains(full_path[0]) || bus_names_seen.contains(full_path[0]))
             && full_path[1] == "send"
         {
@@ -2260,7 +2248,7 @@ fn build_session_topology(
 
         let inst_id = alloc_node();
         let inst_path = format!("{}.instrument", tr.name.name);
-        let inst_val = eval_device_value(mk, &tr.device, eval);
+        let inst_val = eval_device_value(mk, &tr.device, eval, diagnostics);
         track_inst_aliases.insert(format!("{}.{}", tr.name.name, inst_val.short_name), inst_id);
         if let Some(vm) = &inst_val.voice_mode {
             voice_mode = vm.clone();
@@ -2268,20 +2256,20 @@ fn build_session_topology(
         let (mut inst_dev, sc) = inst_val.into_instance(inst_id, inst_path);
         inst_dev.voice_mode = voice_mode;
         if let Some((src, db)) = sc {
-            pending_sidechains.push((inst_id, src, db));
+            pending_sidechains.push((inst_id, src, db, mk.clone(), tr.device.span));
         }
         devices.push(inst_dev);
 
         let mut prev_node = inst_id;
         let mut insert_nodes = Vec::new();
         for ins_expr in &tr.inserts {
-            let fx_vals = eval_fx_chain_values(mk, ins_expr, eval);
+            let fx_vals = eval_fx_chain_values(mk, ins_expr, eval, diagnostics);
             for fx_val in fx_vals {
                 let fx_id = alloc_node();
                 let fx_path = format!("{}.{}", tr.name.name, fx_val.short_name);
                 let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
                 if let Some((src, db)) = sc {
-                    pending_sidechains.push((fx_id, src, db));
+                    pending_sidechains.push((fx_id, src, db, mk.clone(), ins_expr.span));
                 }
                 devices.push(fx_dev);
                 edges.push(AudioEdge {
@@ -2304,31 +2292,31 @@ fn build_session_topology(
             .unwrap_or(0.0)
             .clamp(-1.0, 1.0) as f32;
 
-        let edge_gain_db = if automated_track_faders.contains(&tr.name.name) {
-            let out_id = alloc_node();
-            devices.push(DeviceInstanceSpec {
-                node_id: out_id,
-                path: format!("{}.out", tr.name.name),
-                spec: bus_spec.clone(),
-                param_values: vec![(ParamIdx(0), send_gain_db), (ParamIdx(1), pan)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            edges.push(AudioEdge {
-                from: prev_node,
-                to: out_id,
-                gain_db: 0.0,
-                is_sidechain: false,
-            });
-            insert_nodes.push(out_id);
-            prev_node = out_id;
-            0.0
-        } else {
-            send_gain_db
-        };
+        // Always emit a dedicated post-insert stereo fader/pan stage (`{track}.out`) so
+        // `track ... pan = ...` is preserved uniformly, post-fader sends and sidechain taps
+        // always tap after `tr.gain_db` & `tr.pan`, and adding fader automation never shifts
+        // send levels or topology.
+        let pre_fader_node = prev_node;
+        let out_id = alloc_node();
+        devices.push(DeviceInstanceSpec {
+            node_id: out_id,
+            path: format!("{}.out", tr.name.name),
+            spec: bus_spec.clone(),
+            param_values: vec![(ParamIdx(0), send_gain_db), (ParamIdx(1), pan)],
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: None,
+            plugin_bundle_id: None,
+            extra: None,
+        });
+        edges.push(AudioEdge {
+            from: pre_fader_node,
+            to: out_id,
+            gain_db: 0.0,
+            is_sidechain: false,
+        });
+        insert_nodes.push(out_id);
+        prev_node = out_id;
 
         let target_bus_node = *bus_nodes
             .get(&tr.output_bus.name)
@@ -2336,12 +2324,16 @@ fn build_session_topology(
         edges.push(AudioEdge {
             from: prev_node,
             to: target_bus_node,
-            gain_db: edge_gain_db,
+            gain_db: 0.0,
             is_sidechain: false,
         });
         for sr in &extra_sends {
             if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
-                let from_node = if sr.pre_fader { inst_id } else { prev_node };
+                let from_node = if sr.pre_fader {
+                    pre_fader_node
+                } else {
+                    prev_node
+                };
                 if automated_sends.contains(&(tr.name.name.clone(), sr.bus_id.clone())) {
                     let send_nid = alloc_node();
                     devices.push(DeviceInstanceSpec {
@@ -2400,7 +2392,9 @@ fn build_session_topology(
         let bus_in_nid = bus_nodes[&b.name.name];
         let mut fx_vals_all = Vec::new();
         for ins_expr in &b.inserts {
-            fx_vals_all.extend(eval_fx_chain_values(mk, ins_expr, eval));
+            for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
+                fx_vals_all.push((fx_val, ins_expr.span));
+            }
         }
 
         let gain_db = b.gain_db.map_or(0.0, |(db, _)| db);
@@ -2426,12 +2420,12 @@ fn build_session_topology(
                 bus_dev.path = format!("{}.in", b.name.name);
                 bus_dev.param_values = vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)];
             }
-            for fx_val in fx_vals_all {
+            for (fx_val, ins_span) in fx_vals_all {
                 let fx_id = alloc_node();
                 let fx_path = format!("{}.{}", b.name.name, fx_val.short_name);
                 let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
                 if let Some((src, db)) = sc {
-                    pending_sidechains.push((fx_id, src, db));
+                    pending_sidechains.push((fx_id, src, db, mk.clone(), ins_span));
                 }
                 devices.push(fx_dev);
                 edges.push(AudioEdge {
@@ -2552,17 +2546,39 @@ fn build_session_topology(
     }
 
     // Resolve sidechain edges (tapping post-insert/post-fader track or bus output)
-    for (dest_node, src_name, sc_gain_db) in pending_sidechains {
-        if devices.iter().any(|d| d.node_id == dest_node && d.spec.sidechain_in_channels > 0)
-            && let Some(&src_node) = track_out_nodes
-                .get(&src_name)
-                .or_else(|| bus_out_nodes.get(&src_name))
+    for (dest_node, src_name, sc_gain_db, sc_file, sc_span) in pending_sidechains {
+        if src_name.is_empty() {
+            continue;
+        }
+        if !devices
+            .iter()
+            .any(|d| d.node_id == dest_node && d.spec.sidechain_in_channels > 0)
+        {
+            continue;
+        }
+        if let Some(&src_node) = track_out_nodes
+            .get(&src_name)
+            .or_else(|| bus_out_nodes.get(&src_name))
         {
             edges.push(AudioEdge {
                 from: src_node,
                 to: dest_node,
                 gain_db: sc_gain_db,
                 is_sidechain: true,
+            });
+        } else {
+            let available_tracks: Vec<&str> = track_out_nodes.keys().map(String::as_str).collect();
+            let available_buses: Vec<&str> = bus_out_nodes.keys().map(String::as_str).collect();
+            diagnostics.push(Diagnostic {
+                code: "E0307".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: sc_file,
+                span: sc_span,
+                message: format!(
+                    "unresolved sidechain target `{src_name}` (no declared track or bus with that name); available tracks: [{}]; available buses: [{}]",
+                    available_tracks.join(", "),
+                    available_buses.join(", ")
+                ),
             });
         }
     }
@@ -2671,7 +2687,35 @@ fn build_session_topology(
             });
             continue;
         };
-        let pidx = resolve_param_idx(&dev.spec, param_name).unwrap_or(ParamIdx(0));
+        let pidx = if let Some(idx) = resolve_param_idx(&dev.spec, param_name) {
+            idx
+        } else if dev.spec.category == DeviceCategory::ExternalPlugin && dev.spec.params.is_empty()
+        {
+            ParamIdx(0)
+        } else {
+            let valid_params: Vec<&str> = dev.spec.params.iter().map(|p| p.id.as_str()).collect();
+            let hint = if valid_params.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; valid parameters for `{}`: {}",
+                    dev.spec.type_id,
+                    valid_params.join(", ")
+                )
+            };
+            diagnostics.push(Diagnostic {
+                code: "E0306".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mk.clone(),
+                span: auto.span,
+                message: format!(
+                    "unknown parameter `{param_name}` on automation target `{}` (device `{}`){hint}",
+                    full_path.join("."),
+                    dev.path
+                ),
+            });
+            continue;
+        };
         let (target_node, param) = (dev.node_id, pidx);
 
         match &auto.body {
@@ -2718,7 +2762,8 @@ fn build_session_topology(
                         .as_ref()
                         .and_then(|sr| matching_sections(&spine, Some(sr)).first().map(|s| s.span.start))
                         .unwrap_or(ScoreTick::ZERO);
-                    let smooth = c.interp != CurveInterp::Step;
+                    let ramp = c.interp != CurveInterp::Step;
+                    let is_smooth = c.interp == CurveInterp::Smooth;
                     let waypoints: Vec<(ScoreTick, f32, bool)> = c
                         .points
                         .iter()
@@ -2728,7 +2773,7 @@ fn build_session_topology(
                             } else {
                                 (x * CANONICAL_PPQ as f64).round() as i64
                             };
-                            (ScoreTick(base_tick.0 + t), y as f32, smooth)
+                            (ScoreTick(base_tick.0 + t), y as f32, ramp)
                         })
                         .collect();
                     let span = TickSpan {
@@ -2744,7 +2789,7 @@ fn build_session_topology(
                         span,
                         from_value,
                         to_value,
-                        smooth,
+                        smooth: is_smooth,
                         waypoints,
                     });
                 }
@@ -2764,7 +2809,12 @@ fn build_session_topology(
     }
 }
 
-fn eval_device_value(mod_key: &str, expr: &Expr, eval: &mut Evaluator) -> DeviceVal {
+fn eval_device_value(
+    mod_key: &str,
+    expr: &Expr,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> DeviceVal {
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(Value::Device(d)) => *d,
         Ok(Value::PatchRef { name, compiled }) => {
@@ -2780,6 +2830,32 @@ fn eval_device_value(mod_key: &str, expr: &Expr, eval: &mut Evaluator) -> Device
                 param_values,
                 voice_mode: None,
                 patch: Some(compiled.program),
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+                sidechain: None,
+            }
+        }
+        Err(msg) => {
+            diagnostics.push(Diagnostic {
+                code: "E0302".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mod_key.to_owned(),
+                span: expr.span,
+                message: msg,
+            });
+            let spec = eval.builtins["synth.studio"].clone();
+            let param_values = spec
+                .params
+                .iter()
+                .map(|p| (p.index, p.default_value))
+                .collect();
+            DeviceVal {
+                short_name: "studio".to_owned(),
+                spec,
+                param_values,
+                voice_mode: None,
+                patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
                 extra: None,
@@ -2808,10 +2884,24 @@ fn eval_device_value(mod_key: &str, expr: &Expr, eval: &mut Evaluator) -> Device
     }
 }
 
-fn eval_fx_chain_values(mod_key: &str, expr: &Expr, eval: &mut Evaluator) -> Vec<DeviceVal> {
+fn eval_fx_chain_values(
+    mod_key: &str,
+    expr: &Expr,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<DeviceVal> {
     let mut out = Vec::new();
-    if let Ok(v) = eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        collect_fx_values(v, &mut out);
+    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Ok(v) => collect_fx_values(v, &mut out),
+        Err(msg) => {
+            diagnostics.push(Diagnostic {
+                code: "E0302".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mod_key.to_owned(),
+                span: expr.span,
+                message: msg,
+            });
+        }
     }
     out
 }

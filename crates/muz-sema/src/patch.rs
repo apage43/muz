@@ -375,10 +375,21 @@ impl<'a> PatchLowerer<'a> {
                     if args.len() == 1 {
                         let (m, _) = self.lower_expr(&args[0].value, StateContext::OutExpr);
                         return (m, m);
-                    } else if args.len() >= 2 {
+                    } else if args.len() == 2 {
                         let (l, _) = self.lower_expr(&args[0].value, StateContext::OutExpr);
                         let (r, _) = self.lower_expr(&args[1].value, StateContext::OutExpr);
                         return (l, r);
+                    } else {
+                        self.error(
+                            "E0212",
+                            expr.span,
+                            format!(
+                                "`stereo(...)` expects 1 (mono-to-stereo) or 2 (left, right) arguments, found {}",
+                                args.len()
+                            ),
+                        );
+                        let z = self.push_op(PatchOp::Const(0.0));
+                        return (z, z);
                     }
                 }
             }
@@ -710,6 +721,11 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(PatchOp::Sqrt(src)), DimType::Signal)
             }
             "stereo" => {
+                self.error(
+                    "E0212",
+                    span,
+                    "`stereo(...)` is only valid as the top-level expression of `out stereo(left, right)` (using `stereo(...)` inside a subexpression or `node`/`let` binding would silently drop the right channel; apply scaling or processing to each channel separately inside `out stereo(l_expr, r_expr)`)",
+                );
                 let src = args
                     .first()
                     .map(|a| self.lower_expr(&a.value, ctx).0)
@@ -745,7 +761,7 @@ impl<'a> PatchLowerer<'a> {
                     DimType::Signal,
                 )
             }
-            "osc.sine" | "osc.saw" | "osc.triangle" | "osc.tri" => {
+            "osc.sine" | "osc.saw" => {
                 let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz);
                 if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
                     self.error(
@@ -757,10 +773,34 @@ impl<'a> PatchLowerer<'a> {
                 let state_slot = self.alloc_state(1);
                 let op = match path {
                     "osc.sine" => PatchOp::OscSine { state_slot, freq },
-                    "osc.saw" => PatchOp::OscSaw { state_slot, freq },
-                    _ => PatchOp::OscTriangle { state_slot, freq },
+                    _ => PatchOp::OscSaw { state_slot, freq },
                 };
                 (self.push_op(op), DimType::Signal)
+            }
+            "osc.triangle" | "osc.tri" => {
+                let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz);
+                if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
+                    self.error(
+                        "E0201",
+                        span,
+                        format!("`{path}` frequency expects `Hz`, found `{fdim}`"),
+                    );
+                }
+                let duty = self.push_op(PatchOp::Const(0.5));
+                let fm = self.push_op(PatchOp::Const(0.0));
+                let phase = self.push_op(PatchOp::Const(0.0));
+                let state_slot = self.alloc_state(1);
+                (
+                    self.push_op(PatchOp::Osc {
+                        state_slot,
+                        waveform: 3,
+                        freq,
+                        duty,
+                        fm,
+                        phase,
+                    }),
+                    DimType::Signal,
+                )
             }
             "osc.square" => {
                 let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz);

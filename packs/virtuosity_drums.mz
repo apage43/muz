@@ -662,15 +662,15 @@ let metal_zones = [
 ]
 
 // --- Calibrated Multi-Mic Sampler Builders -----------------------------------------
-fn acoustic(options = {}) = sampler.zones(acoustic_zones, options)
-fn room(options = {}) = sampler.zones(room_zones, options)
-fn room_light(options = {}) = sampler.zones(room_light_zones, options)
-fn overheads(options = {}) = sampler.zones(overheads_zones, options)
-fn full_overheads(options = {}) = sampler.zones(full_overheads_zones, options)
-fn closed_hat(options = {}) = sampler.zones(closed_hat_zones, merge({ gain_db: 15dB }, options))
-fn snare_room(options = {}) = sampler.zones(snare_room_zones, options)
-fn kick_attack(options = {}) = sampler.zones(kick_attack_zones, options)
-fn metal(options = {}) = sampler.zones(metal_zones, options)
+fn acoustic(options = {}) = sampler.zones(acoustic_zones, merge({ velocity_track: 0.2, attack_ms: 0.3, release_s: 0.04 }, options))
+fn room(options = {}) = sampler.zones(room_zones, merge({ velocity_track: 0.2, attack_ms: 0.3, release_s: 0.04 }, options))
+fn room_light(options = {}) = sampler.zones(room_light_zones, merge({ velocity_track: 0.2, attack_ms: 0.3, release_s: 0.04 }, options))
+fn overheads(options = {}) = sampler.zones(overheads_zones, merge({ velocity_track: 0.2, attack_ms: 0.3, release_s: 0.04 }, options))
+fn full_overheads(options = {}) = sampler.zones(full_overheads_zones, merge({ velocity_track: 0.2, attack_ms: 0.3, release_s: 0.04 }, options))
+fn closed_hat(options = {}) = sampler.zones(closed_hat_zones, merge({ gain_db: 15dB, velocity_track: 0.2, attack_ms: 0.3, release_s: 0.04 }, options))
+fn snare_room(options = {}) = sampler.zones(snare_room_zones, merge({ velocity_track: 0.8, attack_ms: 0.8 }, options))
+fn kick_attack(options = {}) = sampler.zones(kick_attack_zones, merge({ velocity_track: 0.8 }, options))
+fn metal(options = {}) = sampler.zones(metal_zones, merge({ velocity_track: 0.7 }, options))
 fn instrument(zones, options = {}) = sampler.zones(zones, options)
 
 // --- Original SFZ Multi-Mic Programs (8 programs) -----------------------------------

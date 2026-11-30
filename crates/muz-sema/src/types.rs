@@ -345,7 +345,7 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(1, "feedback", "feedback", lin(-1.0, 1.0), 0.35),
             param(2, "mix", "mix", lin(0.0, 1.0), 0.3),
             param(3, "ping_pong", "ping_pong", ParamScale::Boolean, 0.0),
-            param(4, "damping", "damping", lin(0.0, 1.0), 0.2),
+            param(4, "damping", "damping", lin(0.0, 1.0), 0.0),
         ]),
         mk("fx.eq", DeviceCategory::InsertFx, 0, vec![
             param(0, "frequency_hz", "frequency_hz", HZ, 1000.0),
@@ -362,6 +362,8 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(0, "gain_db", "gain_db", DB, 0.0),
             param(1, "pan", "pan", lin(-1.0, 1.0), 0.0),
             param(2, "release_s", "release_s", lin(0.0, 20.0), 0.035),
+            param(3, "velocity_track", "velocity_track", lin(0.0, 2.0), 1.0),
+            param(4, "attack_ms", "attack_ms", lin(0.0, 500.0), 2.0),
         ]),
         mk("synth.kit", DeviceCategory::Instrument, 0, vec![
             param(0, "gain_db", "gain_db", DB, 0.0),
@@ -473,8 +475,8 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(7, "mode", "mode", ParamScale::Stepped { steps: 3 }, 0.0),
         ]),
         mk("fx.transient", DeviceCategory::InsertFx, 0, vec![
-            param(0, "attack", "attack", lin(-1.0, 1.0), 0.0),
-            param(1, "sustain", "sustain", lin(-1.0, 1.0), 0.0),
+            param(0, "attack", "attack", ParamScale::Decibel { min_db: -36.0, max_db: 36.0 }, 0.0),
+            param(1, "sustain", "sustain", ParamScale::Decibel { min_db: -36.0, max_db: 36.0 }, 0.0),
             param(2, "fast_ms", "fast_ms", lin(0.5, 50.0), 5.0),
             param(3, "slow_ms", "slow_ms", lin(10.0, 300.0), 50.0),
             param(4, "mix", "mix", lin(0.0, 1.0), 1.0),
@@ -497,7 +499,7 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
         mk("fx.stutter", DeviceCategory::InsertFx, 0, vec![
             param(0, "active", "active", ParamScale::Boolean, 0.0),
             param(1, "slice_s", "slice_s", lin(0.01, 2.0), 0.125),
-            param(2, "rate", "rate", lin(0.25, 4.0), 1.0),
+            param(2, "rate", "rate", lin(-2.0, 4.0), 1.0),
             param(3, "reverse", "reverse", ParamScale::Boolean, 0.0),
             param(4, "tape_stop", "tape_stop", lin(0.0, 1.0), 0.0),
             param(5, "feedback", "feedback", lin(0.0, 0.95), 0.0),

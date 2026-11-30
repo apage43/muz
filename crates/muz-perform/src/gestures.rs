@@ -200,7 +200,7 @@ fn emit_automations(
         .filter(|a| target_node.is_none_or(|id| id == a.target_node))
     {
         if !a.waypoints.is_empty() {
-            for (idx, &(tick, val, smooth)) in a.waypoints.iter().enumerate() {
+            for (idx, &(tick, val, ramp)) in a.waypoints.iter().enumerate() {
                 let t0 = frame(spine.ticks_to_seconds(tick));
                 emit(
                     t0,
@@ -209,18 +209,67 @@ fn emit_automations(
                         value: val,
                     },
                 );
-                if smooth {
+                if ramp {
                     if let Some(&(next_tick, next_val, _)) = a.waypoints.get(idx + 1) {
                         let t1 = frame(spine.ticks_to_seconds(next_tick));
                         if t1 > t0 {
-                            emit(
-                                t0,
-                                GestureKind::ParamLinearRamp {
-                                    param: a.param,
-                                    target: next_val,
-                                    duration_frames: (t1 - t0).min(u32::MAX.into()) as u32,
-                                },
-                            );
+                            let total_frames = t1 - t0;
+                            if a.smooth && total_frames > 1 && (next_val - val).abs() > 1e-7 {
+                                // Subdivide smooth segments with Hermite smoothstep `t*t*(3 - 2*t)`
+                                // into dense linear ramp pieces (~10ms each, clamped to 8..=128).
+                                let target_step = (u64::from(sample_rate) / 100).max(1);
+                                let pieces = total_frames
+                                    .div_ceil(target_step)
+                                    .clamp(8, 128)
+                                    .min(total_frames) as usize;
+                                let mut prev_f = t0;
+                                let mut prev_v = val;
+                                for step in 1..=pieces {
+                                    let cur_f = if step == pieces {
+                                        t1
+                                    } else {
+                                        t0 + (total_frames * step as u64) / pieces as u64
+                                    };
+                                    if cur_f <= prev_f {
+                                        continue;
+                                    }
+                                    let u = (cur_f - t0) as f64 / total_frames as f64;
+                                    let s = u * u * (3.0 - 2.0 * u);
+                                    let target_v = (f64::from(val)
+                                        + (f64::from(next_val) - f64::from(val)) * s)
+                                        as f32;
+                                    if prev_f > t0 {
+                                        emit(
+                                            prev_f,
+                                            GestureKind::ParamSet {
+                                                param: a.param,
+                                                value: prev_v,
+                                            },
+                                        );
+                                    }
+                                    emit(
+                                        prev_f,
+                                        GestureKind::ParamLinearRamp {
+                                            param: a.param,
+                                            target: target_v,
+                                            duration_frames: (cur_f - prev_f)
+                                                .min(u32::MAX.into())
+                                                as u32,
+                                        },
+                                    );
+                                    prev_f = cur_f;
+                                    prev_v = target_v;
+                                }
+                            } else {
+                                emit(
+                                    t0,
+                                    GestureKind::ParamLinearRamp {
+                                        param: a.param,
+                                        target: next_val,
+                                        duration_frames: total_frames.min(u32::MAX.into()) as u32,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -1024,5 +1073,99 @@ part lead in verse : Poly {
                     ..
                 }
             )));
+    }
+
+    #[test]
+    fn smooth_curve_subdivides_with_smoothstep_while_linear_stays_flat() {
+        let spine = FormSpine {
+            sections: vec![SectionSpine {
+                id: "s".into(),
+                span: TickSpan {
+                    start: ScoreTick(0),
+                    end: ScoreTick(4 * CANONICAL_PPQ),
+                },
+                meter: Meter { beats: 4, unit: 4 },
+                meter_changes: vec![],
+                harmony: vec![],
+                tempo: TempoCurve::ConstantBpm(60.),
+            }],
+            ..Default::default()
+        };
+        let node = NodeId(7);
+        let p_smooth = ParamIdx(0);
+        let p_linear = ParamIdx(1);
+        let smooth_seg = AutomationSegment {
+            target_node: node,
+            node_path: "trk.smooth".into(),
+            param: p_smooth,
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(CANONICAL_PPQ),
+            },
+            from_value: 0.0,
+            to_value: 1.0,
+            smooth: true,
+            waypoints: vec![
+                (ScoreTick(0), 0.0, true),
+                (ScoreTick(CANONICAL_PPQ), 1.0, true),
+            ],
+        };
+        let linear_seg = AutomationSegment {
+            target_node: node,
+            node_path: "trk.linear".into(),
+            param: p_linear,
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(CANONICAL_PPQ),
+            },
+            from_value: 0.0,
+            to_value: 1.0,
+            smooth: false,
+            waypoints: vec![
+                (ScoreTick(0), 0.0, true),
+                (ScoreTick(CANONICAL_PPQ), 1.0, true),
+            ],
+        };
+        let rate = 1000;
+        let smooth_events =
+            lower_to_gestures(&[], &[], &[smooth_seg.clone()], Some(node), &spine, rate, 0, 1001);
+        let linear_events =
+            lower_to_gestures(&[], &[], &[linear_seg.clone()], Some(node), &spine, rate, 0, 1001);
+
+        let smooth_ramps: Vec<_> = smooth_events
+            .iter()
+            .filter(|e| matches!(e.kind, GestureKind::ParamLinearRamp { .. }))
+            .collect();
+        let linear_ramps: Vec<_> = linear_events
+            .iter()
+            .filter(|e| matches!(e.kind, GestureKind::ParamLinearRamp { .. }))
+            .collect();
+        assert!(
+            smooth_ramps.len() >= 8,
+            "expected smooth curve to subdivide into >= 8 linear ramp pieces, got {}",
+            smooth_ramps.len()
+        );
+        assert_eq!(linear_ramps.len(), 1, "linear curve must emit 1 flat ramp");
+
+        // Verify schedule chasing at 25%, 50%, 75% matches Hermite smoothstep t*t*(3 - 2*t)
+        let sched = GestureSchedule::new(&[smooth_seg, linear_seg], &spine, rate);
+        let chased = |param: ParamIdx, at: u64| -> f32 {
+            sched
+                .initial_state_at(node, at)
+                .into_iter()
+                .find_map(|e| match e.kind {
+                    GestureKind::ParamSet { param: p, value } if p == param => Some(value),
+                    _ => None,
+                })
+                .expect("expected chased ParamSet")
+        };
+        // Smoothstep(0.25) = 0.15625, Linear(0.25) = 0.25
+        assert!((chased(p_smooth, 250) - 0.15625).abs() < 0.01);
+        assert!((chased(p_linear, 250) - 0.25).abs() < 1e-4);
+        // Smoothstep(0.50) = 0.50
+        assert!((chased(p_smooth, 500) - 0.50).abs() < 0.01);
+        // Smoothstep(0.75) = 0.84375, Linear(0.75) = 0.75
+        assert!((chased(p_smooth, 750) - 0.84375).abs() < 0.01);
+        assert!((chased(p_linear, 750) - 0.75).abs() < 1e-4);
     }
 }

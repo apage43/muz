@@ -1510,7 +1510,7 @@ impl Evaluator {
                             &mut d.extra,
                             &mut d.sidechain,
                             &mut custom_id,
-                        );
+                        )?;
                     }
                     if let Some(id) = custom_id {
                         d.short_name = id;
@@ -3077,19 +3077,19 @@ impl Evaluator {
                     type_id,
                     Vec::new(),
                     merged,
-                ))));
+                )?)));
             }
             "rack" | "fx.rack" => {
-                return Ok(Value::Device(Box::new(self.build_rack_device(pos, named))));
+                return Ok(Value::Device(Box::new(self.build_rack_device(pos, named)?)));
             }
             "kit" | "synth.kit" => {
-                return Ok(Value::Device(Box::new(self.build_kit_device(pos, named))));
+                return Ok(Value::Device(Box::new(self.build_kit_device(pos, named)?)));
             }
             "sampler.sfz" => {
-                return Ok(Value::Device(Box::new(self.build_sfz_device(pos, named))));
+                return Ok(Value::Device(Box::new(self.build_sfz_device(pos, named)?)));
             }
             "sampler.zones" => {
-                return Ok(Value::Device(Box::new(self.build_zones_device(pos, named))));
+                return Ok(Value::Device(Box::new(self.build_zones_device(pos, named)?)));
             }
             "plugin" | "clap" | "vst3" => {
                 return Ok(Value::Device(Box::new(self.build_plugin_device(pos, named))));
@@ -3099,14 +3099,14 @@ impl Evaluator {
 
         if let Some(type_id) = resolve_builtin_type_id(name) {
             return Ok(Value::Device(Box::new(
-                self.build_builtin_device(type_id, pos, named),
+                self.build_builtin_device(type_id, pos, named)?,
             )));
         }
 
         // Fallback: treat unknown device call as custom DeviceVal (keeps backwards compatibility)
         Ok(Value::Device(Box::new(self.build_builtin_device(
             name, pos, named,
-        ))))
+        )?)))
     }
 
     fn build_builtin_device(
@@ -3114,7 +3114,7 @@ impl Evaluator {
         type_id: &str,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
-    ) -> DeviceVal {
+    ) -> Result<DeviceVal, String> {
         let spec = self.builtins.get(type_id).cloned().unwrap_or_else(|| DeviceSpec {
             type_id: type_id.to_owned(),
             category: DeviceCategory::Instrument,
@@ -3158,7 +3158,7 @@ impl Evaluator {
                             &mut extra,
                             &mut sidechain,
                             &mut custom_id,
-                        );
+                        )?;
                     }
                 }
                 other => {
@@ -3194,7 +3194,7 @@ impl Evaluator {
                 &mut extra,
                 &mut sidechain,
                 &mut custom_id,
-            );
+            )?;
         }
 
         let short_name = custom_id.unwrap_or_else(|| {
@@ -3206,7 +3206,7 @@ impl Evaluator {
                 .to_owned()
         });
 
-        DeviceVal {
+        Ok(DeviceVal {
             short_name,
             spec,
             param_values,
@@ -3216,7 +3216,7 @@ impl Evaluator {
             plugin_bundle_id: None,
             extra,
             sidechain,
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3231,7 +3231,7 @@ impl Evaluator {
         extra: &mut Option<Box<DeviceExtraSpec>>,
         sidechain: &mut Option<(String, f32)>,
         custom_id: &mut Option<String>,
-    ) {
+    ) -> Result<(), String> {
         match k {
             "id" => {
                 if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
@@ -3241,15 +3241,23 @@ impl Evaluator {
             "voice_mode" => {
                 *voice_mode = parse_voice_mode(v);
             }
-            "sidechain" if spec.sidechain_in_channels > 0 => match v {
-                Value::SendAt { target, gain_db } => {
-                    *sidechain = Some((target.clone(), *gain_db));
+            "sidechain" => {
+                if spec.sidechain_in_channels == 0 {
+                    return Err(format!(
+                        "device `{}` does not accept a `sidechain` input",
+                        spec.type_id
+                    ));
                 }
-                Value::Str(s) => {
-                    *sidechain = Some((s.clone(), 0.0));
+                match v {
+                    Value::SendAt { target, gain_db } => {
+                        *sidechain = Some((target.clone(), *gain_db));
+                    }
+                    Value::Str(s) if !s.is_empty() => {
+                        *sidechain = Some((s.clone(), 0.0));
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             "decay" | "decay_s" if spec.type_id == "fx.reverb" => {
                 if let Some(seconds) = v.as_f64() {
                     let feedback = (-6.9078 * 1423. / (seconds.max(0.01) * 48000.)).exp();
@@ -3280,6 +3288,11 @@ impl Evaluator {
                     }
                 }
             }
+            "release_ms" if spec.type_id == "sampler.zones" => {
+                if let Some(ms) = v.to_device_param_f32("release_ms") {
+                    set_param(param_values, ParamIdx(2), ms * 0.001);
+                }
+            }
             "asset" | "sfz" | "path" => {
                 if let Some(s) = v.as_str() {
                     *asset_path = Some(s.to_owned());
@@ -3305,13 +3318,30 @@ impl Evaluator {
                     if let Some(f) = v.to_device_param_f32(pid) {
                         set_param(param_values, pidx, f);
                     }
+                } else if self.builtins.contains_key(&spec.type_id) {
+                    let valid_params: Vec<&str> =
+                        spec.params.iter().map(|p| p.id.as_str()).collect();
+                    return Err(format!(
+                        "unknown parameter `{other}` for device `{}` (valid parameters: {})",
+                        spec.type_id,
+                        valid_params.join(", ")
+                    ));
                 }
             }
         }
+        Ok(())
     }
 
-    fn build_rack_device(&self, pos: Vec<Value>, named: BTreeMap<String, Value>) -> DeviceVal {
-        let mut base = self.build_builtin_device("fx.rack", Vec::new(), named.clone());
+    fn build_rack_device(
+        &self,
+        pos: Vec<Value>,
+        named: BTreeMap<String, Value>,
+    ) -> Result<DeviceVal, String> {
+        let mut dev_named = named.clone();
+        dev_named.remove("branches");
+        dev_named.remove("mods");
+        dev_named.remove("modulations");
+        let mut base = self.build_builtin_device("fx.rack", Vec::new(), dev_named)?;
         let branches_val = pos
             .first()
             .or_else(|| named.get("branches"))
@@ -3463,11 +3493,17 @@ impl Evaluator {
             branches,
             modulations,
         });
-        base
+        Ok(base)
     }
 
-    fn build_kit_device(&self, pos: Vec<Value>, named: BTreeMap<String, Value>) -> DeviceVal {
-        let mut base = self.build_builtin_device("synth.kit", Vec::new(), named.clone());
+    fn build_kit_device(
+        &self,
+        pos: Vec<Value>,
+        named: BTreeMap<String, Value>,
+    ) -> Result<DeviceVal, String> {
+        let mut dev_named = named.clone();
+        dev_named.remove("voices");
+        let mut base = self.build_builtin_device("synth.kit", Vec::new(), dev_named)?;
         let mut voices = Vec::new();
         let src = pos
             .first()
@@ -3503,10 +3539,14 @@ impl Evaluator {
         base.extra
             .get_or_insert_with(|| Box::new(DeviceExtraSpec::default()))
             .kit = Some(KitSpec { voices });
-        base
+        Ok(base)
     }
 
-    fn build_sfz_device(&self, pos: Vec<Value>, named: BTreeMap<String, Value>) -> DeviceVal {
+    fn build_sfz_device(
+        &self,
+        pos: Vec<Value>,
+        named: BTreeMap<String, Value>,
+    ) -> Result<DeviceVal, String> {
         let mut merged = named;
         let mut opts_rec = BTreeMap::new();
         let mut path_str = None;
@@ -3524,7 +3564,18 @@ impl Evaluator {
         for (k, v) in opts_rec {
             merged.entry(k).or_insert(v);
         }
-        let mut base = self.build_builtin_device("sampler.sfz", Vec::new(), merged.clone());
+        let mut dev_named = merged.clone();
+        for meta_key in [
+            "defines",
+            "source_overlays",
+            "overlays",
+            "articulations",
+            "default_articulation",
+            "max_voices",
+        ] {
+            dev_named.remove(meta_key);
+        }
+        let mut base = self.build_builtin_device("sampler.sfz", Vec::new(), dev_named)?;
         if let Some(p) = path_str {
             base.asset_path = Some(p);
         }
@@ -3596,10 +3647,14 @@ impl Evaluator {
                 .get_or_insert_with(|| Box::new(DeviceExtraSpec::default()))
                 .sfz_options = Some(sfz_opts);
         }
-        base
+        Ok(base)
     }
 
-    fn build_zones_device(&self, pos: Vec<Value>, named: BTreeMap<String, Value>) -> DeviceVal {
+    fn build_zones_device(
+        &self,
+        pos: Vec<Value>,
+        named: BTreeMap<String, Value>,
+    ) -> Result<DeviceVal, String> {
         let mut merged = named;
         let zones_val = pos
             .first()
@@ -3611,7 +3666,9 @@ impl Evaluator {
                 merged.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        let mut base = self.build_builtin_device("sampler.zones", Vec::new(), merged);
+        merged.remove("zones");
+        merged.remove("max_voices");
+        let mut base = self.build_builtin_device("sampler.zones", Vec::new(), merged)?;
         let mut zones = Vec::new();
         if let Value::List(xs) = zones_val {
             for x in xs {
@@ -3623,7 +3680,7 @@ impl Evaluator {
         base.extra
             .get_or_insert_with(|| Box::new(DeviceExtraSpec::default()))
             .zones = zones;
-        base
+        Ok(base)
     }
 
     fn build_plugin_device(&self, pos: Vec<Value>, named: BTreeMap<String, Value>) -> DeviceVal {
@@ -4618,6 +4675,8 @@ pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {
         (_, "tone") => "tone_hz",
         ("fx.drive", "bias") => "asymmetry",
         ("fx.morph_filter", "drive_db") => "drive",
+        ("fx.transient", "attack_db") => "attack",
+        ("fx.transient", "sustain_db") => "sustain",
         (_, "output") => "output_db",
         (_, "rate") => {
             if spec.params.iter().any(|p| p.id == "rate_hz") {

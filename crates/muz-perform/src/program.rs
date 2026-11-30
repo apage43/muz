@@ -396,15 +396,34 @@ pub fn apply_part_performance(
                 tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
             }
             PerformModifier::Slur { glide_s } => {
+                // Only tie/slur consecutive notes when the gap between previous note end
+                // and next note start is <= 0.125 beats (never across rests — avoids stuck notes).
+                const MAX_SLUR_GAP_TICKS: i64 = CANONICAL_PPQ / 8;
                 for idx in 1..tones.len() {
                     if tones[idx].voicing_id != tones[idx - 1].voicing_id
                         && tones[idx].tie_from.is_none()
                     {
-                        let prev = tones[idx - 1].tone_id;
-                        tones[idx].tie_from = Some(TieFrom {
-                            prev_tone: prev,
-                            glide: Seconds(*glide_s),
-                        });
+                        let prev = &tones[idx - 1];
+                        let has_tick_spans = prev.tick_span.end.0 > prev.tick_span.start.0
+                            || tones[idx].tick_span.start.0 > 0;
+                        let within_gap = if has_tick_spans {
+                            let gap_ticks = tones[idx].tick_span.start.0 - prev.tick_span.end.0;
+                            gap_ticks <= MAX_SLUR_GAP_TICKS
+                        } else {
+                            let beat_s = (spine
+                                .ticks_to_seconds(ScoreTick(CANONICAL_PPQ))
+                                .0
+                                - spine.ticks_to_seconds(ScoreTick::ZERO).0)
+                                .max(0.05);
+                            (tones[idx].onset.0 - prev.release.0) <= 0.125 * beat_s + 1e-6
+                        };
+                        if within_gap {
+                            let prev_id = prev.tone_id;
+                            tones[idx].tie_from = Some(TieFrom {
+                                prev_tone: prev_id,
+                                glide: Seconds(*glide_s),
+                            });
+                        }
                     }
                 }
             }
@@ -581,5 +600,44 @@ mod tests {
             .verify(),
             Err(PerformError::InvalidRegister(8))
         );
+    }
+
+    #[test]
+    fn slur_ties_adjacent_notes_but_never_across_rests() {
+        let mk_tone = |id: u64, start_beats: f64, end_beats: f64, pitch: f64| PerformedTone {
+            tone_id: DefId(id),
+            voicing_id: DefId(id),
+            tick_span: TickSpan {
+                start: ScoreTick((start_beats * CANONICAL_PPQ as f64).round() as i64),
+                end: ScoreTick((end_beats * CANONICAL_PPQ as f64).round() as i64),
+            },
+            onset: Seconds(start_beats * 0.5),
+            release: Seconds(end_beats * 0.5),
+            pitch_midi: pitch,
+            velocity: 0.8,
+            tie_from: None,
+            phones: vec![],
+        };
+        // Note 0 -> Note 1: gap = 0.08 beats (<= 0.125 beats, typical 92% gate) -> MUST slur
+        // Note 1 -> Note 2: gap = 0.5 beats (rest) -> MUST NOT slur
+        // Note 2 -> Note 3: gap = 0.125 beats (exact boundary) -> MUST slur
+        let mut tones = vec![
+            mk_tone(1, 0.0, 0.92, 60.0),
+            mk_tone(2, 1.0, 1.92, 62.0),
+            mk_tone(3, 2.5, 3.0, 64.0),
+            mk_tone(4, 3.125, 4.0, 65.0),
+        ];
+        let perf = PartPerformanceData {
+            modifiers: vec![PerformModifier::Slur { glide_s: 0.03 }],
+            ..Default::default()
+        };
+        apply_part_performance(&mut tones, &perf, &FormSpine::default());
+        assert!(tones[0].tie_from.is_none());
+        assert_eq!(tones[1].tie_from.map(|t| t.prev_tone), Some(DefId(1)));
+        assert!(
+            tones[2].tie_from.is_none(),
+            "slur must not tie across a rest (> 0.125 beats)"
+        );
+        assert_eq!(tones[3].tie_from.map(|t| t.prev_tone), Some(DefId(3)));
     }
 }

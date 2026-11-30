@@ -92,7 +92,7 @@ let sustain_down_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_down-55-2-0.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_down-55-3-0.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn sustain_down_0(options = {}) = sampler.zones(sustain_down_0_zones, merge({ gain_db: 0dB }, options))
+fn sustain_down_0(options = {}) = sampler.zones(sustain_down_0_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.038, velocity_track: 0.45 }, options))
 
 let sustain_down_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_down-34-1-1.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -180,7 +180,7 @@ let sustain_down_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_down-55-2-1.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_down-55-3-1.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn sustain_down_1(options = {}) = sampler.zones(sustain_down_1_zones, merge({ gain_db: 0dB }, options))
+fn sustain_down_1(options = {}) = sampler.zones(sustain_down_1_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.038, velocity_track: 0.45 }, options))
 
 let sustain_up_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_up-34-1-0.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -268,7 +268,7 @@ let sustain_up_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_up-55-2-0.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_up-55-3-0.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn sustain_up_0(options = {}) = sampler.zones(sustain_up_0_zones, merge({ gain_db: 0dB }, options))
+fn sustain_up_0(options = {}) = sampler.zones(sustain_up_0_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.038, velocity_track: 0.45 }, options))
 
 let sustain_up_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_up-34-1-1.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -356,7 +356,7 @@ let sustain_up_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_up-55-2-1.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/sustain_up-55-3-1.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn sustain_up_1(options = {}) = sampler.zones(sustain_up_1_zones, merge({ gain_db: 0dB }, options))
+fn sustain_up_1(options = {}) = sampler.zones(sustain_up_1_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.038, velocity_track: 0.45 }, options))
 
 let palm_down_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_down-34-1-0.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -444,7 +444,7 @@ let palm_down_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_down-55-2-0.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_down-55-3-0.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn palm_down_0(options = {}) = sampler.zones(palm_down_0_zones, merge({ gain_db: 0dB }, options))
+fn palm_down_0(options = {}) = sampler.zones(palm_down_0_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.042, velocity_track: 0.65 }, options))
 
 let palm_down_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_down-34-1-1.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -532,7 +532,7 @@ let palm_down_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_down-55-2-1.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_down-55-3-1.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn palm_down_1(options = {}) = sampler.zones(palm_down_1_zones, merge({ gain_db: 0dB }, options))
+fn palm_down_1(options = {}) = sampler.zones(palm_down_1_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.042, velocity_track: 0.65 }, options))
 
 let palm_up_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_up-34-1-0.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -620,7 +620,7 @@ let palm_up_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_up-55-2-0.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_up-55-3-0.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn palm_up_0(options = {}) = sampler.zones(palm_up_0_zones, merge({ gain_db: 0dB }, options))
+fn palm_up_0(options = {}) = sampler.zones(palm_up_0_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.042, velocity_track: 0.65 }, options))
 
 let palm_up_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_up-34-1-1.flac", root_midi: 34, lokey: 34, hikey: 34 },
@@ -708,7 +708,7 @@ let palm_up_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_up-55-2-1.flac", root_midi: 55, lokey: 55, hikey: 55 },
   { path: "unreal/metal-gtx/assets/gtx-mono/palm_up-55-3-1.flac", root_midi: 55, lokey: 55, hikey: 55 }
 ]
-fn palm_up_1(options = {}) = sampler.zones(palm_up_1_zones, merge({ gain_db: 0dB }, options))
+fn palm_up_1(options = {}) = sampler.zones(palm_up_1_zones, merge({ gain_db: 0dB, attack_ms: 0.4, release_s: 0.042, velocity_track: 0.65 }, options))
 
 let release_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/release-45-1-0.flac", root_midi: 45, lokey: 43, hikey: 47, one_shot: true },
@@ -736,7 +736,7 @@ let release_0_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/release-55-3-0.flac", root_midi: 55, lokey: 53, hikey: 57, one_shot: true },
   { path: "unreal/metal-gtx/assets/gtx-mono/release-55-4-0.flac", root_midi: 55, lokey: 53, hikey: 57, one_shot: true }
 ]
-fn release_0(options = {}) = sampler.zones(release_0_zones, merge({ gain_db: -28dB }, options))
+fn release_0(options = {}) = sampler.zones(release_0_zones, merge({ gain_db: -28dB, attack_ms: 0.3, release_s: 0.055, velocity_track: 1.0 }, options))
 
 let release_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/release-45-1-1.flac", root_midi: 45, lokey: 43, hikey: 47, one_shot: true },
@@ -764,7 +764,7 @@ let release_1_zones = [
   { path: "unreal/metal-gtx/assets/gtx-mono/release-55-3-1.flac", root_midi: 55, lokey: 53, hikey: 57, one_shot: true },
   { path: "unreal/metal-gtx/assets/gtx-mono/release-55-4-1.flac", root_midi: 55, lokey: 53, hikey: 57, one_shot: true }
 ]
-fn release_1(options = {}) = sampler.zones(release_1_zones, merge({ gain_db: -28dB }, options))
+fn release_1(options = {}) = sampler.zones(release_1_zones, merge({ gain_db: -28dB, attack_ms: 0.3, release_s: 0.055, velocity_track: 1.0 }, options))
 
 // Paired L/R dual-tracked METAL-GTX sustain and palm-mute convenience builders.
 fn gtx_left(options = {}) = sustain_down_0(options)
@@ -1180,8 +1180,8 @@ let standard_mute_zones = [
   { path: "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Samples/Mute_Down/e4_Mute_Down8.flac", root_midi: 64, lokey: 64, hikey: 65 }
 ]
 
-fn standard_sustain(options = {}) = sampler.zones(standard_sustain_zones, merge({ gain_db: 2.0dB }, options))
-fn standard_mute(options = {}) = sampler.zones(standard_mute_zones, merge({ gain_db: 8.0dB }, options))
+fn standard_sustain(options = {}) = sampler.zones(standard_sustain_zones, merge({ gain_db: 2.0dB, attack_ms: 1.5, release_s: 0.095, velocity_track: 0.6 }, options))
+fn standard_mute(options = {}) = sampler.zones(standard_mute_zones, merge({ gain_db: 8.0dB, attack_ms: 1.0, release_s: 0.055, velocity_track: 0.6 }, options))
 fn instrument(zones, options = {}) = sampler.zones(zones, options)
 
 // --- Original SFZ Programs (11 programs, `max_voices: 256`) -------------------------

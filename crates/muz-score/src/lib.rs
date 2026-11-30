@@ -753,7 +753,7 @@ check disjoint(base_motif, base_motif.shift(4beats))
         assert!((bass_trk.pan - (-0.1)).abs() < 1e-5);
         assert_eq!(bass_trk.extra_sends.len(), 1);
         assert_eq!(bass_trk.extra_sends[0].bus_id, "aux_rev");
-        assert_eq!(bass_trk.insert_nodes.len(), 3); // hp, limiter, rack
+        assert_eq!(bass_trk.insert_nodes.len(), 4); // hp, limiter, rack, bass_trk.out
         // Check rack, kit, sfz, zones, plugin, procedural IR extras
         assert!(ws.topology.devices.iter().any(|d| d
             .extra
@@ -1341,5 +1341,230 @@ automate lead.nonexistent_fx.cutoff_hz in main [bars 1..2]: 200Hz -> 2000Hz smoo
                 .any(|d| d.code == "E0305" && d.message.contains("lead.nonexistent_fx.cutoff_hz")),
             "expected E0305 unmatched automation error, got {errs:?}"
         );
+    }
+
+    #[test]
+    fn track_out_preserves_pan_post_fader_sends_and_sidechains_uniformly() {
+        let base_src = r#"
+piece routing_check
+tempo 120bpm
+meter 4/4
+form main:2
+
+part kick_p = score { | C2:q r:q C2:q r:q | }
+part lead_p = score { | C4:h E4:h | }
+
+bus aux_rev = [fx("fx.reverb", { mix: 1.0 })] -> master @ -6dB
+bus duck_bus = [fx("fx.comp", { threshold_db: -18dB, ratio: 4.0, sidechain: kick })] -> master @ 0dB
+
+track kick = kick_p -> synth.studio() -> master @ +3.0dB
+track lead = lead_p
+  -> synth.studio()
+  -> [fx("fx.hp", { cutoff_hz: 120Hz })]
+  -> duck_bus @ -4.5dB, pan = 0.4, sends = { aux_rev: -8.0dB, master: { gain_db: -12.0dB, pre_fader: true } }
+"#;
+        let auto_src = format!(
+            "{base_src}\nautomate lead.gain_db in main [bars 1..2]: -4.5dB -> -2.0dB smooth\n"
+        );
+
+        let ws_no_auto = compile_source_str("routing_no_auto.mz", base_src)
+            .expect("non-automated panned track compiles cleanly");
+        let ws_with_auto = compile_source_str("routing_with_auto.mz", &auto_src)
+            .expect("automated panned track compiles cleanly");
+
+        let verify_routing = |topo: &muz_types::SessionTopology| {
+            let lead_out = topo
+                .devices
+                .iter()
+                .find(|d| d.path == "lead.out" && d.spec.type_id == "bus.stereo")
+                .expect("expected dedicated lead.out bus.stereo fader node");
+            let gain_param = lead_out
+                .param_values
+                .iter()
+                .find(|(idx, _)| *idx == ParamIdx(0))
+                .map(|(_, v)| *v)
+                .unwrap();
+            let pan_param = lead_out
+                .param_values
+                .iter()
+                .find(|(idx, _)| *idx == ParamIdx(1))
+                .map(|(_, v)| *v)
+                .unwrap();
+            assert!((gain_param - (-4.5)).abs() < 1e-5, "expected gain_db=-4.5, got {gain_param}");
+            assert!((pan_param - 0.4).abs() < 1e-5, "expected pan=0.4, got {pan_param}");
+
+            // Edge lead.out -> duck_bus must carry 0 dB (never double-apply track gain_db!)
+            let duck_in = topo
+                .buses
+                .iter()
+                .find(|b| b.bus_id == "duck_bus")
+                .unwrap()
+                .node_id;
+            let main_edge = topo
+                .edges
+                .iter()
+                .find(|e| !e.is_sidechain && e.from == lead_out.node_id && e.to == duck_in)
+                .expect("expected lead.out -> duck_bus edge");
+            assert!(
+                main_edge.gain_db.abs() < 1e-6,
+                "track output edge must be 0 dB so gain_db is applied once inside lead.out"
+            );
+
+            // Post-fader send to aux_rev MUST tap lead.out (after track gain_db & pan)
+            let aux_rev_in = topo
+                .buses
+                .iter()
+                .find(|b| b.bus_id == "aux_rev")
+                .unwrap()
+                .node_id;
+            let post_send = topo
+                .edges
+                .iter()
+                .find(|e| !e.is_sidechain && e.from == lead_out.node_id && e.to == aux_rev_in)
+                .expect("post-fader send must tap lead.out");
+            assert!((post_send.gain_db - (-8.0)).abs() < 1e-5);
+
+            // Pre-fader send to master MUST tap pre-fader (lead.hp, before lead.out)
+            let lead_hp = topo
+                .devices
+                .iter()
+                .find(|d| d.path == "lead.hp")
+                .expect("expected lead.hp insert");
+            let master_in = topo
+                .buses
+                .iter()
+                .find(|b| b.bus_id == "master")
+                .unwrap()
+                .node_id;
+            let pre_send = topo
+                .edges
+                .iter()
+                .find(|e| !e.is_sidechain && e.from == lead_hp.node_id && e.to == master_in)
+                .expect("pre-fader send must tap pre-fader node (lead.hp)");
+            assert!((pre_send.gain_db - (-12.0)).abs() < 1e-5);
+
+            // Sidechain tap from kick MUST tap kick.out (after kick's +3.0 dB track fader!)
+            let kick_out = topo
+                .devices
+                .iter()
+                .find(|d| d.path == "kick.out" && d.spec.type_id == "bus.stereo")
+                .expect("expected kick.out bus.stereo node");
+            let duck_comp = topo
+                .devices
+                .iter()
+                .find(|d| d.path == "duck_bus.comp")
+                .expect("expected duck_bus.comp");
+            assert!(
+                topo.edges
+                    .iter()
+                    .any(|e| e.is_sidechain && e.from == kick_out.node_id && e.to == duck_comp.node_id),
+                "sidechain tap must come from kick.out (post-fader)"
+            );
+            post_send.gain_db
+        };
+
+        let send_db_without_auto = verify_routing(&ws_no_auto.topology);
+        let send_db_with_auto = verify_routing(&ws_with_auto.topology);
+        assert!(
+            (send_db_without_auto - send_db_with_auto).abs() < 1e-6,
+            "adding automate lead.gain_db must not shift send levels"
+        );
+    }
+
+    #[test]
+    fn strict_diagnostics_catch_typos_and_accept_transient_and_zones_params() {
+        // 1. Misspelled automate parameter fails with E0306 listing valid params
+        let bad_auto_param = compile_source_str(
+            "bad_auto_param.mz",
+            r#"
+piece bad_auto_param
+tempo 120bpm
+meter 4/4
+form main:1
+part p = score { | C4:w | }
+track t = p -> synth.studio() -> [fx("fx.lp", { cutoff_hz: 1200Hz })] -> master
+automate t.lp.cutof_hz in main [bars 1..2]: 500Hz -> 2000Hz smooth
+"#,
+        );
+        let errs = bad_auto_param.expect_err("misspelled automate param must fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E0306"
+                && d.message.contains("cutof_hz")
+                && d.message.contains("cutoff_hz")),
+            "expected E0306 with valid param list, got {errs:?}"
+        );
+
+        // 2. Unresolved sidechain target fails with E0307 listing available tracks/buses
+        let bad_sc = compile_source_str(
+            "bad_sc.mz",
+            r#"
+piece bad_sc
+tempo 120bpm
+meter 4/4
+form main:1
+part p = score { | C4:w | }
+bus duck = [fx("fx.comp", { threshold_db: -18dB, sidechain: nonexistent_kick })] -> master
+track t = p -> synth.studio() -> duck
+"#,
+        );
+        let errs = bad_sc.expect_err("unresolved sidechain target must fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E0307"
+                && d.message.contains("nonexistent_kick")
+                && d.message.contains("available tracks")),
+            "expected E0307 unresolved sidechain error, got {errs:?}"
+        );
+
+        // 3. Unknown fx(...) parameter key fails with E0302 listing valid params
+        let bad_fx_key = compile_source_str(
+            "bad_fx_key.mz",
+            r#"
+piece bad_fx_key
+tempo 120bpm
+meter 4/4
+form main:1
+part p = score { | C4:w | }
+let c = fx("fx.comp", { threshhold_db: -12dB })
+track t = p -> synth.studio() -> [c] -> master
+"#,
+        );
+        let errs = bad_fx_key.expect_err("unknown fx parameter key must fail");
+        assert!(
+            errs.iter().any(|d| d.code == "E0302"
+                && d.message.contains("threshhold_db")
+                && d.message.contains("threshold_db")),
+            "expected E0302 unknown fx key error, got {errs:?}"
+        );
+
+        // 4. Valid fx.transient (attack_db/sustain_db) & sampler.zones (velocity_track, attack_ms, release_s)
+        let valid_src = r#"
+piece valid_devices
+tempo 120bpm
+meter 4/4
+form main:1
+part p = score { | C4:w | }
+let z = sampler.zones([{ path: "a.wav", root_midi: 60 }], { gain_db: -3dB, pan: -0.25, release_s: 0.04, velocity_track: 0.2, attack_ms: 0.3 })
+track t = p -> z -> [fx("fx.transient", { attack_db: 3.5dB, sustain_db: -2.0dB })] -> master
+automate t.transient.attack_db in main [bars 1..2]: 0dB -> 6dB smooth
+"#;
+        let ws = compile_source_str("valid_devices.mz", valid_src)
+            .expect("valid transient aliases and sampler.zones params must compile");
+        let z_dev = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.spec.type_id == "sampler.zones")
+            .unwrap();
+        assert!(z_dev.param_values.contains(&(ParamIdx(2), 0.04)));
+        assert!(z_dev.param_values.contains(&(ParamIdx(3), 0.2)));
+        assert!(z_dev.param_values.contains(&(ParamIdx(4), 0.3)));
+        let tr_dev = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.spec.type_id == "fx.transient")
+            .unwrap();
+        assert!(tr_dev.param_values.contains(&(ParamIdx(0), 3.5)));
+        assert!(tr_dev.param_values.contains(&(ParamIdx(1), -2.0)));
     }
 }
