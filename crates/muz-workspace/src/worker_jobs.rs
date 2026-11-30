@@ -277,7 +277,7 @@ mod tests {
         let file = dir.path().join("piece.mz");
         std::fs::write(
             &file,
-            "piece test\nmeter 4/4\ntempo 120bpm\nform section_a:1\npart voice in section_a : Poly { score { | c4:w | } }\ngate master: true_peak(< -1dBTP)\n",
+            "piece test\nmeter 4/4\ntempo 120bpm\nform section_a:1\npart voice in section_a : Poly { score { | c4:w | } }\ncheck master: true_peak(< -1dBTP)\n",
         )?;
         let path = file.to_string_lossy().into_owned();
         let section = Some("section_a#1".to_owned());
