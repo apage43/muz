@@ -6,7 +6,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
+flate2 = { workspace = true }
+hound = { workspace = true }
+midly = { workspace = true }
 muz-graph = { workspace = true }
 muz-perform = { workspace = true }
+muz-score = { workspace = true }
 muz-types = { workspace = true }
 serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

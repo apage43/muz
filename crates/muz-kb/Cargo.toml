@@ -6,4 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+alsa = { workspace = true, optional = true }
 muz-types = { workspace = true }
+rune = { workspace = true, default-features = false, features = ["embedded-fonts"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+
+[features]
+default = ["alsa-midi"]
+alsa-midi = ["dep:alsa"]
+tooling = ["rune/tooling"]

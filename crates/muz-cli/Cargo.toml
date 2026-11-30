@@ -12,12 +12,24 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+hound = { workspace = true }
+muz-clap = { workspace = true }
 muz-gates = { workspace = true }
+muz-graph = { workspace = true }
 muz-interchange = { workspace = true }
+muz-kernels = { workspace = true }
+muz-perform = { workspace = true }
+muz-plugins = { workspace = true }
 muz-proto = { workspace = true }
+muz-rt = { workspace = true }
 muz-score = { workspace = true }
 muz-sema = { workspace = true }
 muz-syntax = { workspace = true }
 muz-types = { workspace = true }
 muz-workspace = { workspace = true }
 muzdesk = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

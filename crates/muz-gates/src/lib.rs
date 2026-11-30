@@ -67,6 +67,7 @@ mod tests {
     fn independent_syllable_coda_and_octave_shifted_sample_overrun() {
         let two_beats = ScoreTick::from_beats_exact(2, 1).unwrap();
         let spine = FormSpine {
+            key: None,
             sections: vec![SectionSpine {
                 id: "v1".into(),
                 span: TickSpan {

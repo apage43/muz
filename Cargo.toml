@@ -47,6 +47,8 @@ muz-kb = { path = "crates/muz-kb" }
 muzdesk = { path = "crates/muzdesk" }
 
 anyhow = "1.0"
+ab_glyph = "0.2.32"
+alsa = "0.11.0"
 arrayvec = { version = "0.7.6", default-features = false }
 base64 = "0.22.1"
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -61,6 +63,7 @@ cranelift-module = "0.137.1"
 cranelift-native = "0.137.1"
 ctrlc = { version = "3.5.2", features = ["termination"] }
 ebur128 = "0.1.10"
+flate2 = "1.1"
 hound = "3.5"
 libc = "0.2"
 libloading = "0.8.9"
@@ -68,7 +71,11 @@ midly = { version = "0.5.3", default-features = false, features = ["std", "stric
 notify = "8.2.0"
 num-rational = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
+png = "0.18.1"
+realfft = "3.5.0"
 rtrb = "0.4.0"
+rune = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
+rustfft = "6.4.1"
 serde = { version = "1.0.219", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["float_roundtrip"] }
 sha2 = "0.10.9"
@@ -76,7 +83,16 @@ tempfile = "3.21.0"
 thiserror = "2.0.16"
 toml = "1.0"
 vst3 = "0.3.0"
+wgpu = { version = "30.0.2", default-features = false, features = ["wgsl"] }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f05046ac10fc124f9314c3ee6dc2434e2e6e2752" }
 
 [profile.dev]
 opt-level = 1

@@ -9,6 +9,9 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+clap-sys = { workspace = true }
+muz-graph = { workspace = true }
+muz-interchange = { workspace = true }
 muz-kernels = { workspace = true }
 muz-rt = { workspace = true }
 muz-types = { workspace = true }

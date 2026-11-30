@@ -9,3 +9,4 @@ publish.workspace = true
 muz-proto = { workspace = true }
 muz-score = { workspace = true }
 muz-types = { workspace = true }
+serde = { workspace = true, features = ["std"] }

@@ -203,6 +203,7 @@ mod tests {
             },
         );
         let spine = FormSpine {
+            key: None,
             sections: vec![SectionSpine {
                 id: "chorus".into(),
                 span: TickSpan {

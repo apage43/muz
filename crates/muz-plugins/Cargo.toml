@@ -6,6 +6,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap-sys = { workspace = true }
+hound = { workspace = true }
+libc = { workspace = true }
+libloading = { workspace = true }
 muz-graph = { workspace = true }
+muz-kernels = { workspace = true }
+muz-proto = { workspace = true }
 muz-rt = { workspace = true }
 muz-types = { workspace = true }
+rtrb = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+vst3 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

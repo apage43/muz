@@ -149,6 +149,77 @@ pub fn validate_fenced_command(
     Ok(FenceVerdict::Accepted)
 }
 
+/// JSON-stdio request sent to external GPU vocal synthesis backends (`mz vocals`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VocalSynthRequest {
+    pub request_digest: String,
+    pub voice_id: String,
+    pub sample_rate: u32,
+    pub total_frames: u64,
+    pub notes: Vec<VocalNoteSegment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VocalNoteSegment {
+    pub onset_s: f64,
+    pub release_s: f64,
+    pub pitch_midi: f64,
+    pub glide_from_midi: Option<f64>,
+    pub glide_s: f64,
+    pub phones: Vec<String>,
+    pub vibrato_rate_hz: f32,
+    pub vibrato_depth_cents: f32,
+    pub vibrato_delay_s: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VocalSynthResponse {
+    pub ok: bool,
+    pub audio_path: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Fixed-layout shared-memory telemetry snapshot published by `mz-daemon` for `mz desk`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShmTelemetrySnapshot {
+    pub magic: u64,
+    pub sequence: u64,
+    pub playing: u32,
+    pub sample_rate: u32,
+    pub current_frame: u64,
+    pub current_tick: i64,
+    pub underrun_count: u64,
+    pub cpu_load_permille: u32,
+    pub active_strips: u32,
+    pub strip_peak_l: [f32; 64],
+    pub strip_peak_r: [f32; 64],
+    pub master_peak_l: f32,
+    pub master_peak_r: f32,
+}
+
+pub const SHM_TELEMETRY_MAGIC: u64 = 0x4D55_5A32_5445_4C4D; // "MUZ2TELM"
+
+impl Default for ShmTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            magic: SHM_TELEMETRY_MAGIC,
+            sequence: 0,
+            playing: 0,
+            sample_rate: 48_000,
+            current_frame: 0,
+            current_tick: 0,
+            underrun_count: 0,
+            cpu_load_permille: 0,
+            active_strips: 0,
+            strip_peak_l: [0.0; 64],
+            strip_peak_r: [0.0; 64],
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Ping,
@@ -156,6 +227,14 @@ pub enum DaemonRequest {
     AcquireEditLease { client_id: u64 },
     ReleaseEditLease { client_id: u64, lease_epoch: u64 },
     CheckTarget { path: String },
+    RenderTarget {
+        path: String,
+        out_path: Option<String>,
+        section: Option<String>,
+        fresh: bool,
+        preview: bool,
+    },
+    ScanPlugins { search_dirs: Vec<String> },
     StageChange {
         fence: FencedCommand,
         change: ChangeRecord,
@@ -164,6 +243,14 @@ pub enum DaemonRequest {
         fence: FencedCommand,
         change_ulid: String,
     },
+    RebaseChanges {
+        fence: FencedCommand,
+        new_tree_digest: String,
+    },
+    RecordNote { note: NoteRecord },
+    RecordRequest { request: RequestRecord },
+    RecordAnswer { answer: AnswerRecord },
+    ListCollaborationRecords,
     RunGates {
         path: String,
         section: Option<String>,
@@ -180,13 +267,38 @@ pub enum DaemonResponse {
         lease_epoch: u64,
         revision: u64,
     },
+    LeaseReleased {
+        revision: u64,
+    },
     FenceOutcome(FenceVerdict),
+    RenderCompleted {
+        out_path: String,
+        frames: u64,
+        sample_rate: u32,
+    },
+    PluginScanCompleted {
+        discovered_count: usize,
+    },
+    CollaborationSnapshot {
+        notes: Vec<NoteRecord>,
+        requests: Vec<RequestRecord>,
+        answers: Vec<AnswerRecord>,
+        changes: Vec<ChangeRecord>,
+    },
+    RebaseCompleted {
+        rebased_ulids: Vec<String>,
+        conflicted_ulids: Vec<String>,
+    },
     GateReport {
         revision: u64,
         metrics: Vec<GateMetric>,
     },
     InterchangeReport {
         issues: Vec<FidelityIssue>,
+    },
+    Error {
+        code: String,
+        message: String,
     },
 }
 

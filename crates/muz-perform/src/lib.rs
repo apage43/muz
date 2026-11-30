@@ -141,6 +141,7 @@ mod tests {
     fn strummed_chord_to_chord_slide_avoids_sibling_chirps() {
         let beat = ScoreTick::from_beats_exact(1, 1).unwrap();
         let spine = FormSpine {
+            key: None,
             sections: vec![SectionSpine {
                 id: "s".into(),
                 span: TickSpan {

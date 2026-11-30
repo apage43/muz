@@ -331,8 +331,54 @@ mod schema {
         pub local_harmony: Vec<(ScoreTick, ChordSpec)>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum KeyMode {
+        Major,
+        Minor,
+        Dorian,
+        Phrygian,
+        Lydian,
+        Mixolydian,
+        Locrian,
+    }
+
+    impl KeyMode {
+        pub const fn intervals_semitones(self) -> &'static [u8; 7] {
+            match self {
+                Self::Major => &[0, 2, 4, 5, 7, 9, 11],
+                Self::Minor => &[0, 2, 3, 5, 7, 8, 10],
+                Self::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+                Self::Phrygian => &[0, 1, 3, 5, 7, 8, 10],
+                Self::Lydian => &[0, 2, 4, 6, 7, 9, 11],
+                Self::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
+                Self::Locrian => &[0, 1, 3, 5, 6, 8, 10],
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct KeySignature {
+        pub root: PitchClass,
+        pub mode: KeyMode,
+    }
+
+    impl KeySignature {
+        pub fn degree_to_midi(&self, degree: i16, accidental_semitones: i8, octave: i8) -> f64 {
+            let ints = self.mode.intervals_semitones();
+            let idx = (degree as isize).rem_euclid(7) as usize;
+            let oct_shift = (degree as isize).div_euclid(7) as i32;
+            let base = (octave as i32 + 1 + oct_shift) * 12
+                + self.root.semitone() as i32
+                + ints[idx] as i32
+                + accidental_semitones as i32;
+            base as f64
+        }
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     pub struct FormSpine {
+        #[serde(default)]
+        pub key: Option<KeySignature>,
         pub sections: Vec<SectionSpine>,
         pub part_overrides: BTreeMap<(String, String), LocalTonalScope>,
     }
@@ -500,6 +546,175 @@ mod schema {
         Error,
         Warning,
         Note,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum VocalMode {
+        Melody,
+        Rap,
+        Spoken,
+        Choir,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum VoiceMode {
+        #[default]
+        Poly,
+        Mono,
+        MonoLegato,
+        PolyLegato,
+        Vocal {
+            voice: String,
+            mode: VocalMode,
+        },
+    }
+
+    /// Lexical-`node` SSA/DAG instruction lowered from `.mz` `patch` declarations
+    /// and executed by both `VoicePatchKernel` and Cranelift `patch_jit` in `muz-kernels`.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum PatchOp {
+        Const(f32),
+        Param(ParamIdx),
+        NoteFreq,
+        NoteVelocity,
+        NoteGate,
+        DetuneRatio { cents: f32 },
+        Add(u16, u16),
+        Sub(u16, u16),
+        Mul(u16, u16),
+        Div(u16, u16),
+        Tanh(u16),
+        Clip { src: u16, min: f32, max: f32 },
+        /// Stateful oscillator keyed by explicit lexical `state_slot`.
+        OscSine { state_slot: u16, freq: u16 },
+        OscSaw { state_slot: u16, freq: u16 },
+        OscSquare { state_slot: u16, freq: u16, duty: u16 },
+        OscTriangle { state_slot: u16, freq: u16 },
+        NoiseWhite { state_slot: u16 },
+        /// Stateful SVF filter keyed by explicit lexical `state_slot` (consumes 2 f32s in state).
+        FilterSvfLp { state_slot: u16, input: u16, cutoff_hz: u16, q: u16 },
+        FilterSvfHp { state_slot: u16, input: u16, cutoff_hz: u16, q: u16 },
+        FilterSvfBp { state_slot: u16, input: u16, cutoff_hz: u16, q: u16 },
+        OnePoleLp { state_slot: u16, input: u16, cutoff_hz: u16 },
+        /// Per-voice ADSR envelope keyed by explicit lexical `state_slot`.
+        EnvAdsr {
+            state_slot: u16,
+            attack_s: f32,
+            decay_s: f32,
+            sustain: f32,
+            release_s: f32,
+        },
+        /// Short per-voice Karplus-Strong / waveguide delay line keyed by `delay_slot`.
+        WaveguideString {
+            delay_slot: u16,
+            excite: u16,
+            freq_hz: u16,
+            feedback: u16,
+            damping: u16,
+        },
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct PatchProgram {
+        pub name: String,
+        pub state_f32_slots: u16,
+        pub delay_line_slots: u16,
+        pub ops: Vec<PatchOp>,
+        pub out_left: u16,
+        pub out_right: u16,
+    }
+
+    /// Declarative verification rule lowered from `.mz` `gate` blocks and evaluated by `muz-gates`.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum GateRule {
+        Prosody { max_phrase_s: f64 },
+        PitchRange { min_midi: f64, max_midi: f64 },
+        SampleOverrun,
+        LufsRange { min_lufs: f64, max_lufs: f64 },
+        LraMax { max_lu: f64 },
+        TruePeakMax { max_dbtp: f64 },
+        CrestFactorMin { min_db: f64 },
+        LtasBand {
+            low_hz: f32,
+            high_hz: f32,
+            min_db: f64,
+            max_db: f64,
+        },
+        MidSideRatio { min_db: f64, max_db: f64 },
+        SubMonoCorr { cutoff_hz: f32, min_corr: f64 },
+        StemNull { max_diff_db: f64 },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct GateDecl {
+        pub target: String,
+        pub rules: Vec<GateRule>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct DeviceInstanceSpec {
+        pub node_id: NodeId,
+        pub path: String,
+        pub spec: DeviceSpec,
+        pub param_values: Vec<(ParamIdx, f32)>,
+        pub voice_mode: VoiceMode,
+        pub patch: Option<PatchProgram>,
+        pub asset_path: Option<String>,
+        pub plugin_bundle_id: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct AudioEdge {
+        pub from: NodeId,
+        pub to: NodeId,
+        pub gain_db: f32,
+        pub is_sidechain: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct AutomationSegment {
+        pub target_node: NodeId,
+        pub node_path: String,
+        pub param: ParamIdx,
+        pub span: TickSpan,
+        pub from_value: f32,
+        pub to_value: f32,
+        pub smooth: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct TrackBinding {
+        pub track_id: String,
+        pub part_id: Option<String>,
+        pub instrument_node: Option<NodeId>,
+        pub insert_nodes: Vec<NodeId>,
+        pub output_bus: String,
+        pub send_gain_db: f32,
+        pub pan: f32,
+        pub mute: bool,
+        pub solo: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct BusBinding {
+        pub bus_id: String,
+        pub node_id: NodeId,
+        pub insert_nodes: Vec<NodeId>,
+        pub output_bus: Option<String>,
+        pub gain_db: f32,
+    }
+
+    /// Complete compiled piece/session topology connecting Layer `S`, Layer `P`, and Layer `G`.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct SessionTopology {
+        pub piece_name: String,
+        pub spine: FormSpine,
+        pub devices: Vec<DeviceInstanceSpec>,
+        pub edges: Vec<AudioEdge>,
+        pub tracks: Vec<TrackBinding>,
+        pub buses: Vec<BusBinding>,
+        pub automations: Vec<AutomationSegment>,
+        pub gates: Vec<GateDecl>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
