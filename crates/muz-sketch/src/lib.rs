@@ -1185,8 +1185,10 @@ mod tests {
                 meter: Meter { beats: 4, unit: 4 },
                 tempo: TempoCurve::ConstantBpm(124.0),
                 harmony: vec![(ScoreTick(0), em7), (ScoreTick(bar), cmaj7)],
+                meter_changes: Vec::new(),
             }],
             part_overrides,
+            pickup_ticks: ScoreTick::ZERO,
         }
     }
 

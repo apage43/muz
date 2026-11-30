@@ -399,6 +399,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
+                extra: None,
             });
             topo.buses.push(BusBinding {
                 bus_id: "master".to_owned(),
@@ -406,6 +407,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 insert_nodes: Vec::new(),
                 output_bus: None,
                 gain_db: 0.0,
+                pan: 0.0,
             });
             id
         };
@@ -429,6 +431,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
+                extra: None,
             });
             topo.edges.push(AudioEdge {
                 from: inst_id,
@@ -446,6 +449,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             });
         }
     }
@@ -1202,6 +1206,11 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
                 vibrato_rate_hz: 5.4,
                 vibrato_depth_cents: 28.0,
                 vibrato_delay_s: 0.20,
+                velocity: t.velocity,
+                lyric: String::new(),
+                slur: t.tie_from.is_some(),
+                scoop_cents: 0.0,
+                fall_cents: 0.0,
             });
         }
 
@@ -1218,6 +1227,13 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
             sample_rate: DEFAULT_SAMPLE_RATE,
             total_frames,
             notes,
+            prompt_wav: None,
+            prompt_text: None,
+            control_mode: None,
+            cfg: None,
+            steps: None,
+            seed: None,
+            phrase_gap_s: None,
         };
         let out = synthesize_vocals(&req, None, fresh)
             .map_err(|e| anyhow::anyhow!("vocal synthesis failed for `{part_id}`: {e}"))?;

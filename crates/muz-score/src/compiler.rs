@@ -485,7 +485,7 @@ fn build_form_spine(
                         })
                         .map(|o| tempo_spec_to_curve(&o.tempo))
                 })
-                .unwrap_or(default_tempo);
+                .unwrap_or_else(|| default_tempo.clone());
 
             let bar_ticks = meter.bar_ticks();
             let span = TickSpan {
@@ -511,6 +511,7 @@ fn build_form_spine(
                 meter,
                 tempo,
                 harmony,
+                meter_changes: Vec::new(),
             });
         }
     } else {
@@ -536,6 +537,7 @@ fn build_form_spine(
             meter: default_meter,
             tempo: default_tempo,
             harmony,
+            meter_changes: Vec::new(),
         });
     }
 
@@ -543,6 +545,7 @@ fn build_form_spine(
         key,
         sections,
         part_overrides: BTreeMap::new(),
+        pickup_ticks: ScoreTick::ZERO,
     }
 }
 
@@ -1191,6 +1194,7 @@ fn build_session_topology(
             patch: None,
             asset_path: None,
             plugin_bundle_id: None,
+            extra: None,
         });
     }
 
@@ -1275,6 +1279,7 @@ fn build_session_topology(
             pan: 0.0,
             mute: false,
             solo: false,
+            extra_sends: Vec::new(),
         });
     }
 
@@ -1327,6 +1332,7 @@ fn build_session_topology(
             insert_nodes,
             output_bus: out_bus,
             gain_db,
+            pan: 0.0,
         });
     }
 
@@ -1343,6 +1349,7 @@ fn build_session_topology(
                     Some("master".to_owned())
                 },
                 gain_db: 0.0,
+                pan: 0.0,
             });
             if bname != "master" {
                 edges.push(AudioEdge {
@@ -1423,6 +1430,7 @@ fn build_session_topology(
                 from_value,
                 to_value,
                 smooth: auto.smooth,
+                waypoints: Vec::new(),
             });
         }
     }
@@ -1589,6 +1597,7 @@ fn lower_device_expr(
             patch: patch_program,
             asset_path,
             plugin_bundle_id: None,
+            extra: None,
         },
         voice_mode_override,
     )

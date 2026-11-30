@@ -156,6 +156,8 @@ pub fn compile_patch(
         ops: lowerer.ops,
         out_left,
         out_right,
+        is_fx: matches!(patch.kind, PatchKind::Fx),
+        ..PatchProgram::default()
     };
 
     let (audio_in, category) = match patch.kind {

@@ -48,22 +48,22 @@ pub(crate) fn node(
 ) -> f32 {
     use PatchOp::*;
     let v = |i: u16| r[i as usize];
-    match *op {
-        Tanh(i) => v(i).tanh(),
-        Clip { src, min, max } => v(src).clamp(min, max),
-        OscSine { state_slot, freq }
-        | OscSaw { state_slot, freq }
-        | OscTriangle { state_slot, freq }
-        | OscSquare {
+    match op {
+        &Tanh(i) => v(i).tanh(),
+        &Clip { src, min, max } => v(src).clamp(min, max),
+        &OscSine { state_slot, freq }
+        | &OscSaw { state_slot, freq }
+        | &OscTriangle { state_slot, freq }
+        | &OscSquare {
             state_slot, freq, ..
         } => {
             let phase = &mut s[state_slot as usize];
             let x = *phase;
             *phase = (x + (v(freq) / rate).clamp(0., 0.5)).fract();
-            match *op {
+            match op {
                 OscSine { .. } => (x * TAU).sin(),
                 OscTriangle { .. } => 1. - 4. * (x - 0.5).abs(),
-                OscSquare { duty, .. } => {
+                &OscSquare { duty, .. } => {
                     if x < v(duty) {
                         1.
                     } else {
@@ -73,25 +73,25 @@ pub(crate) fn node(
                 _ => 2. * x - 1.,
             }
         }
-        NoiseWhite { state_slot } => {
+        &NoiseWhite { state_slot } => {
             let p = &mut s[state_slot as usize];
             let n = p.to_bits().wrapping_mul(1664525).wrapping_add(1013904223);
             *p = f32::from_bits(n);
             (n as i32) as f32 / 2147483648.
         }
-        FilterSvfLp {
+        &FilterSvfLp {
             state_slot,
             input,
             cutoff_hz,
             q,
         }
-        | FilterSvfHp {
+        | &FilterSvfHp {
             state_slot,
             input,
             cutoff_hz,
             q,
         }
-        | FilterSvfBp {
+        | &FilterSvfBp {
             state_slot,
             input,
             cutoff_hz,
@@ -112,7 +112,7 @@ pub(crate) fn node(
             s[i + 1] = filter.ic2;
             y
         }
-        OnePoleLp {
+        &OnePoleLp {
             state_slot,
             input,
             cutoff_hz,
@@ -121,7 +121,7 @@ pub(crate) fn node(
             *p += (v(input) - *p) * -(-TAU * (v(cutoff_hz) / rate).clamp(0., 0.5)).exp_m1();
             *p
         }
-        EnvAdsr {
+        &EnvAdsr {
             state_slot,
             attack_s,
             decay_s,
@@ -146,7 +146,7 @@ pub(crate) fn node(
             }
             s[i]
         }
-        WaveguideString {
+        &WaveguideString {
             delay_slot,
             excite,
             freq_hz,
@@ -160,7 +160,7 @@ pub(crate) fn node(
             v(damping),
             rate,
         ),
-        _ => unreachable!(),
+        _ => 0.0,
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,45 +177,45 @@ fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     for (i, op) in p.ops.iter().enumerate() {
         let reg = |n: u16| usize::from(n) < i;
         let slot = |n: u16, count: usize| usize::from(n) + count <= usize::from(p.state_f32_slots);
-        let ok = match *op {
+        let ok = match op {
             Const(_) | Param(_) | NoteFreq | NoteVelocity | NoteGate | DetuneRatio { .. } => true,
-            Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) => reg(a) && reg(b),
-            Tanh(a) => reg(a),
-            Clip { src, min, max } => reg(src) && min <= max,
-            NoiseWhite { state_slot } => slot(state_slot, 1),
-            OscSquare {
+            &Add(a, b) | &Sub(a, b) | &Mul(a, b) | &Div(a, b) => reg(a) && reg(b),
+            &Tanh(a) => reg(a),
+            &Clip { src, min, max } => reg(src) && min <= max,
+            &NoiseWhite { state_slot } => slot(state_slot, 1),
+            &OscSquare {
                 state_slot,
                 freq,
                 duty,
             } => slot(state_slot, 1) && reg(freq) && reg(duty),
-            OscSaw { state_slot, freq }
-            | OscTriangle { state_slot, freq }
-            | OscSine { state_slot, freq } => slot(state_slot, 1) && reg(freq),
-            OnePoleLp {
+            &OscSaw { state_slot, freq }
+            | &OscTriangle { state_slot, freq }
+            | &OscSine { state_slot, freq } => slot(state_slot, 1) && reg(freq),
+            &OnePoleLp {
                 state_slot,
                 input,
                 cutoff_hz,
             } => slot(state_slot, 1) && reg(input) && reg(cutoff_hz),
-            FilterSvfLp {
+            &FilterSvfLp {
                 state_slot,
                 input,
                 cutoff_hz,
                 q,
             }
-            | FilterSvfBp {
+            | &FilterSvfBp {
                 state_slot,
                 input,
                 cutoff_hz,
                 q,
             }
-            | FilterSvfHp {
+            | &FilterSvfHp {
                 state_slot,
                 input,
                 cutoff_hz,
                 q,
             } => slot(state_slot, 2) && reg(input) && reg(cutoff_hz) && reg(q),
-            EnvAdsr { state_slot, .. } => slot(state_slot, 4),
-            WaveguideString {
+            &EnvAdsr { state_slot, .. } => slot(state_slot, 4),
+            &WaveguideString {
                 delay_slot,
                 excite,
                 freq_hz,
@@ -225,6 +225,7 @@ fn validate(p: &PatchProgram) -> Result<(), PatchError> {
                 delay_slot < p.delay_line_slots
                     && [excite, freq_hz, feedback, damping].into_iter().all(reg)
             }
+            _ => return Err(PatchError::UnsupportedTarget),
         };
         if !ok {
             return Err(PatchError::InvalidProgram);
@@ -248,17 +249,17 @@ impl Backend for Interpreter {
         use PatchOp::*;
         for (i, op) in p.ops.iter().enumerate() {
             let at = |x: u16| r[x as usize];
-            r[i] = match *op {
-                Const(x) => x,
-                Param(idx) => params[idx.0 as usize],
+            r[i] = match op {
+                &Const(x) => x,
+                &Param(idx) => params[idx.0 as usize],
                 NoteFreq => freq,
                 NoteVelocity => vel,
                 NoteGate => gate,
-                DetuneRatio { cents } => 2f32.powf(cents / 1200.),
-                Add(a, b) => at(a) + at(b),
-                Sub(a, b) => at(a) - at(b),
-                Mul(a, b) => at(a) * at(b),
-                Div(a, b) => at(a) / at(b),
+                &DetuneRatio { cents } => 2f32.powf(cents / 1200.),
+                &Add(a, b) => at(a) + at(b),
+                &Sub(a, b) => at(a) - at(b),
+                &Mul(a, b) => at(a) * at(b),
+                &Div(a, b) => at(a) / at(b),
                 _ => node(op, r, s, p.state_f32_slots as usize, gate, rate),
             };
         }

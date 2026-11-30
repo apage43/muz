@@ -130,6 +130,7 @@ fn device_state_roundtrips_losslessly() {
         patch: None,
         asset_path: None,
         plugin_bundle_id: None,
+        extra: None,
     };
     let mut source = blank.clone();
     source.param_values = vec![
@@ -155,6 +156,7 @@ fn device_state_roundtrips_losslessly() {
         ],
         out_left: 2,
         out_right: 2,
+        ..PatchProgram::default()
     });
     source.asset_path = Some("pack/sample.sfz".into());
 
@@ -422,6 +424,7 @@ fn bare_session(events: Vec<ScoreEvent>) -> (SessionTopology, BTreeMap<String, P
                 meter: Meter { beats: 4, unit: 4 },
                 tempo: TempoCurve::ConstantBpm(120.),
                 harmony: Vec::new(),
+                meter_changes: Vec::new(),
             }],
             ..Default::default()
         },
@@ -562,6 +565,7 @@ fn interrupted_glides_continue_from_the_reached_pitch() {
         pan: 0.,
         mute: false,
         solo: false,
+        extra_sends: Vec::new(),
     });
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("glide.dawproject");

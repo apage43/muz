@@ -240,7 +240,7 @@ pub fn evaluate_acoustic_gates(
                 });
                 ("stem_null", Check::maximum(diff, max_diff_db))
             }
-            Prosody { .. } | PitchRange { .. } | SampleOverrun => continue,
+            Prosody { .. } | PitchRange { .. } | SampleOverrun | Monophonic { .. } => continue,
         };
         metrics.push(check.into_metric(id, target, section));
     }
@@ -284,8 +284,10 @@ mod tests {
                 meter: Meter { beats: 4, unit: 4 },
                 tempo: TempoCurve::ConstantBpm(120.0),
                 harmony: Vec::new(),
+                meter_changes: Vec::new(),
             }],
             part_overrides: BTreeMap::new(),
+            pickup_ticks: ScoreTick::ZERO,
         };
         let part = PartScore {
             part_id: "lead_vox".into(),

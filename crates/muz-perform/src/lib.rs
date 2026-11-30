@@ -153,8 +153,10 @@ mod tests {
                 meter: Meter { beats: 4, unit: 4 },
                 tempo: TempoCurve::ConstantBpm(120.0),
                 harmony: Vec::new(),
+                meter_changes: Vec::new(),
             }],
             part_overrides: BTreeMap::new(),
+            pickup_ticks: ScoreTick::ZERO,
         };
         let part = PartScore {
             part_id: "gtr".into(),

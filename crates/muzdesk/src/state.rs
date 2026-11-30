@@ -243,6 +243,7 @@ impl DeskState {
                     (ScoreTick(s0), em7.clone()),
                     (ScoreTick(s0 + bar44 * 2), cmaj7.clone()),
                 ],
+                meter_changes: Vec::new(),
             },
             SectionSpine {
                 id: "verse#1".into(),
@@ -258,6 +259,7 @@ impl DeskState {
                     (ScoreTick(s1 + bar44 * 2), g_maj.clone()),
                     (ScoreTick(s1 + bar44 * 3), d_fsharp.clone()),
                 ],
+                meter_changes: Vec::new(),
             },
             SectionSpine {
                 id: "chorus#1".into(),
@@ -273,6 +275,7 @@ impl DeskState {
                     (ScoreTick(s2 + bar44 * 2), em9.clone()),
                     (ScoreTick(s2 + bar44 * 3), bm7.clone()),
                 ],
+                meter_changes: Vec::new(),
             },
             SectionSpine {
                 id: "verse#2".into(),
@@ -288,6 +291,7 @@ impl DeskState {
                     (ScoreTick(s3 + bar44 * 2), g_maj.clone()),
                     (ScoreTick(s3 + bar44 * 3), d_fsharp.clone()),
                 ],
+                meter_changes: Vec::new(),
             },
             SectionSpine {
                 id: "bridge#1".into(),
@@ -301,6 +305,7 @@ impl DeskState {
                     (ScoreTick(s4), bm7.clone()),
                     (ScoreTick(s4 + bar78 * 2), cmaj7.clone()),
                 ],
+                meter_changes: Vec::new(),
             },
             SectionSpine {
                 id: "outro#1".into(),
@@ -317,6 +322,7 @@ impl DeskState {
                     (ScoreTick(s5), em9.clone()),
                     (ScoreTick(s5 + bar44 * 2), em7.clone()),
                 ],
+                meter_changes: Vec::new(),
             },
         ];
 
@@ -327,6 +333,7 @@ impl DeskState {
             }),
             sections,
             part_overrides: BTreeMap::new(),
+            pickup_ticks: ScoreTick::ZERO,
         };
 
         let devices = vec![
@@ -350,6 +357,7 @@ impl DeskState {
                 patch: None,
                 asset_path: Some("packs/studio_drums/kit.sfz".into()),
                 plugin_bundle_id: None,
+                extra: None,
             },
             DeviceInstanceSpec {
                 node_id: NodeId(2),
@@ -371,6 +379,7 @@ impl DeskState {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
+                extra: None,
             },
             DeviceInstanceSpec {
                 node_id: NodeId(3),
@@ -392,6 +401,7 @@ impl DeskState {
                 patch: None,
                 asset_path: Some("packs/clean_guitar/strat.sfz".into()),
                 plugin_bundle_id: None,
+                extra: None,
             },
             DeviceInstanceSpec {
                 node_id: NodeId(4),
@@ -413,6 +423,7 @@ impl DeskState {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
+                extra: None,
             },
             DeviceInstanceSpec {
                 node_id: NodeId(5),
@@ -437,6 +448,7 @@ impl DeskState {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: Some("org.studio.plate_vox.clap".into()),
+                extra: None,
             },
         ];
 
@@ -451,6 +463,7 @@ impl DeskState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             },
             TrackBinding {
                 track_id: "bass".into(),
@@ -462,6 +475,7 @@ impl DeskState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             },
             TrackBinding {
                 track_id: "gtr_rhythm".into(),
@@ -473,6 +487,7 @@ impl DeskState {
                 pan: -0.22,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             },
             TrackBinding {
                 track_id: "keys_pad".into(),
@@ -484,6 +499,7 @@ impl DeskState {
                 pan: 0.28,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             },
             TrackBinding {
                 track_id: "lead_vox".into(),
@@ -495,6 +511,7 @@ impl DeskState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             },
         ];
 
@@ -505,6 +522,7 @@ impl DeskState {
                 insert_nodes: vec![],
                 output_bus: Some("master".into()),
                 gain_db: -1.0,
+                pan: 0.0,
             },
             BusBinding {
                 bus_id: "master".into(),
@@ -512,6 +530,7 @@ impl DeskState {
                 insert_nodes: vec![],
                 output_bus: None,
                 gain_db: 0.0,
+                pan: 0.0,
             },
         ];
 
@@ -1060,11 +1079,18 @@ impl DeskState {
     }
 
     pub fn active_tempo_label(&self) -> String {
-        match self.active_section().map(|s| s.tempo) {
+        match self.active_section().map(|s| &s.tempo) {
             Some(TempoCurve::ConstantBpm(bpm)) => format!("{bpm:.1} BPM"),
             Some(TempoCurve::LinearRamp { start_bpm, end_bpm }) => {
                 format!("{start_bpm:.0}->{end_bpm:.0} BPM")
             }
+            Some(TempoCurve::PiecewisePoints(pts)) => match (pts.first(), pts.last()) {
+                (Some(first), Some(last)) if (first.1 - last.1).abs() > 0.05 => {
+                    format!("{:.0}->{:.0} BPM", first.1, last.1)
+                }
+                (Some(first), _) => format!("{:.1} BPM", first.1),
+                _ => "120.0 BPM".into(),
+            },
             None => "120.0 BPM".into(),
         }
     }

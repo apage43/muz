@@ -15,6 +15,11 @@ fn note(onset_s: f64, release_s: f64, pitch_midi: f64, phones: &[&str]) -> Vocal
         vibrato_rate_hz: 5.5,
         vibrato_depth_cents: 0.0,
         vibrato_delay_s: 0.2,
+        velocity: 1.0,
+        lyric: String::new(),
+        slur: false,
+        scoop_cents: 0.0,
+        fall_cents: 0.0,
     }
 }
 
@@ -25,6 +30,13 @@ fn request(digest: &str, notes: Vec<VocalNoteSegment>) -> VocalSynthRequest {
         sample_rate: RATE,
         total_frames: u64::from(RATE),
         notes,
+        prompt_wav: None,
+        prompt_text: None,
+        control_mode: None,
+        cfg: None,
+        steps: None,
+        seed: None,
+        phrase_gap_s: None,
     }
 }
 

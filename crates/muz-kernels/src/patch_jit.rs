@@ -93,17 +93,17 @@ impl Native {
         for (i, op) in p.ops.iter().enumerate() {
             use PatchOp::*;
             let at = |j: u16| regs[j as usize];
-            let value = match *op {
-                Const(v) => b.ins().f32const(v),
-                Param(idx) => b.ins().load(f, flags, args[2], i32::from(idx.0) * 4),
+            let value = match op {
+                &Const(v) => b.ins().f32const(v),
+                &Param(idx) => b.ins().load(f, flags, args[2], i32::from(idx.0) * 4),
                 NoteFreq => args[3],
                 NoteVelocity => args[4],
                 NoteGate => args[5],
-                DetuneRatio { cents } => b.ins().f32const(2f32.powf(cents / 1200.)),
-                Add(a, c) => b.ins().fadd(at(a), at(c)),
-                Sub(a, c) => b.ins().fsub(at(a), at(c)),
-                Mul(a, c) => b.ins().fmul(at(a), at(c)),
-                Div(a, c) => b.ins().fdiv(at(a), at(c)),
+                &DetuneRatio { cents } => b.ins().f32const(2f32.powf(cents / 1200.)),
+                &Add(a, c) => b.ins().fadd(at(a), at(c)),
+                &Sub(a, c) => b.ins().fsub(at(a), at(c)),
+                &Mul(a, c) => b.ins().fmul(at(a), at(c)),
+                &Div(a, c) => b.ins().fdiv(at(a), at(c)),
                 _ => {
                     let address = b.ins().iconst(ptr, op as *const _ as usize as i64);
                     let call = b.ins().call(

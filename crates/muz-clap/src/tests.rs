@@ -38,6 +38,7 @@ fn device(type_id: &str, values: &[(u16, f32)]) -> DeviceInstanceSpec {
         patch: None,
         asset_path: None,
         plugin_bundle_id: None,
+        extra: None,
     }
 }
 

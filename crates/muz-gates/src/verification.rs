@@ -25,6 +25,7 @@ fn vocal_fixture(bars: i64, word: &str) -> (PartScore, FormSpine) {
             meter,
             tempo: TempoCurve::ConstantBpm(120.0),
             harmony: Vec::new(),
+            meter_changes: Vec::new(),
         }],
         ..FormSpine::default()
     };

@@ -1045,6 +1045,9 @@ impl Translator {
                 target,
                 duration_frames,
             } => self.start_ramp(offset, param, target, duration_frames),
+            GestureKind::ControlChange { .. }
+            | GestureKind::PitchBend { .. }
+            | GestureKind::Keyswitch { .. } => {}
         }
     }
 }

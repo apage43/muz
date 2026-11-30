@@ -82,6 +82,7 @@ fn restore_all_builtin_kernels_during_automation() {
             patch: None,
             asset_path: None,
             plugin_bundle_id: None,
+            extra: None,
         };
         let mut kernel = instantiate_kernel(&instance, RATE);
         let glide = GestureEvent {
@@ -271,6 +272,7 @@ fn patch_native_cross_restore_all_ops_and_voice_events() {
         delay_line_slots: 1,
         out_left: 30,
         out_right: 31,
+        ..PatchProgram::default()
     };
     let mut a = VoicePatchKernel::new(NodeId(0), RATE, p.clone()).unwrap();
     let mut b = PatchJitKernel::new(NodeId(0), RATE, p).unwrap();

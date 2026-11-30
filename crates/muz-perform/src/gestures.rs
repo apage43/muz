@@ -198,6 +198,7 @@ mod tests {
                 meter: Meter { beats: 4, unit: 4 },
                 tempo: TempoCurve::ConstantBpm(120.),
                 harmony: vec![],
+                meter_changes: vec![],
             }],
             ..Default::default()
         };
@@ -233,6 +234,7 @@ mod tests {
             from_value: 20.,
             to_value: 80.,
             smooth: true,
+            waypoints: vec![],
         };
         let events = lower_to_gestures(&[], &[], &[a], Some(NodeId(2)), &spine, 1000, 0, 16);
         assert!(matches!(

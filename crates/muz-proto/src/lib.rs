@@ -149,6 +149,10 @@ pub fn validate_fenced_command(
     Ok(FenceVerdict::Accepted)
 }
 
+fn default_vocal_velocity() -> f32 {
+    1.0
+}
+
 /// JSON-stdio request sent to external GPU vocal synthesis backends (`mz vocals`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VocalSynthRequest {
@@ -157,6 +161,20 @@ pub struct VocalSynthRequest {
     pub sample_rate: u32,
     pub total_frames: u64,
     pub notes: Vec<VocalNoteSegment>,
+    #[serde(default)]
+    pub prompt_wav: Option<String>,
+    #[serde(default)]
+    pub prompt_text: Option<String>,
+    #[serde(default)]
+    pub control_mode: Option<String>,
+    #[serde(default)]
+    pub cfg: Option<f32>,
+    #[serde(default)]
+    pub steps: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub phrase_gap_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,6 +188,16 @@ pub struct VocalNoteSegment {
     pub vibrato_rate_hz: f32,
     pub vibrato_depth_cents: f32,
     pub vibrato_delay_s: f32,
+    #[serde(default = "default_vocal_velocity")]
+    pub velocity: f32,
+    #[serde(default)]
+    pub lyric: String,
+    #[serde(default)]
+    pub slur: bool,
+    #[serde(default)]
+    pub scoop_cents: f32,
+    #[serde(default)]
+    pub fall_cents: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -329,5 +357,71 @@ mod tests {
             validate_fenced_command(cmd, 3, 12, &[]),
             Ok(FenceVerdict::Accepted)
         );
+    }
+
+    #[test]
+    fn vocal_and_spine_serde_backwards_compatibility() {
+        let legacy_vocal_json = r#"{
+            "request_digest": "abc123",
+            "voice_id": "alto",
+            "sample_rate": 48000,
+            "total_frames": 48000,
+            "notes": [{
+                "onset_s": 0.1,
+                "release_s": 0.6,
+                "pitch_midi": 64.0,
+                "glide_from_midi": null,
+                "glide_s": 0.0,
+                "phones": ["AH1"],
+                "vibrato_rate_hz": 5.5,
+                "vibrato_depth_cents": 20.0,
+                "vibrato_delay_s": 0.15
+            }]
+        }"#;
+        let parsed: VocalSynthRequest = serde_json::from_str(legacy_vocal_json).unwrap();
+        assert_eq!(parsed.prompt_wav, None);
+        assert_eq!(parsed.control_mode, None);
+        assert_eq!(parsed.notes[0].velocity, 1.0);
+        assert_eq!(parsed.notes[0].lyric, "");
+        assert!(!parsed.notes[0].slur);
+
+        let legacy_patch_json = r#"{
+            "name": "lead",
+            "state_f32_slots": 2,
+            "delay_line_slots": 0,
+            "ops": ["NoteFreq", "SongBeats", "SongSeconds"],
+            "out_left": 0,
+            "out_right": 0
+        }"#;
+        let patch: muz_types::PatchProgram = serde_json::from_str(legacy_patch_json).unwrap();
+        assert!(!patch.is_fx);
+        assert_eq!(patch.oversample, 0);
+        assert!(patch.feedback_edges.is_empty());
+        assert!(patch.sample_zones.is_empty());
+
+        let kit = muz_types::KitSpec {
+            voices: vec![muz_types::KitVoiceSpec {
+                name: "kick".into(),
+                midi_note: 36,
+                source: muz_types::KitVoiceSource::Patch(Box::new(patch.clone())),
+                gain_db: 0.0,
+                pan_bias: 0.0,
+                choke_group: None,
+            }],
+        };
+        let extra = muz_types::DeviceExtraSpec {
+            kit: Some(kit),
+            ..Default::default()
+        };
+        let roundtrip: muz_types::DeviceExtraSpec =
+            serde_json::from_str(&serde_json::to_string(&extra).unwrap()).unwrap();
+        assert_eq!(roundtrip, extra);
+
+        let check_rule = muz_types::CheckRule::Monophonic {
+            max_overlap_ticks: 1200,
+        };
+        let check_rt: muz_types::GateRule =
+            serde_json::from_str(&serde_json::to_string(&check_rule).unwrap()).unwrap();
+        assert_eq!(check_rt, check_rule);
     }
 }

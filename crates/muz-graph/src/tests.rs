@@ -75,6 +75,7 @@ fn session() -> SessionTopology {
             patch: None,
             asset_path: None,
             plugin_bundle_id: None,
+            extra: None,
         });
     }
     for id in 0..2 {
@@ -95,6 +96,7 @@ fn session() -> SessionTopology {
             meter: Meter { beats: 4, unit: 4 },
             tempo: TempoCurve::ConstantBpm(120.),
             harmony: vec![],
+            meter_changes: vec![],
         });
     }
     t
@@ -228,6 +230,7 @@ fn sidechain_is_isolated_from_main_and_stems() {
         pan: 0.,
         mute: false,
         solo: false,
+        extra_sends: vec![],
     });
     let mut stems = BTreeMap::new();
     let master = executor(&t).render(&t.spine, 1024, 0, 128, |_, _| vec![], Some(&mut stems));

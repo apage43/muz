@@ -48,8 +48,10 @@ mod tests {
                         bass: PitchClass::C,
                     },
                 )],
+                meter_changes: Vec::new(),
             }],
             part_overrides: BTreeMap::new(),
+            pickup_ticks: ScoreTick::ZERO,
         }
     }
 

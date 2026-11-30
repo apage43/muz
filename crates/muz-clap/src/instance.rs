@@ -297,6 +297,7 @@ impl Muz2ClapInstance {
             patch: None,
             asset_path: None,
             plugin_bundle_id: None,
+            extra: None,
         };
         state.apply_to_instance(&mut instance)?;
         let mut kernel = instantiate_kernel(&instance, sample_rate);

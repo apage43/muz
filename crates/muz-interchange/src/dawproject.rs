@@ -686,23 +686,46 @@ impl<'a> Builder<'a> {
                     .attr("time", start)
                     .attr("name", &section.id),
             );
-            let (from, to) = match section.tempo {
-                TempoCurve::ConstantBpm(bpm) => (bpm, bpm),
-                TempoCurve::LinearRamp { start_bpm, end_bpm } => (start_bpm, end_bpm),
-            };
-            if [from, to].iter().all(|b| b.is_finite() && *b > 0.0) {
-                initial_bpm.get_or_insert(from);
-                if from == to {
-                    tempo.push(real_point(start, from, "hold"));
-                } else {
-                    // Host ramp integration differs from the engine's tempo map.
-                    self.report
-                        .approximated("transport.tempo_ramp", &section.id);
-                    tempo.push(real_point(start, from, "linear"));
-                    tempo.push(real_point(end, to, "hold"));
+            match &section.tempo {
+                TempoCurve::ConstantBpm(bpm) => {
+                    if bpm.is_finite() && *bpm > 0.0 {
+                        initial_bpm.get_or_insert(*bpm);
+                        tempo.push(real_point(start, *bpm, "hold"));
+                    } else {
+                        self.report.dropped("transport.tempo_invalid", &section.id);
+                    }
                 }
-            } else {
-                self.report.dropped("transport.tempo_invalid", &section.id);
+                TempoCurve::LinearRamp { start_bpm, end_bpm } => {
+                    if [start_bpm, end_bpm].iter().all(|b| b.is_finite() && **b > 0.0) {
+                        initial_bpm.get_or_insert(*start_bpm);
+                        if start_bpm == end_bpm {
+                            tempo.push(real_point(start, *start_bpm, "hold"));
+                        } else {
+                            // Host ramp integration differs from the engine's tempo map.
+                            self.report
+                                .approximated("transport.tempo_ramp", &section.id);
+                            tempo.push(real_point(start, *start_bpm, "linear"));
+                            tempo.push(real_point(end, *end_bpm, "hold"));
+                        }
+                    } else {
+                        self.report.dropped("transport.tempo_invalid", &section.id);
+                    }
+                }
+                TempoCurve::PiecewisePoints(pts) => {
+                    if pts.is_empty() || !pts.iter().all(|(_, b, _)| b.is_finite() && *b > 0.0) {
+                        self.report.dropped("transport.tempo_invalid", &section.id);
+                    } else {
+                        initial_bpm.get_or_insert(pts[0].1);
+                        if pts.iter().any(|(_, _, smooth)| *smooth) {
+                            self.report
+                                .approximated("transport.tempo_ramp", &section.id);
+                        }
+                        for &(tick, bpm, smooth) in pts {
+                            let interp = if smooth { "linear" } else { "hold" };
+                            tempo.push(real_point(beats(tick), bpm, interp));
+                        }
+                    }
+                }
             }
             initial_meter.get_or_insert(section.meter);
             if meter_now != Some(section.meter) {
@@ -746,9 +769,10 @@ impl<'a> Builder<'a> {
         if seconds <= total {
             return beats(seconds_to_tick(spine, Seconds(seconds)));
         }
-        let bpm = match last.tempo {
-            TempoCurve::ConstantBpm(bpm) => bpm,
-            TempoCurve::LinearRamp { end_bpm, .. } => end_bpm,
+        let bpm = match &last.tempo {
+            TempoCurve::ConstantBpm(bpm) => *bpm,
+            TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
+            TempoCurve::PiecewisePoints(pts) => pts.last().map(|p| p.1).unwrap_or(120.0),
         };
         beats(last.span.end) + (seconds - total) * bpm / 60.0
     }

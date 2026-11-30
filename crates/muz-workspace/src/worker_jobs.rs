@@ -55,6 +55,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
+                extra: None,
             });
             topo.buses.push(BusBinding {
                 bus_id: "master".to_owned(),
@@ -62,6 +63,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 insert_nodes: Vec::new(),
                 output_bus: None,
                 gain_db: 0.0,
+                pan: 0.0,
             });
             id
         };
@@ -89,6 +91,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,
+                extra: None,
             });
             topo.edges.push(AudioEdge {
                 from: inst_id,
@@ -106,6 +109,7 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                extra_sends: Vec::new(),
             });
         }
     }

@@ -237,8 +237,10 @@ mod tests {
                         bass: PitchClass::E,
                     },
                 )],
+                meter_changes: Vec::new(),
             }],
             part_overrides: overrides,
+            pickup_ticks: ScoreTick::ZERO,
         };
 
         assert_eq!(

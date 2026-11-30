@@ -123,12 +123,12 @@ fn conductor<'a>(topology: &'a SessionTopology, report: &mut FidelityReport) -> 
                 );
             }
         };
-        match section.tempo {
-            TempoCurve::ConstantBpm(bpm) => tempo(start, 60e6 / bpm, report),
+        match &section.tempo {
+            TempoCurve::ConstantBpm(bpm) => tempo(start, 60e6 / *bpm, report),
             TempoCurve::LinearRamp { start_bpm, end_bpm } if start_bpm == end_bpm => {
-                tempo(start, 60e6 / start_bpm, report)
+                tempo(start, 60e6 / *start_bpm, report)
             }
-            TempoCurve::LinearRamp { .. } => {
+            TempoCurve::LinearRamp { .. } | TempoCurve::PiecewisePoints(_) => {
                 // One step per beat, each matching the engine's elapsed time.
                 report.approximated("transport.tempo_ramp", &section.id);
                 let mut from = section.span.start;

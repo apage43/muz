@@ -233,6 +233,16 @@ pub enum GestureKind {
         target: f32,
         duration_frames: u32,
     },
+    ControlChange {
+        cc: u8,
+        value: f32,
+    },
+    PitchBend {
+        semitones: f32,
+    },
+    Keyswitch {
+        key: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -282,7 +292,7 @@ pub struct FencedCommand {
 #[cfg(feature = "alloc")]
 mod schema {
     use super::*;
-    use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
+    use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
     /// Distinguishes sibling occurrences of a shared definition (`seq([place("a", motif), place("b", motif)])`).
     #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -309,10 +319,14 @@ mod schema {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub enum TempoCurve {
         ConstantBpm(f64),
         LinearRamp { start_bpm: f64, end_bpm: f64 },
+        /// Piecewise tempo breakpoints `(tick, bpm, smooth_ramp)`.
+        /// When `smooth_ramp` is `true`, tempo ramps linearly to the next breakpoint;
+        /// when `false`, tempo holds constant until the next breakpoint.
+        PiecewisePoints(Vec<(ScoreTick, f64, bool)>),
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,6 +336,8 @@ mod schema {
         pub meter: Meter,
         pub tempo: TempoCurve,
         pub harmony: Vec<(ScoreTick, ChordSpec)>,
+        #[serde(default)]
+        pub meter_changes: Vec<(ScoreTick, Meter)>,
     }
 
     /// Lexical polymetric or polychordal override sharing the exact piece `ScoreTick` transport.
@@ -381,6 +397,38 @@ mod schema {
         pub key: Option<KeySignature>,
         pub sections: Vec<SectionSpine>,
         pub part_overrides: BTreeMap<(String, String), LocalTonalScope>,
+        #[serde(default)]
+        pub pickup_ticks: ScoreTick,
+    }
+
+    /// Integrate `60 / bpm(u)` over `delta_beats` as BPM ramps linearly from `bpm_a` to `bpm_b`.
+    /// Uses the exact analytic logarithm under `std`, and 64-panel composite Simpson's rule
+    /// under `no_std + alloc`.
+    fn integrate_linear_bpm_ramp(delta_beats: f64, bpm_a: f64, bpm_b: f64) -> f64 {
+        if delta_beats <= 0.0 {
+            return 0.0;
+        }
+        let b0 = bpm_a.max(1e-6);
+        let b1 = bpm_b.max(1e-6);
+        if (b1 - b0).abs() < 1e-9 {
+            return delta_beats * 60.0 / b0;
+        }
+        #[cfg(feature = "std")]
+        {
+            delta_beats * 60.0 * (b1 / b0).ln() / (b1 - b0)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            const N: usize = 64;
+            let db = b1 - b0;
+            let mut sum = 1.0 / b0 + 1.0 / b1;
+            for i in 1..N {
+                let u = i as f64 / N as f64;
+                let w = if i % 2 == 0 { 2.0 } else { 4.0 };
+                sum += w / (b0 + db * u);
+            }
+            delta_beats * 60.0 * sum / (3.0 * N as f64)
+        }
     }
 
     impl FormSpine {
@@ -393,6 +441,12 @@ mod schema {
                 && let Some(m) = ov.local_meter
             {
                 return Some(m);
+            }
+            if !sec.meter_changes.is_empty() {
+                let idx = sec.meter_changes.partition_point(|(t, _)| *t <= tick);
+                if let Some(i) = idx.checked_sub(1) {
+                    return Some(sec.meter_changes[i].1);
+                }
             }
             Some(sec.meter)
         }
@@ -422,14 +476,61 @@ mod schema {
                 }
                 let seg_end = target.min(sec.span.end);
                 let beats = (seg_end.0 - sec.span.start.0) as f64 / CANONICAL_PPQ as f64;
-                match sec.tempo {
-                    TempoCurve::ConstantBpm(bpm) => total += beats * 60.0 / bpm,
+                match &sec.tempo {
+                    TempoCurve::ConstantBpm(bpm) => total += beats * 60.0 / *bpm,
                     TempoCurve::LinearRamp { start_bpm, end_bpm } => {
                         let sec_beats =
                             (sec.span.end.0 - sec.span.start.0) as f64 / CANONICAL_PPQ as f64;
                         let frac = (beats / sec_beats.max(1e-9)).clamp(0.0, 1.0);
                         let avg_bpm = 0.5 * (start_bpm + start_bpm + (end_bpm - start_bpm) * frac);
                         total += beats * 60.0 / avg_bpm;
+                    }
+                    TempoCurve::PiecewisePoints(points) => {
+                        if points.is_empty() {
+                            total += beats * 60.0 / 120.0;
+                            continue;
+                        }
+                        let (first_tick, first_bpm, _) = points[0];
+                        if sec.span.start < first_tick {
+                            let pre_end = seg_end.min(first_tick);
+                            if pre_end > sec.span.start {
+                                let pre_beats =
+                                    (pre_end.0 - sec.span.start.0) as f64 / CANONICAL_PPQ as f64;
+                                total += pre_beats * 60.0 / first_bpm.max(1e-6);
+                            }
+                        }
+                        for pair in points.windows(2) {
+                            let (t0, bpm0, smooth) = pair[0];
+                            let (t1, bpm1, _) = pair[1];
+                            if t1 <= t0 {
+                                continue;
+                            }
+                            let a = t0.max(sec.span.start);
+                            let b = t1.min(seg_end);
+                            if b <= a {
+                                continue;
+                            }
+                            let seg_beats = (b.0 - a.0) as f64 / CANONICAL_PPQ as f64;
+                            if smooth {
+                                let span_ticks = (t1.0 - t0.0) as f64;
+                                let fa = (a.0 - t0.0) as f64 / span_ticks;
+                                let fb = (b.0 - t0.0) as f64 / span_ticks;
+                                let ba = bpm0 + (bpm1 - bpm0) * fa;
+                                let bb = bpm0 + (bpm1 - bpm0) * fb;
+                                total += integrate_linear_bpm_ramp(seg_beats, ba, bb);
+                            } else {
+                                total += seg_beats * 60.0 / bpm0.max(1e-6);
+                            }
+                        }
+                        let (last_tick, last_bpm, _) = points[points.len() - 1];
+                        if seg_end > last_tick {
+                            let post_start = sec.span.start.max(last_tick);
+                            if seg_end > post_start {
+                                let post_beats =
+                                    (seg_end.0 - post_start.0) as f64 / CANONICAL_PPQ as f64;
+                                total += post_beats * 60.0 / last_bpm.max(1e-6);
+                            }
+                        }
                     }
                 }
             }
@@ -612,6 +713,121 @@ mod schema {
             feedback: u16,
             damping: u16,
         },
+        AudioInL,
+        AudioInR,
+        TargetFreq,
+        NoteAge,
+        SongBeats,
+        SongSeconds,
+        Tempo,
+        SampleRate,
+        KeysHeld {
+            gap_s: f32,
+        },
+        NoteExpr {
+            slot: u8,
+        },
+        Osc {
+            state_slot: u16,
+            waveform: u8,
+            freq: u16,
+            duty: u16,
+            fm: u16,
+            phase: u16,
+        },
+        Wavetable {
+            state_slot: u16,
+            table_idx: u16,
+            freq: u16,
+            position: u16,
+            warp_mode: u8,
+            warp: u16,
+        },
+        Shape {
+            state_slot: u16,
+            table_idx: u16,
+            src: u16,
+            adaa: bool,
+        },
+        BowJunction {
+            state_slot: u16,
+            v_h: u16,
+            v_bow: u16,
+            force: u16,
+            v_hr: u16,
+            z_eff: u16,
+            mu_s: f32,
+            mu_d: f32,
+            v0: f32,
+            noise: f32,
+        },
+        Resonator {
+            state_slot: u16,
+            input: u16,
+            freq_hz: u16,
+            decay_s: u16,
+        },
+        DelayRead {
+            delay_slot: u16,
+            delay_s: u16,
+            max_s: f32,
+            interp: u8,
+        },
+        DelayWrite {
+            delay_slot: u16,
+            input: u16,
+            feedback: u16,
+            damping: u16,
+        },
+        OnePoleHp {
+            state_slot: u16,
+            input: u16,
+            cutoff_hz: u16,
+        },
+        Allpass1 {
+            state_slot: u16,
+            input: u16,
+            freq_hz: u16,
+        },
+        FilterNotch {
+            state_slot: u16,
+            input: u16,
+            cutoff_hz: u16,
+            q: u16,
+        },
+        Mseg {
+            state_slot: u16,
+            attack: Vec<(f32, f32, f32)>,
+            release: Vec<(f32, f32, f32)>,
+            sustain: f32,
+            one_shot: bool,
+        },
+        Slew {
+            state_slot: u16,
+            input: u16,
+            rise_s: u16,
+            fall_s: u16,
+        },
+        Hold {
+            state_slot: u16,
+            input: u16,
+            rate_hz: u16,
+        },
+        Clamp {
+            src: u16,
+            min: u16,
+            max: u16,
+        },
+        Abs(u16),
+        Recip(u16),
+        Exp2(u16),
+        Log2(u16),
+        Sqrt(u16),
+        ZoneReader {
+            state_slot: u16,
+            channel: u8,
+            speed: u16,
+        },
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -622,14 +838,28 @@ mod schema {
         pub ops: Vec<PatchOp>,
         pub out_left: u16,
         pub out_right: u16,
+        #[serde(default)]
+        pub is_fx: bool,
+        #[serde(default)]
+        pub oversample: u8,
+        #[serde(default)]
+        pub feedback_edges: Vec<(u16, u16)>,
+        #[serde(default)]
+        pub shape_tables: Vec<Vec<[f32; 2]>>,
+        #[serde(default)]
+        pub wavetables: Vec<Vec<Vec<f32>>>,
+        #[serde(default)]
+        pub sample_zones: Vec<SampleZoneSpec>,
     }
 
-    /// Declarative verification rule lowered from `.mz` `gate` blocks and evaluated by `muz-gates`.
+    /// Declarative verification rule lowered from `.mz` `check` (formerly `gate`) blocks
+    /// and evaluated by `muz-gates`.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub enum GateRule {
         Prosody { max_phrase_s: f64 },
         PitchRange { min_midi: f64, max_midi: f64 },
         SampleOverrun,
+        Monophonic { max_overlap_ticks: u64 },
         LufsRange { min_lufs: f64, max_lufs: f64 },
         LraMax { max_lu: f64 },
         TruePeakMax { max_dbtp: f64 },
@@ -645,10 +875,228 @@ mod schema {
         StemNull { max_diff_db: f64 },
     }
 
+    pub type CheckRule = GateRule;
+    pub type CheckDecl = GateDecl;
+    pub type CheckMetric = GateMetric;
+    pub type CheckSeverity = GateSeverity;
+
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct GateDecl {
         pub target: String,
         pub rules: Vec<GateRule>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum WarpMode {
+        #[default]
+        None,
+        BeatsWsola,
+        Spectral,
+    }
+
+    fn default_root_midi() -> f64 {
+        60.0
+    }
+
+    fn default_midi_hi() -> u8 {
+        127
+    }
+
+    fn default_stretch() -> f64 {
+        1.0
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct SampleZoneSpec {
+        pub path: String,
+        #[serde(default)]
+        pub gain_db: f32,
+        #[serde(default = "default_root_midi")]
+        pub root_midi: f64,
+        #[serde(default)]
+        pub lokey: u8,
+        #[serde(default = "default_midi_hi")]
+        pub hikey: u8,
+        #[serde(default)]
+        pub lovel: u8,
+        #[serde(default = "default_midi_hi")]
+        pub hivel: u8,
+        #[serde(default)]
+        pub offset_s: f64,
+        #[serde(default)]
+        pub end_s: Option<f64>,
+        #[serde(default)]
+        pub loop_bounds_s: Option<(f64, f64)>,
+        #[serde(default)]
+        pub one_shot: bool,
+        #[serde(default)]
+        pub reverse: bool,
+        #[serde(default)]
+        pub choke_group: Option<u8>,
+        #[serde(default = "default_stretch")]
+        pub stretch: f64,
+        #[serde(default)]
+        pub warp: WarpMode,
+        #[serde(default)]
+        pub song_seconds: Option<f64>,
+    }
+
+    impl Default for SampleZoneSpec {
+        fn default() -> Self {
+            Self {
+                path: String::new(),
+                gain_db: 0.0,
+                root_midi: default_root_midi(),
+                lokey: 0,
+                hikey: default_midi_hi(),
+                lovel: 0,
+                hivel: default_midi_hi(),
+                offset_s: 0.0,
+                end_s: None,
+                loop_bounds_s: None,
+                one_shot: false,
+                reverse: false,
+                choke_group: None,
+                stretch: default_stretch(),
+                warp: WarpMode::None,
+                song_seconds: None,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum ProceduralIrSpec {
+        PlateBody {
+            low_modes: Vec<[f32; 4]>,
+            f_lo: f32,
+            f_hi: f32,
+            density: f32,
+            eta_curve: Vec<[f32; 2]>,
+            direct_ratio: Vec<[f32; 2]>,
+            taps: usize,
+            seed: u64,
+        },
+        ModalBank {
+            modes: Vec<[f32; 4]>,
+            taps: usize,
+            direct: f32,
+        },
+        MinPhase {
+            points_hz_db: Vec<[f32; 2]>,
+            taps: usize,
+        },
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SfzProgramOptions {
+        #[serde(default)]
+        pub defines: BTreeMap<String, String>,
+        #[serde(default)]
+        pub source_overlays: BTreeMap<String, String>,
+        #[serde(default)]
+        pub articulations: BTreeMap<String, (Option<u8>, Vec<(u8, u8)>)>,
+        #[serde(default)]
+        pub default_articulation: Option<String>,
+        #[serde(default)]
+        pub max_voices: u16,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct RackModTarget {
+        pub branch_index: u16,
+        pub device_index: u16,
+        pub param: ParamIdx,
+        #[serde(default)]
+        pub param_id: String,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum RackModSource {
+        LfoSine,
+        LfoTriangle,
+        LfoSaw,
+        LfoSquare,
+        EnvelopeFollower,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct RackModSpec {
+        pub source: RackModSource,
+        pub target: RackModTarget,
+        #[serde(default)]
+        pub base_value: f32,
+        #[serde(default)]
+        pub rate_hz: f32,
+        #[serde(default)]
+        pub depth: f32,
+        #[serde(default)]
+        pub phase: f32,
+        #[serde(default)]
+        pub attack_ms: f32,
+        #[serde(default)]
+        pub release_ms: f32,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct RackBranchSpec {
+        pub devices: Vec<DeviceInstanceSpec>,
+        #[serde(default)]
+        pub gain_db: f32,
+        #[serde(default)]
+        pub pan: f32,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct RackSpec {
+        #[serde(default)]
+        pub branches: Vec<RackBranchSpec>,
+        #[serde(default)]
+        pub modulations: Vec<RackModSpec>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum KitVoiceSource {
+        Patch(Box<PatchProgram>),
+        Sample(Box<SampleZoneSpec>),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct KitVoiceSpec {
+        pub name: String,
+        pub midi_note: u8,
+        pub source: KitVoiceSource,
+        #[serde(default)]
+        pub gain_db: f32,
+        #[serde(default)]
+        pub pan_bias: f32,
+        #[serde(default)]
+        pub choke_group: Option<u8>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct KitSpec {
+        #[serde(default)]
+        pub voices: Vec<KitVoiceSpec>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct DeviceExtraSpec {
+        #[serde(default)]
+        pub zones: Vec<SampleZoneSpec>,
+        #[serde(default)]
+        pub procedural_ir: Option<ProceduralIrSpec>,
+        #[serde(default)]
+        pub sfz_options: Option<SfzProgramOptions>,
+        #[serde(default)]
+        pub rack: Option<RackSpec>,
+        #[serde(default)]
+        pub kit: Option<KitSpec>,
+        #[serde(default)]
+        pub plugin_state_path: Option<String>,
+        #[serde(default)]
+        pub clap_param_values: Vec<(u32, f64)>,
+        #[serde(default)]
+        pub offline_render: bool,
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -661,6 +1109,8 @@ mod schema {
         pub patch: Option<PatchProgram>,
         pub asset_path: Option<String>,
         pub plugin_bundle_id: Option<String>,
+        #[serde(default)]
+        pub extra: Option<Box<DeviceExtraSpec>>,
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -680,6 +1130,16 @@ mod schema {
         pub from_value: f32,
         pub to_value: f32,
         pub smooth: bool,
+        #[serde(default)]
+        pub waypoints: Vec<(ScoreTick, f32, bool)>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct SendRoute {
+        pub bus_id: String,
+        pub gain_db: f32,
+        #[serde(default)]
+        pub pre_fader: bool,
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -693,6 +1153,8 @@ mod schema {
         pub pan: f32,
         pub mute: bool,
         pub solo: bool,
+        #[serde(default)]
+        pub extra_sends: Vec<SendRoute>,
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -702,6 +1164,8 @@ mod schema {
         pub insert_nodes: Vec<NodeId>,
         pub output_bus: Option<String>,
         pub gain_db: f32,
+        #[serde(default)]
+        pub pan: f32,
     }
 
     /// Complete compiled piece/session topology connecting Layer `S`, Layer `P`, and Layer `G`.
@@ -744,5 +1208,79 @@ mod tests {
         };
         assert_eq!(slice.start_beat(), QuarterBeats(1.0));
         assert_eq!(slice.end_beat(), QuarterBeats(2.5));
+    }
+
+    #[test]
+    fn gesture_kind_extensions_remain_copy() {
+        let g1 = GestureKind::ControlChange {
+            cc: 64,
+            value: 1.0,
+        };
+        let g2 = GestureKind::PitchBend { semitones: -2.0 };
+        let g3 = GestureKind::Keyswitch { key: 24 };
+        let copy = (g1, g2, g3);
+        assert_eq!(copy, (g1, g2, g3));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn piecewise_tempo_integration_and_meter_changes() {
+        let beat = ScoreTick(CANONICAL_PPQ);
+        let spine = FormSpine {
+            key: None,
+            pickup_ticks: beat,
+            sections: alloc::vec![SectionSpine {
+                id: "s1".into(),
+                span: TickSpan {
+                    start: ScoreTick(0),
+                    end: ScoreTick(beat.0 * 8),
+                },
+                meter: Meter { beats: 4, unit: 4 },
+                tempo: TempoCurve::PiecewisePoints(alloc::vec![
+                    (ScoreTick(0), 60.0, true),
+                    (ScoreTick(beat.0 * 4), 120.0, false),
+                    (ScoreTick(beat.0 * 6), 150.0, false),
+                ]),
+                harmony: alloc::vec::Vec::new(),
+                meter_changes: alloc::vec![
+                    (ScoreTick(beat.0 * 4), Meter { beats: 7, unit: 8 }),
+                ],
+            }],
+            part_overrides: alloc::collections::BTreeMap::new(),
+        };
+
+        // Beats [0, 4]: linear BPM ramp 60 -> 120 => exact integral = 4 * 60 * ln(2) / 60 = 4 * ln(2)
+        let t4 = spine.ticks_to_seconds(ScoreTick(beat.0 * 4)).0;
+        let expected_t4 = 4.0 * core::f64::consts::LN_2;
+        assert!(
+            (t4 - expected_t4).abs() < 1e-6,
+            "expected {expected_t4}, got {t4}"
+        );
+
+        // Beats [4, 6]: step hold at 120 BPM => +1.0s
+        let t6 = spine.ticks_to_seconds(ScoreTick(beat.0 * 6)).0;
+        assert!((t6 - (expected_t4 + 1.0)).abs() < 1e-6);
+
+        // Beats [6, 8]: hold at 150 BPM => +0.8s
+        let t8 = spine.ticks_to_seconds(ScoreTick(beat.0 * 8)).0;
+        assert!((t8 - (expected_t4 + 1.8)).abs() < 1e-6);
+
+        // Mid-ramp additivity check at beat 2 (60 -> 90 BPM => 2 * ln(1.5) / 0.5 = 4 * ln(1.5))
+        let t2 = spine.ticks_to_seconds(ScoreTick(beat.0 * 2)).0;
+        let expected_t2 = 4.0 * 0.405_465_108_108_164_4_f64;
+        assert!(
+            (t2 - expected_t2).abs() < 1e-6,
+            "expected {expected_t2}, got {t2}"
+        );
+
+        // Meter changes
+        assert_eq!(
+            spine.meter_at("gtr", ScoreTick(beat.0 * 2)),
+            Some(Meter { beats: 4, unit: 4 })
+        );
+        assert_eq!(
+            spine.meter_at("gtr", ScoreTick(beat.0 * 4)),
+            Some(Meter { beats: 7, unit: 8 })
+        );
     }
 }
