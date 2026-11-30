@@ -5,13 +5,19 @@
 //! was allocated before activation; parameters are addressed only by
 //! `ParamIdx`.
 
+use crate::config::{AliasIssue, ResolvedPlugin, resolve_plugin};
+use crate::midi::{
+    BendRange, KEYSWITCH_HOLD_FRAMES, KEYSWITCH_VELOCITY, KeyswitchMode, PEDALS, PITCH_BEND_CENTER,
+    controller_to_midi7,
+};
 use crate::{
     DiscoveredPlugin, EditorError, EditorRect, ParentWindowHandle, PluginEditorSession, clap_host,
-    vst3_host,
+    state, vst3_host,
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
 use muz_types::{
-    DefId, DeviceSpec, GestureEvent, GestureKind, NodeId, ParamIdx, RenderHorizon, TransportSlice,
+    DefId, DeviceInstanceSpec, DeviceSpec, GestureEvent, GestureKind, NodeId, ParamIdx, ParamSpec,
+    RenderHorizon, TransportSlice,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,6 +169,8 @@ pub enum HostError {
     InvalidValue(ParamIdx),
     StateUnsupported,
     StateFailed,
+    /// A VST2 `.fxp`/`.fxb` preset, which neither format can load.
+    LegacyPresetState,
     Editor(EditorError),
     EditorAlreadyOpen,
     NoEditorOpen,
@@ -179,6 +187,66 @@ impl std::error::Error for HostError {}
 impl From<EditorError> for HostError {
     fn from(error: EditorError) -> Self {
         Self::Editor(error)
+    }
+}
+
+/// Failure to resolve, configure or inspect a plugin named by a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginError {
+    /// A device without a plugin alias, bundle id or path.
+    MissingPluginReference,
+    UnknownAlias {
+        reference: String,
+        searched: Vec<PathBuf>,
+    },
+    ConfigRead {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    ConfigParse {
+        path: PathBuf,
+        detail: String,
+    },
+    InvalidAlias {
+        reference: String,
+        config: PathBuf,
+        issue: AliasIssue,
+    },
+    /// The module loaded but lists no usable plugin.
+    NoPluginInModule {
+        path: PathBuf,
+    },
+    StateRead {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    UnknownParam {
+        key: String,
+    },
+    /// Several parameters share the name; address one as `p<id>`.
+    AmbiguousParam {
+        key: String,
+    },
+    ReadOnlyParam {
+        key: String,
+    },
+    InvalidParamValue {
+        key: String,
+    },
+    Host(HostError),
+}
+
+impl std::fmt::Display for PluginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for PluginError {}
+
+impl From<HostError> for PluginError {
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
     }
 }
 
@@ -253,6 +321,182 @@ impl ParamSlot {
             ParamMapping::NormalizedSteps(steps) => (native * f64::from(steps)).round() as f32,
         }
     }
+
+    /// A plugin-native value limited to what the parameter accepts, at full
+    /// precision.
+    pub fn clamp_native(&self, native: f64) -> f64 {
+        match self.mapping {
+            ParamMapping::Plain => native.max(self.min).min(self.max),
+            ParamMapping::Integer => native.round().max(self.min).min(self.max),
+            // `min` and `max` describe the normalized domain.
+            ParamMapping::NormalizedSteps(_) => native.max(self.min).min(self.max),
+        }
+    }
+}
+
+// ============================================================================
+// Parameter addressing and inspection
+// ============================================================================
+
+/// The numeric plugin parameter id in a `p<u32>` key such as `p42`.
+pub fn parse_clap_param_key(key: &str) -> Option<u32> {
+    let digits = key.strip_prefix('p')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())?
+}
+
+/// Case, spacing and punctuation insensitive form of a parameter name.
+fn normalized_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Resolves a parameter key against a loaded plugin, trying in order:
+/// `p<id>` (numeric plugin id), the exact name, a bare numeric plugin id,
+/// `#<index>` (dense `ParamIdx`), then the normalized name.
+pub fn resolve_param_key(
+    params: &[ParamSpec],
+    slots: &[ParamSlot],
+    key: &str,
+) -> Result<ParamIdx, PluginError> {
+    let by_id = |id: u32| {
+        slots
+            .iter()
+            .position(|s| s.native_id == id)
+            .map(|i| ParamIdx(i as u16))
+    };
+    let unique = |matches: &dyn Fn(&str) -> bool| {
+        let mut found = params.iter().filter(|p| matches(&p.label));
+        match (found.next(), found.next()) {
+            (Some(p), None) => Ok(Some(p.index)),
+            (None, _) => Ok(None),
+            _ => Err(PluginError::AmbiguousParam { key: key.into() }),
+        }
+    };
+    if let Some(index) = parse_clap_param_key(key).and_then(by_id) {
+        return Ok(index);
+    }
+    if let Some(index) = unique(&|label| label == key)? {
+        return Ok(index);
+    }
+    if let Some(index) = key.parse().ok().and_then(by_id) {
+        return Ok(index);
+    }
+    if let Some(index) = key
+        .strip_prefix('#')
+        .and_then(|i| i.parse::<u16>().ok())
+        .filter(|&i| usize::from(i) < slots.len())
+    {
+        return Ok(ParamIdx(index));
+    }
+    let wanted = normalized_name(key);
+    if !wanted.is_empty()
+        && let Some(index) = unique(&|label| normalized_name(label) == wanted)?
+    {
+        return Ok(index);
+    }
+    Err(PluginError::UnknownParam { key: key.into() })
+}
+
+/// One parameter as the plugin declares it. CLAP values are plain; VST3 values
+/// are normalized to `0..=1`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginParamSummary {
+    pub id: u32,
+    pub name: String,
+    /// CLAP module path or VST3 unit path, `/`-separated.
+    pub module: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub is_stepped: bool,
+}
+
+/// Lists the parameters of an alias or plugin path after loading its configured
+/// state. Loading runs third-party code and makes the calling thread the
+/// plugin's main thread.
+pub fn inspect_plugin_params(alias_or_path: &str) -> Result<Vec<PluginParamSummary>, PluginError> {
+    let resolved = resolve_plugin(alias_or_path)?;
+    let mut host = MainThreadHost::new();
+    let handle = host.load_resolved(&resolved)?;
+    let params = host.param_summaries(handle)?;
+    host.unload(handle)?;
+    Ok(params)
+}
+
+// ============================================================================
+// Per-device settings
+// ============================================================================
+
+/// Render mode applied through CLAP `clap.render`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Realtime,
+    Offline,
+    /// Offline was asked for, but the plugin only runs in real time.
+    RealtimeRequired,
+}
+
+/// Everything a project says about one plugin instance beyond which plugin it
+/// is. Applied by [`MainThreadHost::configure`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginDeviceOptions {
+    /// Loaded first.
+    pub state_path: Option<PathBuf>,
+    /// `(parameter key, plugin-native value)`, sent after the state.
+    pub params: Vec<(String, f64)>,
+    /// Dense device values, sent after `params`.
+    pub param_values: Vec<(ParamIdx, f32)>,
+    /// `(plugin parameter id, plugin-native value)`, sent last.
+    pub native_params: Vec<(u32, f64)>,
+    /// Forces offline rendering whatever the activation asks for.
+    pub offline_render: bool,
+    pub bend_range: BendRange,
+    pub keyswitch_mode: KeyswitchMode,
+}
+
+impl PluginDeviceOptions {
+    /// The alias entry's defaults.
+    pub fn from_alias(resolved: &ResolvedPlugin) -> Self {
+        Self {
+            state_path: resolved.default_state_path.clone(),
+            params: resolved.params.clone(),
+            bend_range: resolved.bend_range.unwrap_or_default(),
+            keyswitch_mode: resolved.keyswitch_mode.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// The alias defaults overlaid with a compiled device instance.
+    pub fn from_instance(instance: &DeviceInstanceSpec, resolved: &ResolvedPlugin) -> Self {
+        let mut options = Self::from_alias(resolved);
+        options.param_values = instance.param_values.clone();
+        if let Some(extra) = &instance.extra {
+            if let Some(path) = &extra.plugin_state_path {
+                options.state_path = Some(path.into());
+            }
+            options.native_params = extra.clap_param_values.clone();
+            options.offline_render = extra.offline_render;
+        }
+        options
+    }
+}
+
+/// The alias or path a device instance names, and its plugin id if separate.
+fn device_reference(instance: &DeviceInstanceSpec) -> Result<ResolvedPlugin, PluginError> {
+    let path = instance.asset_path.as_deref().filter(|s| !s.is_empty());
+    let id = instance
+        .plugin_bundle_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let mut resolved = resolve_plugin(path.or(id).ok_or(PluginError::MissingPluginReference)?)?;
+    // With a path, the bundle id selects the plugin inside it.
+    if path.is_some() && resolved.plugin_id.is_none() {
+        resolved.plugin_id = id.filter(|&id| id != resolved.reference).map(str::to_owned);
+    }
+    Ok(resolved)
 }
 
 /// Sorted `(native id, ParamIdx)` table for allocation-free reverse lookup.
@@ -307,6 +551,15 @@ pub enum PluginEvent {
         note: NoteRef,
         semitones_from_key: f32,
         semitones_from_onset: f32,
+    },
+    /// MIDI control change with seven-bit data.
+    ControlChange {
+        controller: u8,
+        value: u8,
+    },
+    /// MIDI pitch wheel, `0..=16383` centred on `8192`.
+    PitchBend {
+        value: u16,
     },
 }
 
@@ -376,6 +629,9 @@ impl ActivationConfig {
 pub struct Activation {
     pub processor: Box<dyn PluginProcessor>,
     pub latency_frames: u32,
+    /// The plugin has no pitch wheel input, so bends must be sent as per-note
+    /// tuning expression.
+    pub bend_by_expression: bool,
 }
 
 /// Cleared when the audio-thread half is dropped. Declare it as the last field
@@ -412,6 +668,17 @@ pub trait PluginController {
     /// Runs deferred plugin callbacks and reports edits made in the plugin UI
     /// that the host must forward to the processor.
     fn idle(&mut self, _ui_edit: &mut dyn FnMut(ParamEvent)) {}
+    /// Device values the plugin currently holds, where it can report them.
+    fn current_values(&mut self) -> Vec<(ParamIdx, f32)> {
+        Vec::new()
+    }
+    fn param_summaries(&self) -> Vec<PluginParamSummary> {
+        Vec::new()
+    }
+    /// The render mode set at the latest activation, if the plugin takes one.
+    fn render_mode(&self) -> Option<RenderMode> {
+        None
+    }
 }
 
 // ============================================================================
@@ -430,6 +697,17 @@ struct HostedSlot {
     from_audio: Option<Consumer<ParamEvent>>,
     ui_edits: Vec<ParamEvent>,
     active: bool,
+    settings: Settings,
+}
+
+/// Resolved `PluginDeviceOptions` kept for each activation.
+#[derive(Default)]
+struct Settings {
+    /// `(parameter, plugin-native value)` in application order.
+    initial: Vec<(ParamIdx, f64)>,
+    offline_render: bool,
+    bend_range: BendRange,
+    keyswitch_mode: KeyswitchMode,
 }
 
 /// Owns every plugin instance on one thread. All lifecycle, GUI and state calls
@@ -463,17 +741,160 @@ impl MainThreadHost {
 
     pub fn load(&mut self, plugin: &DiscoveredPlugin) -> Result<PluginHandle, HostError> {
         self.guard.check()?;
-        let path = Path::new(&plugin.path);
-        let controller: Box<dyn PluginController> =
-            match plugin.format().ok_or(HostError::UnsupportedFormat)? {
-                PluginFormat::Clap => {
-                    Box::new(clap_host::ClapController::load(path, &plugin.bundle_id)?)
-                }
-                PluginFormat::Vst3 => {
-                    Box::new(vst3_host::Vst3Controller::load(path, &plugin.bundle_id)?)
-                }
-            };
+        let format = plugin.format().ok_or(HostError::UnsupportedFormat)?;
+        self.load_module(format, Path::new(&plugin.path), &plugin.bundle_id)
+    }
+
+    fn load_module(
+        &mut self,
+        format: PluginFormat,
+        path: &Path,
+        plugin_id: &str,
+    ) -> Result<PluginHandle, HostError> {
+        let controller: Box<dyn PluginController> = match format {
+            PluginFormat::Clap => Box::new(clap_host::ClapController::load(path, plugin_id)?),
+            PluginFormat::Vst3 => Box::new(vst3_host::Vst3Controller::load(path, plugin_id)?),
+        };
         self.attach(controller)
+    }
+
+    /// Loads a resolved alias or path and applies the alias defaults.
+    pub fn load_resolved(
+        &mut self,
+        resolved: &ResolvedPlugin,
+    ) -> Result<PluginHandle, PluginError> {
+        self.load_configured(resolved, &PluginDeviceOptions::from_alias(resolved))
+    }
+
+    /// Loads the plugin a compiled device names (`asset_path`, else
+    /// `plugin_bundle_id`; either may be an alias) with its state, parameters
+    /// and render mode.
+    pub fn load_device(
+        &mut self,
+        instance: &DeviceInstanceSpec,
+    ) -> Result<PluginHandle, PluginError> {
+        let resolved = device_reference(instance)?;
+        let options = PluginDeviceOptions::from_instance(instance, &resolved);
+        self.load_configured(&resolved, &options)
+    }
+
+    fn load_configured(
+        &mut self,
+        resolved: &ResolvedPlugin,
+        options: &PluginDeviceOptions,
+    ) -> Result<PluginHandle, PluginError> {
+        self.guard.check()?;
+        let path = &resolved.path;
+        let plugin_id = match &resolved.plugin_id {
+            Some(id) => id.clone(),
+            None => match resolved.format {
+                PluginFormat::Clap => clap_host::first_plugin_id(path)?,
+                PluginFormat::Vst3 => vst3_host::first_class_id(path)?,
+            }
+            .ok_or_else(|| PluginError::NoPluginInModule { path: path.clone() })?,
+        };
+        let handle = self.load_module(resolved.format, path, &plugin_id)?;
+        if let Err(error) = self.configure(handle, options) {
+            self.unload(handle)?;
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
+    /// Loads the state file and records parameters, render mode and MIDI
+    /// routing for later activations. The plugin must be inactive.
+    pub fn configure(
+        &mut self,
+        handle: PluginHandle,
+        options: &PluginDeviceOptions,
+    ) -> Result<(), PluginError> {
+        if self.slot(handle)?.active {
+            return Err(HostError::AlreadyActive.into());
+        }
+        if let Some(path) = &options.state_path {
+            self.load_state_file(handle, path)?;
+        }
+        let slot = self.slot(handle)?;
+        let params = &slot.controller.spec().params;
+        let writable = |index: ParamIdx, key: &dyn Fn() -> String| match slot
+            .slots
+            .get(usize::from(index.0))
+        {
+            None => Err(PluginError::UnknownParam { key: key() }),
+            Some(s) if !s.writable => Err(PluginError::ReadOnlyParam { key: key() }),
+            Some(s) => Ok(*s),
+        };
+        let finite = |value: f64, key: &dyn Fn() -> String| {
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(PluginError::InvalidParamValue { key: key() })
+            }
+        };
+        let mut initial = Vec::new();
+        for (name, value) in &options.params {
+            let key = || name.clone();
+            let index = resolve_param_key(params, &slot.slots, name)?;
+            let param = writable(index, &key)?;
+            initial.push((index, param.clamp_native(finite(*value, &key)?)));
+        }
+        for &(index, value) in &options.param_values {
+            let key = || format!("#{}", index.0);
+            let param = writable(index, &key)?;
+            finite(f64::from(value), &key)?;
+            initial.push((index, param.to_native(value)));
+        }
+        for &(id, value) in &options.native_params {
+            let key = || format!("p{id}");
+            let index = slot
+                .slots
+                .iter()
+                .position(|s| s.native_id == id)
+                .map(|i| ParamIdx(i as u16))
+                .ok_or_else(|| PluginError::UnknownParam { key: key() })?;
+            let param = writable(index, &key)?;
+            initial.push((index, param.clamp_native(finite(value, &key)?)));
+        }
+        slot.settings = Settings {
+            initial,
+            offline_render: options.offline_render,
+            bend_range: options.bend_range,
+            keyswitch_mode: options.keyswitch_mode,
+        };
+        Ok(())
+    }
+
+    /// Reads a state file (any encoding described in [`crate::state`]) into the
+    /// plugin.
+    pub fn load_state_file(
+        &mut self,
+        handle: PluginHandle,
+        path: &Path,
+    ) -> Result<(), PluginError> {
+        self.guard.check()?;
+        let bytes = state::read_state_file(path)?;
+        Ok(self.load_state(handle, &bytes)?)
+    }
+
+    /// Resolves a parameter key (see [`resolve_param_key`]).
+    pub fn resolve_param(
+        &mut self,
+        handle: PluginHandle,
+        key: &str,
+    ) -> Result<ParamIdx, PluginError> {
+        let slot = self.slot(handle)?;
+        resolve_param_key(&slot.controller.spec().params, &slot.slots, key)
+    }
+
+    pub fn param_summaries(
+        &mut self,
+        handle: PluginHandle,
+    ) -> Result<Vec<PluginParamSummary>, HostError> {
+        Ok(self.slot(handle)?.controller.param_summaries())
+    }
+
+    pub fn render_mode(&mut self, handle: PluginHandle) -> Result<Option<RenderMode>, HostError> {
+        Ok(self.slot(handle)?.controller.render_mode())
     }
 
     /// Adopts an already constructed controller.
@@ -495,6 +916,7 @@ impl MainThreadHost {
                 from_audio: None,
                 ui_edits: Vec::new(),
                 active: false,
+                settings: Settings::default(),
             },
         );
         Ok(handle)
@@ -519,18 +941,20 @@ impl MainThreadHost {
         node_id: NodeId,
         input_digest: u64,
     ) -> Result<HostedPluginKernel, HostError> {
-        let config = config.validate()?;
+        let mut config = config.validate()?;
         let slot = self.slot(handle)?;
         if slot.active {
             return Err(HostError::AlreadyActive);
         }
+        config.offline |= slot.settings.offline_render;
         let activation = slot.controller.activate(config)?;
         let (to_audio, params_in) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         let (params_out, from_audio) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         slot.to_audio = Some(to_audio);
         slot.from_audio = Some(from_audio);
         slot.active = true;
-        Ok(HostedPluginKernel::new(
+        let current = slot.controller.current_values();
+        let mut kernel = HostedPluginKernel::new(
             node_id,
             input_digest,
             config,
@@ -538,7 +962,19 @@ impl MainThreadHost {
             slot.slots.clone(),
             activation,
             (params_in, params_out),
-        ))
+        );
+        kernel.translator.set_current(&current);
+        kernel.set_bend_range(slot.settings.bend_range);
+        kernel.set_keyswitch_mode(slot.settings.keyswitch_mode);
+        if !slot.settings.initial.is_empty() {
+            kernel.set_initial(slot.settings.initial.as_slice().into());
+            for &(index, native) in &slot.settings.initial {
+                if let Some(param) = slot.slots.get(usize::from(index.0)) {
+                    slot.controller.notify_param(param, native);
+                }
+            }
+        }
+        Ok(kernel)
     }
 
     pub fn deactivate(&mut self, handle: PluginHandle) -> Result<(), HostError> {
@@ -610,7 +1046,13 @@ impl MainThreadHost {
     }
 
     pub fn load_state(&mut self, handle: PluginHandle, state: &[u8]) -> Result<(), HostError> {
-        self.slot(handle)?.controller.load_state(state)
+        let slot = self.slot(handle)?;
+        slot.controller.load_state(state)?;
+        // A state may change which parameters exist.
+        if !slot.active {
+            slot.slots = slot.controller.param_slots();
+        }
+        Ok(())
     }
 
     pub fn open_editor(
@@ -698,9 +1140,29 @@ struct Voice {
     tone: DefId,
     note: NoteRef,
     onset_pitch: f64,
+    /// Expression bend already included in the note-on tuning.
+    onset_bend: f32,
     pitch: f64,
     target: f64,
     glide_left: u32,
+}
+
+/// Pressed keyswitches and wheel/pedal positions the plugin currently holds.
+#[derive(Clone, Copy, Default)]
+struct Performance {
+    bend_range: BendRange,
+    keyswitch_mode: KeyswitchMode,
+    bend_by_expression: bool,
+    /// Semitones added to every note when bending by expression.
+    bend: f32,
+    /// The pitch wheel is away from centre.
+    wheel_bent: bool,
+    /// Bit `i` is set while `PEDALS[i]` is not at zero.
+    pedals_down: u8,
+    latched: Option<NoteRef>,
+    /// Controls to return to rest at the start of the next block.
+    release_wheel: bool,
+    release_pedals: u8,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -719,6 +1181,9 @@ struct Translator {
     ramping: Vec<u16>,
     voices: Box<[Voice]>,
     gliding: Vec<u16>,
+    performance: Performance,
+    /// Transient keyswitches and the frames until each is released.
+    pressed: Vec<(NoteRef, u32)>,
     events: Vec<TimedEvent>,
     countdown: u32,
     next_note_id: i32,
@@ -742,6 +1207,8 @@ impl Translator {
             ramping: Vec::with_capacity(count),
             voices: vec![Voice::default(); MAX_VOICES].into_boxed_slice(),
             gliding: Vec::with_capacity(MAX_VOICES),
+            performance: Performance::default(),
+            pressed: Vec::with_capacity(128),
             events: Vec::with_capacity(MAX_BLOCK_EVENTS),
             countdown: CONTROL_FRAMES,
             next_note_id: 0,
@@ -755,9 +1222,152 @@ impl Translator {
         self.ramping.clear();
         self.voices.fill(Voice::default());
         self.gliding.clear();
+        self.pressed.clear();
+        let performance = &mut self.performance;
+        performance.bend = 0.0;
+        performance.latched = None;
+        performance.release_wheel |= std::mem::take(&mut performance.wheel_bent);
+        performance.release_pedals |= std::mem::take(&mut performance.pedals_down);
         self.events.clear();
         self.countdown = CONTROL_FRAMES;
         self.next_note_id = 0;
+    }
+
+    /// Takes the plugin's present values as the starting point for ramps.
+    fn set_current(&mut self, values: &[(ParamIdx, f32)]) {
+        for &(param, value) in values {
+            if let Some(slot) = self.defaults.get_mut(usize::from(param.0))
+                && value.is_finite()
+            {
+                *slot = value;
+            }
+        }
+        self.values.copy_from_slice(&self.defaults);
+    }
+
+    /// Returns a wheel or pedal left over from before a reset to rest.
+    fn release_controls(&mut self) {
+        if std::mem::take(&mut self.performance.release_wheel) {
+            self.push(
+                0,
+                PluginEvent::PitchBend {
+                    value: PITCH_BEND_CENTER,
+                },
+            );
+        }
+        let pedals = std::mem::take(&mut self.performance.release_pedals);
+        for (i, &controller) in PEDALS.iter().enumerate() {
+            if pedals & (1 << i) != 0 {
+                self.push(
+                    0,
+                    PluginEvent::ControlChange {
+                        controller,
+                        value: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    fn next_id(&mut self) -> i32 {
+        let id = self.next_note_id;
+        self.next_note_id = id.checked_add(1).unwrap_or(0);
+        id
+    }
+
+    fn release_note(&mut self, offset: u32, note: NoteRef) {
+        self.push(
+            offset,
+            PluginEvent::NoteOff {
+                note,
+                velocity: 0.0,
+            },
+        );
+    }
+
+    /// Releases transient keyswitches that fall due in `from..to`.
+    fn release_keyswitches(&mut self, from: u32, to: u32) {
+        let mut i = 0;
+        while i < self.pressed.len() {
+            let (note, left) = self.pressed[i];
+            if left < to - from {
+                self.pressed.swap_remove(i);
+                self.release_note(from + left, note);
+            } else {
+                self.pressed[i].1 = left - (to - from);
+                i += 1;
+            }
+        }
+    }
+
+    fn keyswitch(&mut self, offset: u32, key: u8) {
+        if key > 127 {
+            return;
+        }
+        let key = i16::from(key);
+        match self.performance.keyswitch_mode {
+            KeyswitchMode::Latched => {
+                if self.performance.latched.is_some_and(|n| n.key == key) {
+                    return;
+                }
+                if let Some(previous) = self.performance.latched.take() {
+                    self.release_note(offset, previous);
+                }
+            }
+            KeyswitchMode::Transient => {
+                if let Some(i) = self.pressed.iter().position(|(n, _)| n.key == key) {
+                    let (note, _) = self.pressed.swap_remove(i);
+                    self.release_note(offset, note);
+                }
+            }
+        }
+        let note = NoteRef {
+            note_id: self.next_id(),
+            key,
+        };
+        self.push(
+            offset,
+            PluginEvent::NoteOn {
+                note,
+                velocity: KEYSWITCH_VELOCITY,
+                tuning_semitones: 0.0,
+            },
+        );
+        match self.performance.keyswitch_mode {
+            KeyswitchMode::Latched => self.performance.latched = Some(note),
+            KeyswitchMode::Transient => self.pressed.push((note, KEYSWITCH_HOLD_FRAMES)),
+        }
+    }
+
+    fn control_change(&mut self, offset: u32, controller: u8, value: f32) {
+        let Some(value) = controller_to_midi7(value).filter(|_| controller < 128) else {
+            return;
+        };
+        if let Some(i) = PEDALS.iter().position(|&c| c == controller) {
+            let down = &mut self.performance.pedals_down;
+            *down = (*down & !(1 << i)) | (u8::from(value > 0) << i);
+        }
+        self.push(offset, PluginEvent::ControlChange { controller, value });
+    }
+
+    fn pitch_bend(&mut self, offset: u32, semitones: f32) {
+        if !semitones.is_finite() {
+            return;
+        }
+        let range = self.performance.bend_range;
+        if self.performance.bend_by_expression {
+            self.performance.bend = range.clamp(semitones);
+            for i in 0..self.voices.len() {
+                let voice = self.voices[i];
+                if voice.active {
+                    self.emit_tuning(offset, voice);
+                }
+            }
+        } else {
+            let value = range.to_midi14(semitones);
+            self.performance.wheel_bent = value != PITCH_BEND_CENTER;
+            self.push(offset, PluginEvent::PitchBend { value });
+        }
     }
 
     fn has_param_room(&self) -> bool {
@@ -803,6 +1413,30 @@ impl Translator {
                 .is_some_and(|s| s.writable)
     }
 
+    /// Sends a plugin-native value without passing it through `f32`.
+    fn set_native(&mut self, offset: u32, param: ParamIdx, native: f64) {
+        let i = usize::from(param.0);
+        let Some(&slot) = self.slots.get(i) else {
+            return;
+        };
+        if !slot.writable || !native.is_finite() {
+            return;
+        }
+        let native = slot.clamp_native(native);
+        self.values[i] = slot.from_native(native);
+        self.ramps[i].left = 0;
+        self.push(
+            offset,
+            PluginEvent::Param {
+                param,
+                native_id: slot.native_id,
+                cookie: slot.cookie,
+                value: native,
+                note: None,
+            },
+        );
+    }
+
     fn set_param(&mut self, offset: u32, param: ParamIdx, value: f32) {
         if !self.writable(param, value) {
             return;
@@ -835,6 +1469,7 @@ impl Translator {
 
     /// Moves ramps and glides from `from` to `to`, emitting control points.
     fn advance(&mut self, from: u32, to: u32, last_offset: u32) {
+        self.release_keyswitches(from, to);
         let mut at = from;
         while at < to && !(self.ramping.is_empty() && self.gliding.is_empty()) {
             let mut step = self.countdown.min(to - at);
@@ -913,12 +1548,14 @@ impl Translator {
     }
 
     fn emit_tuning(&mut self, offset: u32, voice: Voice) {
+        let bend = self.performance.bend;
         self.push(
             offset,
             PluginEvent::NoteTuning {
                 note: voice.note,
-                semitones_from_key: (voice.pitch - f64::from(voice.note.key)) as f32,
-                semitones_from_onset: (voice.pitch - voice.onset_pitch) as f32,
+                semitones_from_key: (voice.pitch - f64::from(voice.note.key)) as f32 + bend,
+                semitones_from_onset: (voice.pitch - voice.onset_pitch) as f32
+                    + (bend - voice.onset_bend),
             },
         );
     }
@@ -938,16 +1575,17 @@ impl Translator {
             );
         }
         let note = NoteRef {
-            note_id: self.next_note_id,
+            note_id: self.next_id(),
             key: pitch.round().clamp(0.0, 127.0) as i16,
         };
-        self.next_note_id = self.next_note_id.checked_add(1).unwrap_or(0);
+        let bend = self.performance.bend;
         self.voices[index] = Voice {
             active: true,
             gliding: previous.gliding,
             tone,
             note,
             onset_pitch: pitch,
+            onset_bend: bend,
             pitch,
             target: pitch,
             glide_left: 0,
@@ -957,7 +1595,7 @@ impl Translator {
             PluginEvent::NoteOn {
                 note,
                 velocity: velocity.clamp(0.0, 1.0),
-                tuning_semitones: (pitch - f64::from(note.key)) as f32,
+                tuning_semitones: (pitch - f64::from(note.key)) as f32 + bend,
             },
         );
     }
@@ -1045,9 +1683,9 @@ impl Translator {
                 target,
                 duration_frames,
             } => self.start_ramp(offset, param, target, duration_frames),
-            GestureKind::ControlChange { .. }
-            | GestureKind::PitchBend { .. }
-            | GestureKind::Keyswitch { .. } => {}
+            GestureKind::ControlChange { cc, value } => self.control_change(offset, cc, value),
+            GestureKind::PitchBend { semitones } => self.pitch_bend(offset, semitones),
+            GestureKind::Keyswitch { key } => self.keyswitch(offset, key),
         }
     }
 }
@@ -1063,7 +1701,8 @@ pub struct HostedPluginKernel {
     params_in: Consumer<ParamEvent>,
     params_out: Producer<ParamEvent>,
     translator: Translator,
-    initial: Box<[(ParamIdx, f32)]>,
+    /// `(parameter, plugin-native value)`.
+    initial: Box<[(ParamIdx, f64)]>,
     apply_initial: bool,
 }
 
@@ -1077,7 +1716,8 @@ impl HostedPluginKernel {
         activation: Activation,
         (params_in, params_out): (Consumer<ParamEvent>, Producer<ParamEvent>),
     ) -> Self {
-        let translator = Translator::new(slots, spec);
+        let mut translator = Translator::new(slots, spec);
+        translator.performance.bend_by_expression = activation.bend_by_expression;
         Self {
             node_id,
             input_digest,
@@ -1096,8 +1736,39 @@ impl HostedPluginKernel {
     /// Sets instance parameter values, sent at the first frame after
     /// construction and after every `reset`. Call before rendering.
     pub fn set_initial_params(&mut self, values: &[(ParamIdx, f32)]) {
-        self.initial = values.into();
+        let slots = &self.translator.slots;
+        let native = values
+            .iter()
+            .filter(|(_, value)| value.is_finite())
+            .filter_map(|&(param, value)| {
+                let slot = slots.get(usize::from(param.0))?;
+                Some((param, slot.to_native(value)))
+            })
+            .collect();
+        self.set_initial(native);
+    }
+
+    fn set_initial(&mut self, values: Box<[(ParamIdx, f64)]>) {
+        self.initial = values;
         self.apply_initial = true;
+    }
+
+    /// Pitch wheel travel used for `GestureKind::PitchBend` (default ±2
+    /// semitones). An invalid range is ignored. Call before rendering.
+    pub fn set_bend_range(&mut self, range: BendRange) {
+        if range.is_valid() {
+            self.translator.performance.bend_range = range;
+        }
+    }
+
+    /// Call before rendering.
+    pub fn set_keyswitch_mode(&mut self, mode: KeyswitchMode) {
+        self.translator.performance.keyswitch_mode = mode;
+    }
+
+    /// Whether the processor was activated for offline rendering.
+    pub fn is_offline(&self) -> bool {
+        self.config.offline
     }
 
     pub fn set_input_digest(&mut self, input_digest: u64) {
@@ -1179,10 +1850,11 @@ impl AudioKernel for HostedPluginKernel {
         let last = frames - 1;
         let translator = &mut self.translator;
         translator.events.clear();
+        translator.release_controls();
         if self.apply_initial {
             self.apply_initial = false;
             for &(param, value) in &self.initial {
-                translator.set_param(0, param, value);
+                translator.set_native(0, param, value);
             }
         }
         while translator.has_param_room() {

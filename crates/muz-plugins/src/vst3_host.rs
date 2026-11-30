@@ -7,9 +7,11 @@ use crate::host::{
     PluginBlock, PluginController, PluginEvent, PluginProcessor, PortBuffers, bundle_binary,
     check_port_layout, lookup_native, native_index,
 };
+use crate::midi::PITCH_BEND_MAX;
+use crate::state::{MAX_STATE_BYTES, decode_vst3, encode_frame};
 use crate::{
     DiscoveredPlugin, EditorError, EditorMode, EditorRect, EditorView, ParamEvent,
-    ParentWindowHandle, PluginEditorSession,
+    ParentWindowHandle, PluginEditorSession, PluginParamSummary,
 };
 use muz_types::{DeviceCategory, DeviceSpec, ParamIdx, ParamScale, ParamSpec};
 use std::cell::UnsafeCell;
@@ -26,8 +28,6 @@ use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
 const AUDIO_CLASS: &str = "Audio Module Class";
-const STATE_MAGIC: &[u8; 4] = b"MZV3";
-const MAX_STATE_BYTES: usize = 256 << 20;
 const MAX_PARAMS: i32 = u16::MAX as i32 + 1;
 const MAX_QUEUES: usize = 4096;
 const POINTS_PER_QUEUE: usize = 32;
@@ -35,6 +35,10 @@ const MAX_EVENTS: usize = 8192;
 const MAX_UI_EDITS: usize = 4096;
 /// Full range of the tuning note expression in semitones (`0.5` is centred).
 const TUNING_SPAN: f64 = 240.0;
+/// `IMidiMapping` numbers the host sends: controllers `0..=127`, aftertouch
+/// (128, unused) and the pitch wheel.
+const MIDI_TARGETS: usize = ControllerNumbers_::kPitchBend as usize + 1;
+const MAX_UNITS: i32 = 4096;
 
 // ============================================================================
 // Class metadata
@@ -844,12 +848,89 @@ impl Vst3Instance {
         }
     }
 
-    fn params(&self) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
+    /// `unit id -> "Parent/Child"` below the root unit.
+    fn unit_paths(&self) -> BTreeMap<UnitID, String> {
+        let mut units = BTreeMap::new();
+        let Some(info) = self
+            .objects
+            .controller
+            .as_ref()
+            .and_then(|c| c.cast::<IUnitInfo>())
+        else {
+            return BTreeMap::new();
+        };
+        // SAFETY: unit queries with owned, zeroed out-structures.
+        unsafe {
+            for i in 0..info.getUnitCount().clamp(0, MAX_UNITS) {
+                let mut unit: UnitInfo = std::mem::zeroed();
+                if info.getUnitInfo(i, &mut unit) == kResultOk {
+                    units.insert(unit.id, (unit.parentUnitId, wide_string(&unit.name)));
+                }
+            }
+        }
+        units
+            .keys()
+            .map(|&id| {
+                let mut names = Vec::new();
+                let mut at = id;
+                while at != kRootUnitId && names.len() < 32 {
+                    let Some((parent, name)) = units.get(&at) else {
+                        break;
+                    };
+                    names.push(name.as_str());
+                    at = *parent;
+                }
+                names.reverse();
+                (id, names.join("/"))
+            })
+            .collect()
+    }
+
+    /// Parameters receiving MIDI controllers on channel 1, by controller
+    /// number, as `(parameter id, input queue index)`, and the number of
+    /// queue indices needed. Main thread only.
+    fn midi_targets(&self, ids: &[(u32, u16)], params: usize) -> (MidiTargets, usize) {
+        let mut targets: MidiTargets = Box::new([None; MIDI_TARGETS]);
+        // Mapped parameters absent from the list get queue indices of their own.
+        let mut unlisted: Vec<u32> = Vec::new();
+        if let Some(mapping) = self
+            .objects
+            .controller
+            .as_ref()
+            .and_then(|c| c.cast::<IMidiMapping>())
+        {
+            for (number, target) in targets.iter_mut().enumerate() {
+                let mut id = kNoParamId;
+                // SAFETY: main-thread mapping query with an owned out-parameter.
+                let result =
+                    unsafe { mapping.getMidiControllerAssignment(0, 0, number as i16, &mut id) };
+                if result != kResultOk || id == kNoParamId {
+                    continue;
+                }
+                let index = match lookup_native(ids, id) {
+                    Some(param) => usize::from(param.0),
+                    None => {
+                        let at = unlisted.iter().position(|&u| u == id).unwrap_or_else(|| {
+                            unlisted.push(id);
+                            unlisted.len() - 1
+                        });
+                        params + at
+                    }
+                };
+                *target = Some((id, index));
+            }
+        }
+        (targets, params + unlisted.len())
+    }
+
+    fn params(&self) -> (Vec<ParamSpec>, Vec<ParamSlot>, Vec<PluginParamSummary>) {
         let mut specs = Vec::new();
         let mut slots = Vec::new();
+        let mut summaries = Vec::new();
         let Some(controller) = &self.objects.controller else {
-            return (specs, slots);
+            return (specs, slots, summaries);
         };
+        let units = self.unit_paths();
         // SAFETY: parameter queries with owned, zeroed out-structures.
         unsafe {
             for i in 0..controller.getParameterCount().clamp(0, MAX_PARAMS) {
@@ -870,6 +951,17 @@ impl Vst3Instance {
                     writable: ok && !flag(ParameterInfo_::ParameterFlags_::kIsReadOnly as u32),
                     per_voice: false,
                 };
+                if ok {
+                    summaries.push(PluginParamSummary {
+                        id: info.id,
+                        name: wide_string(&info.title),
+                        module: units.get(&info.unitId).cloned().unwrap_or_default(),
+                        min: 0.0,
+                        max: 1.0,
+                        default: info.defaultNormalizedValue,
+                        is_stepped: steps > 0,
+                    });
+                }
                 // A failed query still occupies its index.
                 specs.push(ParamSpec {
                     index: ParamIdx(i as u16),
@@ -889,7 +981,7 @@ impl Vst3Instance {
                 slots.push(slot);
             }
         }
-        (specs, slots)
+        (specs, slots, summaries)
     }
 }
 
@@ -939,11 +1031,18 @@ fn device_spec(
     }
 }
 
-fn instance_spec(instance: &Vst3Instance, class: &ClassRecord) -> (DeviceSpec, Vec<ParamSlot>) {
+fn instance_spec(
+    instance: &Vst3Instance,
+    class: &ClassRecord,
+) -> (DeviceSpec, Vec<ParamSlot>, Vec<PluginParamSummary>) {
     let inputs = instance.bus_channels(MediaTypes_::kAudio, BusDirections_::kInput);
     let outputs = instance.bus_channels(MediaTypes_::kAudio, BusDirections_::kOutput);
-    let (params, slots) = instance.params();
-    (device_spec(class, &inputs, &outputs, params), slots)
+    let (params, slots, summaries) = instance.params();
+    (
+        device_spec(class, &inputs, &outputs, params),
+        slots,
+        summaries,
+    )
 }
 
 pub(crate) fn scan_classes(
@@ -983,6 +1082,14 @@ pub(crate) fn scan_vst3(path: &Path) -> Vec<DiscoveredPlugin> {
     scan_classes(module, &classes, name)
 }
 
+/// The class id of the first audio effect or instrument in a bundle.
+pub(crate) fn first_class_id(path: &Path) -> Result<Option<String>, HostError> {
+    Ok(Vst3Module::load(path)?
+        .classes()
+        .first()
+        .map(ClassRecord::bundle_id))
+}
+
 // ============================================================================
 // Controller (main thread)
 // ============================================================================
@@ -992,6 +1099,7 @@ pub struct Vst3Controller {
     spec: DeviceSpec,
     slots: Arc<[ParamSlot]>,
     ids: Box<[(u32, u16)]>,
+    summaries: Vec<PluginParamSummary>,
     attached: Arc<AtomicBool>,
 }
 
@@ -1013,12 +1121,13 @@ impl Vst3Controller {
             .find(|c| c.cid == cid)
             .ok_or_else(not_found)?;
         let instance = Vst3Instance::create(module, &cid)?;
-        let (spec, slots) = instance_spec(&instance, &class);
+        let (spec, slots, summaries) = instance_spec(&instance, &class);
         Ok(Self {
             instance: Arc::new(instance),
             spec,
             ids: native_index(&slots),
             slots: slots.into(),
+            summaries,
             attached: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -1031,12 +1140,6 @@ impl Vst3Controller {
             .restart_requested
             .load(Ordering::Acquire)
     }
-}
-
-fn split_state(state: &[u8]) -> Option<(&[u8], &[u8])> {
-    let rest = state.strip_prefix(STATE_MAGIC)?;
-    let (len, rest) = rest.split_first_chunk::<4>()?;
-    rest.split_at_checked(u32::from_le_bytes(*len) as usize)
 }
 
 impl PluginController for Vst3Controller {
@@ -1128,6 +1231,8 @@ impl PluginController for Vst3Controller {
             .restart_requested
             .store(false, Ordering::Release);
         let max = config.max_block_frames as usize;
+        let (midi, queues) = instance.midi_targets(&self.ids, self.slots.len());
+        let bend_by_expression = midi[ControllerNumbers_::kPitchBend as usize].is_none();
         let (attachment, attached) = Attachment::new();
         self.attached = attached;
         let processor = Vst3Processor {
@@ -1139,7 +1244,8 @@ impl PluginController for Vst3Controller {
                 &instance.bus_channels(MediaTypes_::kAudio, BusDirections_::kOutput),
                 max,
             ),
-            input_changes: ParameterChanges::new(self.slots.len()),
+            input_changes: ParameterChanges::new(queues),
+            midi,
             output_changes: ParameterChanges::new(self.slots.len()),
             events: EventList::new(),
             slots: self.slots.clone(),
@@ -1152,6 +1258,7 @@ impl PluginController for Vst3Controller {
         Ok(Activation {
             processor: Box::new(processor),
             latency_frames,
+            bend_by_expression,
         })
     }
 
@@ -1183,20 +1290,18 @@ impl PluginController for Vst3Controller {
             .controller
             .as_ref()
             .is_some_and(|c| unsafe { c.getState(unknown_pointer(&controller)) == kResultOk });
-        let component = component.contents();
-        let mut state = STATE_MAGIC.to_vec();
-        state.extend_from_slice(&(component.len() as u32).to_le_bytes());
-        state.extend_from_slice(&component);
-        if saved {
-            state.extend_from_slice(&controller.contents());
-        }
-        Ok(state)
+        let controller = if saved {
+            controller.contents()
+        } else {
+            Vec::new()
+        };
+        Ok(encode_frame(&component.contents(), &controller))
     }
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), HostError> {
-        let (component, controller) = split_state(state).ok_or(HostError::StateFailed)?;
+        let state = decode_vst3(state)?;
         let objects = &self.instance.objects;
-        let stream = MemoryStream::with(component);
+        let stream = MemoryStream::with(&state.component);
         // SAFETY: streams outlive the calls.
         unsafe {
             if objects.component.setState(unknown_pointer(&stream)) != kResultOk {
@@ -1205,13 +1310,41 @@ impl PluginController for Vst3Controller {
             if let Some(edit) = &objects.controller {
                 stream.rewind();
                 edit.setComponentState(unknown_pointer(&stream));
-                if !controller.is_empty() {
+                if let Some(controller) = &state.controller {
                     let stream = MemoryStream::with(controller);
                     edit.setState(unknown_pointer(&stream));
                 }
             }
         }
+        if !self.instance.active.load(Ordering::Acquire) {
+            let (params, slots, summaries) = self.instance.params();
+            self.spec.params = params;
+            self.ids = native_index(&slots);
+            self.slots = slots.into();
+            self.summaries = summaries;
+        }
         Ok(())
+    }
+
+    fn current_values(&mut self) -> Vec<(ParamIdx, f32)> {
+        let Some(controller) = &self.instance.objects.controller else {
+            return Vec::new();
+        };
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                // SAFETY: main-thread controller query.
+                let value = unsafe { controller.getParamNormalized(slot.native_id) };
+                (0.0..=1.0)
+                    .contains(&value)
+                    .then(|| (ParamIdx(i as u16), slot.from_native(value)))
+            })
+            .collect()
+    }
+
+    fn param_summaries(&self) -> Vec<PluginParamSummary> {
+        self.summaries.clone()
     }
 
     fn open_editor(
@@ -1417,7 +1550,10 @@ impl BusPorts {
     }
 }
 
+type MidiTargets = Box<[Option<(u32, usize)>; MIDI_TARGETS]>;
+
 struct Vst3Processor {
+    midi: MidiTargets,
     inputs: BusPorts,
     outputs: BusPorts,
     input_changes: ComWrapper<ParameterChanges>,
@@ -1433,6 +1569,15 @@ struct Vst3Processor {
 }
 
 impl Vst3Processor {
+    /// VST3 takes MIDI controllers as changes to their mapped parameters;
+    /// unmapped ones have no destination.
+    fn send_midi(&mut self, offset: u32, number: usize, value: f64) {
+        if let Some(&Some((id, index))) = self.midi.get(number) {
+            self.input_changes
+                .host_add(index, id, offset as int32, value);
+        }
+    }
+
     fn translate(&mut self, offset: u32, beat: f64, event: PluginEvent) {
         let note_event = |kind: u32, body: Event__type0| Event {
             busIndex: 0,
@@ -1459,6 +1604,14 @@ impl Vst3Processor {
             }
             // Per-voice parameters are never advertised for VST3.
             PluginEvent::Param { .. } => {}
+            PluginEvent::ControlChange { controller, value } => {
+                self.send_midi(offset, usize::from(controller), f64::from(value) / 127.0);
+            }
+            PluginEvent::PitchBend { value } => self.send_midi(
+                offset,
+                ControllerNumbers_::kPitchBend as usize,
+                f64::from(value.min(PITCH_BEND_MAX)) / f64::from(PITCH_BEND_MAX),
+            ),
             PluginEvent::NoteOn {
                 note,
                 velocity,

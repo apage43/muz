@@ -5,7 +5,10 @@ use muz_proto::{VocalNoteSegment, VocalSynthRequest};
 use std::f64::consts::TAU;
 
 /// Bumped whenever the rendered signal changes, so cached renders expire.
-pub(crate) const VERSION: &str = "builtin-formant-1";
+pub(crate) const VERSION: &str = "builtin-formant-2";
+/// Length of the entrance bend and of the release fall.
+const SCOOP_S: f64 = 0.09;
+const FALL_S: f64 = 0.12;
 const CONTROL: usize = 32;
 const VOICED_RMS: f64 = 0.16;
 const RELEASE_S: f64 = 0.05;
@@ -330,6 +333,17 @@ fn pitch_at(note: &VocalNoteSegment, time: f64) -> f64 {
         let fade = smoothstep(elapsed / 0.2);
         pitch += depth / 100.0 * fade * (TAU * rate * elapsed).sin();
     }
+    // `scoop_cents` offsets the entrance and `fall_cents` bends the release.
+    let ease = |x: f64| 0.5 - 0.5 * (std::f64::consts::PI * x.clamp(0.0, 1.0)).cos();
+    let scoop = f64::from(note.scoop_cents);
+    if scoop.is_finite() {
+        pitch += scoop / 100.0 * (1.0 - ease(since / SCOOP_S));
+    }
+    let fall = f64::from(note.fall_cents);
+    let length = FALL_S.min(note.release_s - note.onset_s);
+    if fall.is_finite() && length > 0.0 {
+        pitch += fall / 100.0 * ease((time - (note.release_s - length)) / length);
+    }
     pitch.clamp(12.0, 108.0)
 }
 
@@ -342,6 +356,10 @@ fn render_note(note: &VocalNoteSegment, rate: f64, scale: f64, rng: &mut Rng, mi
     }
     let length = release - onset;
     let mut parts = syllable(&note.phones);
+    // A slur carries the vowel on without articulating again.
+    if note.slur {
+        parts.onset.clear();
+    }
     let onset_len = fit(&mut parts.onset, (length * 0.45).min(0.25));
     // Leading consonants anticipate the beat where there is room.
     let start = (onset - onset_len).max(0.0);
@@ -451,11 +469,13 @@ fn render_note(note: &VocalNoteSegment, rate: f64, scale: f64, rng: &mut Rng, mi
         }
     }
 
-    // Equal vowel loudness across pitches and vowels.
+    // Equal vowel loudness across pitches and vowels, then scaled by velocity.
     let rms = (vowel_energy / vowel_samples.max(1) as f64).sqrt();
     let gain = if rms > 1e-9 { VOICED_RMS / rms } else { 1.0 };
+    let velocity = f64::from(note.velocity).clamp(0.0, 1.0);
+    let dynamic = 0.25 + 0.75 * velocity;
     for ((out, v), n) in mix[first..last].iter_mut().zip(voiced).zip(hiss) {
-        *out += v * gain + n;
+        *out += (v * gain + n) * dynamic;
     }
 }
 
@@ -466,7 +486,8 @@ pub(crate) fn render(request: &VocalSynthRequest) -> Vec<f32> {
     let mut mix = vec![0.0_f64; request.total_frames as usize];
     let scale = tract_scale(&request.voice_id);
     for (index, note) in request.notes.iter().enumerate() {
-        let mut rng = Rng(seed(&request.request_digest, index));
+        let state = seed(&request.request_digest, index) ^ request.seed.unwrap_or(0);
+        let mut rng = Rng(state.max(1));
         render_note(note, rate, scale, &mut rng, &mut mix);
     }
     let peak = mix.iter().fold(0.0_f64, |p, s| p.max(s.abs()));

@@ -2,9 +2,9 @@
 //! vtable so no display connection is ever opened.
 
 use super::*;
-use crate::HostedPluginKernel;
 use crate::host::MainThreadHost;
 use crate::test_alloc::heap_ops_during;
+use crate::{HostedPluginKernel, PluginDeviceOptions, PluginError};
 use muz_rt::{AudioBlock, AudioKernel};
 use muz_types::{DefId, GestureEvent, GestureKind, NodeId, ScoreTick, TransportSlice};
 use std::cell::RefCell;
@@ -12,6 +12,10 @@ use std::cell::RefCell;
 thread_local! {
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static QUIET: Cell<bool> = const { Cell::new(false) };
+    /// `Some(hard_realtime)` exposes `clap.render`.
+    static RENDER: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Non-zero exposes one note input port with these dialects.
+    static DIALECTS: Cell<u32> = const { Cell::new(0) };
 }
 
 fn log(line: impl FnOnce() -> String) {
@@ -114,7 +118,20 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, data: *const clap_proce
             }
             CLAP_EVENT_NOTE_EXPRESSION => {
                 let e = unsafe { *head.cast::<clap_event_note_expression>() };
-                log(|| format!("{time} tune {}", e.value));
+                match e.expression_id {
+                    CLAP_NOTE_EXPRESSION_TUNING => log(|| format!("{time} tune {}", e.value)),
+                    id => log(|| {
+                        format!(
+                            "{time} expression {id} note={} key={} {:.3}",
+                            e.note_id, e.key, e.value
+                        )
+                    }),
+                }
+            }
+            CLAP_EVENT_MIDI => {
+                let e = unsafe { *head.cast::<clap_event_midi>() };
+                let [status, a, b] = e.data;
+                log(|| format!("{time} midi {status:02x} {a} {b}"));
             }
             other => panic!("unexpected event {other}"),
         }
@@ -169,15 +186,27 @@ unsafe extern "C" fn param_info(
     info.min_value = 0.0;
     info.max_value = max;
     info.default_value = if index == 0 { 1.0 } else { 0.0 };
+    if index == 0 {
+        for (slot, byte) in info.module.iter_mut().zip("amp/main".bytes()) {
+            *slot = byte as c_char;
+        }
+    }
     for (slot, byte) in info.name.iter_mut().zip(name.bytes()) {
         *slot = byte as c_char;
     }
     true
 }
+unsafe extern "C" fn param_value(plugin: *const clap_plugin, id: u32, out: *mut f64) -> bool {
+    let Some(index) = [100, 7, 42].iter().position(|&known| known == id) else {
+        return false;
+    };
+    unsafe { *out = fake(plugin).values[index] };
+    true
+}
 static PARAMS: clap_plugin_params = clap_plugin_params {
     count: Some(param_count),
     get_info: Some(param_info),
-    get_value: None,
+    get_value: Some(param_value),
     value_to_text: None,
     text_to_value: None,
     flush: None,
@@ -242,6 +271,35 @@ unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istrea
 static STATE: clap_plugin_state = clap_plugin_state {
     save: Some(save),
     load: Some(load),
+};
+
+unsafe extern "C" fn hard_realtime(_: *const clap_plugin) -> bool {
+    RENDER.get() == Some(true)
+}
+unsafe extern "C" fn set_render(_: *const clap_plugin, mode: i32) -> bool {
+    log(|| format!("render {mode}"));
+    true
+}
+static RENDER_EXT: clap_plugin_render = clap_plugin_render {
+    has_hard_realtime_requirement: Some(hard_realtime),
+    set: Some(set_render),
+};
+
+unsafe extern "C" fn note_port_count(_: *const clap_plugin, input: bool) -> u32 {
+    u32::from(input)
+}
+unsafe extern "C" fn note_port_info(
+    _: *const clap_plugin,
+    _: u32,
+    _: bool,
+    info: *mut clap_note_port_info,
+) -> bool {
+    unsafe { (*info).supported_dialects = DIALECTS.get() };
+    true
+}
+static NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports {
+    count: Some(note_port_count),
+    get: Some(note_port_info),
 };
 
 unsafe extern "C" fn supported(_: *const clap_plugin, api: *const c_char, floating: bool) -> bool {
@@ -316,7 +374,11 @@ unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) ->
         unsafe { host_request_callback(host) };
         return ptr::null();
     }
-    if id == CLAP_EXT_PARAMS {
+    if id == CLAP_EXT_RENDER && RENDER.get().is_some() {
+        ptr::from_ref(&RENDER_EXT).cast()
+    } else if id == CLAP_EXT_NOTE_PORTS && DIALECTS.get() != 0 {
+        ptr::from_ref(&NOTE_PORTS).cast()
+    } else if id == CLAP_EXT_PARAMS {
         ptr::from_ref(&PARAMS).cast()
     } else if id == CLAP_EXT_AUDIO_PORTS {
         ptr::from_ref(&AUDIO_PORTS).cast()
@@ -610,4 +672,368 @@ fn off_thread_final_release_never_destroys() {
     .join()
     .unwrap();
     assert!(remote.is_empty(), "{remote:?}");
+}
+
+fn attach_fake(host: &mut MainThreadHost) -> crate::PluginHandle {
+    let controller = ClapController::from_module(module(), "test.gain").unwrap();
+    host.attach(Box::new(controller)).unwrap()
+}
+
+/// Processes one block of constant 0.25 input and returns the first sample.
+fn block(kernel: &mut HostedPluginKernel, events: &[GestureEvent], frames: usize) -> f32 {
+    let input = vec![0.25_f32; frames];
+    let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+    let mut outputs = [&mut left[..], &mut right[..]];
+    let mut audio = AudioBlock {
+        inputs: &[&input, &input],
+        sidechain: &[],
+        outputs: &mut outputs,
+        frames,
+        sample_rate: 48_000,
+    };
+    let transport = TransportSlice {
+        start_tick: ScoreTick(0),
+        end_tick: ScoreTick(i64::try_from(frames).unwrap() * 40),
+        start_frame: 0,
+        frames: frames as u32,
+    };
+    kernel.process(transport, events, &mut audio);
+    left[0]
+}
+
+fn at(sample_offset: u32, kind: GestureKind) -> GestureEvent {
+    GestureEvent {
+        sample_offset,
+        kind,
+    }
+}
+
+#[test]
+fn render_mode_is_set_before_activation() {
+    assert_eq!(select_render_mode(false, false), RenderMode::Realtime);
+    assert_eq!(select_render_mode(false, true), RenderMode::Realtime);
+    assert_eq!(select_render_mode(true, false), RenderMode::Offline);
+    assert_eq!(select_render_mode(true, true), RenderMode::RealtimeRequired);
+
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    take_log();
+    let cycle = |host: &mut MainThreadHost, offline| {
+        let config = ActivationConfig {
+            offline,
+            ..Default::default()
+        };
+        let kernel = host.activate(handle, config, NodeId(1), 1).unwrap();
+        let offline = kernel.is_offline();
+        drop(kernel);
+        host.deactivate(handle).unwrap();
+        let mode = host.render_mode(handle).unwrap();
+        let mut log = take_log();
+        log.retain(|l| l != "deactivate");
+        (offline, mode, log)
+    };
+    let activate = "activate 48000 1 256".to_owned();
+
+    // Without the extension nothing is set.
+    let (_, mode, log) = cycle(&mut host, true);
+    assert_eq!((mode, log), (None, vec![activate.clone()]));
+
+    RENDER.set(Some(false));
+    let (offline, mode, log) = cycle(&mut host, true);
+    assert!(offline);
+    assert_eq!(mode, Some(RenderMode::Offline));
+    assert_eq!(log, ["render 1".to_owned(), activate.clone()]);
+    let (offline, mode, log) = cycle(&mut host, false);
+    assert!(!offline);
+    assert_eq!(mode, Some(RenderMode::Realtime));
+    assert_eq!(log, ["render 0".to_owned(), activate.clone()]);
+
+    RENDER.set(Some(true));
+    let (_, mode, log) = cycle(&mut host, true);
+    assert_eq!(mode, Some(RenderMode::RealtimeRequired));
+    assert_eq!(log, ["render 0".to_owned(), activate.clone()]);
+    RENDER.set(None);
+}
+
+#[test]
+fn a_device_can_force_offline_rendering() {
+    RENDER.set(Some(false));
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    let options = PluginDeviceOptions {
+        offline_render: true,
+        ..Default::default()
+    };
+    host.configure(handle, &options).unwrap();
+    take_log();
+    let live = ActivationConfig {
+        offline: false,
+        ..Default::default()
+    };
+    let kernel = host.activate(handle, live, NodeId(1), 1).unwrap();
+    assert!(kernel.is_offline());
+    assert_eq!(take_log()[0], "render 1");
+    assert_eq!(
+        host.configure(handle, &options),
+        Err(PluginError::Host(HostError::AlreadyActive))
+    );
+    drop(kernel);
+    RENDER.set(None);
+}
+
+#[test]
+fn state_files_and_numeric_parameters_apply_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    // The fake's state is three little-endian doubles; gain is 0.5.
+    let state: Vec<u8> = [0.5_f64, 1.0, 1.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let path = dir.path().join("half.state");
+    std::fs::write(&path, &state).unwrap();
+
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    assert_eq!(host.resolve_param(handle, "p42"), Ok(ParamIdx(2)));
+    assert_eq!(host.resolve_param(handle, "Mode"), Ok(ParamIdx(1)));
+    host.load_state_file(handle, &path).unwrap();
+    assert_eq!(host.save_state(handle).unwrap(), state);
+
+    // A JSON envelope of the default state: 1.0, 0.0, 0.0.
+    let wrapped = br#"{"state_base64":"AAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAA"}"#;
+    host.load_state(handle, wrapped).unwrap();
+    assert_eq!(host.save_state(handle).unwrap()[..8], 1.0_f64.to_le_bytes());
+    assert_eq!(
+        host.load_state(handle, b"CcnK preset"),
+        Err(HostError::LegacyPresetState)
+    );
+
+    let options = PluginDeviceOptions {
+        state_path: Some(path.clone()),
+        params: vec![("p100".into(), 0.1), ("mode".into(), 1.6)],
+        param_values: vec![(ParamIdx(0), 3.0)],
+        native_params: vec![(100, 2.000_000_000_1), (42, 7.0)],
+        ..Default::default()
+    };
+    host.configure(handle, &options).unwrap();
+    assert_eq!(host.save_state(handle).unwrap(), state);
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(1), 1)
+        .unwrap();
+    take_log();
+    let sent = [
+        "start audio=true",
+        "0 param 100 0.1",
+        "0 param 7 2",
+        "0 param 100 3",
+        "0 param 100 2.0000000001",
+        "0 param 42 1",
+    ];
+    block(&mut kernel, &[], 16);
+    assert_eq!(take_log(), sent);
+    // Reapplied after a reset.
+    kernel.reset(48_000);
+    take_log();
+    block(&mut kernel, &[], 16);
+    assert_eq!(take_log(), sent[1..]);
+    drop(kernel);
+    host.deactivate(handle).unwrap();
+
+    let mut failure = |options| host.configure(handle, &options).unwrap_err();
+    assert_eq!(
+        failure(PluginDeviceOptions {
+            native_params: vec![(5, 0.0)],
+            ..Default::default()
+        }),
+        PluginError::UnknownParam { key: "p5".into() }
+    );
+    assert_eq!(
+        failure(PluginDeviceOptions {
+            params: vec![("gain".into(), f64::NAN)],
+            ..Default::default()
+        }),
+        PluginError::InvalidParamValue { key: "gain".into() }
+    );
+    assert_eq!(
+        failure(PluginDeviceOptions {
+            param_values: vec![(ParamIdx(9), 0.0)],
+            ..Default::default()
+        }),
+        PluginError::UnknownParam { key: "#9".into() }
+    );
+    assert!(matches!(
+        failure(PluginDeviceOptions {
+            state_path: Some(dir.path().join("absent.state")),
+            ..Default::default()
+        }),
+        PluginError::StateRead { .. }
+    ));
+}
+
+#[test]
+fn ramps_start_from_the_loaded_state() {
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    let state: Vec<u8> = [2.0_f64, 0.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    host.load_state(handle, &state).unwrap();
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(1), 1)
+        .unwrap();
+    take_log();
+    let ramp = at(
+        0,
+        GestureKind::ParamLinearRamp {
+            param: ParamIdx(0),
+            target: 4.0,
+            duration_frames: 128,
+        },
+    );
+    block(&mut kernel, &[ramp], 129);
+    assert_eq!(
+        take_log(),
+        ["start audio=true", "64 param 100 3", "128 param 100 4"]
+    );
+}
+
+#[test]
+fn summaries_report_ids_modules_and_ranges() {
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    let summaries = host.param_summaries(handle).unwrap();
+    assert_eq!(summaries.len(), 3);
+    assert_eq!(
+        summaries[0],
+        PluginParamSummary {
+            id: 100,
+            name: "gain".into(),
+            module: "amp/main".into(),
+            min: 0.0,
+            max: 4.0,
+            default: 1.0,
+            is_stepped: false,
+        }
+    );
+    assert!(summaries[1].is_stepped && summaries[1].module.is_empty());
+}
+
+fn performance() -> [GestureEvent; 6] {
+    [
+        at(
+            0,
+            GestureKind::NoteOn {
+                voice_slot: 0,
+                voicing_id: DefId(1),
+                tone_id: DefId(1),
+                pitch_midi: 60.0,
+                velocity: 1.0,
+            },
+        ),
+        at(1, GestureKind::ControlChange { cc: 64, value: 1.0 }),
+        at(
+            2,
+            GestureKind::ControlChange {
+                cc: 11,
+                value: 127.0,
+            },
+        ),
+        at(3, GestureKind::PitchBend { semitones: 1.0 }),
+        at(4, GestureKind::Keyswitch { key: 24 }),
+        at(5, GestureKind::PitchBend { semitones: -2.0 }),
+    ]
+}
+
+fn perform(dialects: u32) -> Vec<String> {
+    DIALECTS.set(dialects);
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(1), 1)
+        .unwrap();
+    take_log();
+    block(&mut kernel, &performance(), 128);
+    DIALECTS.set(0);
+    take_log().split_off(1)
+}
+
+#[test]
+fn midi_capable_ports_take_controllers_and_bend_as_midi() {
+    assert_eq!(
+        perform(CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI),
+        [
+            "0 on 60 id=0",
+            "1 midi b0 64 127",
+            "2 midi b0 11 127",
+            "3 midi e0 0 96",
+            "4 on 24 id=1",
+            "5 midi e0 0 0",
+            "68 off 24 id=1",
+        ]
+    );
+    assert_eq!(
+        perform(CLAP_NOTE_DIALECT_MIDI),
+        [
+            "0 midi 90 60 127",
+            "1 midi b0 64 127",
+            "2 midi b0 11 127",
+            "3 midi e0 0 96",
+            "4 midi 90 24 100",
+            "5 midi e0 0 0",
+            "68 midi 80 24 0",
+        ]
+    );
+}
+
+#[test]
+fn clap_only_ports_use_note_expressions() {
+    assert_eq!(
+        perform(CLAP_NOTE_DIALECT_CLAP),
+        [
+            "0 on 60 id=0",
+            // Sustain has no expression; expression (CC 11) does.
+            "2 expression 4 note=-1 key=-1 1.000",
+            "3 tune 1",
+            "4 on 24 id=1",
+            "5 tune -2",
+            "68 off 24 id=1",
+        ]
+    );
+}
+
+#[test]
+fn midi_forwarding_stays_off_the_heap() {
+    DIALECTS.set(CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI);
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(1), 1)
+        .unwrap();
+    let input = [0.0_f32; 128];
+    let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+    let mut outputs = [&mut left[..], &mut right[..]];
+    let mut audio = AudioBlock {
+        inputs: &[&input, &input],
+        sidechain: &[],
+        outputs: &mut outputs,
+        frames: 128,
+        sample_rate: 48_000,
+    };
+    let transport = TransportSlice {
+        start_tick: ScoreTick(0),
+        end_tick: ScoreTick(5_120),
+        start_frame: 0,
+        frames: 128,
+    };
+    let events = performance();
+    QUIET.set(true);
+    let ops = heap_ops_during(|| {
+        kernel.process(transport, &events, &mut audio);
+        kernel.reset(48_000);
+        kernel.process(transport, &events, &mut audio);
+    });
+    QUIET.set(false);
+    DIALECTS.set(0);
+    assert_eq!(ops, 0);
 }

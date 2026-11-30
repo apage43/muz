@@ -251,9 +251,10 @@ fn external_backend_round_trip_and_memoization() {
     assert_eq!(first.left[..4], [0.5, -0.5, 0.25, 0.0]);
     assert_eq!(first.left, first.right);
     let sent = fs::read(dir.path().join("request.json")).unwrap();
+    let planned = plan_vocal_phrases(&phrase()).unwrap();
     assert_eq!(
         serde_json::from_slice::<VocalSynthRequest>(&sent).unwrap(),
-        phrase()
+        planned[0].request
     );
 
     assert!(run(&backend, false).cache_hit);
@@ -379,4 +380,438 @@ fn public_entry_point_honors_the_environment() {
             expected
         );
     }
+}
+
+/// A two-phrase track: a hyphenated word spanning a rest, then a slur after one.
+fn song() -> VocalSynthRequest {
+    let sung = |onset: f64, lyric: &str, slur: bool| {
+        let mut n = note(onset, onset + 0.4, 60.4, &["L", "OW1"]);
+        n.lyric = lyric.into();
+        n.slur = slur;
+        n
+    };
+    let mut request = request(
+        "song",
+        vec![
+            // Deliberately out of order.
+            sung(2.6, "you", false),
+            sung(0.5, "hel-", false),
+            sung(1.6, "lo", false),
+            sung(3.6, "", true),
+        ],
+    );
+    request.total_frames = u64::from(RATE) * 5;
+    request.phrase_gap_s = Some(0.5);
+    request
+}
+
+#[test]
+fn phrases_split_at_rests_but_not_inside_words_or_slurs() {
+    let phrases = plan_vocal_phrases(&song()).unwrap();
+    let shape: Vec<_> = phrases
+        .iter()
+        .map(|p| (p.start_frame, p.request.total_frames, p.request.notes.len()))
+        .collect();
+    // Starts 0.3 s before the first note, ends 0.35 s after the last.
+    assert_eq!(shape, [(9_600, 103_200, 2), (110_400, 98_400, 2)]);
+    let second = &phrases[1].request;
+    assert_eq!(second.notes[0].onset_s, 0.3);
+    assert_eq!(second.notes[0].release_s, 0.7);
+    assert_eq!(second.notes[1].onset_s, 1.3);
+    assert_eq!(second.phrase_gap_s, Some(0.5));
+    assert_ne!(phrases[0].request.request_digest, second.request_digest);
+
+    let count = |request: &VocalSynthRequest| plan_vocal_phrases(request).unwrap().len();
+    let pair = |rest: f64, gap| {
+        let mut r = request(
+            "pair",
+            vec![
+                note(0.1, 0.5, 60.0, &["AA"]),
+                note(0.5 + rest, 1.5, 60.0, &["AA"]),
+            ],
+        );
+        r.total_frames = u64::from(RATE) * 2;
+        r.phrase_gap_s = gap;
+        r
+    };
+    // A rest equal to the gap separates; a shorter one does not.
+    assert_eq!(count(&pair(0.3, Some(0.3))), 2);
+    assert_eq!(count(&pair(0.299, Some(0.3))), 1);
+    assert_eq!(count(&pair(0.49, None)), 1);
+    assert_eq!(count(&pair(DEFAULT_PHRASE_GAP_S, None)), 2);
+
+    // Unbroken singing is still limited in length.
+    let mut long = request(
+        "long",
+        (0..30)
+            .map(|i| note(f64::from(i), f64::from(i) + 1.0, 60.0, &["AA"]))
+            .collect(),
+    );
+    long.total_frames = u64::from(RATE) * 30;
+    let phrases = plan_vocal_phrases(&long).unwrap();
+    assert_eq!(phrases.len(), 2);
+    assert_eq!(phrases[0].request.notes.len(), 22);
+
+    // Nothing past the end of the song is requested.
+    let mut short = song();
+    short.total_frames = u64::from(RATE);
+    let phrases = plan_vocal_phrases(&short).unwrap();
+    assert_eq!(phrases.len(), 1);
+    assert_eq!(phrases[0].request.total_frames, 55_200);
+    assert!(
+        plan_vocal_phrases(&request("empty", Vec::new()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Saves each request and answers it with the shared voice file.
+const NATIVE: &str = r#"read -r line
+echo run >> calls
+printf '%s' "$line" > "request-$(wc -l < calls | tr -d ' ').json"
+printf '{"ok":true,"audio_path":"%s/voice.wav","error":null}\n' "$PWD""#;
+
+/// Writes every listed phrase to its output path, like the SoulX worker.
+const BATCHED: &str = r#"line=$(cat)
+echo run >> calls
+printf '%s' "$line" > "request-$(wc -l < calls | tr -d ' ').json"
+printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | cut -d'"' -f4 |
+while read -r out; do cp voice.wav "$out"; done
+ids=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 |
+    sed 's/.*/"&"/' | paste -sd, -)
+echo 'progress'
+printf '{"ok":true,"rendered":[%s]}\n' "$ids""#;
+
+fn sent(dir: &Path, call: usize) -> serde_json::Value {
+    let bytes = fs::read(dir.join(format!("request-{call}.json"))).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn placed_at(audio: &[f32], frame: usize) {
+    assert_eq!(audio[frame..frame + 4], [0.5, -0.5, 0.25, 0.0], "{frame}");
+}
+
+#[test]
+fn native_workers_render_one_phrase_per_run_and_only_when_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), NATIVE);
+    let run = |request: &VocalSynthRequest, fresh| {
+        synthesize_vocals_with(request, &cache, &backend, fresh).unwrap()
+    };
+    let planned = plan_vocal_phrases(&song()).unwrap();
+    let first = run(&song(), false);
+    assert_eq!(calls(dir.path()), 2);
+    for (i, phrase) in planned.iter().enumerate() {
+        let request: VocalSynthRequest = serde_json::from_value(sent(dir.path(), i + 1)).unwrap();
+        assert_eq!(request, phrase.request);
+    }
+    assert_eq!(first.left.len(), RATE as usize * 5);
+    placed_at(&first.left, 9_600);
+    placed_at(&first.left, 110_400);
+    assert_eq!(first.left[9_599], 0.0);
+    assert_eq!(first.left.iter().filter(|&&s| s != 0.0).count(), 6);
+    assert_eq!(first.left, first.right);
+    assert!(!first.cache_hit);
+    assert_eq!(first.phrases.len(), 2);
+
+    assert!(run(&song(), false).cache_hit);
+    assert_eq!(calls(dir.path()), 2);
+
+    // Editing one lyric re-renders only its phrase, even though the caller's
+    // track digest also changed.
+    let mut edited = song();
+    edited.request_digest = "song-2".into();
+    edited.notes[0].lyric = "two".into();
+    let second = run(&edited, false);
+    assert_eq!(calls(dir.path()), 3);
+    let hits: Vec<_> = second.phrases.iter().map(|p| p.cache_hit).collect();
+    assert_eq!(hits, [true, false]);
+    assert_eq!(sent(dir.path(), 3)["notes"][0]["lyric"], "two");
+    placed_at(&second.left, 9_600);
+
+    // Dropping a phrase needs no synthesis, with or without a backend.
+    let mut fewer = edited.clone();
+    fewer.notes.retain(|n| n.onset_s < 2.0);
+    let offline = synthesize_vocals_with(&fewer, &cache, &VocalBackend::Builtin, false).unwrap();
+    assert_eq!(offline.source, VocalSource::ExternalBackend);
+    assert!(offline.cache_hit);
+    assert_eq!(calls(dir.path()), 3);
+
+    assert!(!run(&song(), true).cache_hit);
+    assert_eq!(calls(dir.path()), 5);
+}
+
+#[test]
+fn batching_workers_receive_the_soulx_form_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), BATCHED);
+    let mut request = song();
+    let prompt = dir.path().join("prompt.wav");
+    fs::write(&prompt, b"prompt").unwrap();
+    request.prompt_wav = Some(prompt.to_string_lossy().into_owned());
+    request.prompt_text = Some("ah".into());
+    request.control_mode = Some("melody".into());
+    request.cfg = Some(2.5);
+    request.steps = Some(12);
+    request.seed = Some(7);
+    let first = &mut request.notes[1];
+    first.velocity = 0.5;
+    first.scoop_cents = -60.0;
+    first.vibrato_depth_cents = 30.0;
+    first.glide_from_midi = Some(55.0);
+    first.glide_s = 0.08;
+    request.notes[2].lyric.clear();
+    request.notes[2].fall_cents = -40.0;
+
+    let output = synthesize_vocals_with(&request, &cache, &backend, false).unwrap();
+    assert_eq!(calls(dir.path()), 1);
+    placed_at(&output.left, 9_600);
+    placed_at(&output.left, 110_400);
+
+    let sent = sent(dir.path(), 1);
+    assert_eq!(sent["protocol"], 2);
+    assert_eq!(sent["backend"], "soulx");
+    assert_eq!(sent["sample_rate"], RATE);
+    // The top level stays a complete request for the first phrase.
+    let top: VocalSynthRequest = serde_json::from_value(sent.clone()).unwrap();
+    assert_eq!(top, plan_vocal_phrases(&request).unwrap()[0].request);
+
+    let phrases = sent["phrases"].as_array().unwrap();
+    assert_eq!(phrases.len(), 2);
+    let phrase = &phrases[0];
+    assert_eq!(phrase["id"], top.request_digest.as_str());
+    assert!(Path::new(phrase["output_path"].as_str().unwrap()).is_absolute());
+    assert_eq!(phrase["track"], "tenor");
+    assert_eq!(phrase["phrase_index"], 0);
+    assert_eq!(phrases[1]["phrase_index"], 1);
+    assert_eq!(phrase["prompt"], prompt.to_str().unwrap());
+    assert_eq!(phrase["prompt_text"], "ah");
+    assert_eq!(phrase["control"], "melody");
+    assert_eq!(phrase["cfg"], 2.5);
+    assert_eq!(phrase["steps"], 12);
+    assert_eq!(phrase["seed"], 7);
+    assert_eq!(phrase["pad_lead_s"], 0.3);
+    assert_eq!(phrase["pad_tail_s"], 0.35);
+    assert_eq!(phrase["duration_s"], 2.15);
+    assert_eq!(
+        phrase["notes"][0],
+        serde_json::json!({
+            "start_s": 0.3, "end_s": 0.7, "pitch": 60, "velocity": 0.5,
+            "lyric": "hel-", "slur": false, "phonemes": null,
+            "expr": {
+                "vibrato": {"rate_hz": 5.5, "depth_cents": 30.0, "delay_ms": 200.0},
+                "scoop_cents": -60.0,
+                "glide_ms": 80.0
+            }
+        })
+    );
+    // Without a lyric the phones are sent as an override.
+    let unworded = &phrase["notes"][1];
+    assert_eq!(unworded["phonemes"], "L-OW1");
+    assert_eq!(unworded["lyric"], "L-OW1");
+    assert_eq!(
+        unworded["expr"],
+        serde_json::json!({"vibrato": false, "fall_cents": -40.0})
+    );
+    let slur = &phrases[1]["notes"][1];
+    assert_eq!((&slur["slur"], &slur["lyric"]), (&true.into(), &"~".into()));
+    assert_eq!(slur["phonemes"], serde_json::Value::Null);
+
+    // No staging files outlive the run.
+    assert!(
+        fs::read_dir(cache.root())
+            .unwrap()
+            .all(|e| e.unwrap().file_type().unwrap().is_file())
+    );
+
+    // Unset parameters take the worker's documented defaults.
+    synthesize_vocals_with(&song(), &cache, &backend, false).unwrap();
+    let defaults = &self::sent(dir.path(), 2)["phrases"][0];
+    assert_eq!(defaults["control"], "score");
+    assert_eq!(defaults["cfg"], 3.5);
+    assert_eq!(defaults["steps"], 40);
+    assert_eq!(defaults["seed"], 42);
+    assert!(defaults.get("prompt").is_none());
+}
+
+#[test]
+fn repeated_phrases_share_one_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), BATCHED);
+    let mut chorus = request(
+        "chorus",
+        vec![note(1.0, 1.4, 60.0, &["AA"]), note(3.1, 3.5, 60.0, &["AA"])],
+    );
+    chorus.total_frames = u64::from(RATE) * 4;
+    let output = synthesize_vocals_with(&chorus, &cache, &backend, false).unwrap();
+    assert_eq!(output.phrases[0].digest, output.phrases[1].digest);
+    assert_eq!(sent(dir.path(), 1)["phrases"].as_array().unwrap().len(), 1);
+    placed_at(&output.left, 33_600);
+    placed_at(&output.left, 134_400);
+}
+
+#[test]
+fn finished_phrases_survive_a_failed_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    // Writes the first phrase only, then reports an error.
+    let failing = mock_backend(
+        dir.path(),
+        r#"line=$(cat)
+out=$(printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | head -n1 | cut -d'"' -f4)
+cp voice.wav "$out"
+echo '{"ok":false,"error":"out of memory"}'
+exit 1"#,
+    );
+    assert!(matches!(
+        synthesize_vocals_with(&song(), &cache, &failing, false),
+        Err(VocalError::Backend { error: Some(e) }) if e == "out of memory"
+    ));
+    let backend = mock_backend(dir.path(), BATCHED);
+    let output = synthesize_vocals_with(&song(), &cache, &backend, false).unwrap();
+    assert_eq!(sent(dir.path(), 1)["phrases"].as_array().unwrap().len(), 1);
+    assert!(output.phrases[0].cache_hit && !output.phrases[1].cache_hit);
+
+    // A batch claiming nothing is an error, not a loop.
+    let idle = mock_backend(dir.path(), r#"echo '{"ok":true,"rendered":[]}'"#);
+    assert!(matches!(
+        synthesize_vocals_with(&song(), &cache, &idle, true),
+        Err(VocalError::MissingAudioPath)
+    ));
+}
+
+#[test]
+fn every_request_field_changes_the_cache_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = dir.path().join("prompt.wav");
+    fs::write(&prompt, b"one").unwrap();
+    let base = {
+        let mut r = phrase();
+        r.total_frames = u64::from(RATE) * 2;
+        r
+    };
+    let keys = |request: &VocalSynthRequest| {
+        (
+            VocalCache::key(request),
+            plan_vocal_phrases(request).unwrap()[0]
+                .request
+                .request_digest
+                .clone(),
+        )
+    };
+    let original = keys(&base);
+    assert_eq!(keys(&base.clone()), original);
+    type Edit = fn(&mut VocalSynthRequest);
+    let edits: [(&str, Edit); 22] = [
+        ("voice_id", |r| r.voice_id = "alto".into()),
+        ("sample_rate", |r| r.sample_rate = 44_100),
+        ("prompt_wav", |r| r.prompt_wav = Some("other.wav".into())),
+        ("prompt_text", |r| r.prompt_text = Some("oh".into())),
+        ("control_mode", |r| r.control_mode = Some("melody".into())),
+        ("cfg", |r| r.cfg = Some(2.0)),
+        ("steps", |r| r.steps = Some(8)),
+        ("seed", |r| r.seed = Some(1)),
+        ("phrase_gap_s", |r| r.phrase_gap_s = Some(0.7)),
+        ("onset_s", |r| r.notes[0].onset_s = 0.25),
+        ("release_s", |r| r.notes[0].release_s = 0.9),
+        ("pitch_midi", |r| r.notes[0].pitch_midi = 58.0),
+        ("glide_from", |r| r.notes[0].glide_from_midi = Some(50.0)),
+        ("glide_s", |r| r.notes[0].glide_s = 0.1),
+        ("phones", |r| r.notes[0].phones.push("T".into())),
+        ("vibrato_rate", |r| r.notes[0].vibrato_rate_hz = 6.0),
+        ("vibrato_depth", |r| r.notes[0].vibrato_depth_cents = 9.0),
+        ("vibrato_delay", |r| r.notes[0].vibrato_delay_s = 0.3),
+        ("velocity", |r| r.notes[0].velocity = 0.4),
+        ("lyric", |r| r.notes[0].lyric = "sun".into()),
+        ("slur", |r| r.notes[0].slur = true),
+        ("scoop/fall", |r| r.notes[0].scoop_cents = 1.0),
+    ];
+    let mut seen = std::collections::BTreeSet::from([original.0.clone(), original.1.clone()]);
+    for (name, edit) in edits {
+        let mut changed = base.clone();
+        edit(&mut changed);
+        let (track, phrase) = keys(&changed);
+        assert!(seen.insert(track), "track key ignores {name}");
+        assert!(seen.insert(phrase), "phrase key ignores {name}");
+    }
+    let mut fall = base.clone();
+    fall.notes[0].fall_cents = 1.0;
+    assert!(seen.insert(keys(&fall).1), "phrase key ignores fall_cents");
+
+    // The caller's digest and the song length identify the track only.
+    for edit in [
+        (|r: &mut VocalSynthRequest| r.request_digest = "x".into()) as Edit,
+        |r| r.total_frames += 1,
+    ] {
+        let mut changed = base.clone();
+        edit(&mut changed);
+        let (track, phrase) = keys(&changed);
+        assert_ne!(track, original.0);
+        assert_eq!(phrase, original.1);
+    }
+
+    // Replacing the prompt recording, or adding metadata beside it.
+    let mut prompted = base.clone();
+    prompted.prompt_wav = Some(prompt.to_string_lossy().into_owned());
+    let before = keys(&prompted);
+    fs::write(&prompt, b"longer").unwrap();
+    let replaced = keys(&prompted);
+    assert_ne!(replaced.0, before.0);
+    assert_ne!(replaced.1, before.1);
+    fs::write(dir.path().join("prompt.meta.json"), b"{}").unwrap();
+    assert_ne!(keys(&prompted).1, replaced.1);
+}
+
+#[test]
+fn new_fields_are_validated() {
+    type Edit = fn(&mut VocalSynthRequest);
+    let edits: [Edit; 6] = [
+        |r| r.cfg = Some(f32::NAN),
+        |r| r.phrase_gap_s = Some(-1.0),
+        |r| r.phrase_gap_s = Some(f64::INFINITY),
+        |r| r.notes[0].velocity = f32::NAN,
+        |r| r.notes[0].scoop_cents = f32::INFINITY,
+        |r| r.notes[0].glide_from_midi = Some(f64::NAN),
+    ];
+    for edit in edits {
+        let mut request = phrase();
+        edit(&mut request);
+        assert!(matches!(
+            plan_vocal_phrases(&request),
+            Err(VocalError::InvalidRequest)
+        ));
+    }
+}
+
+#[test]
+fn builtin_voice_follows_velocity_scoops_falls_slurs_and_seed() {
+    let base = note(0.1, 0.9, 57.0, &["S", "AA"]);
+    let sing = |edit: &dyn Fn(&mut VocalNoteSegment)| {
+        let mut note = base.clone();
+        edit(&mut note);
+        builtin(&request("e", vec![note]))
+    };
+    let plain = sing(&|_| {});
+    let soft = sing(&|n| n.velocity = 0.2);
+    let ratio = rms(span(&soft, 0.4, 0.6)) / rms(span(&plain, 0.4, 0.6));
+    assert!((ratio - 0.4).abs() < 0.01, "{ratio}");
+
+    // One octave below, arriving at 220 Hz.
+    let scooped = sing(&|n| n.scoop_cents = -1200.0);
+    assert!(period(span(&scooped, 0.1, 0.12)) > 330);
+    assert!(period(span(&scooped, 0.5, 0.7)).abs_diff(218) <= 4);
+    let falling = sing(&|n| n.fall_cents = -1200.0);
+    assert!(period(span(&falling, 0.5, 0.7)).abs_diff(218) <= 4);
+    assert!(period(span(&falling, 0.87, 0.9)) > 330);
+
+    let slurred = sing(&|n| n.slur = true);
+    assert!(rms(span(&plain, 0.02, 0.09)) > 0.02);
+    assert_eq!(rms(span(&slurred, 0.0, 0.09)), 0.0);
+
+    let mut seeded = request("e", vec![base.clone()]);
+    seeded.seed = Some(99);
+    assert_ne!(builtin(&seeded), plain);
 }

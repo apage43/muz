@@ -68,6 +68,7 @@ struct MockController {
     slots: Arc<[ParamSlot]>,
     report: mpsc::SyncSender<Vec<Seen>>,
     attached: Arc<AtomicBool>,
+    bend_by_expression: bool,
 }
 
 impl PluginController for MockController {
@@ -87,6 +88,7 @@ impl PluginController for MockController {
                 _attachment: attachment,
             }),
             latency_frames: 17,
+            bend_by_expression: self.bend_by_expression,
         })
     }
     fn processor_attached(&self) -> bool {
@@ -150,6 +152,7 @@ fn mock() -> (Box<MockController>, mpsc::Receiver<Vec<Seen>>) {
         slots,
         report,
         attached: Arc::new(AtomicBool::new(false)),
+        bend_by_expression: false,
     });
     (controller, received)
 }
@@ -502,4 +505,314 @@ fn scanning_skips_unloadable_candidates() {
         PluginFormat::from_path(Path::new("/x/a.VST3")),
         Some(PluginFormat::Vst3)
     );
+}
+
+/// MIDI-relevant events as `(frame, description)`.
+fn midi_log(seen: &[Seen], block_starts: &[u32]) -> Vec<(u32, String)> {
+    // Offsets restart in every block; `block_starts` marks where each begins.
+    let mut block = 0;
+    let mut previous = 0;
+    seen.iter()
+        .map(|s| {
+            if s.at < previous {
+                block += 1;
+            }
+            previous = s.at;
+            let text = match s.event {
+                PluginEvent::ControlChange { controller, value } => {
+                    format!("cc {controller} {value}")
+                }
+                PluginEvent::PitchBend { value } => format!("bend {value}"),
+                PluginEvent::NoteOn {
+                    note,
+                    tuning_semitones,
+                    ..
+                } => format!("on {} {tuning_semitones}", note.key),
+                PluginEvent::NoteOff { note, .. } => format!("off {}", note.key),
+                PluginEvent::NoteTuning {
+                    note,
+                    semitones_from_key,
+                    semitones_from_onset,
+                } => format!(
+                    "tune {} {semitones_from_key} {semitones_from_onset}",
+                    note.key
+                ),
+                PluginEvent::Param { .. } => "param".into(),
+            };
+            (block_starts[block] + s.at, text)
+        })
+        .collect()
+}
+
+fn expected(events: &[(u32, &str)]) -> Vec<(u32, String)> {
+    events.iter().map(|&(at, e)| (at, e.to_owned())).collect()
+}
+
+fn cc(cc: u8, value: f32) -> GestureKind {
+    GestureKind::ControlChange { cc, value }
+}
+
+fn bend(semitones: f32) -> GestureKind {
+    GestureKind::PitchBend { semitones }
+}
+
+fn keyswitch(key: u8) -> GestureKind {
+    GestureKind::Keyswitch { key }
+}
+
+#[test]
+fn controllers_bends_and_transient_keyswitches_reach_the_plugin() {
+    let (controller, received) = mock();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(512), NodeId(1), 1).unwrap();
+    let events = [
+        gesture(0, cc(64, 1.0)),
+        gesture(1, cc(1, 64.0)),
+        gesture(2, cc(200, 0.5)),
+        gesture(2, cc(7, f32::NAN)),
+        gesture(3, bend(2.0)),
+        gesture(3, bend(f32::NAN)),
+        gesture(4, keyswitch(24)),
+        gesture(20, keyswitch(24)),
+        gesture(30, keyswitch(200)),
+        gesture(40, cc(11, 0.0)),
+    ];
+    run(&mut kernel, &events, &mut [0.0; 64]);
+    // The second press releases 84 frames after the start, in the next block.
+    run(&mut kernel, &[gesture(40, bend(-1.0))], &mut [0.0; 64]);
+    // Held controls return to rest after a reset; untouched ones are not sent.
+    kernel.reset(48_000);
+    run(&mut kernel, &[], &mut [0.0; 16]);
+    drop(kernel);
+    // The recorder clears on reset, leaving the final block.
+    assert_eq!(
+        midi_log(&received.recv().unwrap(), &[0]),
+        expected(&[(0, "bend 8192"), (0, "cc 64 0")])
+    );
+
+    let (controller, received) = mock();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(512), NodeId(1), 1).unwrap();
+    run(&mut kernel, &events, &mut [0.0; 64]);
+    run(&mut kernel, &[gesture(40, bend(-1.0))], &mut [0.0; 64]);
+    drop(kernel);
+    assert_eq!(
+        midi_log(&received.recv().unwrap(), &[0, 64]),
+        expected(&[
+            (0, "cc 64 127"),
+            (1, "cc 1 64"),
+            (3, "bend 16383"),
+            (4, "on 24 0"),
+            (20, "off 24"),
+            (20, "on 24 0"),
+            (40, "cc 11 0"),
+            (84, "off 24"),
+            (104, "bend 4096"),
+        ])
+    );
+}
+
+#[test]
+fn latched_keyswitches_hold_until_replaced() {
+    let (controller, received) = mock();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(512), NodeId(1), 1).unwrap();
+    kernel.set_keyswitch_mode(KeyswitchMode::Latched);
+    kernel.set_bend_range(BendRange::symmetric(12.0));
+    kernel.set_bend_range(BendRange::symmetric(-1.0));
+    let events = [
+        gesture(1, keyswitch(24)),
+        gesture(200, keyswitch(24)),
+        gesture(300, keyswitch(26)),
+        gesture(301, bend(6.0)),
+    ];
+    run(&mut kernel, &events, &mut [0.0; 512]);
+    drop(kernel);
+    assert_eq!(
+        midi_log(&received.recv().unwrap(), &[0]),
+        expected(&[
+            (1, "on 24 0"),
+            (300, "off 24"),
+            (300, "on 26 0"),
+            (301, "bend 12288"),
+        ])
+    );
+}
+
+#[test]
+fn plugins_without_a_pitch_wheel_bend_through_note_tuning() {
+    let (mut controller, received) = mock();
+    controller.bend_by_expression = true;
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(512), NodeId(1), 1).unwrap();
+    let note_on = |slot, pitch_midi| GestureKind::NoteOn {
+        voice_slot: slot,
+        voicing_id: DefId(1),
+        tone_id: DefId(u64::from(slot) as _),
+        pitch_midi,
+        velocity: 1.0,
+    };
+    let events = [
+        gesture(0, note_on(1, 60.25)),
+        gesture(10, bend(1.0)),
+        gesture(20, note_on(2, 64.0)),
+        gesture(30, bend(9.0)),
+        gesture(40, bend(0.0)),
+        gesture(50, keyswitch(24)),
+    ];
+    run(&mut kernel, &events, &mut [0.0; 64]);
+    drop(kernel);
+    assert_eq!(
+        midi_log(&received.recv().unwrap(), &[0]),
+        expected(&[
+            (0, "on 60 0.25"),
+            (10, "tune 60 1.25 1"),
+            // A new note starts already bent.
+            (20, "on 64 1"),
+            // Limited to the bend range.
+            (30, "tune 60 2.25 2"),
+            (30, "tune 64 2 1"),
+            (40, "tune 60 0.25 0"),
+            (40, "tune 64 0 -1"),
+            (50, "on 24 0"),
+        ])
+    );
+}
+
+fn spec_params(labels: &[&str]) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
+    let ids = [42, 7, 3, 1000];
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            (
+                ParamSpec {
+                    index: ParamIdx(i as u16),
+                    id: ids[i].to_string(),
+                    label: (*label).into(),
+                    scale: ParamScale::Linear { min: 0.0, max: 1.0 },
+                    default_value: 0.0,
+                    automatable: true,
+                    per_voice: false,
+                },
+                slot(ids[i], 1.0),
+            )
+        })
+        .unzip()
+}
+
+#[test]
+fn parameter_keys_address_ids_names_and_indices() {
+    assert_eq!(parse_clap_param_key("p42"), Some(42));
+    assert_eq!(parse_clap_param_key("p4294967295"), Some(u32::MAX));
+    for bad in ["p", "p-1", "p+1", "p4294967296", "42", "P42", "pan"] {
+        assert_eq!(parse_clap_param_key(bad), None, "{bad}");
+    }
+    let (params, slots) = spec_params(&["Filter Cutoff", "Gain", "gain", "p42"]);
+    let resolve = |key| resolve_param_key(&params, &slots, key);
+    // The numeric form wins over a parameter named like it.
+    assert_eq!(resolve("p42"), Ok(ParamIdx(0)));
+    assert_eq!(resolve("p1000"), Ok(ParamIdx(3)));
+    assert_eq!(resolve("1000"), Ok(ParamIdx(3)));
+    assert_eq!(resolve("Gain"), Ok(ParamIdx(1)));
+    assert_eq!(resolve("gain"), Ok(ParamIdx(2)));
+    assert_eq!(resolve("filter_cutoff"), Ok(ParamIdx(0)));
+    assert_eq!(resolve("FILTER-CUTOFF"), Ok(ParamIdx(0)));
+    assert_eq!(resolve("#2"), Ok(ParamIdx(2)));
+    assert_eq!(
+        resolve("GAIN"),
+        Err(PluginError::AmbiguousParam { key: "GAIN".into() })
+    );
+    for unknown in ["p8", "#4", "resonance", "", "_"] {
+        assert_eq!(
+            resolve(unknown),
+            Err(PluginError::UnknownParam {
+                key: unknown.into()
+            })
+        );
+    }
+}
+
+#[test]
+fn native_values_keep_precision_and_limits() {
+    let wide = slot(1, 20_000.0);
+    assert_eq!(wide.clamp_native(1_234.567_890_123), 1_234.567_890_123);
+    assert_eq!(wide.clamp_native(1e9), 20_000.0);
+    let stepped = ParamSlot {
+        mapping: ParamMapping::Integer,
+        ..slot(2, 4.0)
+    };
+    assert_eq!(stepped.clamp_native(2.6), 3.0);
+}
+
+fn instance(extra: Option<muz_types::DeviceExtraSpec>) -> DeviceInstanceSpec {
+    DeviceInstanceSpec {
+        node_id: NodeId(1),
+        path: "lead/synth".into(),
+        spec: mock().0.spec,
+        param_values: vec![(ParamIdx(1), 2.0)],
+        voice_mode: muz_types::VoiceMode::Poly,
+        patch: None,
+        asset_path: None,
+        plugin_bundle_id: None,
+        extra: extra.map(Box::new),
+    }
+}
+
+#[test]
+fn device_instances_overlay_alias_defaults() {
+    let mut resolved = crate::config::resolve_plugin_in("/plugins/Synth.clap", &[]).unwrap();
+    resolved.default_state_path = Some("/states/default.state".into());
+    resolved.params = vec![("p1".into(), 0.5)];
+    resolved.bend_range = Some(BendRange::symmetric(12.0));
+
+    let plain = PluginDeviceOptions::from_instance(&instance(None), &resolved);
+    assert_eq!(plain.state_path, resolved.default_state_path);
+    assert_eq!(plain.params, resolved.params);
+    assert_eq!(plain.param_values, [(ParamIdx(1), 2.0)]);
+    assert!(!plain.offline_render && plain.native_params.is_empty());
+    assert_eq!(plain.bend_range, BendRange::symmetric(12.0));
+    assert_eq!(plain.keyswitch_mode, KeyswitchMode::Transient);
+
+    let extra = muz_types::DeviceExtraSpec {
+        plugin_state_path: Some("/states/song.state".into()),
+        clap_param_values: vec![(42, 0.25)],
+        offline_render: true,
+        ..Default::default()
+    };
+    let full = PluginDeviceOptions::from_instance(&instance(Some(extra)), &resolved);
+    assert_eq!(full.state_path, Some("/states/song.state".into()));
+    assert_eq!(full.native_params, [(42, 0.25)]);
+    assert!(full.offline_render);
+
+    // Which plugin an instance names.
+    let mut named = instance(None);
+    assert_eq!(
+        device_reference(&named),
+        Err(PluginError::MissingPluginReference)
+    );
+    named.asset_path = Some("/plugins/Synth.clap".into());
+    named.plugin_bundle_id = Some("org.example.synth".into());
+    let reference = device_reference(&named).unwrap();
+    assert_eq!(reference.path, PathBuf::from("/plugins/Synth.clap"));
+    assert_eq!(reference.plugin_id.as_deref(), Some("org.example.synth"));
+    named.asset_path = None;
+    named.plugin_bundle_id = Some("/plugins/Other.vst3".into());
+    let reference = device_reference(&named).unwrap();
+    assert_eq!(reference.format, PluginFormat::Vst3);
+    assert_eq!(reference.plugin_id, None);
+
+    let mut host = MainThreadHost::new();
+    named.plugin_bundle_id = Some("/nonexistent/Missing.clap".into());
+    assert!(matches!(
+        host.load_device(&named),
+        Err(PluginError::Host(HostError::MissingEntryPoint { .. }))
+    ));
+    assert!(matches!(
+        inspect_plugin_params("/nonexistent/Missing.vst3"),
+        Err(PluginError::Host(HostError::MissingEntryPoint { .. }))
+    ));
 }
