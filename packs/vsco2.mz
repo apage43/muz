@@ -1,0 +1,105 @@
+// Sample Pack Wrapper: VSCO 2 Community Edition (`packs/vsco2.mz`)
+// Resolves orchestral multi-sample directories relative to `$XDG_DATA_HOME/mz/packs/`.
+
+// Strings
+asset violin_section_sus_dir = "vsco-2-ce/assets/vsco/Strings/Violin Section/susVib"
+asset violin_section_spic_dir = "vsco-2-ce/assets/shorts/Strings/Violin Section/Spic"
+asset solo_violin_vib_dir = "vsco-2-ce/assets/vsco/Strings/Solo Violin/Arco Vib"
+asset viola_section_sus_dir = "vsco-2-ce/assets/vsco/Strings/Viola Section/susvib"
+asset cello_section_sus_dir = "vsco-2-ce/assets/vsco/Strings/Cello Section/susvib"
+asset cello_section_spic_dir = "vsco-2-ce/assets/shorts/Strings/Cello Section/spic"
+asset solo_contrabass_dir = "vsco-2-ce/assets/vsco/Strings/Solo Contrabass/SusNV"
+asset harp_dir = "vsco-2-ce/assets/vsco/Strings/Harp"
+
+// Woodwinds
+asset flute_sus_dir = "vsco-2-ce/assets/vsco/Woodwinds/Flute/susvib"
+asset flute_stac_dir = "vsco-2-ce/assets/vsco/Woodwinds/Flute/stac"
+asset oboe_vib_dir = "vsco-2-ce/assets/vsco/Woodwinds/Oboe/Vib"
+asset clarinet_sus_dir = "vsco-2-ce/assets/vsco/Woodwinds/Clarinet/susLong"
+asset bassoon_sus_dir = "vsco-2-ce/assets/vsco/Woodwinds/Bassoon/sus"
+
+// Brass
+asset french_horn_sus_dir = "vsco-2-ce/assets/vsco/Brass/F Horn/sus"
+asset trumpet_sus_dir = "vsco-2-ce/assets/vsco/Brass/Trumpet/sus"
+asset tenor_trombone_sus_dir = "vsco-2-ce/assets/vsco/Brass/Tenor Trombone/sus"
+
+// Percussion
+asset timpani_hits_dir = "vsco-2-ce/assets/vsco/Percussion/Timpani"
+asset timpani_rolls_dir = "vsco-2-ce/assets/vsco/Percussion/Timpani/Rolls"
+asset cymbals_dir = "vsco-2-ce/assets/vsco/VSCO 1 Percussion/varMetal/Cymbals"
+
+fn violin_section(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = violin_section_sus_dir, voice_mode = PolyLegato, gain = gain)
+}
+
+fn violin_spiccato(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = violin_section_spic_dir, voice_mode = Poly, gain = gain)
+}
+
+fn solo_violin(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = solo_violin_vib_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn viola_section(gain: Db = -1.0dB) : Instrument {
+  sampler.dir(path = viola_section_sus_dir, voice_mode = PolyLegato, gain = gain)
+}
+
+fn cello_section(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = cello_section_sus_dir, voice_mode = PolyLegato, gain = gain)
+}
+
+fn cello_spiccato(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = cello_section_spic_dir, voice_mode = Poly, gain = gain)
+}
+
+fn solo_contrabass(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = solo_contrabass_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn harp(gain: Db = -1.0dB) : Instrument {
+  sampler.dir(path = harp_dir, voice_mode = Poly, gain = gain)
+}
+
+fn flute_sustain(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = flute_sus_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn flute_staccato(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = flute_stac_dir, voice_mode = Poly, gain = gain)
+}
+
+fn oboe(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = oboe_vib_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn clarinet(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = clarinet_sus_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn bassoon(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = bassoon_sus_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn french_horn(gain: Db = -1.0dB) : Instrument {
+  sampler.dir(path = french_horn_sus_dir, voice_mode = PolyLegato, gain = gain)
+}
+
+fn trumpet(gain: Db = -1.0dB) : Instrument {
+  sampler.dir(path = trumpet_sus_dir, voice_mode = MonoLegato, gain = gain)
+}
+
+fn tenor_trombone(gain: Db = -1.0dB) : Instrument {
+  sampler.dir(path = tenor_trombone_sus_dir, voice_mode = PolyLegato, gain = gain)
+}
+
+fn timpani_hits(gain: Db = 0.0dB) : Instrument {
+  sampler.dir(path = timpani_hits_dir, voice_mode = Poly, gain = gain)
+}
+
+fn timpani_rolls(gain: Db = -1.0dB) : Instrument {
+  sampler.dir(path = timpani_rolls_dir, voice_mode = Poly, gain = gain)
+}
+
+fn cymbals(gain: Db = -3.0dB) : Instrument {
+  sampler.dir(path = cymbals_dir, voice_mode = Poly, gain = gain)
+}

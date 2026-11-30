@@ -1,0 +1,53 @@
+// Standard Library: Bowed & Plucked String Instruments (`std/strings.mz`)
+// Expressive lexical-`node` solo and ensemble string patches with bow-rosin
+// texture, delayed vibrato, and body-formant filtering.
+
+// Expressive solo violin with delayed bow vibrato and woody bridge formant.
+patch solo_violin(brightness: Freq = 3.4kHz, bow_rosin: Ratio = 10%) : Instrument {
+  node vib = osc.sine(5.7Hz)
+  node vib_env = env.adsr(260ms, 140ms, 100%, 160ms)
+  node bow_src = osc.saw(note.freq + vib * vib_env * 2.6Hz)
+  node grit_src = noise.white()
+  node rosin = filter.svf_bp(grit_src, 3.8kHz, q = 2.0)
+  node bridge = filter.svf_bp(bow_src, 1.15kHz, q = 1.4)
+  node body = filter.svf_lp(bow_src * 0.65 + bridge * 0.45 + rosin * bow_rosin, brightness, q = 0.85)
+  node bow_env = env.adsr(85ms, 220ms, 84%, 260ms)
+  out stereo(tanh(body * 1.1) * bow_env * note.vel)
+}
+
+// Warm solo cello with deep body resonance and lyrical vibrato swell.
+patch solo_cello(brightness: Freq = 1.85kHz, warmth: Ratio = 42%) : Instrument {
+  node vib = osc.sine(4.9Hz)
+  node vib_env = env.adsr(280ms, 160ms, 100%, 180ms)
+  node bowed = osc.saw(note.freq + vib * vib_env * 1.6Hz)
+  node fund = osc.triangle(note.freq)
+  node chest = filter.svf_bp(bowed, 340Hz, q = 1.5)
+  node body = filter.svf_lp(bowed * 0.62 + fund * warmth + chest * 0.35, brightness, q = 0.82)
+  node bow_env = env.adsr(95ms, 240ms, 86%, 320ms)
+  out stereo(tanh(body * 1.15) * bow_env * note.vel)
+}
+
+// Wide stereo chamber string section using four mutually detuned bowed voices.
+patch chamber_ensemble(cutoff: Freq = 2.9kHz, width_detune: Ratio = 50%) : Instrument {
+  node lfo_l = osc.sine(4.8Hz)
+  node lfo_r = osc.sine(5.1Hz)
+  node v1 = osc.saw(note.freq * detune(-7c) + lfo_l * 1.1Hz)
+  node v2 = osc.saw(note.freq * detune(-2c) - lfo_r * 0.8Hz)
+  node v3 = osc.saw(note.freq * detune(+3c) + lfo_r * 1.0Hz)
+  node v4 = osc.saw(note.freq * detune(+8c) - lfo_l * 0.9Hz)
+  node left_mix = filter.svf_lp((v1 + v2 * width_detune) * 0.55, cutoff, q = 0.78)
+  node right_mix = filter.svf_lp((v4 + v3 * width_detune) * 0.55, cutoff, q = 0.78)
+  node env = env.adsr(180ms, 320ms, 85%, 520ms)
+  out stereo(left_mix * env * note.vel, right_mix * env * note.vel)
+}
+
+// Crisp chamber pizzicato strings modeled with a damped Karplus-Strong waveguide.
+patch pizzicato_strings(damping: Ratio = 58%, body_cut: Freq = 1.7kHz) : Instrument {
+  node pluck_n = noise.white()
+  node pluck_e = env.adsr(1ms, 10ms, 0%, 8ms)
+  node exc = filter.svf_lp(pluck_n * pluck_e, 2.2kHz, q = 0.8)
+  node str = waveguide.string(exc, note.freq, 96%, damping)
+  node body = filter.svf_lp(str, body_cut, q = 0.9)
+  node env = env.adsr(2ms, 180ms, 12%, 220ms)
+  out stereo(tanh(body * 1.35) * env * note.vel)
+}

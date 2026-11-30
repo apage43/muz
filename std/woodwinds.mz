@@ -1,0 +1,49 @@
+// Standard Library: Woodwind Instruments (`std/woodwinds.mz`)
+// Expressive lexical-`node` breath- and reed-modeled woodwind patches.
+
+// Concert flute with embouchure breath noise, soft second harmonic, and gentle vibrato.
+patch concert_flute(breath_level: Ratio = 14%, vib_rate: Freq = 5.2Hz) : Instrument {
+  node vib = osc.sine(vib_rate)
+  node vib_env = env.adsr(240ms, 120ms, 100%, 150ms)
+  node fund = osc.sine(note.freq + vib * vib_env * 2.2Hz)
+  node over = osc.triangle((note.freq + vib * vib_env * 2.2Hz) * 2.0)
+  node air_src = noise.white()
+  node air = filter.svf_bp(air_src, note.freq * 2.0, q = 2.4)
+  node tone = filter.svf_lp(fund * 0.78 + over * 0.18 + air * breath_level, 4.6kHz, q = 0.72)
+  node breath_env = env.adsr(55ms, 160ms, 82%, 190ms)
+  out stereo(tone * breath_env * note.vel)
+}
+
+// Warm Bb clarinet emphasizing odd harmonics via pulse wave and hollow resonant body.
+patch warm_clarinet(cutoff: Freq = 2.1kHz, reed_bite: Ratio = 22%) : Instrument {
+  node lfo = osc.sine(4.7Hz)
+  node lfo_env = env.adsr(280ms, 120ms, 100%, 140ms)
+  node bore = osc.square(note.freq + lfo * lfo_env * 1.4Hz, 50%)
+  node air_src = noise.white()
+  node reed_air = filter.svf_bp(air_src, 1.9kHz, q = 2.0)
+  node body = filter.svf_lp(bore * 0.85 + reed_air * 0.08, cutoff, q = 1.05)
+  node env = env.adsr(38ms, 140ms, 84%, 170ms)
+  out stereo(tanh(body * (1 + reed_bite * 1.4)) * env * note.vel)
+}
+
+// Expressive double-reed oboe with focused nasal formant and agile articulation.
+patch expressive_oboe(formant: Freq = 1.45kHz, cutoff: Freq = 3.4kHz) : Instrument {
+  node vib = osc.sine(5.6Hz)
+  node vib_env = env.adsr(200ms, 100ms, 100%, 120ms)
+  node reed = osc.saw(note.freq + vib * vib_env * 2.4Hz)
+  node nasal = filter.svf_bp(reed, formant, q = 2.2)
+  node bell = filter.svf_lp(reed * 0.45 + nasal * 0.75, cutoff, q = 0.85)
+  node env = env.adsr(32ms, 130ms, 82%, 150ms)
+  out stereo(tanh(bell * 1.15) * env * note.vel)
+}
+
+// Rich low bassoon with warm double-reed core and dark wooden bore resonance.
+patch bassoon_reed(cutoff: Freq = 1.35kHz, warmth: Ratio = 35%) : Instrument {
+  node vib = osc.sine(4.5Hz)
+  node core = osc.saw(note.freq + vib * 0.9Hz)
+  node sub = osc.triangle(note.freq)
+  node bore = filter.svf_lp(core * 0.65 + sub * warmth, cutoff, q = 1.1)
+  node formant = filter.svf_bp(core, 520Hz, q = 1.8)
+  node env = env.adsr(48ms, 180ms, 80%, 210ms)
+  out stereo(tanh((bore + formant * 0.35) * 1.1) * env * note.vel)
+}

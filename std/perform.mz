@@ -1,0 +1,91 @@
+// Standard Library: Bounded-Radius Performance Policies (`std/perform.mz`)
+// Expressive micro-timing, groove pocket, strum spread, swing, legato, and
+// accent presets operating within statically bounded neighbor radius `r`.
+
+// Bounded locality radii for performance passes
+let radius_pointwise: Int = 0
+let radius_adjacent: Int = 1
+let radius_phrase_local: Int = 2
+
+// Micro-timing humanization jitter bounds (Time)
+let jitter_tight: Time = 3ms
+let jitter_studio: Time = 6ms
+let jitter_loose: Time = 11ms
+let jitter_acoustic: Time = 9ms
+
+// Velocity humanization variance bounds (Ratio)
+let vel_tight: Ratio = 4%
+let vel_studio: Ratio = 8%
+let vel_expressive: Ratio = 14%
+
+// Groove pocket timing offsets (negative = ahead/push, positive = laid back)
+let pocket_center: Time = 0ms
+let pocket_push_subtle: Time = -4ms
+let pocket_laid_back: Time = 7ms
+let pocket_deep_backbeat: Time = 12ms
+
+// Strum attack stagger intervals (preserves single VoicingId across staggered tones)
+let strum_tight_electric: Time = 4ms
+let strum_acoustic_medium: Time = 11ms
+let strum_lush_harp: Time = 18ms
+let strum_brush_up: Time = 7ms
+
+// Swing ratios (50% = straight eighths, 66% = triplet swing)
+let swing_straight: Ratio = 50%
+let swing_subtle: Ratio = 54%
+let swing_bounce: Ratio = 58%
+let swing_triplet: Ratio = 66%
+
+// Articulation gate lengths and legato glide durations
+let gate_staccato: Ratio = 42%
+let gate_percussive: Ratio = 62%
+let gate_natural: Ratio = 82%
+let gate_legato: Ratio = 98%
+let glide_fast_hammer: Time = 24ms
+let glide_smooth_slide: Time = 42ms
+let glide_vocal_scoop: Time = 65ms
+
+// Accent multipliers for metric hierarchy
+let accent_downbeat_boost: Ratio = 112%
+let accent_backbeat_boost: Ratio = 108%
+let ghost_note_scale: Ratio = 38%
+
+// Tight studio humanization preset helper (radius r = 0).
+fn humanize_tight() {
+  humanize(time = 3ms, vel = 4%)
+}
+
+// Natural live band humanization preset helper (radius r = 0).
+fn humanize_live() {
+  humanize(time = 7ms, vel = 9%)
+}
+
+// Laid-back rhythm-section pocket offset helper (radius r = 1).
+fn pocket_groove(offset: Time = 7ms) {
+  pocket(offset = offset)
+}
+
+// Subtle swing helper for eighth- or sixteenth-note grooves (radius r = 1).
+fn groove_swing(amount: Ratio = 54%) {
+  swing(amount)
+}
+
+// Down-strum voicing stagger helper keeping chord tones inside one VoicingId.
+fn strum_down(spread: Time = 6ms) {
+  strum(down spread)
+}
+
+// Up-strum voicing stagger helper keeping chord tones inside one VoicingId.
+fn strum_up(spread: Time = 7ms) {
+  strum(up spread)
+}
+
+// Legato articulation gate preset helper (radius r = 1).
+fn legato_feel(length: Ratio = 96%) {
+  gate(length)
+}
+
+// Downbeat accent emphasis helper (radius r = 1).
+fn accent_meter(boost: Ratio = 112%) {
+  accent(downbeat = boost)
+}

@@ -1,0 +1,84 @@
+// Single-File Physical-Modeling Chamber Example (`examples/chamber_miniature.mz`)
+// Self-contained acoustic ensemble built exclusively from stdlib lexical-node
+// waveguide, woodwind, and bowed-string patches — zero external sample assets required.
+
+piece chamber_miniature
+
+use "std/physical.mz"
+use "std/woodwinds.mz"
+use "std/strings.mz"
+
+meter 3/4, bridge#1: 5/4
+tempo 96bpm, outro#1: ramp(96bpm -> 76bpm)
+key   A minor
+form  intro:4 theme:8 bridge:4 theme:8 outro:4
+
+harmony intro  = | Am9 | Fmaj7 | Dm7 | E7 |
+harmony theme  = | Am9 | Fmaj7 | Cmaj7 | G6 | Dm7 | Am/C | Bm7 | E7 |
+harmony bridge = | Fmaj7 | G6 | Am9 | E7 |
+harmony outro  = | Am9 | Fmaj7 | Am9 | Am9 |
+
+part guitar in intro : Poly {
+  score {
+    | [a2 e3 c4]:q e4:q c4:q | [f2 c3 a3]:q e4:q c4:q | [d2 a2 f3]:q c4:q a3:q | [e2 b2 g#3]:q d4:q b3:q |
+  }
+  with strum(down 10ms), gate(88%)
+}
+
+part guitar in theme : Poly {
+  score {
+    | [^1 ^3 ^5]:q ^7:q ^5:q | * 8
+  }
+  with strum(down 9ms), gate(84%), humanize(time = 7ms, vel = 8%)
+}
+
+part cello in theme : MonoLegato {
+  score {
+    | a2:h. | f2:h. | c3:h. | g2:h. | d3:h. | c3:h. | b2:h. | e2:h. |
+  }
+  with gate(96%)
+}
+
+part cello in bridge#1 : MonoLegato {
+  score {
+    | f2:h. c3:h | g2:h. d3:h | a2:h. e3:h | e2:h. b2:h |
+  }
+  with gate(95%)
+}
+
+part flute_mel in theme : MonoLegato {
+  score {
+    | e5:h@mp( g5:q) | a5:h f5:q | e5:h( d5:q) | d5:h. | f5:h( e5:q) | c5:h b4:q | d5:h c5:q | b4:h. |
+  }
+  with gate(94%)
+}
+
+part strings_bed in theme#2 : Poly {
+  score {
+    | [a3 c4 e4]:h. | [a3 c4 f4]:h. | [g3 c4 e4]:h. | [g3 b3 d4]:h. | [a3 d4 f4]:h. | [a3 c4 e4]:h. | [a3 b3 d4]:h. | [g#3 b3 e4]:h. |
+  }
+  with gate(98%)
+}
+
+part strings_bed in outro#1 : Poly {
+  score {
+    | [a3 c4 e4]:h. | [a3 c4 f4]:h. | [a3 b3 e4]:h. | [a3 c4 e4]:h. |
+  }
+  with gate(98%)
+}
+
+track gtr_trk   = guitar      -> plucked_nylon(damping = 40%, body_tone = 2.6kHz)
+                              -> [hp(85Hz)] -> chamber_bus @ -4.0dB
+track cello_trk = cello       -> solo_cello(brightness = 1.9kHz, warmth = 44%)
+                              -> [hp(55Hz)] -> chamber_bus @ -3.5dB
+track flute_trk = flute_mel   -> concert_flute(breath_level = 12%, vib_rate = 5.1Hz)
+                              -> [hp(180Hz)] -> chamber_bus @ -2.5dB
+track str_trk   = strings_bed -> chamber_ensemble(cutoff = 2.7kHz, width_detune = 52%)
+                              -> [hp(110Hz)] -> chamber_bus @ -6.5dB
+
+bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ -1.0dB
+
+automate str_trk.chamber_ensemble.cutoff in theme#2 [bars 1..9]: 1.8kHz -> 3.4kHz smooth
+
+gate flute_trk: range(C4..C6)
+gate master:    lufs(-15.5LUFS .. -12.0LUFS), true_peak(< -1.0dBTP), crest(> 8.0dB)

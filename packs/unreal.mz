@@ -1,0 +1,61 @@
+// Sample Pack Wrapper: Unreal Instruments Guitars (`packs/unreal.mz`)
+// Resolves large multi-articulation SFZ guitar programs relative to
+// `$XDG_DATA_HOME/mz/packs/`.
+
+asset standard_guitar_ksop_sfz = "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Programs/01-Standard Guitar KSOP.sfz"
+asset standard_guitar_ksop_xt_sfz = "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Programs/02-Standard Guitar KSOP XTracking.sfz"
+asset standard_guitar_vsop_sfz = "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Programs/03-Standard Guitar VSOP.sfz"
+asset standard_guitar_vsop_xt_sfz = "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Programs/04-Standard Guitar VSOP XTracking.sfz"
+asset standard_guitar_chords_sfz = "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Programs/05-Guitar Chord Central.sfz"
+asset standard_guitar_arp_sfz = "unreal/standard-guitar/assets/standard-guitar/UI_Standard_Guitar/Programs/06-Simple Arpeggio.sfz"
+
+asset metal_gtx_full_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Programs/01-METAL-GTX Full.sfz"
+asset metal_gtx_lite_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Programs/02-METAL-GTX Lite.sfz"
+asset metal_gtx_xt_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Programs/03-METAL-GTX XTracking.sfz"
+asset metal_gtx_chords_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Programs/04-Guitar Chord Central.sfz"
+asset metal_gtx_arp_sfz = "unreal/metal-gtx/assets/metal-gtx/UI_METAL-GTX/Programs/05-Simple Arpeggio.sfz"
+
+// Clean/crunch DI electric guitar with keyswitched articulation control.
+fn standard_guitar(gain: Db = 0.0dB) : Instrument {
+  sampler.sfz(path = standard_guitar_ksop_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Double-tracked XTracking stereo electric guitar.
+fn standard_guitar_double(gain: Db = -1.5dB) : Instrument {
+  sampler.sfz(path = standard_guitar_ksop_xt_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Velocity-switched electric guitar for straightforward score parts.
+fn standard_guitar_velocity(gain: Db = 0.0dB) : Instrument {
+  sampler.sfz(path = standard_guitar_vsop_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Velocity-switched double-tracked electric guitar.
+fn standard_guitar_velocity_double(gain: Db = -1.5dB) : Instrument {
+  sampler.sfz(path = standard_guitar_vsop_xt_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Full high-gain-ready DI electric guitar (all articulations and releases).
+fn metal_gtx_full(gain: Db = 0.0dB) : Instrument {
+  sampler.sfz(path = metal_gtx_full_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Lightweight Metal-GTX program for rapid arrangement sketching.
+fn metal_gtx_lite(gain: Db = 0.0dB) : Instrument {
+  sampler.sfz(path = metal_gtx_lite_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Wide XTracking double-tracked Metal-GTX rhythm guitar.
+fn metal_gtx_double(gain: Db = -1.5dB) : Instrument {
+  sampler.sfz(path = metal_gtx_xt_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+// Strummable chord-bank wrapper for rhythm sketches.
+fn standard_guitar_chords(gain: Db = -1.0dB) : Instrument {
+  sampler.sfz(path = standard_guitar_chords_sfz, voice_mode = Poly, gain = gain)
+}
+
+// Arpeggio-voiced electric guitar program.
+fn standard_guitar_arpeggio(gain: Db = -1.0dB) : Instrument {
+  sampler.sfz(path = standard_guitar_arp_sfz, voice_mode = Poly, gain = gain)
+}
