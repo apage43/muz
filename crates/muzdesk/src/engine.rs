@@ -29,7 +29,7 @@ use muz_workspace::{TelemetryShmWriter, xdg_runtime_dir};
 use rune::Waker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -57,6 +57,10 @@ pub fn compile_concrete_target(
             false
         };
         if has_mz {
+            let short_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("piece.mz");
             match compile_target(p) {
                 Ok(ws) if !ws.topology.spine.sections.is_empty() => {
                     let root = if p.is_file() {
@@ -64,7 +68,7 @@ pub fn compile_concrete_target(
                     } else {
                         p.to_path_buf()
                     };
-                    let msg = status_override.unwrap_or_else(|| format!("Loaded {}", p.display()));
+                    let msg = status_override.unwrap_or_else(|| format!("Loaded {short_name}"));
                     return (ws, Some(root), msg);
                 }
                 Ok(ws) => {
@@ -74,7 +78,7 @@ pub fn compile_concrete_target(
                         p.to_path_buf()
                     };
                     let msg = status_override
-                        .unwrap_or_else(|| format!("Loaded {} (empty form)", p.display()));
+                        .unwrap_or_else(|| format!("Loaded {short_name} (empty form)"));
                     return (ws, Some(root), msg);
                 }
                 Err(diags) => {
@@ -90,11 +94,15 @@ pub fn compile_concrete_target(
                         } else {
                             p.to_path_buf()
                         }),
-                        format!("Fallback to embedded centrifuge (compile error: {err_msg})"),
+                        format!("Compile error in {short_name}: {err_msg}"),
                     );
                 }
             }
         } else {
+            let short_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("folder");
             let fallback = compile_embedded_centrifuge();
             let root = if p.is_dir() {
                 Some(p.to_path_buf())
@@ -104,7 +112,7 @@ pub fn compile_concrete_target(
             return (
                 fallback,
                 root,
-                format!("No .mz in {}; loaded embedded centrifuge", p.display()),
+                format!("No .mz in {short_name}; loaded demo piece"),
             );
         }
     }
@@ -701,6 +709,252 @@ pub fn render_workspace_span_clip(
     Ok(BounceClip::from_planar(label, &l, &r, sample_rate))
 }
 
+/// Offline-render a single track's stereo stem (from frame 0 through piece end) so
+/// [`EngineCmd::SetFrozenStem`] can substitute cached PCM while keeping downstream
+/// fader, pan, sends, M/S, and meters completely live.
+pub fn render_track_stem_offline(
+    ws: &CompiledWorkspace,
+    track_id: &str,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    progress_pct: &AtomicU8,
+) -> Result<Arc<(Vec<f32>, Vec<f32>)>> {
+    progress_pct.store(2, Ordering::Relaxed);
+    let topo = ensure_renderable_topology(ws);
+    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut plugin_host = MainThreadHost::new();
+    let mut plugin_handles = Vec::new();
+    let mut warnings = Vec::new();
+    let kernels = instantiate_desk_kernels(
+        ws,
+        &topo,
+        &lowered_by_inst,
+        sample_rate,
+        true,
+        None,
+        &mut plugin_host,
+        &mut plugin_handles,
+        &mut warnings,
+    );
+    let exec_res = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("freeze graph compilation failed: {e:?}"));
+    let mut exec = match exec_res {
+        Ok(exec) => exec,
+        Err(err) => {
+            for handle in plugin_handles.drain(..) {
+                let _ = plugin_host.unload(handle);
+            }
+            return Err(err);
+        }
+    };
+    exec.reserve_gestures(&schedule);
+
+    let end_tick = topo
+        .spine
+        .sections
+        .last()
+        .map(|s| s.span.end)
+        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+    let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
+    let total_frames = ((total_secs * sample_rate as f64).ceil() as usize)
+        .clamp(256, sample_rate as usize * 600);
+    let chunk_frames = (sample_rate as usize / 2).max(4096); // ~0.5s chunks for responsive progress/cancel
+
+    let mut out_l = Vec::with_capacity(total_frames);
+    let mut out_r = Vec::with_capacity(total_frames);
+    let mut done = 0usize;
+    while done < total_frames {
+        if cancel.load(Ordering::Relaxed) {
+            drop(exec);
+            for handle in plugin_handles.drain(..) {
+                let _ = plugin_host.unload(handle);
+            }
+            anyhow::bail!("freeze cancelled");
+        }
+        let n = (total_frames - done).min(chunk_frames);
+        let mut stems = BTreeMap::new();
+        stems.insert(track_id.to_owned(), (Vec::with_capacity(n), Vec::with_capacity(n)));
+        let _ = exec.render_with_events(
+            &schedule.tempo,
+            sample_rate,
+            done as u64,
+            n,
+            schedule.render_events(),
+            Some(&mut stems),
+        );
+        if let Some((sl, sr)) = stems.remove(track_id) {
+            out_l.extend_from_slice(&sl);
+            out_r.extend_from_slice(&sr);
+        } else {
+            out_l.resize(out_l.len() + n, 0.0);
+            out_r.resize(out_r.len() + n, 0.0);
+        }
+        done += n;
+        let pct = ((done as f64 / total_frames as f64) * 98.0).clamp(2.0, 99.0) as u8;
+        progress_pct.store(pct, Ordering::Relaxed);
+    }
+
+    drop(exec);
+    for handle in plugin_handles.drain(..) {
+        let _ = plugin_host.unload(handle);
+    }
+    progress_pct.store(100, Ordering::Relaxed);
+    Ok(Arc::new((out_l, out_r)))
+}
+
+/// Offline-render the entire piece (or active span) in chunks for glitch-free
+/// "Render & Play" playback with progress reporting and cancellation.
+pub fn render_piece_bounce_offline(
+    label: impl Into<String>,
+    ws: &CompiledWorkspace,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    progress_pct: &AtomicU8,
+) -> Result<BounceClip> {
+    progress_pct.store(2, Ordering::Relaxed);
+    let topo = ensure_renderable_topology(ws);
+    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut plugin_host = MainThreadHost::new();
+    let mut plugin_handles = Vec::new();
+    let mut warnings = Vec::new();
+    let kernels = instantiate_desk_kernels(
+        ws,
+        &topo,
+        &lowered_by_inst,
+        sample_rate,
+        true,
+        None,
+        &mut plugin_host,
+        &mut plugin_handles,
+        &mut warnings,
+    );
+    let exec_res = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
+    let mut exec = match exec_res {
+        Ok(exec) => exec,
+        Err(err) => {
+            for handle in plugin_handles.drain(..) {
+                let _ = plugin_host.unload(handle);
+            }
+            return Err(err);
+        }
+    };
+    exec.reserve_gestures(&schedule);
+
+    let end_tick = topo
+        .spine
+        .sections
+        .last()
+        .map(|s| s.span.end)
+        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+    let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
+    let total_frames = ((total_secs * sample_rate as f64).ceil() as usize)
+        .clamp(256, sample_rate as usize * 600);
+    let chunk_frames = (sample_rate as usize / 2).max(4096);
+
+    let mut out_l = Vec::with_capacity(total_frames);
+    let mut out_r = Vec::with_capacity(total_frames);
+    let mut done = 0usize;
+    while done < total_frames {
+        if cancel.load(Ordering::Relaxed) {
+            drop(exec);
+            for handle in plugin_handles.drain(..) {
+                let _ = plugin_host.unload(handle);
+            }
+            anyhow::bail!("render cancelled");
+        }
+        let n = (total_frames - done).min(chunk_frames);
+        let (sl, sr) = exec.render_with_events(
+            &schedule.tempo,
+            sample_rate,
+            done as u64,
+            n,
+            schedule.render_events(),
+            None,
+        );
+        out_l.extend_from_slice(&sl);
+        out_r.extend_from_slice(&sr);
+        done += n;
+        let pct = ((done as f64 / total_frames as f64) * 98.0).clamp(2.0, 99.0) as u8;
+        progress_pct.store(pct, Ordering::Relaxed);
+    }
+
+    drop(exec);
+    for handle in plugin_handles.drain(..) {
+        let _ = plugin_host.unload(handle);
+    }
+    progress_pct.store(100, Ordering::Relaxed);
+    Ok(BounceClip::from_planar(label, &out_l, &out_r, sample_rate))
+}
+
+/// Offline CPU profiling pass measuring per-node CPU % across a representative 1.5s slice.
+pub fn measure_piece_cpu_offline(
+    ws: &CompiledWorkspace,
+    sample_rate: u32,
+) -> Result<BTreeMap<NodeId, f32>> {
+    let topo = ensure_renderable_topology(ws);
+    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut plugin_host = MainThreadHost::new();
+    let mut plugin_handles = Vec::new();
+    let mut warnings = Vec::new();
+    let kernels = instantiate_desk_kernels(
+        ws,
+        &topo,
+        &lowered_by_inst,
+        sample_rate,
+        true,
+        None,
+        &mut plugin_host,
+        &mut plugin_handles,
+        &mut warnings,
+    );
+    let exec_res = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("CPU profile graph compilation failed: {e:?}"));
+    let mut exec = match exec_res {
+        Ok(exec) => exec,
+        Err(err) => {
+            for handle in plugin_handles.drain(..) {
+                let _ = plugin_host.unload(handle);
+            }
+            return Err(err);
+        }
+    };
+    exec.reserve_gestures(&schedule);
+
+    let start_tick = first_sounding_tick(ws);
+    let start_sec = topo.spine.ticks_to_seconds(start_tick).0;
+    let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
+    let blocks = 64usize;
+    let block_budget_us = (ENGINE_BLOCK_FRAMES as f64 / sample_rate as f64) * 1_000_000.0;
+    let mut totals: BTreeMap<NodeId, f64> = BTreeMap::new();
+    for b in 0..blocks {
+        let _ = exec.render_with_events(
+            &schedule.tempo,
+            sample_rate,
+            start_frame + (b * ENGINE_BLOCK_FRAMES) as u64,
+            ENGINE_BLOCK_FRAMES,
+            schedule.render_events(),
+            None,
+        );
+        for &(nid, us) in exec.node_micros() {
+            *totals.entry(nid).or_insert(0.0) += us as f64;
+        }
+    }
+    drop(exec);
+    for handle in plugin_handles.drain(..) {
+        let _ = plugin_host.unload(handle);
+    }
+    let out = totals
+        .into_iter()
+        .map(|(nid, sum_us)| {
+            let avg_us = sum_us / blocks as f64;
+            let pct = ((avg_us / block_budget_us.max(1.0)) * 100.0) as f32;
+            (nid, pct)
+        })
+        .collect();
+    Ok(out)
+}
+
 /// Commands sent from the UI thread (or headless test harness) to `DeskAudioEngine`.
 #[derive(Debug)]
 pub enum EngineCmd {
@@ -734,12 +988,14 @@ pub enum EngineCmd {
     },
     SwitchAbx(AbxSide),
     SetAbxCompareActive(bool),
+    SetRenderPlayback(Option<BounceClip>),
     Shutdown,
 }
 
 /// Shared atomic/locked telemetry published from the render worker to the UI.
 pub struct SharedTelemetry {
     snapshot: Mutex<ShmTelemetrySnapshot>,
+    node_cpu_pct: Mutex<BTreeMap<NodeId, f32>>,
     seq: AtomicU64,
     loaded_generation: AtomicU64,
     active_playing: AtomicBool,
@@ -752,6 +1008,7 @@ impl SharedTelemetry {
     fn new(initial: ShmTelemetrySnapshot, output_label: String) -> Self {
         Self {
             snapshot: Mutex::new(initial),
+            node_cpu_pct: Mutex::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
             loaded_generation: AtomicU64::new(0),
             active_playing: AtomicBool::new(initial.playing != 0),
@@ -763,6 +1020,14 @@ impl SharedTelemetry {
 
     pub fn read(&self) -> ShmTelemetrySnapshot {
         *self.snapshot.lock().unwrap()
+    }
+
+    pub fn read_node_cpu(&self) -> BTreeMap<NodeId, f32> {
+        self.node_cpu_pct.lock().unwrap().clone()
+    }
+
+    fn publish_node_cpu(&self, map: &BTreeMap<NodeId, f32>) {
+        *self.node_cpu_pct.lock().unwrap() = map.clone();
     }
 
     pub fn sequence(&self) -> u64 {
@@ -1025,6 +1290,10 @@ impl EngineHandle {
         self.inner.telemetry.read()
     }
 
+    pub fn node_cpu_pct(&self) -> BTreeMap<NodeId, f32> {
+        self.inner.telemetry.read_node_cpu()
+    }
+
     pub fn telemetry_seq(&self) -> u64 {
         self.inner.telemetry.sequence()
     }
@@ -1141,6 +1410,7 @@ struct EngineWorker {
     active_live_voices: BTreeSet<(NodeId, u16, u64)>,
     audition_tail_frames: usize,
     bounce_player: BouncePlayer,
+    render_player: BouncePlayer,
     abx_side: AbxSide,
     abx_hidden_x_is_b: bool,
     sample_rate: u32,
@@ -1164,6 +1434,7 @@ struct EngineWorker {
     smooth_master_r: f32,
     smooth_strip_l: [f32; 64],
     smooth_strip_r: [f32; 64],
+    smooth_node_cpu: BTreeMap<NodeId, f32>,
 }
 
 impl EngineWorker {
@@ -1198,11 +1469,12 @@ impl EngineWorker {
             active_live_voices: BTreeSet::new(),
             audition_tail_frames: 0,
             bounce_player: BouncePlayer::default(),
+            render_player: BouncePlayer::default(),
             abx_side: AbxSide::A,
             abx_hidden_x_is_b: true,
             sample_rate: sample_rate.max(8_000),
             playing: false,
-            looping: true,
+            looping: false,
             loop_span: None,
             loop_frames: None,
             current_frame: 0,
@@ -1221,6 +1493,7 @@ impl EngineWorker {
             smooth_master_r: 0.0,
             smooth_strip_l: [0.0; 64],
             smooth_strip_r: [0.0; 64],
+            smooth_node_cpu: BTreeMap::new(),
         };
         worker.load_workspace(&ws, Some(initial_tick));
         worker.publish_snapshot(0);
@@ -1288,6 +1561,9 @@ impl EngineWorker {
         self.chase = true;
         self.executor = executor;
         self.strip_nodes = strip_nodes;
+        self.smooth_node_cpu.clear();
+        self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
+        self.render_player.clear();
 
         if let Some(t) = seek_to {
             let secs = self.topo.spine.ticks_to_seconds(t).0;
@@ -1418,6 +1694,7 @@ impl EngineWorker {
                 self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
                     .min(self.total_frames.saturating_sub(1));
                 self.bounce_player.seek_secs(secs);
+                self.render_player.seek_secs(secs);
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
                     self.chase = true;
@@ -1521,6 +1798,20 @@ impl EngineWorker {
             EngineCmd::SetAbxCompareActive(active) => {
                 self.bounce_player.enabled = active && self.bounce_player.has_clips();
             }
+            EngineCmd::SetRenderPlayback(clip) => match clip {
+                Some(c) => {
+                    let secs = self.current_frame as f64 / self.sample_rate.max(1) as f64;
+                    self.render_player.load(vec![c], 0.0, true);
+                    self.render_player.seek_secs(secs);
+                    self.playing = true;
+                    self.publish_snapshot(0);
+                }
+                None => {
+                    self.render_player.clear();
+                    self.chase = true;
+                    self.publish_snapshot(0);
+                }
+            },
             EngineCmd::Shutdown => return true,
         }
         false
@@ -1563,6 +1854,21 @@ impl EngineWorker {
                 self.strip_peaks_l.fill(0.0);
                 self.strip_peaks_r.fill(0.0);
                 (ml, mr)
+            } else if self.playing && self.render_player.enabled && self.render_player.has_clips() {
+                let (ml, mr) = self.render_player.render_block(
+                    sample_rate,
+                    &mut self.out_l[..n],
+                    &mut self.out_r[..n],
+                    self.looping,
+                );
+                let piece_secs = self.render_player.offset_secs + self.render_player.pos_secs;
+                self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
+                if !self.looping && self.render_player.pos_secs >= self.render_player.span_secs() {
+                    self.playing = false;
+                }
+                self.strip_peaks_l.fill(0.0);
+                self.strip_peaks_r.fill(0.0);
+                (ml, mr)
             } else if let Some(exec) = self.executor.as_mut() {
                 let playing = self.playing;
                 let frame_pos = self.current_frame;
@@ -1602,6 +1908,13 @@ impl EngineWorker {
                     &mut self.strip_peaks_l[..self.strip_nodes.len()],
                     &mut self.strip_peaks_r[..self.strip_nodes.len()],
                 );
+                let block_budget = ((n as f64 / sample_rate as f64) * 1_000_000.0).max(1.0);
+                for &(nid, us) in exec.node_micros() {
+                    let pct = ((us as f64 / block_budget) * 100.0).clamp(0.0, 999.0) as f32;
+                    let entry = self.smooth_node_cpu.entry(nid).or_insert(pct);
+                    *entry = *entry * 0.75 + pct * 0.25;
+                }
+                self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
                 self.pending_gestures.clear();
 
                 if playing {

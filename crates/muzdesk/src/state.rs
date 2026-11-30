@@ -1,33 +1,39 @@
 //! Live studio session state for `mz desk`: real `CompiledWorkspace`,
-//! `DeskAudioEngine`, 60fps `LiveBindings`, `FormSpine` timeline & camera,
-//! `SketchRoll`, `KeyboardState` + `NoodleBuffer`, `LibraryState`, `WorkspaceWatcher`,
-//! A/B/X `BouncePlayer`, and `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
+//! `DeskAudioEngine`, 60fps `LiveBindings`, clean single-dock/single-rail shell,
+//! grouped lanes, truthful `SketchRoll` with draft preservation, per-node CPU &
+//! track Freeze, background Render & Play, piece-first Source tree, and honest
+//! A/B/X + `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
 use crate::clock::{Every, LiveBindings};
 use crate::engine::{
     DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_concrete_target,
     compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
-    first_sounding_tick, render_workspace_span_clip,
+    first_sounding_tick, measure_piece_cpu_offline, render_piece_bounce_offline,
+    render_track_stem_offline, render_workspace_span_clip,
 };
 use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
 use crate::mix::{compute_live_mix_overrides, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
 use crate::player::BounceClip;
+use crate::theme;
 use crate::watcher::{WatchEvent, WorkspaceWatcher};
 use muz_kb::{KeyboardEvent, KeyboardState};
 use muz_proto::{
-    AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp,
-    RequestRecord, ShmTelemetrySnapshot, SketchCoordinateSpace,
+    AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
+    ShmTelemetrySnapshot, SketchCoordinateSpace,
 };
 use muz_score::{CompiledWorkspace, ScoreEvent, apply_change_to_workspace, resolve_pitch};
-use muz_sketch::{GridDivision, SketchRoll};
+use muz_sketch::{GridDivision, SketchNote, SketchRoll};
 use muz_types::{
     BoundaryPolicy, CANONICAL_PPQ, LensKind, Meter, NodeId, OccurrencePath, ParamIdx, ParamScale,
     RenderHorizon, ScoreTick, Seconds, SectionSpine, SessionTopology, TempoCurve, TickSpan,
 };
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
 use rune::{TextEdit, Tx, Waker};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// Launch configuration for `mz desk` (interactive, `--check-render`, or `--check-engine`).
@@ -114,7 +120,7 @@ impl AbxSide {
     }
 }
 
-/// Blind A/B/X listening comparator state.
+/// Blind A/B/X listening comparator state (honest LUFS & missing-file handling).
 #[derive(Clone, Debug)]
 pub struct AbxState {
     pub active: AbxSide,
@@ -122,10 +128,33 @@ pub struct AbxState {
     pub revealed: bool,
     pub compare_active: bool,
     pub clips_loaded: bool,
+    pub rendering: bool,
     pub label_a: String,
     pub label_b: String,
-    pub lufs_a: f32,
-    pub lufs_b: f32,
+    /// `None` until actually measured via BS.1770 (never faked as `-14.0`).
+    pub lufs_a: Option<f32>,
+    pub lufs_b: Option<f32>,
+    pub disabled_reason: Option<String>,
+    pub active_request_ulid: Option<String>,
+}
+
+impl Default for AbxState {
+    fn default() -> Self {
+        Self {
+            active: AbxSide::A,
+            hidden_x_is_b: true,
+            revealed: false,
+            compare_active: false,
+            clips_loaded: false,
+            rendering: false,
+            label_a: "Candidate A".into(),
+            label_b: "Candidate B".into(),
+            lufs_a: None,
+            lufs_b: None,
+            disabled_reason: None,
+            active_request_ulid: None,
+        }
+    }
 }
 
 impl AbxState {
@@ -137,12 +166,16 @@ impl AbxState {
         }
     }
 
-    pub fn active_lufs(&self) -> f32 {
+    pub fn active_lufs(&self) -> Option<f32> {
         if self.effective_is_b() {
             self.lufs_b
         } else {
             self.lufs_a
         }
+    }
+
+    pub fn is_level_matched(&self) -> bool {
+        self.clips_loaded && self.lufs_a.is_some() && self.lufs_b.is_some()
     }
 
     pub fn status_text(&self) -> String {
@@ -159,45 +192,211 @@ impl AbxState {
     }
 }
 
+// ============================================================================
+// Clean Shell Navigation Enums (mutually exclusive Dock, Rail, Stage)
+// ============================================================================
+
+/// At most ONE bottom studio dock is open at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DockMode {
-    ChannelStrips,
-    SignalFlow,
+pub enum Dock {
+    Mix,
+    Flow,
+    Sketch,
 }
 
+/// At most ONE right rail is open at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RailTab {
-    Overview,
-    Collab,
-    CstInspector,
+pub enum Rail {
+    Review,
+    Inspector,
+}
+
+/// Primary center stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Timeline,
     Source,
 }
 
-/// Active sub-view inside the explicit `Source` drawer.
+/// Signal Flow sub-view (`List` is default for 25+ track scalability).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowMode {
+    List,
+    Graph,
+}
+
+/// Signal Flow `List` sort order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowSort {
+    Routing,
+    Cpu,
+}
+
+/// Signal Flow `Graph` hierarchical drill-down level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowDrill {
+    Piece,
+    Bus(String),
+    Track(usize),
+    Device(NodeId),
+}
+
+/// Mixer strip filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixFilter {
+    All,
+    Tracks,
+    Buses,
+}
+
+/// Sketch row highlight overlay (never folds/removes chromatic semitones).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SketchHighlight {
+    Off,
+    Scale,
+    Chord,
+}
+
+/// Active tab inside the `Review` right rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewTab {
+    ToAnswer,
+    Notes,
+    PendingEdits,
+}
+
+/// Active sub-view inside the `Source` stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceTab {
     Source,
-    CstDiff,
+    Changes,
 }
 
-/// Progressive-disclosure panel toggles. All studio drawers start collapsed (`false`)
-/// so `mz desk` opens in a calm Listen-first arrangement view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeskPanels {
-    pub mix: bool,
-    pub sketch: bool,
-    pub keys: bool,
-    pub source: bool,
-    pub review: bool,
+/// Backwards-compatible aliases kept for public exports / tests.
+pub type DockMode = FlowMode;
+pub type RailTab = ReviewTab;
+
+/// Shared musical selection driving Sketch, Review note anchoring, Flow, and Source jump.
+/// Explicitly separated from `loop_span` / `looping`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub tracks: Vec<usize>,
+    pub bars: Option<TickSpan>,
 }
 
-impl DeskPanels {
-    pub fn any_open(self) -> bool {
-        self.mix || self.sketch || self.keys || self.source || self.review
+/// Per-track Freeze lifecycle state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreezeStatus {
+    Live,
+    Queued,
+    Freezing(u8),
+    Frozen,
+    OutOfDate,
+    Failed(String),
+}
+
+/// Grouped tracks belonging to one `output_bus` for calm Listen lanes and Flow list.
+#[derive(Clone, Debug)]
+pub struct BusGroup {
+    pub bus_id: String,
+    pub display_name: String,
+    pub bus_strip_idx: Option<usize>,
+    pub track_indices: Vec<usize>,
+    pub color_idx: usize,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+/// Grouped source files for the vertical Source file tree.
+#[derive(Clone, Debug)]
+pub struct SourceTreeGroup {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub files: Vec<SourceTreeFile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceTreeFile {
+    pub path: PathBuf,
+    pub display_name: String,
+    pub rel_path: String,
+    pub is_entry: bool,
+}
+
+/// Background worker completions polled cleanly on the UI thread in `poll()`.
+#[derive(Debug)]
+pub enum BgCompletion {
+    FreezeDone {
+        track_id: String,
+        out_node: NodeId,
+        result: Result<Arc<(Vec<f32>, Vec<f32>)>, String>,
+    },
+    RenderPlayDone {
+        revision: u64,
+        result: Result<BounceClip, String>,
+    },
+    CpuMeasured {
+        result: Result<BTreeMap<NodeId, f32>, String>,
+    },
+    AbxReady {
+        request_ulid: Option<String>,
+        offset_secs: f64,
+        result: Result<Vec<BounceClip>, String>,
+    },
+}
+
+/// Active background job tracker (progress + cancel handle).
+#[derive(Clone)]
+pub struct BgJobProgress {
+    pub label: String,
+    pub progress_pct: Arc<AtomicU8>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for BgJobProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BgJobProgress")
+            .field("label", &self.label)
+            .field("pct", &self.progress_pct.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct BgJobChannel {
+    tx: mpsc::Sender<BgCompletion>,
+    rx: Arc<Mutex<mpsc::Receiver<BgCompletion>>>,
+}
+
+impl std::fmt::Debug for BgJobChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BgJobChannel").finish()
+    }
+}
+
+impl Default for BgJobChannel {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+        }
+    }
+}
+
+impl BgJobChannel {
+    pub fn sender(&self) -> mpsc::Sender<BgCompletion> {
+        self.tx.clone()
     }
 
-    pub fn close_all(&mut self) {
-        *self = Self::default();
+    pub fn drain(&self) -> Vec<BgCompletion> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rx.lock() {
+            while let Ok(msg) = rx.try_recv() {
+                out.push(msg);
+            }
+        }
+        out
     }
 }
 
@@ -209,16 +408,17 @@ pub struct DeskLayout {
     pub vh: f32,
     pub compact: bool,
     pub bar_h: f32,
+    pub status_h: f32,
     pub pad: f32,
     pub gap: f32,
     pub drawer_w: f32,
     pub right_w: f32,
     pub body_h: f32,
     pub center_w: f32,
-    pub arr_h: f32,
-    pub sketch_h: f32,
-    pub mix_h: f32,
+    pub stage_h: f32,
+    pub dock_h: f32,
     pub keys_h: f32,
+    pub splitter_h: f32,
     pub arr_inner_pad: f32,
     pub lane_hdr_w: f32,
     pub timeline_w: f32,
@@ -230,86 +430,104 @@ pub struct DeskLayout {
 }
 
 impl DeskLayout {
-    pub fn compute(viewport: (f32, f32), drawer_open: bool, panels: DeskPanels) -> Self {
-        let (vw, vh) = viewport;
+    pub fn compute(
+        viewport: (f32, f32),
+        drawer_open: bool,
+        stage: Stage,
+        dock: Option<Dock>,
+        rail: Option<Rail>,
+        keys_open: bool,
+        dock_ratio: f32,
+        dock_maximized: bool,
+    ) -> Self {
+        let (vw, vh) = (viewport.0.max(640.0), viewport.1.max(480.0));
         let compact = vw < 1420.0 || vh < 860.0;
-        let bar_h = if compact { 42.0 } else { 46.0 };
+        let bar_h = if compact { 48.0 } else { 54.0 };
+        let status_h = 28.0;
         let pad = if compact { 8.0 } else { 10.0 };
         let gap = if compact { 6.0 } else { 8.0 };
+
         let drawer_w = if drawer_open {
-            if compact { 216.0 } else { 244.0 }
+            if compact { 224.0 } else { 256.0 }
         } else {
             0.0
         };
-        let right_w = if panels.source {
-            if compact { 370.0 } else { 460.0 }
-        } else if panels.review {
-            if compact { 326.0 } else { 392.0 }
-        } else {
-            0.0
+        let right_w = match rail {
+            Some(Rail::Review) => {
+                if compact { 340.0 } else { 396.0 }
+            }
+            Some(Rail::Inspector) => {
+                if compact { 300.0 } else { 340.0 }
+            }
+            None => 0.0,
         };
         let h_gaps = (if drawer_open { 1.0 } else { 0.0 }) + (if right_w > 0.0 { 1.0 } else { 0.0 });
-        let body_h = (vh - bar_h - pad * 2.0).max(320.0);
-        let center_w = (vw - drawer_w - right_w - pad * 2.0 - gap * h_gaps).max(460.0);
+        let body_h = (vh - bar_h - status_h - pad * 2.0).max(260.0);
+        let center_w = (vw - drawer_w - right_w - pad * 2.0 - gap * h_gaps).max(360.0);
 
-        let keys_h = if panels.keys {
-            if compact { 96.0 } else { 108.0 }
+        let keys_h = if keys_open {
+            if compact { 104.0 } else { 116.0 }
         } else {
             0.0
         };
-        let active_v_panels = 1
-            + usize::from(panels.sketch)
-            + usize::from(panels.mix)
-            + usize::from(panels.keys);
-        let v_gaps = (active_v_panels.saturating_sub(1)) as f32 * gap;
-        let avail = (body_h - keys_h - v_gaps).max(220.0);
+        let has_dock = dock.is_some() && stage == Stage::Timeline;
+        let splitter_h = if has_dock { 6.0 } else { 0.0 };
+        let keys_gap = if keys_open { gap } else { 0.0 };
+        let avail = (body_h - keys_h - keys_gap - splitter_h).max(160.0);
 
-        let (arr_h, sketch_h, mix_h) = match (panels.mix, panels.sketch) {
-            (false, false) => (avail, 0.0, 0.0),
-            (true, false) => {
-                let mh = (avail * 0.44).round().clamp(210.0, 360.0).min(avail - 160.0).max(160.0);
-                ((avail - mh).max(160.0), 0.0, mh)
-            }
-            (false, true) => {
-                let sh = (avail * 0.56).round().clamp(220.0, 480.0).min(avail - 150.0).max(160.0);
-                ((avail - sh).max(150.0), sh, 0.0)
-            }
-            (true, true) => {
-                let ah = (avail * 0.32).round().max(148.0);
-                let sh = (avail * 0.36).round().max(164.0);
-                let mh = (avail - ah - sh).max(160.0);
-                (ah, sh, mh)
-            }
-        };
-
-        let arr_inner_pad = if panels.any_open() { 8.0 } else { 12.0 };
-        let lane_hdr_w = if compact { 156.0 } else { 180.0 };
-        let timeline_w = (center_w - arr_inner_pad * 2.0 - lane_hdr_w).max(200.0);
-        let sketch_gutter_w = if compact { 78.0 } else { 90.0 };
-        let sketch_grid_w = (center_w - 12.0 - sketch_gutter_w).max(220.0);
-        let lane_meter_w = if compact { 24.0 } else { 36.0 };
-        let fader_h = if mix_h > 0.0 {
-            ((mix_h - 156.0) * 0.60).round().clamp(44.0, 108.0)
+        let (stage_h, dock_h) = if !has_dock {
+            (avail, 0.0)
+        } else if dock_maximized {
+            let map_h = 68.0;
+            (map_h, (avail - map_h).max(180.0))
         } else {
-            58.0
+            let default_frac = match dock {
+                Some(Dock::Flow) => dock_ratio.max(0.55),
+                Some(Dock::Sketch) => dock_ratio.max(0.50),
+                Some(Dock::Mix) => dock_ratio,
+                None => 0.0,
+            }
+            .clamp(0.32, 0.72);
+            let dh = (avail * default_frac).round().max(220.0);
+            let sh = avail - dh;
+            if sh < 160.0 {
+                // Below usable arrangement minimum: dock takes main space, stage becomes 68px song map
+                let map_h = 68.0;
+                (map_h, (avail - map_h).max(180.0))
+            } else {
+                (sh, dh)
+            }
         };
-        let top_master_w = if compact { 38.0 } else { 48.0 };
+
+        let arr_inner_pad = if dock.is_some() || rail.is_some() { 8.0 } else { 12.0 };
+        let lane_hdr_w = if compact { 216.0 } else { 244.0 };
+        let timeline_w = (center_w - arr_inner_pad * 2.0 - lane_hdr_w).max(180.0);
+        let sketch_gutter_w = if compact { 82.0 } else { 96.0 };
+        let sketch_grid_w = (center_w - 16.0 - sketch_gutter_w).max(200.0);
+        let lane_meter_w = if compact { 26.0 } else { 36.0 };
+        let fader_h = if dock == Some(Dock::Mix) && dock_h > 0.0 {
+            (dock_h - 218.0).round().clamp(52.0, 148.0)
+        } else {
+            84.0
+        };
+        let top_master_w = if compact { 44.0 } else { 54.0 };
 
         Self {
             vw,
             vh,
             compact,
             bar_h,
+            status_h,
             pad,
             gap,
             drawer_w,
             right_w,
             body_h,
             center_w,
-            arr_h,
-            sketch_h,
-            mix_h,
+            stage_h,
+            dock_h,
             keys_h,
+            splitter_h,
             arr_inner_pad,
             lane_hdr_w,
             timeline_w,
@@ -322,7 +540,7 @@ impl DeskLayout {
     }
 }
 
-/// A staged `.muzdesk/changes/<ulid>.toml` record annotated with its static lens grade.
+/// A staged `.muzdesk/changes/<ulid>.toml` record annotated with its edit kind.
 #[derive(Clone, Debug)]
 pub struct ChangeCard {
     pub record: ChangeRecord,
@@ -336,6 +554,9 @@ pub struct ChangeCard {
 pub struct StripParamReadout {
     pub node_id: NodeId,
     pub node_path: String,
+    pub device_group: String,
+    pub device_index: usize,
+    pub explicitly_set: bool,
     pub param_idx: ParamIdx,
     pub param_id: String,
     pub label: String,
@@ -346,11 +567,13 @@ pub struct StripParamReadout {
     pub normalized: f32,
 }
 
-/// Render horizon & device control summary for a mixer strip or signal-flow node.
+/// Control & telemetry summary for a mixer strip or signal-flow node.
 #[derive(Clone, Debug)]
 pub struct StripInfo {
     pub id: String,
     pub node_id: NodeId,
+    /// All `NodeId`s in this strip's signal chain (instrument + inserts, or bus + inserts).
+    pub chain_nodes: Vec<NodeId>,
     pub device_label: String,
     pub is_bus: bool,
     pub output_target: String,
@@ -358,6 +581,7 @@ pub struct StripInfo {
     pub gain_db: f32,
     pub default_gain_db: f32,
     pub pan: f32,
+    pub default_pan: f32,
     pub mute: bool,
     pub solo: bool,
     pub telemetry_index: Option<usize>,
@@ -377,9 +601,7 @@ pub struct TimelineClip {
 /// Horizontal zoom/pan camera for the arrangement timeline.
 #[derive(Clone, Copy, Debug)]
 pub struct ArrangementCamera {
-    /// Zoom factor (`1.0` = full piece fits timeline width; `> 1.0` zooms in).
     pub zoom: f32,
-    /// Normalized horizontal scroll offset in `0.0..=(1.0 - 1.0/zoom)`.
     pub scroll_norm: f32,
 }
 
@@ -393,13 +615,11 @@ impl Default for ArrangementCamera {
 }
 
 impl ArrangementCamera {
-    /// Map a `ScoreTick` to X coordinate in `0..timeline_w`.
     pub fn tick_to_x(self, tick: ScoreTick, total_ticks: f32, timeline_w: f32) -> f32 {
         let norm = tick.0 as f32 / total_ticks.max(1.0);
         (norm - self.scroll_norm) * self.zoom * timeline_w
     }
 
-    /// Map an X coordinate inside `0..timeline_w` back to `ScoreTick`.
     pub fn x_to_tick(self, x: f32, total_ticks: f32, timeline_w: f32) -> ScoreTick {
         let norm = (self.scroll_norm + (x / (self.zoom * timeline_w.max(1.0)))).clamp(0.0, 1.0);
         ScoreTick((norm * total_ticks.max(1.0)).round() as i64)
@@ -411,7 +631,7 @@ impl ArrangementCamera {
     }
 }
 
-/// Wrapper around `Option<Waker>` implementing `Debug` so `DeskState` stays `#[derive(Debug)]`.
+/// Wrapper around `Option<Waker>` implementing `Debug`.
 #[derive(Clone, Default)]
 pub struct DeskWaker(pub Option<Waker>);
 
@@ -438,28 +658,87 @@ pub struct DeskState {
     pub playing: bool,
     pub looping: bool,
     pub loop_span: Option<TickSpan>,
+    pub selection: Selection,
     pub camera: ArrangementCamera,
     pub abx: AbxState,
-    pub panels: DeskPanels,
-    pub dock_mode: DockMode,
-    pub rail_tab: RailTab,
+
+    // Clean mutually exclusive shell state
+    pub stage: Stage,
+    pub dock: Option<Dock>,
+    pub rail: Option<Rail>,
+    pub keys_open: bool,
+    pub dock_ratio: f32,
+    pub dock_maximized: bool,
+    pub show_key_hints: bool,
+    pub show_shortcuts_popup: bool,
+
+    // Sub-view modes
+    pub flow_mode: FlowMode,
+    pub flow_sort: FlowSort,
+    pub flow_drill: FlowDrill,
+    pub mix_filter: MixFilter,
+    pub review_tab: ReviewTab,
     pub source_tab: SourceTab,
+    pub source_follow_playhead: bool,
+    pub source_file_path: Option<PathBuf>,
+    pub source_focus_line: Option<usize>,
+    pub collapsed_source_groups: BTreeSet<String>,
+
+    // Grouped lanes collapse state (auto-collapsed > 12 tracks, remembered per piece)
+    pub collapsed_buses: BTreeSet<String>,
+    pub bus_collapse_memory: BTreeMap<String, BTreeSet<String>>,
+
+    // Track / Inspector selection
     pub selected_track: usize,
     pub selected_flow_node: Option<NodeId>,
+    pub inspector_expanded_all: BTreeSet<NodeId>,
+
+    // Truthful Sketch state + draft preservation
     pub sketch: SketchRoll,
+    pub sketch_baseline_notes: Vec<SketchNote>,
+    pub sketch_drafts: BTreeMap<(String, i64, i64), SketchRoll>,
     pub sketch_section_id: String,
+    pub sketch_window_bars: u32,
+    pub sketch_highlight: SketchHighlight,
+    pub sketch_draw_mode: bool,
+    pub sketch_empty_reason: Option<String>,
+    pub sketch_notice: Option<String>,
+    pub sketch_requested_span: Option<TickSpan>,
+    pub sketch_pinned_notice: Option<String>,
+    pub sketch_track_picker_open: bool,
+
+    // Keys & Noodle
     pub keyboard: KeyboardState,
     pub qwerty_armed: bool,
     pub noodle: NoodleBuffer,
+
+    // Collaboration & Review
     pub notes: Vec<NoteRecord>,
     pub requests: Vec<RequestRecord>,
     pub answers: Vec<AnswerRecord>,
     pub changes: Vec<ChangeCard>,
     pub note_draft: TextEdit,
+    pub note_scope_bars: Option<TickSpan>,
+    pub note_scope_track: Option<usize>,
+    pub note_scope_cleared: bool,
     pub answer_comment: TextEdit,
-    pub source_file_idx: usize,
+    pub expanded_request_idx: usize,
+    pub pending_request_choice: Option<(usize, String)>,
+    pub confirm_unauditioned_req: Option<usize>,
+    pub auditioned_requests: BTreeSet<String>,
+
+    // Strips, clips, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
     pub timeline_clips: Vec<TimelineClip>,
+    pub node_cpu_pct: BTreeMap<NodeId, f32>,
+    pub measured_cpu_pct: BTreeMap<NodeId, f32>,
+    pub freeze_states: BTreeMap<String, FreezeStatus>,
+    pub render_play_active: bool,
+    pub render_play_revision: Option<u64>,
+    pub bg_jobs: BgJobChannel,
+    pub active_bg_job: Option<BgJobProgress>,
+
+    // Library & live engine
     pub library: LibraryState,
     pub auto_follow: bool,
     pub pending_workspace: Option<CompiledWorkspace>,
@@ -468,28 +747,23 @@ pub struct DeskState {
     pub watcher: Option<WorkspaceWatcher>,
     pub waker: DeskWaker,
     pub last_status: String,
+    pub error_banner: Option<String>,
     pub last_telemetry_seq: u64,
     pub last_chord_sync: String,
     pub last_section_sync: String,
     pub collab_poll: Every<1000>,
-    pub drag_snapshot: Option<(f32, f32)>,
 }
 
 impl DeskState {
-    /// Fallback default initializer for `AppSpec::new` (live runs inject state via `App::init`).
     pub fn default_init() -> Self {
         Self::load_default_or_path(None, false)
     }
 
-    /// Construct a live session from the embedded/on-disk `examples/centrifuge_band.mz` piece.
     pub fn demo_session(silent: bool) -> Self {
         let ws = compile_embedded_centrifuge();
         Self::from_compiled_workspace(ws, None, None, silent, "Loaded centrifuge_band.mz".into())
     }
 
-    /// Resolve and load either an explicit path (piece file, piece dir, or multi-piece
-    /// library dir) or the default target (`desk.toml` `default_library` -> `$MUZ_LIBRARY`
-    /// -> CWD piece -> `examples/centrifuge_band.mz` -> embedded fallback).
     pub fn load_default_or_path(path: Option<&Path>, silent: bool) -> Self {
         let cfg = DeskConfig::load();
         let env_lib = env_library_var();
@@ -497,7 +771,6 @@ impl DeskState {
         Self::load_with_env(path, silent, &cfg, env_lib.as_deref(), cwd.as_deref())
     }
 
-    /// Fully parameterized loader used by `load_default_or_path` and unit tests.
     pub fn load_with_env(
         path: Option<&Path>,
         silent: bool,
@@ -521,8 +794,6 @@ impl DeskState {
             env_library,
             cwd,
         );
-        // When explicitly pointed at a multi-piece library directory, open the Library drawer
-        // so the user immediately sees their discovered pieces alongside the Listen canvas.
         if resolved.launched_on_library_dir {
             st.library.drawer_open = true;
         }
@@ -533,12 +804,10 @@ impl DeskState {
         st
     }
 
-    /// Load a project file or directory (including `.muzdesk/{notes,requests,answers,changes}`).
     pub fn load_project_dir(path: &Path, silent: bool) -> Self {
         Self::load_default_or_path(Some(path), silent)
     }
 
-    /// Hydrate complete `DeskState` dynamically from a real `CompiledWorkspace`.
     pub fn from_compiled_workspace(
         ws: CompiledWorkspace,
         project_root: Option<PathBuf>,
@@ -547,14 +816,13 @@ impl DeskState {
         status: String,
     ) -> Self {
         let topo = ensure_renderable_topology(&ws);
-        let initial_tick = first_sounding_tick(&ws);
+        let initial_tick = ScoreTick::ZERO;
         let initial_secs = topo.spine.ticks_to_seconds(initial_tick).0;
         let initial_frame = (initial_secs * DEFAULT_SAMPLE_RATE as f64).round().max(0.0) as u64;
 
         let strips = build_strips_from_topology(&topo);
         let timeline_clips = build_timeline_clips(&ws, &topo);
 
-        // Pick first track that has a real PartScore (preferring gtr_rhythm or non-drum melodic part for sketch roll)
         let selected_track = topo
             .tracks
             .iter()
@@ -566,8 +834,14 @@ impl DeskState {
             .or_else(|| topo.tracks.iter().position(|t| t.part_id.is_some()))
             .unwrap_or(0);
 
-        let (sketch, sketch_section_id) =
-            build_sketch_for_track(&ws, &topo, selected_track, initial_tick, SketchCoordinateSpace::ChordDegree);
+        let sketch_build = build_sketch_for_track(
+            &ws,
+            &topo,
+            selected_track,
+            None,
+            initial_tick,
+            2,
+        );
 
         let mut keyboard = KeyboardState::new();
         let active_part = topo
@@ -606,6 +880,31 @@ impl DeskState {
             .map(|s| s.id.clone())
             .unwrap_or_default();
 
+        // Auto-collapse bus groups when there are > 12 tracks so 25-track pieces open calm
+        let mut collapsed_buses = BTreeSet::new();
+        if topo.tracks.len() > 12 {
+            for tr in &topo.tracks {
+                collapsed_buses.insert(tr.output_bus.clone());
+            }
+        }
+
+        let mut collapsed_source_groups = BTreeSet::new();
+        collapsed_source_groups.insert("std".to_owned());
+        collapsed_source_groups.insert("packs".to_owned());
+
+        let default_source = pick_default_source_path(
+            &ws,
+            project_root.as_deref(),
+            compile_target_path.as_deref(),
+        );
+
+        let first_sec_span = topo.spine.sections.first().map(|s| s.span);
+        let freeze_states: BTreeMap<String, FreezeStatus> = topo
+            .tracks
+            .iter()
+            .map(|t| (t.track_id.clone(), FreezeStatus::Live))
+            .collect();
+
         let st = Self {
             workspace: ws,
             topology: topo,
@@ -619,28 +918,49 @@ impl DeskState {
             lease_epoch: 1,
             lease_status: "local".into(),
             playing: false,
-            looping: true,
+            looping: false,
             loop_span: None,
-            camera: ArrangementCamera::default(),
-            abx: AbxState {
-                active: AbxSide::A,
-                hidden_x_is_b: true,
-                revealed: false,
-                compare_active: false,
-                clips_loaded: false,
-                label_a: "Live Mix".into(),
-                label_b: "Staged / Cand B".into(),
-                lufs_a: -14.0,
-                lufs_b: -14.0,
+            selection: Selection {
+                tracks: vec![selected_track],
+                bars: None,
             },
-            panels: DeskPanels::default(),
-            dock_mode: DockMode::ChannelStrips,
-            rail_tab: RailTab::Overview,
+            camera: ArrangementCamera::default(),
+            abx: AbxState::default(),
+            stage: Stage::Timeline,
+            dock: None,
+            rail: None,
+            keys_open: false,
+            dock_ratio: 0.46,
+            dock_maximized: false,
+            show_key_hints: true,
+            show_shortcuts_popup: false,
+            flow_mode: FlowMode::List,
+            flow_sort: FlowSort::Routing,
+            flow_drill: FlowDrill::Piece,
+            mix_filter: MixFilter::All,
+            review_tab: ReviewTab::ToAnswer,
             source_tab: SourceTab::Source,
+            source_follow_playhead: false,
+            source_file_path: default_source,
+            source_focus_line: None,
+            collapsed_source_groups,
+            collapsed_buses,
+            bus_collapse_memory: BTreeMap::new(),
             selected_track,
             selected_flow_node: None,
-            sketch,
-            sketch_section_id,
+            inspector_expanded_all: BTreeSet::new(),
+            sketch_baseline_notes: sketch_build.roll.notes.clone(),
+            sketch: sketch_build.roll,
+            sketch_drafts: BTreeMap::new(),
+            sketch_section_id: sketch_build.section_id,
+            sketch_window_bars: 2,
+            sketch_highlight: SketchHighlight::Off,
+            sketch_draw_mode: false,
+            sketch_empty_reason: sketch_build.empty_reason,
+            sketch_notice: sketch_build.notice,
+            sketch_requested_span: sketch_build.requested_span,
+            sketch_pinned_notice: None,
+            sketch_track_picker_open: false,
             keyboard,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
@@ -649,10 +969,23 @@ impl DeskState {
             answers: Vec::new(),
             changes: Vec::new(),
             note_draft: TextEdit::new(""),
+            note_scope_bars: first_sec_span,
+            note_scope_track: Some(selected_track),
+            note_scope_cleared: false,
             answer_comment: TextEdit::new(""),
-            source_file_idx: 0,
+            expanded_request_idx: 0,
+            pending_request_choice: None,
+            confirm_unauditioned_req: None,
+            auditioned_requests: BTreeSet::new(),
             strips,
             timeline_clips,
+            node_cpu_pct: BTreeMap::new(),
+            measured_cpu_pct: BTreeMap::new(),
+            freeze_states,
+            render_play_active: false,
+            render_play_revision: None,
+            bg_jobs: BgJobChannel::default(),
+            active_bg_job: None,
             library,
             auto_follow: true,
             pending_workspace: None,
@@ -660,18 +993,18 @@ impl DeskState {
             engine: None,
             watcher: None,
             waker: DeskWaker(None),
-            last_status: status,
+            last_status: theme::sanitize_status_text(&status),
+            error_banner: None,
             last_telemetry_seq: 0,
             last_chord_sync: last_chord,
             last_section_sync: last_section,
             collab_poll: Every::default(),
-            drag_snapshot: None,
         };
         st.sync_live_bindings();
         st
     }
 
-    /// Start the live audio engine and file watcher (called by Rune `AppSpec::setup` or tests).
+    /// Start the live audio engine and file watcher.
     pub fn start_runtime(&mut self, waker: Option<Waker>, fast_null_sink: bool) {
         self.waker = DeskWaker(waker.clone());
         if self.engine.is_none() {
@@ -690,7 +1023,7 @@ impl DeskState {
                     self.engine = Some(handle);
                 }
                 Err(e) => {
-                    self.last_status = format!("Audio engine error: {e}");
+                    self.set_error(format!("Audio engine error: {e}"));
                 }
             }
         }
@@ -713,10 +1046,25 @@ impl DeskState {
     }
 
     pub fn shutdown(&mut self) {
+        self.cancel_active_bg_job();
         if let Some(eng) = self.engine.take() {
             eng.shutdown();
         }
         self.watcher = None;
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.last_status = theme::sanitize_status_text(&msg.into());
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        let clean = theme::sanitize_status_text(&msg.into());
+        self.last_status = clean.clone();
+        self.error_banner = Some(clean);
+    }
+
+    pub fn dismiss_error(&mut self) {
+        self.error_banner = None;
     }
 
     /// Reload `.muzdesk/{notes,requests,answers,changes}` from disk.
@@ -729,13 +1077,17 @@ impl DeskState {
             && let Ok(rev) = store.revision()
         {
             self.revision = rev;
-            self.lease_status = format!("rev {rev}");
+            self.lease_status = format!("Revision {rev}");
         }
-        if let Ok(loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes")) {
+        if let Ok(mut loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes")) {
+            // Newest first (ULIDs are lexicographically chronological)
+            loaded_notes.sort_by(|a, b| b.ulid.cmp(&a.ulid));
             self.notes = loaded_notes;
         }
-        if let Ok(loaded_reqs) = load_toml_dir::<RequestRecord>(&desk_dir.join("requests")) {
-            if let Some(req) = loaded_reqs.first() {
+        if let Ok(mut loaded_reqs) = load_toml_dir::<RequestRecord>(&desk_dir.join("requests")) {
+            // Oldest first
+            loaded_reqs.sort_by(|a, b| a.ulid.cmp(&b.ulid));
+            if let Some(req) = loaded_reqs.get(self.expanded_request_idx).or_else(|| loaded_reqs.first()) {
                 if let Some(a) = req.candidates.first() {
                     self.abx.label_a = a.label.clone();
                 }
@@ -749,7 +1101,29 @@ impl DeskState {
             self.answers = loaded_ans;
         }
         if let Ok(loaded_changes) = load_toml_dir::<ChangeRecord>(&desk_dir.join("changes")) {
-            self.changes = loaded_changes
+            // Deduplicate by (node_path, param_id) keeping newest ULID if any stale duplicates exist on disk
+            let mut deduped: Vec<ChangeRecord> = Vec::new();
+            for rec in loaded_changes {
+                if rec.mutations.len() == 1
+                    && let ChangeMutation::Param(p) = &rec.mutations[0]
+                {
+                    if let Some(pos) = deduped.iter().position(|existing| {
+                        existing.mutations.len() == 1
+                            && matches!(
+                                &existing.mutations[0],
+                                ChangeMutation::Param(ep)
+                                    if ep.node_path == p.node_path && ep.param_id == p.param_id
+                            )
+                    }) {
+                        if rec.ulid >= deduped[pos].ulid {
+                            deduped[pos] = rec;
+                        }
+                        continue;
+                    }
+                }
+                deduped.push(rec);
+            }
+            self.changes = deduped
                 .into_iter()
                 .map(|record| {
                     let lens_grade = classify_change_lens(&record);
@@ -764,12 +1138,22 @@ impl DeskState {
         }
     }
 
-    /// Open a different `.mz` piece or directory, hot-swapping the live audio engine & UI.
+    /// Open a different `.mz` piece or directory, cleanly resetting per-piece mix/loop/zoom/drafts.
     pub fn open_piece_path(&mut self, path: &Path) {
+        // Remember current piece's bus collapse state
+        let old_name = self.topology.piece_name.clone();
+        self.bus_collapse_memory
+            .insert(old_name, self.collapsed_buses.clone());
+
+        self.cancel_active_bg_job();
+        self.render_play_active = false;
+        self.render_play_revision = None;
+        self.abx = AbxState::default();
+
         let (ws, root, status) = compile_default_or_target(Some(path));
         self.project_root = root.clone();
         self.compile_target_path = Some(path.to_path_buf());
-        self.apply_workspace_hot(ws, true, status);
+        self.apply_workspace_hot(ws, true, true, status);
         if let Some(dir) = &root {
             self.reload_collaboration_from_disk(dir);
         } else {
@@ -781,16 +1165,19 @@ impl DeskState {
         self.restart_watcher(self.waker.0.clone());
     }
 
-    /// Hot-swap a newly compiled workspace, preserving playhead position unless `reset_playhead` is true.
+    /// Hot-swap a compiled workspace.
+    /// - `switching_piece == true`: resets mute/solo/gain/pan/loop/zoom/drafts cleanly.
+    /// - `switching_piece == false` (same-piece reload): preserves mute/solo/gain/pan & dirty sketch drafts!
     pub fn apply_workspace_hot(
         &mut self,
         ws: CompiledWorkspace,
         reset_playhead: bool,
+        switching_piece: bool,
         status: String,
     ) {
         let topo = ensure_renderable_topology(&ws);
         let prev_tick = if reset_playhead {
-            first_sounding_tick(&ws)
+            ScoreTick::ZERO
         } else {
             self.playhead_tick().min(
                 topo.spine
@@ -801,11 +1188,19 @@ impl DeskState {
             )
         };
         let mut new_strips = build_strips_from_topology(&topo);
-        // Preserve mute/solo/gain/pan across hot-reloads by strip ID
-        for ns in &mut new_strips {
-            if let Some(old) = self.strips.iter().find(|s| s.id == ns.id && s.is_bus == ns.is_bus) {
-                ns.mute = old.mute;
-                ns.solo = old.solo;
+        if !switching_piece {
+            // Preserve live mix overrides (mute/solo/gain/pan) across same-piece reloads
+            for ns in &mut new_strips {
+                if let Some(old) = self
+                    .strips
+                    .iter()
+                    .find(|s| s.id == ns.id && s.is_bus == ns.is_bus)
+                {
+                    ns.mute = old.mute;
+                    ns.solo = old.solo;
+                    ns.gain_db = old.gain_db;
+                    ns.pan = old.pan;
+                }
             }
         }
         let new_clips = build_timeline_clips(&ws, &topo);
@@ -814,24 +1209,100 @@ impl DeskState {
         self.topology = topo;
         self.strips = new_strips;
         self.timeline_clips = new_clips;
-        self.selected_track = self
-            .selected_track
-            .min(self.topology.tracks.len().saturating_sub(1));
         self.live.ensure_strip_count(self.strips.len());
         self.pending_workspace = None;
-        self.source_file_idx = 0;
+        self.error_banner = None;
+
+        if switching_piece {
+            self.selected_track = self
+                .topology
+                .tracks
+                .iter()
+                .position(|t| t.part_id.is_some())
+                .unwrap_or(0);
+            self.selected_flow_node = None;
+            self.looping = false;
+            self.loop_span = None;
+            self.camera = ArrangementCamera::default();
+            self.selection = Selection {
+                tracks: vec![self.selected_track],
+                bars: None,
+            };
+            self.sketch_drafts.clear();
+            self.sketch_pinned_notice = None;
+            self.flow_drill = FlowDrill::Piece;
+            self.node_cpu_pct.clear();
+            self.measured_cpu_pct.clear();
+            self.freeze_states = self
+                .topology
+                .tracks
+                .iter()
+                .map(|t| (t.track_id.clone(), FreezeStatus::Live))
+                .collect();
+            self.source_file_path = pick_default_source_path(
+                &self.workspace,
+                self.project_root.as_deref(),
+                self.compile_target_path.as_deref(),
+            );
+            self.source_focus_line = None;
+            if let Some(mem) = self.bus_collapse_memory.get(&self.topology.piece_name) {
+                self.collapsed_buses = mem.clone();
+            } else {
+                self.collapsed_buses.clear();
+                if self.topology.tracks.len() > 12 {
+                    for tr in &self.topology.tracks {
+                        self.collapsed_buses.insert(tr.output_bus.clone());
+                    }
+                }
+            }
+            self.sync_note_scope_from_context();
+        } else {
+            self.selected_track = self
+                .selected_track
+                .min(self.topology.tracks.len().saturating_sub(1));
+            // Mark any frozen stems as OutOfDate on source reload (they play live until refrozen)
+            for status in self.freeze_states.values_mut() {
+                if *status == FreezeStatus::Frozen {
+                    *status = FreezeStatus::OutOfDate;
+                }
+            }
+            // Keep selected source path if it still exists in workspace, else pick piece entry
+            if self
+                .source_file_path
+                .as_ref()
+                .is_none_or(|p| !self.workspace.sources.contains_key(p))
+            {
+                self.source_file_path = pick_default_source_path(
+                    &self.workspace,
+                    self.project_root.as_deref(),
+                    self.compile_target_path.as_deref(),
+                );
+            }
+        }
 
         let secs = self.topology.spine.ticks_to_seconds(prev_tick).0;
         self.telemetry.current_tick = prev_tick.0;
-        self.telemetry.current_frame = (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
-            .round()
-            .max(0.0) as u64;
+        self.telemetry.current_frame =
+            (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+                .round()
+                .max(0.0) as u64;
 
-        self.reseed_sketch_for_selection();
+        // Reload sketch cleanly, NEVER dropping dirty drafts on reload!
+        if switching_piece || !self.is_sketch_dirty() {
+            self.reload_sketch_for_target(false);
+        } else {
+            self.sketch.spine = self.topology.spine.clone();
+            self.sketch_pinned_notice = Some(format!(
+                "Source updated — keeping your unsaved draft on bars {}",
+                self.format_span_bars(self.sketch.span)
+            ));
+        }
         self.sync_keyboard_to_playhead();
 
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::LoadWorkspace(Box::new(ws)));
+            eng.send(EngineCmd::SetLooping(self.looping));
+            eng.send(EngineCmd::SetLoop(self.loop_span));
             if reset_playhead {
                 eng.send(EngineCmd::SeekTick(prev_tick));
             }
@@ -839,14 +1310,19 @@ impl DeskState {
             eng.send(EngineCmd::SetAllMix(mix));
         }
 
-        self.last_status = status;
+        self.set_status(status);
         self.sync_live_bindings();
     }
 
     pub fn apply_pending_workspace(&mut self) {
         if let Some(ws) = self.pending_workspace.take() {
             self.revision = self.revision.saturating_add(1);
-            self.apply_workspace_hot(ws, false, format!("Switched to rev {}", self.revision));
+            self.apply_workspace_hot(
+                ws,
+                false,
+                false,
+                format!("Updated to Revision {}", self.revision),
+            );
         }
     }
 
@@ -858,7 +1334,11 @@ impl DeskState {
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::Play);
         }
-        self.last_status = format!("Playing {} @ {}", self.topology.piece_name, self.playhead_bar_beat());
+        self.set_status(format!(
+            "Playing {} at {}",
+            self.topology.piece_name,
+            self.playhead_bar_beat()
+        ));
     }
 
     pub fn pause(&mut self) {
@@ -867,7 +1347,7 @@ impl DeskState {
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::Pause);
         }
-        self.last_status = format!("Paused @ {}", self.playhead_bar_beat());
+        self.set_status(format!("Paused at {}", self.playhead_bar_beat()));
     }
 
     pub fn toggle_play(&mut self) {
@@ -883,7 +1363,9 @@ impl DeskState {
         let secs = self.topology.spine.ticks_to_seconds(clamped).0;
         self.telemetry.current_tick = clamped.0;
         self.telemetry.current_frame =
-            (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64).round().max(0.0) as u64;
+            (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+                .round()
+                .max(0.0) as u64;
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::SeekTick(clamped));
         }
@@ -891,11 +1373,21 @@ impl DeskState {
         self.sync_live_bindings();
     }
 
+    pub fn skip_to_first_sound(&mut self) {
+        let t = first_sounding_tick(&self.workspace);
+        self.seek_to_tick(t);
+        self.set_status(format!("Skipped to first sound ({})", self.playhead_bar_beat()));
+    }
+
+    pub fn first_sound_tick(&self) -> ScoreTick {
+        first_sounding_tick(&self.workspace)
+    }
+
     pub fn seek_to_section(&mut self, sec_idx: usize) {
         if let Some(sec) = self.topology.spine.sections.get(sec_idx).cloned() {
             self.seek_to_tick(sec.span.start);
-            self.reseed_sketch_for_section(&sec);
-            self.last_status = format!("Section {}", sec.id);
+            self.on_selection_or_playhead_changed();
+            self.set_status(format!("Section {}", self.humanized_section_name(&sec.id)));
         }
     }
 
@@ -904,8 +1396,9 @@ impl DeskState {
             self.looping = true;
             self.set_loop_span(Some(sec.span));
             self.seek_to_tick(sec.span.start);
-            self.reseed_sketch_for_section(&sec);
-            self.last_status = format!("Looping {}", sec.id);
+            self.sync_note_scope_from_context();
+            self.on_selection_or_playhead_changed();
+            self.set_status(format!("Looping {}", self.humanized_section_name(&sec.id)));
         }
     }
 
@@ -915,22 +1408,43 @@ impl DeskState {
             eng.send(EngineCmd::SetLoop(span));
             eng.send(EngineCmd::SetLooping(self.looping));
         }
+        self.sync_note_scope_from_context();
     }
 
     pub fn toggle_loop(&mut self) {
         self.looping = !self.looping;
+        if self.looping && self.loop_span.is_none() {
+            // Adopt active bar selection, or active section
+            let span = self
+                .selection
+                .bars
+                .or_else(|| self.active_section().map(|s| s.span));
+            self.loop_span = span;
+            if let Some(eng) = &self.engine {
+                eng.send(EngineCmd::SetLoop(span));
+            }
+        }
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::SetLooping(self.looping));
         }
-        self.last_status = if self.looping { "Loop ON".into() } else { "Loop OFF".into() };
+        self.set_status(if self.looping { "Loop on" } else { "Loop off" });
+    }
+
+    pub fn set_bar_selection(&mut self, span: Option<TickSpan>) {
+        self.selection.bars = span;
+        self.sync_note_scope_from_context();
+        self.on_selection_or_playhead_changed();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.bars = None;
+        self.sync_note_scope_from_context();
     }
 
     pub fn jump_home(&mut self) {
         self.seek_to_tick(ScoreTick::ZERO);
-        if let Some(sec) = self.topology.spine.sections.first().cloned() {
-            self.reseed_sketch_for_section(&sec);
-        }
-        self.last_status = "Jumped to bar 1".into();
+        self.on_selection_or_playhead_changed();
+        self.set_status("Jumped to bar 1");
     }
 
     pub fn jump_section(&mut self, delta: isize) {
@@ -980,37 +1494,341 @@ impl DeskState {
         self.sync_live_bindings();
     }
 
-    // ---- Track / Sketch Selection ----
+    // ---- Bus Grouping ----
+
+    pub fn bus_groups(&self) -> Vec<BusGroup> {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_bus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (ti, tr) in self.topology.tracks.iter().enumerate() {
+            if !by_bus.contains_key(&tr.output_bus) {
+                order.push(tr.output_bus.clone());
+            }
+            by_bus.entry(tr.output_bus.clone()).or_default().push(ti);
+        }
+        order
+            .into_iter()
+            .enumerate()
+            .map(|(color_idx, bus_id)| {
+                let track_indices = by_bus.remove(&bus_id).unwrap_or_default();
+                let bus_strip_idx = self
+                    .strips
+                    .iter()
+                    .position(|st| st.is_bus && st.id == bus_id);
+                let (mute, solo) = if let Some(bi) = bus_strip_idx {
+                    (self.strips[bi].mute, self.strips[bi].solo)
+                } else {
+                    let all_mute = !track_indices.is_empty()
+                        && track_indices
+                            .iter()
+                            .all(|&ti| self.strips.get(ti).is_some_and(|s| s.mute));
+                    let any_solo = track_indices
+                        .iter()
+                        .any(|&ti| self.strips.get(ti).is_some_and(|s| s.solo));
+                    (all_mute, any_solo)
+                };
+                BusGroup {
+                    display_name: theme::humanize_bus_name(&bus_id),
+                    bus_id,
+                    bus_strip_idx,
+                    track_indices,
+                    color_idx,
+                    mute,
+                    solo,
+                }
+            })
+            .collect()
+    }
+
+    pub fn toggle_bus_collapsed(&mut self, bus_id: &str) {
+        if self.collapsed_buses.contains(bus_id) {
+            self.collapsed_buses.remove(bus_id);
+        } else {
+            self.collapsed_buses.insert(bus_id.to_owned());
+        }
+        self.bus_collapse_memory.insert(
+            self.topology.piece_name.clone(),
+            self.collapsed_buses.clone(),
+        );
+    }
+
+    pub fn toggle_bus_group_mute(&mut self, bus_id: &str) {
+        if let Some(bi) = self
+            .strips
+            .iter()
+            .position(|st| st.is_bus && st.id == bus_id && st.id != "master")
+        {
+            self.toggle_mute(bi);
+            return;
+        }
+        // If tracks route straight to master, toggle all tracks in this group
+        let indices: Vec<usize> = self
+            .topology
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.output_bus == bus_id).then_some(i))
+            .collect();
+        let any_unmuted = indices
+            .iter()
+            .any(|&i| self.strips.get(i).is_some_and(|s| !s.mute));
+        for i in indices {
+            if let Some(st) = self.strips.get_mut(i) {
+                st.mute = any_unmuted;
+            }
+            if let Some(tr) = self.topology.tracks.get_mut(i) {
+                tr.mute = any_unmuted;
+            }
+        }
+        self.push_live_mix();
+        self.set_status(format!(
+            "{} {}",
+            theme::humanize_bus_name(bus_id),
+            if any_unmuted { "muted" } else { "unmuted" }
+        ));
+    }
+
+    pub fn toggle_bus_group_solo(&mut self, bus_id: &str) {
+        if let Some(bi) = self
+            .strips
+            .iter()
+            .position(|st| st.is_bus && st.id == bus_id && st.id != "master")
+        {
+            self.toggle_solo(bi);
+            return;
+        }
+        let indices: Vec<usize> = self
+            .topology
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.output_bus == bus_id).then_some(i))
+            .collect();
+        let any_unsoloed = indices
+            .iter()
+            .any(|&i| self.strips.get(i).is_some_and(|s| !s.solo));
+        for i in indices {
+            if let Some(st) = self.strips.get_mut(i) {
+                st.solo = any_unsoloed;
+            }
+            if let Some(tr) = self.topology.tracks.get_mut(i) {
+                tr.solo = any_unsoloed;
+            }
+        }
+        self.push_live_mix();
+        self.set_status(format!(
+            "{} {}",
+            theme::humanize_bus_name(bus_id),
+            if any_unsoloed { "soloed" } else { "unsoloed" }
+        ));
+    }
+
+    // ---- Track & Sketch Truthfulness / Draft Preservation ----
 
     pub fn select_track(&mut self, track_idx: usize) {
-        if track_idx < self.topology.tracks.len() && self.selected_track != track_idx {
+        if track_idx < self.topology.tracks.len() {
+            let changed = self.selected_track != track_idx;
             self.selected_track = track_idx;
-            self.reseed_sketch_for_selection();
-            self.sync_keyboard_to_playhead();
+            self.selection.tracks = vec![track_idx];
+            if changed {
+                self.sync_note_scope_from_context();
+                self.on_selection_or_playhead_changed();
+                self.sync_keyboard_to_playhead();
+            }
         }
     }
 
-    pub fn reseed_sketch_for_selection(&mut self) {
-        let tick = self.playhead_tick();
-        let space = self.sketch.space;
-        let grid = self.sketch.grid;
-        let policy = self.sketch.boundary_policy;
-        let (mut roll, sec_id) = build_sketch_for_track(&self.workspace, &self.topology, self.selected_track, tick, space);
-        roll.grid = grid;
-        roll.boundary_policy = policy;
-        self.sketch = roll;
-        self.sketch_section_id = sec_id;
+    pub fn is_sketch_dirty(&self) -> bool {
+        if self.sketch.notes.len() != self.sketch_baseline_notes.len() {
+            return true;
+        }
+        self.sketch
+            .notes
+            .iter()
+            .zip(&self.sketch_baseline_notes)
+            .any(|(a, b)| {
+                a.atom.at != b.atom.at
+                    || a.atom.dur != b.atom.dur
+                    || a.atom.coordinate != b.atom.coordinate
+                    || a.atom.accidental_semitones != b.atom.accidental_semitones
+                    || a.atom.octave != b.atom.octave
+                    || (a.atom.velocity - b.atom.velocity).abs() > 0.01
+            })
     }
 
-    pub fn reseed_sketch_for_section(&mut self, sec: &SectionSpine) {
-        let space = self.sketch.space;
-        let grid = self.sketch.grid;
-        let policy = self.sketch.boundary_policy;
-        let (mut roll, sec_id) = build_sketch_for_track(&self.workspace, &self.topology, self.selected_track, sec.span.start, space);
-        roll.grid = grid;
-        roll.boundary_policy = policy;
-        self.sketch = roll;
-        self.sketch_section_id = sec_id;
+    pub fn sketch_diff_counts(&self) -> (usize, usize) {
+        let base = self.sketch_baseline_notes.len();
+        let cur = self.sketch.notes.len();
+        let added = cur.saturating_sub(base);
+        let removed = base.saturating_sub(cur);
+        (added, removed)
+    }
+
+    fn save_current_sketch_draft_if_dirty(&mut self) {
+        if self.is_sketch_dirty() && self.sketch_empty_reason.is_none() {
+            let key = (
+                self.sketch.part_id.clone(),
+                self.sketch.span.start.0,
+                self.sketch.span.end.0,
+            );
+            self.sketch_drafts.insert(key, self.sketch.clone());
+        }
+    }
+
+    fn on_selection_or_playhead_changed(&mut self) {
+        if self.is_sketch_dirty() {
+            // NEVER silently discard a dirty draft! Pin it with an inline banner instead.
+            self.save_current_sketch_draft_if_dirty();
+            self.sketch_pinned_notice = Some(format!(
+                "Draft pinned to {} · bars {}",
+                self.sketch.part_id,
+                self.format_span_bars(self.sketch.span)
+            ));
+        } else {
+            self.reload_sketch_for_target(false);
+        }
+    }
+
+    /// Explicitly load Sketch for the current selected track + selection/playhead,
+    /// preserving any saved draft in `sketch_drafts` for that `(part_id, span)`.
+    pub fn reload_sketch_for_target(&mut self, force_requested_span: bool) {
+        self.save_current_sketch_draft_if_dirty();
+        self.sketch_pinned_notice = None;
+        let requested_span = if force_requested_span {
+            self.sketch_requested_span.or(self.selection.bars)
+        } else {
+            self.selection.bars
+        };
+        let built = if force_requested_span {
+            build_sketch_exact_span(
+                &self.workspace,
+                &self.topology,
+                self.selected_track,
+                requested_span.unwrap_or_else(|| {
+                    bar_window_around(&self.topology.spine, self.playhead_tick(), self.sketch_window_bars)
+                }),
+            )
+        } else {
+            build_sketch_for_track(
+                &self.workspace,
+                &self.topology,
+                self.selected_track,
+                requested_span,
+                self.playhead_tick(),
+                self.sketch_window_bars,
+            )
+        };
+
+        let key = (
+            built.roll.part_id.clone(),
+            built.roll.span.start.0,
+            built.roll.span.end.0,
+        );
+        self.sketch_baseline_notes = built.roll.notes.clone();
+        if let Some(saved) = self.sketch_drafts.get(&key).cloned() {
+            self.sketch = saved;
+        } else {
+            let mut roll = built.roll;
+            roll.grid = self.sketch.grid;
+            roll.boundary_policy = self.sketch.boundary_policy;
+            self.sketch = roll;
+        }
+        self.sketch_section_id = built.section_id;
+        self.sketch_empty_reason = built.empty_reason;
+        self.sketch_notice = built.notice;
+        self.sketch_requested_span = built.requested_span;
+        self.sync_live_bindings();
+    }
+
+    /// Explicit switch to another track from Sketch's `[Track ▾]` picker (saves dirty draft first!).
+    pub fn sketch_pick_track(&mut self, track_idx: usize) {
+        self.save_current_sketch_draft_if_dirty();
+        self.sketch_track_picker_open = false;
+        self.selected_track = track_idx.min(self.topology.tracks.len().saturating_sub(1));
+        self.selection.tracks = vec![self.selected_track];
+        self.reload_sketch_for_target(false);
+        self.sync_keyboard_to_playhead();
+    }
+
+    pub fn sketch_step_window(&mut self, delta_windows: i64) {
+        self.save_current_sketch_draft_if_dirty();
+        let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+        let win_ticks = bar_ticks * self.sketch_window_bars.max(1) as i64;
+        let max_start = (self.total_ticks().0 - bar_ticks).max(0);
+        let new_start = (self.sketch.span.start.0 + delta_windows * win_ticks).clamp(0, max_start);
+        let new_end = (new_start + win_ticks).min(self.total_ticks().0).max(new_start + bar_ticks);
+        let span = TickSpan {
+            start: ScoreTick(new_start),
+            end: ScoreTick(new_end),
+        };
+        let built = build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, span);
+        let key = (
+            built.roll.part_id.clone(),
+            built.roll.span.start.0,
+            built.roll.span.end.0,
+        );
+        self.sketch_baseline_notes = built.roll.notes.clone();
+        self.sketch = self
+            .sketch_drafts
+            .get(&key)
+            .cloned()
+            .unwrap_or(built.roll);
+        self.sketch_section_id = built.section_id;
+        self.sketch_empty_reason = built.empty_reason;
+        self.sketch_notice = None;
+        self.sketch_requested_span = None;
+        self.sketch_pinned_notice = None;
+        self.sync_live_bindings();
+    }
+
+    pub fn sketch_set_window_bars(&mut self, bars: u32) {
+        self.sketch_window_bars = bars.clamp(1, 8);
+        self.save_current_sketch_draft_if_dirty();
+        let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+        let start = self.sketch.span.start;
+        let end = ScoreTick((start.0 + bar_ticks * self.sketch_window_bars as i64).min(self.total_ticks().0));
+        let span = TickSpan {
+            start,
+            end: end.max(ScoreTick(start.0 + bar_ticks)),
+        };
+        let built = build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, span);
+        let key = (
+            built.roll.part_id.clone(),
+            built.roll.span.start.0,
+            built.roll.span.end.0,
+        );
+        self.sketch_baseline_notes = built.roll.notes.clone();
+        self.sketch = self
+            .sketch_drafts
+            .get(&key)
+            .cloned()
+            .unwrap_or(built.roll);
+        self.sketch_section_id = built.section_id;
+        self.sketch_empty_reason = built.empty_reason;
+        self.sketch_notice = None;
+        self.sketch_pinned_notice = None;
+        self.sync_live_bindings();
+    }
+
+    pub fn discard_sketch_draft(&mut self) {
+        let key = (
+            self.sketch.part_id.clone(),
+            self.sketch.span.start.0,
+            self.sketch.span.end.0,
+        );
+        self.sketch_drafts.remove(&key);
+        self.sketch.notes = self.sketch_baseline_notes.clone();
+        self.sketch_pinned_notice = None;
+        self.set_status("Sketch draft discarded");
+    }
+
+    pub fn open_sketch_on_selection(&mut self) {
+        self.stage = Stage::Timeline;
+        self.dock = Some(Dock::Sketch);
+        if !self.is_sketch_dirty() {
+            self.reload_sketch_for_target(false);
+        }
+        self.set_status("Sketch opened");
+        self.sync_live_bindings();
     }
 
     pub fn sync_keyboard_to_playhead(&mut self) {
@@ -1021,7 +1839,8 @@ impl DeskState {
             .and_then(|t| t.part_id.as_deref())
             .unwrap_or("lead");
         let tick = self.playhead_tick();
-        self.keyboard.sync_from_spine(&self.topology.spine, part_id, tick);
+        self.keyboard
+            .sync_from_spine(&self.topology.spine, part_id, tick);
         self.last_chord_sync = self.active_chord_label();
         self.last_section_sync = self
             .active_section()
@@ -1029,7 +1848,7 @@ impl DeskState {
             .unwrap_or_default();
     }
 
-    // ---- Live Mixer, Params & Staging ----
+    // ---- Live Mixer, Safe Relative Drag, & 1-Record-Per-Control Persistence ----
 
     pub fn push_live_mix(&self) {
         if let Some(eng) = &self.engine {
@@ -1049,7 +1868,7 @@ impl DeskState {
                 tr.mute = mute;
             }
             self.push_live_mix();
-            self.last_status = format!("{id} {}", if mute { "muted" } else { "unmuted" });
+            self.set_status(format!("{id} {}", if mute { "muted" } else { "unmuted" }));
         }
     }
 
@@ -1064,25 +1883,52 @@ impl DeskState {
                 tr.solo = solo;
             }
             self.push_live_mix();
-            self.last_status = format!("{id} {}", if solo { "soloed" } else { "unsoloed" });
+            self.set_status(format!("{id} {}", if solo { "soloed" } else { "unsoloed" }));
         }
     }
 
-    pub fn set_strip_gain_db(&mut self, strip_idx: usize, gain_db: f32) {
-        if let Some(st) = self.strips.get_mut(strip_idx) {
-            st.gain_db = gain_db.clamp(-60.0, 6.0);
-            self.push_live_mix();
+    pub fn set_strip_gain_db(&mut self, strip_idx: usize, gain_db: f32, stage_change: bool) {
+        let Some(st) = self.strips.get_mut(strip_idx) else {
+            return;
+        };
+        st.gain_db = gain_db.clamp(-60.0, 6.0);
+        let id = st.id.clone();
+        let from_v = st.default_gain_db;
+        let to_v = st.gain_db;
+        self.push_live_mix();
+        if stage_change {
+            self.stage_or_coalesce_param_override(
+                id,
+                ParamIdx(0),
+                "gain_db".into(),
+                from_v,
+                to_v,
+                format!("{to_v:+.1} dB"),
+            );
         }
     }
 
-    pub fn set_strip_pan(&mut self, strip_idx: usize, pan: f32) {
-        if let Some(st) = self.strips.get_mut(strip_idx) {
-            st.pan = pan.clamp(-1.0, 1.0);
-            self.push_live_mix();
+    pub fn set_strip_pan(&mut self, strip_idx: usize, pan: f32, stage_change: bool) {
+        let Some(st) = self.strips.get_mut(strip_idx) else {
+            return;
+        };
+        st.pan = pan.clamp(-1.0, 1.0);
+        let id = st.id.clone();
+        let from_v = st.default_pan;
+        let to_v = st.pan;
+        self.push_live_mix();
+        if stage_change {
+            self.stage_or_coalesce_param_override(
+                id,
+                ParamIdx(1),
+                "pan".into(),
+                from_v,
+                to_v,
+                format_pan_short(to_v),
+            );
         }
     }
 
-    /// Update a live `DeviceSpec.params` control and optionally coalesce/stage a `ParamOverrideOp`.
     pub fn set_strip_param_norm(
         &mut self,
         strip_idx: usize,
@@ -1129,8 +1975,8 @@ impl DeskState {
         }
     }
 
-    /// Coalesce or create a staged `ParamOverrideOp` (`LensKind::Iso`) and persist to
-    /// `.muzdesk/changes/<ulid>.toml` when a project directory is open.
+    /// Coalesce a parameter/fader/pan override into EXACTLY ONE record per `(node_path, param_id)`,
+    /// reusing its ULID on disk so rescans NEVER multiply `.muzdesk/changes/*.toml` files!
     pub fn stage_or_coalesce_param_override(
         &mut self,
         node_path: String,
@@ -1140,16 +1986,6 @@ impl DeskState {
         to_value: f32,
         formatted_to: String,
     ) {
-        let summary = format!("{node_path}.{param_id} -> {formatted_to}");
-        let op = ParamOverrideOp {
-            node_path: node_path.clone(),
-            param,
-            param_id: param_id.clone(),
-            from_value,
-            to_value,
-        };
-
-        // Coalesce existing in-memory card targeting the same (node_path, param_id)
         let existing_idx = self.changes.iter().position(|c| {
             c.record.mutations.len() == 1
                 && matches!(
@@ -1158,12 +1994,36 @@ impl DeskState {
                 )
         });
 
+        // If reset back to source value, remove staged record instead of leaving a no-op change
+        if (to_value - from_value).abs() < 1e-3 {
+            if let Some(idx) = existing_idx {
+                let old = self.changes.remove(idx);
+                self.remove_staged_change_file(&old.record.ulid);
+            }
+            self.set_status(format!("{node_path} {param_id} reset to source"));
+            return;
+        }
+
+        let summary = format!("{node_path} · {param_id} → {formatted_to}");
+        let op = ParamOverrideOp {
+            node_path: node_path.clone(),
+            param,
+            param_id: param_id.clone(),
+            from_value,
+            to_value,
+        };
+
         let digest = self
             .project_root
             .as_deref()
             .and_then(|r| compute_mz_tree_digest(r).ok())
             .unwrap_or_else(|| "sha256:embedded".into());
-        let ulid = generate_ulid();
+
+        // Reuse the existing ULID so overwriting on disk leaves 1 file, NEVER N files!
+        let ulid = existing_idx
+            .map(|idx| self.changes[idx].record.ulid.clone())
+            .unwrap_or_else(generate_ulid);
+
         let record = ChangeRecord {
             ulid: ulid.clone(),
             base_revision: self.revision,
@@ -1190,10 +2050,52 @@ impl DeskState {
         } else {
             self.changes.push(card);
         }
-        self.last_status = format!("Staged Iso override: {summary}");
+        self.set_status(format!("Staged edit: {summary}"));
     }
 
-    /// Stage the active `SketchRoll` as a `ScoreOverrideOp` (`LensKind::Proj`) into `.muzdesk/changes/`.
+    fn remove_staged_change_file(&self, ulid: &str) {
+        if let Some(root) = &self.project_root {
+            let p = root.join(".muzdesk/changes").join(format!("{ulid}.toml"));
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    pub fn unsaved_mix_change_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.lens_grade == LensKind::Iso)
+            .count()
+    }
+
+    pub fn discard_all_mix_changes(&mut self) {
+        let mut idx = self.changes.len();
+        while idx > 0 {
+            idx -= 1;
+            if self.changes[idx].lens_grade == LensKind::Iso {
+                self.revert_change_card(idx);
+            }
+        }
+        self.set_status("Discarded unsaved mix edits");
+    }
+
+    pub fn apply_all_mix_changes(&mut self) {
+        let mut applied = 0usize;
+        while let Some(idx) = self
+            .changes
+            .iter()
+            .position(|c| c.lens_grade == LensKind::Iso)
+        {
+            if self.apply_change_card(idx).is_ok() {
+                applied += 1;
+            } else {
+                break;
+            }
+        }
+        if applied > 0 {
+            self.set_status(format!("Applied {applied} mix edit(s) to source"));
+        }
+    }
+
     pub fn stage_sketch_override(&mut self) -> Result<String, String> {
         let digest = self
             .project_root
@@ -1202,16 +2104,16 @@ impl DeskState {
             .unwrap_or_else(|| "sha256:embedded".into());
         let ulid = generate_ulid();
         let summary = format!(
-            "{} / {} ({} notes)",
-            self.sketch.occurrence.0.join("."),
+            "{} · bars {} ({} notes)",
             self.sketch.part_id,
+            self.format_span_bars(self.sketch.span),
             self.sketch.notes.len()
         );
         let record = self
             .sketch
             .to_change_record(&ulid, self.revision, digest, summary.clone())
             .map_err(|e| {
-                self.last_status = format!("Cannot stage override: {e}");
+                self.set_error(format!("Cannot stage sketch: {e}"));
                 e.to_string()
             })?;
 
@@ -1219,7 +2121,7 @@ impl DeskState {
             && let Ok(store) = CollaborationStore::open(root)
             && let Err(e) = store.stage_change(&record)
         {
-            self.last_status = format!("Stage failed: {e}");
+            self.set_error(format!("Save edit failed: {e}"));
             return Err(e.to_string());
         }
 
@@ -1229,12 +2131,18 @@ impl DeskState {
             needs_generalize: false,
             record,
         });
-        self.last_status = format!("Staged Proj score override: {summary}");
+        let key = (
+            self.sketch.part_id.clone(),
+            self.sketch.span.start.0,
+            self.sketch.span.end.0,
+        );
+        self.sketch_drafts.remove(&key);
+        self.sketch_baseline_notes = self.sketch.notes.clone();
+        self.sketch_pinned_notice = None;
+        self.set_status(format!("Attached sketch edit: {summary}"));
         Ok(ulid)
     }
 
-    /// Apply a staged change card cleanly via CAS (`CollaborationStore::apply_staged_change`)
-    /// or in-memory workspace CST splice when running on an embedded piece.
     pub fn apply_change_card(&mut self, card_idx: usize) -> Result<u64, String> {
         let Some(card) = self.changes.get(card_idx).cloned() else {
             return Err("change card not found".into());
@@ -1255,43 +2163,49 @@ impl DeskState {
                         self.apply_workspace_hot(
                             ws,
                             false,
-                            format!("Applied {} (CAS rev {new_rev})", card.record.summary),
+                            false,
+                            format!("Applied {} (Revision {new_rev})", card.record.summary),
                         );
                     } else {
-                        self.last_status = format!("Applied {} (rev {new_rev})", card.record.summary);
+                        self.set_status(format!(
+                            "Applied {} (Revision {new_rev})",
+                            card.record.summary
+                        ));
                     }
                     return Ok(new_rev);
                 }
                 Err(e) => {
-                    self.last_status = format!("Apply (CAS) failed: {e}");
+                    self.set_error(format!("Apply to source failed: {e}"));
                     return Err(e.to_string());
                 }
             }
         }
 
-        // In-memory embedded fallback: apply directly to workspace sources and recompile!
+        // In-memory embedded fallback: compile the piece entry file, NOT `sources.iter().next()`!
         let mut ws_clone = self.workspace.clone();
         match apply_change_to_workspace(&mut ws_clone, &card.record) {
             Ok(_) => {
-                if let Some((path, src)) = ws_clone.sources.iter().next()
-                    && let Ok(recompiled) =
-                        muz_score::compile_source_str(&path.to_string_lossy(), src)
-                {
+                if let Ok(recompiled) = compile_mutated_workspace(
+                    &ws_clone,
+                    self.project_root.as_deref(),
+                    self.compile_target_path.as_deref(),
+                ) {
                     self.revision += 1;
                     self.changes.remove(card_idx);
                     self.apply_workspace_hot(
                         recompiled,
                         false,
-                        format!("Applied {} in-memory (rev {})", card.record.summary, self.revision),
+                        false,
+                        format!("Applied {} (Revision {})", card.record.summary, self.revision),
                     );
                     Ok(self.revision)
                 } else {
-                    self.last_status = "Recompile after apply failed".into();
+                    self.set_error("Recompile after apply failed");
                     Err("recompile after apply failed".into())
                 }
             }
             Err(e) => {
-                self.last_status = format!("Apply failed: {e:?}");
+                self.set_error(format!("Apply failed: {e:?}"));
                 Err(format!("{e:?}"))
             }
         }
@@ -1299,11 +2213,11 @@ impl DeskState {
 
     pub fn rebase_all_changes(&mut self) {
         let Some(root) = self.project_root.clone() else {
-            self.last_status = "No workspace directory for rebase".into();
+            self.set_status("No project folder open for updating edits");
             return;
         };
         let Ok(store) = CollaborationStore::open(&root) else {
-            self.last_status = "Failed to open .muzdesk store".into();
+            self.set_error("Could not open collaboration store");
             return;
         };
         let Ok(digest) = compute_mz_tree_digest(&root) else {
@@ -1312,14 +2226,14 @@ impl DeskState {
         match store.rebase_changes(&digest) {
             Ok((rebased, conflicts)) => {
                 self.reload_collaboration_from_disk(&root);
-                self.last_status = format!(
-                    "Rebased {} change(s), {} conflict(s)",
+                self.set_status(format!(
+                    "Updated {} edit(s), {} conflict(s)",
                     rebased.len(),
                     conflicts.len()
-                );
+                ));
             }
             Err(e) => {
-                self.last_status = format!("Rebase failed: {e}");
+                self.set_error(format!("Update failed: {e}"));
             }
         }
     }
@@ -1329,9 +2243,18 @@ impl DeskState {
             return;
         }
         let card = self.changes.remove(card_idx);
+        self.remove_staged_change_file(&card.record.ulid);
+        let mut mix_changed = false;
         for m in &card.record.mutations {
             if let ChangeMutation::Param(op) = m {
                 for strip in &mut self.strips {
+                    if strip.id == op.node_path && op.param_id == "gain_db" {
+                        strip.gain_db = op.from_value;
+                        mix_changed = true;
+                    } else if strip.id == op.node_path && op.param_id == "pan" {
+                        strip.pan = op.from_value;
+                        mix_changed = true;
+                    }
                     for p in &mut strip.params {
                         if p.node_path == op.node_path && p.param_id == op.param_id {
                             p.value = op.from_value;
@@ -1349,10 +2272,213 @@ impl DeskState {
                 }
             }
         }
-        self.last_status = format!("Reverted {}", card.record.summary);
+        if mix_changed {
+            self.push_live_mix();
+        }
+        self.set_status(format!("Discarded {}", card.record.summary));
     }
 
-    // ---- Collaboration Notes & Request Answers ----
+    // ---- Per-Track Freeze, Measure CPU, & Background Render & Play ----
+
+    pub fn strip_cpu_pct(&self, strip: &StripInfo) -> f32 {
+        let mut sum = 0.0_f32;
+        for nid in &strip.chain_nodes {
+            if let Some(&live) = self.node_cpu_pct.get(nid) {
+                sum += live;
+            } else if let Some(&meas) = self.measured_cpu_pct.get(nid) {
+                sum += meas;
+            }
+        }
+        sum
+    }
+
+    pub fn freeze_status_for(&self, track_id: &str) -> FreezeStatus {
+        self.freeze_states
+            .get(track_id)
+            .cloned()
+            .unwrap_or(FreezeStatus::Live)
+    }
+
+    pub fn cancel_active_bg_job(&mut self) {
+        if let Some(job) = self.active_bg_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn toggle_freeze_track(&mut self, strip_idx: usize) {
+        let Some(strip) = self.strips.get(strip_idx).cloned() else {
+            return;
+        };
+        if strip.is_bus {
+            return;
+        }
+        let cur = self.freeze_status_for(&strip.id);
+        match cur {
+            FreezeStatus::Frozen => {
+                if let Some(eng) = &self.engine {
+                    eng.send(EngineCmd::SetFrozenStem(strip.node_id, None));
+                }
+                self.freeze_states
+                    .insert(strip.id.clone(), FreezeStatus::Live);
+                self.set_status(format!("Unfroze {}", strip.id));
+            }
+            FreezeStatus::Freezing(_) | FreezeStatus::Queued => {
+                self.cancel_active_bg_job();
+                self.freeze_states
+                    .insert(strip.id.clone(), FreezeStatus::Live);
+                self.set_status(format!("Cancelled freeze for {}", strip.id));
+            }
+            FreezeStatus::Live | FreezeStatus::OutOfDate | FreezeStatus::Failed(_) => {
+                self.start_freeze_track(strip.id, strip.node_id);
+            }
+        }
+    }
+
+    pub fn start_freeze_track(&mut self, track_id: String, out_node: NodeId) {
+        let progress = Arc::new(AtomicU8::new(1));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.freeze_states
+            .insert(track_id.clone(), FreezeStatus::Freezing(1));
+        self.active_bg_job = Some(BgJobProgress {
+            label: format!("Freezing {track_id}"),
+            progress_pct: progress.clone(),
+            cancel: cancel.clone(),
+        });
+        let ws = self.workspace.clone();
+        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
+        let tx = self.bg_jobs.sender();
+        let waker = self.waker.0.clone();
+        let tid = track_id.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("mz-freeze-{tid}"))
+            .spawn(move || {
+                let res = render_track_stem_offline(&ws, &tid, sr, &cancel, &progress)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgCompletion::FreezeDone {
+                    track_id: tid,
+                    out_node,
+                    result: res,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        self.set_status(format!("Freezing {track_id} in background…"));
+    }
+
+    pub fn start_measure_cpu(&mut self) {
+        let ws = self.workspace.clone();
+        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
+        let tx = self.bg_jobs.sender();
+        let waker = self.waker.0.clone();
+        let progress = Arc::new(AtomicU8::new(20));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_bg_job = Some(BgJobProgress {
+            label: "Measuring CPU".into(),
+            progress_pct: progress,
+            cancel,
+        });
+        let _ = std::thread::Builder::new()
+            .name("mz-measure-cpu".into())
+            .spawn(move || {
+                let res = measure_piece_cpu_offline(&ws, sr).map_err(|e| e.to_string());
+                let _ = tx.send(BgCompletion::CpuMeasured { result: res });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        self.set_status("Measuring per-track CPU…");
+    }
+
+    pub fn start_render_and_play(&mut self) {
+        if self.render_play_active {
+            self.stop_render_and_play();
+            return;
+        }
+        let progress = Arc::new(AtomicU8::new(1));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rev = self.revision;
+        let piece = self.topology.piece_name.clone();
+        self.active_bg_job = Some(BgJobProgress {
+            label: format!("Rendering {piece}"),
+            progress_pct: progress.clone(),
+            cancel: cancel.clone(),
+        });
+        let ws = self.workspace.clone();
+        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
+        let tx = self.bg_jobs.sender();
+        let waker = self.waker.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("mz-render-play".into())
+            .spawn(move || {
+                let res = render_piece_bounce_offline(
+                    format!("Rendered copy (Revision {rev})"),
+                    &ws,
+                    sr,
+                    &cancel,
+                    &progress,
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(BgCompletion::RenderPlayDone {
+                    revision: rev,
+                    result: res,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        self.set_status("Rendering audio copy in background…");
+    }
+
+    pub fn stop_render_and_play(&mut self) {
+        self.render_play_active = false;
+        self.render_play_revision = None;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetRenderPlayback(None));
+        }
+        self.set_status("Returned to live playback");
+    }
+
+    // ---- Collaboration Notes & Honest Requests / A/B/X ----
+
+    pub fn sync_note_scope_from_context(&mut self) {
+        if self.note_scope_cleared {
+            return;
+        }
+        self.note_scope_bars = self
+            .selection
+            .bars
+            .or(self.loop_span)
+            .or_else(|| self.active_section().map(|s| s.span));
+        self.note_scope_track = Some(self.selected_track);
+    }
+
+    pub fn clear_note_scope(&mut self) {
+        self.note_scope_cleared = true;
+        self.note_scope_bars = None;
+        self.note_scope_track = None;
+    }
+
+    pub fn reset_note_scope_to_selection(&mut self) {
+        self.note_scope_cleared = false;
+        self.sync_note_scope_from_context();
+    }
+
+    pub fn note_scope_label(&self) -> Option<String> {
+        let bars = self
+            .note_scope_bars
+            .map(|sp| format!("Bars {}", self.format_span_bars(sp)));
+        let track = self
+            .note_scope_track
+            .and_then(|ti| self.topology.tracks.get(ti))
+            .map(|t| t.track_id.clone());
+        match (bars, track) {
+            (Some(b), Some(t)) => Some(format!("{b} · {t}")),
+            (Some(b), None) => Some(b),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        }
+    }
 
     pub fn save_note(&mut self) {
         let body = self.note_draft.text.trim().to_owned();
@@ -1360,17 +2486,27 @@ impl DeskState {
             return;
         }
         let ulid = generate_ulid();
-        let section = self.active_section().map(|s| s.id.clone());
+        // Anchor explicitly to the visible scope chip — NEVER the hidden Sketch window!
+        let span = self.note_scope_bars;
+        let section = span
+            .and_then(|sp| {
+                self.topology
+                    .spine
+                    .sections
+                    .iter()
+                    .find(|s| sp.start >= s.span.start && sp.start < s.span.end)
+                    .map(|s| s.id.clone())
+            })
+            .or_else(|| self.active_section().map(|s| s.id.clone()));
         let part_id = self
-            .topology
-            .tracks
-            .get(self.selected_track)
-            .and_then(|t| t.part_id.clone());
+            .note_scope_track
+            .and_then(|ti| self.topology.tracks.get(ti))
+            .and_then(|t| t.part_id.clone().or_else(|| Some(t.track_id.clone())));
         let record = NoteRecord {
             ulid: ulid.clone(),
             base_revision: self.revision,
             section,
-            span: Some(self.sketch.span),
+            span,
             part_id,
             body,
             attached_changes: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
@@ -1382,7 +2518,38 @@ impl DeskState {
         }
         self.notes.insert(0, record);
         self.note_draft = TextEdit::new("");
-        self.last_status = format!("Saved note {ulid}");
+        self.set_status("Saved note");
+    }
+
+    pub fn select_request_candidate(&mut self, req_idx: usize, candidate_id: &str) {
+        self.pending_request_choice = Some((req_idx, candidate_id.to_owned()));
+        self.confirm_unauditioned_req = None;
+    }
+
+    pub fn send_pending_request_answer(&mut self, req_idx: usize) {
+        let Some((idx, cand_id)) = self.pending_request_choice.clone() else {
+            self.set_status("Choose a candidate before sending your answer");
+            return;
+        };
+        if idx != req_idx {
+            return;
+        }
+        let Some(req) = self.requests.get(req_idx) else {
+            return;
+        };
+        // Guard unauditioned answer with a two-press confirmation when audio files exist
+        let has_audio = req.candidates.iter().any(|c| c.audio_path.is_some());
+        if has_audio
+            && !self.auditioned_requests.contains(&req.ulid)
+            && self.confirm_unauditioned_req != Some(req_idx)
+        {
+            self.confirm_unauditioned_req = Some(req_idx);
+            self.set_status("Not auditioned yet — press Send answer again to confirm");
+            return;
+        }
+        self.submit_request_answer(req_idx, &cand_id);
+        self.pending_request_choice = None;
+        self.confirm_unauditioned_req = None;
     }
 
     pub fn submit_request_answer(&mut self, req_idx: usize, candidate_id: &str) {
@@ -1399,7 +2566,7 @@ impl DeskState {
         };
         let ulid = generate_ulid();
         let answer = AnswerRecord {
-            ulid: ulid.clone(),
+            ulid,
             request_ulid: req.ulid,
             chosen_candidate_id: Some(candidate_id.to_owned()),
             comment,
@@ -1411,72 +2578,173 @@ impl DeskState {
         }
         self.answers.push(answer);
         self.answer_comment = TextEdit::new("");
-        self.last_status = format!("Answered request -> {candidate_id}");
+        self.set_status(format!("Sent answer: {candidate_id}"));
     }
 
-    // ---- A/B/X Live & File Bounce Comparison ----
-
-    pub fn load_abx_for_request(&mut self, req_idx: usize) {
-        let Some(req) = self.requests.get(req_idx).cloned() else {
-            return;
+    /// Check whether a request's candidate audio files are present on disk (honest, never substitutes!).
+    pub fn request_audio_status(&self, req_idx: usize) -> Result<Vec<(String, PathBuf)>, String> {
+        let Some(req) = self.requests.get(req_idx) else {
+            return Err("No listening request selected".into());
         };
-        let mut clips = Vec::new();
-        let base_dir = self.project_root.clone().unwrap_or_else(|| PathBuf::from("."));
+        if req.candidates.len() < 2 {
+            return Err("Request needs at least two candidates to compare".into());
+        }
+        let base_dir = self
+            .project_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut resolved = Vec::new();
         for cand in &req.candidates {
-            if let Some(rel) = &cand.audio_path {
-                let p = base_dir.join(rel);
-                if p.is_file()
-                    && let Ok(clip) = BounceClip::load_file(&cand.label, &p)
-                {
-                    clips.push(clip);
-                }
+            let Some(rel) = cand.audio_path.as_deref() else {
+                return Err(format!("Candidate {} has no audio file attached", cand.id));
+            };
+            let full = base_dir.join(rel);
+            if !full.is_file() {
+                return Err(format!("Audio file missing for candidate {}", cand.id));
+            }
+            resolved.push((cand.label.clone(), full));
+        }
+        Ok(resolved)
+    }
+
+    /// Load candidate bounces for request `req_idx` asynchronously.
+    /// NEVER substitutes live-vs-staged when a candidate audio file is missing!
+    pub fn load_abx_for_request(&mut self, req_idx: usize) {
+        match self.request_audio_status(req_idx) {
+            Err(reason) => {
+                self.abx.disabled_reason = Some(reason.clone());
+                self.abx.clips_loaded = false;
+                self.abx.compare_active = false;
+                self.set_error(reason);
+            }
+            Ok(files) => {
+                let req_ulid = self.requests[req_idx].ulid.clone();
+                self.abx.disabled_reason = None;
+                self.abx.rendering = true;
+                self.abx.active_request_ulid = Some(req_ulid.clone());
+                let tx = self.bg_jobs.sender();
+                let waker = self.waker.0.clone();
+                let offset_secs = self
+                    .note_scope_bars
+                    .map(|sp| self.topology.spine.ticks_to_seconds(sp.start).0)
+                    .unwrap_or(0.0);
+                let _ = std::thread::Builder::new()
+                    .name("mz-abx-load".into())
+                    .spawn(move || {
+                        let mut loaded = Vec::new();
+                        for (lbl, path) in files {
+                            match BounceClip::load_file(&lbl, &path) {
+                                Ok(c) => loaded.push(c),
+                                Err(e) => {
+                                    let _ = tx.send(BgCompletion::AbxReady {
+                                        request_ulid: Some(req_ulid),
+                                        offset_secs,
+                                        result: Err(format!("Failed to load {lbl}: {e}")),
+                                    });
+                                    if let Some(w) = waker {
+                                        w();
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = tx.send(BgCompletion::AbxReady {
+                            request_ulid: Some(req_ulid),
+                            offset_secs,
+                            result: Ok(loaded),
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
+                self.set_status("Loading A/B/X candidate audio…");
             }
         }
-        if clips.len() >= 2 {
-            self.install_abx_clips(clips, self.topology.spine.ticks_to_seconds(self.sketch.span.start).0);
-        } else {
-            self.prepare_live_vs_staged_abx();
-        }
     }
 
-    /// Render an in-process A/B pair comparing the current workspace against staged changes
-    /// (or a subtle +2dB crunch variation when no changes are staged) on the active section.
+    /// Render an explicit Live-vs-Pending-Edits A/B comparison in the background,
+    /// compiling the FULL piece (NEVER `sources[0]`, NEVER substituting A as B on failure!).
     pub fn prepare_live_vs_staged_abx(&mut self) {
-        let span = self.sketch.span;
-        let Ok(clip_a) = render_workspace_span_clip("Live A", &self.workspace, span, DEFAULT_SAMPLE_RATE) else {
+        if self.changes.is_empty() {
+            let reason = "No pending edits to compare against current source".to_owned();
+            self.abx.disabled_reason = Some(reason.clone());
+            self.set_status(reason);
             return;
-        };
-        let mut ws_b = self.workspace.clone();
-        for card in &self.changes {
-            let _ = apply_change_to_workspace(&mut ws_b, &card.record);
         }
-        let clip_b = if let Some((p, src)) = ws_b.sources.iter().next()
-            && let Ok(recompiled) = muz_score::compile_source_str(&p.to_string_lossy(), src)
-            && let Ok(cb) = render_workspace_span_clip("Staged B", &recompiled, span, DEFAULT_SAMPLE_RATE)
-        {
-            cb
-        } else {
-            clip_a.clone()
-        };
-        let offset = self.topology.spine.ticks_to_seconds(span.start).0;
-        self.install_abx_clips(vec![clip_a, clip_b], offset);
+        let span = self
+            .selection
+            .bars
+            .or(self.loop_span)
+            .or_else(|| self.active_section().map(|s| s.span))
+            .unwrap_or(self.sketch.span);
+        let offset_secs = self.topology.spine.ticks_to_seconds(span.start).0;
+        let ws_a = self.workspace.clone();
+        let changes: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
+        let project_root = self.project_root.clone();
+        let compile_target = self.compile_target_path.clone();
+        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
+        let tx = self.bg_jobs.sender();
+        let waker = self.waker.0.clone();
+
+        self.abx.rendering = true;
+        self.abx.disabled_reason = None;
+        let progress = Arc::new(AtomicU8::new(15));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_bg_job = Some(BgJobProgress {
+            label: "Rendering A/B comparison".into(),
+            progress_pct: progress,
+            cancel,
+        });
+
+        let _ = std::thread::Builder::new()
+            .name("mz-abx-render".into())
+            .spawn(move || {
+                let res = (|| -> Result<Vec<BounceClip>, String> {
+                    let clip_a = render_workspace_span_clip("Current source", &ws_a, span, sr)
+                        .map_err(|e| format!("Failed rendering A: {e}"))?;
+                    let mut ws_b = ws_a.clone();
+                    for rec in &changes {
+                        apply_change_to_workspace(&mut ws_b, rec)
+                            .map_err(|e| format!("Failed applying edit for B: {e:?}"))?;
+                    }
+                    let recompiled = compile_mutated_workspace(
+                        &ws_b,
+                        project_root.as_deref(),
+                        compile_target.as_deref(),
+                    )
+                    .map_err(|e| format!("Failed compiling staged B: {e}"))?;
+                    let clip_b = render_workspace_span_clip("Pending edits", &recompiled, span, sr)
+                        .map_err(|e| format!("Failed rendering B: {e}"))?;
+                    Ok(vec![clip_a, clip_b])
+                })();
+                let _ = tx.send(BgCompletion::AbxReady {
+                    request_ulid: None,
+                    offset_secs,
+                    result: res,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        self.set_status("Rendering A/B comparison in background…");
     }
 
     pub fn install_abx_clips(&mut self, clips: Vec<BounceClip>, offset_secs: f64) {
+        self.abx.rendering = false;
+        self.abx.disabled_reason = None;
         if let Some(a) = clips.first() {
             self.abx.label_a = a.label.clone();
-            if let Some(lufs) = a.integrated_lufs {
-                self.abx.lufs_a = lufs as f32;
-            }
+            self.abx.lufs_a = a.integrated_lufs.map(|v| v as f32);
         }
         if let Some(b) = clips.get(1) {
             self.abx.label_b = b.label.clone();
-            if let Some(lufs) = b.integrated_lufs {
-                self.abx.lufs_b = lufs as f32;
-            }
+            self.abx.lufs_b = b.integrated_lufs.map(|v| v as f32);
         }
         self.abx.clips_loaded = clips.len() >= 2;
         self.abx.compare_active = self.abx.clips_loaded;
+        if let Some(ulid) = self.abx.active_request_ulid.clone() {
+            self.auditioned_requests.insert(ulid);
+        }
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::LoadAbxClips {
                 clips,
@@ -1485,24 +2753,33 @@ impl DeskState {
             });
             eng.send(EngineCmd::SwitchAbx(self.abx.active));
         }
-        self.last_status = format!(
-            "A/B/X loaded ({:.1} / {:.1} LUFS)",
-            self.abx.lufs_a, self.abx.lufs_b
-        );
+        if let (Some(la), Some(lb)) = (self.abx.lufs_a, self.abx.lufs_b) {
+            self.set_status(format!("A/B/X ready · level matched ({la:.1} / {lb:.1} LUFS)"));
+        } else {
+            self.set_status("A/B/X ready");
+        }
     }
 
     pub fn switch_abx(&mut self, side: AbxSide) {
         self.abx.active = side;
+        if let Some(ulid) = self.abx.active_request_ulid.clone() {
+            self.auditioned_requests.insert(ulid);
+        }
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::SwitchAbx(side));
         }
-        self.last_status = format!("Auditioning {} ({:.1} LUFS)", side.label(), self.abx.active_lufs());
+        let lufs = self
+            .abx
+            .active_lufs()
+            .map(|v| format!(" ({v:.1} LUFS)"))
+            .unwrap_or_default();
+        self.set_status(format!("Listening to {}{lufs}", side.label()));
     }
 
     pub fn toggle_abx_compare(&mut self) {
         if !self.abx.clips_loaded {
             if !self.requests.is_empty() {
-                self.load_abx_for_request(0);
+                self.load_abx_for_request(self.expanded_request_idx.min(self.requests.len() - 1));
             } else {
                 self.prepare_live_vs_staged_abx();
             }
@@ -1512,11 +2789,19 @@ impl DeskState {
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::SetAbxCompareActive(self.abx.compare_active));
         }
-        self.last_status = if self.abx.compare_active {
-            "A/B/X bounce comparison ON".into()
+        self.set_status(if self.abx.compare_active {
+            format!("Listening to {}, a render", self.abx.active.label())
         } else {
-            "Live synth playback ON".into()
-        };
+            "Returned to live playback".into()
+        });
+    }
+
+    pub fn stop_abx_compare(&mut self) {
+        self.abx.compare_active = false;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetAbxCompareActive(false));
+        }
+        self.set_status("Returned to live playback");
     }
 
     pub fn toggle_abx_reveal(&mut self) {
@@ -1544,7 +2829,7 @@ impl DeskState {
             self.noodle
                 .handle_kb_event(self.engine.as_ref(), nid, ev, tick);
         }
-        self.last_status = format!("KB -> {:?} (track {})", ev, self.selected_track_name());
+        self.set_status(format!("Playing {}", self.selected_track_name()));
     }
 
     pub fn audition_sketch_pitch(&mut self, midi: f64, velocity: f32) {
@@ -1564,9 +2849,9 @@ impl DeskState {
     pub fn capture_noodle_into_sketch(&mut self) {
         let added = self.noodle.capture_into_sketch(&mut self.sketch);
         if added > 0 {
-            self.last_status = format!("Captured {added} noodled note(s) into sketch");
+            self.set_status(format!("Sent {added} note(s) to Sketch"));
         } else {
-            self.last_status = "No captured notes yet — play muz-kb first".into();
+            self.set_status("Play notes on Keys first to send to Sketch");
         }
     }
 
@@ -1579,8 +2864,18 @@ impl DeskState {
 
     pub fn switch_sketch_space(&mut self, space: SketchCoordinateSpace) {
         if self.sketch.switch_space(space).is_ok() {
-            self.last_status = format!("Sketch coordinate space -> {space:?}");
+            self.set_status(format!("Sketch notation: {space:?}"));
         }
+    }
+
+    pub fn set_sketch_highlight(&mut self, hl: SketchHighlight) {
+        self.sketch_highlight = hl;
+        let lbl = match hl {
+            SketchHighlight::Off => "Off",
+            SketchHighlight::Scale => "Scale",
+            SketchHighlight::Chord => "Chord",
+        };
+        self.set_status(format!("Sketch highlight: {lbl}"));
     }
 
     pub fn cycle_sketch_grid(&mut self) {
@@ -1589,7 +2884,7 @@ impl DeskState {
             .position(|&g| g == self.sketch.grid)
             .unwrap_or(4);
         self.sketch.grid = GridDivision::ALL[(cur + 1) % GridDivision::ALL.len()];
-        self.last_status = format!("Snap grid -> {}", self.sketch.grid.label());
+        self.set_status(format!("Snap grid: {}", self.sketch.grid.label()));
     }
 
     pub fn toggle_boundary_policy(&mut self) {
@@ -1597,7 +2892,388 @@ impl DeskState {
             BoundaryPolicy::ForbidCrossingSustains => BoundaryPolicy::ClipIncomingSustainsAtStart,
             BoundaryPolicy::ClipIncomingSustainsAtStart => BoundaryPolicy::ForbidCrossingSustains,
         };
-        self.last_status = format!("Boundary policy -> {:?}", self.sketch.boundary_policy);
+        let msg = match self.sketch.boundary_policy {
+            BoundaryPolicy::ClipIncomingSustainsAtStart => "Held notes entering window will be trimmed",
+            BoundaryPolicy::ForbidCrossingSustains => "Held notes entering window are protected",
+        };
+        self.set_status(msg);
+    }
+
+    // ---- Piece-First Source Tree ----
+
+    pub fn source_tree_groups(&self) -> Vec<SourceTreeGroup> {
+        let entry_path = pick_default_source_path(
+            &self.workspace,
+            self.project_root.as_deref(),
+            self.compile_target_path.as_deref(),
+        );
+        let mut piece_files = Vec::new();
+        let mut project_modules = Vec::new();
+        let mut std_files = Vec::new();
+        let mut pack_files = Vec::new();
+
+        for path in self.workspace.sources.keys() {
+            let norm = path.to_string_lossy().replace('\\', "/");
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.mz")
+                .to_owned();
+            let is_entry = entry_path.as_ref() == Some(path);
+
+            let is_std = norm.contains("/std/") || norm.starts_with("std/");
+            let is_pack = norm.contains("/packs/") || norm.starts_with("packs/");
+
+            if is_std {
+                let rel = norm
+                    .find("std/")
+                    .map(|i| norm[i..].to_owned())
+                    .unwrap_or_else(|| file_name.clone());
+                std_files.push(SourceTreeFile {
+                    path: path.clone(),
+                    display_name: file_name,
+                    rel_path: rel,
+                    is_entry: false,
+                });
+            } else if is_pack {
+                let rel = norm
+                    .find("packs/")
+                    .map(|i| norm[i..].to_owned())
+                    .unwrap_or_else(|| file_name.clone());
+                pack_files.push(SourceTreeFile {
+                    path: path.clone(),
+                    display_name: file_name,
+                    rel_path: rel,
+                    is_entry: false,
+                });
+            } else if let Some(root) = &self.project_root
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                let depth = rel.components().count();
+                let item = SourceTreeFile {
+                    path: path.clone(),
+                    display_name: if depth > 1 { rel_s.clone() } else { file_name },
+                    rel_path: rel_s,
+                    is_entry,
+                };
+                if is_entry || depth <= 2 {
+                    piece_files.push(item);
+                } else {
+                    project_modules.push(item);
+                }
+            } else {
+                let item = SourceTreeFile {
+                    path: path.clone(),
+                    display_name: file_name.clone(),
+                    rel_path: file_name,
+                    is_entry,
+                };
+                if is_entry || self.project_root.is_none() {
+                    piece_files.push(item);
+                } else {
+                    project_modules.push(item);
+                }
+            }
+        }
+
+        // Sort piece files with entry file FIRST, then alphabetical
+        piece_files.sort_by(|a, b| {
+            b.is_entry
+                .cmp(&a.is_entry)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        project_modules.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        std_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        pack_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let mut groups = Vec::new();
+        groups.push(SourceTreeGroup {
+            id: "piece",
+            title: "This piece",
+            files: piece_files,
+        });
+        if !project_modules.is_empty() {
+            groups.push(SourceTreeGroup {
+                id: "modules",
+                title: "Project modules",
+                files: project_modules,
+            });
+        }
+        if !std_files.is_empty() {
+            groups.push(SourceTreeGroup {
+                id: "std",
+                title: "Standard library",
+                files: std_files,
+            });
+        }
+        if !pack_files.is_empty() {
+            groups.push(SourceTreeGroup {
+                id: "packs",
+                title: "Sample packs",
+                files: pack_files,
+            });
+        }
+        groups
+    }
+
+    pub fn active_source_entry(&self) -> Option<(&PathBuf, &String)> {
+        if let Some(p) = &self.source_file_path
+            && let Some(src) = self.workspace.sources.get(p)
+        {
+            return Some((p, src));
+        }
+        let fallback = pick_default_source_path(
+            &self.workspace,
+            self.project_root.as_deref(),
+            self.compile_target_path.as_deref(),
+        )?;
+        self.workspace.sources.get_key_value(&fallback)
+    }
+
+    pub fn active_source_rel_path(&self) -> String {
+        let Some((path, _)) = self.active_source_entry() else {
+            return "piece.mz".into();
+        };
+        if let Some(root) = &self.project_root
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("piece.mz")
+            .to_owned()
+    }
+
+    pub fn select_source_file(&mut self, path: PathBuf) {
+        self.source_file_path = Some(path);
+        self.source_focus_line = None;
+    }
+
+    pub fn toggle_source_group(&mut self, group_id: &str) {
+        if self.collapsed_source_groups.contains(group_id) {
+            self.collapsed_source_groups.remove(group_id);
+        } else {
+            self.collapsed_source_groups.insert(group_id.to_owned());
+        }
+    }
+
+    /// Jump straight to `track <id>` or `bus <id>` declaration in Source stage (`G`).
+    pub fn jump_to_source_for_id(&mut self, needle_id: &str) {
+        let track_pat = format!("track {needle_id}");
+        let bus_pat = format!("bus {needle_id}");
+        for (path, src) in &self.workspace.sources {
+            for (li, line) in src.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with(&track_pat) || t.starts_with(&bus_pat) {
+                    self.source_file_path = Some(path.clone());
+                    self.source_focus_line = Some(li);
+                    self.stage = Stage::Source;
+                    self.source_tab = SourceTab::Source;
+                    self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
+                    self.sync_live_bindings();
+                    return;
+                }
+            }
+        }
+        self.stage = Stage::Source;
+        self.source_tab = SourceTab::Source;
+        self.sync_live_bindings();
+    }
+
+    // ---- Shell Transitions & Esc Ladder ----
+
+    pub fn is_listen_mode(&self) -> bool {
+        self.stage == Stage::Timeline
+            && self.dock.is_none()
+            && self.rail.is_none()
+            && !self.keys_open
+    }
+
+    /// Return to pure Listen mode (`1`).
+    pub fn enter_listen_mode(&mut self) {
+        self.stage = Stage::Timeline;
+        self.dock = None;
+        self.rail = None;
+        self.dock_maximized = false;
+        self.keys_open = false;
+        self.selected_flow_node = None;
+        self.sketch_track_picker_open = false;
+        self.show_shortcuts_popup = false;
+        if self.qwerty_armed {
+            self.qwerty_armed = false;
+            self.panic_audition();
+        }
+        self.set_status("Listen view");
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_dock(&mut self, target: Dock) {
+        if self.stage == Stage::Source {
+            self.stage = Stage::Timeline;
+        }
+        if self.dock == Some(target) {
+            self.dock = None;
+            self.dock_maximized = false;
+            if self.rail == Some(Rail::Inspector) {
+                self.rail = None;
+                self.selected_flow_node = None;
+            }
+            self.set_status("Closed dock");
+        } else {
+            self.dock = Some(target);
+            self.dock_maximized = target == Dock::Flow;
+            if target == Dock::Sketch && !self.is_sketch_dirty() {
+                self.reload_sketch_for_target(false);
+            }
+            let name = match target {
+                Dock::Mix => "Mix",
+                Dock::Flow => "Signal flow",
+                Dock::Sketch => "Sketch",
+            };
+            self.set_status(format!("{name} opened"));
+        }
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_mix(&mut self) {
+        self.toggle_dock(Dock::Mix);
+    }
+
+    pub fn toggle_flow(&mut self) {
+        self.toggle_dock(Dock::Flow);
+    }
+
+    pub fn toggle_sketch(&mut self) {
+        self.toggle_dock(Dock::Sketch);
+    }
+
+    pub fn toggle_keys(&mut self) {
+        self.keys_open = !self.keys_open;
+        self.qwerty_armed = self.keys_open;
+        if !self.keys_open {
+            self.panic_audition();
+        }
+        self.set_status(if self.keys_open {
+            "Keys opened · computer keyboard plays notes"
+        } else {
+            "Keys closed"
+        });
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_source(&mut self) {
+        if self.stage == Stage::Source {
+            self.stage = Stage::Timeline;
+            self.set_status("Arrangement view");
+        } else {
+            self.stage = Stage::Source;
+            self.source_tab = SourceTab::Source;
+            self.set_status(format!("Source · {}", self.active_source_rel_path()));
+        }
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_review(&mut self) {
+        if self.rail == Some(Rail::Review) {
+            self.rail = None;
+            self.set_status("Review closed");
+        } else {
+            self.rail = Some(Rail::Review);
+            self.set_status("Review opened");
+        }
+        self.sync_live_bindings();
+    }
+
+    pub fn open_inspector_for_node(&mut self, nid: NodeId) {
+        self.selected_flow_node = Some(nid);
+        self.rail = Some(Rail::Inspector);
+        if let Some(ti) = self
+            .strips
+            .iter()
+            .position(|st| !st.is_bus && st.node_id == nid)
+        {
+            self.select_track(ti);
+        }
+        self.sync_live_bindings();
+    }
+
+    pub fn close_rail(&mut self) {
+        if self.rail == Some(Rail::Inspector) {
+            self.selected_flow_node = None;
+        }
+        self.rail = None;
+        self.sync_live_bindings();
+    }
+
+    pub fn toggle_library_drawer(&mut self) {
+        self.library.drawer_open = !self.library.drawer_open;
+        self.sync_live_bindings();
+    }
+
+    pub fn refresh_library(&mut self) {
+        let was_open = self.library.drawer_open;
+        self.library = LibraryState::scan_for_launch(
+            self.primary_library_root.as_deref(),
+            self.project_root.as_deref(),
+        );
+        self.library.drawer_open = was_open;
+        self.set_status(format!("Library refreshed ({} pieces)", self.library.entries.len()));
+    }
+
+    /// Esc ladder — one clean step per press:
+    /// 1. close popup/popover -> 2. disarm Keys & stop notes -> 3. clear selection ->
+    /// 4. close rail -> 5. close dock / exit Source stage.
+    pub fn handle_escape_step(&mut self) -> bool {
+        if self.library.picker.is_some() {
+            self.library.close_picker();
+            return true;
+        }
+        if self.show_shortcuts_popup {
+            self.show_shortcuts_popup = false;
+            return true;
+        }
+        if self.sketch_track_picker_open {
+            self.sketch_track_picker_open = false;
+            return true;
+        }
+        if self.qwerty_armed {
+            self.qwerty_armed = false;
+            self.panic_audition();
+            self.set_status("Computer keyboard disarmed · all notes off");
+            return true;
+        }
+        if self.selection.bars.is_some() {
+            self.clear_selection();
+            self.set_status("Selection cleared");
+            return true;
+        }
+        if self.rail.is_some() {
+            self.close_rail();
+            self.set_status("Closed side panel");
+            return true;
+        }
+        if self.dock.is_some() {
+            self.dock = None;
+            self.dock_maximized = false;
+            self.sync_live_bindings();
+            self.set_status("Closed dock");
+            return true;
+        }
+        if self.stage == Stage::Source {
+            self.stage = Stage::Timeline;
+            self.sync_live_bindings();
+            self.set_status("Returned to arrangement");
+            return true;
+        }
+        if self.library.drawer_open {
+            self.library.drawer_open = false;
+            self.sync_live_bindings();
+            return true;
+        }
+        self.panic_audition();
+        false
     }
 
     // ---- Queries & Derived Readouts ----
@@ -1635,8 +3311,39 @@ impl DeskState {
             .sum()
     }
 
+    pub fn total_duration_label(&self) -> String {
+        let secs = self.topology.spine.ticks_to_seconds(self.total_ticks()).0.max(0.0);
+        let mins = (secs / 60.0).floor() as u32;
+        let rem = (secs % 60.0).round() as u32;
+        format!("{mins}:{rem:02}")
+    }
+
     pub fn playhead_seconds(&self) -> Seconds {
         self.topology.spine.ticks_to_seconds(self.playhead_tick())
+    }
+
+    pub fn tick_to_bar_number(&self, tick: ScoreTick) -> u32 {
+        let mut bar_num: u32 = 1;
+        for sec in &self.topology.spine.sections {
+            let b_ticks = sec.meter.bar_ticks().0.max(1);
+            if tick < sec.span.end {
+                let rel = (tick.0 - sec.span.start.0).max(0);
+                return bar_num + (rel / b_ticks) as u32;
+            }
+            bar_num += ((sec.span.end.0 - sec.span.start.0) / b_ticks).max(1) as u32;
+        }
+        bar_num
+    }
+
+    pub fn format_span_bars(&self, span: TickSpan) -> String {
+        let b0 = self.tick_to_bar_number(span.start);
+        let end_tick = ScoreTick((span.end.0 - 1).max(span.start.0));
+        let b1 = self.tick_to_bar_number(end_tick).max(b0);
+        if b0 == b1 {
+            format!("{b0}")
+        } else {
+            format!("{b0}–{b1}")
+        }
     }
 
     pub fn playhead_bar_beat(&self) -> String {
@@ -1669,6 +3376,18 @@ impl DeskState {
             .or_else(|| self.topology.spine.sections.first())
     }
 
+    pub fn humanized_section_name(&self, raw_id: &str) -> String {
+        let base = raw_id.rsplit_once('#').map(|(b, _)| b).unwrap_or(raw_id);
+        let count = self
+            .topology
+            .spine
+            .sections
+            .iter()
+            .filter(|s| s.id.rsplit_once('#').map(|(b, _)| b).unwrap_or(&s.id) == base)
+            .count();
+        theme::humanize_section_id(raw_id, count)
+    }
+
     pub fn active_meter(&self) -> Meter {
         self.active_section()
             .map(|s| s.meter)
@@ -1677,20 +3396,20 @@ impl DeskState {
 
     pub fn active_tempo_label(&self) -> String {
         match self.active_section().map(|s| &s.tempo) {
-            Some(TempoCurve::ConstantBpm(bpm)) => format!("{bpm:.1} BPM"),
+            Some(TempoCurve::ConstantBpm(bpm)) => format!("{bpm:.0} BPM"),
             Some(TempoCurve::LinearRamp { start_bpm, end_bpm }) => {
-                format!("{start_bpm:.0}->{end_bpm:.0} BPM")
+                format!("{start_bpm:.0}→{end_bpm:.0} BPM")
             }
             Some(TempoCurve::PiecewisePoints(pts)) => {
                 let first = pts.first().map(|p| p.1).unwrap_or(120.0);
                 let last = pts.last().map(|p| p.1).unwrap_or(first);
                 if (first - last).abs() < 0.05 {
-                    format!("{first:.1} BPM")
+                    format!("{first:.0} BPM")
                 } else {
-                    format!("{first:.0}~{last:.0} BPM")
+                    format!("{first:.0}–{last:.0} BPM")
                 }
             }
-            None => "120.0 BPM".into(),
+            None => "120 BPM".into(),
         }
     }
 
@@ -1705,98 +3424,24 @@ impl DeskState {
             .spine
             .chord_at(part, self.playhead_tick())
             .map(|c| c.symbol.clone())
-            .unwrap_or_else(|| "-".into())
+            .unwrap_or_else(|| "—".into())
     }
 
-    /// Return to pure Listen-first view (collapse all studio drawers and disarm QWERTY).
-    pub fn enter_listen_mode(&mut self) {
-        self.panels.close_all();
-        self.selected_flow_node = None;
-        if self.qwerty_armed {
-            self.qwerty_armed = false;
-            self.panic_audition();
-        }
-        self.last_status = "Listen mode".into();
-        self.sync_live_bindings();
-    }
-
-    pub fn toggle_mix(&mut self) {
-        self.panels.mix = !self.panels.mix;
-        if !self.panels.mix {
-            self.selected_flow_node = None;
-        }
-        self.last_status = if self.panels.mix {
-            "Mix & Signal Flow opened".into()
-        } else {
-            "Mix closed".into()
-        };
-        self.sync_live_bindings();
-    }
-
-    pub fn toggle_sketch(&mut self) {
-        self.panels.sketch = !self.panels.sketch;
-        self.last_status = if self.panels.sketch {
-            "Sketch Roll opened".into()
-        } else {
-            "Sketch Roll closed".into()
-        };
-        self.sync_live_bindings();
-    }
-
-    pub fn toggle_keys(&mut self) {
-        self.panels.keys = !self.panels.keys;
-        self.qwerty_armed = self.panels.keys;
-        if !self.panels.keys {
-            self.panic_audition();
-        }
-        self.last_status = if self.panels.keys {
-            "Keys dock opened (QWERTY armed)".into()
-        } else {
-            "Keys dock closed".into()
-        };
-        self.sync_live_bindings();
-    }
-
-    pub fn toggle_source(&mut self) {
-        if self.panels.source {
-            self.panels.source = false;
-            self.last_status = "Source viewer closed".into();
-        } else {
-            self.panels.source = true;
-            self.panels.review = false;
-            self.last_status = "Source & CST viewer opened".into();
-        }
-        self.sync_live_bindings();
-    }
-
-    pub fn toggle_review(&mut self) {
-        if self.panels.review {
-            self.panels.review = false;
-            self.last_status = "Notes & Review closed".into();
-        } else {
-            self.panels.review = true;
-            self.panels.source = false;
-            if self.rail_tab == RailTab::Source {
-                self.rail_tab = RailTab::Overview;
+    /// Return the next distinct chord symbol after the playhead (for "Now · Next" readout).
+    pub fn next_chord_label(&self) -> Option<String> {
+        let cur_tick = self.playhead_tick();
+        let cur_sym = self.active_chord_label();
+        for sec in &self.topology.spine.sections {
+            if sec.span.end <= cur_tick {
+                continue;
             }
-            self.last_status = "Notes & Review opened".into();
+            for (tick, ch) in &sec.harmony {
+                if *tick > cur_tick && ch.symbol != cur_sym {
+                    return Some(ch.symbol.clone());
+                }
+            }
         }
-        self.sync_live_bindings();
-    }
-
-    pub fn toggle_library_drawer(&mut self) {
-        self.library.drawer_open = !self.library.drawer_open;
-        self.sync_live_bindings();
-    }
-
-    pub fn refresh_library(&mut self) {
-        let was_open = self.library.drawer_open;
-        self.library = LibraryState::scan_for_launch(
-            self.primary_library_root.as_deref(),
-            self.project_root.as_deref(),
-        );
-        self.library.drawer_open = was_open;
-        self.last_status = format!("Library refreshed ({} pieces)", self.library.entries.len());
+        None
     }
 
     pub fn open_requests_count(&self) -> usize {
@@ -1806,32 +3451,44 @@ impl DeskState {
             .count()
     }
 
+    pub fn answer_for_request(&self, req_ulid: &str) -> Option<&AnswerRecord> {
+        self.answers.iter().find(|a| a.request_ulid == req_ulid)
+    }
+
+    /// Orange badge on `Review` counts UNANSWERED requests ONLY!
     pub fn review_badge_count(&self) -> usize {
-        self.open_requests_count() + self.changes.len() + self.notes.len()
+        self.open_requests_count()
     }
 
     pub fn has_pending_review_action(&self) -> bool {
-        self.open_requests_count() > 0 || !self.changes.is_empty()
+        self.open_requests_count() > 0
     }
 
     pub fn layout(&self) -> DeskLayout {
-        DeskLayout::compute(self.viewport, self.library.drawer_open, self.panels)
-    }
-
-    /// Compute arrangement timeline & sketch grid widths matching `view.rs` layout math
-    /// so `Live` playhead offsets stay pixel-accurate during 60fps updates.
-    pub fn layout_metrics(&self) -> (f32, f32, f32, f32) {
-        let l = self.layout();
-        (l.timeline_w, l.sketch_grid_w, l.lane_meter_w, l.fader_h)
+        DeskLayout::compute(
+            self.viewport,
+            self.library.drawer_open,
+            self.stage,
+            self.dock,
+            self.rail,
+            self.keys_open,
+            self.dock_ratio,
+            self.dock_maximized,
+        )
     }
 
     pub fn sync_live_bindings(&self) {
         let l = self.layout();
         let total = self.total_ticks().0.max(1) as f32;
+        let map_w = if self.stage == Stage::Source || l.stage_h <= 84.0 {
+            (l.center_w - 16.0).max(200.0)
+        } else {
+            l.timeline_w
+        };
         let arr_x = self
             .camera
-            .tick_to_x(self.playhead_tick(), total, l.timeline_w)
-            .clamp(-10.0, l.timeline_w + 10.0);
+            .tick_to_x(self.playhead_tick(), total, map_w)
+            .clamp(-10.0, map_w + 10.0);
         let ph = self.playhead_tick().0;
         let sketch_x = if ph >= self.sketch.span.start.0 && ph <= self.sketch.span.end.0 {
             let span_t = (self.sketch.span.end.0 - self.sketch.span.start.0).max(1) as f32;
@@ -1854,17 +3511,116 @@ impl DeskState {
     }
 }
 
-/// Rune `AppSpec::setup` hook: spawns the live audio engine and file watcher with `waker`.
+/// Rune `AppSpec::setup` hook.
 pub fn setup(s: &mut DeskState, waker: Waker) {
     s.start_runtime(Some(waker), false);
 }
 
-/// Rune `AppSpec::poll` hook: runs at 60fps when active, pushing telemetry into `Live` bindings
-/// without rebuilding the tree unless a structural change occurs.
+/// Rune `AppSpec::poll` hook: polls file watcher, background Freeze/Render/ABX jobs,
+/// `.muzdesk/` rescan, and 60fps audio telemetry.
 pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
     let mut structural_change = false;
 
-    // 1. Drain file watcher events
+    // 1. Drain background worker completions (Freeze, Render & Play, Measure CPU, A/B/X)
+    for done in s.bg_jobs.drain() {
+        structural_change = true;
+        match done {
+            BgCompletion::FreezeDone {
+                track_id,
+                out_node,
+                result,
+            } => {
+                s.active_bg_job = None;
+                match result {
+                    Ok(pcm) => {
+                        if let Some(eng) = &s.engine {
+                            eng.send(EngineCmd::SetFrozenStem(out_node, Some(pcm)));
+                        }
+                        s.freeze_states
+                            .insert(track_id.clone(), FreezeStatus::Frozen);
+                        s.set_status(format!("Frozen {track_id} (fader, pan, M/S stay live)"));
+                    }
+                    Err(err) => {
+                        if err.contains("cancelled") {
+                            s.freeze_states.insert(track_id.clone(), FreezeStatus::Live);
+                            s.set_status(format!("Cancelled freeze for {track_id}"));
+                        } else {
+                            s.freeze_states
+                                .insert(track_id.clone(), FreezeStatus::Failed(err.clone()));
+                            s.set_error(format!("Freeze failed for {track_id}: {err}"));
+                        }
+                    }
+                }
+            }
+            BgCompletion::RenderPlayDone { revision, result } => {
+                s.active_bg_job = None;
+                match result {
+                    Ok(clip) => {
+                        s.render_play_active = true;
+                        s.render_play_revision = Some(revision);
+                        s.playing = true;
+                        if let Some(eng) = &s.engine {
+                            eng.send(EngineCmd::SetRenderPlayback(Some(clip)));
+                        }
+                        s.set_status(format!("Playing rendered copy of Revision {revision}"));
+                    }
+                    Err(err) => {
+                        if err.contains("cancelled") {
+                            s.set_status("Render cancelled");
+                        } else {
+                            s.set_error(format!("Render failed: {err}"));
+                        }
+                    }
+                }
+            }
+            BgCompletion::CpuMeasured { result } => {
+                s.active_bg_job = None;
+                match result {
+                    Ok(map) => {
+                        s.measured_cpu_pct = map;
+                        s.set_status("Measured per-track CPU");
+                    }
+                    Err(err) => {
+                        s.set_error(format!("CPU measurement failed: {err}"));
+                    }
+                }
+            }
+            BgCompletion::AbxReady {
+                request_ulid,
+                offset_secs,
+                result,
+            } => {
+                s.active_bg_job = None;
+                s.abx.rendering = false;
+                s.abx.active_request_ulid = request_ulid;
+                match result {
+                    Ok(clips) => s.install_abx_clips(clips, offset_secs),
+                    Err(err) => {
+                        s.abx.clips_loaded = false;
+                        s.abx.compare_active = false;
+                        s.abx.disabled_reason = Some(err.clone());
+                        s.set_error(err);
+                    }
+                }
+            }
+        }
+    }
+
+    // Update freezing progress percentage on status if a freeze job is running
+    if let Some(job) = &s.active_bg_job {
+        let pct = job.progress_pct.load(Ordering::Relaxed);
+        for st in s.freeze_states.values_mut() {
+            if let FreezeStatus::Freezing(prev) = st
+                && *prev != pct
+            {
+                *prev = pct;
+                structural_change = true;
+            }
+        }
+        tx.wake_after(Duration::from_millis(80));
+    }
+
+    // 2. Drain file watcher events
     let watch_events = s
         .watcher
         .as_ref()
@@ -1875,15 +3631,20 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
             WatchEvent::Compiled(ws) => {
                 if s.auto_follow {
                     s.revision = s.revision.saturating_add(1);
-                    s.apply_workspace_hot(*ws, false, format!("Auto-followed rev {}", s.revision));
+                    s.apply_workspace_hot(
+                        *ws,
+                        false,
+                        false,
+                        format!("Followed changes · Revision {}", s.revision),
+                    );
                 } else {
                     s.pending_workspace = Some(*ws);
-                    s.last_status = "New revision ready · click Switch".into();
+                    s.set_status("Source updated · click Update to load");
                 }
                 structural_change = true;
             }
             WatchEvent::CompileError(err) => {
-                s.last_status = format!("Watch compile error: {err}");
+                s.set_error(format!("Compile error: {err}"));
                 structural_change = true;
             }
             WatchEvent::CollabChanged => {
@@ -1895,7 +3656,7 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // 2. Periodic 1s `.muzdesk/` rescan
+    // 3. Periodic 1s `.muzdesk/` rescan
     if s.collab_poll.due(t_sec)
         && let Some(root) = s.project_root.clone()
     {
@@ -1907,10 +3668,10 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // 3. Poll live engine telemetry
+    // 4. Poll live engine telemetry & per-node CPU
     if let Some(eng) = s.engine.clone() {
         if let Some(err) = eng.take_error() {
-            s.last_status = err;
+            s.set_error(err);
             structural_change = true;
         }
         let seq = eng.telemetry_seq();
@@ -1923,10 +3684,12 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
             if s.playing != was_playing {
                 structural_change = true;
             }
-            // Update 60fps Live playhead & meter bars without forcing tree rebuild
+            if s.dock == Some(Dock::Flow) && seq % 6 == 0 {
+                s.node_cpu_pct = eng.node_cpu_pct();
+                structural_change = true;
+            }
             s.sync_live_bindings();
 
-            // Rebuild only when section or active chord changes (to sync muz-kb & section badge)
             let cur_chord = s.active_chord_label();
             let cur_sec = s
                 .active_section()
@@ -1947,8 +3710,142 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
 }
 
 // ============================================================================
-// Helpers: Dynamic Strip, Clip, and Sketch Hydration from CompiledWorkspace
+// Helpers: Strip, Clip, Sketch, Source Entry, & Full-Piece Recompile
 // ============================================================================
+
+pub fn format_pan_short(pan: f32) -> String {
+    if pan.abs() < 0.02 {
+        "C".into()
+    } else if pan < 0.0 {
+        format!("L{:02}", (-pan * 100.0).round() as u32)
+    } else {
+        format!("R{:02}", (pan * 100.0).round() as u32)
+    }
+}
+
+/// Choose the piece's own entry `.mz` file (NEVER alphabetically first `packs/*.mz`!).
+pub fn pick_default_source_path(
+    ws: &CompiledWorkspace,
+    project_root: Option<&Path>,
+    compile_target: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(target) = compile_target {
+        if ws.sources.contains_key(target) {
+            return Some(target.to_path_buf());
+        }
+        if let Ok(canon) = target.canonicalize() {
+            if ws.sources.contains_key(&canon) {
+                return Some(canon);
+            }
+        }
+        // Check by filename inside project_root if target was a directory
+        if target.is_dir() {
+            for candidate in ["spine.mz", "song.mz", "piece.mz"] {
+                let p = target.join(candidate);
+                if ws.sources.contains_key(&p) {
+                    return Some(p);
+                }
+                if let Ok(c) = p.canonicalize()
+                    && ws.sources.contains_key(&c)
+                {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    // Prefer files under project_root (excluding std/ and packs/), prioritizing spine.mz/song.mz/piece.mz
+    let mut piece_candidates: Vec<&PathBuf> = ws
+        .sources
+        .keys()
+        .filter(|p| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            let is_lib = s.contains("/std/")
+                || s.starts_with("std/")
+                || s.contains("/packs/")
+                || s.starts_with("packs/");
+            if is_lib {
+                return false;
+            }
+            project_root.is_none_or(|root| p.starts_with(root))
+        })
+        .collect();
+
+    piece_candidates.sort_by_key(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let prio = match name {
+            "spine.mz" | "song.mz" | "piece.mz" => 0,
+            _ => 1,
+        };
+        (prio, p.components().count(), name.to_owned())
+    });
+
+    if let Some(first) = piece_candidates.first() {
+        return Some((*first).clone());
+    }
+
+    // Fallback: any non-std, non-pack source
+    ws.sources
+        .keys()
+        .find(|p| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            !s.contains("/std/") && !s.contains("/packs/")
+        })
+        .or_else(|| ws.sources.keys().next())
+        .cloned()
+}
+
+/// Compile a mutated `CompiledWorkspace` cleanly using the piece's own entry file
+/// (writing multi-file workspaces into an isolated temp directory when needed).
+fn compile_mutated_workspace(
+    ws: &CompiledWorkspace,
+    project_root: Option<&Path>,
+    compile_target: Option<&Path>,
+) -> Result<CompiledWorkspace, String> {
+    let entry = pick_default_source_path(ws, project_root, compile_target)
+        .ok_or_else(|| "no entry source file in workspace".to_owned())?;
+    if ws.sources.len() == 1 {
+        let src = ws
+            .sources
+            .get(&entry)
+            .ok_or_else(|| "entry source missing".to_owned())?;
+        return muz_score::compile_source_str(&entry.to_string_lossy(), src)
+            .map_err(|d| format!("{d:?}"));
+    }
+
+    // Multi-file piece: mirror mutated piece files into an isolated temp dir with automatic cleanup
+    let tmp_dir = std::env::temp_dir().join(format!("mz-desk-compile-{}", generate_ulid()));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    struct TmpCleanup(PathBuf);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = TmpCleanup(tmp_dir.clone());
+    let mut target_in_tmp = None;
+    for (p, content) in &ws.sources {
+        let rel = if let Some(root) = project_root
+            && let Ok(r) = p.strip_prefix(root)
+        {
+            r.to_path_buf()
+        } else {
+            p.file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("piece.mz"))
+        };
+        let dest = tmp_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&dest, content);
+        if p == &entry {
+            target_in_tmp = Some(dest);
+        }
+    }
+    let compile_p = target_in_tmp.unwrap_or(tmp_dir);
+    muz_score::compile_target(&compile_p).map_err(|d| format!("{d:?}"))
+}
 
 fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
     let mut strips = Vec::new();
@@ -1961,34 +3858,44 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
             max_interval_frames: 48_000,
         };
 
-        // Collect instrument + insert device params
         let mut node_ids = Vec::new();
         if let Some(inst) = tr.instrument_node {
             node_ids.push(inst);
         }
         node_ids.extend(tr.insert_nodes.iter().copied());
 
-        for nid in &node_ids {
+        for (di, nid) in node_ids.iter().enumerate() {
             if let Some(dev) = topo.devices.iter().find(|d| d.node_id == *nid) {
                 if device_label.is_empty() {
                     device_label = dev.spec.type_id.clone();
                 }
                 if !dev.spec.supports_exact_checkpoint {
-                    horizon = RenderHorizon::OpaqueCachedStem { input_digest: nid.0 as u64 };
+                    horizon = RenderHorizon::OpaqueCachedStem {
+                        input_digest: nid.0 as u64,
+                    };
                 } else if dev.spec.type_id == "fx.gain" {
                     horizon = RenderHorizon::ExactFiniteHistory { frames: 0 };
                 }
-                for pspec in &dev.spec.params {
-                    // Prioritize explicitly set params or useful sonic controls (skip internal waveform/mode when crowded)
-                    let val = dev
-                        .param_values
+                let group_title = if Some(*nid) == tr.instrument_node {
+                    format!("Instrument: {}", dev.spec.type_id)
+                } else {
+                    let ins_idx = tr
+                        .insert_nodes
                         .iter()
-                        .find(|(idx, _)| *idx == pspec.index)
-                        .map(|(_, v)| *v)
-                        .unwrap_or(pspec.default_value);
+                        .position(|id| id == nid)
+                        .map(|i| i + 1)
+                        .unwrap_or(di);
+                    format!("Insert {ins_idx}: {}", dev.spec.type_id)
+                };
+                for pspec in &dev.spec.params {
+                    let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
+                    let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);
                     params.push(StripParamReadout {
                         node_id: dev.node_id,
                         node_path: dev.path.clone(),
+                        device_group: group_title.clone(),
+                        device_index: di,
+                        explicitly_set: explicit.is_some(),
                         param_idx: pspec.index,
                         param_id: pspec.id.clone(),
                         label: pspec.label.clone(),
@@ -2002,20 +3909,16 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
             }
         }
 
-        // Prefer explicitly configured params first, then useful audible params (cutoff, drive, gain, thresh)
-        params.sort_by_key(|p| {
-            let priority = match p.param_id.as_str() {
-                "gain" | "drive" | "cutoff" | "cutoff_hz" | "threshold_db" | "thresh" | "tone_hz" | "room" => 0,
-                "gain_db" | "ratio" | "mix" | "resonance" => 1,
-                _ => 2,
-            };
-            (priority, p.param_idx.0)
-        });
-
-        let out_node = tr.insert_nodes.last().copied().or(tr.instrument_node).unwrap_or(NodeId(0));
+        let out_node = tr
+            .insert_nodes
+            .last()
+            .copied()
+            .or(tr.instrument_node)
+            .unwrap_or(NodeId(0));
         strips.push(StripInfo {
             id: tr.track_id.clone(),
             node_id: out_node,
+            chain_nodes: node_ids,
             device_label: if device_label.is_empty() {
                 "synth.studio".into()
             } else {
@@ -2027,6 +3930,7 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
             gain_db: tr.send_gain_db,
             default_gain_db: tr.send_gain_db,
             pan: tr.pan,
+            default_pan: tr.pan,
             mute: tr.mute,
             solo: tr.solo,
             telemetry_index: Some(ti),
@@ -2038,23 +3942,35 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
     for bus in &topo.buses {
         let is_master = bus.bus_id == "master";
         let out_node = bus.insert_nodes.last().copied().unwrap_or(bus.node_id);
+        let mut chain_nodes = vec![bus.node_id];
+        chain_nodes.extend(bus.insert_nodes.iter().copied());
         let mut params = Vec::new();
         let mut dev_label = String::new();
-        for &nid in bus.insert_nodes.iter().chain(std::iter::once(&bus.node_id)) {
+        for (di, &nid) in chain_nodes.iter().enumerate() {
             if let Some(dev) = topo.devices.iter().find(|d| d.node_id == nid) {
-                if dev_label.is_empty() {
+                if dev_label.is_empty() && nid != bus.node_id {
                     dev_label = dev.spec.type_id.clone();
                 }
-                for pspec in &dev.spec.params {
-                    let val = dev
-                        .param_values
+                let group_title = if nid == bus.node_id {
+                    format!("Bus: {}", dev.spec.type_id)
+                } else {
+                    let ins_idx = bus
+                        .insert_nodes
                         .iter()
-                        .find(|(idx, _)| *idx == pspec.index)
-                        .map(|(_, v)| *v)
-                        .unwrap_or(pspec.default_value);
+                        .position(|id| *id == nid)
+                        .map(|i| i + 1)
+                        .unwrap_or(di);
+                    format!("Insert {ins_idx}: {}", dev.spec.type_id)
+                };
+                for pspec in &dev.spec.params {
+                    let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
+                    let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);
                     params.push(StripParamReadout {
                         node_id: dev.node_id,
                         node_path: dev.path.clone(),
+                        device_group: group_title.clone(),
+                        device_index: di,
+                        explicitly_set: explicit.is_some(),
                         param_idx: pspec.index,
                         param_id: pspec.id.clone(),
                         label: pspec.label.clone(),
@@ -2077,6 +3993,7 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
         strips.push(StripInfo {
             id: bus.bus_id.clone(),
             node_id: out_node,
+            chain_nodes,
             device_label: if dev_label.is_empty() {
                 "bus.stereo".into()
             } else {
@@ -2094,7 +4011,8 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
             },
             gain_db: bus.gain_db,
             default_gain_db: bus.gain_db,
-            pan: 0.0,
+            pan: bus.pan,
+            default_pan: bus.pan,
             mute: false,
             solo: false,
             telemetry_index: tel_idx,
@@ -2149,96 +4067,205 @@ fn build_timeline_clips(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<T
     clips
 }
 
+struct SketchBuildResult {
+    roll: SketchRoll,
+    section_id: String,
+    empty_reason: Option<String>,
+    notice: Option<String>,
+    requested_span: Option<TickSpan>,
+}
+
+fn bar_window_around(spine: &muz_types::FormSpine, focus_tick: ScoreTick, window_bars: u32) -> TickSpan {
+    let sec = spine
+        .sections
+        .iter()
+        .find(|s| focus_tick >= s.span.start && focus_tick < s.span.end)
+        .or_else(|| spine.sections.first());
+    let total_end = spine
+        .sections
+        .last()
+        .map(|s| s.span.end)
+        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+    if let Some(s) = sec {
+        let bar = s.meter.bar_ticks().0.max(CANONICAL_PPQ);
+        let rel = (focus_tick.0 - s.span.start.0).max(0);
+        let bar_start = s.span.start.0 + (rel / bar) * bar;
+        let end = (bar_start + bar * window_bars.max(1) as i64)
+            .min(total_end.0)
+            .max(bar_start + bar);
+        TickSpan {
+            start: ScoreTick(bar_start),
+            end: ScoreTick(end),
+        }
+    } else {
+        TickSpan {
+            start: ScoreTick::ZERO,
+            end: ScoreTick(CANONICAL_PPQ * 4 * window_bars.max(1) as i64),
+        }
+    }
+}
+
+fn bar_num_in_spine(spine: &muz_types::FormSpine, tick: ScoreTick) -> u32 {
+    let mut bar_num: u32 = 1;
+    for sec in &spine.sections {
+        let bt = sec.meter.bar_ticks().0.max(1);
+        if tick < sec.span.end {
+            return bar_num + ((tick.0 - sec.span.start.0).max(0) / bt) as u32;
+        }
+        bar_num += ((sec.span.end.0 - sec.span.start.0) / bt).max(1) as u32;
+    }
+    bar_num
+}
+
+fn fmt_bars_in_spine(spine: &muz_types::FormSpine, span: TickSpan) -> String {
+    let a = bar_num_in_spine(spine, span.start);
+    let b = bar_num_in_spine(spine, ScoreTick((span.end.0 - 1).max(span.start.0))).max(a);
+    if a == b {
+        format!("{a}")
+    } else {
+        format!("{a}–{b}")
+    }
+}
+
+/// Truthful Sketch loader:
+/// 1. NEVER falls back to another track's part!
+/// 2. Always defaults to Chromatic coordinate space.
+/// 3. If the track is silent in the requested window, auto-locates the nearest sounding bars
+///    and returns an explicit inline notice (`"<track> is silent in bars A–B. Showing bars C–D."`).
 fn build_sketch_for_track(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
     track_idx: usize,
+    explicit_span: Option<TickSpan>,
     focus_tick: ScoreTick,
-    space: SketchCoordinateSpace,
-) -> (SketchRoll, String) {
-    let part_id = topo
-        .tracks
-        .get(track_idx)
-        .and_then(|t| t.part_id.clone())
-        .or_else(|| ws.parts.keys().next().cloned())
-        .unwrap_or_else(|| "part".into());
+    window_bars: u32,
+) -> SketchBuildResult {
+    let track = topo.tracks.get(track_idx);
+    let track_name = track
+        .map(|t| t.track_id.clone())
+        .unwrap_or_else(|| "track".into());
+    let req_span =
+        explicit_span.unwrap_or_else(|| bar_window_around(&topo.spine, focus_tick, window_bars));
 
-    // Find section containing focus_tick, or if the selected part has no events there,
-    // find the first section where this part actually plays!
-    let mut sec = topo
+    let Some(part_id) = track.and_then(|t| t.part_id.clone()) else {
+        let sec_id = topo
+            .spine
+            .sections
+            .iter()
+            .find(|s| req_span.start >= s.span.start && req_span.start < s.span.end)
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "section#1".into());
+        let roll = SketchRoll::new(
+            track_name.clone(),
+            OccurrencePath(vec![sec_id.clone()]),
+            req_span,
+            topo.spine.clone(),
+            SketchCoordinateSpace::Chromatic,
+        );
+        return SketchBuildResult {
+            roll,
+            section_id: sec_id,
+            empty_reason: Some(format!(
+                "Track `{track_name}` has no note part to sketch. Pick a melodic or drum track above."
+            )),
+            notice: None,
+            requested_span: None,
+        };
+    };
+
+    let Some(part) = ws.parts.get(&part_id) else {
+        let sec_id = topo
+            .spine
+            .sections
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "section#1".into());
+        let roll = SketchRoll::new(
+            part_id.clone(),
+            OccurrencePath(vec![sec_id.clone()]),
+            req_span,
+            topo.spine.clone(),
+            SketchCoordinateSpace::Chromatic,
+        );
+        return SketchBuildResult {
+            roll,
+            section_id: sec_id,
+            empty_reason: Some(format!("Part `{part_id}` has no compiled note events.")),
+            notice: None,
+            requested_span: None,
+        };
+    };
+
+    // Check if the part plays inside req_span
+    let has_in_req = part.events.iter().any(|ev| {
+        let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+        !tones.is_empty() && *at < req_span.end && ScoreTick(at.0 + dur.0) > req_span.start
+    });
+
+    let (actual_span, notice, requested_span) = if has_in_req || explicit_span.is_some() {
+        (req_span, None, None)
+    } else if let Some(nearest_tick) = part
+        .events
+        .iter()
+        .filter_map(|ev| {
+            let ScoreEvent::Voicing { at, tones, .. } = ev;
+            (!tones.is_empty()).then_some(*at)
+        })
+        .min_by_key(|t| (t.0 - req_span.start.0).abs())
+    {
+        let jumped = bar_window_around(&topo.spine, nearest_tick, window_bars);
+        let msg = format!(
+            "{track_name} is silent in bars {}. Showing bars {}.",
+            fmt_bars_in_spine(&topo.spine, req_span),
+            fmt_bars_in_spine(&topo.spine, jumped)
+        );
+        (jumped, Some(msg), Some(req_span))
+    } else {
+        (
+            req_span,
+            Some(format!("{track_name} has no notes in this piece yet.")),
+            None,
+        )
+    };
+
+    let sec_id = topo
         .spine
         .sections
         .iter()
-        .find(|s| focus_tick >= s.span.start && focus_tick < s.span.end)
+        .find(|s| actual_span.start >= s.span.start && actual_span.start < s.span.end)
         .or_else(|| topo.spine.sections.first())
-        .cloned();
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| "section#1".into());
 
-    if let Some(part) = ws.parts.get(&part_id)
-        && let Some(cur_sec) = &sec
-    {
-        let has_in_cur = part.events.iter().any(|ev| {
-            let ScoreEvent::Voicing { at, .. } = ev;
-            *at >= cur_sec.span.start && *at < cur_sec.span.end
-        });
-        if !has_in_cur {
-            if let Some(first_ev) = part.events.first() {
-                let ScoreEvent::Voicing { at, .. } = first_ev;
-                if let Some(matching) = topo
-                    .spine
-                    .sections
-                    .iter()
-                    .find(|s| *at >= s.span.start && *at < s.span.end)
-                {
-                    sec = Some(matching.clone());
-                }
-            }
-        }
-    }
-
-    let (sec_id, span) = if let Some(s) = sec {
-        // Show up to 2 bars (or full section if <= 2 bars) for crisp sketch roll editing
-        let two_bars = s.meter.bar_ticks().0 * 2;
-        let window_end = ScoreTick((s.span.start.0 + two_bars).min(s.span.end.0));
-        (
-            s.id,
-            TickSpan {
-                start: s.span.start,
-                end: window_end.max(ScoreTick(s.span.start.0 + CANONICAL_PPQ * 4)),
-            },
-        )
-    } else {
-        (
-            "section#1".into(),
-            TickSpan {
-                start: ScoreTick::ZERO,
-                end: ScoreTick(CANONICAL_PPQ * 8),
-            },
-        )
-    };
-
-    let mut roll = if let Some(part) = ws.parts.get(&part_id) {
-        SketchRoll::from_part_score(
-            part,
-            OccurrencePath(vec![sec_id.clone()]),
-            span,
-            topo.spine.clone(),
-            space,
-        )
-    } else {
-        SketchRoll::new(
-            part_id,
-            OccurrencePath(vec![sec_id.clone()]),
-            span,
-            topo.spine.clone(),
-            space,
-        )
-    };
+    let mut roll = SketchRoll::from_part_score(
+        part,
+        OccurrencePath(vec![sec_id.clone()]),
+        actual_span,
+        topo.spine.clone(),
+        SketchCoordinateSpace::Chromatic,
+    );
     roll.grid = GridDivision::Sixteenth;
     roll.boundary_policy = BoundaryPolicy::ClipIncomingSustainsAtStart;
     if let Some(first) = roll.notes.first_mut() {
         first.selected = true;
     }
-    (roll, sec_id)
+
+    SketchBuildResult {
+        roll,
+        section_id: sec_id,
+        empty_reason: None,
+        notice,
+        requested_span,
+    }
+}
+
+fn build_sketch_exact_span(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    track_idx: usize,
+    span: TickSpan,
+) -> SketchBuildResult {
+    build_sketch_for_track(ws, topo, track_idx, Some(span), span.start, 2)
 }
 
 fn load_toml_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> anyhow::Result<Vec<T>> {
