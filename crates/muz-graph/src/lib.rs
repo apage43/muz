@@ -13,3 +13,290 @@ pub struct GraphNode {
     pub horizon: RenderHorizon,
     pub latency_frames: u32,
 }
+
+mod executor;
+pub use executor::*;
+use muz_rt::{AudioKernel, SnapshotError};
+use muz_types::{AudioEdge, DeviceCategory, FormSpine, SessionTopology};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphError {
+    CycleDetected,
+    UnknownNode(NodeId),
+    DuplicateNode(NodeId),
+    UnknownSection,
+    PreviewDisallowedForMaster,
+    KernelSnapshot(SnapshotError),
+}
+impl From<SnapshotError> for GraphError {
+    fn from(error: SnapshotError) -> Self {
+        Self::KernelSnapshot(error)
+    }
+}
+#[derive(Clone, Debug)]
+pub struct CompiledGraph {
+    pub waves: Vec<Vec<NodeId>>,
+    pub edge_compensation_frames: Vec<u64>,
+    nodes: BTreeMap<NodeId, GraphNode>,
+    edges: Vec<AudioEdge>,
+    incoming: BTreeMap<NodeId, Vec<usize>>,
+    input_digests: BTreeMap<NodeId, u64>,
+}
+#[derive(Debug, Default)]
+pub struct SectionRenderPlan {
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub render_from_frame: u64,
+    pub node_start_frames: BTreeMap<NodeId, u64>,
+    pub checkpoints: BTreeMap<NodeId, (u64, u64)>,
+    pub cached_stems: BTreeMap<NodeId, u64>,
+    pub upstream_stems: BTreeMap<NodeId, Vec<(NodeId, u64)>>,
+}
+
+impl CompiledGraph {
+    pub fn from_topology(topology: &SessionTopology) -> Result<Self, GraphError> {
+        Self::from_topology_with_sources(topology, &BTreeMap::new())
+    }
+    pub fn from_topology_with_sources(
+        topology: &SessionTopology,
+        source_digests: &BTreeMap<NodeId, u64>,
+    ) -> Result<Self, GraphError> {
+        let nodes = topology.devices.iter().map(|d| GraphNode {
+            id: d.node_id,
+            path: d.path.clone(),
+            spec: d.spec.clone(),
+            latency_frames: 0,
+            horizon: if d.spec.supports_exact_checkpoint {
+                RenderHorizon::ExactCheckpoint {
+                    prefix_digest: 0,
+                    max_interval_frames: 48000,
+                }
+            } else if d.spec.category == DeviceCategory::ExternalPlugin {
+                RenderHorizon::OpaqueCachedStem { input_digest: 0 }
+            } else if d.spec.type_id == "fx.gain" {
+                RenderHorizon::ExactFiniteHistory { frames: 0 }
+            } else {
+                RenderHorizon::ApproximateAudition {
+                    pre_roll_frames: 48000,
+                    noise_floor_db: -90.,
+                }
+            },
+        });
+        let graph = Self::compile(nodes, &topology.edges)?;
+        Ok(graph.bind_inputs(topology, source_digests))
+    }
+    pub fn from_kernels(
+        topology: &SessionTopology,
+        kernels: &BTreeMap<NodeId, Box<dyn AudioKernel>>,
+    ) -> Result<Self, GraphError> {
+        Self::from_kernels_with_sources(topology, kernels, &BTreeMap::new())
+    }
+    fn from_kernels_with_sources(
+        topology: &SessionTopology,
+        kernels: &BTreeMap<NodeId, Box<dyn AudioKernel>>,
+        sources: &BTreeMap<NodeId, u64>,
+    ) -> Result<Self, GraphError> {
+        let mut nodes = Vec::new();
+        for d in &topology.devices {
+            let k = kernels
+                .get(&d.node_id)
+                .ok_or(GraphError::UnknownNode(d.node_id))?;
+            if k.node_id() != d.node_id {
+                return Err(GraphError::UnknownNode(k.node_id()));
+            }
+            nodes.push(GraphNode {
+                id: d.node_id,
+                path: d.path.clone(),
+                spec: d.spec.clone(),
+                horizon: k.horizon(),
+                latency_frames: k.latency_frames(),
+            });
+        }
+        let graph = Self::compile(nodes, &topology.edges)?;
+        if let Some(&id) = kernels.keys().find(|id| !graph.nodes.contains_key(id)) {
+            return Err(GraphError::UnknownNode(id));
+        }
+        Ok(graph.bind_inputs(topology, sources))
+    }
+    pub fn compile(
+        nodes: impl IntoIterator<Item = GraphNode>,
+        edges: &[AudioEdge],
+    ) -> Result<Self, GraphError> {
+        let mut map = BTreeMap::new();
+        for node in nodes {
+            let id = node.id;
+            if map.insert(id, node).is_some() {
+                return Err(GraphError::DuplicateNode(id));
+            }
+        }
+        let mut incoming: BTreeMap<_, Vec<usize>> = map.keys().map(|&id| (id, vec![])).collect();
+        let mut outgoing = incoming.clone();
+        for (i, e) in edges.iter().enumerate() {
+            outgoing
+                .get_mut(&e.from)
+                .ok_or(GraphError::UnknownNode(e.from))?
+                .push(i);
+            incoming
+                .get_mut(&e.to)
+                .ok_or(GraphError::UnknownNode(e.to))?
+                .push(i);
+        }
+        let mut pending: BTreeMap<_, _> = incoming.iter().map(|(&id, v)| (id, v.len())).collect();
+        let mut wave: Vec<_> = pending
+            .keys()
+            .copied()
+            .filter(|id| pending[id] == 0)
+            .collect();
+        let mut waves = vec![];
+        let mut compensation = vec![0; edges.len()];
+        let mut finish = BTreeMap::new();
+        while !wave.is_empty() {
+            let mut next = vec![];
+            for &id in &wave {
+                let arrival = incoming[&id]
+                    .iter()
+                    .map(|&i| finish[&edges[i].from])
+                    .max()
+                    .unwrap_or(0u64);
+                for &i in &incoming[&id] {
+                    compensation[i] = arrival - finish[&edges[i].from];
+                }
+                finish.insert(id, arrival + u64::from(map[&id].latency_frames));
+                for &i in &outgoing[&id] {
+                    let dest = edges[i].to;
+                    let n = pending.get_mut(&dest).unwrap();
+                    *n -= 1;
+                    if *n == 0 {
+                        next.push(dest);
+                    }
+                }
+            }
+            waves.push(wave);
+            next.sort_unstable();
+            wave = next;
+        }
+        if finish.len() != map.len() {
+            return Err(GraphError::CycleDetected);
+        }
+        Ok(Self {
+            waves,
+            edge_compensation_frames: compensation,
+            nodes: map,
+            edges: edges.to_vec(),
+            incoming,
+            input_digests: BTreeMap::new(),
+        })
+    }
+    fn bind_inputs(mut self, topology: &SessionTopology, sources: &BTreeMap<NodeId, u64>) -> Self {
+        use sha2::{Digest, Sha256};
+        let devices: BTreeMap<_, _> = topology.devices.iter().map(|d| (d.node_id, d)).collect();
+        let transport = Sha256::digest(format!("{:?}", topology.spine).as_bytes());
+        for &id in self.waves.iter().flatten() {
+            let mut hash = Sha256::new();
+            hash.update(b"muz-graph-v1");
+            hash.update(transport);
+            hash.update(format!("{:?}", devices[&id]).as_bytes());
+            for automation in topology.automations.iter().filter(|a| a.target_node == id) {
+                hash.update(format!("{automation:?}").as_bytes());
+            }
+            if let Some(seed) = sources.get(&id) {
+                hash.update(seed.to_le_bytes());
+            }
+            for &i in &self.incoming[&id] {
+                let edge = &self.edges[i];
+                hash.update(edge.from.0.to_le_bytes());
+                hash.update(self.input_digests[&edge.from].to_le_bytes());
+                hash.update(edge.gain_db.to_bits().to_le_bytes());
+                hash.update([edge.is_sidechain as u8]);
+                hash.update(self.edge_compensation_frames[i].to_le_bytes());
+            }
+            let node = self.nodes.get_mut(&id).unwrap();
+            hash.update(format!("{:?}", node.horizon).as_bytes());
+            let digest = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap());
+            self.input_digests.insert(id, digest);
+            match &mut node.horizon {
+                RenderHorizon::OpaqueCachedStem { input_digest } if *input_digest == 0 => {
+                    *input_digest = digest
+                }
+                RenderHorizon::ExactCheckpoint { prefix_digest, .. } if *prefix_digest == 0 => {
+                    *prefix_digest = digest
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+    pub fn plan_section_render(
+        &self,
+        spine: &FormSpine,
+        section_id: &str,
+        sample_rate: u32,
+        allow_preview: bool,
+    ) -> Result<SectionRenderPlan, GraphError> {
+        let section = spine
+            .sections
+            .iter()
+            .find(|s| s.id == section_id)
+            .ok_or(GraphError::UnknownSection)?;
+        let frame = |tick| (spine.ticks_to_seconds(tick).0 * sample_rate as f64).round() as u64;
+        let start_frame = frame(section.span.start);
+        let mut plan = SectionRenderPlan {
+            start_frame,
+            end_frame: frame(section.span.end),
+            render_from_frame: start_frame,
+            ..Default::default()
+        };
+        let mut needed = BTreeMap::new();
+        for wave in self.waves.iter().rev() {
+            for &id in wave {
+                let until = *needed.get(&id).unwrap_or(&start_frame);
+                let from = match self.nodes[&id].horizon {
+                    RenderHorizon::ExactFiniteHistory { frames } => until.saturating_sub(frames),
+                    RenderHorizon::ExactCheckpoint {
+                        prefix_digest,
+                        max_interval_frames,
+                    } => {
+                        let boundary = until - until % max_interval_frames.max(1);
+                        plan.checkpoints.insert(id, (boundary, prefix_digest));
+                        boundary
+                    }
+                    RenderHorizon::OpaqueCachedStem { input_digest } => {
+                        plan.cached_stems.insert(id, input_digest);
+                        until
+                    }
+                    RenderHorizon::ApproximateAudition {
+                        pre_roll_frames, ..
+                    } if allow_preview => until.saturating_sub(pre_roll_frames),
+                    RenderHorizon::ApproximateAudition { .. } => {
+                        return Err(GraphError::PreviewDisallowedForMaster);
+                    }
+                };
+                plan.node_start_frames.insert(id, from);
+                plan.render_from_frame = plan.render_from_frame.min(from);
+                for &i in &self.incoming[&id] {
+                    let input = from.saturating_sub(self.edge_compensation_frames[i]);
+                    needed
+                        .entry(self.edges[i].from)
+                        .and_modify(|x: &mut u64| *x = (*x).min(input))
+                        .or_insert(input);
+                }
+            }
+        }
+        for &id in self.waves.iter().flatten() {
+            let mut dependencies = BTreeMap::new();
+            for &i in &self.incoming[&id] {
+                dependencies.extend(plan.upstream_stems[&self.edges[i].from].iter().copied());
+            }
+            if let Some(&digest) = plan.cached_stems.get(&id) {
+                dependencies.insert(id, digest);
+            }
+            plan.upstream_stems
+                .insert(id, dependencies.into_iter().collect());
+        }
+        Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests;
