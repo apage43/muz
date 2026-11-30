@@ -1,0 +1,1311 @@
+//! Live multi-threaded audio synthesis engine (`DeskAudioEngine`) decoupled from
+//! the audio output sink via an `rtrb` SPSC ring buffer and `muz_rt::PcmRingCursors`.
+//!
+//! - When `silent == false`: opens `cpal` default output device; callback only pops
+//!   from the SPSC ring (zero allocation, zero locks).
+//! - When `silent == true`: runs [`NullSink`] draining 480-frame blocks at real-time
+//!   48kHz pace without ever touching `cpal` or `/dev/snd`.
+
+use crate::player::{BounceClip, BouncePlayer};
+use crate::state::AbxSide;
+use anyhow::{Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use muz_graph::{GraphExecutor, LiveMixOverride};
+use muz_kernels::{builtin_device_specs, instantiate_kernel};
+use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
+use muz_proto::ShmTelemetrySnapshot;
+use muz_rt::{AudioKernel, PcmRingCursors};
+use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str, compile_target};
+use muz_types::{
+    AudioEdge, BusBinding, CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec,
+    FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, ScoreTick, Seconds, SessionTopology,
+    TickSpan, TrackBinding, VoiceMode,
+};
+use muz_workspace::{TelemetryShmWriter, xdg_runtime_dir};
+use rune::Waker;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+pub const ENGINE_BLOCK_FRAMES: usize = 256;
+pub const RING_CAPACITY_FRAMES: usize = 4096;
+
+/// Embedded fallback score (`examples/centrifuge_band.mz`) used when launched without
+/// a project path and no local `.mz` files exist on disk.
+pub const EMBEDDED_CENTRIFUGE: &str = include_str!("../../../examples/centrifuge_band.mz");
+
+/// Resolve and compile the target `.mz` workspace:
+/// 1. Explicit `path` if provided (falling back to embedded piece if `path` has no `.mz` files).
+/// 2. Current working directory if it contains `spine.mz`, `piece.mz`, or any `*.mz`.
+/// 3. `examples/centrifuge_band.mz` on disk if present.
+/// 4. Embedded `examples/centrifuge_band.mz` compiled in-memory via `compile_source_str`.
+pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Option<PathBuf>, String) {
+    if let Some(p) = path {
+        let has_mz = if p.is_file() {
+            p.extension().is_some_and(|e| e == "mz")
+        } else if p.is_dir() {
+            dir_has_mz(p)
+        } else {
+            false
+        };
+        if has_mz {
+            match compile_target(p) {
+                Ok(ws) if !ws.topology.spine.sections.is_empty() => {
+                    let root = if p.is_file() {
+                        p.parent().unwrap_or(p).to_path_buf()
+                    } else {
+                        p.to_path_buf()
+                    };
+                    let msg = format!("Loaded {}", p.display());
+                    return (ws, Some(root), msg);
+                }
+                Ok(ws) => {
+                    let root = if p.is_file() {
+                        p.parent().unwrap_or(p).to_path_buf()
+                    } else {
+                        p.to_path_buf()
+                    };
+                    let msg = format!("Loaded {} (empty form)", p.display());
+                    return (ws, Some(root), msg);
+                }
+                Err(diags) => {
+                    let err_msg = diags
+                        .first()
+                        .map(|d| d.message.clone())
+                        .unwrap_or_else(|| "compile failed".into());
+                    let fallback = compile_embedded_centrifuge();
+                    return (
+                        fallback,
+                        Some(if p.is_file() {
+                            p.parent().unwrap_or(p).to_path_buf()
+                        } else {
+                            p.to_path_buf()
+                        }),
+                        format!("Fallback to embedded centrifuge (compile error: {err_msg})"),
+                    );
+                }
+            }
+        } else {
+            let fallback = compile_embedded_centrifuge();
+            let root = if p.is_dir() {
+                Some(p.to_path_buf())
+            } else {
+                p.parent().map(Path::to_path_buf)
+            };
+            return (
+                fallback,
+                root,
+                format!("No .mz in {}; loaded embedded centrifuge", p.display()),
+            );
+        }
+    }
+
+    // 1. CWD has spine.mz, piece.mz, or *.mz
+    let cwd = Path::new(".");
+    if (cwd.join("spine.mz").is_file() || cwd.join("piece.mz").is_file() || dir_has_mz(cwd))
+        && let Ok(ws) = compile_target(cwd)
+        && !ws.topology.spine.sections.is_empty()
+    {
+        let abs = std::env::current_dir().ok();
+        return (ws, abs, "Loaded workspace from current directory".into());
+    }
+
+    // 2. examples/centrifuge_band.mz on disk
+    let example_path = Path::new("examples/centrifuge_band.mz");
+    if example_path.is_file()
+        && let Ok(ws) = compile_target(example_path)
+        && !ws.topology.spine.sections.is_empty()
+    {
+        let root = example_path
+            .parent()
+            .and_then(|p| p.canonicalize().ok());
+        return (ws, root, "Loaded examples/centrifuge_band.mz".into());
+    }
+
+    // 3. Embedded examples/centrifuge_band.mz
+    let ws = compile_embedded_centrifuge();
+    (ws, None, "Loaded embedded centrifuge_band.mz".into())
+}
+
+pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
+    compile_source_str("examples/centrifuge_band.mz", EMBEDDED_CENTRIFUGE)
+        .expect("embedded examples/centrifuge_band.mz must compile cleanly")
+}
+
+fn dir_has_mz(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .is_some_and(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                p.is_file() && p.extension().is_some_and(|ext| ext == "mz")
+            })
+        })
+}
+
+/// Normalize device type names to builtin `DeviceSpec`s and ensure tracks + master bus exist.
+pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
+    let mut topo = ws.topology.clone();
+    let specs = builtin_device_specs();
+    let find_spec = |type_id: &str, cat: DeviceCategory| -> DeviceSpec {
+        let canonical = match type_id {
+            "hp" => "fx.hp",
+            "lp" => "fx.lp",
+            "bp" => "fx.bp",
+            "comp" => "fx.comp",
+            "amp.crunch" => "fx.amp_crunch",
+            "gain" => "fx.gain",
+            "reverb" => "fx.reverb",
+            "delay" => "fx.delay",
+            "eq" => "fx.eq",
+            other => other,
+        };
+        specs
+            .iter()
+            .find(|s| s.type_id == canonical || s.type_id == type_id)
+            .cloned()
+            .unwrap_or(DeviceSpec {
+                type_id: type_id.to_owned(),
+                category: cat,
+                audio_in_channels: if cat == DeviceCategory::Instrument { 0 } else { 2 },
+                audio_out_channels: 2,
+                sidechain_in_channels: 0,
+                params: Vec::new(),
+                supports_exact_checkpoint: true,
+            })
+    };
+
+    // Enrich any device specs whose params list is empty using builtin specs
+    for dev in &mut topo.devices {
+        if dev.spec.params.is_empty() {
+            let builtin = find_spec(&dev.spec.type_id, dev.spec.category);
+            if !builtin.params.is_empty() {
+                dev.spec.params = builtin.params;
+            }
+        }
+    }
+
+    if topo.tracks.is_empty() && !ws.parts.is_empty() {
+        let mut next_id = topo
+            .devices
+            .iter()
+            .map(|d| d.node_id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let master_node = if let Some(b) = topo.buses.iter().find(|b| b.bus_id == "master") {
+            b.node_id
+        } else {
+            let id = NodeId(next_id);
+            next_id += 1;
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: id,
+                path: "master".to_owned(),
+                spec: find_spec("bus.stereo", DeviceCategory::BusFx),
+                param_values: Vec::new(),
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+            });
+            topo.buses.push(BusBinding {
+                bus_id: "master".to_owned(),
+                node_id: id,
+                insert_nodes: Vec::new(),
+                output_bus: None,
+                gain_db: 0.0,
+            });
+            id
+        };
+
+        for part_id in ws.parts.keys() {
+            let inst_id = NodeId(next_id);
+            next_id += 1;
+            let is_drum = part_id.contains("drum") || part_id.contains("kit");
+            let type_id = if is_drum { "synth.drums" } else { "synth.studio" };
+            let vm = ws
+                .part_voice_modes
+                .get(part_id)
+                .cloned()
+                .unwrap_or(VoiceMode::Poly);
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: inst_id,
+                path: format!("{part_id}.inst"),
+                spec: find_spec(type_id, DeviceCategory::Instrument),
+                param_values: Vec::new(),
+                voice_mode: vm,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+            });
+            topo.edges.push(AudioEdge {
+                from: inst_id,
+                to: master_node,
+                gain_db: -3.0,
+                is_sidechain: false,
+            });
+            topo.tracks.push(TrackBinding {
+                track_id: part_id.clone(),
+                part_id: Some(part_id.clone()),
+                instrument_node: Some(inst_id),
+                insert_nodes: Vec::new(),
+                output_bus: "master".to_owned(),
+                send_gain_db: -3.0,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            });
+        }
+    }
+
+    topo
+}
+
+/// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start
+/// if it is in the first bar of that section, otherwise the event tick itself). Returns 0 if empty.
+pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
+    let mut earliest: Option<ScoreTick> = None;
+    for part in ws.parts.values() {
+        for ev in &part.events {
+            let ScoreEvent::Voicing { at, tones, .. } = ev;
+            if !tones.is_empty() {
+                earliest = Some(match earliest {
+                    Some(cur) if cur <= *at => cur,
+                    _ => *at,
+                });
+            }
+        }
+    }
+    let Some(tick) = earliest else {
+        return ScoreTick::ZERO;
+    };
+    // Snap to section start if within the first bar of that section so PLAY starts cleanly on a downbeat.
+    for sec in &ws.topology.spine.sections {
+        if tick >= sec.span.start && tick < sec.span.end {
+            if tick.0 - sec.span.start.0 < sec.meter.bar_ticks().0 {
+                return sec.span.start;
+            }
+            return tick;
+        }
+    }
+    tick
+}
+
+/// Render a `TickSpan` of a `CompiledWorkspace` offline into a `BounceClip` (for live-vs-staged A/B/X).
+pub fn render_workspace_span_clip(
+    label: impl Into<String>,
+    ws: &CompiledWorkspace,
+    span: TickSpan,
+    sample_rate: u32,
+) -> Result<BounceClip> {
+    let topo = ensure_renderable_topology(ws);
+    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
+        BTreeMap::new();
+    for tr in &topo.tracks {
+        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(part) = ws.parts.get(part_id)
+            && let Ok(tones) = lower_part(part, &topo.spine)
+        {
+            let allocs = allocate_voices(&tones);
+            lowered_by_inst.insert(inst_node, (tones, allocs));
+        }
+    }
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for dev in &topo.devices {
+        let mut k = instantiate_kernel(dev, sample_rate);
+        k.reset(sample_rate);
+        kernels.insert(dev.node_id, k);
+    }
+    let mut exec = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"))?;
+    let start_sec = topo.spine.ticks_to_seconds(span.start).0;
+    let end_sec = topo.spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
+    let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
+    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as usize).clamp(256, sample_rate as usize * 30);
+    let (l, r) = exec.render(
+        &topo.spine,
+        sample_rate,
+        start_frame,
+        frames,
+        |node_id, slice| {
+            let (tones, allocs) = lowered_by_inst
+                .get(&node_id)
+                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+            lower_to_gestures(
+                tones,
+                allocs,
+                &topo.automations,
+                Some(node_id),
+                &topo.spine,
+                sample_rate,
+                slice.start_frame,
+                slice.frames,
+            )
+        },
+        None,
+    );
+    Ok(BounceClip::from_planar(label, &l, &r, sample_rate))
+}
+
+/// Commands sent from the UI thread (or headless test harness) to `DeskAudioEngine`.
+#[derive(Debug)]
+pub enum EngineCmd {
+    Play,
+    Pause,
+    Toggle,
+    SeekTick(ScoreTick),
+    SetLoop(Option<TickSpan>),
+    SetLooping(bool),
+    SetTrackMix {
+        node_id: NodeId,
+        mix: LiveMixOverride,
+    },
+    SetAllMix(BTreeMap<NodeId, LiveMixOverride>),
+    SetDeviceParam {
+        node_id: NodeId,
+        param: ParamIdx,
+        value: f32,
+    },
+    LiveGesture {
+        node_id: NodeId,
+        kind: GestureKind,
+    },
+    AllNotesOff,
+    LoadWorkspace(Box<CompiledWorkspace>),
+    LoadAbxClips {
+        clips: Vec<BounceClip>,
+        offset_secs: f64,
+        enabled: bool,
+    },
+    SwitchAbx(AbxSide),
+    SetAbxCompareActive(bool),
+    Shutdown,
+}
+
+/// Shared atomic/locked telemetry published from the render worker to the UI.
+pub struct SharedTelemetry {
+    snapshot: Mutex<ShmTelemetrySnapshot>,
+    seq: AtomicU64,
+    active_playing: AtomicBool,
+    live_auditioning: AtomicBool,
+    audio_error: Mutex<Option<String>>,
+    output_label: Mutex<String>,
+}
+
+impl SharedTelemetry {
+    fn new(initial: ShmTelemetrySnapshot, output_label: String) -> Self {
+        Self {
+            snapshot: Mutex::new(initial),
+            seq: AtomicU64::new(initial.sequence),
+            active_playing: AtomicBool::new(initial.playing != 0),
+            live_auditioning: AtomicBool::new(false),
+            audio_error: Mutex::new(None),
+            output_label: Mutex::new(output_label),
+        }
+    }
+
+    pub fn read(&self) -> ShmTelemetrySnapshot {
+        *self.snapshot.lock().unwrap()
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_playing.load(Ordering::Relaxed)
+            || self.live_auditioning.load(Ordering::Relaxed)
+    }
+
+    pub fn output_label(&self) -> String {
+        self.output_label.lock().unwrap().clone()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.audio_error.lock().unwrap().take()
+    }
+
+    fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
+        *self.snapshot.lock().unwrap() = snap;
+        self.active_playing.store(snap.playing != 0, Ordering::Relaxed);
+        self.live_auditioning.store(auditioning, Ordering::Relaxed);
+        self.seq.store(snap.sequence, Ordering::Release);
+    }
+}
+
+/// Handle to the running background audio engine and sink. Cloneable so `DeskState` stays `Clone`.
+#[derive(Clone)]
+pub struct EngineHandle {
+    inner: Arc<EngineInner>,
+}
+
+impl std::fmt::Debug for EngineHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineHandle")
+            .field("silent", &self.inner.silent)
+            .finish_non_exhaustive()
+    }
+}
+
+struct EngineInner {
+    cmd_tx: mpsc::Sender<EngineCmd>,
+    telemetry: Arc<SharedTelemetry>,
+    cursors: Arc<PcmRingCursors>,
+    silent: bool,
+    stop_flag: Arc<AtomicBool>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    sink: Mutex<Option<OutputSink>>,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(EngineCmd::Shutdown);
+        if let Some(sink) = self.sink.lock().unwrap().take() {
+            drop(sink);
+        }
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(dead_code)]
+enum OutputSink {
+    Cpal(cpal::Stream),
+    Null(NullSink),
+}
+
+struct NullSink {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl NullSink {
+    const BLOCK: usize = 480;
+
+    fn start(
+        mut consumer: rtrb::Consumer<[f32; 2]>,
+        cursors: Arc<PcmRingCursors>,
+        sample_rate: u32,
+        fast_mode: bool,
+    ) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("mz-desk-null-sink".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let mut drained: u64 = 0;
+                while !quit.load(Ordering::Relaxed) {
+                    if fast_mode {
+                        let mut popped = 0u64;
+                        for _ in 0..Self::BLOCK {
+                            if consumer.pop().is_ok() {
+                                popped += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if popped > 0 {
+                            cursors.commit_read(popped);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    } else {
+                        let due = (t0.elapsed().as_secs_f64() * sample_rate as f64) as u64;
+                        while drained + Self::BLOCK as u64 <= due {
+                            let mut popped = 0u64;
+                            for _ in 0..Self::BLOCK {
+                                if consumer.pop().is_ok() {
+                                    popped += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if popped > 0 {
+                                cursors.commit_read(popped);
+                            }
+                            drained += Self::BLOCK as u64;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for NullSink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn cpal_error_is_fatal(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
+impl EngineHandle {
+    /// Start the live synthesis worker and audio output sink (`cpal` if `!silent`, else `NullSink`).
+    ///
+    /// **Safety:** When `silent == true`, `cpal` is NEVER called and zero audio devices are opened.
+    pub fn start(
+        ws: CompiledWorkspace,
+        initial_tick: ScoreTick,
+        silent: bool,
+        fast_null_sink: bool,
+        waker: Option<Waker>,
+    ) -> Result<Self> {
+        let (producer, consumer) = rtrb::RingBuffer::<[f32; 2]>::new(RING_CAPACITY_FRAMES);
+        let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+
+        let topo = ensure_renderable_topology(&ws);
+        let initial_secs = topo.spine.ticks_to_seconds(initial_tick).0;
+        let initial_frame = (initial_secs * DEFAULT_SAMPLE_RATE as f64).round().max(0.0) as u64;
+        let mut init_snap = ShmTelemetrySnapshot {
+            sequence: 1,
+            playing: 0,
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            current_frame: initial_frame,
+            current_tick: initial_tick.0,
+            underrun_count: 0,
+            cpu_load_permille: 0,
+            active_strips: (topo.tracks.len() + topo.buses.len().saturating_sub(1)).min(64) as u32,
+            ..ShmTelemetrySnapshot::default()
+        };
+        init_snap.sample_rate = DEFAULT_SAMPLE_RATE;
+
+        let telemetry = Arc::new(SharedTelemetry::new(
+            init_snap,
+            if silent {
+                "silent (no audio)".into()
+            } else {
+                "live".into()
+            },
+        ));
+
+        let (sink, out_rate) = if silent {
+            let null = NullSink::start(consumer, cursors.clone(), DEFAULT_SAMPLE_RATE, fast_null_sink)?;
+            (OutputSink::Null(null), DEFAULT_SAMPLE_RATE)
+        } else {
+            match open_cpal_sink(consumer, cursors.clone(), telemetry.clone()) {
+                Ok((stream, sr, name)) => {
+                    *telemetry.output_label.lock().unwrap() = name;
+                    (OutputSink::Cpal(stream), sr)
+                }
+                Err(err) => {
+                    *telemetry.audio_error.lock().unwrap() =
+                        Some(format!("Audio device unavailable ({err}); falling back to silent sink"));
+                    *telemetry.output_label.lock().unwrap() = "silent (fallback)".into();
+                    // Re-create ring for fallback null sink since consumer was moved into attempt
+                    return Self::start(ws, initial_tick, true, fast_null_sink, waker);
+                }
+            }
+        };
+
+        let worker_cursors = cursors.clone();
+        let worker_tel = telemetry.clone();
+        let worker_stop = stop_flag.clone();
+        let worker = std::thread::Builder::new()
+            .name("mz-desk-engine".into())
+            .spawn(move || {
+                let mut rt = EngineWorker::new(
+                    ws,
+                    initial_tick,
+                    out_rate,
+                    producer,
+                    worker_cursors,
+                    worker_tel,
+                    waker,
+                    !silent,
+                );
+                rt.run(cmd_rx, worker_stop);
+            })
+            .context("spawning mz-desk-engine worker thread")?;
+
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                cmd_tx,
+                telemetry,
+                cursors,
+                silent,
+                stop_flag,
+                worker: Mutex::new(Some(worker)),
+                sink: Mutex::new(Some(sink)),
+            }),
+        })
+    }
+
+    pub fn send(&self, cmd: EngineCmd) {
+        let _ = self.inner.cmd_tx.send(cmd);
+    }
+
+    pub fn telemetry(&self) -> ShmTelemetrySnapshot {
+        self.inner.telemetry.read()
+    }
+
+    pub fn telemetry_seq(&self) -> u64 {
+        self.inner.telemetry.sequence()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.telemetry.is_active()
+    }
+
+    pub fn output_label(&self) -> String {
+        self.inner.telemetry.output_label()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.inner.telemetry.take_error()
+    }
+
+    pub fn underrun_count(&self) -> u64 {
+        self.inner.cursors.underrun_count()
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.inner.silent
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.inner.cmd_tx.send(EngineCmd::Shutdown);
+    }
+}
+
+fn open_cpal_sink(
+    mut consumer: rtrb::Consumer<[f32; 2]>,
+    cursors: Arc<PcmRingCursors>,
+    telemetry: Arc<SharedTelemetry>,
+) -> Result<(cpal::Stream, u32, String)> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .context("no default audio output device")?;
+    let dev_name = device
+        .description()
+        .ok()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|| "audio out".into());
+    let config = device.default_output_config()?.config();
+    let channels = config.channels as usize;
+    let out_rate = config.sample_rate;
+    let err_tel = telemetry.clone();
+
+    let stream = device.build_output_stream::<f32, _, _>(
+        config,
+        move |out: &mut [f32], _| {
+            let frames = out.len() / channels.max(1);
+            let mut popped = 0u64;
+            for frame in out.chunks_mut(channels.max(1)) {
+                if let Ok([l, r]) = consumer.pop() {
+                    popped += 1;
+                    for (ch, slot) in frame.iter_mut().enumerate() {
+                        *slot = if ch == 0 { l } else { r };
+                    }
+                } else {
+                    frame.fill(0.0);
+                }
+            }
+            if popped > 0 {
+                cursors.commit_read(popped);
+            } else if frames > 0 && telemetry.is_active() {
+                cursors.commit_read(frames as u64);
+            }
+        },
+        move |err| {
+            if !cpal_error_is_fatal(err.kind()) {
+                return;
+            }
+            *err_tel.audio_error.lock().unwrap() = Some(format!("Audio stream error: {err}"));
+        },
+        None,
+    )?;
+    stream.play()?;
+    Ok((stream, out_rate, dev_name))
+}
+
+struct EngineWorker {
+    topo: SessionTopology,
+    executor: Option<GraphExecutor>,
+    lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    strip_nodes: Vec<NodeId>,
+    mix_overrides: BTreeMap<NodeId, LiveMixOverride>,
+    pending_gestures: Vec<(NodeId, GestureEvent)>,
+    active_live_voices: BTreeSet<(NodeId, u16, u64)>,
+    audition_tail_frames: usize,
+    bounce_player: BouncePlayer,
+    abx_side: AbxSide,
+    abx_hidden_x_is_b: bool,
+    sample_rate: u32,
+    playing: bool,
+    looping: bool,
+    loop_span: Option<TickSpan>,
+    current_frame: u64,
+    total_frames: u64,
+    seq: u64,
+    producer: rtrb::Producer<[f32; 2]>,
+    cursors: Arc<PcmRingCursors>,
+    telemetry: Arc<SharedTelemetry>,
+    shm_writer: Option<TelemetryShmWriter>,
+    waker: Option<Waker>,
+    out_l: [f32; ENGINE_BLOCK_FRAMES],
+    out_r: [f32; ENGINE_BLOCK_FRAMES],
+    strip_peaks_l: [f32; 64],
+    strip_peaks_r: [f32; 64],
+    smooth_master_l: f32,
+    smooth_master_r: f32,
+    smooth_strip_l: [f32; 64],
+    smooth_strip_r: [f32; 64],
+}
+
+impl EngineWorker {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ws: CompiledWorkspace,
+        initial_tick: ScoreTick,
+        sample_rate: u32,
+        producer: rtrb::Producer<[f32; 2]>,
+        cursors: Arc<PcmRingCursors>,
+        telemetry: Arc<SharedTelemetry>,
+        waker: Option<Waker>,
+        enable_shm: bool,
+    ) -> Self {
+        let shm_writer = if enable_shm {
+            let path = xdg_runtime_dir().join("telemetry.shm");
+            TelemetryShmWriter::create(&path).ok()
+        } else {
+            None
+        };
+        let mut worker = Self {
+            topo: SessionTopology::default(),
+            executor: None,
+            lowered_by_inst: BTreeMap::new(),
+            strip_nodes: Vec::new(),
+            mix_overrides: BTreeMap::new(),
+            pending_gestures: Vec::new(),
+            active_live_voices: BTreeSet::new(),
+            audition_tail_frames: 0,
+            bounce_player: BouncePlayer::default(),
+            abx_side: AbxSide::A,
+            abx_hidden_x_is_b: true,
+            sample_rate: sample_rate.max(8_000),
+            playing: false,
+            looping: true,
+            loop_span: None,
+            current_frame: 0,
+            total_frames: sample_rate as u64 * 8,
+            seq: 1,
+            producer,
+            cursors,
+            telemetry,
+            shm_writer,
+            waker,
+            out_l: [0.0; ENGINE_BLOCK_FRAMES],
+            out_r: [0.0; ENGINE_BLOCK_FRAMES],
+            strip_peaks_l: [0.0; 64],
+            strip_peaks_r: [0.0; 64],
+            smooth_master_l: 0.0,
+            smooth_master_r: 0.0,
+            smooth_strip_l: [0.0; 64],
+            smooth_strip_r: [0.0; 64],
+        };
+        worker.load_workspace(&ws, Some(initial_tick));
+        worker.publish_snapshot(0);
+        worker
+    }
+
+    fn load_workspace(&mut self, ws: &CompiledWorkspace, seek_to: Option<ScoreTick>) {
+        let topo = ensure_renderable_topology(ws);
+        let mut lowered = BTreeMap::new();
+        for tr in &topo.tracks {
+            if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
+                && let Some(part) = ws.parts.get(part_id)
+                && let Ok(tones) = lower_part(part, &topo.spine)
+            {
+                let allocs = allocate_voices(&tones);
+                lowered.insert(inst_node, (tones, allocs));
+            }
+        }
+
+        let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+        for dev in &topo.devices {
+            let mut k = instantiate_kernel(dev, self.sample_rate);
+            k.reset(self.sample_rate);
+            kernels.insert(dev.node_id, k);
+        }
+        let executor = GraphExecutor::new(&topo, kernels).ok();
+
+        let mut strip_nodes = Vec::new();
+        for tr in &topo.tracks {
+            if let Some(nid) = tr.insert_nodes.last().copied().or(tr.instrument_node) {
+                strip_nodes.push(nid);
+            }
+        }
+        for bus in &topo.buses {
+            if bus.bus_id != "master" {
+                strip_nodes.push(bus.insert_nodes.last().copied().unwrap_or(bus.node_id));
+            }
+        }
+        strip_nodes.truncate(64);
+
+        let end_tick = topo
+            .spine
+            .sections
+            .last()
+            .map(|s| s.span.end)
+            .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+        let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
+        self.total_frames = ((total_secs * self.sample_rate as f64).ceil() as u64).max(256);
+        self.topo = topo;
+        self.lowered_by_inst = lowered;
+        self.executor = executor;
+        self.strip_nodes = strip_nodes;
+
+        if let Some(t) = seek_to {
+            let secs = self.topo.spine.ticks_to_seconds(t).0;
+            self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
+                .min(self.total_frames.saturating_sub(1));
+        } else {
+            self.current_frame = self.current_frame.min(self.total_frames.saturating_sub(1));
+        }
+    }
+
+    fn run(&mut self, cmd_rx: mpsc::Receiver<EngineCmd>, stop_flag: Arc<AtomicBool>) {
+        while !stop_flag.load(Ordering::Relaxed) {
+            // Drain all pending commands
+            let mut should_exit = false;
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => {
+                        if self.handle_cmd(cmd) {
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        should_exit = true;
+                        break;
+                    }
+                }
+            }
+            if should_exit {
+                break;
+            }
+
+            let audition_active =
+                !self.active_live_voices.is_empty() || self.audition_tail_frames > 0 || !self.pending_gestures.is_empty();
+            let active = self.playing || audition_active;
+
+            if !active {
+                // Smoothly decay meters to 0 when paused & idle
+                let mut changed = false;
+                if self.smooth_master_l > 0.001 || self.smooth_master_r > 0.001 {
+                    self.smooth_master_l *= 0.72;
+                    self.smooth_master_r *= 0.72;
+                    if self.smooth_master_l < 0.001 {
+                        self.smooth_master_l = 0.0;
+                    }
+                    if self.smooth_master_r < 0.001 {
+                        self.smooth_master_r = 0.0;
+                    }
+                    changed = true;
+                }
+                for i in 0..self.strip_nodes.len().min(64) {
+                    if self.smooth_strip_l[i] > 0.001 || self.smooth_strip_r[i] > 0.001 {
+                        self.smooth_strip_l[i] *= 0.72;
+                        self.smooth_strip_r[i] *= 0.72;
+                        if self.smooth_strip_l[i] < 0.001 {
+                            self.smooth_strip_l[i] = 0.0;
+                        }
+                        if self.smooth_strip_r[i] < 0.001 {
+                            self.smooth_strip_r[i] = 0.0;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.publish_snapshot(0);
+                }
+                match cmd_rx.recv_timeout(Duration::from_millis(16)) {
+                    Ok(cmd) => {
+                        if self.handle_cmd(cmd) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                continue;
+            }
+
+            // Wait until the SPSC ring has room for at least one block (keep latency low ~10-20ms)
+            if self.producer.slots() < ENGINE_BLOCK_FRAMES {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+
+            self.render_one_block();
+        }
+    }
+
+    /// Returns `true` on Shutdown.
+    fn handle_cmd(&mut self, cmd: EngineCmd) -> bool {
+        match cmd {
+            EngineCmd::Play => {
+                self.playing = true;
+                self.publish_snapshot(0);
+            }
+            EngineCmd::Pause => {
+                self.playing = false;
+                if let Some(exec) = self.executor.as_mut() {
+                    exec.reset_all(self.sample_rate);
+                }
+                self.publish_snapshot(0);
+            }
+            EngineCmd::Toggle => {
+                self.playing = !self.playing;
+                if !self.playing
+                    && let Some(exec) = self.executor.as_mut()
+                {
+                    exec.reset_all(self.sample_rate);
+                }
+                self.publish_snapshot(0);
+            }
+            EngineCmd::SeekTick(tick) => {
+                let secs = self.topo.spine.ticks_to_seconds(tick).0;
+                self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
+                    .min(self.total_frames.saturating_sub(1));
+                self.bounce_player.seek_secs(secs);
+                if let Some(exec) = self.executor.as_mut() {
+                    exec.reset_all(self.sample_rate);
+                }
+                self.publish_snapshot(0);
+            }
+            EngineCmd::SetLoop(span) => {
+                self.loop_span = span;
+            }
+            EngineCmd::SetLooping(l) => {
+                self.looping = l;
+            }
+            EngineCmd::SetTrackMix { node_id, mix } => {
+                self.mix_overrides.insert(node_id, mix);
+            }
+            EngineCmd::SetAllMix(map) => {
+                self.mix_overrides = map;
+            }
+            EngineCmd::SetDeviceParam {
+                node_id,
+                param,
+                value,
+            } => {
+                self.pending_gestures.push((
+                    node_id,
+                    GestureEvent {
+                        sample_offset: 0,
+                        kind: GestureKind::ParamSet { param, value },
+                    },
+                ));
+                self.audition_tail_frames = self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES);
+            }
+            EngineCmd::LiveGesture { node_id, kind } => {
+                match kind {
+                    GestureKind::NoteOn {
+                        voice_slot,
+                        tone_id,
+                        ..
+                    } => {
+                        self.active_live_voices.insert((node_id, voice_slot, tone_id.0));
+                        self.audition_tail_frames = self.sample_rate as usize;
+                    }
+                    GestureKind::NoteOff {
+                        voice_slot,
+                        tone_id,
+                        ..
+                    } => {
+                        self.active_live_voices
+                            .remove(&(node_id, voice_slot, tone_id.0));
+                        self.audition_tail_frames = self.audition_tail_frames.max(self.sample_rate as usize / 2);
+                    }
+                    _ => {
+                        self.audition_tail_frames = self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES);
+                    }
+                }
+                self.pending_gestures.push((
+                    node_id,
+                    GestureEvent {
+                        sample_offset: 0,
+                        kind,
+                    },
+                ));
+            }
+            EngineCmd::AllNotesOff => {
+                let voices: Vec<_> = self.active_live_voices.iter().copied().collect();
+                self.active_live_voices.clear();
+                for (node_id, voice_slot, tone_id) in voices {
+                    self.pending_gestures.push((
+                        node_id,
+                        GestureEvent {
+                            sample_offset: 0,
+                            kind: GestureKind::NoteOff {
+                                voice_slot,
+                                tone_id: DefId(tone_id),
+                                release_velocity: 0.0,
+                            },
+                        },
+                    ));
+                }
+                self.audition_tail_frames = self.audition_tail_frames.min(ENGINE_BLOCK_FRAMES * 4);
+            }
+            EngineCmd::LoadWorkspace(ws) => {
+                self.load_workspace(&ws, None);
+                self.publish_snapshot(0);
+            }
+            EngineCmd::LoadAbxClips {
+                clips,
+                offset_secs,
+                enabled,
+            } => {
+                self.bounce_player.load(clips, offset_secs, enabled);
+                self.apply_abx_side();
+                self.publish_snapshot(0);
+            }
+            EngineCmd::SwitchAbx(side) => {
+                self.abx_side = side;
+                self.apply_abx_side();
+            }
+            EngineCmd::SetAbxCompareActive(active) => {
+                self.bounce_player.enabled = active && self.bounce_player.has_clips();
+            }
+            EngineCmd::Shutdown => return true,
+        }
+        false
+    }
+
+    fn apply_abx_side(&mut self) {
+        let idx = match self.abx_side {
+            AbxSide::A => 0,
+            AbxSide::B => 1,
+            AbxSide::X => usize::from(self.abx_hidden_x_is_b),
+        };
+        self.bounce_player.switch(idx);
+    }
+
+    fn render_one_block(&mut self) {
+        let t_start = Instant::now();
+        let n = ENGINE_BLOCK_FRAMES;
+        let sample_rate = self.sample_rate;
+
+        let (master_l, master_r) = if self.playing && self.bounce_player.enabled && self.bounce_player.has_clips() {
+            let (ml, mr) = self.bounce_player.render_block(
+                sample_rate,
+                &mut self.out_l[..n],
+                &mut self.out_r[..n],
+                self.looping,
+            );
+            let piece_secs = self.bounce_player.offset_secs + self.bounce_player.pos_secs;
+            self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
+            self.strip_peaks_l.fill(0.0);
+            self.strip_peaks_r.fill(0.0);
+            (ml, mr)
+        } else if let Some(exec) = self.executor.as_mut() {
+            let playing = self.playing;
+            let frame_pos = self.current_frame;
+            let lowered = &self.lowered_by_inst;
+            let topo = &self.topo;
+            let pending = std::mem::take(&mut self.pending_gestures);
+
+            let (ml, mr) = exec.render_block_live(
+                &topo.spine,
+                sample_rate,
+                frame_pos,
+                n,
+                |node_id, slice, out_events| {
+                    if playing {
+                        let (tones, allocs) = lowered
+                            .get(&node_id)
+                            .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+                        let score_evs = lower_to_gestures(
+                            tones,
+                            allocs,
+                            &topo.automations,
+                            Some(node_id),
+                            &topo.spine,
+                            sample_rate,
+                            slice.start_frame,
+                            slice.frames,
+                        );
+                        out_events.extend(score_evs);
+                    }
+                    for &(target_node, ev) in &pending {
+                        if target_node == node_id {
+                            out_events.push(ev);
+                        }
+                    }
+                },
+                &self.mix_overrides,
+                &self.strip_nodes,
+                &mut self.out_l[..n],
+                &mut self.out_r[..n],
+                &mut self.strip_peaks_l[..self.strip_nodes.len()],
+                &mut self.strip_peaks_r[..self.strip_nodes.len()],
+            );
+
+            if playing {
+                self.advance_playhead(n as u64);
+            }
+            if self.active_live_voices.is_empty() && self.audition_tail_frames > 0 {
+                self.audition_tail_frames = self.audition_tail_frames.saturating_sub(n);
+            }
+            (ml, mr)
+        } else {
+            self.out_l[..n].fill(0.0);
+            self.out_r[..n].fill(0.0);
+            if self.playing {
+                self.advance_playhead(n as u64);
+            }
+            (0.0, 0.0)
+        };
+
+        // Push stereo block into SPSC ring buffer
+        let mut written = 0u64;
+        for i in 0..n {
+            if self.producer.push([self.out_l[i], self.out_r[i]]).is_ok() {
+                written += 1;
+            } else {
+                break;
+            }
+        }
+        if written > 0 {
+            self.cursors.commit_write(written);
+        }
+
+        // Smooth meter ballistics (fast attack, smooth release)
+        self.smooth_master_l = master_l.max(self.smooth_master_l * 0.86);
+        self.smooth_master_r = master_r.max(self.smooth_master_r * 0.86);
+        for i in 0..self.strip_nodes.len().min(64) {
+            self.smooth_strip_l[i] = self.strip_peaks_l[i].max(self.smooth_strip_l[i] * 0.86);
+            self.smooth_strip_r[i] = self.strip_peaks_r[i].max(self.smooth_strip_r[i] * 0.86);
+        }
+
+        let block_budget_us = (n as f64 / sample_rate as f64) * 1_000_000.0;
+        let elapsed_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
+        let cpu_permille = ((elapsed_us / block_budget_us.max(1.0)) * 1000.0)
+            .clamp(0.0, 9999.0) as u32;
+
+        self.publish_snapshot(cpu_permille);
+    }
+
+    fn advance_playhead(&mut self, frames: u64) {
+        let next = self.current_frame.saturating_add(frames);
+        if self.looping
+            && let Some(span) = self.loop_span
+            && span.end > span.start
+        {
+            let start_s = self.topo.spine.ticks_to_seconds(span.start).0;
+            let end_s = self.topo.spine.ticks_to_seconds(span.end).0;
+            let loop_start = (start_s * self.sample_rate as f64).round().max(0.0) as u64;
+            let loop_end = ((end_s * self.sample_rate as f64).round().max(0.0) as u64)
+                .max(loop_start + ENGINE_BLOCK_FRAMES as u64);
+            if next >= loop_end {
+                self.current_frame = loop_start;
+                if let Some(exec) = self.executor.as_mut() {
+                    exec.reset_all(self.sample_rate);
+                }
+                return;
+            }
+        }
+        if next >= self.total_frames {
+            if self.looping {
+                self.current_frame = 0;
+                if let Some(exec) = self.executor.as_mut() {
+                    exec.reset_all(self.sample_rate);
+                }
+            } else {
+                self.current_frame = self.total_frames;
+                self.playing = false;
+            }
+        } else {
+            self.current_frame = next;
+        }
+    }
+
+    fn publish_snapshot(&mut self, cpu_permille: u32) {
+        self.seq = self.seq.wrapping_add(1);
+        let secs = Seconds(self.current_frame as f64 / self.sample_rate as f64);
+        let tick = seconds_to_tick(&self.topo.spine, secs);
+        let mut snap = ShmTelemetrySnapshot {
+            sequence: self.seq,
+            playing: u32::from(self.playing),
+            sample_rate: self.sample_rate,
+            current_frame: self.current_frame,
+            current_tick: tick.0,
+            underrun_count: self.cursors.underrun_count(),
+            cpu_load_permille: cpu_permille,
+            active_strips: self.strip_nodes.len().min(64) as u32,
+            master_peak_l: self.smooth_master_l,
+            master_peak_r: self.smooth_master_r,
+            strip_peak_l: self.smooth_strip_l,
+            strip_peak_r: self.smooth_strip_r,
+            ..ShmTelemetrySnapshot::default()
+        };
+        if snap.sample_rate == 0 {
+            snap.sample_rate = DEFAULT_SAMPLE_RATE;
+        }
+        let auditioning = !self.active_live_voices.is_empty() || self.audition_tail_frames > 0;
+        self.telemetry.publish(snap, auditioning);
+        if let Some(writer) = &mut self.shm_writer {
+            writer.publish(&snap);
+        }
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
+}
+
+/// Invert `FormSpine::ticks_to_seconds` monotonically via binary search so telemetry
+/// `current_tick` matches exact tempo curves (including `LinearRamp`).
+pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
+    let end = spine
+        .sections
+        .last()
+        .map(|s| s.span.end.0)
+        .unwrap_or(CANONICAL_PPQ * 16);
+    if target.0 <= 0.0 || end <= 0 {
+        return ScoreTick::ZERO;
+    }
+    let total_s = spine.ticks_to_seconds(ScoreTick(end)).0;
+    if target.0 >= total_s {
+        return ScoreTick(end);
+    }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = end;
+    for _ in 0..36 {
+        let mid = lo + (hi - lo) / 2;
+        if spine.ticks_to_seconds(ScoreTick(mid)).0 < target.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    ScoreTick(hi)
+}

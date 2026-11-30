@@ -1,28 +1,42 @@
-//! Studio session state for `mz desk`: `SessionTopology`, `FormSpine`,
-//! `ShmTelemetrySnapshot`, `SketchRoll`, `KeyboardState`, A/B/X blind listening,
-//! `.muzdesk/{notes,requests,answers,changes}` records, and `DeviceSpec` mixer strips.
+//! Live studio session state for `mz desk`: real `CompiledWorkspace`,
+//! `DeskAudioEngine`, 60fps `LiveBindings`, `FormSpine` timeline & camera,
+//! `SketchRoll`, `KeyboardState` + `NoodleBuffer`, `LibraryState`, `WorkspaceWatcher`,
+//! A/B/X `BouncePlayer`, and `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
-use muz_kb::KeyboardState;
+use crate::clock::{Every, LiveBindings};
+use crate::engine::{
+    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_default_or_target,
+    compile_embedded_centrifuge, ensure_renderable_topology, first_sounding_tick,
+    render_workspace_span_clip,
+};
+use crate::library::LibraryState;
+use crate::mix::{compute_live_mix_overrides, format_param_value, norm_to_param, param_to_norm};
+use crate::noodle::NoodleBuffer;
+use crate::player::BounceClip;
+use crate::watcher::{WatchEvent, WorkspaceWatcher};
+use muz_kb::{KeyboardEvent, KeyboardState};
 use muz_proto::{
-    AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestCandidate,
-    RequestRecord, ScoreOverrideMode, ScoreOverrideOp, ShmTelemetrySnapshot, SketchCoordinateSpace,
-    SketchNoteAtom,
+    AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp,
+    RequestRecord, ShmTelemetrySnapshot, SketchCoordinateSpace,
 };
-use muz_sketch::{GridDivision, IncomingSustain, SketchRoll};
+use muz_score::{CompiledWorkspace, ScoreEvent, apply_change_to_workspace, resolve_pitch};
+use muz_sketch::{GridDivision, SketchRoll};
 use muz_types::{
-    AudioEdge, BoundaryPolicy, BusBinding, CANONICAL_PPQ, ChordSpec, DefId, DeviceCategory,
-    DeviceInstanceSpec, DeviceSpec, FormSpine, KeyMode, KeySignature, LensKind, Meter, NodeId,
-    OccurrencePath, ParamIdx, ParamScale, ParamSpec, PitchClass, RenderHorizon, ScoreTick, Seconds,
-    SectionSpine, SessionTopology, TempoCurve, TickSpan, TrackBinding, VocalMode, VoiceMode,
+    BoundaryPolicy, CANONICAL_PPQ, LensKind, Meter, NodeId, OccurrencePath, ParamIdx, ParamScale,
+    RenderHorizon, ScoreTick, Seconds, SectionSpine, SessionTopology, TempoCurve, TickSpan,
 };
-use std::collections::BTreeMap;
-use std::path::Path;
+use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
+use rune::{TextEdit, Tx, Waker};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// Launch configuration for `mz desk` (interactive or headless `--check-render`).
+/// Launch configuration for `mz desk` (interactive, `--check-render`, or `--check-engine`).
 #[derive(Clone, Debug)]
 pub struct DeskLaunchOptions {
     pub project_path: Option<String>,
     pub check_render_out: Option<String>,
+    pub scene: Option<String>,
+    pub check_engine: bool,
     pub silent: bool,
     pub viewport: (u32, u32),
     pub scale: f32,
@@ -33,6 +47,8 @@ impl Default for DeskLaunchOptions {
         Self {
             project_path: None,
             check_render_out: None,
+            scene: None,
+            check_engine: false,
             silent: false,
             viewport: (1680, 980),
             scale: 1.0,
@@ -45,14 +61,33 @@ impl DeskLaunchOptions {
         Self {
             project_path: None,
             check_render_out: Some(out_path.into()),
+            scene: None,
+            check_engine: false,
             silent: true,
             viewport: (width, height),
             scale: 1.0,
         }
     }
 
+    pub fn check_engine(project_path: Option<String>) -> Self {
+        Self {
+            project_path,
+            check_render_out: None,
+            scene: None,
+            check_engine: true,
+            silent: true,
+            viewport: (1680, 980),
+            scale: 1.0,
+        }
+    }
+
     pub fn with_project(mut self, path: impl Into<String>) -> Self {
         self.project_path = Some(path.into());
+        self
+    }
+
+    pub fn with_scene(mut self, scene: impl Into<String>) -> Self {
+        self.scene = Some(scene.into());
         self
     }
 
@@ -85,6 +120,8 @@ pub struct AbxState {
     pub active: AbxSide,
     pub hidden_x_is_b: bool,
     pub revealed: bool,
+    pub compare_active: bool,
+    pub clips_loaded: bool,
     pub label_a: String,
     pub label_b: String,
     pub lufs_a: f32,
@@ -133,6 +170,7 @@ pub enum RailTab {
     Overview,
     Collab,
     CstInspector,
+    Source,
 }
 
 /// A staged `.muzdesk/changes/<ulid>.toml` record annotated with its static lens grade.
@@ -144,10 +182,17 @@ pub struct ChangeCard {
     pub needs_generalize: bool,
 }
 
-/// Compact parameter readout for a channel strip knob/control driven by `DeviceSpec`.
+/// Live interactive parameter readout bound to a real `DeviceInstanceSpec` node & `ParamSpec`.
 #[derive(Clone, Debug)]
 pub struct StripParamReadout {
+    pub node_id: NodeId,
+    pub node_path: String,
+    pub param_idx: ParamIdx,
+    pub param_id: String,
     pub label: String,
+    pub scale: ParamScale,
+    pub value: f32,
+    pub default_value: f32,
     pub formatted: String,
     pub normalized: f32,
 }
@@ -156,11 +201,13 @@ pub struct StripParamReadout {
 #[derive(Clone, Debug)]
 pub struct StripInfo {
     pub id: String,
+    pub node_id: NodeId,
     pub device_label: String,
     pub is_bus: bool,
     pub output_target: String,
     pub horizon: RenderHorizon,
     pub gain_db: f32,
+    pub default_gain_db: f32,
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
@@ -178,10 +225,60 @@ pub struct TimelineClip {
     pub velocity: f32,
 }
 
+/// Horizontal zoom/pan camera for the arrangement timeline.
+#[derive(Clone, Copy, Debug)]
+pub struct ArrangementCamera {
+    /// Zoom factor (`1.0` = full piece fits timeline width; `> 1.0` zooms in).
+    pub zoom: f32,
+    /// Normalized horizontal scroll offset in `0.0..=(1.0 - 1.0/zoom)`.
+    pub scroll_norm: f32,
+}
+
+impl Default for ArrangementCamera {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            scroll_norm: 0.0,
+        }
+    }
+}
+
+impl ArrangementCamera {
+    /// Map a `ScoreTick` to X coordinate in `0..timeline_w`.
+    pub fn tick_to_x(self, tick: ScoreTick, total_ticks: f32, timeline_w: f32) -> f32 {
+        let norm = tick.0 as f32 / total_ticks.max(1.0);
+        (norm - self.scroll_norm) * self.zoom * timeline_w
+    }
+
+    /// Map an X coordinate inside `0..timeline_w` back to `ScoreTick`.
+    pub fn x_to_tick(self, x: f32, total_ticks: f32, timeline_w: f32) -> ScoreTick {
+        let norm = (self.scroll_norm + (x / (self.zoom * timeline_w.max(1.0)))).clamp(0.0, 1.0);
+        ScoreTick((norm * total_ticks.max(1.0)).round() as i64)
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        let max_scroll = (1.0 - 1.0 / self.zoom.max(1.0)).max(0.0);
+        self.scroll_norm = self.scroll_norm.clamp(0.0, max_scroll);
+    }
+}
+
+/// Wrapper around `Option<Waker>` implementing `Debug` so `DeskState` stays `#[derive(Debug)]`.
+#[derive(Clone, Default)]
+pub struct DeskWaker(pub Option<Waker>);
+
+impl std::fmt::Debug for DeskWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeskWaker").field(&self.0.is_some()).finish()
+    }
+}
+
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
+    pub workspace: CompiledWorkspace,
     pub topology: SessionTopology,
+    pub project_root: Option<PathBuf>,
+    pub compile_target_path: Option<PathBuf>,
     pub telemetry: ShmTelemetrySnapshot,
     pub viewport: (f32, f32),
     pub silent: bool,
@@ -190,807 +287,285 @@ pub struct DeskState {
     pub lease_status: String,
     pub playing: bool,
     pub looping: bool,
+    pub loop_span: Option<TickSpan>,
+    pub camera: ArrangementCamera,
     pub abx: AbxState,
     pub dock_mode: DockMode,
     pub rail_tab: RailTab,
     pub selected_track: usize,
+    pub selected_flow_node: Option<NodeId>,
     pub sketch: SketchRoll,
+    pub sketch_section_id: String,
     pub keyboard: KeyboardState,
+    pub qwerty_armed: bool,
+    pub noodle: NoodleBuffer,
     pub notes: Vec<NoteRecord>,
     pub requests: Vec<RequestRecord>,
     pub answers: Vec<AnswerRecord>,
     pub changes: Vec<ChangeCard>,
+    pub note_draft: TextEdit,
+    pub answer_comment: TextEdit,
+    pub source_file_idx: usize,
     pub strips: Vec<StripInfo>,
     pub timeline_clips: Vec<TimelineClip>,
+    pub library: LibraryState,
+    pub auto_follow: bool,
+    pub pending_workspace: Option<CompiledWorkspace>,
+    pub live: LiveBindings,
+    pub engine: Option<EngineHandle>,
+    pub watcher: Option<WorkspaceWatcher>,
+    pub waker: DeskWaker,
     pub last_status: String,
+    pub last_telemetry_seq: u64,
+    pub last_chord_sync: String,
+    pub last_section_sync: String,
+    pub collab_poll: Every<1000>,
+    pub drag_snapshot: Option<(f32, f32)>,
 }
 
 impl DeskState {
-    /// Construct the canonical `centrifuge` studio companion session matching
-    /// `docs/architecture.md` with realistic telemetry, sketch roll, keyboard guide,
-    /// device specs, render horizons, and `.muzdesk` collaboration cards.
+    /// Fallback default initializer for `AppSpec::new` (live runs inject state via `App::init`).
+    pub fn default_init() -> Self {
+        Self::load_default_or_path(None, false)
+    }
+
+    /// Construct a live session from the embedded/on-disk `examples/centrifuge_band.mz` piece.
     pub fn demo_session(silent: bool) -> Self {
-        let bar44 = Meter { beats: 4, unit: 4 }.bar_ticks().0;
-        let bar78 = Meter { beats: 7, unit: 8 }.bar_ticks().0;
+        let ws = compile_embedded_centrifuge();
+        Self::from_compiled_workspace(ws, None, None, silent, "Loaded centrifuge_band.mz".into())
+    }
 
-        let em7 = chord("Em7", PitchClass::E, &[0, 3, 7, 10], PitchClass::E);
-        let cmaj7 = chord("Cmaj7", PitchClass::C, &[0, 4, 7, 11], PitchClass::C);
-        let g_maj = chord("G", PitchClass::G, &[0, 4, 7], PitchClass::G);
-        let d_fsharp = chord("D/F#", PitchClass::D, &[0, 4, 7], PitchClass::Fs);
-        let d6 = chord("D6", PitchClass::D, &[0, 4, 7, 9], PitchClass::D);
-        let em9 = chord("Em9", PitchClass::E, &[0, 3, 7, 10, 14], PitchClass::E);
-        let bm7 = chord("Bm7", PitchClass::B, &[0, 3, 7, 10], PitchClass::B);
+    /// Resolve and load either an explicit path or the default piece (CWD `.mz` ->
+    /// `examples/centrifuge_band.mz` -> embedded `centrifuge_band.mz`).
+    pub fn load_default_or_path(path: Option<&Path>, silent: bool) -> Self {
+        let (ws, root, status) = compile_default_or_target(path);
+        let target_path = path
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let p = PathBuf::from("examples/centrifuge_band.mz");
+                p.is_file().then_some(p)
+            });
+        let mut st = Self::from_compiled_workspace(ws, root.clone(), target_path, silent, status);
+        if let Some(dir) = &root {
+            st.reload_collaboration_from_disk(dir);
+        }
+        st
+    }
 
-        // Sections: intro(4) verse#1(4) chorus#1(4) verse#2(4) bridge#1(4 in 7/8) outro#1(4 ramp)
-        let s0 = 0;
-        let s1 = s0 + bar44 * 4;
-        let s2 = s1 + bar44 * 4;
-        let s3 = s2 + bar44 * 4;
-        let s4 = s3 + bar44 * 4;
-        let s5 = s4 + bar78 * 4;
-        let s6 = s5 + bar44 * 4;
+    /// Load a project file or directory (including `.muzdesk/{notes,requests,answers,changes}`).
+    pub fn load_project_dir(path: &Path, silent: bool) -> Self {
+        Self::load_default_or_path(Some(path), silent)
+    }
 
-        let sections = vec![
-            SectionSpine {
-                id: "intro".into(),
-                span: TickSpan {
-                    start: ScoreTick(s0),
-                    end: ScoreTick(s1),
-                },
-                meter: Meter { beats: 4, unit: 4 },
-                tempo: TempoCurve::ConstantBpm(124.0),
-                harmony: vec![
-                    (ScoreTick(s0), em7.clone()),
-                    (ScoreTick(s0 + bar44 * 2), cmaj7.clone()),
-                ],
-            },
-            SectionSpine {
-                id: "verse#1".into(),
-                span: TickSpan {
-                    start: ScoreTick(s1),
-                    end: ScoreTick(s2),
-                },
-                meter: Meter { beats: 4, unit: 4 },
-                tempo: TempoCurve::ConstantBpm(124.0),
-                harmony: vec![
-                    (ScoreTick(s1), em7.clone()),
-                    (ScoreTick(s1 + bar44), cmaj7.clone()),
-                    (ScoreTick(s1 + bar44 * 2), g_maj.clone()),
-                    (ScoreTick(s1 + bar44 * 3), d_fsharp.clone()),
-                ],
-            },
-            SectionSpine {
-                id: "chorus#1".into(),
-                span: TickSpan {
-                    start: ScoreTick(s2),
-                    end: ScoreTick(s3),
-                },
-                meter: Meter { beats: 4, unit: 4 },
-                tempo: TempoCurve::ConstantBpm(124.0),
-                harmony: vec![
-                    (ScoreTick(s2), cmaj7.clone()),
-                    (ScoreTick(s2 + bar44), d6.clone()),
-                    (ScoreTick(s2 + bar44 * 2), em9.clone()),
-                    (ScoreTick(s2 + bar44 * 3), bm7.clone()),
-                ],
-            },
-            SectionSpine {
-                id: "verse#2".into(),
-                span: TickSpan {
-                    start: ScoreTick(s3),
-                    end: ScoreTick(s4),
-                },
-                meter: Meter { beats: 4, unit: 4 },
-                tempo: TempoCurve::ConstantBpm(124.0),
-                harmony: vec![
-                    (ScoreTick(s3), em7.clone()),
-                    (ScoreTick(s3 + bar44), cmaj7.clone()),
-                    (ScoreTick(s3 + bar44 * 2), g_maj.clone()),
-                    (ScoreTick(s3 + bar44 * 3), d_fsharp.clone()),
-                ],
-            },
-            SectionSpine {
-                id: "bridge#1".into(),
-                span: TickSpan {
-                    start: ScoreTick(s4),
-                    end: ScoreTick(s5),
-                },
-                meter: Meter { beats: 7, unit: 8 },
-                tempo: TempoCurve::ConstantBpm(124.0),
-                harmony: vec![
-                    (ScoreTick(s4), bm7.clone()),
-                    (ScoreTick(s4 + bar78 * 2), cmaj7.clone()),
-                ],
-            },
-            SectionSpine {
-                id: "outro#1".into(),
-                span: TickSpan {
-                    start: ScoreTick(s5),
-                    end: ScoreTick(s6),
-                },
-                meter: Meter { beats: 4, unit: 4 },
-                tempo: TempoCurve::LinearRamp {
-                    start_bpm: 124.0,
-                    end_bpm: 98.0,
-                },
-                harmony: vec![
-                    (ScoreTick(s5), em9.clone()),
-                    (ScoreTick(s5 + bar44 * 2), em7.clone()),
-                ],
-            },
-        ];
+    /// Hydrate complete `DeskState` dynamically from a real `CompiledWorkspace`.
+    pub fn from_compiled_workspace(
+        ws: CompiledWorkspace,
+        project_root: Option<PathBuf>,
+        compile_target_path: Option<PathBuf>,
+        silent: bool,
+        status: String,
+    ) -> Self {
+        let topo = ensure_renderable_topology(&ws);
+        let initial_tick = first_sounding_tick(&ws);
+        let initial_secs = topo.spine.ticks_to_seconds(initial_tick).0;
+        let initial_frame = (initial_secs * DEFAULT_SAMPLE_RATE as f64).round().max(0.0) as u64;
 
-        let spine = FormSpine {
-            key: Some(KeySignature {
-                root: PitchClass::E,
-                mode: KeyMode::Minor,
-            }),
-            sections,
-            part_overrides: BTreeMap::new(),
-        };
+        let strips = build_strips_from_topology(&topo);
+        let timeline_clips = build_timeline_clips(&ws, &topo);
 
-        let devices = vec![
-            DeviceInstanceSpec {
-                node_id: NodeId(1),
-                path: "drums.kit".into(),
-                spec: DeviceSpec {
-                    type_id: "sampler.sfz_kit".into(),
-                    category: DeviceCategory::Instrument,
-                    audio_in_channels: 0,
-                    audio_out_channels: 2,
-                    sidechain_in_channels: 0,
-                    params: vec![
-                        param(0, "room", "Room", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.32),
-                        param(1, "punch", "Punch", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.64),
-                    ],
-                    supports_exact_checkpoint: true,
-                },
-                param_values: vec![(ParamIdx(0), 0.32), (ParamIdx(1), 0.64)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: Some("packs/studio_drums/kit.sfz".into()),
-                plugin_bundle_id: None,
-            },
-            DeviceInstanceSpec {
-                node_id: NodeId(2),
-                path: "bass.synth".into(),
-                spec: DeviceSpec {
-                    type_id: "patch.sub_finger".into(),
-                    category: DeviceCategory::Instrument,
-                    audio_in_channels: 0,
-                    audio_out_channels: 2,
-                    sidechain_in_channels: 0,
-                    params: vec![
-                        param(0, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 60.0, max_hz: 4000.0 }, 620.0),
-                        param(1, "drive", "Drive", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.28),
-                    ],
-                    supports_exact_checkpoint: true,
-                },
-                param_values: vec![(ParamIdx(0), 620.0), (ParamIdx(1), 0.28)],
-                voice_mode: VoiceMode::MonoLegato,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-            },
-            DeviceInstanceSpec {
-                node_id: NodeId(3),
-                path: "gtr.amp".into(),
-                spec: DeviceSpec {
-                    type_id: "sampler.clean_strat".into(),
-                    category: DeviceCategory::Instrument,
-                    audio_in_channels: 0,
-                    audio_out_channels: 2,
-                    sidechain_in_channels: 0,
-                    params: vec![
-                        param(0, "gain", "Gain", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.42),
-                        param(1, "tone", "Tone", ParamScale::LogHz { min_hz: 400.0, max_hz: 6000.0 }, 2200.0),
-                    ],
-                    supports_exact_checkpoint: true,
-                },
-                param_values: vec![(ParamIdx(0), 0.42), (ParamIdx(1), 2200.0)],
-                voice_mode: VoiceMode::PolyLegato,
-                patch: None,
-                asset_path: Some("packs/clean_guitar/strat.sfz".into()),
-                plugin_bundle_id: None,
-            },
-            DeviceInstanceSpec {
-                node_id: NodeId(4),
-                path: "keys.glass_lead".into(),
-                spec: DeviceSpec {
-                    type_id: "patch.glass_lead".into(),
-                    category: DeviceCategory::Instrument,
-                    audio_in_channels: 0,
-                    audio_out_channels: 2,
-                    sidechain_in_channels: 0,
-                    params: vec![
-                        param(0, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 200.0, max_hz: 9000.0 }, 1800.0),
-                        param(1, "drive", "Drive", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.25),
-                    ],
-                    supports_exact_checkpoint: true,
-                },
-                param_values: vec![(ParamIdx(0), 1800.0), (ParamIdx(1), 0.25)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-            },
-            DeviceInstanceSpec {
-                node_id: NodeId(5),
-                path: "vocal.synth".into(),
-                spec: DeviceSpec {
-                    type_id: "clap.plate_vox".into(),
-                    category: DeviceCategory::ExternalPlugin,
-                    audio_in_channels: 2,
-                    audio_out_channels: 2,
-                    sidechain_in_channels: 0,
-                    params: vec![
-                        param(0, "thresh", "Comp", ParamScale::Decibel { min_db: -36.0, max_db: 0.0 }, -18.0),
-                        param(1, "air", "Air", ParamScale::Decibel { min_db: -6.0, max_db: 6.0 }, 2.2),
-                    ],
-                    supports_exact_checkpoint: false,
-                },
-                param_values: vec![(ParamIdx(0), -18.0), (ParamIdx(1), 2.2)],
-                voice_mode: VoiceMode::Vocal {
-                    voice: "alto_warm".into(),
-                    mode: VocalMode::Melody,
-                },
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: Some("org.studio.plate_vox.clap".into()),
-            },
-        ];
+        // Pick first track that has a real PartScore (preferring gtr_rhythm or non-drum melodic part for sketch roll)
+        let selected_track = topo
+            .tracks
+            .iter()
+            .position(|t| {
+                t.part_id
+                    .as_deref()
+                    .is_some_and(|p| p.contains("gtr") || p.contains("lead"))
+            })
+            .or_else(|| topo.tracks.iter().position(|t| t.part_id.is_some()))
+            .unwrap_or(0);
 
-        let tracks = vec![
-            TrackBinding {
-                track_id: "drums".into(),
-                part_id: Some("drums".into()),
-                instrument_node: Some(NodeId(1)),
-                insert_nodes: vec![],
-                output_bus: "band_bus".into(),
-                send_gain_db: -2.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-            },
-            TrackBinding {
-                track_id: "bass".into(),
-                part_id: Some("bass".into()),
-                instrument_node: Some(NodeId(2)),
-                insert_nodes: vec![],
-                output_bus: "band_bus".into(),
-                send_gain_db: -3.5,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-            },
-            TrackBinding {
-                track_id: "gtr_rhythm".into(),
-                part_id: Some("gtr_rhythm".into()),
-                instrument_node: Some(NodeId(3)),
-                insert_nodes: vec![],
-                output_bus: "band_bus".into(),
-                send_gain_db: -4.5,
-                pan: -0.22,
-                mute: false,
-                solo: false,
-            },
-            TrackBinding {
-                track_id: "keys_pad".into(),
-                part_id: Some("keys_pad".into()),
-                instrument_node: Some(NodeId(4)),
-                insert_nodes: vec![],
-                output_bus: "band_bus".into(),
-                send_gain_db: -6.2,
-                pan: 0.28,
-                mute: false,
-                solo: false,
-            },
-            TrackBinding {
-                track_id: "lead_vox".into(),
-                part_id: Some("lead_vox".into()),
-                instrument_node: Some(NodeId(5)),
-                insert_nodes: vec![],
-                output_bus: "master".into(),
-                send_gain_db: -2.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-            },
-        ];
+        let (sketch, sketch_section_id) =
+            build_sketch_for_track(&ws, &topo, selected_track, initial_tick, SketchCoordinateSpace::ChordDegree);
 
-        let buses = vec![
-            BusBinding {
-                bus_id: "band_bus".into(),
-                node_id: NodeId(10),
-                insert_nodes: vec![],
-                output_bus: Some("master".into()),
-                gain_db: -1.0,
-            },
-            BusBinding {
-                bus_id: "master".into(),
-                node_id: NodeId(11),
-                insert_nodes: vec![],
-                output_bus: None,
-                gain_db: 0.0,
-            },
-        ];
+        let mut keyboard = KeyboardState::new();
+        let active_part = topo
+            .tracks
+            .get(selected_track)
+            .and_then(|t| t.part_id.as_deref())
+            .unwrap_or("lead");
+        keyboard.sync_from_spine(&topo.spine, active_part, initial_tick);
 
-        let edges = vec![
-            AudioEdge { from: NodeId(1), to: NodeId(10), gain_db: -2.0, is_sidechain: false },
-            AudioEdge { from: NodeId(2), to: NodeId(10), gain_db: -3.5, is_sidechain: false },
-            AudioEdge { from: NodeId(3), to: NodeId(10), gain_db: -4.5, is_sidechain: false },
-            AudioEdge { from: NodeId(4), to: NodeId(10), gain_db: -6.2, is_sidechain: false },
-            AudioEdge { from: NodeId(5), to: NodeId(10), gain_db: -6.0, is_sidechain: true },
-            AudioEdge { from: NodeId(5), to: NodeId(11), gain_db: -2.0, is_sidechain: false },
-            AudioEdge { from: NodeId(10), to: NodeId(11), gain_db: -1.0, is_sidechain: false },
-        ];
-
-        let topology = SessionTopology {
-            piece_name: "centrifuge".into(),
-            spine: spine.clone(),
-            devices,
-            edges,
-            tracks,
-            buses,
-            automations: Vec::new(),
-            gates: Vec::new(),
-        };
-
-        // Playhead inside chorus#1 bar 9, beat 3
-        let playhead_tick = ScoreTick(s2 + CANONICAL_PPQ * 2);
-        let mut telemetry = ShmTelemetrySnapshot {
-            sequence: 418,
+        let telemetry = ShmTelemetrySnapshot {
+            sequence: 1,
             playing: 0,
-            sample_rate: 48_000,
-            current_frame: (spine.ticks_to_seconds(playhead_tick).0 * 48_000.0) as u64,
-            current_tick: playhead_tick.0,
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            current_frame: initial_frame,
+            current_tick: initial_tick.0,
             underrun_count: 0,
-            cpu_load_permille: 148,
-            active_strips: 6,
-            master_peak_l: 0.84,
-            master_peak_r: 0.81,
+            cpu_load_permille: 0,
+            active_strips: strips.len().min(64) as u32,
             ..ShmTelemetrySnapshot::default()
         };
-        let peaks_l = [0.78, 0.72, 0.65, 0.51, 0.76, 0.80];
-        let peaks_r = [0.75, 0.70, 0.58, 0.57, 0.74, 0.78];
-        for i in 0..peaks_l.len() {
-            telemetry.strip_peak_l[i] = peaks_l[i];
-            telemetry.strip_peak_r[i] = peaks_r[i];
-        }
 
-        // Build `muz-sketch` roll for chorus#1 (2-bar window: Cmaj7 -> D6)
-        let sketch_span = TickSpan {
-            start: ScoreTick(s2),
-            end: ScoreTick(s2 + bar44 * 2),
-        };
-        let mut sketch = SketchRoll::new(
-            "gtr_rhythm",
-            OccurrencePath(vec!["chorus#1".into()]),
-            sketch_span,
-            spine.clone(),
-            SketchCoordinateSpace::ChordDegree,
-        );
-        sketch.grid = GridDivision::Sixteenth;
-        sketch.boundary_policy = BoundaryPolicy::ClipIncomingSustainsAtStart;
-        sketch.incoming_sustains.push(IncomingSustain {
-            tone_id: DefId(401),
-            pitch_midi: 59.0,
-            started_at: ScoreTick(s2 - CANONICAL_PPQ),
-            ends_at: ScoreTick(s2 + CANONICAL_PPQ),
-            label: "B3 sustain".into(),
-        });
+        let mut live = LiveBindings::new(strips.len().max(8));
+        live.ensure_strip_count(strips.len());
 
-        // Voiced rhythmic pattern over Cmaj7 (bar 1) and D6 (bar 2)
-        let q = CANONICAL_PPQ;
-        let e = q / 2;
-        let notes_seed: &[(i64, i64, f64, f32)] = &[
-            (0, e * 3 / 2, 60.0, 0.86),       // C4 (^1)
-            (0, e * 3 / 2, 64.0, 0.82),       // E4 (^3)
-            (0, e * 3 / 2, 67.0, 0.78),       // G4 (^5)
-            (0, e * 3 / 2, 71.0, 0.84),       // B4 (^7)
-            (q + e, q, 64.0, 0.74),           // E4
-            (q + e, q, 71.0, 0.88),           // B4
-            (q * 3, q, 67.0, 0.80),           // G4
-            (bar44, q, 62.0, 0.90),           // D4 (^1 of D6)
-            (bar44, q, 66.0, 0.85),           // F#4 (^3)
-            (bar44, q, 69.0, 0.82),           // A4 (^5)
-            (bar44 + q + e, q, 71.0, 0.88),   // B4 (^6)
-            (bar44 + q * 3, q, 69.0, 0.76),   // A4
-        ];
-        for &(off, dur, midi, vel) in notes_seed {
-            let _ = sketch.add_note_midi(midi, ScoreTick(s2 + off), ScoreTick(dur), vel, false);
-        }
-        if let Some(first) = sketch.notes.get_mut(3) {
-            first.selected = true;
-        }
+        let library = LibraryState::scan(project_root.as_deref());
+        let last_chord = topo
+            .spine
+            .chord_at(active_part, initial_tick)
+            .map(|c| c.symbol.clone())
+            .unwrap_or_default();
+        let last_section = topo
+            .spine
+            .sections
+            .iter()
+            .find(|s| initial_tick >= s.span.start && initial_tick < s.span.end)
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
 
-        // Virtual keyboard synced to FormSpine at playhead (E minor, Cmaj7)
-        let mut keyboard = KeyboardState::new();
-        keyboard.sync_from_spine(&spine, "gtr_rhythm", playhead_tick);
-        keyboard.set_external_note(64, true);
-        keyboard.set_external_note(71, true);
-
-        let strips = vec![
-            StripInfo {
-                id: "drums".into(),
-                device_label: "sfz_kit (12k)".into(),
-                is_bus: false,
-                output_target: "band_bus".into(),
-                horizon: RenderHorizon::ExactCheckpoint {
-                    prefix_digest: 0xA104_55E1,
-                    max_interval_frames: 48_000,
-                },
-                gain_db: -2.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                telemetry_index: Some(0),
-                params: vec![
-                    StripParamReadout { label: "Room".into(), formatted: "32%".into(), normalized: 0.32 },
-                    StripParamReadout { label: "Punch".into(), formatted: "64%".into(), normalized: 0.64 },
-                ],
-            },
-            StripInfo {
-                id: "bass".into(),
-                device_label: "patch.sub".into(),
-                is_bus: false,
-                output_target: "band_bus".into(),
-                horizon: RenderHorizon::ExactCheckpoint {
-                    prefix_digest: 0xB208_719A,
-                    max_interval_frames: 48_000,
-                },
-                gain_db: -3.5,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                telemetry_index: Some(1),
-                params: vec![
-                    StripParamReadout { label: "Cutoff".into(), formatted: "620Hz".into(), normalized: 0.44 },
-                    StripParamReadout { label: "Drive".into(), formatted: "28%".into(), normalized: 0.28 },
-                ],
-            },
-            StripInfo {
-                id: "gtr_rhythm".into(),
-                device_label: "clean_strat".into(),
-                is_bus: false,
-                output_target: "band_bus".into(),
-                horizon: RenderHorizon::ExactFiniteHistory { frames: 24_000 },
-                gain_db: -4.5,
-                pan: -0.22,
-                mute: false,
-                solo: false,
-                telemetry_index: Some(2),
-                params: vec![
-                    StripParamReadout { label: "Gain".into(), formatted: "42%".into(), normalized: 0.42 },
-                    StripParamReadout { label: "Tone".into(), formatted: "2.2k".into(), normalized: 0.68 },
-                ],
-            },
-            StripInfo {
-                id: "keys_pad".into(),
-                device_label: "glass_lead".into(),
-                is_bus: false,
-                output_target: "band_bus".into(),
-                horizon: RenderHorizon::ExactCheckpoint {
-                    prefix_digest: 0xC440_12EF,
-                    max_interval_frames: 48_000,
-                },
-                gain_db: -6.2,
-                pan: 0.28,
-                mute: false,
-                solo: false,
-                telemetry_index: Some(3),
-                params: vec![
-                    StripParamReadout { label: "Cutoff".into(), formatted: "1.8k".into(), normalized: 0.56 },
-                    StripParamReadout { label: "Drive".into(), formatted: "25%".into(), normalized: 0.25 },
-                ],
-            },
-            StripInfo {
-                id: "lead_vox".into(),
-                device_label: "plate_vox.clap".into(),
-                is_bus: false,
-                output_target: "master".into(),
-                horizon: RenderHorizon::OpaqueCachedStem {
-                    input_digest: 0xD901_33C0,
-                },
-                gain_db: -2.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                telemetry_index: Some(4),
-                params: vec![
-                    StripParamReadout { label: "Comp".into(), formatted: "-18dB".into(), normalized: 0.50 },
-                    StripParamReadout { label: "Air".into(), formatted: "+2.2dB".into(), normalized: 0.68 },
-                ],
-            },
-            StripInfo {
-                id: "band_bus".into(),
-                device_label: "sc_comp".into(),
-                is_bus: true,
-                output_target: "master".into(),
-                horizon: RenderHorizon::ExactCheckpoint {
-                    prefix_digest: 0xE112_88A4,
-                    max_interval_frames: 48_000,
-                },
-                gain_db: -1.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                telemetry_index: Some(5),
-                params: vec![
-                    StripParamReadout { label: "Thresh".into(), formatted: "-14dB".into(), normalized: 0.61 },
-                    StripParamReadout { label: "SC Duck".into(), formatted: "-6dB".into(), normalized: 0.35 },
-                ],
-            },
-            StripInfo {
-                id: "master".into(),
-                device_label: "bs1770_lim".into(),
-                is_bus: true,
-                output_target: "out".into(),
-                horizon: RenderHorizon::ExactFiniteHistory { frames: 2048 },
-                gain_db: 0.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                telemetry_index: None,
-                params: vec![
-                    StripParamReadout { label: "LUFS".into(), formatted: "-9.4".into(), normalized: 0.78 },
-                    StripParamReadout { label: "Peak".into(), formatted: "-1.3".into(), normalized: 0.84 },
-                ],
-            },
-        ];
-
-        let notes = vec![NoteRecord {
-            ulid: "01JDF8R4N2A0K9X3".into(),
-            base_revision: 14,
-            section: Some("chorus#1".into()),
-            span: Some(sketch_span),
-            part_id: Some("gtr_rhythm".into()),
-            body: "Open the top ^7 voicing on beat 2 so the vocal lift breathes cleanly over Cmaj7."
-                .into(),
-            attached_changes: vec!["01JDF8S9M0P4W1".into()],
-        }];
-
-        let requests = vec![RequestRecord {
-            ulid: "01JDF8T2Q7Z5H8M1".into(),
-            base_revision: 14,
-            prompt: "Chorus guitar crunch vs clean headroom?".into(),
-            candidates: vec![
-                RequestCandidate {
-                    id: "A".into(),
-                    label: "A: Clean Strat (-9.6 LUFS)".into(),
-                    audio_path: Some("bounces/chorus_a.wv".into()),
-                    recommended: false,
-                },
-                RequestCandidate {
-                    id: "B".into(),
-                    label: "B: Crunch 54% (-9.4 LUFS)".into(),
-                    audio_path: Some("bounces/chorus_b.wv".into()),
-                    recommended: true,
-                },
-            ],
-        }];
-
-        let changes = vec![
-            ChangeCard {
-                record: ChangeRecord {
-                    ulid: "01JDF8S1K8R2B0".into(),
-                    base_revision: 14,
-                    base_tree_digest: "sha256:94e1c8b0".into(),
-                    summary: "gtr.amp.gain 42% -> 54%".into(),
-                    mutations: vec![ChangeMutation::Param(ParamOverrideOp {
-                        node_path: "gtr.amp".into(),
-                        param: ParamIdx(0),
-                        param_id: "gain".into(),
-                        from_value: 0.42,
-                        to_value: 0.54,
-                    })],
-                },
-                lens_grade: LensKind::Iso,
-                target_file: "guitars.mz:56".into(),
-                needs_generalize: false,
-            },
-            ChangeCard {
-                record: ChangeRecord {
-                    ulid: "01JDF8S9M0P4W1".into(),
-                    base_revision: 14,
-                    base_tree_digest: "sha256:94e1c8b0".into(),
-                    summary: "chorus#1 / gtr_rhythm [bars 9..11]".into(),
-                    mutations: vec![ChangeMutation::Score(ScoreOverrideOp {
-                        part_id: "gtr_rhythm".into(),
-                        occurrence: OccurrencePath(vec!["chorus#1".into()]),
-                        span: sketch_span,
-                        space: SketchCoordinateSpace::ChordDegree,
-                        mode: ScoreOverrideMode::QuantizedScore,
-                        boundary_policy: BoundaryPolicy::ClipIncomingSustainsAtStart,
-                        notes: vec![SketchNoteAtom {
-                            at: ScoreTick(s2),
-                            dur: ScoreTick(CANONICAL_PPQ),
-                            coordinate: 3,
-                            accidental_semitones: 0,
-                            octave: 4,
-                            velocity: 0.84,
-                            origin_hash: None,
-                        }],
-                        asset_rel_path: None,
-                    })],
-                },
-                lens_grade: LensKind::Proj,
-                target_file: "guitars.mz:override".into(),
-                needs_generalize: false,
-            },
-            ChangeCard {
-                record: ChangeRecord {
-                    ulid: "01JDF8T9V3C8D4".into(),
-                    base_revision: 14,
-                    base_tree_digest: "sha256:94e1c8b0".into(),
-                    summary: "lead_vox chorus phrase lift".into(),
-                    mutations: Vec::new(),
-                },
-                lens_grade: LensKind::Opaque,
-                target_file: "vocals.mz:41".into(),
-                needs_generalize: true,
-            },
-        ];
-
-        // Generate synthetic arrangement lane clips across all 24 bars for crisp visual context
-        let mut timeline_clips = Vec::new();
-        for sec in &spine.sections {
-            let b_ticks = sec.meter.bar_ticks().0;
-            let mut cursor = sec.span.start.0;
-            let mut bar_idx = 0usize;
-            while cursor < sec.span.end.0 {
-                // Drums: pulse hits every half-bar
-                timeline_clips.push(TimelineClip {
-                    track_index: 0,
-                    start: ScoreTick(cursor),
-                    dur: ScoreTick(CANONICAL_PPQ / 2),
-                    pitch_norm: 0.25,
-                    velocity: 0.90,
-                });
-                timeline_clips.push(TimelineClip {
-                    track_index: 0,
-                    start: ScoreTick(cursor + b_ticks / 2),
-                    dur: ScoreTick(CANONICAL_PPQ / 2),
-                    pitch_norm: 0.65,
-                    velocity: 0.82,
-                });
-                // Bass: steady root anchor
-                timeline_clips.push(TimelineClip {
-                    track_index: 1,
-                    start: ScoreTick(cursor),
-                    dur: ScoreTick(b_ticks * 3 / 4),
-                    pitch_norm: [0.30, 0.55, 0.42, 0.68][bar_idx % 4],
-                    velocity: 0.85,
-                });
-                // Guitar rhythm: enters after intro bar 2
-                if sec.id != "intro" || bar_idx >= 2 {
-                    timeline_clips.push(TimelineClip {
-                        track_index: 2,
-                        start: ScoreTick(cursor),
-                        dur: ScoreTick(b_ticks / 2),
-                        pitch_norm: [0.45, 0.60, 0.50, 0.72][bar_idx % 4],
-                        velocity: 0.80,
-                    });
-                    timeline_clips.push(TimelineClip {
-                        track_index: 2,
-                        start: ScoreTick(cursor + b_ticks / 2),
-                        dur: ScoreTick(b_ticks * 3 / 8),
-                        pitch_norm: [0.65, 0.75, 0.62, 0.80][bar_idx % 4],
-                        velocity: 0.74,
-                    });
-                }
-                // Keys pad: sustained chords
-                timeline_clips.push(TimelineClip {
-                    track_index: 3,
-                    start: ScoreTick(cursor),
-                    dur: ScoreTick(b_ticks - CANONICAL_PPQ / 4),
-                    pitch_norm: [0.55, 0.68, 0.60, 0.50][bar_idx % 4],
-                    velocity: 0.65,
-                });
-                // Vocals: verses, choruses, bridge
-                if sec.id != "intro" && sec.id != "outro#1" {
-                    timeline_clips.push(TimelineClip {
-                        track_index: 4,
-                        start: ScoreTick(cursor + CANONICAL_PPQ / 2),
-                        dur: ScoreTick(b_ticks / 2),
-                        pitch_norm: [0.62, 0.78, 0.70, 0.58][bar_idx % 4],
-                        velocity: 0.88,
-                    });
-                }
-                cursor += b_ticks;
-                bar_idx += 1;
-            }
-        }
-
-        Self {
-            topology,
+        let st = Self {
+            workspace: ws,
+            topology: topo,
+            project_root,
+            compile_target_path,
             telemetry,
             viewport: (1680.0, 980.0),
             silent,
-            revision: 14,
-            lease_epoch: 3,
-            lease_status: "lease #3".into(),
+            revision: 1,
+            lease_epoch: 1,
+            lease_status: "local".into(),
             playing: false,
             looping: true,
+            loop_span: None,
+            camera: ArrangementCamera::default(),
             abx: AbxState {
-                active: AbxSide::B,
+                active: AbxSide::A,
                 hidden_x_is_b: true,
                 revealed: false,
-                label_a: "Clean Strat".into(),
-                label_b: "Crunch 54%".into(),
-                lufs_a: -9.6,
-                lufs_b: -9.4,
+                compare_active: false,
+                clips_loaded: false,
+                label_a: "Live Mix".into(),
+                label_b: "Staged / Cand B".into(),
+                lufs_a: -14.0,
+                lufs_b: -14.0,
             },
             dock_mode: DockMode::ChannelStrips,
             rail_tab: RailTab::Overview,
-            selected_track: 2,
+            selected_track,
+            selected_flow_node: None,
             sketch,
+            sketch_section_id,
             keyboard,
-            notes,
-            requests,
+            qwerty_armed: true,
+            noodle: NoodleBuffer::default(),
+            notes: Vec::new(),
+            requests: Vec::new(),
             answers: Vec::new(),
-            changes,
+            changes: Vec::new(),
+            note_draft: TextEdit::new(""),
+            answer_comment: TextEdit::new(""),
+            source_file_idx: 0,
             strips,
             timeline_clips,
-            last_status: "Connected to FormSpine (rev 14)".into(),
+            library,
+            auto_follow: true,
+            pending_workspace: None,
+            live,
+            engine: None,
+            watcher: None,
+            waker: DeskWaker(None),
+            last_status: status,
+            last_telemetry_seq: 0,
+            last_chord_sync: last_chord,
+            last_section_sync: last_section,
+            collab_poll: Every::default(),
+            drag_snapshot: None,
+        };
+        st.sync_live_bindings();
+        st
+    }
+
+    /// Start the live audio engine and file watcher (called by Rune `AppSpec::setup` or tests).
+    pub fn start_runtime(&mut self, waker: Option<Waker>, fast_null_sink: bool) {
+        self.waker = DeskWaker(waker.clone());
+        if self.engine.is_none() {
+            match EngineHandle::start(
+                self.workspace.clone(),
+                self.playhead_tick(),
+                self.silent,
+                fast_null_sink,
+                waker.clone(),
+            ) {
+                Ok(handle) => {
+                    handle.send(EngineCmd::SetLooping(self.looping));
+                    handle.send(EngineCmd::SetLoop(self.loop_span));
+                    let mix = compute_live_mix_overrides(&self.topology, &self.strips);
+                    handle.send(EngineCmd::SetAllMix(mix));
+                    self.engine = Some(handle);
+                }
+                Err(e) => {
+                    self.last_status = format!("Audio engine error: {e}");
+                }
+            }
+        }
+        self.restart_watcher(waker);
+    }
+
+    pub fn restart_watcher(&mut self, waker: Option<Waker>) {
+        self.watcher = None;
+        if let Some(root) = &self.project_root
+            && root.is_dir()
+        {
+            let target = self
+                .compile_target_path
+                .clone()
+                .unwrap_or_else(|| root.clone());
+            if let Ok(w) = WorkspaceWatcher::start(root.clone(), target, waker) {
+                self.watcher = Some(w);
+            }
         }
     }
 
-    /// Load `.muzdesk/{notes,requests,answers,changes}/*.toml` from a project directory
-    /// if present, falling back cleanly to the baseline session topology.
-    pub fn load_project_dir(path: &Path, silent: bool) -> Self {
-        let mut state = Self::demo_session(silent);
-        if let Some(name) = path.file_name().and_then(|s| s.to_str())
-            && !name.is_empty()
-        {
-            state.topology.piece_name = name.to_owned();
+    pub fn shutdown(&mut self) {
+        if let Some(eng) = self.engine.take() {
+            eng.shutdown();
         }
-        if let Ok(ws) = muz_score::compile_target(path)
-            && !ws.topology.spine.sections.is_empty()
-        {
-            state.topology = ws.topology;
-            state.selected_track = 0;
-        }
-        let rt_dir = muz_workspace::xdg_runtime_dir();
-        let shm_path = rt_dir.join("telemetry.shm");
-        if let Ok(reader) = muz_workspace::TelemetryShmReader::open(&shm_path)
-            && let Some(snap) = reader.try_read()
-        {
-            state.telemetry = snap;
-        }
-        let repo_root = if path.is_file() {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
+        self.watcher = None;
+    }
+
+    /// Reload `.muzdesk/{notes,requests,answers,changes}` from disk.
+    pub fn reload_collaboration_from_disk(&mut self, repo_root: &Path) {
         let desk_dir = repo_root.join(".muzdesk");
         if !desk_dir.is_dir() {
-            return state;
+            return;
         }
-        if let Ok(store) = muz_workspace::CollaborationStore::open(repo_root)
+        if let Ok(store) = CollaborationStore::open(repo_root)
             && let Ok(rev) = store.revision()
         {
-            state.revision = rev;
-            state.last_status = format!("Connected to FormSpine (rev {rev})");
+            self.revision = rev;
+            self.lease_status = format!("rev {rev}");
         }
-
-        if let Ok(loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes"))
-            && !loaded_notes.is_empty()
-        {
-            state.notes = loaded_notes;
+        if let Ok(loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes")) {
+            self.notes = loaded_notes;
         }
-        if let Ok(loaded_reqs) = load_toml_dir::<RequestRecord>(&desk_dir.join("requests"))
-            && !loaded_reqs.is_empty()
-        {
-            state.requests = loaded_reqs;
+        if let Ok(loaded_reqs) = load_toml_dir::<RequestRecord>(&desk_dir.join("requests")) {
+            if let Some(req) = loaded_reqs.first() {
+                if let Some(a) = req.candidates.first() {
+                    self.abx.label_a = a.label.clone();
+                }
+                if let Some(b) = req.candidates.get(1) {
+                    self.abx.label_b = b.label.clone();
+                }
+            }
+            self.requests = loaded_reqs;
         }
         if let Ok(loaded_ans) = load_toml_dir::<AnswerRecord>(&desk_dir.join("answers")) {
-            state.answers = loaded_ans;
+            self.answers = loaded_ans;
         }
-        if let Ok(loaded_changes) = load_toml_dir::<ChangeRecord>(&desk_dir.join("changes"))
-            && !loaded_changes.is_empty()
-        {
-            state.changes = loaded_changes
+        if let Ok(loaded_changes) = load_toml_dir::<ChangeRecord>(&desk_dir.join("changes")) {
+            self.changes = loaded_changes
                 .into_iter()
                 .map(|record| {
                     let lens_grade = classify_change_lens(&record);
@@ -1003,7 +578,852 @@ impl DeskState {
                 })
                 .collect();
         }
-        state
+    }
+
+    /// Open a different `.mz` piece or directory, hot-swapping the live audio engine & UI.
+    pub fn open_piece_path(&mut self, path: &Path) {
+        let (ws, root, status) = compile_default_or_target(Some(path));
+        self.project_root = root.clone();
+        self.compile_target_path = Some(path.to_path_buf());
+        self.apply_workspace_hot(ws, true, status);
+        if let Some(dir) = &root {
+            self.reload_collaboration_from_disk(dir);
+        } else {
+            self.notes.clear();
+            self.requests.clear();
+            self.answers.clear();
+            self.changes.clear();
+        }
+        self.restart_watcher(self.waker.0.clone());
+    }
+
+    /// Hot-swap a newly compiled workspace, preserving playhead position unless `reset_playhead` is true.
+    pub fn apply_workspace_hot(
+        &mut self,
+        ws: CompiledWorkspace,
+        reset_playhead: bool,
+        status: String,
+    ) {
+        let topo = ensure_renderable_topology(&ws);
+        let prev_tick = if reset_playhead {
+            first_sounding_tick(&ws)
+        } else {
+            self.playhead_tick().min(
+                topo.spine
+                    .sections
+                    .last()
+                    .map(|s| s.span.end)
+                    .unwrap_or(ScoreTick::ZERO),
+            )
+        };
+        let mut new_strips = build_strips_from_topology(&topo);
+        // Preserve mute/solo/gain/pan across hot-reloads by strip ID
+        for ns in &mut new_strips {
+            if let Some(old) = self.strips.iter().find(|s| s.id == ns.id && s.is_bus == ns.is_bus) {
+                ns.mute = old.mute;
+                ns.solo = old.solo;
+            }
+        }
+        let new_clips = build_timeline_clips(&ws, &topo);
+
+        self.workspace = ws.clone();
+        self.topology = topo;
+        self.strips = new_strips;
+        self.timeline_clips = new_clips;
+        self.selected_track = self
+            .selected_track
+            .min(self.topology.tracks.len().saturating_sub(1));
+        self.live.ensure_strip_count(self.strips.len());
+        self.pending_workspace = None;
+        self.source_file_idx = 0;
+
+        let secs = self.topology.spine.ticks_to_seconds(prev_tick).0;
+        self.telemetry.current_tick = prev_tick.0;
+        self.telemetry.current_frame = (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+            .round()
+            .max(0.0) as u64;
+
+        self.reseed_sketch_for_selection();
+        self.sync_keyboard_to_playhead();
+
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::LoadWorkspace(Box::new(ws)));
+            if reset_playhead {
+                eng.send(EngineCmd::SeekTick(prev_tick));
+            }
+            let mix = compute_live_mix_overrides(&self.topology, &self.strips);
+            eng.send(EngineCmd::SetAllMix(mix));
+        }
+
+        self.last_status = status;
+        self.sync_live_bindings();
+    }
+
+    pub fn apply_pending_workspace(&mut self) {
+        if let Some(ws) = self.pending_workspace.take() {
+            self.revision = self.revision.saturating_add(1);
+            self.apply_workspace_hot(ws, false, format!("Switched to rev {}", self.revision));
+        }
+    }
+
+    // ---- Transport & Navigation ----
+
+    pub fn play(&mut self) {
+        self.playing = true;
+        self.telemetry.playing = 1;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::Play);
+        }
+        self.last_status = format!("Playing {} @ {}", self.topology.piece_name, self.playhead_bar_beat());
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+        self.telemetry.playing = 0;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::Pause);
+        }
+        self.last_status = format!("Paused @ {}", self.playhead_bar_beat());
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.playing {
+            self.pause();
+        } else {
+            self.play();
+        }
+    }
+
+    pub fn seek_to_tick(&mut self, tick: ScoreTick) {
+        let clamped = ScoreTick(tick.0.clamp(0, self.total_ticks().0));
+        let secs = self.topology.spine.ticks_to_seconds(clamped).0;
+        self.telemetry.current_tick = clamped.0;
+        self.telemetry.current_frame =
+            (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64).round().max(0.0) as u64;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SeekTick(clamped));
+        }
+        self.sync_keyboard_to_playhead();
+        self.sync_live_bindings();
+    }
+
+    pub fn seek_to_section(&mut self, sec_idx: usize) {
+        if let Some(sec) = self.topology.spine.sections.get(sec_idx).cloned() {
+            self.seek_to_tick(sec.span.start);
+            self.reseed_sketch_for_section(&sec);
+            self.last_status = format!("Section {}", sec.id);
+        }
+    }
+
+    pub fn loop_section(&mut self, sec_idx: usize) {
+        if let Some(sec) = self.topology.spine.sections.get(sec_idx).cloned() {
+            self.looping = true;
+            self.set_loop_span(Some(sec.span));
+            self.seek_to_tick(sec.span.start);
+            self.reseed_sketch_for_section(&sec);
+            self.last_status = format!("Looping {}", sec.id);
+        }
+    }
+
+    pub fn set_loop_span(&mut self, span: Option<TickSpan>) {
+        self.loop_span = span;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetLoop(span));
+            eng.send(EngineCmd::SetLooping(self.looping));
+        }
+    }
+
+    pub fn toggle_loop(&mut self) {
+        self.looping = !self.looping;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetLooping(self.looping));
+        }
+        self.last_status = if self.looping { "Loop ON".into() } else { "Loop OFF".into() };
+    }
+
+    pub fn jump_home(&mut self) {
+        self.seek_to_tick(ScoreTick::ZERO);
+        if let Some(sec) = self.topology.spine.sections.first().cloned() {
+            self.reseed_sketch_for_section(&sec);
+        }
+        self.last_status = "Jumped to bar 1".into();
+    }
+
+    pub fn jump_section(&mut self, delta: isize) {
+        let len = self.topology.spine.sections.len();
+        if len == 0 {
+            return;
+        }
+        let cur_idx = self
+            .active_section()
+            .and_then(|a| self.topology.spine.sections.iter().position(|s| s.id == a.id))
+            .unwrap_or(0);
+        let next = (cur_idx as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.seek_to_section(next);
+    }
+
+    pub fn step_bars(&mut self, delta_bars: i64) {
+        let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+        let target = ScoreTick((self.playhead_tick().0 + delta_bars * bar_ticks).max(0));
+        self.seek_to_tick(target);
+    }
+
+    // ---- Camera Zoom & Pan ----
+
+    pub fn zoom_arrangement(&mut self, factor: f32, anchor_ratio: f32) {
+        let old_zoom = self.camera.zoom.max(1.0);
+        let new_zoom = (old_zoom * factor).clamp(1.0, 12.0);
+        let anchor = anchor_ratio.clamp(0.0, 1.0);
+        let world_at_anchor = self.camera.scroll_norm + anchor / old_zoom;
+        self.camera.zoom = new_zoom;
+        self.camera.scroll_norm = world_at_anchor - anchor / new_zoom;
+        self.camera.clamp_scroll();
+        self.sync_live_bindings();
+    }
+
+    pub fn pan_arrangement(&mut self, delta_px: f32, timeline_w: f32) {
+        if self.camera.zoom <= 1.0 {
+            return;
+        }
+        let norm_delta = delta_px / (self.camera.zoom * timeline_w.max(1.0));
+        self.camera.scroll_norm += norm_delta;
+        self.camera.clamp_scroll();
+        self.sync_live_bindings();
+    }
+
+    pub fn reset_arrangement_zoom(&mut self) {
+        self.camera = ArrangementCamera::default();
+        self.sync_live_bindings();
+    }
+
+    // ---- Track / Sketch Selection ----
+
+    pub fn select_track(&mut self, track_idx: usize) {
+        if track_idx < self.topology.tracks.len() && self.selected_track != track_idx {
+            self.selected_track = track_idx;
+            self.reseed_sketch_for_selection();
+            self.sync_keyboard_to_playhead();
+        }
+    }
+
+    pub fn reseed_sketch_for_selection(&mut self) {
+        let tick = self.playhead_tick();
+        let space = self.sketch.space;
+        let grid = self.sketch.grid;
+        let policy = self.sketch.boundary_policy;
+        let (mut roll, sec_id) = build_sketch_for_track(&self.workspace, &self.topology, self.selected_track, tick, space);
+        roll.grid = grid;
+        roll.boundary_policy = policy;
+        self.sketch = roll;
+        self.sketch_section_id = sec_id;
+    }
+
+    pub fn reseed_sketch_for_section(&mut self, sec: &SectionSpine) {
+        let space = self.sketch.space;
+        let grid = self.sketch.grid;
+        let policy = self.sketch.boundary_policy;
+        let (mut roll, sec_id) = build_sketch_for_track(&self.workspace, &self.topology, self.selected_track, sec.span.start, space);
+        roll.grid = grid;
+        roll.boundary_policy = policy;
+        self.sketch = roll;
+        self.sketch_section_id = sec_id;
+    }
+
+    pub fn sync_keyboard_to_playhead(&mut self) {
+        let part_id = self
+            .topology
+            .tracks
+            .get(self.selected_track)
+            .and_then(|t| t.part_id.as_deref())
+            .unwrap_or("lead");
+        let tick = self.playhead_tick();
+        self.keyboard.sync_from_spine(&self.topology.spine, part_id, tick);
+        self.last_chord_sync = self.active_chord_label();
+        self.last_section_sync = self
+            .active_section()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+    }
+
+    // ---- Live Mixer, Params & Staging ----
+
+    pub fn push_live_mix(&self) {
+        if let Some(eng) = &self.engine {
+            let mix = compute_live_mix_overrides(&self.topology, &self.strips);
+            eng.send(EngineCmd::SetAllMix(mix));
+        }
+    }
+
+    pub fn toggle_mute(&mut self, strip_idx: usize) {
+        if let Some(st) = self.strips.get_mut(strip_idx) {
+            st.mute = !st.mute;
+            let mute = st.mute;
+            let id = st.id.clone();
+            if !st.is_bus
+                && let Some(tr) = self.topology.tracks.iter_mut().find(|t| t.track_id == id)
+            {
+                tr.mute = mute;
+            }
+            self.push_live_mix();
+            self.last_status = format!("{id} {}", if mute { "muted" } else { "unmuted" });
+        }
+    }
+
+    pub fn toggle_solo(&mut self, strip_idx: usize) {
+        if let Some(st) = self.strips.get_mut(strip_idx) {
+            st.solo = !st.solo;
+            let solo = st.solo;
+            let id = st.id.clone();
+            if !st.is_bus
+                && let Some(tr) = self.topology.tracks.iter_mut().find(|t| t.track_id == id)
+            {
+                tr.solo = solo;
+            }
+            self.push_live_mix();
+            self.last_status = format!("{id} {}", if solo { "soloed" } else { "unsoloed" });
+        }
+    }
+
+    pub fn set_strip_gain_db(&mut self, strip_idx: usize, gain_db: f32) {
+        if let Some(st) = self.strips.get_mut(strip_idx) {
+            st.gain_db = gain_db.clamp(-60.0, 6.0);
+            self.push_live_mix();
+        }
+    }
+
+    pub fn set_strip_pan(&mut self, strip_idx: usize, pan: f32) {
+        if let Some(st) = self.strips.get_mut(strip_idx) {
+            st.pan = pan.clamp(-1.0, 1.0);
+            self.push_live_mix();
+        }
+    }
+
+    /// Update a live `DeviceSpec.params` control and optionally coalesce/stage a `ParamOverrideOp`.
+    pub fn set_strip_param_norm(
+        &mut self,
+        strip_idx: usize,
+        param_slot: usize,
+        norm: f32,
+        stage_change: bool,
+    ) {
+        let Some(strip) = self.strips.get_mut(strip_idx) else {
+            return;
+        };
+        let Some(p) = strip.params.get_mut(param_slot) else {
+            return;
+        };
+        let clamped = norm.clamp(0.0, 1.0);
+        let value = norm_to_param(clamped, p.scale);
+        p.normalized = clamped;
+        p.value = value;
+        p.formatted = format_param_value(value, p.scale);
+
+        let node_id = p.node_id;
+        let node_path = p.node_path.clone();
+        let param_idx = p.param_idx;
+        let param_id = p.param_id.clone();
+        let from_value = p.default_value;
+        let formatted = p.formatted.clone();
+
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetDeviceParam {
+                node_id,
+                param: param_idx,
+                value,
+            });
+        }
+
+        if stage_change {
+            self.stage_or_coalesce_param_override(
+                node_path,
+                param_idx,
+                param_id,
+                from_value,
+                value,
+                formatted,
+            );
+        }
+    }
+
+    /// Coalesce or create a staged `ParamOverrideOp` (`LensKind::Iso`) and persist to
+    /// `.muzdesk/changes/<ulid>.toml` when a project directory is open.
+    pub fn stage_or_coalesce_param_override(
+        &mut self,
+        node_path: String,
+        param: ParamIdx,
+        param_id: String,
+        from_value: f32,
+        to_value: f32,
+        formatted_to: String,
+    ) {
+        let summary = format!("{node_path}.{param_id} -> {formatted_to}");
+        let op = ParamOverrideOp {
+            node_path: node_path.clone(),
+            param,
+            param_id: param_id.clone(),
+            from_value,
+            to_value,
+        };
+
+        // Coalesce existing in-memory card targeting the same (node_path, param_id)
+        let existing_idx = self.changes.iter().position(|c| {
+            c.record.mutations.len() == 1
+                && matches!(
+                    &c.record.mutations[0],
+                    ChangeMutation::Param(p) if p.node_path == node_path && p.param_id == param_id
+                )
+        });
+
+        let digest = self
+            .project_root
+            .as_deref()
+            .and_then(|r| compute_mz_tree_digest(r).ok())
+            .unwrap_or_else(|| "sha256:embedded".into());
+        let ulid = generate_ulid();
+        let record = ChangeRecord {
+            ulid: ulid.clone(),
+            base_revision: self.revision,
+            base_tree_digest: digest,
+            summary: summary.clone(),
+            mutations: vec![ChangeMutation::Param(op)],
+        };
+
+        if let Some(root) = &self.project_root
+            && let Ok(store) = CollaborationStore::open(root)
+        {
+            let _ = store.stage_change(&record);
+        }
+
+        let card = ChangeCard {
+            lens_grade: LensKind::Iso,
+            target_file: format!(".muzdesk/changes/{ulid}.toml"),
+            needs_generalize: false,
+            record,
+        };
+
+        if let Some(idx) = existing_idx {
+            self.changes[idx] = card;
+        } else {
+            self.changes.push(card);
+        }
+        self.last_status = format!("Staged Iso override: {summary}");
+    }
+
+    /// Stage the active `SketchRoll` as a `ScoreOverrideOp` (`LensKind::Proj`) into `.muzdesk/changes/`.
+    pub fn stage_sketch_override(&mut self) -> Result<String, String> {
+        let digest = self
+            .project_root
+            .as_deref()
+            .and_then(|r| compute_mz_tree_digest(r).ok())
+            .unwrap_or_else(|| "sha256:embedded".into());
+        let ulid = generate_ulid();
+        let summary = format!(
+            "{} / {} ({} notes)",
+            self.sketch.occurrence.0.join("."),
+            self.sketch.part_id,
+            self.sketch.notes.len()
+        );
+        let record = self
+            .sketch
+            .to_change_record(&ulid, self.revision, digest, summary.clone())
+            .map_err(|e| {
+                self.last_status = format!("Cannot stage override: {e}");
+                e.to_string()
+            })?;
+
+        if let Some(root) = &self.project_root
+            && let Ok(store) = CollaborationStore::open(root)
+            && let Err(e) = store.stage_change(&record)
+        {
+            self.last_status = format!("Stage failed: {e}");
+            return Err(e.to_string());
+        }
+
+        self.changes.push(ChangeCard {
+            lens_grade: LensKind::Proj,
+            target_file: format!(".muzdesk/changes/{ulid}.toml"),
+            needs_generalize: false,
+            record,
+        });
+        self.last_status = format!("Staged Proj score override: {summary}");
+        Ok(ulid)
+    }
+
+    /// Apply a staged change card cleanly via CAS (`CollaborationStore::apply_staged_change`)
+    /// or in-memory workspace CST splice when running on an embedded piece.
+    pub fn apply_change_card(&mut self, card_idx: usize) -> Result<u64, String> {
+        let Some(card) = self.changes.get(card_idx).cloned() else {
+            return Err("change card not found".into());
+        };
+
+        if let Some(root) = self.project_root.clone()
+            && let Ok(store) = CollaborationStore::open(&root)
+        {
+            match store.apply_staged_change(&card.record.ulid, 1, None) {
+                Ok(new_rev) => {
+                    self.revision = new_rev;
+                    self.changes.remove(card_idx);
+                    let target = self
+                        .compile_target_path
+                        .clone()
+                        .unwrap_or_else(|| root.clone());
+                    if let Ok(ws) = muz_score::compile_target(&target) {
+                        self.apply_workspace_hot(
+                            ws,
+                            false,
+                            format!("Applied {} (CAS rev {new_rev})", card.record.summary),
+                        );
+                    } else {
+                        self.last_status = format!("Applied {} (rev {new_rev})", card.record.summary);
+                    }
+                    return Ok(new_rev);
+                }
+                Err(e) => {
+                    self.last_status = format!("Apply (CAS) failed: {e}");
+                    return Err(e.to_string());
+                }
+            }
+        }
+
+        // In-memory embedded fallback: apply directly to workspace sources and recompile!
+        let mut ws_clone = self.workspace.clone();
+        match apply_change_to_workspace(&mut ws_clone, &card.record) {
+            Ok(_) => {
+                if let Some((path, src)) = ws_clone.sources.iter().next()
+                    && let Ok(recompiled) =
+                        muz_score::compile_source_str(&path.to_string_lossy(), src)
+                {
+                    self.revision += 1;
+                    self.changes.remove(card_idx);
+                    self.apply_workspace_hot(
+                        recompiled,
+                        false,
+                        format!("Applied {} in-memory (rev {})", card.record.summary, self.revision),
+                    );
+                    Ok(self.revision)
+                } else {
+                    self.last_status = "Recompile after apply failed".into();
+                    Err("recompile after apply failed".into())
+                }
+            }
+            Err(e) => {
+                self.last_status = format!("Apply failed: {e:?}");
+                Err(format!("{e:?}"))
+            }
+        }
+    }
+
+    pub fn rebase_all_changes(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            self.last_status = "No workspace directory for rebase".into();
+            return;
+        };
+        let Ok(store) = CollaborationStore::open(&root) else {
+            self.last_status = "Failed to open .muzdesk store".into();
+            return;
+        };
+        let Ok(digest) = compute_mz_tree_digest(&root) else {
+            return;
+        };
+        match store.rebase_changes(&digest) {
+            Ok((rebased, conflicts)) => {
+                self.reload_collaboration_from_disk(&root);
+                self.last_status = format!(
+                    "Rebased {} change(s), {} conflict(s)",
+                    rebased.len(),
+                    conflicts.len()
+                );
+            }
+            Err(e) => {
+                self.last_status = format!("Rebase failed: {e}");
+            }
+        }
+    }
+
+    pub fn revert_change_card(&mut self, card_idx: usize) {
+        if card_idx >= self.changes.len() {
+            return;
+        }
+        let card = self.changes.remove(card_idx);
+        for m in &card.record.mutations {
+            if let ChangeMutation::Param(op) = m {
+                for strip in &mut self.strips {
+                    for p in &mut strip.params {
+                        if p.node_path == op.node_path && p.param_id == op.param_id {
+                            p.value = op.from_value;
+                            p.normalized = param_to_norm(op.from_value, p.scale);
+                            p.formatted = format_param_value(op.from_value, p.scale);
+                            if let Some(eng) = &self.engine {
+                                eng.send(EngineCmd::SetDeviceParam {
+                                    node_id: p.node_id,
+                                    param: p.param_idx,
+                                    value: op.from_value,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.last_status = format!("Reverted {}", card.record.summary);
+    }
+
+    // ---- Collaboration Notes & Request Answers ----
+
+    pub fn save_note(&mut self) {
+        let body = self.note_draft.text.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        let ulid = generate_ulid();
+        let section = self.active_section().map(|s| s.id.clone());
+        let part_id = self
+            .topology
+            .tracks
+            .get(self.selected_track)
+            .and_then(|t| t.part_id.clone());
+        let record = NoteRecord {
+            ulid: ulid.clone(),
+            base_revision: self.revision,
+            section,
+            span: Some(self.sketch.span),
+            part_id,
+            body,
+            attached_changes: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
+        };
+        if let Some(root) = &self.project_root
+            && let Ok(store) = CollaborationStore::open(root)
+        {
+            let _ = store.write_note(&record);
+        }
+        self.notes.insert(0, record);
+        self.note_draft = TextEdit::new("");
+        self.last_status = format!("Saved note {ulid}");
+    }
+
+    pub fn submit_request_answer(&mut self, req_idx: usize, candidate_id: &str) {
+        let Some(req) = self.requests.get(req_idx).cloned() else {
+            return;
+        };
+        let comment = {
+            let trimmed = self.answer_comment.text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        let ulid = generate_ulid();
+        let answer = AnswerRecord {
+            ulid: ulid.clone(),
+            request_ulid: req.ulid,
+            chosen_candidate_id: Some(candidate_id.to_owned()),
+            comment,
+        };
+        if let Some(root) = &self.project_root
+            && let Ok(store) = CollaborationStore::open(root)
+        {
+            let _ = store.write_answer(&answer);
+        }
+        self.answers.push(answer);
+        self.answer_comment = TextEdit::new("");
+        self.last_status = format!("Answered request -> {candidate_id}");
+    }
+
+    // ---- A/B/X Live & File Bounce Comparison ----
+
+    pub fn load_abx_for_request(&mut self, req_idx: usize) {
+        let Some(req) = self.requests.get(req_idx).cloned() else {
+            return;
+        };
+        let mut clips = Vec::new();
+        let base_dir = self.project_root.clone().unwrap_or_else(|| PathBuf::from("."));
+        for cand in &req.candidates {
+            if let Some(rel) = &cand.audio_path {
+                let p = base_dir.join(rel);
+                if p.is_file()
+                    && let Ok(clip) = BounceClip::load_file(&cand.label, &p)
+                {
+                    clips.push(clip);
+                }
+            }
+        }
+        if clips.len() >= 2 {
+            self.install_abx_clips(clips, self.topology.spine.ticks_to_seconds(self.sketch.span.start).0);
+        } else {
+            self.prepare_live_vs_staged_abx();
+        }
+    }
+
+    /// Render an in-process A/B pair comparing the current workspace against staged changes
+    /// (or a subtle +2dB crunch variation when no changes are staged) on the active section.
+    pub fn prepare_live_vs_staged_abx(&mut self) {
+        let span = self.sketch.span;
+        let Ok(clip_a) = render_workspace_span_clip("Live A", &self.workspace, span, DEFAULT_SAMPLE_RATE) else {
+            return;
+        };
+        let mut ws_b = self.workspace.clone();
+        for card in &self.changes {
+            let _ = apply_change_to_workspace(&mut ws_b, &card.record);
+        }
+        let clip_b = if let Some((p, src)) = ws_b.sources.iter().next()
+            && let Ok(recompiled) = muz_score::compile_source_str(&p.to_string_lossy(), src)
+            && let Ok(cb) = render_workspace_span_clip("Staged B", &recompiled, span, DEFAULT_SAMPLE_RATE)
+        {
+            cb
+        } else {
+            clip_a.clone()
+        };
+        let offset = self.topology.spine.ticks_to_seconds(span.start).0;
+        self.install_abx_clips(vec![clip_a, clip_b], offset);
+    }
+
+    pub fn install_abx_clips(&mut self, clips: Vec<BounceClip>, offset_secs: f64) {
+        if let Some(a) = clips.first() {
+            self.abx.label_a = a.label.clone();
+            if let Some(lufs) = a.integrated_lufs {
+                self.abx.lufs_a = lufs as f32;
+            }
+        }
+        if let Some(b) = clips.get(1) {
+            self.abx.label_b = b.label.clone();
+            if let Some(lufs) = b.integrated_lufs {
+                self.abx.lufs_b = lufs as f32;
+            }
+        }
+        self.abx.clips_loaded = clips.len() >= 2;
+        self.abx.compare_active = self.abx.clips_loaded;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::LoadAbxClips {
+                clips,
+                offset_secs,
+                enabled: self.abx.compare_active,
+            });
+            eng.send(EngineCmd::SwitchAbx(self.abx.active));
+        }
+        self.last_status = format!(
+            "A/B/X loaded ({:.1} / {:.1} LUFS)",
+            self.abx.lufs_a, self.abx.lufs_b
+        );
+    }
+
+    pub fn switch_abx(&mut self, side: AbxSide) {
+        self.abx.active = side;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SwitchAbx(side));
+        }
+        self.last_status = format!("Auditioning {} ({:.1} LUFS)", side.label(), self.abx.active_lufs());
+    }
+
+    pub fn toggle_abx_compare(&mut self) {
+        if !self.abx.clips_loaded {
+            if !self.requests.is_empty() {
+                self.load_abx_for_request(0);
+            } else {
+                self.prepare_live_vs_staged_abx();
+            }
+            return;
+        }
+        self.abx.compare_active = !self.abx.compare_active;
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetAbxCompareActive(self.abx.compare_active));
+        }
+        self.last_status = if self.abx.compare_active {
+            "A/B/X bounce comparison ON".into()
+        } else {
+            "Live synth playback ON".into()
+        };
+    }
+
+    pub fn toggle_abx_reveal(&mut self) {
+        self.abx.revealed = !self.abx.revealed;
+    }
+
+    // ---- Live Keyboard & Sketch Audition ----
+
+    pub fn selected_instrument_node(&self) -> Option<NodeId> {
+        self.topology
+            .tracks
+            .get(self.selected_track)
+            .and_then(|t| t.instrument_node)
+            .or_else(|| {
+                self.topology
+                    .tracks
+                    .first()
+                    .and_then(|t| t.instrument_node)
+            })
+    }
+
+    pub fn handle_kb_event(&mut self, ev: KeyboardEvent) {
+        let tick = self.playhead_tick();
+        if let Some(nid) = self.selected_instrument_node() {
+            self.noodle
+                .handle_kb_event(self.engine.as_ref(), nid, ev, tick);
+        }
+        self.last_status = format!("KB -> {:?} (track {})", ev, self.selected_track_name());
+    }
+
+    pub fn audition_sketch_pitch(&mut self, midi: f64, velocity: f32) {
+        let tick = self.playhead_tick();
+        if let Some(nid) = self.selected_instrument_node() {
+            self.noodle
+                .audition_preview(self.engine.as_ref(), nid, midi, velocity, tick);
+        }
+    }
+
+    pub fn release_sketch_pitch(&mut self, midi: f64) {
+        if let Some(nid) = self.selected_instrument_node() {
+            self.noodle.release_preview(self.engine.as_ref(), nid, midi);
+        }
+    }
+
+    pub fn capture_noodle_into_sketch(&mut self) {
+        let added = self.noodle.capture_into_sketch(&mut self.sketch);
+        if added > 0 {
+            self.last_status = format!("Captured {added} noodled note(s) into sketch");
+        } else {
+            self.last_status = "No captured notes yet — play muz-kb first".into();
+        }
+    }
+
+    pub fn panic_audition(&mut self) {
+        let _ = self.keyboard.release_all();
+        self.noodle.panic(self.engine.as_ref());
+    }
+
+    // ---- Sketch Controls ----
+
+    pub fn switch_sketch_space(&mut self, space: SketchCoordinateSpace) {
+        if self.sketch.switch_space(space).is_ok() {
+            self.last_status = format!("Sketch coordinate space -> {space:?}");
+        }
+    }
+
+    pub fn cycle_sketch_grid(&mut self) {
+        let cur = GridDivision::ALL
+            .iter()
+            .position(|&g| g == self.sketch.grid)
+            .unwrap_or(4);
+        self.sketch.grid = GridDivision::ALL[(cur + 1) % GridDivision::ALL.len()];
+        self.last_status = format!("Snap grid -> {}", self.sketch.grid.label());
+    }
+
+    pub fn toggle_boundary_policy(&mut self) {
+        self.sketch.boundary_policy = match self.sketch.boundary_policy {
+            BoundaryPolicy::ForbidCrossingSustains => BoundaryPolicy::ClipIncomingSustainsAtStart,
+            BoundaryPolicy::ClipIncomingSustainsAtStart => BoundaryPolicy::ForbidCrossingSustains,
+        };
+        self.last_status = format!("Boundary policy -> {:?}", self.sketch.boundary_policy);
+    }
+
+    // ---- Queries & Derived Readouts ----
+
+    pub fn selected_track_name(&self) -> &str {
+        self.topology
+            .tracks
+            .get(self.selected_track)
+            .map(|t| t.track_id.as_str())
+            .unwrap_or("track")
     }
 
     pub fn playhead_tick(&self) -> ScoreTick {
@@ -1017,6 +1437,18 @@ impl DeskState {
             .last()
             .map(|s| s.span.end)
             .unwrap_or(ScoreTick(CANONICAL_PPQ * 16))
+    }
+
+    pub fn total_bars(&self) -> u32 {
+        self.topology
+            .spine
+            .sections
+            .iter()
+            .map(|sec| {
+                let bt = sec.meter.bar_ticks().0.max(1);
+                ((sec.span.end.0 - sec.span.start.0) / bt).max(1) as u32
+            })
+            .sum()
     }
 
     pub fn playhead_seconds(&self) -> Seconds {
@@ -1083,66 +1515,464 @@ impl DeskState {
             .unwrap_or_else(|| "-".into())
     }
 
-    pub fn switch_abx(&mut self, side: AbxSide) {
-        self.abx.active = side;
-        self.last_status = format!("Auditioning {} ({:.1} LUFS)", side.label(), self.abx.active_lufs());
+    /// Compute arrangement timeline & sketch grid widths matching `view.rs` layout math
+    /// so `Live` playhead offsets stay pixel-accurate during 60fps updates.
+    pub fn layout_metrics(&self) -> (f32, f32, f32, f32) {
+        let (vw, vh) = self.viewport;
+        let compact = vw < 1420.0 || vh < 860.0;
+        let pad = if compact { 6.0 } else { 8.0 };
+        let gap = if compact { 6.0 } else { 8.0 };
+        let drawer_w = if self.library.drawer_open { 220.0 } else { 0.0 };
+        let rail_w = if compact { 318.0 } else { 392.0 };
+        let center_w = (vw - rail_w - drawer_w - pad * 2.0 - gap * if self.library.drawer_open { 2.0 } else { 1.0 }).max(520.0);
+        let lane_hdr_w = if compact { 148.0 } else { 164.0 };
+        let timeline_w = (center_w - 12.0 - lane_hdr_w).max(200.0);
+        let gutter_w = if compact { 78.0 } else { 90.0 };
+        let sketch_grid_w = (center_w - 12.0 - gutter_w).max(220.0);
+        let lane_meter_w = if compact { 20.0 } else { 30.0 };
+        let fader_h = if compact { 44.0 } else { 62.0 };
+        (timeline_w, sketch_grid_w, lane_meter_w, fader_h)
     }
 
-    pub fn toggle_abx_reveal(&mut self) {
-        self.abx.revealed = !self.abx.revealed;
-    }
-
-    pub fn switch_sketch_space(&mut self, space: SketchCoordinateSpace) {
-        if self.sketch.switch_space(space).is_ok() {
-            self.last_status = format!("Sketch coordinate space -> {space:?}");
-        }
-    }
-
-    pub fn toggle_mute(&mut self, idx: usize) {
-        if let Some(strip) = self.strips.get_mut(idx) {
-            strip.mute = !strip.mute;
-        }
-        if let Some(tr) = self.topology.tracks.get_mut(idx) {
-            tr.mute = !tr.mute;
-        }
-    }
-
-    pub fn toggle_solo(&mut self, idx: usize) {
-        if let Some(strip) = self.strips.get_mut(idx) {
-            strip.solo = !strip.solo;
-        }
-        if let Some(tr) = self.topology.tracks.get_mut(idx) {
-            tr.solo = !tr.solo;
-        }
-    }
-}
-
-fn chord(symbol: &str, root: PitchClass, intervals: &[u8], bass: PitchClass) -> ChordSpec {
-    ChordSpec {
-        symbol: symbol.into(),
-        root,
-        intervals_semitones: intervals.to_vec(),
-        bass,
-    }
-}
-
-fn param(index: u16, id: &str, label: &str, scale: ParamScale, default_value: f32) -> ParamSpec {
-    ParamSpec {
-        index: ParamIdx(index),
-        id: id.into(),
-        label: label.into(),
-        scale,
-        default_value,
-        automatable: true,
-        per_voice: false,
+    pub fn sync_live_bindings(&self) {
+        let (timeline_w, sketch_grid_w, lane_meter_w, fader_h) = self.layout_metrics();
+        let total = self.total_ticks().0.max(1) as f32;
+        let arr_x = self
+            .camera
+            .tick_to_x(self.playhead_tick(), total, timeline_w)
+            .clamp(-10.0, timeline_w + 10.0);
+        let ph = self.playhead_tick().0;
+        let sketch_x = if ph >= self.sketch.span.start.0 && ph <= self.sketch.span.end.0 {
+            let span_t = (self.sketch.span.end.0 - self.sketch.span.start.0).max(1) as f32;
+            Some(((ph - self.sketch.span.start.0) as f32 / span_t) * sketch_grid_w)
+        } else {
+            None
+        };
+        let bb = self.playhead_bar_beat();
+        let secs = self.playhead_seconds().0;
+        self.live.sync_from_telemetry(
+            &self.telemetry,
+            &bb,
+            secs,
+            arr_x,
+            sketch_x,
+            lane_meter_w,
+            fader_h,
+        );
     }
 }
 
-fn classify_change_lens(record: &ChangeRecord) -> LensKind {
-    if record.mutations.is_empty() {
+/// Rune `AppSpec::setup` hook: spawns the live audio engine and file watcher with `waker`.
+pub fn setup(s: &mut DeskState, waker: Waker) {
+    s.start_runtime(Some(waker), false);
+}
+
+/// Rune `AppSpec::poll` hook: runs at 60fps when active, pushing telemetry into `Live` bindings
+/// without rebuilding the tree unless a structural change occurs.
+pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
+    let mut structural_change = false;
+
+    // 1. Drain file watcher events
+    let watch_events = s
+        .watcher
+        .as_ref()
+        .map(WorkspaceWatcher::drain)
+        .unwrap_or_default();
+    for ev in watch_events {
+        match ev {
+            WatchEvent::Compiled(ws) => {
+                if s.auto_follow {
+                    s.revision = s.revision.saturating_add(1);
+                    s.apply_workspace_hot(*ws, false, format!("Auto-followed rev {}", s.revision));
+                } else {
+                    s.pending_workspace = Some(*ws);
+                    s.last_status = "New revision ready · click Switch".into();
+                }
+                structural_change = true;
+            }
+            WatchEvent::CompileError(err) => {
+                s.last_status = format!("Watch compile error: {err}");
+                structural_change = true;
+            }
+            WatchEvent::CollabChanged => {
+                if let Some(root) = s.project_root.clone() {
+                    s.reload_collaboration_from_disk(&root);
+                    structural_change = true;
+                }
+            }
+        }
+    }
+
+    // 2. Periodic 1s `.muzdesk/` rescan
+    if s.collab_poll.due(t_sec)
+        && let Some(root) = s.project_root.clone()
+    {
+        let prev_counts = (s.notes.len(), s.requests.len(), s.answers.len(), s.changes.len());
+        s.reload_collaboration_from_disk(&root);
+        let new_counts = (s.notes.len(), s.requests.len(), s.answers.len(), s.changes.len());
+        if new_counts != prev_counts {
+            structural_change = true;
+        }
+    }
+
+    // 3. Poll live engine telemetry
+    if let Some(eng) = s.engine.clone() {
+        if let Some(err) = eng.take_error() {
+            s.last_status = err;
+            structural_change = true;
+        }
+        let seq = eng.telemetry_seq();
+        if seq != s.last_telemetry_seq {
+            s.last_telemetry_seq = seq;
+            let snap = eng.telemetry();
+            let was_playing = s.playing;
+            s.telemetry = snap;
+            s.playing = snap.playing != 0;
+            if s.playing != was_playing {
+                structural_change = true;
+            }
+            // Update 60fps Live playhead & meter bars without forcing tree rebuild
+            s.sync_live_bindings();
+
+            // Rebuild only when section or active chord changes (to sync muz-kb & section badge)
+            let cur_chord = s.active_chord_label();
+            let cur_sec = s
+                .active_section()
+                .map(|sec| sec.id.clone())
+                .unwrap_or_default();
+            if cur_chord != s.last_chord_sync || cur_sec != s.last_section_sync {
+                s.sync_keyboard_to_playhead();
+                structural_change = true;
+            }
+        }
+
+        if eng.is_active() || s.playing {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    structural_change
+}
+
+// ============================================================================
+// Helpers: Dynamic Strip, Clip, and Sketch Hydration from CompiledWorkspace
+// ============================================================================
+
+fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
+    let mut strips = Vec::new();
+
+    for (ti, tr) in topo.tracks.iter().enumerate() {
+        let mut params = Vec::new();
+        let mut device_label = String::new();
+        let mut horizon = RenderHorizon::ExactCheckpoint {
+            prefix_digest: 0,
+            max_interval_frames: 48_000,
+        };
+
+        // Collect instrument + insert device params
+        let mut node_ids = Vec::new();
+        if let Some(inst) = tr.instrument_node {
+            node_ids.push(inst);
+        }
+        node_ids.extend(tr.insert_nodes.iter().copied());
+
+        for nid in &node_ids {
+            if let Some(dev) = topo.devices.iter().find(|d| d.node_id == *nid) {
+                if device_label.is_empty() {
+                    device_label = dev.spec.type_id.clone();
+                }
+                if !dev.spec.supports_exact_checkpoint {
+                    horizon = RenderHorizon::OpaqueCachedStem { input_digest: nid.0 as u64 };
+                } else if dev.spec.type_id == "fx.gain" {
+                    horizon = RenderHorizon::ExactFiniteHistory { frames: 0 };
+                }
+                for pspec in &dev.spec.params {
+                    // Prioritize explicitly set params or useful sonic controls (skip internal waveform/mode when crowded)
+                    let val = dev
+                        .param_values
+                        .iter()
+                        .find(|(idx, _)| *idx == pspec.index)
+                        .map(|(_, v)| *v)
+                        .unwrap_or(pspec.default_value);
+                    params.push(StripParamReadout {
+                        node_id: dev.node_id,
+                        node_path: dev.path.clone(),
+                        param_idx: pspec.index,
+                        param_id: pspec.id.clone(),
+                        label: pspec.label.clone(),
+                        scale: pspec.scale,
+                        value: val,
+                        default_value: val,
+                        formatted: format_param_value(val, pspec.scale),
+                        normalized: param_to_norm(val, pspec.scale),
+                    });
+                }
+            }
+        }
+
+        // Prefer explicitly configured params first, then useful audible params (cutoff, drive, gain, thresh)
+        params.sort_by_key(|p| {
+            let priority = match p.param_id.as_str() {
+                "gain" | "drive" | "cutoff" | "cutoff_hz" | "threshold_db" | "thresh" | "tone_hz" | "room" => 0,
+                "gain_db" | "ratio" | "mix" | "resonance" => 1,
+                _ => 2,
+            };
+            (priority, p.param_idx.0)
+        });
+
+        let out_node = tr.insert_nodes.last().copied().or(tr.instrument_node).unwrap_or(NodeId(0));
+        strips.push(StripInfo {
+            id: tr.track_id.clone(),
+            node_id: out_node,
+            device_label: if device_label.is_empty() {
+                "synth.studio".into()
+            } else {
+                device_label
+            },
+            is_bus: false,
+            output_target: tr.output_bus.clone(),
+            horizon,
+            gain_db: tr.send_gain_db,
+            default_gain_db: tr.send_gain_db,
+            pan: tr.pan,
+            mute: tr.mute,
+            solo: tr.solo,
+            telemetry_index: Some(ti),
+            params,
+        });
+    }
+
+    let mut bus_tel_idx = topo.tracks.len();
+    for bus in &topo.buses {
+        let is_master = bus.bus_id == "master";
+        let out_node = bus.insert_nodes.last().copied().unwrap_or(bus.node_id);
+        let mut params = Vec::new();
+        let mut dev_label = String::new();
+        for &nid in bus.insert_nodes.iter().chain(std::iter::once(&bus.node_id)) {
+            if let Some(dev) = topo.devices.iter().find(|d| d.node_id == nid) {
+                if dev_label.is_empty() {
+                    dev_label = dev.spec.type_id.clone();
+                }
+                for pspec in &dev.spec.params {
+                    let val = dev
+                        .param_values
+                        .iter()
+                        .find(|(idx, _)| *idx == pspec.index)
+                        .map(|(_, v)| *v)
+                        .unwrap_or(pspec.default_value);
+                    params.push(StripParamReadout {
+                        node_id: dev.node_id,
+                        node_path: dev.path.clone(),
+                        param_idx: pspec.index,
+                        param_id: pspec.id.clone(),
+                        label: pspec.label.clone(),
+                        scale: pspec.scale,
+                        value: val,
+                        default_value: val,
+                        formatted: format_param_value(val, pspec.scale),
+                        normalized: param_to_norm(val, pspec.scale),
+                    });
+                }
+            }
+        }
+        let tel_idx = if is_master {
+            None
+        } else {
+            let idx = bus_tel_idx;
+            bus_tel_idx += 1;
+            Some(idx)
+        };
+        strips.push(StripInfo {
+            id: bus.bus_id.clone(),
+            node_id: out_node,
+            device_label: if dev_label.is_empty() {
+                "bus.stereo".into()
+            } else {
+                dev_label
+            },
+            is_bus: true,
+            output_target: bus.output_bus.clone().unwrap_or_else(|| "out".into()),
+            horizon: if is_master {
+                RenderHorizon::ExactFiniteHistory { frames: 2048 }
+            } else {
+                RenderHorizon::ExactCheckpoint {
+                    prefix_digest: out_node.0 as u64,
+                    max_interval_frames: 48_000,
+                }
+            },
+            gain_db: bus.gain_db,
+            default_gain_db: bus.gain_db,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            telemetry_index: tel_idx,
+            params,
+        });
+    }
+
+    strips
+}
+
+fn build_timeline_clips(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<TimelineClip> {
+    let mut clips = Vec::new();
+    for (ti, tr) in topo.tracks.iter().enumerate() {
+        let Some(part_id) = tr.part_id.as_deref() else {
+            continue;
+        };
+        let Some(part) = ws.parts.get(part_id) else {
+            continue;
+        };
+        for ev in &part.events {
+            let ScoreEvent::Voicing {
+                at, dur, tones, ..
+            } = ev;
+            if tones.is_empty() {
+                continue;
+            }
+            let mut sum_midi = 0.0_f64;
+            let mut max_vel = 0.0_f32;
+            let mut count = 0usize;
+            for tone in tones {
+                if let Ok(midi) = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine) {
+                    sum_midi += midi;
+                    count += 1;
+                }
+                max_vel = max_vel.max(tone.velocity);
+            }
+            let avg_midi = if count > 0 {
+                sum_midi / count as f64
+            } else {
+                60.0
+            };
+            let pitch_norm = ((avg_midi - 36.0) / 48.0).clamp(0.05, 0.95) as f32;
+            clips.push(TimelineClip {
+                track_index: ti,
+                start: *at,
+                dur: *dur,
+                pitch_norm,
+                velocity: max_vel.clamp(0.2, 1.0),
+            });
+        }
+    }
+    clips
+}
+
+fn build_sketch_for_track(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    track_idx: usize,
+    focus_tick: ScoreTick,
+    space: SketchCoordinateSpace,
+) -> (SketchRoll, String) {
+    let part_id = topo
+        .tracks
+        .get(track_idx)
+        .and_then(|t| t.part_id.clone())
+        .or_else(|| ws.parts.keys().next().cloned())
+        .unwrap_or_else(|| "part".into());
+
+    // Find section containing focus_tick, or if the selected part has no events there,
+    // find the first section where this part actually plays!
+    let mut sec = topo
+        .spine
+        .sections
+        .iter()
+        .find(|s| focus_tick >= s.span.start && focus_tick < s.span.end)
+        .or_else(|| topo.spine.sections.first())
+        .cloned();
+
+    if let Some(part) = ws.parts.get(&part_id)
+        && let Some(cur_sec) = &sec
+    {
+        let has_in_cur = part.events.iter().any(|ev| {
+            let ScoreEvent::Voicing { at, .. } = ev;
+            *at >= cur_sec.span.start && *at < cur_sec.span.end
+        });
+        if !has_in_cur {
+            if let Some(first_ev) = part.events.first() {
+                let ScoreEvent::Voicing { at, .. } = first_ev;
+                if let Some(matching) = topo
+                    .spine
+                    .sections
+                    .iter()
+                    .find(|s| *at >= s.span.start && *at < s.span.end)
+                {
+                    sec = Some(matching.clone());
+                }
+            }
+        }
+    }
+
+    let (sec_id, span) = if let Some(s) = sec {
+        // Show up to 2 bars (or full section if <= 2 bars) for crisp sketch roll editing
+        let two_bars = s.meter.bar_ticks().0 * 2;
+        let window_end = ScoreTick((s.span.start.0 + two_bars).min(s.span.end.0));
+        (
+            s.id,
+            TickSpan {
+                start: s.span.start,
+                end: window_end.max(ScoreTick(s.span.start.0 + CANONICAL_PPQ * 4)),
+            },
+        )
+    } else {
+        (
+            "section#1".into(),
+            TickSpan {
+                start: ScoreTick::ZERO,
+                end: ScoreTick(CANONICAL_PPQ * 8),
+            },
+        )
+    };
+
+    let mut roll = if let Some(part) = ws.parts.get(&part_id) {
+        SketchRoll::from_part_score(
+            part,
+            OccurrencePath(vec![sec_id.clone()]),
+            span,
+            topo.spine.clone(),
+            space,
+        )
+    } else {
+        SketchRoll::new(
+            part_id,
+            OccurrencePath(vec![sec_id.clone()]),
+            span,
+            topo.spine.clone(),
+            space,
+        )
+    };
+    roll.grid = GridDivision::Sixteenth;
+    roll.boundary_policy = BoundaryPolicy::ClipIncomingSustainsAtStart;
+    if let Some(first) = roll.notes.first_mut() {
+        first.selected = true;
+    }
+    (roll, sec_id)
+}
+
+fn load_toml_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> anyhow::Result<Vec<T>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .collect();
+    entries.sort();
+    let mut out = Vec::new();
+    for path in entries {
+        let raw = std::fs::read_to_string(&path)?;
+        if let Ok(rec) = toml::from_str::<T>(&raw) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+fn classify_change_lens(rec: &ChangeRecord) -> LensKind {
+    if rec.mutations.is_empty() {
         return LensKind::Opaque;
     }
-    if record
+    if rec
         .mutations
         .iter()
         .all(|m| matches!(m, ChangeMutation::Param(_)))
@@ -1151,25 +1981,4 @@ fn classify_change_lens(record: &ChangeRecord) -> LensKind {
     } else {
         LensKind::Proj
     }
-}
-
-fn load_toml_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> std::io::Result<Vec<T>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "toml"))
-        .collect();
-    entries.sort();
-    let mut out = Vec::new();
-    for path in entries {
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(parsed) = toml::from_str::<T>(&raw)
-        {
-            out.push(parsed);
-        }
-    }
-    Ok(out)
 }

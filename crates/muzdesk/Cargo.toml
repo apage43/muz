@@ -10,6 +10,7 @@ ab_glyph = { workspace = true }
 anyhow = { workspace = true }
 bytemuck = { workspace = true }
 cpal = { workspace = true }
+hound = { workspace = true }
 libc = { workspace = true }
 muz-gates = { workspace = true }
 muz-graph = { workspace = true }
@@ -24,7 +25,9 @@ muz-sketch = { workspace = true }
 muz-syntax = { workspace = true }
 muz-types = { workspace = true }
 muz-workspace = { workspace = true }
+notify = { workspace = true }
 png = { workspace = true }
+rtrb = { workspace = true }
 rune = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
