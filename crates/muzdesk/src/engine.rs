@@ -1022,7 +1022,10 @@ pub enum EngineCmd {
         node_id: NodeId,
         mix: LiveMixOverride,
     },
-    SetAllMix(BTreeMap<NodeId, LiveMixOverride>),
+    SetAllMix {
+        overrides: BTreeMap<NodeId, LiveMixOverride>,
+        muted_edges: BTreeSet<(NodeId, NodeId)>,
+    },
     SetDeviceParam {
         node_id: NodeId,
         param: ParamIdx,
@@ -1661,6 +1664,7 @@ struct EngineWorker {
     warm_completed: Option<u64>,
     strip_nodes: Vec<NodeId>,
     mix_overrides: BTreeMap<NodeId, LiveMixOverride>,
+    muted_edges: BTreeSet<(NodeId, NodeId)>,
     pending_gestures: Vec<(NodeId, GestureEvent)>,
     active_live_voices: BTreeSet<(NodeId, u16, u64)>,
     audition_tail_frames: usize,
@@ -1728,6 +1732,7 @@ impl EngineWorker {
             warm_completed: None,
             strip_nodes: Vec::new(),
             mix_overrides: BTreeMap::new(),
+            muted_edges: BTreeSet::new(),
             pending_gestures: Vec::new(),
             active_live_voices: BTreeSet::new(),
             audition_tail_frames: 0,
@@ -1827,6 +1832,9 @@ impl EngineWorker {
         self.topo = prep.topo;
         self.total_frames = prep.total_frames;
         self.executor = prep.executor;
+        if let Some(exec) = self.executor.as_mut() {
+            exec.set_muted_edges(&self.muted_edges);
+        }
         self.plugin_handles = prep.plugin_handles;
         self.strip_nodes = prep.strip_nodes;
         self.chase = true;
@@ -2010,10 +2018,16 @@ impl EngineWorker {
             EngineCmd::SetTrackMix { node_id, mix } => {
                 self.mix_overrides.get(node_id).copied().unwrap_or_default() != *mix
             }
-            EngineCmd::SetAllMix(map) => map.iter().chain(&self.mix_overrides).any(|(id, _)| {
-                map.get(id).copied().unwrap_or_default()
-                    != self.mix_overrides.get(id).copied().unwrap_or_default()
-            }),
+            EngineCmd::SetAllMix {
+                overrides,
+                muted_edges,
+            } => {
+                muted_edges != &self.muted_edges
+                    || overrides.iter().chain(&self.mix_overrides).any(|(id, _)| {
+                        overrides.get(id).copied().unwrap_or_default()
+                            != self.mix_overrides.get(id).copied().unwrap_or_default()
+                    })
+            }
             _ => false,
         };
         let edits_audio = changed_mix
@@ -2106,15 +2120,28 @@ impl EngineWorker {
                 }
                 self.mix_overrides.insert(node_id, mix);
             }
-            EngineCmd::SetAllMix(map) => {
-                for (id, _) in map.iter().chain(&self.mix_overrides) {
-                    if map.get(id).copied().unwrap_or_default()
+            EngineCmd::SetAllMix {
+                overrides,
+                muted_edges,
+            } => {
+                for (id, _) in overrides.iter().chain(&self.mix_overrides) {
+                    if overrides.get(id).copied().unwrap_or_default()
                         != self.mix_overrides.get(id).copied().unwrap_or_default()
                     {
                         self.audition_cache.invalidate(*id, false);
                     }
                 }
-                self.mix_overrides = map;
+                if muted_edges != self.muted_edges {
+                    for &(from, to) in muted_edges.symmetric_difference(&self.muted_edges) {
+                        self.audition_cache.invalidate(from, false);
+                        self.audition_cache.invalidate(to, true);
+                    }
+                    self.muted_edges = muted_edges;
+                    if let Some(exec) = self.executor.as_mut() {
+                        exec.set_muted_edges(&self.muted_edges);
+                    }
+                }
+                self.mix_overrides = overrides;
             }
             EngineCmd::SetDeviceParam {
                 node_id,

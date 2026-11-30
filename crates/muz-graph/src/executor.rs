@@ -221,6 +221,7 @@ struct Input {
     delay: usize,
     gain: f32,
     side: bool,
+    audible: bool,
 }
 struct Slot {
     node: Option<Box<NodeBlock>>,
@@ -398,6 +399,7 @@ impl GraphExecutor {
                                 delay: ei,
                                 gain: 10f32.powf(edge.gain_db / 20.),
                                 side: edge.is_sidechain,
+                                audible: true,
                             }
                         })
                         .collect();
@@ -535,6 +537,23 @@ impl GraphExecutor {
         }
     }
 
+    /// Mute specific directed audio edges `(from, to)` during live mixing (e.g. suppressing
+    /// dry-to-master bleed when soloing an aux/FX return bus). Zero allocations in audio processing.
+    pub fn set_muted_edges(&mut self, muted: &std::collections::BTreeSet<(NodeId, NodeId)>) {
+        for slot in &mut self.slots {
+            for input in &mut slot.inputs {
+                let edge = &self.graph.edges[input.delay];
+                input.audible = !muted.contains(&(edge.from, edge.to));
+            }
+            if let Some(node) = slot.node.as_mut() {
+                node.chain_gain = slot
+                    .inputs
+                    .first()
+                    .map_or(1., |e| if e.audible { e.gain } else { 0. });
+            }
+        }
+    }
+
     fn process_block(
         &mut self,
         t: TransportSlice,
@@ -626,6 +645,9 @@ impl GraphExecutor {
             if node.needed && i == 0 {
                 node.clear_inputs(n);
                 for input in &slot.inputs {
+                    if !input.audible {
+                        continue;
+                    }
                     let src = &ready[input.slot].node.as_ref().unwrap().output;
                     let dest = if input.side {
                         &mut node.side
@@ -755,7 +777,12 @@ impl GraphExecutor {
         stems: Option<&mut BTreeMap<String, StereoBuffer>>,
     ) -> StereoBuffer {
         for slot in &mut self.slots {
-            slot.node.as_mut().unwrap().mix = None;
+            for input in &mut slot.inputs {
+                input.audible = true;
+            }
+            let node = slot.node.as_mut().unwrap();
+            node.mix = None;
+            node.chain_gain = slot.inputs.first().map_or(1., |e| e.gain);
         }
         let mut taps = Vec::new();
         if let Some(stems) = stems.filter(|_| frames > 0) {

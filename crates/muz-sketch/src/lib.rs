@@ -988,6 +988,33 @@ impl SketchRoll {
         }
     }
 
+    /// Compute the median sounding MIDI pitch across loaded notes (falling back to
+    /// incoming sustains) for centering tall piano-roll viewports on actual note density.
+    pub fn median_midi(&self) -> Option<f64> {
+        let mut pitches: Vec<f64> = self
+            .notes
+            .iter()
+            .filter_map(|n| self.resolve_note_midi(n).ok())
+            .collect();
+        if pitches.is_empty() {
+            pitches = self
+                .incoming_sustains
+                .iter()
+                .map(|s| s.pitch_midi)
+                .collect();
+        }
+        if pitches.is_empty() {
+            return None;
+        }
+        pitches.sort_by(|a, b| a.total_cmp(b));
+        let mid = pitches.len() / 2;
+        if pitches.len() % 2 == 1 {
+            Some(pitches[mid])
+        } else {
+            Some((pitches[mid - 1] + pitches[mid]) * 0.5)
+        }
+    }
+
     /// Scale degree label (`"1"`, `"3"`, `"5"`, ...) if `midi` belongs to the active key.
     pub fn scale_degree_label_for_midi(&self, midi: i16) -> Option<String> {
         let key = self.spine.key?;
@@ -1629,5 +1656,32 @@ mod tests {
         assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 28).as_deref(), Some("root"));
         assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 31).as_deref(), Some("3rd"));
         assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 35).as_deref(), Some("5th"));
+    }
+
+    #[test]
+    fn median_midi_centers_on_note_density_despite_high_outlier() {
+        let spine = sample_spine();
+        let bar = Meter { beats: 4, unit: 4 }.bar_ticks().0;
+        let mut roll = SketchRoll::new(
+            "cello",
+            OccurrencePath(vec!["chorus#1".into()]),
+            TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(bar * 4),
+            },
+            spine,
+            SketchCoordinateSpace::Chromatic,
+        );
+        for (i, midi) in [48.0, 50.0, 52.0, 50.0, 76.0].into_iter().enumerate() {
+            roll.add_note_midi(
+                midi,
+                ScoreTick(i as i64 * CANONICAL_PPQ),
+                ScoreTick(CANONICAL_PPQ),
+                0.8,
+                true,
+            )
+            .unwrap();
+        }
+        assert_eq!(roll.median_midi(), Some(50.0));
     }
 }

@@ -1315,4 +1315,388 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         );
         assert!(st.error_banner.is_some(), "compile failure must display error banner");
     }
+
+    #[test]
+    fn sketch_loads_arbitrary_bar_ranges_section_full_piece_and_selection_verbatim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spine_path = build_25_track_12_bus_fixture(tmp.path());
+        let mut st = DeskState::load_project_dir(&spine_path, true);
+        st.viewport = (1680.0, 980.0);
+        assert_eq!(st.total_bars(), 16);
+
+        // Pick a track with notes throughout the piece
+        let bass_idx = st
+            .topology
+            .tracks
+            .iter()
+            .position(|t| t.track_id == "bass_sub")
+            .unwrap();
+        st.sketch_pick_track(bass_idx);
+
+        // 1-bar range verbatim
+        st.sketch_set_bar_range(3, 3);
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (3, 3));
+
+        // 3-bar arbitrary range verbatim (never clamped to 2/4/8!)
+        st.sketch_set_bar_range(2, 4);
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (2, 4));
+
+        // 11-bar arbitrary range verbatim (never clamped to 8!)
+        st.sketch_set_bar_range(2, 12);
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (2, 12));
+
+        // Independent start & end bar nudging
+        st.sketch_nudge_start_bar(1);
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (3, 12));
+        st.sketch_nudge_end_bar(2);
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (3, 14));
+
+        // Active Section scope
+        st.seek_to_section(1); // verse (bars 5..=8)
+        st.sketch_load_active_section();
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (5, 8));
+
+        // Full piece scope (`All` -> bars 1..=16)
+        st.sketch_load_full_piece();
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (1, 16));
+        assert_eq!(st.sketch.span, st.sketch_full_piece_span());
+
+        // Dragging an arbitrary 6-bar selection on Arrangement pulls that exact range verbatim!
+        let sel_6 = st.bar_span_for_1based(4, 9);
+        st.set_bar_selection(Some(sel_6));
+        assert_eq!(st.span_to_1based_bars(st.sketch.span), (4, 9));
+        assert_eq!(st.sketch.span, sel_6);
+
+        // Sketch horizontal camera zooms & resets cleanly
+        st.zoom_sketch_center(2.0);
+        assert!(!st.sketch_geometry().is_fit());
+        st.reset_sketch_zoom();
+        assert!(st.sketch_geometry().is_fit());
+    }
+
+    #[test]
+    fn per_lane_height_overrides_resize_individually_and_global_zoom_unifies() {
+        let mut st = DeskState::demo_session(true);
+        let t0 = st.topology.tracks[0].track_id.clone();
+        let t1 = st.topology.tracks[1].track_id.clone();
+        let def_h = st.lane_track_height();
+
+        assert_eq!(st.lane_height_for(&t0, def_h), def_h);
+        assert_eq!(st.lane_height_for(&t1, def_h), def_h);
+
+        // Resizing one track leaves sibling untouched and clamps to 28..=180px
+        st.set_lane_height(t0.clone(), 124.0);
+        assert_eq!(st.lane_height_for(&t0, def_h), 124.0);
+        assert_eq!(st.lane_height_for(&t1, def_h), def_h);
+
+        st.set_lane_height(t0.clone(), 10.0);
+        assert_eq!(st.lane_height_for(&t0, def_h), 28.0);
+        st.set_lane_height(t0.clone(), 500.0);
+        assert_eq!(st.lane_height_for(&t0, def_h), 180.0);
+
+        // Double-click reset restores just that track
+        st.reset_lane_height(&t0);
+        assert_eq!(st.lane_height_for(&t0, def_h), def_h);
+
+        // Global H+/H- (`step_lane_zoom`) clears individual overrides for unified vertical density
+        st.set_lane_height(t0.clone(), 110.0);
+        assert!(!st.lane_heights.is_empty());
+        st.step_lane_zoom(1);
+        assert!(st.lane_heights.is_empty());
+        assert_eq!(st.lane_height_for(&t0, st.lane_track_height()), st.lane_track_height());
+    }
+
+    #[test]
+    fn folder_grouping_skips_single_track_and_master_and_uses_slim_expanded_headers() {
+        let src = r#"piece acoustic_14_test
+
+meter 4/4
+tempo 96bpm
+key D major
+form intro:4 chorus:4
+
+harmony intro  = | Dmaj9 | Dmaj9 | Gmaj9 | Gmaj9 |
+harmony chorus = | Dmaj9 | Gmaj9 | Bm7 | A |
+
+part rhythm_part in intro : Poly {
+  score {
+    | d3:w | d3:w | g3:w | g3:w |
+  }
+}
+
+part rhythm_part in chorus : Poly {
+  score {
+    | d3:h f#3:h | g3:h b3:h | b3:h d4:h | a3:w |
+  }
+}
+
+part low_part in chorus : Mono {
+  score {
+    | d2:w | g1:w | b1:w | a1:w |
+  }
+}
+
+bus drums_bus = [hp(35Hz)] -> master @ -1.0dB
+bus guitar_bus = [hp(80Hz)] -> master @ -1.0dB
+bus bass_bus = [hp(30Hz)] -> master @ -1.0dB
+
+track kick = low_part -> synth.studio() -> drums_bus @ -2.0dB
+track snare = rhythm_part -> synth.studio() -> drums_bus @ -2.0dB
+track hat = rhythm_part -> synth.studio() -> drums_bus @ -4.0dB
+track gtr_l = rhythm_part -> synth.studio() -> guitar_bus @ -3.0dB
+track gtr_r = rhythm_part -> synth.studio() -> guitar_bus @ -3.0dB
+track bass = low_part -> synth.studio() -> bass_bus @ -2.0dB
+track cello = low_part -> synth.studio() -> master @ -3.0dB
+track saw = rhythm_part -> synth.studio() -> master @ -4.0dB
+"#;
+        let ws = muz_score::compile_source_str("acoustic_14_test.mz", src).unwrap();
+        let mut st = DeskState::from_compiled_workspace(ws, None, None, true, "ok".into());
+        st.viewport = (1680.0, 980.0);
+        st.collapsed_buses.clear(); // Expand all folders
+
+        let groups = st.bus_groups();
+        let drums = groups.iter().find(|g| g.bus_id == "drums_bus").unwrap();
+        let guitar = groups.iter().find(|g| g.bus_id == "guitar_bus").unwrap();
+        let bass = groups.iter().find(|g| g.bus_id == "bass_bus").unwrap();
+        let master = groups.iter().find(|g| g.bus_id == "master").unwrap();
+
+        assert!(drums.is_collapsible_folder(), "multi-track drums_bus is a folder");
+        assert!(guitar.is_collapsible_folder(), "multi-track guitar_bus is a folder");
+        assert!(!bass.is_collapsible_folder(), "1-track bass_bus must NOT create a folder");
+        assert!(!master.is_collapsible_folder(), "direct-to-master tracks must NOT create a folder");
+
+        let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let elems = rt.elements();
+        assert!(
+            !elems.iter().any(|e| e.key.as_deref() == Some("bus-grp-row-bass_bus")),
+            "1-track bass_bus must not render a duplicate folder header"
+        );
+        assert!(
+            !elems.iter().any(|e| e.key.as_deref() == Some("bus-grp-row-master")),
+            "master tracks must not render under a Master folder header"
+        );
+        let (drums_rect, _) = rt
+            .presented("bus-grp-row-drums_bus")
+            .expect("expanded drums_bus folder row rendered");
+        assert!(
+            (drums_rect[3] - lanes_view::EXPANDED_FOLDER_H).abs() < 1.0,
+            "expanded multi-track folder must use slim 28px header, got {:.1}px",
+            drums_rect[3]
+        );
+    }
+
+    #[test]
+    fn live_chord_grid_activates_automatically_on_26_bar_piece_at_fit_zoom() {
+        let bar = CANONICAL_PPQ * 4;
+        // 26-bar piece at Fit zoom on 1400px timeline: ~53.8px/bar (with one half-bar passing chord!)
+        let geom_26 = state::ArrangementCamera::default().geometry(26.0 * 4.0, 0.0, 1400.0);
+        let mut chords_26: Vec<(ScoreTick, ScoreTick, &str)> = Vec::new();
+        // Bars 5..26 (bars 1..4 are an intro lead-in)
+        for b in 4..26i64 {
+            if b == 12 {
+                // Half-bar passing chords should NOT kill the entire chord grid!
+                chords_26.push((ScoreTick(b * bar), ScoreTick(b * bar + bar / 2), "Bm7"));
+                chords_26.push((ScoreTick(b * bar + bar / 2), ScoreTick((b + 1) * bar), "A"));
+            } else {
+                chords_26.push((ScoreTick(b * bar), ScoreTick((b + 1) * bar), "Dmaj9"));
+            }
+        }
+        assert!(
+            lanes_view::should_show_chord_grid(&chords_26, geom_26),
+            "26-bar piece at Fit zoom must activate live Chord Grid automatically"
+        );
+
+        // Very long 120-bar piece at Fit zoom (~11.6px/chord) stays in compact readout until zoomed in
+        let geom_120 = state::ArrangementCamera::default().geometry(120.0 * 4.0, 0.0, 1400.0);
+        let chords_120: Vec<(ScoreTick, ScoreTick, &str)> = (4..120i64)
+            .map(|b| (ScoreTick(b * bar), ScoreTick((b + 1) * bar), "Dmaj9"))
+            .collect();
+        assert!(
+            !lanes_view::should_show_chord_grid(&chords_120, geom_120),
+            "120-bar piece at Fit zoom must stay in compact summary (< 34px/chord)"
+        );
+    }
+
+    #[test]
+    fn per_track_auto_fitted_pitch_contours_fill_lane_for_low_bass_and_cello() {
+        let src = r#"piece low_register_contours
+
+meter 4/4
+tempo 100bpm
+key D major
+form main:4
+
+harmony main = | Dmaj9 | Gmaj9 | Bm7 | A |
+
+part bass_part in main : Mono {
+  score {
+    | d1:w | g1:w | b1:w | d2:w |
+  }
+}
+
+part pedal_part in main : Mono {
+  score {
+    | d2:w | d2:w | d2:w | d2:w |
+  }
+}
+
+track bass = bass_part -> synth.studio() -> master @ -2.0dB
+track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
+"#;
+        let ws = muz_score::compile_source_str("low_register_contours.mz", src).unwrap();
+        let st = DeskState::from_compiled_workspace(ws, None, None, true, "ok".into());
+
+        let bass_norms: Vec<f32> = st
+            .timeline_clips
+            .iter()
+            .filter(|c| c.track_index == 0)
+            .map(|c| c.pitch_norm)
+            .collect();
+        let min_n = bass_norms.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_n = bass_norms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_n >= 0.08 && min_n <= 0.25 && max_n >= 0.75 && max_n <= 0.92,
+            "low bass contour (D1..D2) must fill lane height gracefully, got [{min_n:.2}..{max_n:.2}]"
+        );
+
+        let pedal_norms: Vec<f32> = st
+            .timeline_clips
+            .iter()
+            .filter(|c| c.track_index == 1)
+            .map(|c| c.pitch_norm)
+            .collect();
+        for p in pedal_norms {
+            assert!(
+                (p - 0.5).abs() < 0.02,
+                "single-note pedal tone must sit centered at 0.50, got {p:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_view_lexer_cache_key_jump_to_source_follow_playback_and_tabs_work() {
+        use source_view::{
+            MzTokenKind, find_section_line_in_source, source_view_version, tokenize_mz_line,
+        };
+
+        // 1. Token-level lexer covers keywords, builtins, units, strings, inline comments, operators, indent, UTF-8
+        let samples = [
+            "  track bass = bass_part -> osc(240Hz) -> master @ -3.5dB // warm low end — café",
+            "tempo 174bpm",
+            "let msg = \"escaped \\\"quote\\\"\" // trailing",
+            "bus room_fx = [delay_line(12.5ms), filter(65%)] -> master @ 0.5beats",
+            "harmony chorus = | Dmaj9 => Gmaj9 |",
+        ];
+        for line in samples {
+            let toks = tokenize_mz_line(line);
+            let rebuilt: String = toks.iter().map(|(s, _)| *s).collect();
+            assert_eq!(rebuilt, line, "lexer must preserve every byte verbatim");
+        }
+        let t0 = tokenize_mz_line(samples[0]);
+        assert_eq!(t0[0], ("  ", MzTokenKind::Whitespace));
+        assert!(t0.contains(&("track", MzTokenKind::Keyword)));
+        assert!(t0.contains(&("osc", MzTokenKind::Builtin)));
+        assert!(t0.contains(&("240Hz", MzTokenKind::Number)));
+        assert!(t0.contains(&("->", MzTokenKind::Operator)));
+        assert!(t0.contains(&("@", MzTokenKind::Operator)));
+        assert!(t0.contains(&("-3.5dB", MzTokenKind::Number)));
+        assert!(
+            t0.iter()
+                .any(|(s, k)| *k == MzTokenKind::Comment && s.starts_with("// warm"))
+        );
+
+        let t1 = tokenize_mz_line(samples[1]);
+        assert!(t1.contains(&("tempo", MzTokenKind::Keyword)));
+        assert!(t1.contains(&("174bpm", MzTokenKind::Number)));
+
+        let t2 = tokenize_mz_line(samples[2]);
+        assert!(t2.contains(&("\"escaped \\\"quote\\\"\"", MzTokenKind::String)));
+        assert!(t2.contains(&("// trailing", MzTokenKind::Comment)));
+
+        let t3 = tokenize_mz_line(samples[3]);
+        assert!(t3.contains(&("delay_line", MzTokenKind::Builtin)));
+        assert!(t3.contains(&("12.5ms", MzTokenKind::Number)));
+        assert!(t3.contains(&("65%", MzTokenKind::Number)));
+        assert!(t3.contains(&("0.5beats", MzTokenKind::Number)));
+
+        let t4 = tokenize_mz_line(samples[4]);
+        assert!(t4.contains(&("|", MzTokenKind::Operator)));
+        assert!(t4.contains(&("=>", MzTokenKind::Operator)));
+
+        // 2. Cache version key MUST NOT collide on same-length filenames (`bass.mz` vs `song.mz`)!
+        let v_bass = source_view_version(Some(Path::new("/proj/bass.mz")), 40, 1, None, None);
+        let v_song = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, None, None);
+        assert_ne!(v_bass, v_song, "same-length paths must hash to distinct versions");
+        let v_focus = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, Some(5), None);
+        assert_ne!(v_song, v_focus, "changing focus_line must bust virtual_rows version");
+        let v_play = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, None, Some(12));
+        assert_ne!(v_song, v_play, "changing playback_line must bust virtual_rows version");
+
+        // 3. jump_to_source resolves exact file & line for tracks, buses, and patches (word-boundary safe!)
+        let tmp = tempfile::tempdir().unwrap();
+        let spine_path = build_25_track_12_bus_fixture(tmp.path());
+        let mut st = DeskState::load_project_dir(&spine_path, true);
+        let patch_path = tmp.path().join("patches.mz");
+        st.workspace.sources.insert(
+            patch_path.clone(),
+            "// custom patches\npatch warm_cello {\n  osc(220Hz)\n}\n".into(),
+        );
+        st.workspace.sources.insert(
+            Path::new("/std/fx.mz").to_path_buf(),
+            "// std\n".into(),
+        );
+        st.workspace.sources.insert(
+            Path::new("/packs/kit.mz").to_path_buf(),
+            "// packs\n".into(),
+        );
+
+        st.jump_to_source_for_id("bass_sub");
+        assert_eq!(st.stage, Stage::Source);
+        assert_eq!(st.source_tab, SourceTab::Source);
+        assert_eq!(st.source_file_path.as_deref(), Some(spine_path.as_path()));
+        let bass_line = st.source_focus_line.expect("bass_sub focus line");
+        let spine_src = st.workspace.sources[&spine_path].clone();
+        assert!(spine_src.lines().nth(bass_line).unwrap().starts_with("track bass_sub"));
+
+        st.jump_to_source_for_id("bass_bus");
+        let bus_line = st.source_focus_line.expect("bass_bus focus line");
+        assert!(spine_src.lines().nth(bus_line).unwrap().starts_with("bus bass_bus"));
+
+        st.jump_to_source_for_id("warm_cello");
+        assert_eq!(st.source_file_path.as_deref(), Some(patch_path.as_path()));
+        assert_eq!(st.source_focus_line, Some(1));
+
+        // 4. Follow playback tracks active section line across sections
+        st.select_source_file(spine_path.clone());
+        st.source_follow_playhead = true;
+        st.seek_to_section(0); // intro
+        let l_intro = st.active_source_playback_line().expect("intro line");
+        assert!(spine_src.lines().nth(l_intro).unwrap().contains("harmony intro"));
+        st.seek_to_section(2); // chorus
+        let l_chorus = st.active_source_playback_line().expect("chorus line");
+        assert!(spine_src.lines().nth(l_chorus).unwrap().contains("harmony chorus"));
+        assert_ne!(l_intro, l_chorus);
+        assert_eq!(find_section_line_in_source(&spine_src, "bridge#1"), Some(
+            spine_src.lines().position(|l| l.starts_with("harmony bridge")).unwrap()
+        ));
+
+        // 5. File tree grouping, collapse/expand, and `.mz files` <-> `Source changes` tabs
+        let groups = st.source_tree_groups();
+        let group_ids: Vec<&str> = groups.iter().map(|g| g.id).collect();
+        assert!(group_ids.contains(&"piece"));
+        assert!(group_ids.contains(&"std"));
+        assert!(group_ids.contains(&"packs"));
+        assert!(st.collapsed_source_groups.contains("std"));
+        st.toggle_source_group("std");
+        assert!(!st.collapsed_source_groups.contains("std"));
+        st.toggle_source_group("std");
+        assert!(st.collapsed_source_groups.contains("std"));
+        st.source_tab = SourceTab::Changes;
+        assert_eq!(st.source_tab, SourceTab::Changes);
+        st.source_tab = SourceTab::Source;
+        assert_eq!(st.source_tab, SourceTab::Source);
+    }
 }

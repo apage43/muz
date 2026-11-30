@@ -160,7 +160,12 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .active_section()
         .map(|sec| s.humanized_section_name(&sec.id))
         .unwrap_or_else(|| "Intro".into());
-    let active_chord = s.active_chord_label();
+    let active_chord_raw = s.active_chord_label();
+    let active_chord = if active_chord_raw == "—" {
+        s.keyboard.guide.key_label()
+    } else {
+        active_chord_raw
+    };
 
     // ---- Left Zone: Library toggle + Piece Switcher ----
     let library_btn = toggle(

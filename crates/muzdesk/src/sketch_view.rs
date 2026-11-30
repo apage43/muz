@@ -1,18 +1,69 @@
-//! Truthful Sketch workbench: fitted chromatic piano roll covering the active part's
-//! actual pitch range (±3 semitones), Scale/Chord highlight overlays that never fold
-//! pitches, explicit Track & Bar window selectors, auto-locate sounding bars with
-//! inline notice, dirty draft pinning, and original-note ghosts.
+//! Truthful Sketch workbench: arbitrary `[start_bar ..= end_bar]` bar ranges (1 bar up to
+//! full piece), independent horizontal zoom & scroll camera, tight vertical pitch auto-fit
+//! centered on sounding notes, Scale/Chord highlight overlays that never fold pitches,
+//! explicit Track & Range selectors, auto-locate sounding bars with inline notice, dirty
+//! draft pinning, and original-note ghosts.
 
 use crate::state::{DeskState, SketchHighlight};
 use crate::theme;
 use crate::widgets::{
     body_bold, body_text, button_ok, close_button, compact_button, compact_toggle, control_mono,
-    control_text, dot, heading_text, link, meta_bold, meta_mono, meta_text, tag,
+    control_text, dot, heading_text, link, meta_bold, meta_mono, meta_text,
 };
 use muz_types::{BoundaryPolicy, CANONICAL_PPQ, ScoreTick};
 use rune::{
-    Align, Cursor, Drag, El, Phase, PointerEvent, ScrollSpec, Side, Tx, col, el, row,
+    Align, Cursor, Drag, El, MagnifyEvent, Phase, PointerEvent, ScrollSpec, Side, Tx, WheelEvent,
+    col, el, row,
 };
+
+fn handle_sketch_wheel(
+    st: &mut DeskState,
+    e: WheelEvent,
+    origin_x: f32,
+    grid_w: f32,
+    max_scroll_y: f32,
+) -> bool {
+    if e.mods.ctrl || e.mods.cmd {
+        if e.dy.abs() < 1e-4 {
+            return true;
+        }
+        let factor = if e.precise {
+            (-e.dy * 0.0045).clamp(-0.35, 0.35).exp()
+        } else if e.dy < 0.0 {
+            1.25
+        } else {
+            0.8
+        };
+        st.zoom_sketch_at_x(factor, e.x, origin_x, grid_w);
+        true
+    } else if e.mods.shift || e.dx.abs() > 0.5 {
+        let delta = if e.dx.abs() > 0.5 { -e.dx } else { -e.dy };
+        if delta.abs() > 0.05 {
+            st.pan_sketch(delta, grid_w);
+        }
+        true
+    } else if max_scroll_y > 0.5 && e.dy.abs() > 1e-4 {
+        let step = if e.precise { e.dy } else { e.dy * 24.0 };
+        st.scroll_sketch_y(step, max_scroll_y);
+        true
+    } else {
+        false
+    }
+}
+
+fn handle_sketch_magnify(
+    st: &mut DeskState,
+    e: MagnifyEvent,
+    origin_x: f32,
+    grid_w: f32,
+) -> bool {
+    if !e.delta.is_finite() || e.delta.abs() < 1e-4 {
+        return true;
+    }
+    let factor = (e.delta.clamp(-0.8, 0.8) * 0.372).exp();
+    st.zoom_sketch_at_x(factor, e.x, origin_x, grid_w);
+    true
+}
 
 pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let pad = 8.0;
@@ -21,13 +72,14 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let has_notice = s.sketch_notice.is_some() || s.sketch_pinned_notice.is_some();
     let notice_h = if has_notice { 28.0 } else { 0.0 };
     let gutter_w = if compact { 82.0 } else { 96.0 };
-    let grid_w = (inner_w - gutter_w).max(200.0);
-    let viewport_h = (h - pad * 2.0 - header_h - notice_h - if has_notice { 10.0 } else { 6.0 }).max(96.0);
+    let base_grid_w = (inner_w - gutter_w).max(200.0);
+    let viewport_h =
+        (h - pad * 2.0 - header_h - notice_h - if has_notice { 10.0 } else { 6.0 }).max(96.0);
 
     let span_start = s.sketch.span.start;
     let span_end = s.sketch.span.end;
-    let span_ticks = (span_end.0 - span_start.0).max(1) as f32;
-    let bars_label = s.format_span_bars(s.sketch.span);
+    let (start_bar, end_bar) = s.span_to_1based_bars(s.sketch.span);
+    let total_bars = s.total_bars().max(1);
     let track_name = s.selected_track_name();
     let dirty = s.is_sketch_dirty();
     let (added, removed) = s.sketch_diff_counts();
@@ -46,10 +98,26 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         }
         parts.join(" · ")
     } else {
-        format!("Loaded {} notes from piece", s.sketch.notes.len())
+        format!("{} notes", s.sketch.notes.len())
     };
 
-    // ---- Header Row 1: Title, Track picker, Bar paginator, Span size, Summary, Max/Close ----
+    let section_span = s.sketch_active_section_span();
+    let full_span = s.sketch_full_piece_span();
+    let is_section_scope = s.sketch.span == section_span && section_span != full_span;
+    let is_all_scope = s.sketch.span == full_span;
+    let has_different_sel = s
+        .selection
+        .bars
+        .is_some_and(|sel| sel != s.sketch.span);
+
+    let sketch_geom_preview = s.sketch_geometry_for(base_grid_w);
+    let sketch_zoom_label = if sketch_geom_preview.is_fit() {
+        "Fit".into()
+    } else {
+        format!("{:.0}%", sketch_geom_preview.zoom_ratio() * 100.0)
+    };
+
+    // ---- Header Row 1: Title, Track picker, Arbitrary Start/End bar range, Section/All, Zoom, Full/Close ----
     let track_picker_btn = compact_button(
         "sketch-track-picker-btn",
         format!("{track_name} ▾"),
@@ -59,16 +127,126 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         st.sketch_track_picker_open = !st.sketch_track_picker_open;
     });
 
-    let win_btn = |bars: u32| {
-        compact_toggle(
-            format!("sketch-win-{bars}"),
-            format!("{bars}"),
-            s.sketch_window_bars == bars,
-            format!("Show {bars} bars in Sketch"),
+    let mut row1_left = row()
+        .items_center()
+        .gap(5.0)
+        .child(heading_text("Sketch"))
+        .child(track_picker_btn)
+        .child(meta_text("Bars", theme::dim()))
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .child(
+                    compact_button("sketch-start-dec", "‹", "Earlier start bar (−1 bar)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.sketch_nudge_start_bar(-1)),
+                )
+                .child(control_mono(format!("{start_bar}"), theme::text()))
+                .child(
+                    compact_button("sketch-start-inc", "›", "Later start bar (+1 bar)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.sketch_nudge_start_bar(1)),
+                ),
         )
-        .px(7.0)
-        .on_press(move |st: &mut DeskState| st.sketch_set_window_bars(bars))
-    };
+        .child(meta_text("–", theme::dim()))
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .child(
+                    compact_button("sketch-end-dec", "‹", "Earlier end bar (−1 bar)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.sketch_nudge_end_bar(-1)),
+                )
+                .child(control_mono(format!("{end_bar}"), theme::text()))
+                .child(
+                    compact_button("sketch-end-inc", "›", "Later end bar (+1 bar)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.sketch_nudge_end_bar(1)),
+                ),
+        )
+        .child(
+            compact_toggle(
+                "sketch-scope-section",
+                "Section",
+                is_section_scope,
+                format!(
+                    "Load entire active section (bars {}) into Sketch",
+                    s.format_span_bars(section_span)
+                ),
+            )
+            .px(7.0)
+            .on_press(|st: &mut DeskState| st.sketch_load_active_section()),
+        )
+        .child(
+            compact_toggle(
+                "sketch-scope-all",
+                "All",
+                is_all_scope,
+                format!("Load entire piece (bars 1–{total_bars}) into Sketch"),
+            )
+            .px(7.0)
+            .on_press(|st: &mut DeskState| st.sketch_load_full_piece()),
+        );
+
+    if has_different_sel {
+        row1_left = row1_left.child(
+            compact_button(
+                "sketch-from-selection",
+                "From selection",
+                "Pull the current Arrangement bar selection into Sketch",
+            )
+            .px(7.0)
+            .on_press(|st: &mut DeskState| st.sketch_load_selection()),
+        );
+    } else if !compact {
+        row1_left = row1_left.child(meta_text(&summary_text, theme::dim()));
+    }
+
+    let row1_right = row()
+        .items_center()
+        .gap(5.0)
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .child(
+                    compact_button("sketch-zoom-out", "−", "Zoom Sketch horizontally out (Ctrl+Wheel)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.zoom_sketch_center(0.8)),
+                )
+                .child(
+                    compact_button(
+                        "sketch-zoom-reset",
+                        sketch_zoom_label,
+                        "Fit entire Sketch bar range horizontally",
+                    )
+                    .px(7.0)
+                    .on_press(|st: &mut DeskState| st.reset_sketch_zoom()),
+                )
+                .child(
+                    compact_button("sketch-zoom-in", "+", "Zoom Sketch horizontally in (Ctrl+Wheel)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.zoom_sketch_center(1.25)),
+                ),
+        )
+        .child(
+            compact_toggle(
+                "sketch-max-btn",
+                if s.dock_maximized { "Split" } else { "Full" },
+                s.dock_maximized,
+                "Toggle full-height Sketch view",
+            )
+            .on_press(|st: &mut DeskState| {
+                st.dock_maximized = !st.dock_maximized;
+                st.sync_live_bindings();
+            }),
+        )
+        .child(
+            close_button("sketch-close-btn", "Close Sketch")
+                .on_press(|st: &mut DeskState| st.toggle_sketch()),
+        );
 
     let row1 = row()
         .w(inner_w)
@@ -76,50 +254,8 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .items_center()
         .justify_between()
         .gap(8.0)
-        .child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(heading_text("Sketch"))
-                .child(track_picker_btn)
-                .child(meta_text("Bars", theme::dim()))
-                .child(
-                    compact_button("sketch-prev-bars", "‹", "Previous bar window")
-                        .px(7.0)
-                        .on_press(|st: &mut DeskState| st.sketch_step_window(-1)),
-                )
-                .child(control_mono(&bars_label, theme::text()))
-                .child(
-                    compact_button("sketch-next-bars", "›", "Next bar window")
-                        .px(7.0)
-                        .on_press(|st: &mut DeskState| st.sketch_step_window(1)),
-                )
-                .child(win_btn(2))
-                .child(win_btn(4))
-                .child(win_btn(8))
-                .children((!compact).then(|| meta_text(&summary_text, theme::dim()))),
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(5.0)
-                .child(
-                    compact_toggle(
-                        "sketch-max-btn",
-                        if s.dock_maximized { "Split" } else { "Full" },
-                        s.dock_maximized,
-                        "Toggle full-height Sketch view",
-                    )
-                    .on_press(|st: &mut DeskState| {
-                        st.dock_maximized = !st.dock_maximized;
-                        st.sync_live_bindings();
-                    }),
-                )
-                .child(
-                    close_button("sketch-close-btn", "Close Sketch")
-                        .on_press(|st: &mut DeskState| st.toggle_sketch()),
-                ),
-        );
+        .child(row1_left)
+        .child(row1_right);
 
     // ---- Header Row 2: Highlight Off|Scale|Chord, Snap, Draw mode, Sustain warning, Undo/Redo/Discard/Attach ----
     let hl_btn = |hl: SketchHighlight, lbl: &str, tip: &str| {
@@ -191,7 +327,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         "sketch-draw-toggle",
                         if s.sketch_draw_mode { "Draw" } else { "Select" },
                         s.sketch_draw_mode,
-                        "Toggle click-to-draw mode (double-click canvas also adds a note)",
+                        "Toggle click-to-draw mode",
                     )
                     .help_keys(["D"])
                     .on_press(|st: &mut DeskState| {
@@ -317,7 +453,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         None
     };
 
-    // ---- Main Body: Empty State OR Fitted Chromatic Piano Roll ----
+    // ---- Main Body: Empty State OR Zoomable & Vertically Auto-Centered Piano Roll ----
     let body = if let Some(reason) = &s.sketch_empty_reason {
         col()
             .key("sketch-empty-state")
@@ -338,14 +474,46 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .on_press(|st: &mut DeskState| st.sketch_track_picker_open = true),
             )
     } else {
-        // Fitted chromatic piano roll covering the loaded notes' actual pitch range ± 3 semitones!
-        let min_rows = ((viewport_h / 22.0).ceil() as usize).clamp(14, 24);
+        let bar_ruler_h = 20.0_f32;
+        let show_hscroll = !sketch_geom_preview.is_fit();
+        let hscroll_h = if show_hscroll { 12.0 } else { 0.0 };
+        let hscroll_gap = if show_hscroll { 4.0 } else { 0.0 };
+        let roll_h = (viewport_h - bar_ruler_h - hscroll_h - hscroll_gap).max(72.0);
+
+        // Tight vertical pitch auto-fit around sounding notes (±3 semitones margin)
+        let needed_rows = if let Some((n_lo, n_hi)) = s.sketch.pitch_range_midi() {
+            ((n_hi - n_lo + 1) + 6).max(8) as usize
+        } else {
+            14
+        };
+        let (row_h, min_rows) = if (needed_rows as f32 * 22.0) <= roll_h {
+            (22.0_f32, (roll_h / 22.0).floor().max(8.0) as usize)
+        } else if (needed_rows as f32 * 16.0) <= roll_h {
+            (
+                (roll_h / needed_rows as f32).clamp(16.0, 22.0),
+                needed_rows,
+            )
+        } else {
+            (18.0_f32, (roll_h / 18.0).ceil().max(10.0) as usize)
+        };
+
         let rows = s.sketch.describe_chromatic_rows_fitted(span_start, 3, min_rows);
-        let row_h = 22.0_f32;
-        let total_grid_h = (rows.len() as f32 * row_h).max(viewport_h);
+        let total_grid_h = (rows.len() as f32 * row_h).max(roll_h);
+        let max_scroll_y = (total_grid_h - roll_h).max(0.0);
+        let needs_vscroll = max_scroll_y > 1.0;
+        let vscroll_w = if needs_vscroll { 10.0 } else { 0.0 };
+        let grid_w = (inner_w - gutter_w - vscroll_w).max(180.0);
+        let geom = s.sketch_geometry_for(grid_w);
+        let scroll_y = s.effective_sketch_scroll_y(&rows, row_h, roll_h);
         let row_midis: Vec<f64> = rows.iter().map(|r| r.midi_hint).collect();
 
-        // Collect chord changes inside span for subtle header markers
+        // Helper closure converting an absolute ScoreTick to Sketch canvas X
+        let tick_to_x = |t: ScoreTick| -> f32 {
+            let rel_beat = (t.0 - span_start.0) as f64 / CANONICAL_PPQ as f64;
+            geom.beat_to_x(rel_beat)
+        };
+
+        // ---- Top Bar & Chord Ruler Strip (20px) ----
         let mut window_chords: Vec<(ScoreTick, String)> = Vec::new();
         if let Some(first_ch) = s.topology.spine.chord_at(&s.sketch.part_id, span_start) {
             window_chords.push((span_start, first_ch.symbol.clone()));
@@ -365,8 +533,98 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             }
         }
 
-        let mut gutter = col().size(gutter_w, total_grid_h);
+        let mut bar_ruler = el()
+            .key("sketch-bar-ruler")
+            .size(grid_w, bar_ruler_h)
+            .fill(theme::surface())
+            .border(1.0, theme::line())
+            .clip_rounded(0.0)
+            .on_wheel(move |st: &mut DeskState, e: WheelEvent, _tx: &mut Tx| {
+                handle_sketch_wheel(st, e, 0.0, grid_w, 0.0)
+            })
+            .on_magnify(move |st: &mut DeskState, e: MagnifyEvent, _tx: &mut Tx| {
+                handle_sketch_magnify(st, e, 0.0, grid_w)
+            });
+
+        let beats_per_bar = s.active_meter().beats.max(1) as usize;
+        let total_beats = s.sketch_total_beats().ceil().max(1.0) as usize;
+        let bar_px = (beats_per_bar as f64 * geom.px_per_beat) as f32;
+        let bar_label_step: usize = if bar_px >= 42.0 {
+            1
+        } else if bar_px >= 22.0 {
+            2
+        } else {
+            4
+        };
+
+        for b in (0..=total_beats).step_by(beats_per_bar) {
+            let bx = geom.beat_to_x(b as f64);
+            if bx < -2.0 || bx > grid_w + 2.0 {
+                continue;
+            }
+            bar_ruler = bar_ruler.child(
+                el().size(1.0, bar_ruler_h)
+                    .fill(theme::line_strong())
+                    .absolute(bx, 0.0),
+            );
+            let bar_idx = b / beats_per_bar;
+            if b < total_beats && bar_idx % bar_label_step == 0 && bx <= grid_w - 22.0 {
+                let bar_num = start_bar + bar_idx as u32;
+                bar_ruler = bar_ruler.child(
+                    meta_mono(format!("{bar_num}"), theme::faint())
+                        .absolute((bx + 4.0).max(2.0), 3.0),
+                );
+            }
+        }
+
+        // Chord symbols cleanly placed along the bar ruler (never overlapping note rows!)
+        let mut last_chord_x = -100.0_f32;
+        for (ci, (tick, sym)) in window_chords.iter().enumerate() {
+            let cx = tick_to_x(*tick);
+            if cx < -12.0 || cx > grid_w - 24.0 {
+                continue;
+            }
+            let draw_x = (cx + 24.0).max(4.0);
+            if draw_x < last_chord_x + 48.0 {
+                continue;
+            }
+            last_chord_x = draw_x;
+            bar_ruler = bar_ruler.child(
+                meta_bold(sym, theme::accent())
+                    .key(format!("sketch-ch-{ci}"))
+                    .absolute(draw_x.min((grid_w - 44.0).max(4.0)), 3.0),
+            );
+        }
+
+        let ruler_row = row()
+            .size(inner_w, bar_ruler_h)
+            .child(
+                row()
+                    .size(gutter_w, bar_ruler_h)
+                    .px(6.0)
+                    .items_center()
+                    .fill(theme::surface())
+                    .border(1.0, theme::line())
+                    .child(meta_text("Pitch", theme::faint())),
+            )
+            .child(bar_ruler)
+            .children(needs_vscroll.then(|| el().size(vscroll_w, bar_ruler_h)));
+
+        // ---- Left Chromatic Pitch Gutter (virtually scrolled to match canvas 1:1) ----
+        let mut gutter = el()
+            .key("sketch-gutter")
+            .size(gutter_w, roll_h)
+            .fill(theme::bg())
+            .clip_rounded(0.0)
+            .on_wheel(move |st: &mut DeskState, e: WheelEvent, _tx: &mut Tx| {
+                handle_sketch_wheel(st, e, gutter_w, grid_w, max_scroll_y)
+            });
+
         for (ri, rd) in rows.iter().enumerate() {
+            let ry = ri as f32 * row_h - scroll_y;
+            if ry + row_h < -1.0 || ry > roll_h + 1.0 {
+                continue;
+            }
             let midi_i = rd.row_index;
             let row_bg = match s.sketch_highlight {
                 SketchHighlight::Off => {
@@ -417,6 +675,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .hover(theme::hover_subtle())
                     .cursor(Cursor::Default)
                     .help(format!("Click to audition {}", rd.label))
+                    .absolute(0.0, ry)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
                         Phase::Down => st.audition_sketch_pitch(midi_pitch, 0.8),
                         Phase::Up => st.release_sketch_pitch(midi_pitch),
@@ -445,34 +704,40 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             );
         }
 
+        // ---- Main Piano-Roll Canvas (horizontal camera + vertical scroll) ----
         let row_midis_for_add = row_midis.clone();
         let draw_mode = s.sketch_draw_mode;
         let mut canvas = el()
             .key("sketch-canvas")
-            .size(grid_w, total_grid_h)
+            .size(grid_w, roll_h)
             .fill(theme::well())
             .border(1.0, theme::line())
+            .clip_rounded(0.0)
             .cursor(if draw_mode {
                 Cursor::Crosshair
             } else {
                 Cursor::Default
             })
+            .on_wheel(move |st: &mut DeskState, e: WheelEvent, _tx: &mut Tx| {
+                handle_sketch_wheel(st, e, 0.0, grid_w, max_scroll_y)
+            })
+            .on_magnify(move |st: &mut DeskState, e: MagnifyEvent, _tx: &mut Tx| {
+                handle_sketch_magnify(st, e, 0.0, grid_w)
+            })
             .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                 if !draw_mode {
                     return;
                 }
-                let ri = ((d.y / row_h).floor() as isize)
+                let ri = (((d.y + scroll_y) / row_h).floor() as isize)
                     .clamp(0, row_midis_for_add.len().saturating_sub(1) as isize)
                     as usize;
                 let midi = row_midis_for_add.get(ri).copied().unwrap_or(60.0);
                 match d.phase {
                     Phase::Down => {
-                        let frac = (d.x / grid_w.max(1.0)).clamp(0.0, 0.99);
+                        let g = st.sketch_geometry_for(grid_w);
+                        let rel_beat = g.x_to_beat(d.x);
                         let at = ScoreTick(
-                            st.sketch.span.start.0
-                                + (frac
-                                    * (st.sketch.span.end.0 - st.sketch.span.start.0) as f32)
-                                    as i64,
+                            st.sketch.span.start.0 + (rel_beat * CANONICAL_PPQ as f64).round() as i64,
                         );
                         let dur = st.sketch.grid.ticks().max(ScoreTick(CANONICAL_PPQ / 4));
                         let snap = !tx.mods().alt;
@@ -496,9 +761,12 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 }
             });
 
-        // Row bands
+        // Visible pitch row bands
         for (ri, rd) in rows.iter().enumerate() {
-            let ry = ri as f32 * row_h;
+            let ry = ri as f32 * row_h - scroll_y;
+            if ry + row_h < -1.0 || ry > roll_h + 1.0 {
+                continue;
+            }
             let band_fill = match s.sketch_highlight {
                 SketchHighlight::Off => {
                     if rd.is_black_key {
@@ -536,30 +804,23 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             );
         }
 
-        // Beat & bar vertical grid lines
-        let total_beats = (span_ticks / CANONICAL_PPQ as f32).round().max(1.0) as usize;
-        let beats_per_bar = s.active_meter().beats.max(1) as usize;
-        for b in 0..=total_beats {
-            let bx = ((b as f32 * CANONICAL_PPQ as f32) / span_ticks) * grid_w;
+        // Beat & bar vertical grid lines (skip individual beat lines when tightly zoomed out)
+        let show_beat_lines = geom.px_per_beat >= 16.0;
+        let beat_step = if show_beat_lines { 1 } else { beats_per_bar };
+        for b in (0..=total_beats).step_by(beat_step) {
+            let bx = geom.beat_to_x(b as f64);
+            if bx < -2.0 || bx > grid_w + 2.0 {
+                continue;
+            }
             let is_bar = b % beats_per_bar == 0;
             canvas = canvas.child(
-                el().size(if is_bar { 1.5 } else { 1.0 }, total_grid_h)
+                el().size(if is_bar { 1.5 } else { 1.0 }, roll_h)
                     .fill(if is_bar {
                         theme::line_strong()
                     } else {
                         theme::line()
                     })
                     .absolute(bx, 0.0),
-            );
-        }
-
-        // Chord markers along top of grid
-        for (ci, (tick, sym)) in window_chords.iter().enumerate() {
-            let cx = ((tick.0 - span_start.0) as f32 / span_ticks) * grid_w;
-            canvas = canvas.child(
-                tag(sym, theme::surface(), theme::dim())
-                    .key(format!("sketch-ch-{ci}"))
-                    .absolute((cx + 6.0).clamp(4.0, (grid_w - 52.0).max(4.0)), 4.0),
             );
         }
 
@@ -570,10 +831,17 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 let target_i = midi.round() as i16;
                 if let Some((ri, _)) = rows.iter().enumerate().find(|(_, r)| r.row_index == target_i)
                 {
-                    let nx = ((ghost.atom.at.0 - span_start.0) as f32 / span_ticks) * grid_w;
-                    let nw = ((ghost.atom.dur.0 as f32 / span_ticks) * grid_w).max(20.0);
-                    let ny = ri as f32 * row_h + 2.0;
-                    let nh = (row_h - 4.0).max(12.0);
+                    let nx = tick_to_x(ghost.atom.at);
+                    let nx1 = tick_to_x(ScoreTick(ghost.atom.at.0 + ghost.atom.dur.0));
+                    if nx1 < -4.0 || nx > grid_w + 4.0 {
+                        continue;
+                    }
+                    let ny = ri as f32 * row_h - scroll_y + 2.0;
+                    let nh = (row_h - 4.0).max(10.0);
+                    if ny + nh < 0.0 || ny > roll_h {
+                        continue;
+                    }
+                    let nw = (nx1 - nx).max(8.0);
                     canvas = canvas.child(
                         el().size(nw, nh)
                             .radius(3.0)
@@ -590,19 +858,27 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         for sus in &s.sketch.incoming_sustains {
             let target_i = sus.pitch_midi.round() as i16;
             if let Some((ri, _)) = rows.iter().enumerate().find(|(_, r)| r.row_index == target_i) {
-                let ry = ri as f32 * row_h + 2.0;
-                let tail_ticks = (sus.ends_at.0 - span_start.0).max(CANONICAL_PPQ / 4) as f32;
-                let tail_w = ((tail_ticks / span_ticks) * grid_w).clamp(28.0, grid_w * 0.28);
+                let ry = ri as f32 * row_h - scroll_y + 2.0;
+                let nh = (row_h - 4.0).max(10.0);
+                if ry + nh < 0.0 || ry > roll_h {
+                    continue;
+                }
+                let x0 = tick_to_x(span_start);
+                let x1 = tick_to_x(sus.ends_at);
+                if x1 < 0.0 || x0 > grid_w {
+                    continue;
+                }
+                let tail_w = (x1 - x0).clamp(24.0, grid_w * 0.28);
                 canvas = canvas.child(
                     row()
-                        .size(tail_w, (row_h - 4.0).max(12.0))
+                        .size(tail_w, nh)
                         .px(4.0)
                         .items_center()
                         .radius(3.0)
                         .fill(theme::warn_fill())
                         .border(1.0, theme::warn())
                         .help(format!("Held note {} entering from previous bar", sus.label))
-                        .absolute(1.0, ry)
+                        .absolute(x0.max(1.0), ry)
                         .child(meta_mono(format!("→ {}", sus.label), theme::warn()).truncate()),
                 );
             }
@@ -624,10 +900,17 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             else {
                 continue;
             };
-            let nx = ((note.atom.at.0 - span_start.0) as f32 / span_ticks) * grid_w;
-            let nw = ((note.atom.dur.0 as f32 / span_ticks) * grid_w).max(26.0);
-            let ny = ri as f32 * row_h + 2.0;
-            let nh = (row_h - 4.0).max(14.0);
+            let nx = tick_to_x(note.atom.at);
+            let nx1 = tick_to_x(ScoreTick(note.atom.at.0 + note.atom.dur.0));
+            if nx1 < -4.0 || nx > grid_w + 4.0 {
+                continue;
+            }
+            let ny = ri as f32 * row_h - scroll_y + 2.0;
+            let nh = (row_h - 4.0).max(12.0);
+            if ny + nh < 0.0 || ny > roll_h {
+                continue;
+            }
+            let nw = (nx1 - nx).max(8.0);
             let note_col = if note.selected {
                 theme::playhead()
             } else {
@@ -639,21 +922,24 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             let note_vel = note.atom.velocity;
             let orig_dur = note.atom.dur.0;
 
+            let resize_w = if nw >= 22.0 { 7.0 } else { 4.0 };
             let resize_handle = el()
                 .key(format!("snote-resize-{note_id}"))
-                .size(8.0, nh)
+                .size(resize_w, nh)
                 .cursor(Cursor::ResizeColumn)
                 .hover_alone()
                 .help("Drag edge to resize note duration")
                 .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
-                    let st_ticks = (st.sketch.span.end.0 - st.sketch.span.start.0).max(1) as f32;
+                    let g = st.sketch_geometry_for(grid_w);
                     match d.phase {
                         Phase::Down => {
                             let _ = st.sketch.select_only(note_id);
                             d.data = orig_dur as f32;
                         }
                         Phase::Up if !d.cancelled() => {
-                            let dt = ((d.dx / grid_w.max(1.0)) * st_ticks) as i64;
+                            let dt = ((d.dx as f64 / g.px_per_beat.max(1e-6))
+                                * CANONICAL_PPQ as f64)
+                                .round() as i64;
                             let new_dur = ScoreTick((d.data as i64 + dt).max(CANONICAL_PPQ / 8));
                             let _ = st.sketch.resize_note(note_id, new_dur, !tx.mods().alt);
                         }
@@ -661,79 +947,198 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     }
                 });
 
-            canvas = canvas.child(
-                row()
-                    .key(format!("snote-{note_id}"))
-                    .size(nw, nh)
-                    .pl(5.0)
-                    .items_center()
-                    .justify_between()
-                    .radius(4.0)
-                    .fill(note_col)
-                    .opacity(0.68 + 0.32 * note.atom.velocity)
-                    .border(
-                        1.0,
-                        if note.selected {
-                            theme::text()
-                        } else {
-                            theme::shade(0.35)
-                        },
-                    )
-                    .cursor(Cursor::Grab)
-                    .help(format!(
-                        "{label} · velocity {vel_pct}% · drag to move, right-click to delete"
-                    ))
-                    .on_secondary_press_local(
-                        move |st: &mut DeskState, _e: PointerEvent, _tx: &mut Tx| {
-                            if st.sketch.delete_note(note_id).is_ok() {
-                                st.set_status("Deleted note");
-                            }
-                        },
-                    )
-                    .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
-                        let st_ticks =
-                            (st.sketch.span.end.0 - st.sketch.span.start.0).max(1) as f32;
-                        match d.phase {
-                            Phase::Down => {
-                                if tx.mods().shift {
-                                    let _ = st.sketch.toggle_select(note_id);
-                                } else {
-                                    let _ = st.sketch.select_only(note_id);
-                                }
-                                st.audition_sketch_pitch(midi, note_vel);
-                                d.data = midi as f32;
-                            }
-                            Phase::Up => {
-                                st.release_sketch_pitch(d.data as f64);
-                                if !d.cancelled() && (d.dx.abs() > 4.0 || d.dy.abs() > 4.0) {
-                                    let dt = ((d.dx / grid_w.max(1.0)) * st_ticks) as i64;
-                                    let dsteps = (-(d.dy / row_h).round()) as i16;
-                                    st.sketch.drag_selected(dt, dsteps, !tx.mods().alt);
-                                }
-                            }
-                            Phase::Move => {}
+            let mut note_el = row()
+                .key(format!("snote-{note_id}"))
+                .size(nw, nh)
+                .pl(if nw >= 28.0 { 5.0 } else { 2.0 })
+                .items_center()
+                .justify_between()
+                .radius(3.0)
+                .fill(note_col)
+                .opacity(0.70 + 0.30 * note.atom.velocity)
+                .border(
+                    1.0,
+                    if note.selected {
+                        theme::text()
+                    } else {
+                        theme::shade(0.35)
+                    },
+                )
+                .cursor(Cursor::Grab)
+                .help(format!(
+                    "{label} · velocity {vel_pct}% · drag to move, right-click to delete"
+                ))
+                .on_secondary_press_local(
+                    move |st: &mut DeskState, _e: PointerEvent, _tx: &mut Tx| {
+                        if st.sketch.delete_note(note_id).is_ok() {
+                            st.set_status("Deleted note");
                         }
-                    })
-                    .absolute(nx, ny)
-                    .child(meta_mono(label, theme::well()).truncate())
-                    .child(resize_handle),
-            );
+                    },
+                )
+                .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+                    let g = st.sketch_geometry_for(grid_w);
+                    match d.phase {
+                        Phase::Down => {
+                            if tx.mods().shift {
+                                let _ = st.sketch.toggle_select(note_id);
+                            } else {
+                                let _ = st.sketch.select_only(note_id);
+                            }
+                            st.audition_sketch_pitch(midi, note_vel);
+                            d.data = midi as f32;
+                        }
+                        Phase::Up => {
+                            st.release_sketch_pitch(d.data as f64);
+                            if !d.cancelled() && (d.dx.abs() > 4.0 || d.dy.abs() > 4.0) {
+                                let dt = ((d.dx as f64 / g.px_per_beat.max(1e-6))
+                                    * CANONICAL_PPQ as f64)
+                                    .round() as i64;
+                                let dsteps = (-(d.dy / row_h).round()) as i16;
+                                st.sketch.drag_selected(dt, dsteps, !tx.mods().alt);
+                            }
+                        }
+                        Phase::Move => {}
+                    }
+                })
+                .absolute(nx, ny);
+
+            if nw >= 28.0 {
+                note_el = note_el.child(meta_mono(label, theme::well()).truncate());
+            } else {
+                note_el = note_el.child(el().grow(1.0));
+            }
+            note_el = note_el.child(resize_handle);
+            canvas = canvas.child(note_el);
         }
 
+        // Live 60fps playhead
         canvas = canvas.child(
             el().key("sketch-playhead")
-                .size(2.0, total_grid_h)
+                .size(2.0, roll_h)
                 .fill(theme::playhead())
                 .absolute(0.0, 0.0)
                 .live_offset(&s.live.sketch_playhead),
         );
 
-        el().key("sketch-roll-scroll")
+        // Optional sleek vertical scrollbar when part pitch span exceeds visible rows
+        let vscroll_el = needs_vscroll.then(|| {
+            let thumb_h = ((roll_h / total_grid_h.max(1.0)) * roll_h).clamp(24.0, roll_h);
+            let avail_y = (roll_h - thumb_h).max(1.0);
+            let thumb_y = ((scroll_y / max_scroll_y.max(1e-6)) * avail_y).clamp(0.0, avail_y);
+            let init_sy = scroll_y;
+            el().key("sketch-vscroll-track")
+                .size(vscroll_w, roll_h)
+                .fill(theme::well())
+                .border(1.0, theme::line())
+                .cursor(Cursor::Default)
+                .help("Drag to scroll pitch range vertically")
+                .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        if d.y >= thumb_y && d.y <= thumb_y + thumb_h {
+                            d.data = init_sy;
+                        } else {
+                            let next =
+                                (((d.y - thumb_h * 0.5) / avail_y) * max_scroll_y).clamp(0.0, max_scroll_y);
+                            d.data = next;
+                            st.set_sketch_scroll_y(next, max_scroll_y);
+                        }
+                    }
+                    Phase::Move => {
+                        let next = (d.data + (d.dy / avail_y) * max_scroll_y).clamp(0.0, max_scroll_y);
+                        st.set_sketch_scroll_y(next, max_scroll_y);
+                    }
+                    Phase::Up => {}
+                })
+                .child(
+                    el().key("sketch-vscroll-thumb")
+                        .size(vscroll_w - 4.0, thumb_h)
+                        .radius(3.0)
+                        .fill(theme::raised())
+                        .border(1.0, theme::line_strong())
+                        .hover(theme::hover())
+                        .absolute(2.0, thumb_y),
+                )
+        });
+
+        let roll_row = row()
+            .size(inner_w, roll_h)
+            .child(gutter)
+            .child(canvas)
+            .children(vscroll_el);
+
+        // Optional horizontal scrollbar when Sketch is zoomed in horizontally
+        let hscroll_row = show_hscroll.then(|| {
+            let total_b = geom.total_beats.max(1.0);
+            let vis_b = geom.visible_beats().min(total_b);
+            let thumb_w = ((vis_b / total_b) as f32 * grid_w).clamp(28.0, grid_w);
+            let max_sb = geom.max_scroll_beat().max(1e-6);
+            let avail_px = (grid_w - thumb_w).max(1.0);
+            let thumb_x = ((geom.scroll_beat / max_sb) as f32 * avail_px).clamp(0.0, avail_px);
+            let init_sb = geom.scroll_beat;
+
+            let track = el()
+                .key("sketch-hscroll-track")
+                .size(grid_w, hscroll_h)
+                .radius(4.0)
+                .fill(theme::well())
+                .border(1.0, theme::line())
+                .clip_rounded(4.0)
+                .cursor(Cursor::Default)
+                .help("Drag to scroll Sketch horizontally (Shift+Wheel)")
+                .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| {
+                    let g = st.sketch_geometry_for(grid_w);
+                    if g.is_fit() {
+                        return;
+                    }
+                    let max_s = g.max_scroll_beat().max(1e-6);
+                    let tw = ((g.visible_beats() / g.total_beats.max(1.0)) as f32 * grid_w)
+                        .clamp(28.0, grid_w);
+                    let av = (grid_w - tw).max(1.0);
+                    match d.phase {
+                        Phase::Down => {
+                            let cur_tx = ((g.scroll_beat / max_s) as f32) * av;
+                            if d.x >= cur_tx && d.x <= cur_tx + tw {
+                                d.data = init_sb as f32;
+                            } else {
+                                let target = ((d.x / grid_w.max(1.0)) as f64) * g.total_beats
+                                    - g.visible_beats() * 0.5;
+                                let clamped = target.clamp(0.0, max_s);
+                                d.data = clamped as f32;
+                                st.set_sketch_scroll_beat(clamped);
+                            }
+                        }
+                        Phase::Move => {
+                            let delta_b = (d.dx / av) as f64 * max_s;
+                            st.set_sketch_scroll_beat(d.data as f64 + delta_b);
+                        }
+                        Phase::Up => {}
+                    }
+                })
+                .child(
+                    el().key("sketch-hscroll-thumb")
+                        .size(thumb_w, hscroll_h - 4.0)
+                        .radius(3.0)
+                        .fill(theme::raised())
+                        .border(1.0, theme::line_strong())
+                        .hover(theme::hover())
+                        .absolute(thumb_x, 2.0),
+                );
+
+            row()
+                .key("sketch-hscroll-row")
+                .size(inner_w, hscroll_h)
+                .items_center()
+                .child(el().size(gutter_w, hscroll_h))
+                .child(track)
+        });
+
+        col()
+            .key("sketch-roll-container")
             .size(inner_w, viewport_h)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(row().size(inner_w, total_grid_h).child(gutter).child(canvas))
+            .child(ruler_row)
+            .child(roll_row)
+            .children(show_hscroll.then(|| el().h(hscroll_gap)))
+            .children(hscroll_row)
     };
 
     let mut panel = col()

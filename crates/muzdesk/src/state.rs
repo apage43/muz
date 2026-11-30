@@ -12,7 +12,7 @@ use crate::engine::{
     render_track_stem_offline, render_workspace_span_clip,
 };
 use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
-use crate::mix::{compute_live_mix_overrides, format_param_value, norm_to_param, param_to_norm};
+use crate::mix::{compute_live_mix_state, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
 use crate::player::BounceClip;
 use crate::theme;
@@ -305,6 +305,14 @@ pub struct BusGroup {
     pub color_idx: usize,
     pub mute: bool,
     pub solo: bool,
+}
+
+impl BusGroup {
+    /// Only non-`master` buses with 2+ tracks form collapsible folder groups.
+    /// Single-track buses and direct-to-`master` tracks render directly at top level.
+    pub fn is_collapsible_folder(&self) -> bool {
+        self.bus_id != "master" && self.track_indices.len() >= 2
+    }
 }
 
 /// Grouped source files for the vertical Source file tree.
@@ -841,6 +849,10 @@ pub struct DeskState {
     pub camera: ArrangementCamera,
     /// Vertical lane height zoom level (`0` = Compact 34px, `1` = Medium 52px, `2` = Tall 80px).
     pub lane_zoom_level: u8,
+    /// Optional per-lane height overrides (keyed by `track_id` or `bus:<bus_id>`), clamped `28..=180px`.
+    pub lane_heights: BTreeMap<String, f32>,
+    /// Remembered per-piece individual lane height overrides.
+    pub lane_heights_memory: BTreeMap<String, BTreeMap<String, f32>>,
     pub abx: AbxState,
 
     // Clean mutually exclusive shell state
@@ -888,6 +900,12 @@ pub struct DeskState {
     pub sketch_requested_span: Option<TickSpan>,
     pub sketch_pinned_notice: Option<String>,
     pub sketch_track_picker_open: bool,
+    /// Independent horizontal zoom/pan camera for the Sketch piano roll (`0..sketch_total_beats()`).
+    pub sketch_camera: ArrangementCamera,
+    /// Vertical pixel scroll offset inside the Sketch piano roll.
+    pub sketch_scroll_y: f32,
+    /// When true, Sketch centers its vertical viewport on the loaded notes' median pitch.
+    pub sketch_scroll_needs_center: bool,
 
     // Keys & Noodle
     pub keyboard: KeyboardState,
@@ -1026,7 +1044,7 @@ impl DeskState {
             selected_track,
             None,
             initial_tick,
-            2,
+            4,
         );
 
         let mut keyboard = KeyboardState::new();
@@ -1066,11 +1084,18 @@ impl DeskState {
             .map(|s| s.id.clone())
             .unwrap_or_default();
 
-        // Auto-collapse bus groups when there are > 12 tracks so 25-track pieces open calm
+        // Auto-collapse multi-track non-master bus folders when there are > 12 tracks so
+        // large pieces open calm while single-track buses & direct-to-master tracks stay visible.
         let mut collapsed_buses = BTreeSet::new();
         if topo.tracks.len() > 12 {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
             for tr in &topo.tracks {
-                collapsed_buses.insert(tr.output_bus.clone());
+                *counts.entry(tr.output_bus.as_str()).or_default() += 1;
+            }
+            for (bus_id, cnt) in counts {
+                if bus_id != "master" && cnt >= 2 {
+                    collapsed_buses.insert(bus_id.to_owned());
+                }
             }
         }
 
@@ -1114,6 +1139,8 @@ impl DeskState {
             },
             camera: ArrangementCamera::default(),
             lane_zoom_level: 1,
+            lane_heights: BTreeMap::new(),
+            lane_heights_memory: BTreeMap::new(),
             abx: AbxState::default(),
             stage: Stage::Timeline,
             dock: None,
@@ -1143,7 +1170,7 @@ impl DeskState {
             sketch: sketch_build.roll,
             sketch_drafts: BTreeMap::new(),
             sketch_section_id: sketch_build.section_id,
-            sketch_window_bars: 2,
+            sketch_window_bars: 4,
             sketch_highlight: SketchHighlight::Off,
             sketch_draw_mode: false,
             sketch_empty_reason: sketch_build.empty_reason,
@@ -1151,6 +1178,9 @@ impl DeskState {
             sketch_requested_span: sketch_build.requested_span,
             sketch_pinned_notice: None,
             sketch_track_picker_open: false,
+            sketch_camera: ArrangementCamera::default(),
+            sketch_scroll_y: 0.0,
+            sketch_scroll_needs_center: true,
             keyboard,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
@@ -1211,8 +1241,11 @@ impl DeskState {
                 Ok(handle) => {
                     handle.send(EngineCmd::SetLooping(self.looping));
                     handle.send(EngineCmd::SetLoop(self.loop_span));
-                    let mix = compute_live_mix_overrides(&self.topology, &self.strips);
-                    handle.send(EngineCmd::SetAllMix(mix));
+                    let mix = compute_live_mix_state(&self.topology, &self.strips);
+                    handle.send(EngineCmd::SetAllMix {
+                        overrides: mix.overrides,
+                        muted_edges: mix.muted_edges,
+                    });
                     self.engine = Some(handle);
                 }
                 Err(e) => {
@@ -1398,7 +1431,9 @@ impl DeskState {
         if switching_piece {
             let old_name = self.topology.piece_name.clone();
             self.bus_collapse_memory
-                .insert(old_name, self.collapsed_buses.clone());
+                .insert(old_name.clone(), self.collapsed_buses.clone());
+            self.lane_heights_memory
+                .insert(old_name, self.lane_heights.clone());
             self.cancel_active_bg_job();
             self.render_play_active = false;
             self.render_play_revision = None;
@@ -1622,11 +1657,25 @@ impl DeskState {
             } else {
                 self.collapsed_buses.clear();
                 if self.topology.tracks.len() > 12 {
+                    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
                     for tr in &self.topology.tracks {
-                        self.collapsed_buses.insert(tr.output_bus.clone());
+                        *counts.entry(tr.output_bus.as_str()).or_default() += 1;
+                    }
+                    for (bus_id, cnt) in counts {
+                        if bus_id != "master" && cnt >= 2 {
+                            self.collapsed_buses.insert(bus_id.to_owned());
+                        }
                     }
                 }
             }
+            self.lane_heights = self
+                .lane_heights_memory
+                .get(&self.topology.piece_name)
+                .cloned()
+                .unwrap_or_default();
+            self.sketch_camera = ArrangementCamera::default();
+            self.sketch_scroll_y = 0.0;
+            self.sketch_scroll_needs_center = true;
             self.sync_note_scope_from_context();
         } else {
             self.selected_track = self
@@ -1678,8 +1727,11 @@ impl DeskState {
             if reset_playhead {
                 eng.send(EngineCmd::SeekTick(prev_tick));
             }
-            let mix = compute_live_mix_overrides(&self.topology, &self.strips);
-            eng.send(EngineCmd::SetAllMix(mix));
+            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            eng.send(EngineCmd::SetAllMix {
+                overrides: mix.overrides,
+                muted_edges: mix.muted_edges,
+            });
         }
 
         self.set_status(status);
@@ -1885,9 +1937,16 @@ impl DeskState {
     pub fn step_lane_zoom(&mut self, delta: i32) {
         let next = (self.lane_zoom_level as i32 + delta).clamp(0, 2) as u8;
         self.lane_zoom_level = next;
+        // Global vertical zoom resets per-lane overrides so vertical density stays unified and predictable.
+        self.reset_all_lane_heights();
     }
 
     pub fn cycle_lane_zoom(&mut self) {
+        if !self.lane_heights.is_empty() {
+            self.reset_all_lane_heights();
+            self.set_status("Reset individual lane heights");
+            return;
+        }
         self.lane_zoom_level = (self.lane_zoom_level + 1) % 3;
     }
 
@@ -1912,6 +1971,35 @@ impl DeskState {
             0 => 38.0,
             1 => 54.0,
             _ => 80.0,
+        }
+    }
+
+    pub fn lane_height_for(&self, key: &str, default_h: f32) -> f32 {
+        self.lane_heights
+            .get(key)
+            .copied()
+            .unwrap_or(default_h)
+            .clamp(28.0, 180.0)
+    }
+
+    pub fn set_lane_height(&mut self, key: impl Into<String>, height: f32) {
+        let h = height.clamp(28.0, 180.0).round();
+        self.lane_heights.insert(key.into(), h);
+        self.lane_heights_memory
+            .insert(self.topology.piece_name.clone(), self.lane_heights.clone());
+    }
+
+    pub fn reset_lane_height(&mut self, key: &str) {
+        self.lane_heights.remove(key);
+        self.lane_heights_memory
+            .insert(self.topology.piece_name.clone(), self.lane_heights.clone());
+    }
+
+    pub fn reset_all_lane_heights(&mut self) {
+        if !self.lane_heights.is_empty() {
+            self.lane_heights.clear();
+            self.lane_heights_memory
+                .insert(self.topology.piece_name.clone(), self.lane_heights.clone());
         }
     }
 
@@ -2285,10 +2373,13 @@ impl DeskState {
             roll.boundary_policy = self.sketch.boundary_policy;
             self.sketch = roll;
         }
+        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        self.sketch_window_bars = (b1.saturating_sub(b0) + 1).max(1);
         self.sketch_section_id = built.section_id;
         self.sketch_empty_reason = built.empty_reason;
         self.sketch_notice = built.notice;
         self.sketch_requested_span = built.requested_span;
+        self.auto_fit_sketch_camera();
         self.sync_live_bindings();
     }
 
@@ -2302,64 +2393,311 @@ impl DeskState {
         self.sync_keyboard_to_playhead();
     }
 
-    pub fn sketch_step_window(&mut self, delta_windows: i64) {
-        self.save_current_sketch_draft_if_dirty();
+    /// Convert an inclusive 1-based bar range `[start_bar ..= end_bar]` to an exact `TickSpan`.
+    pub fn bar_span_for_1based(&self, start_bar: u32, end_bar: u32) -> TickSpan {
+        let total = self.total_bars().max(1);
+        let s_bar = start_bar.clamp(1, total);
+        let e_bar = end_bar.clamp(s_bar, total);
+        let mut bar_cursor: u32 = 1;
+        let mut start_tick = ScoreTick::ZERO;
+        let mut end_tick = self.total_ticks();
+        let mut found_start = false;
+        let mut found_end = false;
+
+        for sec in &self.topology.spine.sections {
+            let bt = sec.meter.bar_ticks().0.max(1);
+            let sec_bars = ((sec.span.end.0 - sec.span.start.0) / bt).max(1) as u32;
+            let sec_end_bar = bar_cursor + sec_bars - 1;
+            if !found_start && s_bar >= bar_cursor && s_bar <= sec_end_bar {
+                start_tick = ScoreTick(sec.span.start.0 + (s_bar - bar_cursor) as i64 * bt);
+                found_start = true;
+            }
+            if !found_end && e_bar >= bar_cursor && e_bar <= sec_end_bar {
+                let raw_end = sec.span.start.0 + (e_bar - bar_cursor + 1) as i64 * bt;
+                end_tick = ScoreTick(raw_end.min(sec.span.end.0));
+                found_end = true;
+            }
+            bar_cursor += sec_bars;
+        }
+        let min_end = ScoreTick((start_tick.0 + CANONICAL_PPQ).min(self.total_ticks().0));
+        TickSpan {
+            start: start_tick,
+            end: end_tick.max(min_end),
+        }
+    }
+
+    /// Return the inclusive 1-based `(start_bar, end_bar)` covering `span`.
+    pub fn span_to_1based_bars(&self, span: TickSpan) -> (u32, u32) {
+        let total = self.total_bars().max(1);
+        let b0 = self.tick_to_bar_number(span.start).clamp(1, total);
+        let end_tick = ScoreTick((span.end.0 - 1).max(span.start.0));
+        let b1 = self.tick_to_bar_number(end_tick).clamp(b0, total);
+        (b0, b1)
+    }
+
+    /// Load ANY arbitrary `TickSpan` (from 1 bar up to the entire piece) verbatim into Sketch,
+    /// preserving dirty drafts in `sketch_drafts` and never clamping to 2/4/8 bars.
+    pub fn sketch_set_span(&mut self, span: TickSpan) {
+        let total = self.total_ticks();
         let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-        let win_ticks = bar_ticks * self.sketch_window_bars.max(1) as i64;
-        let max_start = (self.total_ticks().0 - bar_ticks).max(0);
-        let new_start = (self.sketch.span.start.0 + delta_windows * win_ticks).clamp(0, max_start);
-        let new_end = (new_start + win_ticks).min(self.total_ticks().0).max(new_start + bar_ticks);
-        let span = TickSpan {
-            start: ScoreTick(new_start),
-            end: ScoreTick(new_end),
+        let clamped_start = ScoreTick(span.start.0.clamp(0, (total.0 - CANONICAL_PPQ).max(0)));
+        let clamped_end = ScoreTick(
+            span.end
+                .0
+                .clamp((clamped_start.0 + CANONICAL_PPQ).min(total.0), total.0.max(bar_ticks)),
+        );
+        let exact = TickSpan {
+            start: clamped_start,
+            end: clamped_end,
         };
-        let built = build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, span);
+        if exact == self.sketch.span && self.sketch_empty_reason.is_none() {
+            return;
+        }
+        self.save_current_sketch_draft_if_dirty();
+        let built =
+            build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, exact);
         let key = (
             built.roll.part_id.clone(),
             built.roll.span.start.0,
             built.roll.span.end.0,
         );
         self.sketch_baseline_notes = built.roll.notes.clone();
-        self.sketch = self
-            .sketch_drafts
-            .get(&key)
-            .cloned()
-            .unwrap_or(built.roll);
+        if let Some(saved) = self.sketch_drafts.get(&key).cloned() {
+            self.sketch = saved;
+        } else {
+            let mut roll = built.roll;
+            roll.grid = self.sketch.grid;
+            roll.boundary_policy = self.sketch.boundary_policy;
+            self.sketch = roll;
+        }
+        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        self.sketch_window_bars = (b1.saturating_sub(b0) + 1).max(1);
         self.sketch_section_id = built.section_id;
         self.sketch_empty_reason = built.empty_reason;
         self.sketch_notice = None;
         self.sketch_requested_span = None;
         self.sketch_pinned_notice = None;
+        self.auto_fit_sketch_camera();
         self.sync_live_bindings();
     }
 
+    /// Load an arbitrary inclusive 1-based `[start_bar ..= end_bar]` range verbatim into Sketch.
+    pub fn sketch_set_bar_range(&mut self, start_bar: u32, end_bar: u32) {
+        let span = self.bar_span_for_1based(start_bar, end_bar);
+        self.sketch_set_span(span);
+    }
+
+    /// Adjust Sketch's start bar independently by `delta` (±1 bar), keeping end bar fixed.
+    pub fn sketch_nudge_start_bar(&mut self, delta: i32) {
+        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let next_start = (b0 as i32 + delta).clamp(1, b1 as i32) as u32;
+        self.sketch_set_bar_range(next_start, b1);
+    }
+
+    /// Adjust Sketch's end bar independently by `delta` (±1 bar), keeping start bar fixed.
+    pub fn sketch_nudge_end_bar(&mut self, delta: i32) {
+        let total = self.total_bars().max(1);
+        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let next_end = (b1 as i32 + delta).clamp(b0 as i32, total as i32) as u32;
+        self.sketch_set_bar_range(b0, next_end);
+    }
+
+    /// Return the span of the active form section (matching playhead or current Sketch start).
+    pub fn sketch_active_section_span(&self) -> TickSpan {
+        self.active_section()
+            .or_else(|| {
+                self.topology.spine.sections.iter().find(|s| {
+                    self.sketch.span.start >= s.span.start && self.sketch.span.start < s.span.end
+                })
+            })
+            .map(|s| s.span)
+            .unwrap_or_else(|| self.sketch_full_piece_span())
+    }
+
+    /// Return the full-piece span `1..=total_bars`.
+    pub fn sketch_full_piece_span(&self) -> TickSpan {
+        TickSpan {
+            start: ScoreTick::ZERO,
+            end: self.total_ticks(),
+        }
+    }
+
+    /// Load the entire active form section verbatim into Sketch.
+    pub fn sketch_load_active_section(&mut self) {
+        let span = self.sketch_active_section_span();
+        self.sketch_set_span(span);
+        if let Some(sec) = self
+            .topology
+            .spine
+            .sections
+            .iter()
+            .find(|s| s.span == span)
+        {
+            let name = self.humanized_section_name(&sec.id);
+            self.set_status(format!(
+                "Sketch loaded {name} (bars {})",
+                self.format_span_bars(span)
+            ));
+        }
+    }
+
+    /// Load the entire piece (`1..=total_bars`) verbatim into Sketch.
+    pub fn sketch_load_full_piece(&mut self) {
+        let span = self.sketch_full_piece_span();
+        self.sketch_set_span(span);
+        self.set_status(format!(
+            "Sketch loaded full piece (bars {})",
+            self.format_span_bars(span)
+        ));
+    }
+
+    /// Load the current arrangement bar selection verbatim into Sketch.
+    pub fn sketch_load_selection(&mut self) {
+        if let Some(span) = self.selection.bars {
+            self.sketch_set_span(span);
+            self.set_status(format!(
+                "Sketch loaded selection (bars {})",
+                self.format_span_bars(span)
+            ));
+        }
+    }
+
+    /// Update Sketch range smoothly while dragging the left/right edge handles of the
+    /// Arrangement lane's blue Sketch bracket.
+    pub fn sketch_set_span_from_bracket(&mut self, span: TickSpan) {
+        if span != self.sketch.span {
+            self.sketch_set_span(span);
+        }
+    }
+
+    /// Shift the current arbitrary-length Sketch window forward or backward by its own bar length.
+    pub fn sketch_step_window(&mut self, delta_windows: i64) {
+        let total = self.total_bars().max(1) as i64;
+        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let len = (b1.saturating_sub(b0) + 1).max(1) as i64;
+        let max_start = (total - len + 1).max(1);
+        let next_start = (b0 as i64 + delta_windows * len).clamp(1, max_start) as u32;
+        let next_end = ((next_start as i64 + len - 1).min(total)) as u32;
+        self.sketch_set_bar_range(next_start, next_end);
+    }
+
+    /// Resize Sketch window to `bars` bars starting at the current start bar (unclamped up to `total_bars()`).
     pub fn sketch_set_window_bars(&mut self, bars: u32) {
-        self.sketch_window_bars = bars.clamp(1, 8);
-        self.save_current_sketch_draft_if_dirty();
-        let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-        let start = self.sketch.span.start;
-        let end = ScoreTick((start.0 + bar_ticks * self.sketch_window_bars as i64).min(self.total_ticks().0));
-        let span = TickSpan {
-            start,
-            end: end.max(ScoreTick(start.0 + bar_ticks)),
-        };
-        let built = build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, span);
-        let key = (
-            built.roll.part_id.clone(),
-            built.roll.span.start.0,
-            built.roll.span.end.0,
-        );
-        self.sketch_baseline_notes = built.roll.notes.clone();
-        self.sketch = self
-            .sketch_drafts
-            .get(&key)
-            .cloned()
-            .unwrap_or(built.roll);
-        self.sketch_section_id = built.section_id;
-        self.sketch_empty_reason = built.empty_reason;
-        self.sketch_notice = None;
-        self.sketch_pinned_notice = None;
+        let total = self.total_bars().max(1);
+        let count = bars.clamp(1, total);
+        let (b0, _) = self.span_to_1based_bars(self.sketch.span);
+        let end_bar = (b0 + count - 1).min(total);
+        self.sketch_set_bar_range(b0, end_bar);
+    }
+
+    // ---- Sketch Piano-Roll Horizontal Camera & Vertical Auto-Fit ----
+
+    pub fn sketch_total_beats(&self) -> f64 {
+        ((self.sketch.span.end.0 - self.sketch.span.start.0).max(CANONICAL_PPQ) as f64)
+            / CANONICAL_PPQ as f64
+    }
+
+    pub fn sketch_geometry_for(&self, grid_w: f32) -> TimelineGeometry {
+        self.sketch_camera
+            .geometry(self.sketch_total_beats(), 0.0, grid_w)
+    }
+
+    pub fn sketch_geometry(&self) -> TimelineGeometry {
+        let l = self.layout();
+        self.sketch_geometry_for(l.sketch_grid_w)
+    }
+
+    pub fn auto_fit_sketch_camera(&mut self) {
+        let grid_w = self.layout().sketch_grid_w.max(200.0);
+        let total_beats = self.sketch_total_beats().max(1.0);
+        let fit_ppb = (grid_w as f64) / total_beats;
+        if fit_ppb < 22.0 {
+            let target_ppb = 28.0_f64.max(fit_ppb);
+            self.sketch_camera = ArrangementCamera {
+                zoom: (target_ppb / fit_ppb).max(1.0) as f32,
+                px_per_beat: Some(target_ppb),
+                scroll_beat: 0.0,
+            };
+        } else {
+            self.sketch_camera = ArrangementCamera::default();
+        }
+        self.sketch_scroll_y = 0.0;
+        self.sketch_scroll_needs_center = true;
+    }
+
+    pub fn zoom_sketch_at_x(&mut self, factor: f32, cursor_x: f32, origin_x: f32, grid_w: f32) {
+        let total_beats = self.sketch_total_beats();
+        self.sketch_camera
+            .zoom_anchored_at_x(factor, cursor_x, origin_x, grid_w, total_beats);
         self.sync_live_bindings();
+    }
+
+    pub fn zoom_sketch_center(&mut self, factor: f32) {
+        let grid_w = self.layout().sketch_grid_w.max(200.0);
+        self.zoom_sketch_at_x(factor, grid_w * 0.5, 0.0, grid_w);
+    }
+
+    pub fn reset_sketch_zoom(&mut self) {
+        self.sketch_camera = ArrangementCamera::default();
+        self.sync_live_bindings();
+    }
+
+    pub fn pan_sketch(&mut self, delta_px: f32, grid_w: f32) {
+        let total_beats = self.sketch_total_beats();
+        if self.sketch_camera.pan_by_px(delta_px, grid_w, total_beats) {
+            self.sync_live_bindings();
+        }
+    }
+
+    pub fn set_sketch_scroll_beat(&mut self, scroll_beat: f64) {
+        let grid_w = self.layout().sketch_grid_w.max(200.0);
+        let total_beats = self.sketch_total_beats();
+        if self
+            .sketch_camera
+            .set_scroll_beat(scroll_beat, grid_w, total_beats)
+        {
+            self.sync_live_bindings();
+        }
+    }
+
+    pub fn scroll_sketch_y(&mut self, delta_y: f32, max_scroll_y: f32) {
+        self.sketch_scroll_needs_center = false;
+        self.sketch_scroll_y = (self.sketch_scroll_y + delta_y).clamp(0.0, max_scroll_y.max(0.0));
+    }
+
+    pub fn set_sketch_scroll_y(&mut self, scroll_y: f32, max_scroll_y: f32) {
+        self.sketch_scroll_needs_center = false;
+        self.sketch_scroll_y = scroll_y.clamp(0.0, max_scroll_y.max(0.0));
+    }
+
+    /// Compute the effective vertical pixel scroll inside Sketch: when `sketch_scroll_needs_center`
+    /// is true (fresh track/range load), centers the viewport tightly on the sounding notes' median pitch!
+    pub fn effective_sketch_scroll_y(
+        &self,
+        rows: &[muz_sketch::RowDescriptor],
+        row_h: f32,
+        viewport_h: f32,
+    ) -> f32 {
+        let total_h = rows.len() as f32 * row_h;
+        let max_scroll = (total_h - viewport_h).max(0.0);
+        if max_scroll <= 0.5 {
+            return 0.0;
+        }
+        if self.sketch_scroll_needs_center {
+            if let Some(med) = self.sketch.median_midi() {
+                let target_i = med.round() as i16;
+                if let Some((ri, _)) = rows
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, rd)| (rd.row_index - target_i).abs())
+                {
+                    let center_y = ri as f32 * row_h + row_h * 0.5;
+                    return (center_y - viewport_h * 0.5).clamp(0.0, max_scroll);
+                }
+            }
+            return (max_scroll * 0.5).clamp(0.0, max_scroll);
+        }
+        self.sketch_scroll_y.clamp(0.0, max_scroll)
     }
 
     pub fn discard_sketch_draft(&mut self) {
@@ -2405,8 +2743,11 @@ impl DeskState {
 
     pub fn push_live_mix(&self) {
         if let Some(eng) = &self.engine {
-            let mix = compute_live_mix_overrides(&self.topology, &self.strips);
-            eng.send(EngineCmd::SetAllMix(mix));
+            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            eng.send(EngineCmd::SetAllMix {
+                overrides: mix.overrides,
+                muted_edges: mix.muted_edges,
+            });
         }
     }
 
@@ -3612,27 +3953,71 @@ impl DeskState {
         }
     }
 
-    /// Jump straight to `track <id>` or `bus <id>` declaration in Source stage (`G`).
+    /// Jump straight to `track <id>`, `bus <id>`, `patch <id>`, or `part <id>` declaration
+    /// in Source stage (`G` or `↗ Source`), preferring piece files first and matching exact
+    /// identifier word boundaries.
     pub fn jump_to_source_for_id(&mut self, needle_id: &str) {
-        let track_pat = format!("track {needle_id}");
-        let bus_pat = format!("bus {needle_id}");
-        for (path, src) in &self.workspace.sources {
-            for (li, line) in src.lines().enumerate() {
-                let t = line.trim_start();
-                if t.starts_with(&track_pat) || t.starts_with(&bus_pat) {
-                    self.source_file_path = Some(path.clone());
-                    self.source_focus_line = Some(li);
-                    self.stage = Stage::Source;
-                    self.source_tab = SourceTab::Source;
-                    self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
-                    self.sync_live_bindings();
-                    return;
+        let matches_decl = |line: &str| -> bool {
+            let t = line.trim_start();
+            for kw in ["track", "bus", "patch", "part"] {
+                if let Some(rest) = t.strip_prefix(kw)
+                    && rest.starts_with(char::is_whitespace)
+                {
+                    let ident = rest.trim_start();
+                    if let Some(after) = ident.strip_prefix(needle_id) {
+                        let boundary = after.is_empty()
+                            || !after
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                        if boundary {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        // Search piece files first (in tree order: This piece -> Project modules -> std -> packs)
+        let ordered_paths: Vec<PathBuf> = self
+            .source_tree_groups()
+            .into_iter()
+            .flat_map(|g| g.files.into_iter().map(|f| f.path))
+            .collect();
+
+        for path in &ordered_paths {
+            if let Some(src) = self.workspace.sources.get(path) {
+                for (li, line) in src.lines().enumerate() {
+                    if matches_decl(line) {
+                        self.source_file_path = Some(path.clone());
+                        self.source_focus_line = Some(li);
+                        self.stage = Stage::Source;
+                        self.source_tab = SourceTab::Source;
+                        self.set_status(format!(
+                            "Opened source for {needle_id} (line {})",
+                            li + 1
+                        ));
+                        self.sync_live_bindings();
+                        return;
+                    }
                 }
             }
         }
         self.stage = Stage::Source;
         self.source_tab = SourceTab::Source;
         self.sync_live_bindings();
+    }
+
+    /// Return the active section's matching source line in the currently open `.mz` file
+    /// when `Follow playback` (`source_follow_playhead`) is enabled.
+    pub fn active_source_playback_line(&self) -> Option<usize> {
+        if !self.source_follow_playhead {
+            return None;
+        }
+        let sec = self.active_section()?;
+        let (_, src) = self.active_source_entry()?;
+        crate::source_view::find_section_line_in_source(src, &sec.id)
     }
 
     // ---- Shell Transitions & Esc Ladder ----
@@ -3982,6 +4367,11 @@ impl DeskState {
 
     /// Return the next distinct chord symbol after the playhead (for "Now · Next" readout).
     pub fn next_chord_label(&self) -> Option<String> {
+        self.next_chord_with_bar().map(|(sym, _)| sym)
+    }
+
+    /// Return the next distinct `(chord_symbol, 1-based bar_number)` after the playhead.
+    pub fn next_chord_with_bar(&self) -> Option<(String, u32)> {
         let cur_tick = self.playhead_tick();
         let cur_sym = self.active_chord_label();
         for sec in &self.topology.spine.sections {
@@ -3990,7 +4380,7 @@ impl DeskState {
             }
             for (tick, ch) in &sec.harmony {
                 if *tick > cur_tick && ch.symbol != cur_sym {
-                    return Some(ch.symbol.clone());
+                    return Some((ch.symbol.clone(), self.tick_to_bar_number(*tick)));
                 }
             }
         }
@@ -4047,8 +4437,10 @@ impl DeskState {
             .clamp(0.0, map_w);
         let ph = self.playhead_tick().0;
         let sketch_x = if ph >= self.sketch.span.start.0 && ph <= self.sketch.span.end.0 {
-            let span_t = (self.sketch.span.end.0 - self.sketch.span.start.0).max(1) as f32;
-            Some(((ph - self.sketch.span.start.0) as f32 / span_t) * l.sketch_grid_w)
+            let sg = self.sketch_geometry_for(l.sketch_grid_w);
+            let rel_beat = (ph - self.sketch.span.start.0) as f64 / CANONICAL_PPQ as f64;
+            let sx = sg.beat_to_x(rel_beat);
+            (sx >= -2.0 && sx <= l.sketch_grid_w + 2.0).then_some(sx)
         } else {
             None
         };
@@ -4801,6 +5193,10 @@ fn build_timeline_clips(
             continue;
         }
 
+        let mut raw_notes: Vec<(ScoreTick, ScoreTick, f32, f32)> = Vec::new();
+        let mut min_midi = f32::INFINITY;
+        let mut max_midi = f32::NEG_INFINITY;
+
         for ev in &part.events {
             let ScoreEvent::Voicing {
                 at, dur, tones, ..
@@ -4813,7 +5209,7 @@ fn build_timeline_clips(
             let mut emitted_semitones: [i32; 6] = [i32::MIN; 6];
             let mut emitted_n = 0usize;
             for tone in tones {
-                let midi = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(60.0);
+                let midi = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(60.0) as f32;
                 let semi = midi.round() as i32;
                 if emitted_semitones[..emitted_n].contains(&semi) {
                     continue;
@@ -4823,20 +5219,43 @@ fn build_timeline_clips(
                 }
                 emitted_semitones[emitted_n] = semi;
                 emitted_n += 1;
-                let pitch_norm = ((midi - 32.0) / 56.0).clamp(0.04, 0.96) as f32;
-                clips.push(TimelineClip {
-                    track_index: ti,
-                    start: *at,
-                    dur: *dur,
-                    pitch_norm,
-                    midi: midi as f32,
-                    velocity: tone.velocity.clamp(0.2, 1.0),
-                    drum_band: None,
-                });
+                min_midi = min_midi.min(midi);
+                max_midi = max_midi.max(midi);
+                raw_notes.push((*at, *dur, midi, tone.velocity.clamp(0.2, 1.0)));
             }
+        }
+
+        if raw_notes.is_empty() {
+            continue;
+        }
+        let (lo_midi, hi_midi) = compute_fitted_pitch_range(min_midi, max_midi);
+        let span = (hi_midi - lo_midi).max(1.0);
+        for (at, dur, midi, velocity) in raw_notes {
+            let pitch_norm = ((midi - lo_midi) / span).clamp(0.04, 0.96);
+            clips.push(TimelineClip {
+                track_index: ti,
+                start: at,
+                dur,
+                pitch_norm,
+                midi,
+                velocity,
+                drum_band: None,
+            });
         }
     }
     clips
+}
+
+/// Compute a per-track (or per-group) auto-fitted pitch range `[lo, hi]` padded by `±2`
+/// semitones with a minimum span of `12` semitones so single-note pedal tones sit calmly
+/// centered while melodic contours fill their lane height gracefully.
+pub fn compute_fitted_pitch_range(min_midi: f32, max_midi: f32) -> (f32, f32) {
+    if !min_midi.is_finite() || !max_midi.is_finite() || min_midi > max_midi {
+        return (48.0, 72.0);
+    }
+    let center = (min_midi + max_midi) * 0.5;
+    let padded_span = ((max_midi - min_midi) + 4.0).max(12.0);
+    (center - padded_span * 0.5, center + padded_span * 0.5)
 }
 
 struct SketchBuildResult {

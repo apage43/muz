@@ -63,8 +63,11 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     // Exercise the same opening mixer and transport commands as the desk UI.
     worker.handle_cmd(EngineCmd::SetLooping(false));
     worker.handle_cmd(EngineCmd::SetLoop(None));
-    let mix = crate::mix::compute_live_mix_overrides(&worker.topo, &[]);
-    worker.handle_cmd(EngineCmd::SetAllMix(mix));
+    let mix = crate::mix::compute_live_mix_state(&worker.topo, &[]);
+    worker.handle_cmd(EngineCmd::SetAllMix {
+        overrides: mix.overrides,
+        muted_edges: mix.muted_edges,
+    });
     let mut reference = warm.then(|| (Vec::new(), Vec::new()));
     let warm_seconds = if let Some((l, r)) = &mut reference {
         let start = Instant::now();

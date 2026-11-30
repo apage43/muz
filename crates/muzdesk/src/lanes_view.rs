@@ -3,7 +3,10 @@
 //! clip previews, `26×24px` M/S controls with hover isolation, and zero-rebuild 60fps
 //! `Live` playhead & stereo meters.
 
-use crate::state::{DeskLayout, DeskState, Dock, DrumBand, FreezeStatus, TimelineGeometry};
+use crate::state::{
+    DeskLayout, DeskState, Dock, DrumBand, FreezeStatus, TimelineGeometry,
+    compute_fitted_pitch_range,
+};
 use crate::theme;
 use crate::widgets::{
     body_bold, compact_button, control_text, heading_text, link, meta_bold, meta_text,
@@ -14,6 +17,32 @@ use rune::{
     Color, Cursor, Drag, El, LineCap, MagnifyEvent, Phase, ScrollSpec, Shape, Tx, WheelEvent,
     canvas, col, el, row,
 };
+
+/// Slim height for an expanded multi-track bus folder divider bar.
+pub const EXPANDED_FOLDER_H: f32 = 28.0;
+
+/// Minimum average visible chord width (px) before switching Harmony row to live Chord Grid.
+pub const CHORD_GRID_MIN_AVG_PX: f32 = 34.0;
+
+/// Decide whether the Harmony row should render the live pixel-aligned Chord Grid.
+/// Returns `true` whenever visible chord spans average `>= 34.0 px` at the current camera zoom.
+pub fn should_show_chord_grid(
+    all_chords: &[(ScoreTick, ScoreTick, &str)],
+    geom: TimelineGeometry,
+) -> bool {
+    let mut visible_count = 0usize;
+    let mut total_px = 0.0_f32;
+    for &(t0, t1, _) in all_chords {
+        let x0 = geom.tick_to_x(t0);
+        let x1 = geom.tick_to_x(t1);
+        if x1 <= 0.0 || x0 >= geom.width {
+            continue;
+        }
+        visible_count += 1;
+        total_px += (x1 - x0).max(0.0);
+    }
+    visible_count > 0 && (total_px / visible_count as f32) >= CHORD_GRID_MIN_AVG_PX
+}
 
 fn handle_timeline_wheel(st: &mut DeskState, e: WheelEvent, origin_x: f32, timeline_w: f32) -> bool {
     if e.mods.alt || ((e.mods.ctrl || e.mods.cmd) && e.mods.shift) {
@@ -263,10 +292,15 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
     }
 
     let groups = s.bus_groups();
-    if groups.len() > 1 {
-        let all_collapsed = groups
+    let folder_groups: Vec<&crate::state::BusGroup> = groups
+        .iter()
+        .filter(|g| g.is_collapsible_folder())
+        .collect();
+    if !folder_groups.is_empty() {
+        let all_collapsed = folder_groups
             .iter()
             .all(|g| s.collapsed_buses.contains(&g.bus_id));
+        let folder_ids: Vec<String> = folder_groups.iter().map(|g| g.bus_id.clone()).collect();
         header_right = header_right.child(
             compact_button(
                 "arr-toggle-groups",
@@ -278,15 +312,15 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 if all_collapsed {
                     "Expand all bus groups to show individual tracks"
                 } else {
-                    "Collapse tracks into bus group rows"
+                    "Collapse multi-track buses into group rows"
                 },
             )
             .on_press(move |st: &mut DeskState| {
                 if all_collapsed {
                     st.collapsed_buses.clear();
                 } else {
-                    for tr in &st.topology.tracks {
-                        st.collapsed_buses.insert(tr.output_bus.clone());
+                    for bid in &folder_ids {
+                        st.collapsed_buses.insert(bid.clone());
                     }
                 }
                 st.bus_collapse_memory.insert(
@@ -297,6 +331,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         );
     }
 
+    let has_custom_heights = !s.lane_heights.is_empty();
     header_right = header_right
         .child(
             row()
@@ -315,7 +350,11 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     compact_button(
                         "arr-hzoom-cycle",
                         s.lane_zoom_label(),
-                        "Cycle lane height: Compact (34px), Medium (52px), Tall (80px)",
+                        if has_custom_heights {
+                            "Reset individual lane heights"
+                        } else {
+                            "Cycle lane height: Compact (34px), Medium (52px), Tall (80px)"
+                        },
                     )
                     .px(7.0)
                     .on_press(|st: &mut DeskState| st.cycle_lane_zoom()),
@@ -607,7 +646,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         )
         .child(sec_strip);
 
-    // ---- 3. Adaptive Harmony Row: Big "Now · Next" when zoomed out; clean >=32px cells when zoomed in ----
+    // ---- 3. Adaptive Harmony Row: Live Chord Grid whenever average visible chord >= 34px ----
     let mut all_chords: Vec<(ScoreTick, ScoreTick, &str)> = Vec::new();
     for sec in &s.topology.spine.sections {
         for (i, (tick, ch)) in sec.harmony.iter().enumerate() {
@@ -627,23 +666,11 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         }
     }
 
-    // Check minimum chord cell width on screen — NEVER render cramped `< 36px` or `...` cells!
-    let mut visible_cells = 0usize;
-    let mut cramped_cells = 0usize;
-    for (t0, t1, _) in &all_chords {
-        let x0 = geom.tick_to_x(*t0);
-        let x1 = geom.tick_to_x(*t1);
-        if x1 < 0.0 || x0 > timeline_w {
-            continue;
-        }
-        visible_cells += 1;
-        if (x1 - x0) < 36.0 {
-            cramped_cells += 1;
-        }
-    }
-    let show_chord_ruler = visible_cells > 0 && cramped_cells == 0;
+    let show_chord_ruler = should_show_chord_grid(&all_chords, geom);
+    let key_lbl = s.keyboard.guide.key_label();
 
     let harmony_body = if show_chord_ruler {
+        let ph_tick = s.playhead_tick();
         let mut chord_strip = el()
             .key("arr-chord-strip")
             .size(timeline_w, harmony_h)
@@ -657,31 +684,66 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             .on_magnify(move |st: &mut DeskState, e: MagnifyEvent, _tx: &mut Tx| {
                 handle_timeline_magnify(st, e, 0.0)
             });
+
+        // Subtle key/lead-in label when the piece opens with bars before the first chord symbol
+        if let Some(&(first_t0, _, _)) = all_chords.first() {
+            let first_x0 = geom.tick_to_x(first_t0);
+            if first_x0 >= 48.0 {
+                let lead_w = first_x0.min(timeline_w);
+                chord_strip = chord_strip.child(
+                    row()
+                        .key("ch-lead-in")
+                        .size(lead_w, harmony_h)
+                        .px(8.0)
+                        .items_center()
+                        .absolute(0.0, 0.0)
+                        .child(meta_text(&key_lbl, theme::faint()).min_w(0.0).truncate()),
+                );
+            }
+        }
+
         for (ci, (t0, t1, sym)) in all_chords.iter().enumerate() {
             let x0 = geom.tick_to_x(*t0);
             let x1 = geom.tick_to_x(*t1);
-            if x1 < 0.0 || x0 > timeline_w {
+            if x1 <= 0.0 || x0 >= timeline_w {
                 continue;
             }
-            let cw = (x1 - x0).max(32.0);
+            let vis_x0 = x0.max(0.0);
+            let vis_x1 = x1.min(timeline_w);
+            let cw = (vis_x1 - vis_x0).max(1.0);
+            let is_now = ph_tick >= *t0 && ph_tick < *t1;
             let bar_span = s.format_span_bars(TickSpan { start: *t0, end: *t1 });
-            chord_strip = chord_strip.child(
-                row()
-                    .key(format!("ch-{ci}"))
-                    .size(cw, harmony_h)
-                    .px(6.0)
-                    .items_center()
-                    .border(1.0, theme::line())
-                    .cursor(Cursor::Default)
-                    .help(format!("{sym} · bars {bar_span}"))
-                    .absolute(x0, 0.0)
-                    .child(
-                        control_text(*sym, theme::dim())
-                            .min_w(0.0)
-                            .truncate()
-                            .help_when_truncated(*sym),
-                    ),
-            );
+            let pad_x = if cw >= 42.0 { 6.0 } else { 3.0 };
+            let mut cell = row()
+                .key(format!("ch-{ci}"))
+                .size(cw, harmony_h)
+                .px(pad_x)
+                .items_center()
+                .fill(if is_now {
+                    theme::accent_fill().alpha(0.35)
+                } else {
+                    theme::shade(0.0)
+                })
+                .border(1.0, theme::line())
+                .cursor(Cursor::Default)
+                .help(format!("{sym} · bars {bar_span}"))
+                .absolute(vis_x0, 0.0);
+            if cw >= 26.0 {
+                cell = cell.child(
+                    control_text(*sym, if is_now { theme::text() } else { theme::dim() })
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(*sym),
+                );
+            } else if cw >= 18.0 {
+                cell = cell.child(
+                    meta_text(*sym, if is_now { theme::text() } else { theme::dim() })
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(*sym),
+                );
+            }
+            chord_strip = chord_strip.child(cell);
         }
         chord_strip.child(
             el().key("arr-chord-playhead")
@@ -691,14 +753,40 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 .live_offset(&s.live.arr_playhead),
         )
     } else {
-        // Big readable "Now · Next" chord readout when zoomed out!
+        // Compact readable readout when too zoomed out (< 34px/chord) for individual cells
         let cur_sec_name = s
             .active_section()
             .map(|sec| s.humanized_section_name(&sec.id))
             .unwrap_or_else(|| "Section".into());
         let now_chord = s.active_chord_label();
-        let next_chord = s.next_chord_label();
-        let key_lbl = s.keyboard.guide.key_label();
+        let next_chord_bar = s.next_chord_with_bar();
+        let left_readout = if now_chord == "—" {
+            let mut r = row()
+                .items_center()
+                .gap(8.0)
+                .child(heading_text(&cur_sec_name));
+            if let Some((nx_sym, nx_bar)) = next_chord_bar {
+                r = r
+                    .child(meta_text("·", theme::faint()))
+                    .child(meta_text("Next", theme::faint()))
+                    .child(body_bold(format!("{nx_sym} (bar {nx_bar})"), theme::dim()));
+            }
+            r
+        } else {
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(heading_text(&cur_sec_name))
+                .child(meta_text("Now", theme::faint()))
+                .child(heading_text(&now_chord))
+                .children(next_chord_bar.map(|(nx, _)| {
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(meta_text("→ Next", theme::faint()))
+                        .child(body_bold(nx, theme::dim()))
+                }))
+        };
         row()
             .key("arr-now-next-bar")
             .size(timeline_w, harmony_h)
@@ -715,21 +803,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             .on_magnify(move |st: &mut DeskState, e: MagnifyEvent, _tx: &mut Tx| {
                 handle_timeline_magnify(st, e, 0.0)
             })
-            .child(
-                row()
-                    .items_center()
-                    .gap(10.0)
-                    .child(heading_text(&cur_sec_name))
-                    .child(meta_text("Now", theme::faint()))
-                    .child(heading_text(&now_chord))
-                    .children(next_chord.map(|nx| {
-                        row()
-                            .items_center()
-                            .gap(6.0)
-                            .child(meta_text("→ Next", theme::faint()))
-                            .child(body_bold(nx, theme::dim()))
-                    })),
-            )
+            .child(left_readout)
             .child(meta_text(
                 format!("{key_lbl} · zoom in (+) for chord grid"),
                 theme::faint(),
@@ -773,26 +847,34 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             handle_timeline_magnify(st, e, lane_hdr_w)
         });
 
-    let use_groups = groups.len() > 1 || s.topology.tracks.len() > 8;
-
     for group in &groups {
         let group_color = theme::bus_hue(group.color_idx);
         let group_dim = theme::bus_hue_dim(group.color_idx);
-        let collapsed = use_groups && s.collapsed_buses.contains(&group.bus_id);
+        // Rules A & B: Only non-`master` buses with 2+ tracks form collapsible folder groups!
+        // Single-track buses and direct-to-`master` tracks render directly at top level.
+        let is_folder = group.is_collapsible_folder();
+        let collapsed = is_folder && s.collapsed_buses.contains(&group.bus_id);
 
-        if use_groups {
+        if is_folder {
             let bus_id_toggle = group.bus_id.clone();
             let bus_id_mute = group.bus_id.clone();
             let bus_id_solo = group.bus_id.clone();
             let group_label = format!("{} ({})", group.display_name, group.track_indices.len());
             let first_ti = group.track_indices.first().copied().unwrap_or(0);
+            let bus_h_key = format!("bus:{}", group.bus_id);
+            // Rule C: Expanded folder uses slim 28px header bar; collapsed uses full summary height!
+            let row_h = if collapsed {
+                s.lane_height_for(&bus_h_key, group_h)
+            } else {
+                EXPANDED_FOLDER_H
+            };
 
             // Siblings: [expand/title button] [meter] [M] [S] — NO pressable inside pressable!
             let expand_select_btn = row()
                 .key(format!("bus-grp-btn-{}", group.bus_id))
                 .grow(1.0)
                 .min_w(0.0)
-                .h(group_h - 6.0)
+                .h((row_h - 4.0).max(20.0))
                 .px(6.0)
                 .gap(6.0)
                 .items_center()
@@ -801,13 +883,17 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 .press(theme::press())
                 .cursor(Cursor::Default)
                 .help(if collapsed {
-                    format!("Expand {} ({} tracks)", group.display_name, group.track_indices.len())
+                    format!(
+                        "Expand {} ({} tracks)",
+                        group.display_name,
+                        group.track_indices.len()
+                    )
                 } else {
                     format!("Collapse {}", group.display_name)
                 })
                 .on_press(move |st: &mut DeskState| st.toggle_bus_collapsed(&bus_id_toggle))
                 .child(
-                    el().size(4.0, (group_h - 16.0).max(12.0))
+                    el().size(4.0, (row_h - 12.0).max(12.0))
                         .radius(2.0)
                         .fill(if group.mute { group_dim } else { group_color }),
                 )
@@ -835,65 +921,97 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 el().size(lane_meter_w, 10.0)
             };
 
-            let grp_header = row()
+            let mut grp_header = el()
                 .key(format!("bus-grp-hdr-{}", group.bus_id))
-                .size(lane_hdr_w, group_h)
-                .px(6.0)
-                .gap(4.0)
-                .items_center()
-                .justify_between()
-                .fill(theme::surface())
+                .size(lane_hdr_w, row_h)
+                .fill(if collapsed {
+                    theme::surface()
+                } else {
+                    theme::panel()
+                })
                 .border(1.0, theme::line())
                 .radius(5.0)
-                .child(expand_select_btn)
                 .child(
                     row()
-                        .items_center()
+                        .size(lane_hdr_w, row_h)
+                        .px(6.0)
                         .gap(4.0)
-                        .child(group_meter)
+                        .items_center()
+                        .justify_between()
+                        .child(expand_select_btn)
                         .child(
-                            ms_toggle(
-                                format!("grp-M-{}", group.bus_id),
-                                true,
-                                group.mute,
-                                &group.display_name,
-                            )
-                            .on_press(move |st: &mut DeskState| {
-                                st.toggle_bus_group_mute(&bus_id_mute)
-                            }),
-                        )
-                        .child(
-                            ms_toggle(
-                                format!("grp-S-{}", group.bus_id),
-                                false,
-                                group.solo,
-                                &group.display_name,
-                            )
-                            .on_press(move |st: &mut DeskState| {
-                                st.toggle_bus_group_solo(&bus_id_solo)
-                            }),
+                            row()
+                                .items_center()
+                                .gap(4.0)
+                                .child(group_meter)
+                                .child(
+                                    ms_toggle(
+                                        format!("grp-M-{}", group.bus_id),
+                                        true,
+                                        group.mute,
+                                        &group.display_name,
+                                    )
+                                    .on_press(move |st: &mut DeskState| {
+                                        st.toggle_bus_group_mute(&bus_id_mute)
+                                    }),
+                                )
+                                .child(
+                                    ms_toggle(
+                                        format!("grp-S-{}", group.bus_id),
+                                        false,
+                                        group.solo,
+                                        &group.display_name,
+                                    )
+                                    .on_press(move |st: &mut DeskState| {
+                                        st.toggle_bus_group_solo(&bus_id_solo)
+                                    }),
+                                ),
                         ),
                 );
 
-            let grp_is_drum = s.is_drum_bus_group(group);
-            let grp_body = lane_timeline_body(
-                s,
-                format!("grp-body-{}", group.bus_id),
-                &group.track_indices,
-                first_ti,
-                geom,
-                group_h,
-                group_color,
-                group_dim,
-                group.mute,
-                false,
-                true,
-                grp_is_drum,
-            );
+            // Invisible hover-only bottom-edge resize handle on collapsed bus group rows
+            if collapsed {
+                grp_header = grp_header.child(lane_bottom_resize_handle(
+                    format!("bus-resize-{}", group.bus_id),
+                    bus_h_key,
+                    lane_hdr_w,
+                    row_h,
+                ));
+            }
+
+            let grp_body = if collapsed {
+                let grp_is_drum = s.is_drum_bus_group(group);
+                lane_timeline_body(
+                    s,
+                    format!("grp-body-{}", group.bus_id),
+                    &group.track_indices,
+                    first_ti,
+                    geom,
+                    row_h,
+                    group_color,
+                    group_dim,
+                    group.mute,
+                    false,
+                    true,
+                    grp_is_drum,
+                )
+            } else {
+                expanded_folder_divider_body(
+                    s,
+                    format!("grp-div-{}", group.bus_id),
+                    &group.track_indices,
+                    geom,
+                    row_h,
+                    group_color,
+                    group_dim,
+                    group.mute,
+                )
+            };
 
             lanes_col = lanes_col.child(
                 row()
-                    .size(content_w, group_h)
+                    .key(format!("bus-grp-row-{}", group.bus_id))
+                    .size(content_w, row_h)
                     .child(grp_header)
                     .child(grp_body),
             );
@@ -906,24 +1024,36 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 };
                 let selected = s.selected_track == ti;
                 let frozen = s.freeze_status_for(&tr.track_id) == FreezeStatus::Frozen;
-                let track_col = if use_groups {
+                let track_col = if is_folder {
                     group_color
                 } else {
                     theme::track(ti)
                 };
-                let track_dim = if use_groups {
+                let track_dim = if is_folder {
                     group_dim
                 } else {
                     theme::track_dim(ti)
                 };
-                let indent = if use_groups { 12.0 } else { 0.0 };
+                let indent = if is_folder { 12.0 } else { 0.0 };
+                let this_h = s.lane_height_for(&tr.track_id, track_h);
+                let track_tip = if !is_folder && tr.output_bus != "master" {
+                    format!(
+                        "Select {} (bus: {} · double-click to open in Sketch)",
+                        tr.track_id, group.display_name
+                    )
+                } else {
+                    format!(
+                        "Select {} (double-click to open in Sketch)",
+                        tr.track_id
+                    )
+                };
 
                 // Siblings: [name select button] [meter] [M] [S] — zero nested pressables!
                 let name_btn = row()
                     .key(format!("lane-sel-{ti}"))
                     .grow(1.0)
                     .min_w(0.0)
-                    .h(track_h - 6.0)
+                    .h((this_h - 6.0).max(20.0))
                     .pl(6.0 + indent)
                     .pr(4.0)
                     .gap(6.0)
@@ -932,17 +1062,14 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .hover(theme::hover())
                     .press(theme::press())
                     .cursor(Cursor::Default)
-                    .help(format!(
-                        "Select {} (double-click to open in Sketch)",
-                        tr.track_id
-                    ))
+                    .help(track_tip)
                     .on_press(move |st: &mut DeskState| st.select_track(ti))
                     .on_double_press(move |st: &mut DeskState| {
                         st.select_track(ti);
                         st.open_sketch_on_selection();
                     })
                     .child(
-                        el().size(3.5, (track_h - 14.0).max(12.0))
+                        el().size(3.5, (this_h - 14.0).max(12.0))
                             .radius(2.0)
                             .fill(if tr.mute { track_dim } else { track_col }),
                     )
@@ -969,13 +1096,9 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     el().size(lane_meter_w, 10.0)
                 };
 
-                let lane_header = row()
+                let lane_header = el()
                     .key(format!("lane-hdr-{ti}"))
-                    .size(lane_hdr_w, track_h)
-                    .px(6.0)
-                    .gap(4.0)
-                    .items_center()
-                    .justify_between()
+                    .size(lane_hdr_w, this_h)
                     .fill(if selected {
                         theme::focus_card()
                     } else {
@@ -990,21 +1113,35 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                         },
                     )
                     .radius(5.0)
-                    .child(name_btn)
                     .child(
                         row()
-                            .items_center()
+                            .size(lane_hdr_w, this_h)
+                            .px(6.0)
                             .gap(4.0)
-                            .child(stereo_meter)
+                            .items_center()
+                            .justify_between()
+                            .child(name_btn)
                             .child(
-                                ms_toggle(format!("lane-M-{ti}"), true, tr.mute, &tr.track_id)
-                                    .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
-                            )
-                            .child(
-                                ms_toggle(format!("lane-S-{ti}"), false, tr.solo, &tr.track_id)
-                                    .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
+                                row()
+                                    .items_center()
+                                    .gap(4.0)
+                                    .child(stereo_meter)
+                                    .child(
+                                        ms_toggle(format!("lane-M-{ti}"), true, tr.mute, &tr.track_id)
+                                            .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
+                                    )
+                                    .child(
+                                        ms_toggle(format!("lane-S-{ti}"), false, tr.solo, &tr.track_id)
+                                            .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
+                                    ),
                             ),
-                    );
+                    )
+                    .child(lane_bottom_resize_handle(
+                        format!("lane-resize-{ti}"),
+                        tr.track_id.clone(),
+                        lane_hdr_w,
+                        this_h,
+                    ));
 
                 let lane_is_drum = s.is_drum_track(ti);
                 let lane_body = lane_timeline_body(
@@ -1013,7 +1150,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     &[ti],
                     ti,
                     geom,
-                    track_h,
+                    this_h,
                     track_col,
                     track_dim,
                     tr.mute,
@@ -1024,7 +1161,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
 
                 lanes_col = lanes_col.child(
                     row()
-                        .size(content_w, track_h)
+                        .key(format!("lane-row-{ti}"))
+                        .size(content_w, this_h)
                         .child(lane_header)
                         .child(lane_body),
                 );
@@ -1353,6 +1491,97 @@ fn lane_timeline_body(
         }
     }
 
+    // Draggable left & right edge handles on the blue Sketch bracket (stretch/shrink to any arbitrary bars!)
+    if selected && s.dock == Some(Dock::Sketch) {
+        let sx0 = geom.tick_to_x(s.sketch.span.start);
+        let sx1 = geom.tick_to_x(s.sketch.span.end);
+        if sx1 > 0.0 && sx0 < timeline_w {
+            let init_start = s.sketch.span.start.0;
+            let init_end = s.sketch.span.end.0;
+            if sx0 >= -4.0 && sx0 <= timeline_w + 4.0 {
+                lane_body = lane_body.child(
+                    el().key(format!("sketch-bracket-left-{primary_ti}"))
+                        .size(8.0, lane_h)
+                        .fill(theme::accent().alpha(0.35))
+                        .hover(theme::accent().alpha(0.75))
+                        .hover_alone()
+                        .cursor(Cursor::ResizeColumn)
+                        .help("Drag edge to adjust Sketch start bar")
+                        .absolute((sx0 - 3.0).clamp(0.0, (timeline_w - 8.0).max(0.0)), 0.0)
+                        .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+                            let g = st.timeline_geometry_for(0.0, timeline_w);
+                            match d.phase {
+                                Phase::Down => d.data = init_start as f32,
+                                Phase::Move | Phase::Up if !d.cancelled() => {
+                                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                                    let dx_ticks = ((d.dx as f64 / g.px_per_beat.max(1e-6))
+                                        * CANONICAL_PPQ as f64)
+                                        .round()
+                                        as i64;
+                                    let cur_end = st.sketch.span.end.0;
+                                    let raw = (d.data as i64 + dx_ticks)
+                                        .clamp(0, (cur_end - bar).max(0));
+                                    let snapped = if tx.mods().alt {
+                                        ScoreTick(raw)
+                                    } else {
+                                        ScoreTick(((raw + bar / 2) / bar) * bar)
+                                    };
+                                    if snapped.0 < cur_end {
+                                        st.sketch_set_span_from_bracket(TickSpan {
+                                            start: snapped,
+                                            end: ScoreTick(cur_end),
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }),
+                );
+            }
+            if sx1 >= -4.0 && sx1 <= timeline_w + 4.0 {
+                lane_body = lane_body.child(
+                    el().key(format!("sketch-bracket-right-{primary_ti}"))
+                        .size(8.0, lane_h)
+                        .fill(theme::accent().alpha(0.35))
+                        .hover(theme::accent().alpha(0.75))
+                        .hover_alone()
+                        .cursor(Cursor::ResizeColumn)
+                        .help("Drag edge to adjust Sketch end bar")
+                        .absolute((sx1 - 5.0).clamp(0.0, (timeline_w - 8.0).max(0.0)), 0.0)
+                        .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+                            let g = st.timeline_geometry_for(0.0, timeline_w);
+                            match d.phase {
+                                Phase::Down => d.data = init_end as f32,
+                                Phase::Move | Phase::Up if !d.cancelled() => {
+                                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                                    let dx_ticks = ((d.dx as f64 / g.px_per_beat.max(1e-6))
+                                        * CANONICAL_PPQ as f64)
+                                        .round()
+                                        as i64;
+                                    let cur_start = st.sketch.span.start.0;
+                                    let total_t = st.total_ticks().0;
+                                    let raw = (d.data as i64 + dx_ticks)
+                                        .clamp((cur_start + bar).min(total_t), total_t);
+                                    let snapped = if tx.mods().alt {
+                                        ScoreTick(raw)
+                                    } else {
+                                        ScoreTick((((raw + bar / 2) / bar) * bar).min(total_t))
+                                    };
+                                    if snapped.0 > cur_start {
+                                        st.sketch_set_span_from_bracket(TickSpan {
+                                            start: ScoreTick(cur_start),
+                                            end: snapped,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }),
+                );
+            }
+        }
+    }
+
     // Live 60fps playhead
     lane_body.child(
         el().size(2.0, lane_h)
@@ -1360,6 +1589,177 @@ fn lane_timeline_body(
             .absolute(0.0, 0.0)
             .live_offset(&s.live.arr_playhead),
     )
+}
+
+/// Invisible hover-only `6px` bottom-edge resize handle on individual track / collapsed-bus headers.
+/// Drag vertically (`28..=180px`) to resize just that lane; double-click to reset to global height.
+fn lane_bottom_resize_handle(key: String, lane_key: String, w: f32, cur_h: f32) -> El {
+    let key_drag = lane_key.clone();
+    let key_dbl = lane_key;
+    el().key(key)
+        .size(w, 6.0)
+        .fill(theme::shade(0.0))
+        .hover(theme::accent().alpha(0.55))
+        .hover_alone()
+        .cursor(Cursor::ResizeRow)
+        .help("Drag edge to resize this lane · double-click to reset")
+        .absolute(0.0, (cur_h - 6.0).max(0.0))
+        .on_double_press(move |st: &mut DeskState| st.reset_lane_height(&key_dbl))
+        .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => d.data = cur_h,
+            Phase::Move => {
+                let next_h = (d.data + d.dy).clamp(28.0, 180.0);
+                st.set_lane_height(key_drag.clone(), next_h);
+            }
+            Phase::Up if d.cancelled() => {
+                st.set_lane_height(key_drag.clone(), d.data);
+            }
+            Phase::Up => {}
+        })
+}
+
+/// Slim `28px` timeline divider bar for an EXPANDED multi-track bus folder:
+/// shows a quiet thin activity ribbon across bars rather than duplicating child lanes.
+#[allow(clippy::too_many_arguments)]
+fn expanded_folder_divider_body(
+    s: &DeskState,
+    key: String,
+    track_indices: &[usize],
+    geom: TimelineGeometry,
+    row_h: f32,
+    color: Color,
+    dim_color: Color,
+    muted: bool,
+) -> El {
+    let timeline_w = geom.width;
+    let mut div = el()
+        .key(key)
+        .size(timeline_w, row_h)
+        .fill(theme::bg())
+        .border(1.0, theme::line())
+        .radius(4.0)
+        .clip_rounded(4.0);
+
+    // Selection tint
+    if let Some(span) = s.selection.bars {
+        let sx0 = geom.tick_to_x(span.start);
+        let sx1 = geom.tick_to_x(span.end);
+        if sx1 > 0.0 && sx0 < timeline_w {
+            div = div.child(
+                el().size((sx1 - sx0).max(2.0), row_h)
+                    .fill(theme::accent_fill())
+                    .opacity(0.18)
+                    .absolute(sx0, 0.0),
+            );
+        }
+    }
+
+    // Active loop indicator rail
+    if let Some(span) = s.loop_span
+        && s.looping
+    {
+        let lx0 = geom.tick_to_x(span.start);
+        let lx1 = geom.tick_to_x(span.end);
+        if lx1 > 0.0 && lx0 < timeline_w {
+            div = div.child(
+                el().size((lx1 - lx0).max(2.0), 2.0)
+                    .fill(theme::playhead())
+                    .absolute(lx0, 0.0),
+            );
+        }
+    }
+
+    // Section rules
+    for sec in &s.topology.spine.sections {
+        let x = geom.tick_to_x(sec.span.start);
+        if x >= 0.0 && x <= timeline_w {
+            div = div.child(
+                el().size(1.0, row_h)
+                    .fill(theme::line_strong())
+                    .absolute(x, 0.0),
+            );
+        }
+    }
+
+    // Quiet thin activity ribbon coalesced into 4px bins across child tracks
+    let shape = build_folder_activity_ribbon_shape(
+        &s.timeline_clips,
+        track_indices,
+        geom,
+        row_h,
+        if muted { dim_color } else { color },
+        muted,
+    );
+    div = div.child(
+        canvas(shape)
+            .size(timeline_w, row_h)
+            .absolute(0.0, 0.0),
+    );
+
+    // Live 60fps playhead
+    div.child(
+        el().size(2.0, row_h)
+            .fill(theme::playhead())
+            .absolute(0.0, 0.0)
+            .live_offset(&s.live.arr_playhead),
+    )
+}
+
+fn build_folder_activity_ribbon_shape(
+    clips: &[crate::state::TimelineClip],
+    track_indices: &[usize],
+    geom: TimelineGeometry,
+    row_h: f32,
+    color: Color,
+    muted: bool,
+) -> Shape {
+    let timeline_w = geom.width.max(1.0);
+    let bin_px = 4.0_f32;
+    let num_bins = ((timeline_w / bin_px).ceil() as usize).clamp(1, 1000);
+    let mut active = vec![false; num_bins];
+    for clip in clips {
+        if !track_indices.contains(&clip.track_index) {
+            continue;
+        }
+        let cx0 = geom.tick_to_x(clip.start);
+        let cx1 = geom.tick_to_x(ScoreTick(clip.start.0 + clip.dur.0));
+        if cx1 < 0.0 || cx0 > timeline_w {
+            continue;
+        }
+        let b0 = ((cx0.max(0.0) / bin_px).floor() as usize).min(num_bins - 1);
+        let b1 = (((cx1.min(timeline_w) - 0.01).max(cx0.max(0.0)) / bin_px).floor() as usize)
+            .min(num_bins - 1);
+        for slot in &mut active[b0..=b1] {
+            *slot = true;
+        }
+    }
+    let ribbon_h = 3.0_f32;
+    let y0 = ((row_h - ribbon_h) * 0.5).round();
+    let fill_col = color.alpha(if muted { 0.16 } else { 0.34 });
+    let mut shape = Shape::new();
+    let mut b = 0usize;
+    while b < num_bins {
+        if !active[b] {
+            b += 1;
+            continue;
+        }
+        let start_b = b;
+        while b < num_bins && active[b] {
+            b += 1;
+        }
+        let x0 = start_b as f32 * bin_px;
+        let x1 = (b as f32 * bin_px).min(timeline_w).max(x0 + 2.0);
+        shape = shape.fill(
+            vec![
+                [x0, y0],
+                [x1, y0],
+                [x1, y0 + ribbon_h],
+                [x0, y0 + ribbon_h],
+            ],
+            fill_col,
+        );
+    }
+    shape
 }
 
 /// Build a single GPU-antialiased vector `Shape` representing stratified drum hits
@@ -1507,6 +1907,22 @@ pub fn collect_melodic_lane_bars(
     let pad_y = 4.0_f32;
     let usable_h = (lane_h - note_h - pad_y * 2.0).max(2.0);
 
+    // Collapsed multi-track groups normalize against the combined MIDI range of all child tracks
+    // so relative registers across grouped tracks stay truthful while filling the lane cleanly.
+    let group_pitch_range = if track_indices.len() > 1 {
+        let mut min_m = f32::INFINITY;
+        let mut max_m = f32::NEG_INFINITY;
+        for clip in clips {
+            if track_indices.contains(&clip.track_index) && clip.drum_band.is_none() {
+                min_m = min_m.min(clip.midi);
+                max_m = max_m.max(clip.midi);
+            }
+        }
+        (min_m <= max_m).then(|| compute_fitted_pitch_range(min_m, max_m))
+    } else {
+        None
+    };
+
     let mut visible: Vec<(f32, f32, f32, f32)> = Vec::new();
     for clip in clips {
         if !track_indices.contains(&clip.track_index) {
@@ -1520,7 +1936,12 @@ pub fn collect_melodic_lane_bars(
         let x0 = cx0.max(0.0);
         let x1 = cx1.max(cx0 + 2.0).min(timeline_w);
         if x1 > x0 {
-            visible.push((x0, x1, clip.pitch_norm, clip.velocity));
+            let p_norm = if let Some((lo, hi)) = group_pitch_range {
+                ((clip.midi - lo) / (hi - lo).max(1.0)).clamp(0.04, 0.96)
+            } else {
+                clip.pitch_norm
+            };
+            visible.push((x0, x1, p_norm, clip.velocity));
         }
     }
 

@@ -319,19 +319,28 @@ pub fn sanitize_status_text(raw: &str) -> String {
 }
 
 pub fn code_keyword() -> Color {
-    oklch(0.76, 0.13, 300.0)
+    oklch(0.76, 0.14, 302.0)
+}
+pub fn code_builtin() -> Color {
+    oklch(0.80, 0.12, 200.0)
+}
+pub fn code_op() -> Color {
+    oklch(0.76, 0.14, 248.0)
 }
 pub fn code_ident() -> Color {
-    oklch(0.84, 0.10, 220.0)
+    oklch(0.92, 0.012, 255.0)
+}
+pub fn code_punct() -> Color {
+    oklch(0.77, 0.015, 255.0)
 }
 pub fn code_number() -> Color {
-    oklch(0.82, 0.12, 65.0)
+    oklch(0.84, 0.14, 72.0)
 }
 pub fn code_string() -> Color {
-    oklch(0.80, 0.12, 145.0)
+    oklch(0.80, 0.13, 148.0)
 }
 pub fn code_comment() -> Color {
-    oklch(0.66, 0.02, 260.0)
+    oklch(0.64, 0.02, 255.0)
 }
 
 #[cfg(test)]

@@ -1,12 +1,13 @@
 //! Piece-first full-stage vertical Source viewer (`Stage::Source`).
 //!
 //! Layout:
-//! - Compact `60px` Song Map strip at top for musical orientation while reading `.mz`.
+//! - Compact `56px` Song Map strip at top for musical orientation while reading `.mz`.
 //! - Left `260px` (`200px` compact) scrollable vertical file tree grouped into
 //!   `This piece` (expanded, entry file first), `Project modules`, `Standard library`
 //!   (collapsed), and `Sample packs` (collapsed) — ZERO horizontal pill overflow!
 //! - Right code viewport: `13px` mono (`20px` row height) inside `.scroll_xy()` +
-//!   `virtual_rows` so long lines scroll cleanly horizontally without awkward truncation.
+//!   `virtual_rows` with token-level `.mz` syntax highlighting, shaded line-number
+//!   gutter, click-to-focus lines, and live `Follow playback` section tracking.
 
 use crate::collab_view::source_changes_panel;
 use crate::lanes_view::compact_song_map_bar;
@@ -16,7 +17,314 @@ use crate::widgets::{
     body_bold, close_button, compact_toggle, control_text, dot, heading_text, meta_bold, meta_mono,
     meta_text, styled_text,
 };
-use rune::{Cursor, El, GrowthSpec, ScrollSpec, col, el, row};
+use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, col, el, row};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+/// Lexical token classification for `.mz` source syntax highlighting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MzTokenKind {
+    Whitespace,
+    Keyword,
+    Builtin,
+    String,
+    Comment,
+    Number,
+    Operator,
+    Ident,
+    Punct,
+}
+
+const MZ_KEYWORDS: &[&str] = &[
+    "piece", "meter", "tempo", "key", "form", "harmony", "part", "track", "bus", "patch", "node",
+    "out", "let", "fn", "use", "as", "import", "in", "if", "else", "automate", "mute", "during",
+    "check", "gate", "override", "score", "drums", "true", "false",
+];
+
+const MZ_BUILTINS: &[&str] = &[
+    "osc",
+    "filter",
+    "env",
+    "fx",
+    "sampler",
+    "lfo",
+    "kit",
+    "rack",
+    "curve",
+    "seq",
+    "stack",
+    "note",
+    "rest",
+    "section",
+    "sections",
+    "at",
+    "stereo",
+    "wavetable",
+    "shape",
+    "delay",
+    "delay_line",
+    "bowed",
+    "resonator",
+];
+
+const MZ_UNIT_SUFFIXES: &[&str] = &[
+    "beats", "beat", "bars", "bar", "cents", "bpm", "kHz", "khz", "Hz", "hz", "dB", "db", "ms",
+    "st", "s", "%",
+];
+
+/// Fast, UTF-8-safe per-token `.mz` line lexer.
+/// Concatenating all returned slices ALWAYS reproduces `line` verbatim.
+pub fn tokenize_mz_line(line: &str) -> Vec<(&str, MzTokenKind)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut prev_non_ws: Option<MzTokenKind> = None;
+
+    while i < len {
+        let ch = line[i..].chars().next().unwrap();
+
+        // 1. Whitespace run (preserved verbatim)
+        if ch.is_whitespace() {
+            let start = i;
+            i += ch.len_utf8();
+            while i < len {
+                let c = line[i..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push((&line[start..i], MzTokenKind::Whitespace));
+            continue;
+        }
+
+        // 2. Line comment `//...` (full-line or inline trailing comment)
+        if ch == '/' && i + 1 < len && bytes[i + 1] == b'/' {
+            out.push((&line[i..], MzTokenKind::Comment));
+            break;
+        }
+
+        // 3. String literal `"..."` with `\"` / `\\` escapes
+        if ch == '"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < len {
+                let c = line[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    break;
+                }
+            }
+            out.push((&line[start..i], MzTokenKind::String));
+            prev_non_ws = Some(MzTokenKind::String);
+            continue;
+        }
+
+        // 4. Operators (`->`, `=>`, `@`, `|`)
+        if (ch == '-' || ch == '=') && i + 1 < len && bytes[i + 1] == b'>' {
+            out.push((&line[i..i + 2], MzTokenKind::Operator));
+            i += 2;
+            prev_non_ws = Some(MzTokenKind::Operator);
+            continue;
+        }
+        if ch == '@' || ch == '|' {
+            out.push((&line[i..i + 1], MzTokenKind::Operator));
+            i += 1;
+            prev_non_ws = Some(MzTokenKind::Operator);
+            continue;
+        }
+
+        // 5. Numbers & typed units (`174bpm`, `-3.5dB`, `240Hz`, `12.5ms`, `0.75beats`, `65%`, `0.25s`)
+        let unary_minus_ok = ch == '-'
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+            && !matches!(
+                prev_non_ws,
+                Some(MzTokenKind::Ident | MzTokenKind::Number | MzTokenKind::String)
+            );
+        if ch.is_ascii_digit() || unary_minus_ok {
+            let start = i;
+            if ch == '-' {
+                i += 1;
+            }
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            // Optional typed unit suffix (checked longest-first with word boundary for alpha units)
+            let rem = &line[i..];
+            for &unit in MZ_UNIT_SUFFIXES {
+                if let Some(after) = rem.strip_prefix(unit) {
+                    let is_alpha = unit.bytes().all(|b| b.is_ascii_alphabetic());
+                    let boundary_ok = !is_alpha
+                        || after
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                    if boundary_ok {
+                        i += unit.len();
+                        break;
+                    }
+                }
+            }
+            out.push((&line[start..i], MzTokenKind::Number));
+            prev_non_ws = Some(MzTokenKind::Number);
+            continue;
+        }
+
+        // 6. Identifiers, keywords, and DSP/language builtins
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let kind = if MZ_KEYWORDS.contains(&word) {
+                MzTokenKind::Keyword
+            } else if MZ_BUILTINS.contains(&word) {
+                MzTokenKind::Builtin
+            } else {
+                MzTokenKind::Ident
+            };
+            out.push((word, kind));
+            prev_non_ws = Some(kind);
+            continue;
+        }
+
+        // 7. Punctuation / non-ASCII symbols (advance safely by full UTF-8 char width)
+        let start = i;
+        i += ch.len_utf8();
+        out.push((&line[start..i], MzTokenKind::Punct));
+        prev_non_ws = Some(MzTokenKind::Punct);
+    }
+
+    out
+}
+
+pub fn token_color(kind: MzTokenKind) -> Color {
+    match kind {
+        MzTokenKind::Whitespace => theme::code_ident(),
+        MzTokenKind::Keyword => theme::code_keyword(),
+        MzTokenKind::Builtin => theme::code_builtin(),
+        MzTokenKind::String => theme::code_string(),
+        MzTokenKind::Comment => theme::code_comment(),
+        MzTokenKind::Number => theme::code_number(),
+        MzTokenKind::Operator => theme::code_op(),
+        MzTokenKind::Ident => theme::code_ident(),
+        MzTokenKind::Punct => theme::code_punct(),
+    }
+}
+
+/// Deterministic `virtual_rows` cache version hashing the FULL active file path
+/// (never `.len()`!), line count, revision, focused line, and active playback line.
+pub fn source_view_version(
+    active_path: Option<&Path>,
+    lines_count: usize,
+    revision: u64,
+    focus_line: Option<usize>,
+    playback_line: Option<usize>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    active_path.map(|p| p.to_string_lossy()).hash(&mut h);
+    lines_count.hash(&mut h);
+    revision.hash(&mut h);
+    focus_line.hash(&mut h);
+    playback_line.hash(&mut h);
+    h.finish()
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(word) {
+        let start = offset + pos;
+        let end = start + word.len();
+        let before_ok = start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Locate the most relevant line for `section_id` (e.g. `"chorus#1"`) inside a `.mz` source file
+/// for `Follow playback` highlighting.
+/// Priority: `harmony <sec>` > `part ... in <sec>` > `section <sec>` / `form ... <sec>:` > `during <sec>`.
+pub fn find_section_line_in_source(src: &str, section_id: &str) -> Option<usize> {
+    let base = section_id
+        .rsplit_once('#')
+        .map(|(b, _)| b)
+        .unwrap_or(section_id)
+        .trim();
+    if base.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, usize)> = None;
+    for (li, line) in src.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        // Strip trailing inline comment before matching
+        let code = t.split("//").next().unwrap_or(t);
+        let rank = if let Some(rest) = code.strip_prefix("harmony")
+            && rest.starts_with(char::is_whitespace)
+            && contains_word(rest, base)
+        {
+            Some(0u8)
+        } else if code.starts_with("part ")
+            && code.contains(" in ")
+            && contains_word(code.split(" in ").nth(1).unwrap_or(""), base)
+        {
+            Some(1u8)
+        } else if (code.starts_with("section ") || code.starts_with("form "))
+            && contains_word(code, base)
+        {
+            Some(2u8)
+        } else if (code.starts_with("during ") || code.starts_with("override "))
+            && contains_word(code, base)
+        {
+            Some(3u8)
+        } else {
+            None
+        };
+        if let Some(r) = rank
+            && best.is_none_or(|(br, _)| r < br)
+        {
+            best = Some((r, li));
+            if r == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, li)| li)
+}
 
 pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let map_h = 56.0_f32;
@@ -243,6 +551,28 @@ fn source_file_tree(s: &DeskState, w: f32, h: f32) -> El {
         .child(tree_col)
 }
 
+fn render_highlighted_mz_line(line: &str) -> El {
+    let tokens = tokenize_mz_line(line);
+    let mut r = row().items_center().gap(0.0);
+    for (slice, kind) in tokens {
+        if kind == MzTokenKind::Whitespace {
+            // Map ASCII spaces/tabs to non-breaking spaces so flex rows preserve exact indentation & spacing
+            let mut nb = String::with_capacity(slice.len() * 2);
+            for ch in slice.chars() {
+                if ch == '\t' {
+                    nb.push_str("\u{00A0}\u{00A0}\u{00A0}\u{00A0}");
+                } else {
+                    nb.push('\u{00A0}');
+                }
+            }
+            r = r.child(styled_text(nb, theme::type_code(), theme::code_ident()));
+        } else {
+            r = r.child(styled_text(slice, theme::type_code(), token_color(kind)));
+        }
+    }
+    r
+}
+
 fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
     let active_path = s.active_source_entry().map(|(p, _)| p.clone());
     let (lines_count, max_chars) = s
@@ -259,18 +589,17 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         .unwrap_or((0, 40));
 
     let row_h = theme::CODE_ROW_H;
-    // Compute content width so long lines scroll cleanly horizontally in `.scroll_xy()`
-    let content_w = ((max_chars as f32 * 8.2) + 84.0).max(w - 16.0);
+    let gutter_w = 54.0_f32;
+    let content_w = ((max_chars as f32 * 8.4) + gutter_w + 36.0).max(w - 4.0);
     let focus_line = s.source_focus_line;
-    let ver = (lines_count as u64)
-        .wrapping_mul(37)
-        .wrapping_add(s.revision.wrapping_mul(13))
-        .wrapping_add(
-            active_path
-                .as_ref()
-                .map(|p| p.as_os_str().len() as u64)
-                .unwrap_or(0),
-        );
+    let playback_line = s.active_source_playback_line();
+    let ver = source_view_version(
+        active_path.as_deref(),
+        lines_count,
+        s.revision,
+        focus_line,
+        playback_line,
+    );
 
     let code_view = col()
         .key("mz-source-rows")
@@ -288,25 +617,78 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
                     .and_then(|src| src.lines().nth(row_i))
                     .unwrap_or("");
                 let is_focused = focus_line == Some(row_i);
+                let is_playback = playback_line == Some(row_i);
+                let bar_col = if is_focused {
+                    theme::accent()
+                } else if is_playback {
+                    theme::playhead()
+                } else {
+                    theme::shade(0.0)
+                };
+                let row_bg = if is_focused {
+                    theme::focus_card()
+                } else if is_playback {
+                    theme::playhead().alpha(0.11)
+                } else {
+                    theme::shade(0.0)
+                };
+                let gutter_bg = if is_focused {
+                    theme::focus_card()
+                } else if is_playback {
+                    theme::playhead().alpha(0.16)
+                } else {
+                    theme::surface().alpha(0.55)
+                };
+                let ln_color = if is_focused {
+                    theme::text()
+                } else if is_playback {
+                    theme::playhead()
+                } else {
+                    theme::faint()
+                };
+
                 row()
                     .w(content_w)
                     .h(row_h)
-                    .px(6.0)
-                    .gap(12.0)
                     .items_center()
-                    .fill(if is_focused {
-                        theme::focus_card()
-                    } else {
-                        theme::shade(0.0)
+                    .fill(row_bg)
+                    .hover(theme::hover_subtle())
+                    .cursor(Cursor::Text)
+                    .on_press(move |state: &mut DeskState| {
+                        state.source_focus_line = Some(row_i);
                     })
-                    .child(meta_mono(format!("{:>4}", row_i + 1), theme::faint()).w(36.0))
-                    .child(styled_text(line, theme::type_code(), mz_line_color(line)))
+                    .child(
+                        row()
+                            .size(gutter_w, row_h)
+                            .items_center()
+                            .justify_between()
+                            .fill(gutter_bg)
+                            .child(el().size(3.0, row_h).fill(bar_col))
+                            .child(
+                                row()
+                                    .grow(1.0)
+                                    .h(row_h)
+                                    .pr(8.0)
+                                    .items_center()
+                                    .justify_end()
+                                    .child(meta_mono(format!("{:>4}", row_i + 1), ln_color)),
+                            )
+                            .child(el().size(1.0, row_h).fill(theme::line())),
+                    )
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .h(row_h)
+                            .pl(12.0)
+                            .pr(12.0)
+                            .items_center()
+                            .child(render_highlighted_mz_line(line)),
+                    )
             },
         );
 
     el().key("mz-source-scroll")
         .size(w, h)
-        .padding(6.0)
         .radius(6.0)
         .fill(theme::well())
         .border(1.0, theme::line())
@@ -316,34 +698,11 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         .child(code_view)
 }
 
+/// Legacy single-line color helper retained for backwards compatibility.
 pub fn mz_line_color(line: &str) -> rune::Color {
-    let t = line.trim_start();
-    if t.starts_with("//") {
-        theme::code_comment()
-    } else if t.starts_with("piece ")
-        || t.starts_with("meter ")
-        || t.starts_with("tempo ")
-        || t.starts_with("key ")
-        || t.starts_with("form ")
-        || t.starts_with("harmony ")
-        || t.starts_with("patch ")
-        || t.starts_with("part ")
-        || t.starts_with("track ")
-        || t.starts_with("bus ")
-        || t.starts_with("override ")
-        || t.starts_with("automate ")
-        || t.starts_with("gate ")
-        || t.starts_with("check ")
-        || t.starts_with("score")
-        || t.starts_with("drums")
-        || t.starts_with("import ")
-    {
-        theme::code_keyword()
-    } else if t.starts_with('|') {
-        theme::code_ident()
-    } else if t.contains('"') {
-        theme::code_string()
-    } else {
-        theme::dim()
-    }
+    tokenize_mz_line(line)
+        .into_iter()
+        .find(|(_, k)| *k != MzTokenKind::Whitespace)
+        .map(|(_, k)| token_color(k))
+        .unwrap_or_else(theme::dim)
 }
