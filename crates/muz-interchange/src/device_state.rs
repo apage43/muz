@@ -29,7 +29,7 @@ pub const MUZ2_FX_PLUGIN_ID: &str = "com.plausiblyreliable.muz2.fx";
 
 /// Device types with a native `muz-kernels` implementation. `muz-clap` asserts
 /// this list matches `muz_kernels::builtin_device_specs()`.
-pub const NATIVE_DEVICE_TYPE_IDS: [&str; 11] = [
+pub const NATIVE_DEVICE_TYPE_IDS: [&str; 19] = [
     "synth.studio",
     "synth.drums",
     "sampler.clean_strat",
@@ -41,6 +41,14 @@ pub const NATIVE_DEVICE_TYPE_IDS: [&str; 11] = [
     "fx.comp",
     "fx.amp_crunch",
     "bus.stereo",
+    "sampler.sfz",
+    "sampler.dir",
+    "synth.waveguide",
+    "fx.convolution",
+    "fx.reverb",
+    "fx.delay",
+    "fx.eq",
+    "fx.rack",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

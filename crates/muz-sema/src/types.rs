@@ -211,160 +211,99 @@ impl EffectSet {
     }
 }
 
-/// Canonical built-in `DeviceSpec` catalog aligned with `muz-kernels` Stream 1B.
+/// Canonical built-in `DeviceSpec` catalog aligned 1:1 with `muz-kernels::builtin_device_specs()`.
 pub fn builtin_device_specs() -> Vec<DeviceSpec> {
+    const DB: ParamScale = ParamScale::Decibel {
+        min_db: -96.0,
+        max_db: 24.0,
+    };
+    const HZ: ParamScale = ParamScale::LogHz {
+        min_hz: 20.0,
+        max_hz: 20_000.0,
+    };
+    let lin = |min: f32, max: f32| ParamScale::Linear { min, max };
+
+    let studio_params = |waveform: f32, attack_s: f32, decay_s: f32, sustain: f32, cutoff_hz: f32, q: f32, fmode: f32, vib_st: f32| {
+        vec![
+            param(0, "gain_db", "gain_db", DB, -12.0),
+            param(1, "cutoff_hz", "cutoff_hz", HZ, cutoff_hz),
+            param(2, "resonance", "resonance", lin(0.1, 30.0), q),
+            param(3, "waveform", "waveform", ParamScale::Stepped { steps: 5 }, waveform),
+            param(4, "attack_s", "attack_s", lin(0.0, 10.0), attack_s),
+            param(5, "decay_s", "decay_s", lin(0.0, 10.0), decay_s),
+            param(6, "sustain", "sustain", lin(0.0, 1.0), sustain),
+            param(7, "release_s", "release_s", lin(0.0, 20.0), 0.18),
+            param(8, "drive", "drive", lin(0.0, 32.0), 1.0),
+            param(9, "filter_mode", "filter_mode", ParamScale::Stepped { steps: 3 }, fmode),
+            param(10, "vibrato_hz", "vibrato_hz", lin(0.0, 30.0), 5.0),
+            param(11, "vibrato_semitones", "vibrato_semitones", lin(0.0, 2.0), vib_st),
+        ]
+    };
+
+    let mk = |type_id: &str, category: DeviceCategory, sidechain: u8, params: Vec<ParamSpec>| DeviceSpec {
+        type_id: type_id.to_owned(),
+        category,
+        audio_in_channels: if matches!(category, DeviceCategory::Instrument | DeviceCategory::VocalSynth) {
+            0
+        } else {
+            2
+        },
+        audio_out_channels: 2,
+        sidechain_in_channels: sidechain,
+        params,
+        supports_exact_checkpoint: true,
+    };
+
     vec![
-        DeviceSpec {
-            type_id: "synth.studio".to_owned(),
-            category: DeviceCategory::Instrument,
-            audio_in_channels: 0,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 20.0, max_hz: 20_000.0 }, 2400.0),
-                param(1, "q", "Resonance", ParamScale::Linear { min: 0.1, max: 10.0 }, 0.7),
-                param(2, "attack", "Attack", ParamScale::Linear { min: 0.001, max: 5.0 }, 0.01),
-                param(3, "decay", "Decay", ParamScale::Linear { min: 0.001, max: 5.0 }, 0.2),
-                param(4, "sustain", "Sustain", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.7),
-                param(5, "release", "Release", ParamScale::Linear { min: 0.001, max: 5.0 }, 0.25),
-                param(6, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 12.0 }, 0.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "synth.drums".to_owned(),
-            category: DeviceCategory::Instrument,
-            audio_in_channels: 0,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 12.0 }, 0.0),
-                param(1, "tone", "Tone", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.5),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "sampler.clean_strat".to_owned(),
-            category: DeviceCategory::Instrument,
-            audio_in_channels: 0,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 12.0 }, 0.0),
-                param(1, "tone", "Tone", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.65),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "sampler.sfz".to_owned(),
-            category: DeviceCategory::Instrument,
-            audio_in_channels: 0,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 12.0 }, 0.0),
-                param(1, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 20.0, max_hz: 20_000.0 }, 18_000.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "vocal.synth".to_owned(),
-            category: DeviceCategory::VocalSynth,
-            audio_in_channels: 0,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 12.0 }, 0.0),
-                param(1, "breathiness", "Breathiness", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.2),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "fx.gain".to_owned(),
-            category: DeviceCategory::InsertFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 24.0 }, 0.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "fx.hp".to_owned(),
-            category: DeviceCategory::InsertFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 20.0, max_hz: 20_000.0 }, 80.0),
-                param(1, "q", "Q", ParamScale::Linear { min: 0.1, max: 10.0 }, 0.707),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "fx.lp".to_owned(),
-            category: DeviceCategory::InsertFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 20.0, max_hz: 20_000.0 }, 8000.0),
-                param(1, "q", "Q", ParamScale::Linear { min: 0.1, max: 10.0 }, 0.707),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "fx.bp".to_owned(),
-            category: DeviceCategory::InsertFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "cutoff", "Cutoff", ParamScale::LogHz { min_hz: 20.0, max_hz: 20_000.0 }, 1000.0),
-                param(1, "q", "Q", ParamScale::Linear { min: 0.1, max: 10.0 }, 1.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "fx.comp".to_owned(),
-            category: DeviceCategory::InsertFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 2,
-            params: vec![
-                param(0, "thresh", "Threshold", ParamScale::Decibel { min_db: -60.0, max_db: 0.0 }, -18.0),
-                param(1, "ratio", "Ratio", ParamScale::Linear { min: 1.0, max: 20.0 }, 3.0),
-                param(2, "attack", "Attack", ParamScale::Linear { min: 0.0005, max: 0.2 }, 0.01),
-                param(3, "release", "Release", ParamScale::Linear { min: 0.01, max: 1.0 }, 0.12),
-                param(4, "makeup", "Makeup", ParamScale::Decibel { min_db: -12.0, max_db: 24.0 }, 0.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "fx.amp_crunch".to_owned(),
-            category: DeviceCategory::InsertFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.4),
-                param(1, "tone", "Tone", ParamScale::Linear { min: 0.0, max: 1.0 }, 0.55),
-                param(2, "level", "Level", ParamScale::Decibel { min_db: -24.0, max_db: 12.0 }, 0.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
-        DeviceSpec {
-            type_id: "bus.stereo".to_owned(),
-            category: DeviceCategory::BusFx,
-            audio_in_channels: 2,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: vec![
-                param(0, "gain", "Gain", ParamScale::Decibel { min_db: -60.0, max_db: 12.0 }, 0.0),
-            ],
-            supports_exact_checkpoint: true,
-        },
+        mk("synth.studio", DeviceCategory::Instrument, 0, studio_params(0.0, 0.006, 0.12, 0.65, 3200.0, 0.707, 0.0, 0.06)),
+        mk("synth.drums", DeviceCategory::Instrument, 0, vec![param(0, "gain_db", "gain_db", DB, -6.0)]),
+        mk("sampler.clean_strat", DeviceCategory::Instrument, 0, studio_params(3.0, 0.001, 0.32, 0.03, 3200.0, 0.707, 0.0, 0.0)),
+        mk("vocal.synth", DeviceCategory::VocalSynth, 0, studio_params(4.0, 0.006, 0.12, 0.65, 750.0, 4.0, 2.0, 0.06)),
+        mk("fx.gain", DeviceCategory::InsertFx, 0, vec![param(0, "gain_db", "gain_db", DB, 0.0)]),
+        mk("fx.hp", DeviceCategory::InsertFx, 0, vec![param(0, "cutoff_hz", "cutoff_hz", HZ, 1200.0), param(1, "q", "q", lin(0.1, 30.0), 0.707)]),
+        mk("fx.lp", DeviceCategory::InsertFx, 0, vec![param(0, "cutoff_hz", "cutoff_hz", HZ, 1200.0), param(1, "q", "q", lin(0.1, 30.0), 0.707)]),
+        mk("fx.bp", DeviceCategory::InsertFx, 0, vec![param(0, "cutoff_hz", "cutoff_hz", HZ, 1200.0), param(1, "q", "q", lin(0.1, 30.0), 0.707)]),
+        mk("fx.comp", DeviceCategory::InsertFx, 2, vec![
+            param(0, "threshold_db", "threshold_db", DB, -18.0),
+            param(1, "ratio", "ratio", lin(1.0, 40.0), 4.0),
+            param(2, "attack_ms", "attack_ms", lin(0.01, 500.0), 5.0),
+            param(3, "release_ms", "release_ms", lin(0.01, 5000.0), 80.0),
+            param(4, "makeup_db", "makeup_db", DB, 0.0),
+        ]),
+        mk("fx.amp_crunch", DeviceCategory::InsertFx, 0, vec![
+            param(0, "drive", "drive", lin(0.0, 32.0), 3.0),
+            param(1, "tone_hz", "tone_hz", HZ, 4500.0),
+            param(2, "output_db", "output_db", DB, -6.0),
+        ]),
+        mk("bus.stereo", DeviceCategory::BusFx, 0, vec![
+            param(0, "gain_db", "gain_db", DB, 0.0),
+            param(1, "pan", "pan", lin(-1.0, 1.0), 0.0),
+        ]),
+        mk("sampler.sfz", DeviceCategory::Instrument, 0, vec![param(0, "gain_db", "gain_db", DB, 0.0)]),
+        mk("sampler.dir", DeviceCategory::Instrument, 0, vec![param(0, "gain_db", "gain_db", DB, 0.0)]),
+        mk("synth.waveguide", DeviceCategory::Instrument, 0, vec![
+            param(0, "gain_db", "gain_db", DB, -12.0),
+            param(1, "feedback", "feedback", lin(0.0, 1.0), 0.995),
+            param(2, "damping", "damping", lin(0.0, 1.0), 0.18),
+            param(3, "excitation", "excitation", ParamScale::Stepped { steps: 3 }, 0.0),
+        ]),
+        mk("fx.convolution", DeviceCategory::InsertFx, 0, vec![param(0, "mix", "mix", lin(0.0, 1.0), 1.0)]),
+        mk("fx.reverb", DeviceCategory::InsertFx, 0, vec![
+            param(0, "feedback", "feedback", lin(0.0, 1.0), 0.82),
+            param(1, "damping", "damping", lin(0.0, 1.0), 0.35),
+            param(2, "mix", "mix", lin(0.0, 1.0), 0.18),
+        ]),
+        mk("fx.delay", DeviceCategory::InsertFx, 0, vec![
+            param(0, "time_s", "time_s", lin(0.0, 2.0), 0.25),
+            param(1, "feedback", "feedback", lin(-1.0, 1.0), 0.35),
+            param(2, "mix", "mix", lin(0.0, 1.0), 0.3),
+        ]),
+        mk("fx.eq", DeviceCategory::InsertFx, 0, vec![
+            param(0, "frequency_hz", "frequency_hz", HZ, 1000.0),
+            param(1, "q", "q", lin(0.1, 32.0), 0.707),
+            param(2, "gain_db", "gain_db", DB, 0.0),
+        ]),
+        mk("fx.rack", DeviceCategory::InsertFx, 0, vec![param(0, "mix", "mix", lin(0.0, 1.0), 1.0)]),
     ]
 }
 
@@ -386,7 +325,9 @@ pub fn resolve_builtin_type_id(surface_name: &str) -> Option<&'static str> {
         "synth.studio" | "studio_synth" | "synth" => Some("synth.studio"),
         "synth.drums" | "drums.kit" | "drum_synth" => Some("synth.drums"),
         "sampler.clean_strat" => Some("sampler.clean_strat"),
-        "sampler.sfz" | "sampler.dir" => Some("sampler.sfz"),
+        "sampler.sfz" => Some("sampler.sfz"),
+        "sampler.dir" => Some("sampler.dir"),
+        "synth.waveguide" | "waveguide" => Some("synth.waveguide"),
         "vocal.synth" => Some("vocal.synth"),
         "gain" | "fx.gain" => Some("fx.gain"),
         "hp" | "fx.hp" | "filter.hp" => Some("fx.hp"),
@@ -394,6 +335,11 @@ pub fn resolve_builtin_type_id(surface_name: &str) -> Option<&'static str> {
         "bp" | "fx.bp" | "filter.bp" => Some("fx.bp"),
         "comp" | "fx.comp" | "limiter" => Some("fx.comp"),
         "amp.crunch" | "fx.amp_crunch" | "amp" => Some("fx.amp_crunch"),
+        "conv" | "convolution" | "fx.convolution" => Some("fx.convolution"),
+        "reverb" | "fx.reverb" => Some("fx.reverb"),
+        "delay" | "fx.delay" => Some("fx.delay"),
+        "eq" | "fx.eq" => Some("fx.eq"),
+        "rack" | "fx.rack" => Some("fx.rack"),
         "bus.stereo" => Some("bus.stereo"),
         _ => None,
     }

@@ -1,14 +1,22 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use muz_gates::{
+    AudioMeasurements, attach_baseline_deltas, evaluate_acoustic_gates, evaluate_static_gates,
+};
 use muz_graph::GraphExecutor;
-use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
+use muz_interchange::{InterchangeError, export_dawproject, export_smf};
+use muz_kernels::{
+    builtin_device_specs, instantiate_kernel, write_wav_stereo, write_wavpack_stereo,
+};
 use muz_perform::{PerformedTone, allocate_voices, lower_part, lower_to_gestures};
+use muz_plugins::synthesize_vocals;
+use muz_proto::{VocalNoteSegment, VocalSynthRequest};
 use muz_rt::AudioKernel;
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
 use muz_types::{
     AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic,
-    DiagnosticSeverity, NodeId, SessionTopology, TrackBinding, VoiceMode,
+    DiagnosticSeverity, GateMetric, GateSeverity, NodeId, SessionTopology, TrackBinding, VoiceMode,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,14 +61,24 @@ enum Command {
         preview: bool,
     },
     /// Export or warm bounded WavPack stems
-    Stems { path: PathBuf },
+    Stems {
+        path: PathBuf,
+        #[arg(short, long)]
+        out_dir: Option<PathBuf>,
+    },
     /// Run static and acoustic verification gates with optional baseline delta comparison
     Gate {
         path: PathBuf,
         #[arg(long)]
         section: Option<String>,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        save_baseline: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
-    /// Export full-fidelity DAWProject bundle
+    /// Export full-fidelity DAWProject bundle (or `.mid` SMF adapter)
     Dawproject {
         path: PathBuf,
         #[arg(short, long)]
@@ -69,7 +87,13 @@ enum Command {
         strict: bool,
     },
     /// Synthesize or warm cached vocal renders via configured JSON-stdio backend
-    Vocals { path: PathBuf },
+    Vocals {
+        path: PathBuf,
+        #[arg(short, long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        fresh: bool,
+    },
     /// Launch `mz desk` companion UI (or run headless `--check-render` verification)
     Desk {
         path: Option<PathBuf>,
@@ -120,12 +144,44 @@ fn main() -> Result<()> {
             let msg = run_render(&path, out.as_deref(), section.as_deref(), preview)?;
             println!("{msg}");
         }
-        Command::Stems { path } => {
-            let msg = run_stems(&path)?;
+        Command::Stems { path, out_dir } => {
+            let msg = run_stems(&path, out_dir.as_deref())?;
+            println!("{msg}");
+        }
+        Command::Gate {
+            path,
+            section,
+            baseline,
+            save_baseline,
+            json,
+        } => {
+            let (report, failed) = run_gate(
+                &path,
+                section.as_deref(),
+                baseline.as_deref(),
+                save_baseline.as_deref(),
+                json,
+            )?;
+            println!("{report}");
+            if failed {
+                bail!("one or more verification gates failed");
+            }
+        }
+        Command::Dawproject { path, out, strict } => {
+            let msg = run_dawproject(&path, &out, strict)?;
+            println!("{msg}");
+        }
+        Command::Vocals {
+            path,
+            out_dir,
+            fresh,
+        } => {
+            let msg = run_vocals(&path, out_dir.as_deref(), fresh)?;
             println!("{msg}");
         }
         Command::Docs { topic } => {
-            println!("mz docs ({})", topic.as_deref().unwrap_or("index"));
+            let doc = run_docs(topic.as_deref())?;
+            println!("{doc}");
         }
         other => {
             bail!("subcommand not yet wired in wave 1A front-end: {other:?}");
@@ -136,6 +192,32 @@ fn main() -> Result<()> {
 
 pub fn run_check(path: &Path) -> Result<String> {
     let ws = compile_or_report(path)?;
+    let mut performed_map = BTreeMap::new();
+    for (part_id, part) in &ws.parts {
+        let tones = lower_part(part, &ws.topology.spine)
+            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+        let allocs = allocate_voices(&tones);
+        performed_map.insert(part_id.clone(), (tones, allocs));
+    }
+    let static_metrics = evaluate_static_gates(
+        &ws.topology.gates,
+        &ws.parts,
+        &performed_map,
+        &ws.topology.spine,
+    );
+    let failures: Vec<&GateMetric> = static_metrics
+        .iter()
+        .filter(|m| m.severity == GateSeverity::Fail)
+        .collect();
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!(
+                "error[gate:{}]: target `{}` failed static check (value={:.3}, threshold={:?})",
+                f.gate_id, f.target, f.value, f.threshold
+            );
+        }
+        bail!("static verification failed with {} gate error(s)", failures.len());
+    }
     let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
     Ok(format!(
         "ok: {} ({} file{}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {} gates)",
@@ -378,10 +460,12 @@ pub fn run_render(
     ))
 }
 
-pub fn run_stems(path: &Path) -> Result<String> {
+pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
     let ws = compile_or_report(path)?;
     let topo = ensure_renderable_topology(&ws);
-    let stems_dir = ws.root_dir.join("stems");
+    let stems_dir = out_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws.root_dir.join("stems"));
     std::fs::create_dir_all(&stems_dir)?;
 
     let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
@@ -444,15 +528,380 @@ pub fn run_stems(path: &Path) -> Result<String> {
     );
 
     for (track_id, (l, r)) in &stems {
-        let stem_path = stems_dir.join(format!("{track_id}.wav"));
-        write_wav_stereo(&stem_path, DEFAULT_SAMPLE_RATE, l, r)?;
+        let wv_path = stems_dir.join(format!("{track_id}.wv"));
+        write_wavpack_stereo(&wv_path, DEFAULT_SAMPLE_RATE, l, r)?;
+        let wav_path = stems_dir.join(format!("{track_id}.wav"));
+        write_wav_stereo(&wav_path, DEFAULT_SAMPLE_RATE, l, r)?;
     }
 
     Ok(format!(
-        "exported {} stem(s) to {}",
+        "exported {} WavPack + WAV stem(s) to {}",
         stems.len(),
         stems_dir.display()
     ))
+}
+
+pub fn run_gate(
+    path: &Path,
+    section: Option<&str>,
+    baseline_path: Option<&Path>,
+    save_baseline_path: Option<&Path>,
+    json: bool,
+) -> Result<(String, bool)> {
+    let ws = compile_or_report(path)?;
+    let topo = ensure_renderable_topology(&ws);
+
+    let mut performed_by_part = BTreeMap::new();
+    for (part_id, part) in &ws.parts {
+        let tones = lower_part(part, &topo.spine)
+            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+        let allocs = allocate_voices(&tones);
+        performed_by_part.insert(part_id.clone(), (tones, allocs));
+    }
+
+    let mut metrics =
+        evaluate_static_gates(&topo.gates, &ws.parts, &performed_by_part, &topo.spine);
+
+    // Render master + stems for acoustic measurements
+    let mut lowered_by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)> =
+        BTreeMap::new();
+    for tr in &topo.tracks {
+        if tr.mute {
+            continue;
+        }
+        if let (Some(part_id), Some(inst_node)) = (&tr.part_id, tr.instrument_node)
+            && let Some(pair) = performed_by_part.get(part_id)
+        {
+            lowered_by_inst.insert(inst_node, pair.clone());
+        }
+    }
+
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for dev in &topo.devices {
+        let mut k = instantiate_kernel(dev, DEFAULT_SAMPLE_RATE);
+        k.reset(DEFAULT_SAMPLE_RATE);
+        kernels.insert(dev.node_id, k);
+    }
+    let mut executor = GraphExecutor::new(&topo, kernels)
+        .map_err(|e| anyhow::anyhow!("graph compilation failed: {e:?}"))?;
+
+    let (start_frame, render_frames) = if let Some(sec_id) = section {
+        let plan = executor
+            .graph()
+            .plan_section_render(&topo.spine, sec_id, DEFAULT_SAMPLE_RATE, false)
+            .map_err(|e| anyhow::anyhow!("section `{sec_id}` render planning failed: {e:?}"))?;
+        if plan.render_from_frame < plan.start_frame {
+            let pre_frames = (plan.start_frame - plan.render_from_frame) as usize;
+            let _ = executor.render(
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                plan.render_from_frame,
+                pre_frames,
+                |node_id, slice| {
+                    let (tones, allocs) = lowered_by_inst
+                        .get(&node_id)
+                        .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+                    lower_to_gestures(
+                        tones,
+                        allocs,
+                        &topo.automations,
+                        Some(node_id),
+                        &topo.spine,
+                        DEFAULT_SAMPLE_RATE,
+                        slice.start_frame,
+                        slice.frames,
+                    )
+                },
+                None,
+            );
+        }
+        (
+            plan.start_frame,
+            plan.end_frame.saturating_sub(plan.start_frame) as usize,
+        )
+    } else {
+        let end_tick = topo
+            .spine
+            .sections
+            .last()
+            .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+        let total_frames = (((topo.spine.ticks_to_seconds(end_tick).0 + 0.25)
+            * DEFAULT_SAMPLE_RATE as f64)
+            .ceil() as usize)
+            .max(256);
+        (0, total_frames)
+    };
+
+    let mut stems = BTreeMap::new();
+    let (master_l, master_r) = executor.render(
+        &topo.spine,
+        DEFAULT_SAMPLE_RATE,
+        start_frame,
+        render_frames,
+        |node_id, slice| {
+            let (tones, allocs) = lowered_by_inst
+                .get(&node_id)
+                .map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+            lower_to_gestures(
+                tones,
+                allocs,
+                &topo.automations,
+                Some(node_id),
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                slice.start_frame,
+                slice.frames,
+            )
+        },
+        Some(&mut stems),
+    );
+
+    metrics.extend(evaluate_acoustic_gates(
+        &topo.gates,
+        "master",
+        section,
+        &master_l,
+        &master_r,
+        DEFAULT_SAMPLE_RATE,
+        None,
+    ));
+    for (track_id, (sl, sr)) in &stems {
+        metrics.extend(evaluate_acoustic_gates(
+            &topo.gates,
+            track_id,
+            section,
+            sl,
+            sr,
+            DEFAULT_SAMPLE_RATE,
+            None,
+        ));
+    }
+
+    // Always append core master acoustic telemetry rows so engineers have full visibility
+    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
+    let info_row = |gate_id: &str, value: f64| GateMetric {
+        gate_id: gate_id.to_owned(),
+        target: "master".to_owned(),
+        section: section.map(str::to_owned),
+        value,
+        baseline_delta: None,
+        threshold: None,
+        severity: GateSeverity::Info,
+    };
+    for (gid, val) in [
+        ("telemetry.lufs", meas.integrated_lufs),
+        ("telemetry.lra", meas.lra_lu),
+        ("telemetry.true_peak_dbtp", meas.true_peak_dbtp),
+        ("telemetry.crest_db", meas.crest_db),
+        ("telemetry.ltas_2k_4k_db", meas.ltas_band_db(2_000.0, 4_000.0)),
+        ("telemetry.ltas_4k_8k_db", meas.ltas_band_db(4_000.0, 8_000.0)),
+        ("telemetry.ltas_8k_16k_db", meas.ltas_band_db(8_000.0, 16_000.0)),
+        ("telemetry.mid_side_db", meas.mid_side_db),
+        ("telemetry.sub_150hz_corr", meas.sub_mono_correlation(150.0)),
+    ] {
+        if !metrics.iter().any(|m| m.target == "master" && m.gate_id == gid) {
+            metrics.push(info_row(gid, val));
+        }
+    }
+
+    if let Some(bp) = baseline_path {
+        let raw = std::fs::read_to_string(bp)
+            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
+        let prev: Vec<GateMetric> = serde_json::from_str(&raw)?;
+        attach_baseline_deltas(&mut metrics, &prev);
+    }
+
+    if let Some(sp) = save_baseline_path {
+        if let Some(parent) = sp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(sp, serde_json::to_string_pretty(&metrics)?)?;
+    }
+
+    let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
+    if json {
+        return Ok((serde_json::to_string_pretty(&metrics)?, failed));
+    }
+
+    let mut table = String::new();
+    table.push_str(&format!(
+        "gate report: {} (section: {})\n",
+        topo.piece_name,
+        section.unwrap_or("full")
+    ));
+    table.push_str("| Status | Target | Gate | Value | Delta | Threshold |\n");
+    table.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    for m in &metrics {
+        let badge = match m.severity {
+            GateSeverity::Pass => "PASS",
+            GateSeverity::Info => "INFO",
+            GateSeverity::Warn => "WARN",
+            GateSeverity::Fail => "FAIL",
+        };
+        let delta_str = m
+            .baseline_delta
+            .map_or_else(|| "-".to_owned(), |d| format!("{d:+.2}"));
+        let thresh_str = m
+            .threshold
+            .map_or_else(|| "-".to_owned(), |t| format!("{t:.2}"));
+        table.push_str(&format!(
+            "| {badge:<4} | {} | {} | {:.2} | {delta_str} | {thresh_str} |\n",
+            m.target, m.gate_id, m.value
+        ));
+    }
+    Ok((table.trim_end().to_owned(), failed))
+}
+
+pub fn run_dawproject(path: &Path, out: &Path, strict: bool) -> Result<String> {
+    let ws = compile_or_report(path)?;
+    let topo = ensure_renderable_topology(&ws);
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let is_smf = out.extension().is_some_and(|e| e == "mid" || e == "midi");
+    let res = if is_smf {
+        export_smf(&topo, &ws.parts, out, strict)
+    } else {
+        let empty_stems = BTreeMap::new();
+        export_dawproject(&topo, &ws.parts, &empty_stems, out, strict)
+    };
+
+    match res {
+        Ok(report) => Ok(format!(
+            "exported `{}` -> {} (strict={}, {} fidelity record(s))",
+            topo.piece_name,
+            out.display(),
+            strict,
+            report.issues.len()
+        )),
+        Err(InterchangeError::StrictFidelityRejected(report)) => {
+            for issue in &report.issues {
+                eprintln!(
+                    "fidelity[{:?}:{}]: {}",
+                    issue.severity, issue.code, issue.node_path
+                );
+            }
+            bail!(
+                "`--strict` interchange rejected {} non-exact fidelity issue(s)",
+                report.issues.len()
+            );
+        }
+        Err(other) => bail!("interchange export failed: {other}"),
+    }
+}
+
+pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let ws = compile_or_report(path)?;
+    let vocals_dir = out_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws.root_dir.join("vocals"));
+    std::fs::create_dir_all(&vocals_dir)?;
+
+    let end_tick = ws
+        .topology
+        .spine
+        .sections
+        .last()
+        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+    let total_frames = (((ws.topology.spine.ticks_to_seconds(end_tick).0 + 0.25)
+        * DEFAULT_SAMPLE_RATE as f64)
+        .ceil() as u64)
+        .max(256);
+
+    let mut rendered_count = 0usize;
+    for (part_id, part) in &ws.parts {
+        let voice_id = match ws.part_voice_modes.get(part_id) {
+            Some(VoiceMode::Vocal { voice, .. }) => voice.clone(),
+            _ if !part.syllables.is_empty() => "default_vocal".to_owned(),
+            _ => continue,
+        };
+        let tones = lower_part(part, &ws.topology.spine)
+            .map_err(|e| anyhow::anyhow!("lowering vocal part `{part_id}` failed: {e}"))?;
+
+        let mut notes = Vec::with_capacity(tones.len());
+        let mut prev_by_id = BTreeMap::new();
+        for t in &tones {
+            prev_by_id.insert(t.tone_id, t.pitch_midi);
+        }
+        for t in &tones {
+            let (glide_from_midi, glide_s) = match t.tie_from {
+                Some(tf) => (prev_by_id.get(&tf.prev_tone).copied(), tf.glide.0),
+                None => (None, 0.0),
+            };
+            notes.push(VocalNoteSegment {
+                onset_s: t.onset.0,
+                release_s: t.release.0,
+                pitch_midi: t.pitch_midi,
+                glide_from_midi,
+                glide_s,
+                phones: if t.phones.is_empty() {
+                    vec!["AH1".to_owned()]
+                } else {
+                    t.phones.clone()
+                },
+                vibrato_rate_hz: 5.4,
+                vibrato_depth_cents: 28.0,
+                vibrato_delay_s: 0.20,
+            });
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(voice_id.as_bytes());
+        hasher.update(DEFAULT_SAMPLE_RATE.to_le_bytes());
+        hasher.update(total_frames.to_le_bytes());
+        hasher.update(serde_json::to_vec(&notes)?);
+        let request_digest = format!("{:x}", hasher.finalize());
+
+        let req = VocalSynthRequest {
+            request_digest,
+            voice_id: voice_id.clone(),
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            total_frames,
+            notes,
+        };
+        let out = synthesize_vocals(&req, None, fresh)
+            .map_err(|e| anyhow::anyhow!("vocal synthesis failed for `{part_id}`: {e}"))?;
+        let wav_path = vocals_dir.join(format!("{part_id}.wav"));
+        write_wav_stereo(&wav_path, out.sample_rate, &out.left, &out.right)?;
+        rendered_count += 1;
+    }
+
+    Ok(format!(
+        "synthesized {rendered_count} vocal part(s) into {}",
+        vocals_dir.display()
+    ))
+}
+
+pub fn run_docs(topic: Option<&str>) -> Result<String> {
+    const INDEX: &str = include_str!("../../../docs/README.md");
+    const ARCH: &str = include_str!("../../../docs/architecture.md");
+    const LANG: &str = include_str!("../../../docs/language-reference.md");
+    const GATES: &str = include_str!("../../../docs/cli-and-gates.md");
+    const DESK: &str = include_str!("../../../docs/desk-and-collaboration.md");
+    const PLAN: &str = include_str!("../../../docs/implementation-plan.md");
+    const FRICTION: &str = include_str!("../../../docs/composer-friction.md");
+
+    let key = topic.unwrap_or("index").trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" | "index" | "readme" => Ok(format!(
+            "{INDEX}\n\nAvailable `mz docs <topic>` topics: index, lang, gates, desk, architecture, plan, friction"
+        )),
+        "lang" | "language" | "language-reference" | "syntax" => Ok(LANG.to_owned()),
+        "gates" | "cli" | "cli-and-gates" => Ok(GATES.to_owned()),
+        "desk" | "collab" | "desk-and-collaboration" => Ok(DESK.to_owned()),
+        "arch" | "architecture" => Ok(ARCH.to_owned()),
+        "plan" | "implementation-plan" => Ok(PLAN.to_owned()),
+        "friction" | "composer-friction" => Ok(FRICTION.to_owned()),
+        other => bail!(
+            "unknown docs topic `{other}` (expected one of: index, lang, gates, desk, architecture, plan, friction)"
+        ),
+    }
 }
 
 pub fn run_eval(path: &Path, json: bool) -> Result<String> {

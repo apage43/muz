@@ -1388,13 +1388,7 @@ fn build_session_topology(
                     .find(|d| d.path.starts_with(&format!("{node_prefix}.")) || d.path == full_path[0])
             });
         let (target_node, param) = if let Some(dev) = matched_dev {
-            let pidx = dev
-                .spec
-                .params
-                .iter()
-                .find(|p| p.id == param_name)
-                .map(|p| p.index)
-                .unwrap_or(ParamIdx(0));
+            let pidx = resolve_device_param_idx(&dev.spec, param_name).unwrap_or(ParamIdx(0));
             (dev.node_id, pidx)
         } else {
             (NodeId(1), ParamIdx(0))
@@ -1553,8 +1547,8 @@ fn lower_device_expr(
                 }
                 other => {
                     if let Some(val) = eval_const_expr(&arg.value) {
-                        if let Some(p) = spec.params.iter().find(|p| p.id == other) {
-                            set_param_value(&mut param_values, p.index, val as f32);
+                        if let Some(pidx) = resolve_device_param_idx(&spec, other) {
+                            set_param_value(&mut param_values, pidx, val as f32);
                         }
                     }
                 }
@@ -1564,7 +1558,14 @@ fn lower_device_expr(
             if let Some(resolved_asset) = resolve_asset_arg(&arg.value, assets) {
                 asset_path = Some(resolved_asset);
             } else if let Some(val) = eval_const_expr(&arg.value) {
-                if let Some(p) = spec.params.get(pos_idx) {
+                if pos_idx == 0
+                    && matches!(spec.type_id.as_str(), "synth.studio" | "sampler.clean_strat")
+                    && spec.params.len() > 1
+                {
+                    // Positional arg 0 on `hp(85Hz)` is ParamIdx(0), whereas `synth.studio(800Hz)` targets cutoff_hz if > 20
+                    let idx = if val > 24.0 { ParamIdx(1) } else { spec.params[0].index };
+                    set_param_value(&mut param_values, idx, val as f32);
+                } else if let Some(p) = spec.params.get(pos_idx) {
                     set_param_value(&mut param_values, p.index, val as f32);
                 }
                 pos_idx += 1;
@@ -1604,6 +1605,36 @@ fn resolve_asset_arg(expr: &Expr, assets: &BTreeMap<String, String>) -> Option<S
         ExprKind::Ident(id) => assets.get(id).cloned(),
         _ => None,
     }
+}
+
+fn resolve_device_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {
+    if let Some(p) = spec.params.iter().find(|p| p.id == name) {
+        return Some(p.index);
+    }
+    let canonical = match (spec.type_id.as_str(), name) {
+        ("fx.amp_crunch", "gain") => "drive",
+        ("fx.amp_crunch", "tone") => "tone_hz",
+        ("fx.amp_crunch", "level" | "output") => "output_db",
+        (_, "cutoff" | "freq") => {
+            if spec.type_id == "fx.eq" {
+                "frequency_hz"
+            } else {
+                "cutoff_hz"
+            }
+        }
+        (_, "q" | "res") => "resonance",
+        (_, "gain" | "level") => "gain_db",
+        (_, "thresh" | "threshold") => "threshold_db",
+        (_, "makeup") => "makeup_db",
+        ("fx.comp", "attack") => "attack_ms",
+        ("fx.comp", "release") => "release_ms",
+        (_, "attack") => "attack_s",
+        (_, "decay") => "decay_s",
+        (_, "release") => "release_s",
+        (_, "time") => "time_s",
+        _ => return None,
+    };
+    spec.params.iter().find(|p| p.id == canonical).map(|p| p.index)
 }
 
 fn set_param_value(list: &mut Vec<(ParamIdx, f32)>, idx: ParamIdx, val: f32) {

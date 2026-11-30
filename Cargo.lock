@@ -2288,6 +2288,7 @@ dependencies = [
  "muz-workspace",
  "muzdesk",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]
