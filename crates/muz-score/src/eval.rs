@@ -529,6 +529,18 @@ impl Value {
             }
             Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
             Self::Str(s) => {
+                if param_id == "preset" {
+                    return match s.to_ascii_lowercase().as_str() {
+                        "svf" => Some(6.),
+                        "neuro_talk" => Some(0.),
+                        "dual_notch" => Some(1.),
+                        "vowel_morph" => Some(2.),
+                        "liquid_sweep" => Some(3.),
+                        "acid_comb" => Some(4.),
+                        "band_sculpt" => Some(5.),
+                        _ => None,
+                    };
+                }
                 // Handle named enum modes on `fx.eq`, `fx.drive`, `fx.envelope_filter`, `fx.dynamic_eq`
                 match s.to_ascii_lowercase().as_str() {
                     "bell" | "peak" | "lp" | "lowpass" | "tanh" | "soft" => Some(0.0),
@@ -1486,25 +1498,22 @@ impl Evaluator {
                     Ok(Value::Device(d))
                 }
                 "with" => {
+                    let mut custom_id = None;
                     for (k, v) in named {
-                        if k == "id" {
-                            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
-                                d.short_name = s.to_owned();
-                            }
-                        } else if k == "voice_mode" {
-                            d.voice_mode = parse_voice_mode(&v);
-                        } else if let Some(pidx) = resolve_param_idx(&d.spec, &k) {
-                            let pid = d
-                                .spec
-                                .params
-                                .iter()
-                                .find(|p| p.index == pidx)
-                                .map(|p| p.id.as_str())
-                                .unwrap_or(k.as_str());
-                            if let Some(f) = v.to_device_param_f32(pid) {
-                                set_param(&mut d.param_values, pidx, f);
-                            }
-                        }
+                        self.apply_device_kv(
+                            &d.spec,
+                            &k,
+                            &v,
+                            &mut d.param_values,
+                            &mut d.voice_mode,
+                            &mut d.asset_path,
+                            &mut d.extra,
+                            &mut d.sidechain,
+                            &mut custom_id,
+                        );
+                    }
+                    if let Some(id) = custom_id {
+                        d.short_name = id;
                     }
                     Ok(Value::Device(d))
                 }
@@ -2860,7 +2869,7 @@ impl Evaluator {
                     grid_beats: grid_beats.max(0.0625),
                 }));
             }
-            "displace" => {
+            "displace" | "pocket" => {
                 let offset_s = named
                     .get("offset")
                     .or_else(|| pos.first())
@@ -3232,7 +3241,7 @@ impl Evaluator {
             "voice_mode" => {
                 *voice_mode = parse_voice_mode(v);
             }
-            "sidechain" => match v {
+            "sidechain" if spec.sidechain_in_channels > 0 => match v {
                 Value::SendAt { target, gain_db } => {
                     *sidechain = Some((target.clone(), *gain_db));
                 }
@@ -3241,6 +3250,36 @@ impl Evaluator {
                 }
                 _ => {}
             },
+            "decay" | "decay_s" if spec.type_id == "fx.reverb" => {
+                if let Some(seconds) = v.as_f64() {
+                    let feedback = (-6.9078 * 1423. / (seconds.max(0.01) * 48000.)).exp();
+                    set_param(param_values, ParamIdx(0), feedback as f32);
+                }
+            }
+            "damping_hz" if spec.type_id == "fx.reverb" => {
+                if let Some(hz) = v.as_f64() {
+                    let pole = (-std::f64::consts::TAU * hz.max(0.) / 48000.).exp();
+                    set_param(param_values, ParamIdx(1), pole as f32);
+                }
+            }
+            "drive_db" if spec.type_id == "fx.drive" => {
+                if let Some(db) = v.as_f64() {
+                    set_param(param_values, ParamIdx(0), 10_f64.powf(db / 20.) as f32);
+                }
+            }
+            "up_ratio" if spec.type_id == "fx.comp" => {
+                if let Some(ratio) = v.as_f64() {
+                    set_param(param_values, ParamIdx(7), ratio as f32);
+                    // An explicit ratio enables v1-style upward compression.
+                    if param_values
+                        .iter()
+                        .find(|(idx, _)| *idx == ParamIdx(5))
+                        .is_some_and(|(_, x)| *x == 0.)
+                    {
+                        set_param(param_values, ParamIdx(5), f32::from(ratio > 1.));
+                    }
+                }
+            }
             "asset" | "sfz" | "path" => {
                 if let Some(s) = v.as_str() {
                     *asset_path = Some(s.to_owned());
@@ -4577,6 +4616,8 @@ pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {
         (_, "hold") => "hold_ms",
         (_, "range") => "range_db",
         (_, "tone") => "tone_hz",
+        ("fx.drive", "bias") => "asymmetry",
+        ("fx.morph_filter", "drive_db") => "drive",
         (_, "output") => "output_db",
         (_, "rate") => {
             if spec.params.iter().any(|p| p.id == "rate_hz") {

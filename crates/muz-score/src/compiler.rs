@@ -2553,9 +2553,10 @@ fn build_session_topology(
 
     // Resolve sidechain edges (tapping post-insert/post-fader track or bus output)
     for (dest_node, src_name, sc_gain_db) in pending_sidechains {
-        if let Some(&src_node) = track_out_nodes
-            .get(&src_name)
-            .or_else(|| bus_out_nodes.get(&src_name))
+        if devices.iter().any(|d| d.node_id == dest_node && d.spec.sidechain_in_channels > 0)
+            && let Some(&src_node) = track_out_nodes
+                .get(&src_name)
+                .or_else(|| bus_out_nodes.get(&src_name))
         {
             edges.push(AudioEdge {
                 from: src_node,

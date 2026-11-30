@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use muz_gates::{
     AudioMeasurements, attach_baseline_deltas, evaluate_acoustic_gates, evaluate_static_gates,
 };
-use muz_graph::GraphExecutor;
+use muz_graph::{GraphExecutor, StereoBuffer};
 use muz_interchange::{InterchangeError, export_dawproject, export_smf};
 use muz_kernels::{
     GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel, write_wav_stereo,
@@ -530,14 +530,18 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     };
 
     let mut stems = BTreeMap::new();
-    let (master_l, master_r) = prepared.executor.render_with_events(
-        &schedule.tempo,
-        DEFAULT_SAMPLE_RATE,
-        start_frame,
-        render_frames,
-        &mut emit,
-        Some(&mut stems),
-    );
+    let (master_l, master_r) = if resolved_section.is_some() {
+        prepared.executor.render_with_events(
+            &schedule.tempo,
+            DEFAULT_SAMPLE_RATE,
+            start_frame,
+            render_frames,
+            &mut emit,
+            Some(&mut stems),
+        )
+    } else {
+        render_full_piece(&mut prepared.executor, &topo, &schedule, Some(&mut stems))
+    };
     drop(prepared);
 
     metrics.extend(evaluate_acoustic_gates(
@@ -577,13 +581,25 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         ("telemetry.lra", meas.lra_lu),
         ("telemetry.true_peak_dbtp", meas.true_peak_dbtp),
         ("telemetry.crest_db", meas.crest_db),
-        ("telemetry.ltas_2k_4k_db", meas.ltas_band_db(2_000.0, 4_000.0)),
-        ("telemetry.ltas_4k_8k_db", meas.ltas_band_db(4_000.0, 8_000.0)),
-        ("telemetry.ltas_8k_16k_db", meas.ltas_band_db(8_000.0, 16_000.0)),
+        (
+            "telemetry.ltas_2k_4k_db",
+            meas.ltas_band_db(2_000.0, 4_000.0),
+        ),
+        (
+            "telemetry.ltas_4k_8k_db",
+            meas.ltas_band_db(4_000.0, 8_000.0),
+        ),
+        (
+            "telemetry.ltas_8k_16k_db",
+            meas.ltas_band_db(8_000.0, 16_000.0),
+        ),
         ("telemetry.mid_side_db", meas.mid_side_db),
         ("telemetry.sub_150hz_corr", meas.sub_mono_correlation(150.0)),
     ] {
-        if !metrics.iter().any(|m| m.target == "master" && m.gate_id == gid) {
+        if !metrics
+            .iter()
+            .any(|m| m.target == "master" && m.gate_id == gid)
+        {
             metrics.push(info_row(gid, val));
         }
     }
@@ -709,15 +725,95 @@ fn append_monophonic_static_checks(
 
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
-fn total_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
+const RENDER_TAIL_SECONDS: f64 = 4.5;
+const TAIL_SILENCE_SECONDS: f64 = 0.5;
+const TAIL_SILENCE_PEAK: f32 = 0.000_031_622_777; // -90 dBFS
+
+fn song_end_frame(topo: &SessionTopology, sample_rate: u32) -> u64 {
     let end_tick = topo
         .spine
         .sections
         .last()
         .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-    let tail_seconds = 0.25;
-    let total_seconds = topo.spine.ticks_to_seconds(end_tick).0 + tail_seconds;
-    ((total_seconds * f64::from(sample_rate)).ceil() as u64).max(256)
+    (topo.spine.ticks_to_seconds(end_tick).0 * f64::from(sample_rate)).ceil() as u64
+}
+
+fn total_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
+    song_end_frame(topo, sample_rate)
+        .saturating_add((RENDER_TAIL_SECONDS * f64::from(sample_rate)) as u64)
+        .max(256)
+}
+
+fn render_full_piece(
+    executor: &mut GraphExecutor,
+    topo: &SessionTopology,
+    schedule: &GestureSchedule,
+    mut stems: Option<&mut BTreeMap<String, StereoBuffer>>,
+) -> StereoBuffer {
+    let rate = DEFAULT_SAMPLE_RATE;
+    let end = song_end_frame(topo, rate);
+    let limit = total_piece_frames(topo, rate);
+    // Keep processing through the last scheduled release or controller gesture.
+    let quiet_start = schedule
+        .last_event_frame()
+        .map_or(end, |last| end.max(last.saturating_add(1)));
+    let quiet_frames = (TAIL_SILENCE_SECONDS * f64::from(rate)) as usize;
+    let mut emit = schedule.render_events();
+    let (mut left, mut right) = executor.render_with_events(
+        &schedule.tempo,
+        rate,
+        0,
+        end as usize,
+        &mut emit,
+        stems.as_deref_mut(),
+    );
+    let mut position = end;
+    let mut quiet = 0;
+    while position < limit {
+        let frames = (limit - position).min(4096) as usize;
+        let (tail_l, tail_r) = executor.render_with_events(
+            &schedule.tempo,
+            rate,
+            position,
+            frames,
+            &mut emit,
+            stems.as_deref_mut(),
+        );
+        let mut keep = frames;
+        for i in 0..frames {
+            let frame = position as usize + i;
+            if (frame as u64) < quiet_start {
+                continue;
+            }
+            let below_floor =
+                |l: f32, r: f32| l.abs() < TAIL_SILENCE_PEAK && r.abs() < TAIL_SILENCE_PEAK;
+            let quiet_stems = stems
+                .as_ref()
+                .is_none_or(|stems| stems.values().all(|(l, r)| below_floor(l[frame], r[frame])));
+            quiet = if quiet_stems && below_floor(tail_l[i], tail_r[i]) {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet >= quiet_frames {
+                keep = i + 1;
+                break;
+            }
+        }
+        left.extend_from_slice(&tail_l[..keep]);
+        right.extend_from_slice(&tail_r[..keep]);
+        if keep < frames || quiet >= quiet_frames {
+            break;
+        }
+        position += frames as u64;
+    }
+    if let Some(stems) = stems {
+        for (l, r) in stems.values_mut() {
+            l.truncate(left.len());
+            r.truncate(right.len());
+        }
+    }
+    (left, right)
 }
 
 fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
@@ -732,7 +828,11 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 .unwrap_or(DeviceSpec {
                     type_id: type_id.to_owned(),
                     category: cat,
-                    audio_in_channels: if cat == DeviceCategory::Instrument { 0 } else { 2 },
+                    audio_in_channels: if cat == DeviceCategory::Instrument {
+                        0
+                    } else {
+                        2
+                    },
                     audio_out_channels: 2,
                     sidechain_in_channels: 0,
                     params: Vec::new(),
@@ -779,7 +879,11 @@ fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
             let inst_id = NodeId(next_id);
             next_id += 1;
             let is_drum = part_id.contains("drum");
-            let type_id = if is_drum { "synth.drums" } else { "synth.studio" };
+            let type_id = if is_drum {
+                "synth.drums"
+            } else {
+                "synth.studio"
+            };
             let vm = ws
                 .part_voice_modes
                 .get(part_id)
@@ -1189,14 +1293,18 @@ pub fn run_render(
         (0, total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize)
     };
 
-    let (left, right) = prepared.executor.render_with_events(
-        &schedule.tempo,
-        DEFAULT_SAMPLE_RATE,
-        start_frame,
-        render_frames,
-        &mut emit,
-        None,
-    );
+    let (left, right) = if section.is_some() {
+        prepared.executor.render_with_events(
+            &schedule.tempo,
+            DEFAULT_SAMPLE_RATE,
+            start_frame,
+            render_frames,
+            &mut emit,
+            None,
+        )
+    } else {
+        render_full_piece(&mut prepared.executor, &topo, &schedule, None)
+    };
     drop(prepared);
 
     write_wav_stereo(&out_path, DEFAULT_SAMPLE_RATE, &left, &right)
@@ -1226,7 +1334,6 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
     std::fs::create_dir_all(&stems_dir)?;
 
     let (schedule, lowered_by_inst) = render_gestures(&ws, &topo)?;
-    let mut emit = schedule.render_events();
     let mut prepared = prepare_graph(
         &ws,
         &topo,
@@ -1236,17 +1343,8 @@ pub fn run_stems(path: &Path, out_dir: Option<&Path>) -> Result<String> {
         false,
     )?;
     prepared.executor.reserve_gestures(&schedule);
-    let total_frames = total_piece_frames(&topo, DEFAULT_SAMPLE_RATE) as usize;
-
     let mut stems = BTreeMap::new();
-    let _ = prepared.executor.render_with_events(
-        &schedule.tempo,
-        DEFAULT_SAMPLE_RATE,
-        0,
-        total_frames,
-        &mut emit,
-        Some(&mut stems),
-    );
+    render_full_piece(&mut prepared.executor, &topo, &schedule, Some(&mut stems));
     drop(prepared);
 
     for (track_id, (l, r)) in &stems {
@@ -1572,7 +1670,10 @@ pub fn run_request(
         let mut candidates = Vec::new();
         for (idx, raw) in candidate_specs.iter().enumerate() {
             let parts: Vec<&str> = raw.split(':').collect();
-            let id = parts.first().copied().unwrap_or(if idx == 0 { "A" } else { "B" });
+            let id = parts
+                .first()
+                .copied()
+                .unwrap_or(if idx == 0 { "A" } else { "B" });
             let label = parts.get(1).copied().unwrap_or(id);
             let audio_path = parts
                 .get(2)
@@ -1856,12 +1957,12 @@ pub fn run_fmt(paths: &[PathBuf], check: bool) -> Result<String> {
 
     if check {
         if !unformatted.is_empty() {
-            bail!(
-                "unformatted `.mz` file(s):\n  {}",
-                unformatted.join("\n  ")
-            );
+            bail!("unformatted `.mz` file(s):\n  {}", unformatted.join("\n  "));
         }
-        return Ok(format!("ok: {} `.mz` file(s) canonically formatted", mz_files.len()));
+        return Ok(format!(
+            "ok: {} `.mz` file(s) canonically formatted",
+            mz_files.len()
+        ));
     }
 
     Ok(format!(
@@ -1945,6 +2046,111 @@ mod tests {
     use super::*;
     use muz_score::{PartScore, PitchSpec, ToneAtom};
     use muz_types::{DefId, DeviceExtraSpec, GateDecl, ScoreTick, SendRoute};
+
+    #[test]
+    fn native_device_catalogs_match() {
+        let mut runtime = builtin_device_specs();
+        let mut compiler = muz_sema::builtin_device_specs();
+        runtime.sort_by(|a, b| a.type_id.cmp(&b.type_id));
+        compiler.sort_by(|a, b| a.type_id.cmp(&b.type_id));
+        for (runtime, compiler) in runtime.iter().zip(&compiler) {
+            assert_eq!(runtime, compiler, "{}", runtime.type_id);
+        }
+        let mut interchange = muz_interchange::NATIVE_DEVICE_TYPE_IDS;
+        interchange.sort_unstable();
+        assert_eq!(
+            runtime
+                .iter()
+                .map(|spec| spec.type_id.as_str())
+                .collect::<Vec<_>>(),
+            interchange
+        );
+        assert_eq!(runtime.len(), compiler.len());
+    }
+
+    #[test]
+    fn score_lowers_reverb_morph_and_dynamic_eq_sidechain_parameters() {
+        let ws = muz_score::compile_source_str(
+            "mix.mz",
+            r#"
+piece routing
+meter 4/4
+tempo 120bpm
+form test:1
+part source in test : Poly {
+    score { | c4:w | }
+}
+track key = source -> synth.studio() -> master
+track main = source -> synth.studio() -> [
+    fx.dynamic_eq(sidechain = key @ -6dB),
+    fx.reverb(decay_s = 2s, damping_hz = 6kHz, early = 50%, early_ms = 40ms),
+    fx.morph_filter(preset = "band_sculpt", stereo_offset = -0.2, drive_db = 8dB)
+] -> master
+"#,
+        )
+        .unwrap();
+        let by_type = |name| {
+            ws.topology
+                .devices
+                .iter()
+                .find(|d| d.spec.type_id == name)
+                .unwrap()
+        };
+        let eq = by_type("fx.dynamic_eq");
+        assert!(
+            ws.topology
+                .edges
+                .iter()
+                .any(|e| e.to == eq.node_id && e.is_sidechain && e.gain_db == -6.)
+        );
+        let reverb = by_type("fx.reverb");
+        let read = |d: &DeviceInstanceSpec, i| {
+            d.param_values
+                .iter()
+                .find(|(idx, _)| *idx == ParamIdx(i))
+                .unwrap()
+                .1
+        };
+        assert!((read(reverb, 0) - (-6.9078_f32 * 1423. / (48000. * 2.)).exp()).abs() < 1e-7);
+        assert!((read(reverb, 1) - (-std::f32::consts::TAU * 6000. / 48000.).exp()).abs() < 1e-7);
+        assert_eq!(read(reverb, 5), 0.5);
+        assert_eq!(read(reverb, 6), 40.);
+        let morph = by_type("fx.morph_filter");
+        assert_eq!(read(morph, 3), 8.);
+        assert_eq!(read(morph, 5), 5.);
+        assert_eq!(read(morph, 6), -0.2);
+    }
+
+    #[test]
+    fn full_render_tail_stops_after_silence_and_keeps_audible_decay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("piece.mz");
+        let wave = tmp.path().join("out.wav");
+        let silent_tail = r#"
+piece tail_test
+meter 4/4
+tempo 120bpm
+form verse:1
+part lead in verse : Poly {
+    score { | c4:w | }
+}
+track lead = lead -> synth.studio(release = 1ms) -> master
+"#;
+        std::fs::write(&source, silent_tail).unwrap();
+        run_render(&source, Some(&wave), None, false, false).unwrap();
+        let quiet = hound::WavReader::open(&wave).unwrap().duration();
+        assert!((120_000..121_000).contains(&quiet));
+
+        let with_reverb = silent_tail.replace(
+            "-> master",
+            "-> [fx.reverb(decay_s = 12s, damping_hz = 16kHz, mix = 1)] -> master",
+        );
+        std::fs::write(&source, with_reverb).unwrap();
+        run_render(&source, Some(&wave), None, false, false).unwrap();
+        let sustained = hound::WavReader::open(&wave).unwrap().duration();
+        assert!(sustained > quiet + DEFAULT_SAMPLE_RATE, "{sustained}");
+        assert!(sustained <= 312_000);
+    }
 
     #[test]
     fn cli_check_eval_and_fmt_roundtrip_with_isolated_part() {
@@ -2388,14 +2594,8 @@ track brk = brk -> slicer -> mix.gain(0dB) -> master @ 0dB
 
         // Render using unambiguous `--section main_drop` (without `#1` suffix!)
         let out_wav = tmp.path().join("out.wav");
-        let render_msg = run_render(
-            &piece_path,
-            Some(&out_wav),
-            Some("main_drop"),
-            false,
-            false,
-        )
-        .expect("sampler.zones project-relative WAV must render cleanly");
+        let render_msg = run_render(&piece_path, Some(&out_wav), Some("main_drop"), false, false)
+            .expect("sampler.zones project-relative WAV must render cleanly");
         assert!(render_msg.contains("rendered"));
 
         let mut reader = hound::WavReader::open(&out_wav).unwrap();
@@ -2440,9 +2640,14 @@ track brk = brk -> slicer -> mix.gain(0dB) -> master @ 0dB
         assert_eq!(resolve_section_id(&spine, "bridge").unwrap(), "bridge#1");
         assert_eq!(resolve_section_id(&spine, "chorus#2").unwrap(), "chorus#2");
 
-        let ambig = resolve_section_id(&spine, "chorus").unwrap_err().to_string();
+        let ambig = resolve_section_id(&spine, "chorus")
+            .unwrap_err()
+            .to_string();
         assert!(ambig.contains("ambiguous"), "got: {ambig}");
-        assert!(ambig.contains("chorus#1") && ambig.contains("chorus#2"), "got: {ambig}");
+        assert!(
+            ambig.contains("chorus#1") && ambig.contains("chorus#2"),
+            "got: {ambig}"
+        );
 
         let missing = resolve_section_id(&spine, "outro").unwrap_err().to_string();
         assert!(missing.contains("unknown section"), "got: {missing}");

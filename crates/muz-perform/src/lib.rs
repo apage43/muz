@@ -109,6 +109,7 @@ pub fn lower_part_performed(
     } else {
         (std::collections::BTreeMap::new(), Vec::new())
     };
+    tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
     let allocations = allocate_voices(&tones);
     Ok(PerformedPart {
         tones,

@@ -281,7 +281,7 @@ pub fn lower_to_gestures(
     };
     emit_tones(tones, allocations, sample_rate, &mut emit);
     emit_automations(automations, target_node, spine, sample_rate, emit);
-    events.sort_by_key(|e| e.sample_offset);
+    events.sort_by_key(|e| (e.sample_offset, gesture_priority(&e.kind)));
     events
 }
 
@@ -326,17 +326,9 @@ fn emit_tones(
                 }
             },
         );
-        emit(
-            onset,
-            GestureKind::VoiceExpression {
-                voice_slot,
-                param: ParamIdx(0),
-                value: velocity,
-            },
-        );
         if !sustained.contains(&tone_id) {
             emit(
-                frame(t.release).max(onset),
+                frame(t.release).max(onset.saturating_add(1)),
                 GestureKind::NoteOff {
                     voice_slot,
                     tone_id,
@@ -352,9 +344,9 @@ fn gesture_priority(kind: &GestureKind) -> u8 {
         GestureKind::Keyswitch { .. } => 0,
         GestureKind::ControlChange { .. } | GestureKind::PitchBend { .. } => 1,
         GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => 2,
-        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 3,
-        GestureKind::VoiceExpression { .. } => 4,
-        GestureKind::NoteOff { .. } => 5,
+        GestureKind::NoteOff { .. } => 3,
+        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 4,
+        GestureKind::VoiceExpression { .. } => 5,
     }
 }
 
@@ -405,8 +397,22 @@ fn emit_performed(
         emit(frame(at_s), kind);
     }
 
-    // Emit per-note MPE VoiceExpression curves (brightness/pressure/expression/tuning)
+    // A curve stops when a new tone takes over its slot, including a tied continuation.
+    let mut next_onset = BTreeMap::new();
+    let mut curve_ends: Vec<_> = performed
+        .tones
+        .iter()
+        .zip(&performed.allocations)
+        .rev()
+        .map(|(tone, &(slot, _))| next_onset.insert(slot, frame(tone.onset)))
+        .collect();
     for (t, &(voice_slot, _)) in performed.tones.iter().zip(&performed.allocations) {
+        let end = curve_ends.pop().flatten();
+        let mut emit_lane = |at, kind| {
+            if end.is_none_or(|end| at < end) {
+                emit(at, kind);
+            }
+        };
         let Some(meta) = performed.tone_meta.get(&t.tone_id) else {
             continue;
         };
@@ -417,7 +423,7 @@ fn emit_performed(
             };
             match curve {
                 ExpressCurve::Scalar(v) => {
-                    emit(
+                    emit_lane(
                         frame(t.onset),
                         GestureKind::VoiceExpression {
                             voice_slot,
@@ -431,7 +437,7 @@ fn emit_performed(
                     for s in 0..=steps {
                         let u = s as f32 / steps as f32;
                         let at_s = Seconds(t.onset.0 + dur_s * u as f64);
-                        emit(
+                        emit_lane(
                             frame(at_s),
                             GestureKind::VoiceExpression {
                                 voice_slot,
@@ -507,6 +513,13 @@ impl GestureSchedule {
         let list = self.events.entry(node).or_default();
         emit_performed(part, self.rate, |frame, kind| list.push((frame, kind)));
         list.sort_by_key(|(frame, kind)| (*frame, gesture_priority(kind)));
+    }
+
+    pub fn last_event_frame(&self) -> Option<u64> {
+        self.events
+            .values()
+            .filter_map(|events| events.last().map(|event| event.0))
+            .max()
     }
 
     /// Maximum simultaneous scratch demand including automation chase on a seek.
@@ -668,7 +681,7 @@ mod tests {
             phones: vec![],
         };
         let events = lower_to_gestures(&[tone], &[(0, true)], &[], None, &spine, 1000, 120, 130);
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 1);
         assert_eq!(events[0].sample_offset, 5);
         assert!(matches!(
             events[0].kind,
@@ -831,7 +844,7 @@ tempo 120bpm
 form verse:2
 
 let mel = seq([
-  note(E4, 2beats, velocity = 0.75).express({ brightness: [[0, 0.2], [1, 0.9]], pressure: 0.5 }),
+  note(E4, 2beats, velocity = 0.75).express({ brightness: [[0, 0.2], [1, 0.9]], pressure: 0.5, expression: 0.6, tuning: -0.25 }),
   note(G4, 2beats, velocity = 0.85)
 ]).with(humanize(timing = 6ms, velocity = 0.05, seed = 9), vibrato(rate = 5Hz, depth = 30c, delay = 100ms), pedal(gap = 30ms), releases(offset = 0, velocity = 0.4, dur = 50ms))
 
@@ -903,6 +916,30 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
                 .any(|g| matches!(g.kind, GestureKind::ParamLinearRamp { .. }))
         );
 
+        let scalar = |slot, expected| {
+            gestures.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    GestureKind::VoiceExpression { param: ParamIdx(param), value, .. }
+                        if param == slot && value == expected
+                )
+            })
+        };
+        assert!(scalar(0, 0.2));
+        assert!(scalar(2, 0.6));
+        assert!(scalar(3, -0.25));
+        let unexpressed = performed_lead
+            .tones
+            .iter()
+            .zip(&performed_lead.allocations)
+            .find(|(tone, _)| tone.pitch_midi == 67.)
+            .unwrap();
+        let onset = (unexpressed.0.onset.0 * 48000.).round() as u32;
+        assert!(!gestures.iter().any(|event| matches!(
+            event.kind, GestureKind::VoiceExpression { voice_slot, .. }
+            if voice_slot == unexpressed.1.0 && event.sample_offset == onset
+        )));
+
         let performed_ks = lower_part_performed(
             &ws.parts["ks_part"],
             ws.part_performance.get("ks_part"),
@@ -918,8 +955,74 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
             0,
             48_000 * 4,
         );
-        assert!(ks_gestures.iter().any(|g| matches!(g.kind, GestureKind::Keyswitch { key: 24 })));
-        assert!(ks_gestures.iter().any(|g| matches!(g.kind, GestureKind::ControlChange { cc: 1, .. })));
+        let keyswitch_node = NodeId(node.0 + 1000);
+        schedule.add_part(keyswitch_node, &performed_ks);
+        let mut scheduled = Vec::new();
+        schedule.events_for_block(keyswitch_node, 0, 48_000 * 4, &mut scheduled);
+        assert_eq!(scheduled, ks_gestures);
+        assert!(
+            ks_gestures
+                .iter()
+                .any(|g| matches!(g.kind, GestureKind::Keyswitch { key: 24 }))
+        );
+        assert!(
+            ks_gestures
+                .iter()
+                .any(|g| matches!(g.kind, GestureKind::ControlChange { cc: 1, .. }))
+        );
         assert!(ks_gestures.iter().any(|g| matches!(g.kind, GestureKind::PitchBend { semitones, .. } if (semitones - (-2.0)).abs() < 1e-4)));
+    }
+    #[test]
+    fn scheduled_strum_swing_pocket_and_slur_reach_gestures() {
+        let ws = compile_source_str(
+            "timing.mz",
+            r#"
+piece timing
+meter 4/4
+tempo 120bpm
+form verse:1
+part lead in verse : Poly {
+  score { | [c4 e4]:e g4:e a4:q | }
+  with strum(down 4ms), pocket(10ms), swing(60%), slur(20ms)
+}
+"#,
+        )
+        .unwrap();
+        let performed = lower_part_performed(
+            &ws.parts["lead"],
+            ws.part_performance.get("lead"),
+            &ws.topology.spine,
+        )
+        .unwrap();
+        let node = NodeId(1);
+        let mut schedule = GestureSchedule::new(&[], &ws.topology.spine, 1000);
+        schedule.add_part(node, &performed);
+        let mut events = Vec::new();
+        schedule.events_for_block(node, 0, 2000, &mut events);
+        assert!(events.iter().any(|e| e.sample_offset == 10
+            && matches!(
+                e.kind,
+                GestureKind::NoteOn {
+                    pitch_midi: 60.,
+                    ..
+                }
+            )));
+        assert!(events.iter().any(|e| e.sample_offset == 14
+            && matches!(
+                e.kind,
+                GestureKind::NoteOn {
+                    pitch_midi: 64.,
+                    ..
+                }
+            )));
+        assert!(events.iter().any(|e| e.sample_offset == 310
+            && matches!(
+                e.kind,
+                GestureKind::NoteGlide {
+                    target_pitch_midi: 67.,
+                    glide_frames: 20,
+                    ..
+                }
+            )));
     }
 }

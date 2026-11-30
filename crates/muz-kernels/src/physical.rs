@@ -174,53 +174,148 @@ impl Unit for Delay {
         std::array::from_fn(|ch| x[ch] + p[2].clamp(0., 1.) * (wet[ch] - x[ch]))
     }
 }
-pub struct Reverb {
-    lines: Vec<Vec<f32>>,
-    cursors: [u32; 8],
-    filtered: [f32; 8],
+const ROOM_DELAYS: [f32; 8] = [1423., 1559., 1747., 1999., 2137., 2411., 2683., 2953.];
+const DIFFUSION_DELAYS: [f32; 4] = [149., 211., 263., 293.];
+const EARLY: [[(f32, f32); 6]; 2] = [
+    [
+        (0.07, 0.9),
+        (0.19, -0.75),
+        (0.33, 0.6),
+        (0.49, -0.5),
+        (0.67, 0.4),
+        (0.88, -0.32),
+    ],
+    [
+        (0.13, 0.85),
+        (0.26, -0.7),
+        (0.41, 0.56),
+        (0.58, -0.46),
+        (0.77, 0.37),
+        (1., -0.3),
+    ],
+];
+
+#[derive(Default)]
+struct ReverbDelay {
+    samples: Vec<f32>,
+    cursor: u32,
 }
-payload!(Reverb, lines, cursors, filtered);
+payload!(ReverbDelay, samples, cursor);
+impl ReverbDelay {
+    fn reset(&mut self, capacity: usize) {
+        self.samples.resize(capacity, 0.);
+        self.samples.fill(0.);
+        self.cursor = 0;
+    }
+    fn read(&self, back: usize) -> f32 {
+        let len = self.samples.len();
+        self.samples[(self.cursor as usize + len - back) % len]
+    }
+    fn push(&mut self, value: f32) {
+        let len = self.samples.len();
+        self.samples[self.cursor as usize % len] = value;
+        self.cursor = ((self.cursor as usize + 1) % len) as u32;
+    }
+}
+
+#[derive(Default)]
+pub struct Reverb {
+    lines: [ReverbDelay; 8],
+    diffusers: [ReverbDelay; 4],
+    pre: ReverbDelay,
+    damp: [f32; 8],
+    early_lp: [f32; 2],
+    hp: f32,
+    config: Option<(f32, f32, f32, f32)>,
+    delays: [usize; 8],
+    feedback: [f32; 8],
+    damping: f32,
+    early_taps: [[usize; 6]; 2],
+    high: f32,
+}
+payload!(Reverb, lines, diffusers, pre, damp, early_lp, hp);
+
 pub type ReverbKernel = Engine<Reverb>;
 impl ReverbKernel {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        let mut u = Reverb {
-            lines: vec![vec![]; 8],
-            cursors: [0; 8],
-            filtered: [0.; 8],
-        };
-        u.reset(rate);
-        Self::build(id, rate, u, vec![0.82, 0.35, 0.18])
+        crate::fx::make_unit(id, rate, vec![0.82, 0.35, 0.18, 1., 0., 0., 40.])
     }
 }
+
 impl Unit for Reverb {
-    const MAGIC: u32 = 0x52564232;
+    const MAGIC: u32 = 0x52564234;
     fn reset(&mut self, rate: u32) {
-        for (l, len) in self
-            .lines
-            .iter_mut()
-            .zip([1423, 1601, 1867, 1999, 2131, 2341, 2551, 2791])
-        {
-            l.resize((len * rate as usize / 48000).max(1), 0.);
-            l.fill(0.);
+        let scale = rate.max(1) as f32 / 48000.;
+        for (line, delay) in self.lines.iter_mut().zip(ROOM_DELAYS) {
+            line.reset((delay * 2.5 * scale).ceil().max(1.) as usize + 1);
         }
-        self.cursors = [0; 8];
-        self.filtered = [0.; 8];
+        for (line, delay) in self.diffusers.iter_mut().zip(DIFFUSION_DELAYS) {
+            line.reset((delay * scale).round().max(1.) as usize);
+        }
+        self.pre
+            .reset((rate.max(1) as f32 * 0.601).ceil() as usize + 2);
+        self.hp = 0.;
+        self.high = 1. - (-std::f32::consts::TAU * 180. / rate.max(1) as f32).exp();
+        self.damp = [0.; 8];
+        self.early_lp = [0.; 2];
+        self.config = None;
     }
-    fn tick(&mut self, p: &[f32], _: f32, x: [f32; 2]) -> [f32; 2] {
-        let mut wet = [0.; 2];
-        let mut sum = 0.;
-        for (i, l) in self.lines.iter().enumerate() {
-            let v = l[self.cursors[i] as usize % l.len()];
-            self.filtered[i] += (1. - p[1].clamp(0., 0.98)) * (v - self.filtered[i]);
-            sum += self.filtered[i];
-            wet[i % 2] += v * 0.25;
+
+    fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        let rate = rate.max(1.);
+        let config = (p[0], p[1], p[3], p[6]);
+        if self.config != Some(config) {
+            self.config = Some(config);
+            let size = p[3].clamp(0.25, 2.5);
+            self.delays = ROOM_DELAYS.map(|d| (d * size * rate / 48000.).round().max(1.) as usize);
+            let feedback = p[0].clamp(0., 1.);
+            // The reference feedback is for the 1423-sample line at 48 kHz.
+            self.feedback = self
+                .delays
+                .map(|d| feedback.powf(d as f32 * 48000. / (rate * ROOM_DELAYS[0])));
+            self.damping = 1. - p[1].clamp(0., 1.).powf(48000. / rate);
+            self.early_taps = EARLY.map(|side| {
+                side.map(|(fraction, _)| {
+                    (fraction * (p[6].clamp(1., 100.) / 1000.) * rate)
+                        .round()
+                        .max(1.) as usize
+                })
+            });
         }
-        for (i, l) in self.lines.iter_mut().enumerate() {
-            let j = self.cursors[i] as usize % l.len();
-            l[j] = x[i % 2] + p[0].clamp(0., 0.999) * (self.filtered[i] - 0.25 * sum);
-            self.cursors[i] = ((j + 1) % l.len()) as u32;
+        let input = (x[0] + x[1]) * 0.5;
+        self.hp += self.high * (input - self.hp);
+        self.pre.push(input - self.hp);
+        let predelay = (p[4].clamp(0., 500.) / 1000. * rate).round() as usize;
+        let mut diffuse = self.pre.read(predelay + 1);
+        for line in &mut self.diffusers {
+            let y = line.read(line.samples.len()) - 0.6 * diffuse;
+            line.push(diffuse + 0.6 * y);
+            diffuse = y;
         }
-        std::array::from_fn(|ch| x[ch] + p[2].clamp(0., 1.) * (wet[ch] - x[ch]))
+        let taps: [f32; 8] = std::array::from_fn(|i| self.lines[i].read(self.delays[i]));
+        let sum = taps.iter().sum::<f32>() * 0.25;
+        for (i, tap) in taps.into_iter().enumerate() {
+            self.damp[i] += self.damping * (tap - sum - self.damp[i]);
+            self.lines[i].push(diffuse * 0.35 + self.damp[i] * self.feedback[i]);
+        }
+        let mut wet = [
+            (taps[0] + taps[2] - taps[4] + taps[6]) * 0.5,
+            (taps[1] + taps[3] - taps[5] + taps[7]) * 0.5,
+        ];
+        let early = p[5].clamp(0., 1.);
+        if early > 0. {
+            for (ch, y) in wet.iter_mut().enumerate() {
+                let sum = EARLY[ch]
+                    .iter()
+                    .zip(self.early_taps[ch])
+                    .map(|(&(_, gain), tap)| gain * self.pre.read(predelay + tap + 1))
+                    .sum::<f32>();
+                self.early_lp[ch] += self.damping * (sum * 0.66 - self.early_lp[ch]);
+                *y += early * self.early_lp[ch];
+            }
+        }
+        let mix = p[2].clamp(0., 1.);
+        std::array::from_fn(|ch| x[ch] * (1. - mix) + wet[ch] * mix)
     }
 }
 state!(

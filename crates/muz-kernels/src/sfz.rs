@@ -1,3 +1,4 @@
+use crate::mono::{HeldNotes, expression_events, is_mono};
 use crate::{
     engine::{Engine, Unit},
     samples::{self, Stereo},
@@ -128,7 +129,6 @@ state!(
         glide: u32,
         gain: f32,
         expression: f32,
-        volume: f32,
         pan: [f32; 2],
         tuning: f64,
         looped: bool,
@@ -164,6 +164,8 @@ pub struct Sfz {
     voices_changed: bool,
     dsp: Vec<VoiceDsp>,
     held: Vec<Held>,
+    mode: VoiceMode,
+    mono_notes: HeldNotes,
     rr: Vec<Sequence>,
     clock: u64,
     frame: u64,
@@ -186,6 +188,7 @@ payload!(
     voices,
     dsp,
     held,
+    mono_notes,
     rr,
     clock,
     frame,
@@ -227,6 +230,16 @@ impl SfzKernel {
         path: &Path,
         opts: Option<&SfzProgramOptions>,
     ) -> io::Result<Self> {
+        Self::from_path_with_voice_mode(id, rate, path, opts, VoiceMode::Poly)
+    }
+
+    pub(crate) fn from_path_with_voice_mode(
+        id: NodeId,
+        rate: u32,
+        path: &Path,
+        opts: Option<&SfzProgramOptions>,
+        mode: VoiceMode,
+    ) -> io::Result<Self> {
         let defaults = Default::default();
         let opts = opts.unwrap_or(&defaults);
         let program = if path.is_dir() {
@@ -239,7 +252,7 @@ impl SfzKernel {
                 opts,
             )?
         };
-        Self::prepare(id, rate, program, opts, path.is_dir())
+        Self::prepare(id, rate, program, opts, path.is_dir(), mode)
     }
     pub fn from_text(id: NodeId, rate: u32, text: &str, base: &Path) -> io::Result<Self> {
         let opts = Default::default();
@@ -249,6 +262,7 @@ impl SfzKernel {
             sfz_parse::parse(None, text, base, &opts)?,
             &opts,
             true,
+            VoiceMode::Poly,
         )
     }
     pub fn from_text_with_options(
@@ -264,6 +278,7 @@ impl SfzKernel {
             sfz_parse::parse(None, text, base, opts)?,
             opts,
             false,
+            VoiceMode::Poly,
         )
     }
     pub fn controller_label(&self, cc: u8) -> Option<&str> {
@@ -275,6 +290,7 @@ impl SfzKernel {
         program: Program,
         opts: &SfzProgramOptions,
         legacy: bool,
+        mode: VoiceMode,
     ) -> io::Result<Self> {
         if rate < 3 || program.regions.is_empty() {
             return Err(invalid());
@@ -532,7 +548,9 @@ impl SfzKernel {
                 voices_changed: false,
                 voices: vec![Default::default(); n],
                 dsp: vec![Default::default(); n],
-                held: vec![Default::default(); 1024.max(n)],
+                held: vec![Default::default(); if is_mono(&mode) { 1 } else { 1024.max(n) }],
+                mode,
+                mono_notes: HeldNotes::default(),
                 rr: vec![Default::default(); scopes.len()],
                 clock: 0,
                 frame: 0,
@@ -765,7 +783,6 @@ impl Sfz {
                 target: pitch,
                 gain: gain * crate::processor::db_gain(random * r.amp_random),
                 expression: 1.,
-                volume: 1.,
                 pan: [1.; 2],
                 fade: 1.,
                 ..Default::default()
@@ -798,44 +815,7 @@ impl Sfz {
         }
         sustained
     }
-    fn key_up(&mut self, key: u8) {
-        self.down[key as usize] = self.down[key as usize].saturating_sub(1);
-        if !self.switch_keys[key as usize] {
-            self.musical_keys = self.musical_keys.saturating_sub(1)
-        }
-    }
-}
-impl Unit for Sfz {
-    const MAGIC: u32 = 0x53465a33;
-    fn reset(&mut self, _: u32) {
-        self.active_slots.clear();
-        self.voices.fill(Default::default());
-        self.dsp.fill(Default::default());
-        self.held.fill(Default::default());
-        self.rr.fill(Default::default());
-        self.down.fill(0);
-        self.cc = self.defaults;
-        self.generation = 0;
-        self.bend = 0.;
-        self.switch = self.default_switch;
-        self.previous = None;
-        self.musical_previous = None;
-        self.frame = 0;
-        self.clock = 0;
-        self.musical_keys = 0;
-    }
-    fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
-        let frames = audio.frames;
-        if self.voices_changed || !self.active_slots.is_empty() {
-            return false;
-        }
-        self.frame = self.frame.wrapping_add(frames as u64);
-        true
-    }
-    fn restored(&mut self) {
-        self.voices_changed = true;
-    }
-    fn event(&mut self, e: GestureKind, rate: u32) {
+    fn apply_event(&mut self, e: GestureKind, rate: u32) {
         self.voices_changed |= !matches!(
             e,
             GestureKind::PitchBend { .. }
@@ -920,7 +900,7 @@ impl Unit for Sfz {
                     for i in 0..self.held.len() {
                         let h = self.held[i];
                         if h.active && !h.sustained {
-                            self.event(
+                            self.apply_event(
                                 GestureKind::NoteOff {
                                     voice_slot: h.slot as u16,
                                     tone_id: DefId(h.tone),
@@ -962,20 +942,23 @@ impl Unit for Sfz {
                 voice_slot,
                 param,
                 value,
-            } if value.is_finite() => {
+            } => {
                 let Some(s) = self.held_index(voice_slot) else {
                     return;
                 };
-                for v in &mut self.voices {
+                for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
                     if v.active && v.slot == s as u32 && v.tone == self.held[s].tone {
                         match param.0 {
-                            0 => v.volume = value,
-                            1 => {
-                                let p = value.clamp(0., 1.);
-                                v.pan = [(2. * (1. - p)).sqrt(), (2. * p).sqrt()]
+                            0 => dsp.note_controller(74, value),
+                            1 => dsp.note_controller(129, value),
+                            2 | 4 => v.expression = if value.is_finite() { value } else { 1. },
+                            3 => {
+                                v.tuning = if value.is_finite() {
+                                    f64::from(value)
+                                } else {
+                                    0.
+                                }
                             }
-                            2 => v.tuning = value as f64,
-                            4 => v.expression = value,
                             _ => {}
                         }
                     }
@@ -990,7 +973,7 @@ impl Unit for Sfz {
                 voicing_id,
             } => {
                 let Some(s) = self.held_index(voice_slot) else {
-                    self.event(
+                    self.apply_event(
                         GestureKind::NoteOn {
                             voice_slot,
                             tone_id,
@@ -1003,8 +986,14 @@ impl Unit for Sfz {
                     return;
                 };
                 let h = &mut self.held[s];
-                for v in &mut self.voices {
-                    if v.active && v.slot == s as u32 && v.tone == h.tone {
+                for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
+                    if v.active && !v.released && v.slot == s as u32 && v.tone == h.tone {
+                        if h.tone != tone_id.0 {
+                            v.expression = 1.;
+                            v.tuning = 0.;
+                            dsp.note_controller(74, f32::NAN);
+                            dsp.note_controller(129, f32::NAN);
+                        }
                         v.glide = glide_frames;
                         v.target = target_pitch_midi;
                         v.tone = tone_id.0;
@@ -1026,6 +1015,109 @@ impl Unit for Sfz {
                 }
             }
             _ => {}
+        }
+    }
+    fn key_up(&mut self, key: u8) {
+        self.down[key as usize] = self.down[key as usize].saturating_sub(1);
+        if !self.switch_keys[key as usize] {
+            self.musical_keys = self.musical_keys.saturating_sub(1)
+        }
+    }
+}
+impl Unit for Sfz {
+    const MAGIC: u32 = 0x53465a34;
+    fn reset(&mut self, _: u32) {
+        self.active_slots.clear();
+        self.voices.fill(Default::default());
+        self.dsp.fill(Default::default());
+        self.held.fill(Default::default());
+        self.mono_notes = HeldNotes::default();
+        self.rr.fill(Default::default());
+        self.down.fill(0);
+        self.cc = self.defaults;
+        self.generation = 0;
+        self.bend = 0.;
+        self.switch = self.default_switch;
+        self.previous = None;
+        self.musical_previous = None;
+        self.frame = 0;
+        self.clock = 0;
+        self.musical_keys = 0;
+    }
+    fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
+        let frames = audio.frames;
+        if self.voices_changed || !self.active_slots.is_empty() {
+            return false;
+        }
+        self.frame = self.frame.wrapping_add(frames as u64);
+        true
+    }
+    fn restored(&mut self) {
+        self.voices_changed = true;
+    }
+    fn event(&mut self, event: GestureKind, rate: u32) {
+        use GestureKind::*;
+        if !is_mono(&self.mode) {
+            self.apply_event(event, rate);
+            return;
+        }
+        if matches!(event, ControlChange { cc: 120 | 123, .. }) {
+            self.mono_notes = HeldNotes::default();
+            self.apply_event(event, rate);
+            return;
+        }
+        let Some(routed) = self.mono_notes.route(event, rate) else {
+            return;
+        };
+        let transition = matches!(routed, NoteOn { .. } | NoteGlide { .. });
+        if let NoteGlide {
+            voice_slot,
+            voicing_id,
+            tone_id,
+            target_pitch_midi,
+            glide_frames,
+            velocity,
+        } = routed
+            && self.mode == VoiceMode::Mono
+            && !matches!(event, NoteGlide { .. })
+        {
+            let pitch = self
+                .voices
+                .iter()
+                .find(|v| v.active && !v.released && v.slot == 0)
+                .map(|v| v.pitch);
+            for v in self.voices.iter_mut().filter(|v| v.slot == 0) {
+                v.active = false;
+            }
+            self.apply_event(
+                NoteOn {
+                    voice_slot,
+                    voicing_id,
+                    tone_id,
+                    pitch_midi: target_pitch_midi,
+                    velocity,
+                },
+                rate,
+            );
+            if let Some(pitch) = pitch {
+                for v in self.voices.iter_mut().filter(|v| v.active && v.slot == 0) {
+                    v.pitch = pitch;
+                    v.target = target_pitch_midi;
+                    v.glide = glide_frames;
+                }
+            }
+        } else {
+            if matches!(routed, NoteOn { .. }) {
+                for v in self.voices.iter_mut().filter(|v| v.slot == 0) {
+                    v.active = false;
+                }
+            }
+            self.apply_event(routed, rate);
+        }
+        if transition && let Some(lanes) = self.mono_notes.expression() {
+            for event in expression_events(lanes) {
+                self.apply_event(event, rate);
+            }
         }
     }
     fn tick(&mut self, p: &[f32], rate: f32, _: [f32; 2]) -> [f32; 2] {
@@ -1081,7 +1173,7 @@ impl Unit for Sfz {
                 input,
                 &self.cc,
                 0.,
-                v.expression * v.volume * v.gain * v.fade,
+                v.expression * v.gain * v.fade,
                 self.generation,
             );
             for ch in 0..2 {
@@ -1125,12 +1217,17 @@ mod dsp {
     struct ControllerSources<'a> {
         physical: &'a [f32; 128],
         virtual_sources: &'a [f32; 16],
+        note_brightness: Option<&'a f32>,
     }
     impl std::ops::Index<usize> for ControllerSources<'_> {
         type Output = f32;
         #[inline]
         fn index(&self, i: usize) -> &f32 {
-            if i < 128 {
+            if i == 74
+                && let Some(value) = self.note_brightness
+            {
+                value
+            } else if i < 128 {
                 &self.physical[i]
             } else {
                 &self.virtual_sources[i - 128]
@@ -1192,6 +1289,7 @@ mod dsp {
             self.get(&ControllerSources {
                 physical,
                 virtual_sources,
+                note_brightness: None,
             }) as f64
         }
         fn product(&self, cc: &impl std::ops::Index<usize, Output = f32>) -> f32 {
@@ -2311,6 +2409,7 @@ mod dsp {
                 pan_cache: (f32::NAN, [0.; 2]),
                 timed_release: None,
                 virtual_sources: [0.; 16],
+                note_brightness: None,
                 multi: [MultiState::default(); 32],
             }
         }
@@ -2400,11 +2499,22 @@ mod dsp {
             pan_cache: (f32, [f32; 2]),
             timed_release: Option<TimedRelease>,
             virtual_sources: [f32; 16],
+            note_brightness: Option<f32>,
             multi: [MultiState; 32],
         }
     );
 
     impl VoiceDsp {
+        pub(super) fn note_controller(&mut self, controller: u8, value: f32) {
+            let value = value.is_finite().then(|| value.clamp(0., 1.));
+            if controller == 74 {
+                self.note_brightness = value;
+            } else {
+                self.virtual_sources[1] = value.unwrap_or(0.);
+            }
+            self.controller_cache.generation = None;
+        }
+
         // Controller changes are rare compared with sample ticks. Keep preparation
         // of this fixed-size snapshot out of the voice's hot instruction path.
         #[cold]
@@ -2516,6 +2626,7 @@ mod dsp {
             let sources = ControllerSources {
                 physical: cc,
                 virtual_sources: &self.virtual_sources,
+                note_brightness: self.note_brightness.as_ref(),
             };
             let cc = &sources;
             let tracking = d.veltrack.get(cc) / 100.;
@@ -2619,6 +2730,7 @@ mod dsp {
             let sources = ControllerSources {
                 physical: cc,
                 virtual_sources: &self.virtual_sources,
+                note_brightness: self.note_brightness.as_ref(),
             };
             let cc = &sources;
             d.scope_tune
@@ -2665,6 +2777,7 @@ mod dsp {
             let sources = ControllerSources {
                 physical: cc,
                 virtual_sources: &self.virtual_sources,
+                note_brightness: self.note_brightness.as_ref(),
             };
             let cc = &sources;
             let controls_changed =

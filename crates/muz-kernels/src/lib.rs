@@ -136,6 +136,8 @@ mod convolution;
 mod creative_fx;
 mod ir_gen;
 mod kit;
+mod mono;
+mod morph_filter;
 pub mod onsets;
 mod physical;
 mod rack;

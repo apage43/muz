@@ -1,10 +1,12 @@
 use crate::{
     engine::{Engine, Unit},
     fx::{
-        Biquad, DelayLine, FilterState, allpass, allpass_coeff, balance, eq_coeff, follow, lowpass,
-        make_unit, smoothing, wet_mix,
+        Biquad, DelayLine, FilterState, allpass, balance, eq_coeff, follow, lowpass, make_unit,
+        smoothing, wet_mix,
     },
-    processor::db_gain,
+    morph_filter::ZPlane,
+    patch_interp::{FIR_TAPS, Fir},
+    processor::{Dsp, Processor, db_gain},
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
 use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
@@ -208,13 +210,19 @@ impl Chorus {
         let voices = (p[4].round() as usize).clamp(1, 8);
         let offset = p[5].clamp(0., 1.) * 0.5;
         let depth = p[1].clamp(0., 40.);
-        let center = p[2].clamp(1., 60.).max(depth + 0.5);
+        let center = p[2].clamp(0., 60.);
         let mut y = [0.; 2];
         for i in 0..voices {
             let ph = phase + i as f32 / voices as f32;
             for (ch, wet) in y.iter_mut().enumerate() {
                 let time = center + depth * (TAU * (ph + ch as f32 * offset)).sin();
-                *wet += self.delay.read(time * 0.001 * rate)[ch] / voices as f32;
+                let back = time.max(0.) * 0.001 * rate;
+                let tap = if back < 1. {
+                    x[ch] + back * (self.delay.read(1.)[ch] - x[ch])
+                } else {
+                    self.delay.read(back)[ch]
+                };
+                *wet += tap / voices as f32;
             }
         }
         self.delay.push(std::array::from_fn(|ch| {
@@ -226,48 +234,60 @@ impl Chorus {
 
 #[derive(Default)]
 struct Disperser {
-    stages: [[f32; 32]; 2],
-    last: [f32; 2],
-    coeff: [f32; 32],
-    coeff_key: Option<(f32, usize, f32, f32)>,
+    stages: [[f64; 32]; 2],
+    last: [f64; 2],
+    current: [f64; 32],
+    active: u32,
+    target: [f64; 32],
+    key: Option<(f32, usize, f32, f32)>,
 }
-payload!(Disperser, stages, last);
-effect!(
-    Disperser,
-    0x41505032,
-    s,
-    _rate,
-    {
-        *s = Self::default();
-    },
-    fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
-        self.last == [0.; 2]
-            && self.stages.iter().flatten().all(|&v| v == 0.)
-            && audio
-                .inputs
-                .iter()
-                .take(2)
-                .all(|ch| ch[..audio.frames].iter().all(|&v| v == 0.))
-    }
-);
+payload!(Disperser, stages, last, current, active);
+effect!(Disperser, 0x41505033, s, _rate, {
+    *s = Self::default();
+});
 impl Disperser {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let n = (p[1].round() as usize).clamp(1, 32);
-        let key = (p[0], n, p[4], rate);
-        if self.coeff_key != Some(key) {
-            for (i, c) in self.coeff[..n].iter_mut().enumerate() {
-                let octave = (2. * i as f32 / (n - 1).max(1) as f32 - 1.) * p[4].clamp(-4., 4.);
-                *c = allpass_coeff(p[0] * octave.exp2(), rate);
+        let count = (p[1].round() as usize).clamp(1, 32);
+        let key = (p[0], count, p[4], rate);
+        let previous = self.active.min(32) as usize;
+        if self.key != Some(key) {
+            for (i, target) in self.target[..count].iter_mut().enumerate() {
+                let octave = (2. * i as f64 / (count - 1).max(1) as f64 - 1.)
+                    * f64::from(p[4].clamp(-4., 4.));
+                let hz = (f64::from(p[0]) * octave.exp2() / f64::from(rate)).clamp(0.00001, 0.49);
+                *target = (PI * hz).tan();
+                if i >= previous {
+                    self.current[i] = *target;
+                }
             }
-            self.coeff_key = Some(key);
+            self.key = Some(key);
+        }
+        if count < previous {
+            for channel in &mut self.stages {
+                channel[count..].fill(0.);
+            }
+        }
+        self.active = count as u32;
+        let step = 1. - (-1. / (f64::from(rate) * 0.001)).exp();
+        let mut gains = [0.; 32];
+        for i in 0..count {
+            let g = &mut self.current[i];
+            *g += (self.target[i] - *g) * step;
+            if (self.target[i] - *g).abs() <= self.target[i] * 1e-9 {
+                *g = self.target[i];
+            }
+            gains[i] = *g / (1. + *g);
         }
         let y = std::array::from_fn(|ch| {
-            let mut wet = x[ch] + p[2].clamp(-0.95, 0.95) * self.last[ch];
-            for (z, &c) in self.stages[ch][..n].iter_mut().zip(&self.coeff) {
-                wet = allpass(z, wet, c);
+            let mut wet = f64::from(x[ch]) + f64::from(p[2].clamp(-0.95, 0.95)) * self.last[ch];
+            for (state, gain) in self.stages[ch][..count].iter_mut().zip(gains) {
+                let v = (wet - *state) * gain;
+                let low = v + *state;
+                *state = low + v;
+                wet = 2. * low - wet;
             }
             self.last[ch] = wet;
-            wet
+            wet as f32
         });
         wet_mix(x, y, p[3])
     }
@@ -421,7 +441,11 @@ impl Stereo {
         let side = 0.5 * (x[0] - x[1]);
         let bass = lowpass(&mut self.side_low, side, p[2], rate);
         let side = (side - if p[2] > 0. { bass } else { 0. }) * p[0].clamp(0., 4.);
-        balance([mid + side, mid - side], p[3])
+        let pan = p[3].clamp(-1., 1.);
+        [
+            (mid + side) * (1. - pan).sqrt(),
+            (mid - side) * (1. + pan).sqrt(),
+        ]
     }
 }
 
@@ -440,36 +464,135 @@ fn shaper(x: f32, mode: u32) -> f32 {
         _ => x.tanh(),
     }
 }
-state!(
-    struct Drive {
-        previous: [f32; 2],
-        tone: [f32; 2],
-        dc: [f32; 2],
+struct Drive {
+    up: [Fir; 2],
+    down: [Fir; 2],
+    dry: DelayLine,
+    tone: [f32; 2],
+    dc_in: [f32; 2],
+    dc_out: [f32; 2],
+    stages: usize,
+    taps: [f32; FIR_TAPS],
+}
+impl Default for Drive {
+    fn default() -> Self {
+        Self {
+            up: Default::default(),
+            down: Default::default(),
+            dry: DelayLine::default(),
+            tone: [0.; 2],
+            dc_in: [0.; 2],
+            dc_out: [0.; 2],
+            stages: 0,
+            taps: drive_taps(),
+        }
+    }
+}
+payload!(Drive, up, down, dry, tone, dc_in, dc_out);
+effect!(
+    Drive,
+    0x44525633,
+    s,
+    _rate,
+    {
+        s.up = Default::default();
+        s.down = Default::default();
+        s.dry.reset(s.latency_frames() as usize + 3);
+        s.tone = [0.; 2];
+        s.dc_in = [0.; 2];
+        s.dc_out = [0.; 2];
+    },
+    fn latency_frames(&self) -> u32 {
+        [0, 16, 24][self.stages]
     }
 );
-effect!(Drive, 0x44525632, s, _rate, {
-    *s = Self::default();
-});
+fn drive_taps() -> [f32; FIR_TAPS] {
+    fn bessel(x: f64) -> f64 {
+        let (mut sum, mut term) = (1., 1.);
+        for k in 1..40 {
+            term *= (x / (2. * f64::from(k))).powi(2);
+            sum += term;
+        }
+        sum
+    }
+    let half = (FIR_TAPS / 2) as f64;
+    let taps: [f64; FIR_TAPS] = std::array::from_fn(|i| {
+        let m = i as f64 - half;
+        let sinc = if m == 0. {
+            0.5
+        } else {
+            (PI * 0.5 * m).sin() / (PI * m)
+        };
+        sinc * bessel(8. * (1. - (m / half).powi(2)).sqrt()) / bessel(8.)
+    });
+    let dc = taps.iter().sum::<f64>();
+    taps.map(|t| (t / dc) as f32)
+}
 impl Drive {
+    fn oversample(
+        &mut self,
+        x: [f32; 2],
+        stage: usize,
+        shape: impl Fn(f32) -> f32 + Copy,
+    ) -> [f32; 2] {
+        if stage == self.stages {
+            return x.map(shape);
+        }
+        self.up[stage].push(x.map(|v| 2. * v));
+        let even = self.up[stage].read(&self.taps);
+        self.up[stage].push([0.; 2]);
+        let odd = self.up[stage].read(&self.taps);
+        let even = self.oversample(even, stage + 1, shape);
+        let odd = self.oversample(odd, stage + 1, shape);
+        self.down[stage].push(even);
+        let wet = self.down[stage].read(&self.taps);
+        self.down[stage].push(odd);
+        wet
+    }
+
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let mode = p[1].round() as u32;
-        let bias = p[3].clamp(-1., 1.);
-        let zero = shaper(bias, mode);
         let drive = p[0].clamp(0., 64.);
-        let wet = std::array::from_fn(|ch| {
-            for sub in 1..=4 {
-                let v = self.previous[ch] + (x[ch] - self.previous[ch]) * sub as f32 * 0.25;
-                lowpass(
-                    &mut self.tone[ch],
-                    shaper(drive * v + bias, mode) - zero,
-                    p[2],
-                    rate * 4.,
-                );
+        let bias = p[3].clamp(-1., 1.) * drive;
+        let norm = if mode == 0 {
+            drive.tanh().max(1e-8)
+        } else {
+            1.
+        };
+        let offset = shaper(bias, mode);
+        let shape = |v| {
+            if mode == 0 && drive == 1. && bias == 0. {
+                v
+            } else {
+                (shaper(v * drive + bias, mode) - offset) / norm
             }
-            self.previous[ch] = x[ch];
-            self.tone[ch] - lowpass(&mut self.dc[ch], self.tone[ch], 9., rate)
-        });
-        wet_mix(x, wet, p[4]).map(|v| v * db_gain(p[5].clamp(-96., 36.)))
+        };
+        let latency = self.latency_frames();
+        let dry = if latency == 0 {
+            x
+        } else {
+            self.dry.read(latency as f32)
+        };
+        self.dry.push(x);
+        let mut wet = self.oversample(x, 0, shape);
+        if mode == 0 && drive == 1. && bias == 0. {
+            wet = dry;
+        }
+        for (ch, sample) in wet.iter_mut().enumerate() {
+            if bias != 0. {
+                let pole = (-TAU * 10. / rate).exp();
+                let blocked = *sample - self.dc_in[ch] + pole * self.dc_out[ch];
+                self.dc_in[ch] = *sample;
+                self.dc_out[ch] = blocked;
+                *sample = blocked;
+            }
+            if p[2] < 19500. {
+                *sample = lowpass(&mut self.tone[ch], *sample, p[2], rate);
+            } else {
+                self.tone[ch] = *sample;
+            }
+        }
+        wet_mix(dry, wet, p[4]).map(|v| v * db_gain(p[5].clamp(-96., 36.)))
     }
 }
 
@@ -667,11 +790,12 @@ state!(
         cut: f32,
     }
 );
-effect!(DynamicEq, 0x44595132, s, _rate, {
-    *s = Self::default();
-});
-impl DynamicEq {
-    fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+impl Dsp for DynamicEq {
+    const MAGIC: u32 = 0x44595133;
+    const SIDECHAIN_CHANNELS: usize = 2;
+    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], key: [f32; 2]) -> [f32; 2] {
+        let x = x.map(safe);
+        let key = key.map(safe);
         let q = p[1].clamp(0.1, 30.);
         let mode = (p[7].round() as u32).min(3);
         let keyed = std::array::from_fn(|ch| {
@@ -680,14 +804,14 @@ impl DynamicEq {
                 2 => 1,
                 _ => 2,
             };
-            self.detector[ch].filter(x[ch], p[0], q, detect_mode, rate)
+            self.detector[ch].filter(key[ch], p[0], q, detect_mode, rate)
                 / if detect_mode == 2 { q } else { 1. }
         });
         let over = (level(peak(keyed)) - p[2]).max(0.);
         let cut = (over * (1. - p[3].clamp(1., 40.).recip())).min(p[4].abs().min(60.));
         self.cut = follow(self.cut, cut, p[5], p[6], rate);
         let coeff = eq_coeff(p[0], q, -self.cut, if mode == 3 { 0 } else { mode }, rate);
-        std::array::from_fn(|ch| self.eq[ch].tick(x[ch], coeff))
+        std::array::from_fn(|ch| safe(self.eq[ch].tick(x[ch], coeff)))
     }
 }
 
@@ -719,13 +843,17 @@ impl Transient {
 state!(
     struct MorphFilter {
         filters: [FilterState; 2],
+        z_plane: ZPlane,
     }
 );
-effect!(MorphFilter, 0x4d4f5232, s, _rate, {
+effect!(MorphFilter, 0x4d4f5233, s, _rate, {
     *s = Self::default();
 });
 impl MorphFilter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
+        if p[5].round() < 6. {
+            return self.z_plane.tick(p, rate, x);
+        }
         let morph = p[2].clamp(0., 1.5) * 2.;
         let i = (morph as usize).min(2);
         let mix = morph - i as f32;
@@ -880,18 +1008,94 @@ struct Stutter {
     speed: f32,
     blend: f32,
     last: [f32; 2],
+    live_delay: f64,
+    ghost_position: f64,
+    ghost_speed: f64,
+    ghost_gain: f32,
+    ghost_remaining: u32,
+    ghost_total: u32,
 }
-payload!(Stutter, line, holding, anchor, phase, speed, blend, last);
-effect!(Stutter, 0x53545532, s, rate, {
-    s.line.reset(frames(4100., rate) + 4);
+payload!(
+    Stutter,
+    line,
+    holding,
+    anchor,
+    phase,
+    speed,
+    blend,
+    last,
+    live_delay,
+    ghost_position,
+    ghost_speed,
+    ghost_gain,
+    ghost_remaining,
+    ghost_total
+);
+effect!(Stutter, 0x53545533, s, rate, {
+    s.line.reset(frames(16100., rate) + 16);
     s.holding = 0;
     s.anchor = 0.;
     s.phase = 0.;
     s.speed = 1.;
     s.blend = 0.;
     s.last = [0.; 2];
+    s.live_delay = 0.;
+    s.ghost_remaining = 0;
+    s.ghost_total = 0;
 });
 impl Stutter {
+    fn ghost(&mut self, position: f64, speed: f64, gain: f32, fade: u32) {
+        self.ghost_position = position;
+        self.ghost_speed = speed;
+        self.ghost_gain = gain;
+        self.ghost_remaining = fade;
+        self.ghost_total = fade;
+    }
+
+    fn live(&mut self, x: [f32; 2], speed: f64, length: f64, fade: u32) -> [f32; 2] {
+        let write = self.line.position();
+        self.line.push(x);
+        let max = (self.line.capacity() - 16) as f64;
+        let gain = (speed.abs() / 0.02).min(1.) as f32;
+        let wet = if speed == 1. {
+            if self.live_delay > 0. {
+                self.ghost(write - self.live_delay, 1., 1., fade);
+                self.live_delay = 0.;
+            }
+            x
+        } else {
+            self.live_delay += 1. - speed;
+            if speed > 1. && self.live_delay < 0. {
+                let wrap = (length * (speed - 1.)).clamp(16., max);
+                self.live_delay = (self.live_delay + wrap).clamp(0., max);
+                self.ghost(write, 1., 1., fade);
+            } else if speed < 0. {
+                let wrap = (length * (1. - speed)).clamp(16., max);
+                if self.live_delay >= wrap {
+                    self.ghost(write - self.live_delay, speed, gain, fade);
+                    self.live_delay = self.live_delay.rem_euclid(wrap);
+                }
+            } else {
+                self.live_delay = self.live_delay.min(max);
+            }
+            self.line
+                .cubic_at(write - self.live_delay)
+                .map(|v| v * gain)
+        };
+        if self.ghost_remaining == 0 {
+            wet
+        } else {
+            let ghost = self
+                .line
+                .cubic_at(self.ghost_position)
+                .map(|v| v * self.ghost_gain);
+            self.ghost_position += self.ghost_speed;
+            let t = 1. - f64::from(self.ghost_remaining) / f64::from(self.ghost_total);
+            self.ghost_remaining -= 1;
+            wet_mix(ghost, wet, (0.5 - 0.5 * (PI * t).cos()) as f32)
+        }
+    }
+
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let length = f64::from(p[1].clamp(0.005, 4.) * rate).max(4.);
         let active = p[0] >= 0.5;
@@ -904,17 +1108,18 @@ impl Stutter {
             self.holding = 1;
         }
         self.blend = follow(self.blend, if active { 1. } else { 0. }, 2., 3., rate);
+        let fade = (0.004 * f64::from(rate)).min(length * 0.45) as u32;
         let wet = if active {
             let stop = p[4].clamp(0., 1.);
             let target = speed * (1. - stop);
             self.speed = follow(self.speed, target, 65., 85., rate);
             self.phase = self.phase.rem_euclid(length);
             let at = self.anchor - length + self.phase;
-            let mut wet = self.line.at(at);
+            let mut wet = self.line.cubic_at(at);
             let fade = (f64::from(rate) * 0.003).min(length * 0.25);
             if self.speed > 0. && self.phase > length - fade {
                 let frac = (self.phase - length + fade) / fade;
-                let past = self.line.at(at - length);
+                let past = self.line.cubic_at(at - length);
                 wet = wet_mix(
                     wet,
                     past,
@@ -930,9 +1135,18 @@ impl Stutter {
             self.last = wet.map(|v| v * (self.speed.abs() * 30.).min(1.));
             self.last
         } else {
-            self.holding = 0;
-            self.line.push(x);
-            self.last
+            if self.holding != 0 {
+                self.ghost(
+                    self.anchor - length + self.phase,
+                    f64::from(self.speed),
+                    1.,
+                    fade,
+                );
+                self.holding = 0;
+                self.live_delay = 0.;
+            }
+            let target = speed * (1. - p[4].clamp(0., 1.));
+            return wet_mix(x, self.live(x, f64::from(target), length, fade), p[6]);
         };
         wet_mix(x, wet, p[6] * self.blend)
     }
@@ -997,13 +1211,25 @@ pub(crate) fn create(
         "fx.sympathetic" => boxed!(Sympathetic),
         "fx.granular" => boxed!(Granular),
         "fx.stereo" => boxed!(Stereo),
-        "fx.drive" => boxed!(Drive),
+        "fx.drive" => {
+            let stages = match params[6].round() as u32 {
+                0 | 1 => 0,
+                2 | 3 => 1,
+                _ => 2,
+            };
+            let mut unit = Drive {
+                stages,
+                ..Drive::default()
+            };
+            unit.reset(rate);
+            Box::new(Engine::build(id, rate, unit, params))
+        }
         "fx.tape" => boxed!(Tape),
         "fx.spring" => boxed!(Spring),
         "fx.rotary" => boxed!(Rotary),
         "fx.envelope_filter" => boxed!(EnvelopeFilter),
         "fx.bitcrusher" => boxed!(Bitcrusher),
-        "fx.dynamic_eq" => boxed!(DynamicEq),
+        "fx.dynamic_eq" => Box::new(Processor::<DynamicEq>::build(id, rate, &params)),
         "fx.transient" => boxed!(Transient),
         "fx.morph_filter" => boxed!(MorphFilter),
         "fx.freq_shift" => boxed!(FrequencyShift),

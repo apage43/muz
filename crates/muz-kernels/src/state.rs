@@ -27,6 +27,13 @@ scalar!(u32, write_u32, read_u32);
 scalar!(u64, write_u64, read_u64);
 impl<T: State, const N: usize> State for [T; N] {
     const SIZE: usize = T::SIZE * N;
+    fn bytes(&self) -> usize {
+        if T::SIZE == 0 {
+            self.iter().map(State::bytes).sum()
+        } else {
+            Self::SIZE
+        }
+    }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         for elem in self {
             elem.encode(w)?;

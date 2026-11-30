@@ -305,6 +305,7 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(7, "upward_ratio", "upward_ratio", lin(1.0, 20.0), 4.0),
             param(8, "knee_db", "knee_db", lin(0.0, 24.0), 0.0),
             param(9, "mix", "mix", lin(0.0, 1.0), 1.0),
+            param(10, "max_up_db", "max_up_db", lin(0.0, 36.0), 18.0),
         ]),
         mk("fx.amp_crunch", DeviceCategory::InsertFx, 0, vec![
             param(0, "drive", "drive", lin(0.0, 32.0), 3.0),
@@ -334,8 +335,10 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(0, "feedback", "feedback", lin(0.0, 1.0), 0.82),
             param(1, "damping", "damping", lin(0.0, 1.0), 0.35),
             param(2, "mix", "mix", lin(0.0, 1.0), 0.18),
-            param(3, "size", "size", lin(0.2, 2.0), 1.0),
-            param(4, "pre_delay_ms", "pre_delay_ms", lin(0.0, 250.0), 0.0),
+            param(3, "size", "size", lin(0.25, 2.5), 1.0),
+            param(4, "pre_delay_ms", "pre_delay_ms", lin(0.0, 500.0), 0.0),
+            param(5, "early", "early", lin(0.0, 1.0), 0.0),
+            param(6, "early_ms", "early_ms", lin(1.0, 100.0), 40.0),
         ]),
         mk("fx.delay", DeviceCategory::InsertFx, 0, vec![
             param(0, "time_s", "time_s", lin(0.0, 2.0), 0.25),
@@ -358,6 +361,7 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
         mk("sampler.zones", DeviceCategory::Instrument, 0, vec![
             param(0, "gain_db", "gain_db", DB, 0.0),
             param(1, "pan", "pan", lin(-1.0, 1.0), 0.0),
+            param(2, "release_s", "release_s", lin(0.0, 20.0), 0.035),
         ]),
         mk("synth.kit", DeviceCategory::Instrument, 0, vec![
             param(0, "gain_db", "gain_db", DB, 0.0),
@@ -370,20 +374,20 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(3, "gain_db", "gain_db", DB, 0.0),
         ]),
         mk("fx.chorus", DeviceCategory::InsertFx, 0, vec![
-            param(0, "rate_hz", "rate_hz", lin(0.01, 20.0), 0.8),
-            param(1, "depth_ms", "depth_ms", lin(0.0, 30.0), 4.0),
-            param(2, "delay_ms", "delay_ms", lin(0.5, 50.0), 12.0),
-            param(3, "feedback", "feedback", lin(-0.95, 0.95), 0.1),
-            param(4, "voices", "voices", ParamScale::Stepped { steps: 8 }, 2.0),
-            param(5, "spread", "spread", lin(0.0, 1.0), 0.8),
-            param(6, "mix", "mix", lin(0.0, 1.0), 0.5),
+            param(0, "rate_hz", "rate_hz", lin(0.01, 20.0), 0.4),
+            param(1, "depth_ms", "depth_ms", lin(0.0, 40.0), 5.0),
+            param(2, "delay_ms", "delay_ms", lin(0.0, 60.0), 18.0),
+            param(3, "feedback", "feedback", lin(-0.95, 0.95), 0.0),
+            param(4, "voices", "voices", ParamScale::Stepped { steps: 8 }, 1.0),
+            param(5, "spread", "spread", lin(0.0, 1.0), 0.5),
+            param(6, "mix", "mix", lin(0.0, 1.0), 0.3),
         ]),
         mk("fx.allpass", DeviceCategory::InsertFx, 0, vec![
             param(0, "frequency_hz", "frequency_hz", HZ, 800.0),
-            param(1, "stages", "stages", ParamScale::Stepped { steps: 12 }, 4.0),
+            param(1, "stages", "stages", lin(1.0, 32.0), 4.0),
             param(2, "feedback", "feedback", lin(-0.98, 0.98), 0.5),
             param(3, "mix", "mix", lin(0.0, 1.0), 0.5),
-            param(4, "pinch", "pinch", lin(0.0, 1.0), 0.0),
+            param(4, "pinch", "pinch", lin(-4.0, 4.0), 0.0),
         ]),
         mk("fx.pitch_shift", DeviceCategory::InsertFx, 0, vec![
             param(0, "semitones", "semitones", lin(-24.0, 24.0), 0.0),
@@ -418,6 +422,7 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(3, "asymmetry", "asymmetry", lin(-1.0, 1.0), 0.0),
             param(4, "mix", "mix", lin(0.0, 1.0), 1.0),
             param(5, "output_db", "output_db", DB, 0.0),
+            ParamSpec { automatable: false, ..param(6, "oversample", "oversample", lin(1.0, 4.0), 2.0) },
         ]),
         mk("fx.tape", DeviceCategory::InsertFx, 0, vec![
             param(0, "drive", "drive", lin(0.0, 1.0), 0.35),
@@ -457,7 +462,7 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(1, "downsample", "downsample", lin(1.0, 64.0), 1.0),
             param(2, "mix", "mix", lin(0.0, 1.0), 1.0),
         ]),
-        mk("fx.dynamic_eq", DeviceCategory::InsertFx, 0, vec![
+        mk("fx.dynamic_eq", DeviceCategory::InsertFx, 2, vec![
             param(0, "frequency_hz", "frequency_hz", HZ, 1000.0),
             param(1, "q", "q", lin(0.1, 24.0), 1.5),
             param(2, "threshold_db", "threshold_db", DB, -18.0),
@@ -478,8 +483,10 @@ pub fn builtin_device_specs() -> Vec<DeviceSpec> {
             param(0, "cutoff_hz", "cutoff_hz", HZ, 1200.0),
             param(1, "q", "q", lin(0.2, 20.0), 1.2),
             param(2, "morph", "morph", lin(0.0, 1.0), 0.0),
-            param(3, "drive", "drive", lin(0.0, 1.0), 0.0),
+            param(3, "drive", "drive", lin(0.0, 32.0), 0.0),
             param(4, "mix", "mix", lin(0.0, 1.0), 1.0),
+            param(5, "preset", "preset", ParamScale::Stepped { steps: 7 }, 6.0),
+            param(6, "stereo_offset", "stereo_offset", lin(-0.5, 0.5), 0.0),
         ]),
         mk("fx.freq_shift", DeviceCategory::InsertFx, 0, vec![
             param(0, "shift_hz", "shift_hz", lin(-2000.0, 2000.0), 0.0),

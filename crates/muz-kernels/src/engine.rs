@@ -5,11 +5,13 @@ use muz_types::*;
 pub(crate) trait Unit: State + Send {
     const MAGIC: u32;
     fn reset(&mut self, rate: u32);
+    fn latency_frames(&self) -> u32 {
+        0
+    }
     fn advance_silence(&mut self, _audio: &AudioBlock<'_>) -> bool {
         false
     }
     fn restored(&mut self) {}
-    fn parameters_changed(&mut self) {}
     fn event(&mut self, _event: GestureKind, _rate: u32) {}
     fn tick(&mut self, params: &[f32], rate: f32, input: [f32; 2]) -> [f32; 2];
     fn horizon(&self, rate: u32) -> RenderHorizon {
@@ -98,6 +100,9 @@ impl<U: Unit> AudioKernel for Engine<U> {
     fn node_id(&self) -> NodeId {
         self.id
     }
+    fn latency_frames(&self) -> u32 {
+        self.unit.latency_frames()
+    }
     fn horizon(&self) -> RenderHorizon {
         self.unit.horizon(self.rate)
     }
@@ -140,7 +145,6 @@ impl<U: Unit> AudioKernel for Engine<U> {
                 }
             }
             if refresh {
-                self.unit.parameters_changed();
                 refresh = false;
                 for (v, r) in self.values.iter_mut().zip(&mut self.ramps) {
                     *v = r.value;

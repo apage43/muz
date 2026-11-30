@@ -12,8 +12,8 @@ pub struct RackKernel {
     id: NodeId,
     rate: u32,
     branches: Vec<RackBranch>,
-    mix: Ramp,
-    initial: f32,
+    params: [Ramp; 2],
+    initial: [f32; 2],
     align: Vec<Vec<[f32; 2]>>,
     cursors: Vec<u32>,
     latency: u32,
@@ -30,12 +30,15 @@ impl RackKernel {
             id,
             rate,
             branches,
-            mix: Ramp {
-                value: 1.,
-                target: 1.,
-                remaining: 0,
-            },
-            initial: 1.,
+            params: [
+                Ramp {
+                    value: 1.,
+                    target: 1.,
+                    remaining: 0,
+                },
+                Ramp::default(),
+            ],
+            initial: [1., 0.],
             latency,
             align,
             cursors,
@@ -106,9 +109,11 @@ impl RackKernel {
         rack
     }
 
-    pub(crate) fn configure(&mut self, mix: f32) {
-        self.initial = mix;
-        self.mix.set(mix, 0);
+    pub(crate) fn configure(&mut self, values: [f32; 2]) {
+        self.initial = values;
+        for (ramp, value) in self.params.iter_mut().zip(values) {
+            ramp.set(value, 0);
+        }
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -212,7 +217,7 @@ pub(crate) fn aligned(buffer: &mut [[f32; 2]], cursor: &mut u32, input: [f32; 2]
 }
 impl SnapshotBlob for RackKernel {
     fn snapshot_byte_len(&self) -> usize {
-        10 + self.mix.bytes()
+        10 + self.params.bytes()
             + self.cursors.bytes()
             + self.align.bytes()
             + self.mods.bytes()
@@ -237,8 +242,8 @@ impl SnapshotBlob for RackKernel {
             });
         }
         let mut w = SnapshotWriter::new(dst);
-        w.write_header(0x52434b32, 2, rate)?;
-        self.mix.encode(&mut w)?;
+        w.write_header(0x52434b32, 3, rate)?;
+        self.params.encode(&mut w)?;
         self.cursors.encode(&mut w)?;
         self.align.encode(&mut w)?;
         self.mods.encode(&mut w)?;
@@ -250,7 +255,7 @@ impl SnapshotBlob for RackKernel {
     }
     fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
         let mut r = SnapshotReader::new(src);
-        r.read_header(0x52434b32, 2, rate)?;
+        r.read_header(0x52434b32, 3, rate)?;
         if rate != self.rate {
             return Err(SnapshotError::SampleRateMismatch {
                 expected: self.rate,
@@ -263,7 +268,7 @@ impl SnapshotBlob for RackKernel {
                 required_bytes: required,
             });
         }
-        self.mix.decode(&mut r)?;
+        self.params.decode(&mut r)?;
         self.cursors.decode(&mut r)?;
         self.align.decode(&mut r)?;
         self.mods.decode(&mut r)?;
@@ -287,7 +292,7 @@ impl AudioKernel for RackKernel {
         }
     }
     fn reset(&mut self, rate: u32) {
-        self.mix.set(self.initial, 0);
+        self.configure(self.initial);
         for m in &mut self.mods {
             m.envelope = 0.;
         }
@@ -305,7 +310,11 @@ impl AudioKernel for RackKernel {
         }
     }
     fn process(&mut self, t: TransportSlice, events: &[GestureEvent], a: &mut AudioBlock<'_>) {
-        if self.branches.is_empty() && events.is_empty() && self.mix.remaining == 0 {
+        if self.branches.is_empty()
+            && events.is_empty()
+            && self.params.iter().all(|ramp| ramp.remaining == 0)
+            && self.params[1].value == 0.
+        {
             for (ch, out) in a.outputs.iter_mut().enumerate() {
                 if let Some(input) = a.inputs.get(ch % 2).or(a.inputs.first()) {
                     out[..a.frames].copy_from_slice(&input[..a.frames]);
@@ -418,17 +427,17 @@ impl AudioKernel for RackKernel {
             }
             for i in 0..n {
                 while let Some(e) = ev.next_if(|e| e.sample_offset as usize <= start + i) {
-                    match e.kind {
-                        GestureKind::ParamSet {
-                            param: ParamIdx(0),
-                            value,
-                        } => self.mix.set(value, 0),
+                    let (param, value, frames) = match e.kind {
+                        GestureKind::ParamSet { param, value } => (param, value, 0),
                         GestureKind::ParamLinearRamp {
-                            param: ParamIdx(0),
+                            param,
                             target,
                             duration_frames,
-                        } => self.mix.set(target, duration_frames),
-                        _ => {}
+                        } => (param, target, duration_frames),
+                        _ => continue,
+                    };
+                    if let Some(ramp) = self.params.get_mut(param.0 as usize) {
+                        ramp.set(value, frames);
                     }
                 }
                 let last = self.branches.len();
@@ -437,15 +446,19 @@ impl AudioKernel for RackKernel {
                     &mut self.cursors[last],
                     [dry[0][i], dry[1][i]],
                 );
+                let gain = db_gain(self.params[1].value);
                 for (ch, out) in a.outputs.iter_mut().enumerate() {
                     let c = ch % 2;
-                    out[start + i] = if last == 0 {
-                        x[c]
-                    } else {
-                        x[c] + self.mix.value.clamp(0., 1.) * (sum[c][i] - x[c])
-                    };
+                    out[start + i] = gain
+                        * if last == 0 {
+                            x[c]
+                        } else {
+                            x[c] + self.params[0].value.clamp(0., 1.) * (sum[c][i] - x[c])
+                        };
                 }
-                self.mix.advance();
+                for ramp in &mut self.params {
+                    ramp.advance();
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 use crate::{
     engine::{Engine, Unit},
     fx::FilterState,
+    mono::{HeldNotes, is_mono},
     patch_jit::Native,
     processor::Ramp,
     state::State,
@@ -57,18 +58,17 @@ fn node(op: &PatchOp, r: &[f32], s: &mut [f32], base: usize, gate: f32, rate: f3
         } => {
             let phase = &mut s[state_slot as usize];
             let x = *phase;
-            *phase = (x + (v(freq) / rate).clamp(0., 0.5)).fract();
+            let step = (finite(v(freq)) / rate).clamp(0., 0.5);
+            *phase = (x + step).fract();
             match op {
                 OscSine { .. } => (x * TAU).sin(),
                 OscTriangle { .. } => 1. - 4. * (x - 0.5).abs(),
                 &OscSquare { duty, .. } => {
-                    if x < v(duty) {
-                        1.
-                    } else {
-                        -1.
-                    }
+                    let width = finite(v(duty)).clamp(0.02, 0.98);
+                    (if x < width { 1. } else { -1. }) + blep(x, step)
+                        - blep((x - width).rem_euclid(1.), step)
                 }
-                _ => 2. * x - 1.,
+                _ => 2. * x - 1. - blep(x, step),
             }
         }
         &NoiseWhite { state_slot } => {
@@ -368,6 +368,7 @@ state!(
         start: u64,
         choke: u32,
         choke_total: u32,
+        sustained: bool,
     }
 );
 state!(
@@ -407,7 +408,6 @@ struct Plan {
     slots: Vec<usize>,
     writes: Vec<DelayWritePlan>,
     keys: Vec<(usize, f32)>,
-    note_expr: [bool; 256],
     stride: usize,
     nodes: usize,
 }
@@ -416,7 +416,6 @@ impl Plan {
         use PatchOp::*;
         let mut lengths = vec![0; p.delay_line_slots as usize];
         let mut taps = vec![None; lengths.len()];
-        let mut note_expr = [false; 256];
         let mut legacy_delay = false;
         let mut slots = vec![0; p.ops.len()];
         let mut writes = Vec::new();
@@ -441,7 +440,6 @@ impl Plan {
                     tap: None,
                 }),
                 WaveguideString { .. } => legacy_delay = true,
-                NoteExpr { slot } => note_expr[slot as usize] = true,
                 KeysHeld { gap_s } => keys.push((i, gap_s)),
                 _ => {}
             }
@@ -500,7 +498,6 @@ impl Plan {
             slots,
             writes,
             keys,
-            note_expr,
             stride,
             nodes,
         }
@@ -885,7 +882,8 @@ impl StepContext<'_> {
                 .copied()
                 .filter(|v| v.is_finite())
                 .unwrap_or(match slot {
-                    0 | 5 => 0.5,
+                    0 => vel,
+                    5 => 0.5,
                     2 | 4 => 1.,
                     _ => 0.,
                 }),
@@ -1244,7 +1242,7 @@ fn warp_phase(p: f32, step: f32, mode: u8, warp: f32) -> (f32, f32) {
     (phase.rem_euclid(1.), (step * stretch).min(0.45))
 }
 
-const FIR_TAPS: usize = 33;
+pub(crate) const FIR_TAPS: usize = 33;
 fn halfband() -> [f32; FIR_TAPS] {
     let center = (FIR_TAPS / 2) as i32;
     let mut h = std::array::from_fn(|i| {
@@ -1268,7 +1266,7 @@ fn halfband() -> [f32; FIR_TAPS] {
 }
 
 #[derive(Clone, Copy)]
-struct Fir {
+pub(crate) struct Fir {
     ring: [[f32; 2]; FIR_TAPS],
     cursor: u32,
 }
@@ -1292,11 +1290,11 @@ impl State for Fir {
     }
 }
 impl Fir {
-    fn push(&mut self, x: [f32; 2]) {
+    pub(crate) fn push(&mut self, x: [f32; 2]) {
         self.ring[self.cursor as usize % FIR_TAPS] = x;
         self.cursor = (self.cursor + 1) % FIR_TAPS as u32;
     }
-    fn read(&self, h: &[f32; FIR_TAPS]) -> [f32; 2] {
+    pub(crate) fn read(&self, h: &[f32; FIR_TAPS]) -> [f32; 2] {
         let mut y = [0.; 2];
         for (i, &gain) in h.iter().enumerate().filter(|(_, x)| **x != 0.) {
             let sample = self.ring[(self.cursor as usize + FIR_TAPS - 1 - i) % FIR_TAPS];
@@ -1313,9 +1311,11 @@ pub struct Patch<B> {
     plan: Plan,
     assets: Assets,
     regs: Vec<f32>,
-    notes: [Note; 16],
+    notes: Vec<Note>,
+    mode: VoiceMode,
+    held: HeldNotes,
+    sustain: bool,
     active_mask: u16,
-    dirty_params: u16,
     ticks_per_frame: f64,
     effective_rate: f32,
     keys: [Key; 64],
@@ -1325,7 +1325,6 @@ pub struct Patch<B> {
     nodes: Vec<NodeState>,
     expression: Vec<f32>,
     expression_stride: usize,
-    params: Vec<f32>,
     release: f32,
     one_shot: f32,
     factor: u32,
@@ -1340,6 +1339,8 @@ impl<B> State for Patch<B> {
     const SIZE: usize = 0;
     fn bytes(&self) -> usize {
         self.notes.bytes()
+            + self.held.bytes()
+            + self.sustain.bytes()
             + self.keys.bytes()
             + self.key_cursor.bytes()
             + self.clock.bytes()
@@ -1352,6 +1353,8 @@ impl<B> State for Patch<B> {
     }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         self.notes.encode(w)?;
+        self.held.encode(w)?;
+        self.sustain.encode(w)?;
         self.keys.encode(w)?;
         self.key_cursor.encode(w)?;
         self.clock.encode(w)?;
@@ -1364,6 +1367,8 @@ impl<B> State for Patch<B> {
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         self.notes.decode(r)?;
+        self.held.decode(r)?;
+        self.sustain.decode(r)?;
         self.keys.decode(r)?;
         self.key_cursor.decode(r)?;
         self.clock.decode(r)?;
@@ -1382,14 +1387,23 @@ pub type PatchJitKernel = PatchKernel<Native>;
 impl VoicePatchKernel {
     pub fn new(id: NodeId, rate: u32, p: PatchProgram) -> Result<Self, PatchError> {
         validate(&p)?;
-        Ok(build(id, rate, p, Interpreter))
+        Ok(build(id, rate, p, Interpreter, VoiceMode::Poly))
     }
 }
 impl PatchJitKernel {
     pub fn new(id: NodeId, rate: u32, p: PatchProgram) -> Result<Self, PatchError> {
+        Self::with_voice_mode(id, rate, p, VoiceMode::Poly)
+    }
+
+    pub(crate) fn with_voice_mode(
+        id: NodeId,
+        rate: u32,
+        p: PatchProgram,
+        mode: VoiceMode,
+    ) -> Result<Self, PatchError> {
         validate(&p)?;
         let native = Native::compile(&p);
-        Ok(build(id, rate, p, native))
+        Ok(build(id, rate, p, native, mode))
     }
 }
 #[allow(private_bounds)]
@@ -1458,7 +1472,13 @@ impl<B: Backend> SnapshotBlob for PatchKernel<B> {
     }
 }
 
-fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> PatchKernel<B> {
+fn build<B: Backend>(
+    id: NodeId,
+    rate: u32,
+    p: PatchProgram,
+    backend: B,
+    mode: VoiceMode,
+) -> PatchKernel<B> {
     let factor = match p.oversample {
         2 => 2,
         4 => 4,
@@ -1496,8 +1516,7 @@ fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> Patc
             _ => None,
         })
         .max()
-        .unwrap_or(0)
-        .max(count);
+        .unwrap_or(0);
     let release = p
         .ops
         .iter()
@@ -1523,7 +1542,7 @@ fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> Patc
             _ => None,
         })
         .fold(0., f32::max);
-    let voices = if p.is_fx { 1 } else { 16 };
+    let voices = if p.is_fx || is_mono(&mode) { 1 } else { 16 };
     let memory = vec![0.; voices * plan.stride];
     let nodes = vec![NodeState::default(); voices * plan.nodes];
     let regs = vec![0.; p.ops.len()];
@@ -1537,10 +1556,12 @@ fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> Patc
             backend,
             regs,
             active_mask: 0,
-            dirty_params: u16::MAX,
             ticks_per_frame: 0.,
             effective_rate: rate.max(1) as f32 * factor as f32,
-            notes: Default::default(),
+            notes: vec![Note::default(); voices],
+            mode,
+            held: HeldNotes::default(),
+            sustain: false,
             keys: [Key::default(); 64],
             key_cursor: 0,
             clock: 0,
@@ -1548,7 +1569,6 @@ fn build<B: Backend>(id: NodeId, rate: u32, p: PatchProgram, backend: B) -> Patc
             nodes,
             expression: vec![f32::NAN; expression_stride * voices],
             expression_stride,
-            params: vec![0.; count * voices],
             release,
             one_shot,
             factor,
@@ -1599,6 +1619,27 @@ impl<B: Backend> Patch<B> {
             self.key_cursor = ((at + 1) % self.keys.len()) as u32;
         }
     }
+    fn release_note(&mut self, i: usize, rate: u32) {
+        let n = &mut self.notes[i];
+        n.gate = 0.;
+        n.sustained = false;
+        let shot = self
+            .assets
+            .zones
+            .iter()
+            .any(|z| z.spec.one_shot && z.matches(n.pitch.value, n.velocity));
+        let remaining = (self.one_shot * rate as f32 - n.age as f32 / self.factor as f32).max(0.);
+        n.tail = if shot {
+            u32::MAX
+        } else {
+            (self.release * rate as f32).max(remaining).ceil() as u32
+        };
+        if n.tail == 0 {
+            self.active_mask &= !(1 << i);
+            n.active = 0;
+        }
+    }
+
     fn render(&mut self, params: &[f32], rate: f32, input: [f32; 2], sub: u32) -> [f32; 2] {
         let mut sum = [0.; 2];
         if !self.program.is_fx && self.active_mask == 0 {
@@ -1621,19 +1662,6 @@ impl<B: Backend> Patch<B> {
             let n = &mut self.notes[i];
             let begin = i * self.expression_stride;
             let expression = &self.expression[begin..begin + self.expression_stride];
-            let voice_params = &mut self.params[i * params.len()..(i + 1) * params.len()];
-            if self.dirty_params & (1 << i) != 0 {
-                self.dirty_params &= !(1 << i);
-                for (j, param) in voice_params.iter_mut().enumerate() {
-                    let x = expression[j];
-                    let is_note_expr = self.plan.note_expr.get(j).copied().unwrap_or(false);
-                    *param = if x.is_nan() || is_note_expr {
-                        params[j]
-                    } else {
-                        x
-                    };
-                }
-            }
             let freq = |pitch: f32| 440. * ((pitch - 69.) / 12.).exp2();
             let note = [
                 freq(n.pitch.value + self.bend),
@@ -1647,7 +1675,7 @@ impl<B: Backend> Patch<B> {
                 assets: &self.assets,
                 s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
                 nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
-                params: voice_params,
+                params,
                 c: Context {
                     note,
                     pitch: n.pitch.value + self.bend,
@@ -1680,7 +1708,7 @@ impl<B: Backend> Patch<B> {
 }
 
 impl<B: Backend> Unit for Patch<B> {
-    const MAGIC: u32 = 0x50415433;
+    const MAGIC: u32 = 0x50415434;
     fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
         let frames = audio.frames;
         // Oversampled voices still have a decimation filter tail.
@@ -1691,9 +1719,6 @@ impl<B: Backend> Unit for Patch<B> {
         self.frame += frames as u64;
         true
     }
-    fn parameters_changed(&mut self) {
-        self.dirty_params = u16::MAX;
-    }
     fn restored(&mut self) {
         self.active_mask = 0;
         for (i, n) in self.notes.iter().enumerate() {
@@ -1701,18 +1726,18 @@ impl<B: Backend> Unit for Patch<B> {
                 self.active_mask |= 1 << i;
             }
         }
-        self.dirty_params = u16::MAX;
     }
     fn reset(&mut self, rate: u32) {
         self.effective_rate = rate.max(1) as f32 * self.factor as f32;
         let rate = rate.saturating_mul(self.factor);
         if rate != self.plan.rate {
             self.plan = Plan::new(&self.program, rate);
-            let voices = if self.program.is_fx { 1 } else { 16 };
-            self.memory.resize(voices * self.plan.stride, 0.);
+            self.memory.resize(self.notes.len() * self.plan.stride, 0.);
         }
         self.active_mask = 0;
-        self.notes = Default::default();
+        self.notes.fill(Note::default());
+        self.held = HeldNotes::default();
+        self.sustain = false;
         self.keys.fill(Key::default());
         self.key_cursor = 0;
         self.clock = 0;
@@ -1725,6 +1750,19 @@ impl<B: Backend> Unit for Patch<B> {
     }
     fn event(&mut self, event: GestureKind, rate: u32) {
         use GestureKind::*;
+        let incoming = event;
+        let event = if !self.program.is_fx && is_mono(&self.mode) {
+            if let NoteOff { tone_id, .. } = event {
+                self.lift(tone_id.0);
+            }
+            let Some(event) = self.held.route(event, rate) else {
+                return;
+            };
+            event
+        } else {
+            event
+        };
+        let retrigger = self.mode == VoiceMode::Mono && !matches!(incoming, NoteGlide { .. });
         match event {
             NoteOn {
                 voice_slot,
@@ -1740,28 +1778,31 @@ impl<B: Backend> Unit for Patch<B> {
                 velocity,
                 ..
             } => {
-                let i = if self.program.is_fx {
-                    0
-                } else {
-                    voice_slot as usize % 16
-                };
+                let i = voice_slot as usize % self.notes.len();
                 let glide = matches!(event, NoteGlide { .. }) && self.notes[i].active != 0;
-                if self.notes[i].gate > 0. && self.notes[i].tone != tone_id.0 {
-                    self.lift(self.notes[i].tone);
+                let previous_tone = self.notes[i].tone;
+                if self.notes[i].gate > 0.
+                    && previous_tone != tone_id.0
+                    && !self.held.contains(previous_tone)
+                {
+                    self.lift(previous_tone);
                 }
-                if !glide {
+                if !glide || retrigger {
                     self.memory[i * self.plan.stride..(i + 1) * self.plan.stride].fill(0.);
                     self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes]
                         .fill(NodeState::default());
-                    let k = self.expression_stride;
-                    self.expression[i * k..(i + 1) * k].fill(f32::NAN);
                     self.notes[i].age = 0;
+                    if !glide {
+                        self.notes[i].pitch = Ramp::default();
+                    }
                 } else if self.notes[i].tone != tone_id.0 {
                     for &(op, _) in &self.plan.keys {
                         self.nodes[i * self.plan.nodes + self.plan.slots[op]].data[0] = 0.;
                     }
                 }
                 if !glide || self.notes[i].tone != tone_id.0 {
+                    let k = self.expression_stride;
+                    self.expression[i * k..(i + 1) * k].fill(f32::NAN);
                     self.press(tone_id.0, i, rate);
                 }
                 let n = &mut self.notes[i];
@@ -1769,11 +1810,18 @@ impl<B: Backend> Unit for Patch<B> {
                     NoteGlide { glide_frames, .. } if glide => glide_frames,
                     _ => 0,
                 };
+                if let Some(values) = self.held.expression() {
+                    let k = self.expression_stride;
+                    for (slot, value) in self.expression[i * k..(i + 1) * k].iter_mut().zip(values)
+                    {
+                        *slot = value;
+                    }
+                }
+                n.sustained = false;
                 n.choke_total = 0;
                 n.choke = 0;
                 n.pitch.set(pitch_midi as f32, frames);
                 self.active_mask |= 1 << i;
-                self.dirty_params |= 1 << i;
                 n.active = 1;
                 n.tone = tone_id.0;
                 n.velocity = velocity;
@@ -1786,29 +1834,34 @@ impl<B: Backend> Unit for Patch<B> {
                 ..
             } => {
                 self.lift(tone_id.0);
-                let i = if self.program.is_fx {
-                    0
-                } else {
-                    voice_slot as usize % 16
-                };
+                let i = voice_slot as usize % self.notes.len();
                 let n = &mut self.notes[i];
                 if n.tone == tone_id.0 && n.gate != 0. {
-                    n.gate = 0.;
-                    let shot = self
-                        .assets
-                        .zones
-                        .iter()
-                        .any(|z| z.spec.one_shot && z.matches(n.pitch.value, n.velocity));
-                    let remaining =
-                        (self.one_shot * rate as f32 - n.age as f32 / self.factor as f32).max(0.);
-                    n.tail = if shot {
-                        u32::MAX
+                    if self.sustain {
+                        n.sustained = true;
                     } else {
-                        ((self.release * rate as f32).max(remaining).ceil()) as u32
-                    };
-                    if n.tail == 0 {
-                        self.active_mask &= !(1 << i);
-                        n.active = 0;
+                        self.release_note(i, rate);
+                    }
+                }
+            }
+            ControlChange { cc: 64, value } => {
+                self.sustain = value >= 0.5;
+                if !self.sustain {
+                    for i in 0..self.notes.len() {
+                        if self.notes[i].sustained {
+                            self.release_note(i, rate);
+                        }
+                    }
+                }
+            }
+            ControlChange { cc: 120 | 123, .. } => {
+                for key in self.keys.iter_mut().filter(|key| key.status == 1) {
+                    key.status = 2;
+                    key.time = self.clock;
+                }
+                for i in 0..self.notes.len() {
+                    if self.notes[i].gate > 0. {
+                        self.release_note(i, rate);
                     }
                 }
             }
@@ -1818,13 +1871,8 @@ impl<B: Backend> Unit for Patch<B> {
                 value,
             } => {
                 let k = self.expression_stride;
-                let i = if self.program.is_fx {
-                    0
-                } else {
-                    voice_slot as usize % 16
-                };
+                let i = voice_slot as usize % self.notes.len();
                 if (param.0 as usize) < k && value.is_finite() {
-                    self.dirty_params |= 1 << i;
                     self.expression[i * k + param.0 as usize] = value;
                 }
             }

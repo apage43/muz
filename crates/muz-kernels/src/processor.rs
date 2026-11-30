@@ -30,6 +30,7 @@ impl Ramp {
 }
 pub(crate) trait Dsp: State + Copy + Default + Send {
     const MAGIC: u32;
+    const SIDECHAIN_CHANNELS: usize = 1;
     fn event(&mut self, _event: GestureKind) {}
     fn sample(
         &mut self,
@@ -149,7 +150,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
                 std::array::from_fn(|ch| channels.get(ch).or(channels.first()).map_or(0., |x| x[i]))
             };
             let main = read(audio.inputs);
-            let detector = if audio.sidechain.is_empty() {
+            let detector = if audio.sidechain.len() < D::SIDECHAIN_CHANNELS {
                 main
             } else {
                 read(audio.sidechain)

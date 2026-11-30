@@ -1,7 +1,8 @@
 //! Sample slices are decoded and warped at construction. Timeline zones use project frames.
 use crate::{
     engine::{Engine, Unit},
-    processor::db_gain,
+    mono::{HeldNotes, is_mono},
+    processor::{Ramp, db_gain},
     samples, warp,
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
@@ -35,7 +36,12 @@ state!(
         slot: u32,
         tone: u64,
         pos: f64,
+        pitch: Ramp,
+        step_pitch: f32,
         step: f64,
+        tuning: f32,
+        expression: f32,
+        sustained: bool,
         level: f32,
         gain: f32,
         age: u64,
@@ -44,11 +50,15 @@ state!(
 struct Zones {
     zones: Vec<Zone>,
     timeline: Vec<usize>,
-    voices: [Voice; 32],
+    voices: Vec<Voice>,
+    mode: VoiceMode,
+    held: HeldNotes,
+    sustain: bool,
+    bend: f32,
     frame: u64,
     next: u64,
 }
-payload!(Zones, voices, frame, next);
+payload!(Zones, voices, held, sustain, bend, frame, next);
 pub struct SampleZoneKernel(Engine<Zones>);
 impl SampleZoneKernel {
     pub const DEVICE_ID: &'static str = "sampler.zones";
@@ -63,6 +73,15 @@ impl SampleZoneKernel {
         id: NodeId,
         rate: u32,
         specs: impl IntoIterator<Item = (SampleZoneSpec, f32)>,
+    ) -> io::Result<Self> {
+        Self::with_voice_mode(id, rate, specs, VoiceMode::Poly)
+    }
+
+    pub(crate) fn with_voice_mode(
+        id: NodeId,
+        rate: u32,
+        specs: impl IntoIterator<Item = (SampleZoneSpec, f32)>,
+        mode: VoiceMode,
     ) -> io::Result<Self> {
         let mut zones = vec![];
         let mut timeline = vec![];
@@ -166,22 +185,39 @@ impl SampleZoneKernel {
             Zones {
                 zones,
                 timeline,
-                voices: Default::default(),
+                voices: vec![Voice::default(); if is_mono(&mode) { 1 } else { 32 }],
+                mode,
+                held: HeldNotes::default(),
+                sustain: false,
+                bend: 0.,
                 frame: 0,
                 next: 0,
             },
-            vec![0.],
+            vec![0., 0., 0.035],
         )))
     }
 }
 impl Unit for Zones {
-    const MAGIC: u32 = 0x5a4f4e45;
+    const MAGIC: u32 = 0x5a4f4e46;
     fn reset(&mut self, _: u32) {
         self.voices.fill(Default::default());
         self.next = 0;
+        self.held = HeldNotes::default();
+        self.bend = 0.;
+        self.sustain = false;
         self.frame = 0
     }
     fn event(&mut self, e: GestureKind, rate: u32) {
+        let incoming = e;
+        let mono = is_mono(&self.mode);
+        let e = if mono {
+            let Some(e) = self.held.route(e, rate) else {
+                return;
+            };
+            e
+        } else {
+            e
+        };
         match e {
             GestureKind::NoteOn {
                 voice_slot,
@@ -189,7 +225,36 @@ impl Unit for Zones {
                 pitch_midi,
                 velocity,
                 ..
+            }
+            | GestureKind::NoteGlide {
+                voice_slot,
+                tone_id,
+                target_pitch_midi: pitch_midi,
+                velocity,
+                ..
             } => {
+                let frames = match e {
+                    GestureKind::NoteGlide { glide_frames, .. } => glide_frames,
+                    _ => 0,
+                };
+                let lanes = self.held.expression().unwrap_or([f32::NAN; 4]);
+                let existing = self
+                    .voices
+                    .iter()
+                    .position(|v| v.stage == 1 && v.slot == u32::from(voice_slot));
+                let preserve = matches!(e, GestureKind::NoteGlide { .. })
+                    && (self.mode != VoiceMode::Mono
+                        || matches!(incoming, GestureKind::NoteGlide { .. }));
+                if let Some(i) = existing.filter(|_| preserve) {
+                    let v = &mut self.voices[i];
+                    v.pitch.set(pitch_midi as f32, frames);
+                    v.gain = velocity.clamp(0., 1.);
+                    v.tone = tone_id.0;
+                    v.sustained = false;
+                    v.tuning = if lanes[3].is_finite() { lanes[3] } else { 0. };
+                    v.expression = if lanes[2].is_finite() { lanes[2] } else { 1. };
+                    return;
+                }
                 let key = pitch_midi.round().clamp(0., 127.) as u8;
                 let vel = (velocity * 127.).round() as u8;
                 let matches = self.zones.iter().enumerate().filter(|(_, z)| {
@@ -225,6 +290,13 @@ impl Unit for Zones {
                             .unwrap()
                             .0
                     });
+                let start_pitch =
+                    existing.map_or(pitch_midi as f32, |v| self.voices[v].pitch.value);
+                let mut pitch = Ramp {
+                    value: start_pitch,
+                    ..Ramp::default()
+                };
+                pitch.set(pitch_midi as f32, frames);
                 self.voices[i] = Voice {
                     stage: 1,
                     zone: idx as u32,
@@ -235,7 +307,12 @@ impl Unit for Zones {
                     } else {
                         z.start
                     },
-                    step: z.step(rate as f32, pitch_midi),
+                    pitch,
+                    step_pitch: f32::NAN,
+                    step: 0.,
+                    tuning: if lanes[3].is_finite() { lanes[3] } else { 0. },
+                    expression: if lanes[2].is_finite() { lanes[2] } else { 1. },
+                    sustained: false,
                     gain: velocity.clamp(0., 1.),
                     level: 0.,
                     age: self.next,
@@ -252,7 +329,47 @@ impl Unit for Zones {
                         && v.tone == tone_id.0
                         && !self.zones[v.zone as usize].spec.one_shot
                     {
-                        v.stage = 2
+                        v.sustained = self.sustain;
+                        if !self.sustain {
+                            v.stage = 2;
+                        }
+                    }
+                }
+            }
+            GestureKind::ControlChange { cc: 64, value } => {
+                self.sustain = value >= 0.5;
+                if !self.sustain {
+                    for v in self.voices.iter_mut().filter(|v| v.sustained) {
+                        v.stage = 2;
+                        v.sustained = false;
+                    }
+                }
+            }
+            GestureKind::ControlChange { cc: 120 | 123, .. } => {
+                for v in self.voices.iter_mut().filter(|v| v.stage != 0) {
+                    v.stage = if matches!(e, GestureKind::ControlChange { cc: 120, .. }) {
+                        3
+                    } else {
+                        2
+                    };
+                    v.sustained = false;
+                }
+            }
+            GestureKind::PitchBend { semitones } if semitones.is_finite() => self.bend = semitones,
+            GestureKind::VoiceExpression {
+                voice_slot,
+                param,
+                value,
+            } if value.is_finite() => {
+                for v in self
+                    .voices
+                    .iter_mut()
+                    .filter(|v| v.stage == 1 && v.slot == u32::from(voice_slot))
+                {
+                    match param.0 {
+                        2 => v.expression = value,
+                        3 => v.tuning = value,
+                        _ => {}
                     }
                 }
             }
@@ -286,7 +403,8 @@ impl Unit for Zones {
                 continue;
             }
             let z = &self.zones[v.zone as usize];
-            if v.stage == 1
+            let looping = v.stage == 1 || v.stage == 2;
+            if looping
                 && let Some((a, b)) = z.loops
                 && ((!z.spec.reverse && v.pos >= b) || (z.spec.reverse && v.pos < a))
             {
@@ -298,14 +416,14 @@ impl Unit for Zones {
             }
             v.level = match v.stage {
                 1 => (v.level + 1. / (0.002 * rate).max(1.)).min(1.),
-                2 => v.level - 1. / (0.035 * rate).max(1.),
+                2 => v.level - 1. / (p[2].clamp(0., 20.) * rate).max(1.),
                 _ => v.level - 1. / (0.006 * rate).max(1.),
             };
             if v.level <= 0. {
                 v.stage = 0;
                 continue;
             }
-            let y = z.sample(v.pos, v.stage == 1);
+            let y = z.sample(v.pos, looping);
             let edge = if z.fade > 1. {
                 let t = ((v.pos - z.start).min(z.end - 1. - v.pos) / z.fade).clamp(0., 1.);
                 (0.5 - 0.5 * (std::f64::consts::PI * t).cos()) as f32
@@ -313,9 +431,15 @@ impl Unit for Zones {
                 1.
             };
             for ch in 0..2 {
-                out[ch] += edge * v.gain * v.level * y[ch]
+                out[ch] += edge * v.gain * v.expression * v.level * y[ch]
+            }
+            let pitch = v.pitch.value + v.tuning + self.bend;
+            if pitch != v.step_pitch {
+                v.step_pitch = pitch;
+                v.step = z.step(rate, f64::from(pitch));
             }
             v.pos += if z.spec.reverse { -v.step } else { v.step };
+            v.pitch.advance();
         }
         out.map(|v| v * db_gain(p[0]))
     }

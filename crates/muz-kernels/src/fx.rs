@@ -46,20 +46,33 @@ impl Dsp for Svf {
 }
 state!(
     pub struct Compressor {
-        reduction: f32,
-        upward_gain: f32,
+        envelope: f32,
+        times: [f32; 3],
+        coefficients: [f32; 2],
     }
 );
 pub type CompressorKernel = Processor<Compressor>;
 impl Processor<Compressor> {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(id, rate, &[-18., 4., 5., 80., 0., 0., -45., 2., 0., 1.])
+        Self::build(
+            id,
+            rate,
+            &[-18., 4., 5., 80., 0., 0., -36., 4., 0., 1., 18.],
+        )
     }
 }
 impl Dsp for Compressor {
-    const MAGIC: u32 = 0x434f4d50;
+    const MAGIC: u32 = 0x434f4d51;
     fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], key: [f32; 2]) -> [f32; 2] {
-        let level = 20. * key[0].abs().max(key[1].abs()).max(1e-10).log10();
+        let detector = key[0].abs().max(key[1].abs());
+        let times = [rate, p[2], p[3]];
+        if self.times != times {
+            self.coefficients = [p[2], p[3]].map(|ms| (-1. / (ms.max(0.01) * 0.001 * rate)).exp());
+            self.times = times;
+        }
+        let coefficient = self.coefficients[usize::from(detector <= self.envelope)];
+        self.envelope = detector + coefficient * (self.envelope - detector);
+        let level = 20. * self.envelope.max(1e-20).log10();
         let knee = |over: f32| {
             let width = p[8].clamp(0., 60.);
             if width == 0. || over.abs() >= width * 0.5 {
@@ -69,18 +82,17 @@ impl Dsp for Compressor {
             }
         };
         let reduction = knee(level - p[0]) * (1. - p[1].max(1.).recip());
-        let upward = if p[5] >= 0.5 {
-            (knee(p[6] - level) * (1. - p[7].max(1.).recip())).min(48.)
+        // Use the v1 smooth floor taper with the requested -75 dB cutoff.
+        let taper = ((level + 75.) / 6.).clamp(0., 1.);
+        let upward = if p[5] >= 0.5 && taper > 0. {
+            let boost = knee(p[6] - level) * (1. - p[7].max(1.).recip());
+            boost.min(p[10].clamp(0., 36.)) * taper * taper * (3. - 2. * taper)
         } else {
             0.
         };
-        self.reduction = follow(self.reduction, reduction, p[2], p[3], rate);
-        self.upward_gain = follow(self.upward_gain, upward, p[2], p[3], rate);
-        wet_mix(
-            x,
-            x.map(|v| v * db_gain(p[4] + self.upward_gain - self.reduction)),
-            p[9],
-        )
+        let mix = p[9].clamp(0., 1.);
+        let gain = (1. - mix) + db_gain(upward - reduction) * db_gain(p[4]) * mix;
+        x.map(|v| v * gain)
     }
 }
 state!(
@@ -129,7 +141,7 @@ impl Dsp for Bus {
 }
 
 use crate::engine::{Engine, Unit};
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 pub(crate) fn wet_mix(x: [f32; 2], y: [f32; 2], mix: f32) -> [f32; 2] {
     let mix = mix.clamp(0., 1.);
@@ -271,6 +283,20 @@ impl DelayLine {
             self.ring[i][ch] + t * (self.ring[(i + 1) % n][ch] - self.ring[i][ch])
         })
     }
+    pub(crate) fn cubic_at(&self, pos: f64) -> [f32; 2] {
+        let n = self.ring.len();
+        let pos = pos.rem_euclid(n as f64);
+        let i = pos as usize % n;
+        let [y0, y1, y2, y3] = [n - 1, 0, 1, 2].map(|d| self.ring[(i + d) % n]);
+        let f = pos.fract() as f32;
+        std::array::from_fn(|ch| {
+            let (a, b, c, d) = (y0[ch], y1[ch], y2[ch], y3[ch]);
+            let a0 = -0.5 * a + 1.5 * b - 1.5 * c + 0.5 * d;
+            let a1 = a - 2.5 * b + 2. * c - 0.5 * d;
+            let a2 = -0.5 * a + 0.5 * c;
+            ((a0 * f + a1) * f + a2) * f + b
+        })
+    }
     pub(crate) fn add_at(&mut self, pos: f64, x: [f32; 2]) {
         let n = self.ring.len();
         let i = pos.round().rem_euclid(n as f64) as usize % n;
@@ -307,49 +333,6 @@ impl Unit for StereoDelay {
     }
 }
 
-const ROOM_DELAYS: [f32; 8] = [1423., 1601., 1867., 1999., 2131., 2341., 2551., 2791.];
-#[derive(Default)]
-pub(crate) struct SizedReverb {
-    lines: Vec<DelayLine>,
-    pre: DelayLine,
-    filtered: [f32; 8],
-}
-payload!(SizedReverb, lines, pre, filtered);
-impl Unit for SizedReverb {
-    const MAGIC: u32 = 0x52564233;
-    fn reset(&mut self, rate: u32) {
-        self.lines.resize_with(4, DelayLine::default);
-        for (line, pair) in self.lines.iter_mut().zip(ROOM_DELAYS.chunks_exact(2)) {
-            line.reset((pair[1] * 2.5 * rate as f32 / 48000.).ceil() as usize + 3);
-        }
-        self.pre.reset(rate as usize / 2 + 3);
-        self.filtered = [0.; 8];
-    }
-    fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let predelay = p[4].clamp(0., 500.) * 0.001 * rate;
-        let input = if predelay < 1. {
-            x
-        } else {
-            self.pre.read(predelay)
-        };
-        self.pre.push(x);
-        let size = p[3].clamp(0.25, 2.5) * rate / 48000.;
-        let mut wet = [0.; 2];
-        for (i, &d) in ROOM_DELAYS.iter().enumerate() {
-            let v = self.lines[i / 2].read(d * size)[i % 2];
-            self.filtered[i] += (1. - p[1].clamp(0., 0.98)) * (v - self.filtered[i]);
-            wet[i % 2] += 0.25 * v;
-        }
-        let sum = self.filtered.iter().sum::<f32>();
-        for (i, line) in self.lines.iter_mut().enumerate() {
-            line.push(std::array::from_fn(|ch| {
-                input[ch] + p[0].clamp(0., 0.999) * (self.filtered[2 * i + ch] - 0.25 * sum)
-            }));
-        }
-        wet_mix(x, wet, p[2])
-    }
-}
-
 pub(crate) fn make_unit<U: Unit + Default>(id: NodeId, rate: u32, params: Vec<f32>) -> Engine<U> {
     let mut unit = U::default();
     unit.reset(rate);
@@ -360,9 +343,4 @@ pub(crate) fn allpass(state: &mut f32, x: f32, coefficient: f32) -> f32 {
     let y = coefficient * x + *state;
     *state = x - coefficient * y;
     y
-}
-
-pub(crate) fn allpass_coeff(freq: f32, rate: f32) -> f32 {
-    let t = (PI * (freq / rate).clamp(0.00001, 0.49)).tan();
-    (t - 1.) / (t + 1.)
 }
