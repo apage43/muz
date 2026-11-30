@@ -4,74 +4,29 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum LoopMode {
-    #[default]
-    None,
-    Continuous,
-    Sustain,
-    OneShot,
-}
-#[derive(Clone)]
-pub(super) struct Region {
+use muz_types::SfzProgramOptions;
+use std::collections::{BTreeMap, HashSet};
+pub(super) type Opcodes = BTreeMap<String, String>;
+#[derive(Clone, Default)]
+pub(super) struct SourceRegion {
     pub path: PathBuf,
-    pub sample: usize,
-    pub low: u8,
-    pub high: u8,
-    pub root: u8,
-    pub lovel: u8,
-    pub hivel: u8,
-    pub lorand: f32,
-    pub hirand: f32,
-    pub length: u32,
-    pub position: u32,
-    pub release_trigger: bool,
-    pub group: u32,
-    pub off_by: u32,
-    pub gain: f32,
-    pub pan: f32,
-    pub tune: f32,
-    pub transpose: f32,
-    pub offset: usize,
-    pub end: usize,
-    pub looping: LoopMode,
-    pub loop_start: usize,
-    pub loop_end: usize,
-    pub attack: f32,
-    pub decay: f32,
-    pub sustain: f32,
-    pub release: f32,
+    pub ops: Opcodes,
+    pub group_id: usize,
 }
-impl Default for Region {
+pub(super) struct Program {
+    pub regions: Vec<SourceRegion>,
+    pub cc: [Option<f32>; 128],
+    pub labels: BTreeMap<u8, String>,
+    pub curves: BTreeMap<u16, Vec<f32>>,
+}
+impl Default for Program {
     fn default() -> Self {
+        let cc = [None; 128];
         Self {
-            path: Default::default(),
-            sample: 0,
-            low: 0,
-            high: 127,
-            root: 60,
-            lovel: 0,
-            hivel: 127,
-            lorand: 0.,
-            hirand: 1.,
-            length: 1,
-            position: 1,
-            release_trigger: false,
-            group: 0,
-            off_by: 0,
-            gain: 1.,
-            pan: 0.,
-            tune: 0.,
-            transpose: 0.,
-            offset: 0,
-            end: usize::MAX,
-            looping: LoopMode::None,
-            loop_start: 0,
-            loop_end: usize::MAX,
-            attack: 0.,
-            decay: 0.,
-            sustain: 1.,
-            release: 0.001,
+            regions: vec![],
+            cc,
+            labels: BTreeMap::new(),
+            curves: BTreeMap::new(),
         }
     }
 }
@@ -79,7 +34,8 @@ pub(super) fn key(s: &str) -> Option<u8> {
     if let Ok(n) = s.parse::<u8>() {
         return (n < 128).then_some(n);
     }
-    let mut chars = s.chars();
+    let lower = s.to_ascii_lowercase();
+    let mut chars = lower.chars();
     let n = match chars.next()?.to_ascii_lowercase() {
         'c' => 0,
         'd' => 2,
@@ -104,60 +60,7 @@ pub(super) fn key(s: &str) -> Option<u8> {
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
-impl Region {
-    fn apply(&mut self, k: &str, v: &str, base: &Path) -> io::Result<()> {
-        macro_rules! num {
-            () => {
-                v.parse().map_err(|_| invalid())?
-            };
-        }
-        match k {
-            "sample" => self.path = base.join(v.trim_matches('"').replace('\\', "/")),
-            "key" => {
-                self.root = key(v).ok_or_else(invalid)?;
-                self.low = self.root;
-                self.high = self.root;
-            }
-            "lokey" => self.low = key(v).ok_or_else(invalid)?,
-            "hikey" => self.high = key(v).ok_or_else(invalid)?,
-            "pitch_keycenter" => self.root = key(v).ok_or_else(invalid)?,
-            "lovel" => self.lovel = num!(),
-            "hivel" => self.hivel = num!(),
-            "lorand" => self.lorand = num!(),
-            "hirand" => self.hirand = num!(),
-            "seq_length" => self.length = v.parse::<u32>().map_err(|_| invalid())?.max(1),
-            "seq_position" => self.position = num!(),
-            "trigger" => self.release_trigger = v == "release",
-            "group" => self.group = num!(),
-            "off_by" => self.off_by = num!(),
-            "volume" => self.gain = crate::processor::db_gain(num!()),
-            "pan" => self.pan = (v.parse::<f32>().map_err(|_| invalid())? * 0.01).clamp(-1., 1.),
-            "tune" => self.tune = num!(),
-            "transpose" => self.transpose = num!(),
-            "offset" => self.offset = num!(),
-            "end" => self.end = num!(),
-            "loop_start" => self.loop_start = num!(),
-            "loop_end" => self.loop_end = num!(),
-            "loop_mode" => {
-                self.looping = match v {
-                    "loop_continuous" => LoopMode::Continuous,
-                    "loop_sustain" => LoopMode::Sustain,
-                    "one_shot" => LoopMode::OneShot,
-                    _ => LoopMode::None,
-                }
-            }
-            "ampeg_attack" => self.attack = num!(),
-            "ampeg_decay" => self.decay = num!(),
-            "ampeg_sustain" => {
-                self.sustain = (v.parse::<f32>().map_err(|_| invalid())? * 0.01).clamp(0., 1.)
-            }
-            "ampeg_release" => self.release = num!(),
-            _ => {}
-        }
-        Ok(())
-    }
-}
-fn expand(s: &str, defs: &HashMap<String, String>) -> String {
+fn expand(s: &str, defs: &HashMap<String, String>) -> io::Result<String> {
     let mut rest = s;
     let mut out = String::new();
     while let Some(i) = rest.find('$') {
@@ -168,85 +71,351 @@ fn expand(s: &str, defs: &HashMap<String, String>) -> String {
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         let name = &rest[..end];
-        out.push_str(defs.get(name).map_or(name, String::as_str));
+        out.push_str(defs.get(name).ok_or_else(invalid)?);
         rest = &rest[end..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
-pub(super) fn parse(src: &str, dir: &Path) -> io::Result<Vec<Region>> {
-    let mut defs = HashMap::new();
-    let mut words = Vec::<(String, String)>::new();
-    for line in src.lines() {
-        let line = line.split("//").next().unwrap_or("").trim();
-        if let Some(def) = line
-            .strip_prefix("#define")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-        {
-            let (k, v) = def
-                .trim()
-                .split_once(char::is_whitespace)
-                .ok_or_else(invalid)?;
-            defs.insert(k.into(), expand(v.trim(), &defs));
+fn strip_comments(line: &str, block: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut quote = false;
+    while i < chars.len() {
+        if *block {
+            if chars.get(i..i + 2) == Some(&['*', '/']) {
+                *block = false;
+                i += 2
+            } else {
+                i += 1
+            }
             continue;
         }
-        for token in expand(line, &defs)
-            .replace('<', " <")
-            .replace('>', "> ")
-            .split_whitespace()
-        {
-            if token.starts_with('<') {
-                words.push((token.to_owned(), String::new()))
-            } else if let Some((k, v)) = token.split_once('=') {
-                words.push((k.into(), v.into()))
-            } else if let Some((_, v)) = words.last_mut() {
-                v.push(' ');
-                v.push_str(token);
-            }
+        if chars[i] == '"' {
+            quote = !quote;
         }
+        if !quote && chars.get(i..i + 2) == Some(&['/', '/']) {
+            break;
+        }
+        if !quote && chars.get(i..i + 2) == Some(&['/', '*']) {
+            *block = true;
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
     }
-    let mut levels: [Region; 4] = std::array::from_fn(|_| Region::default());
-    let mut level = None;
-    let mut base = dir.to_owned();
-    let mut regions = Vec::new();
-    for (k, v) in words {
-        if k.starts_with('<') {
-            if level == Some(3) {
-                regions.push(levels[3].clone())
-            }
-            level = match k.as_str() {
-                "<global>" => Some(0),
-                "<master>" => Some(1),
-                "<group>" => Some(2),
-                "<region>" => Some(3),
-                _ => None,
-            };
-            if let Some(n) = level {
-                levels[n] = if n == 0 {
-                    Region::default()
-                } else {
-                    levels[n - 1].clone()
-                };
-                for j in n + 1..4 {
-                    levels[j] = levels[n].clone();
+    out
+}
+pub fn clean_path(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if result.file_name().is_some_and(|s| s == "..")
+                    || (!result.pop() && !result.has_root())
+                {
+                    result.push("..");
                 }
             }
-        } else if let Some(n) = level {
-            levels[n].apply(&k, &v, &base)?;
-            for j in n + 1..4 {
-                levels[j] = levels[n].clone();
-            }
-        } else if k == "default_path" {
-            base = dir.join(v.trim_matches('"').replace('\\', "/"));
+            _ => result.push(component.as_os_str()),
         }
     }
-    if level == Some(3) {
-        regions.push(levels[3].clone())
-    }
-    Ok(regions)
+    result
 }
-
-pub(super) fn directory(dir: &Path) -> io::Result<Vec<Region>> {
+fn tokenize(line: &str) -> io::Result<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut starts = Vec::new();
+    let mut quoted = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        if !quoted
+            && (bytes[i] == b'<'
+                || ((i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'>')
+                    && bytes[i].is_ascii_alphabetic()))
+        {
+            if bytes[i] == b'<' {
+                starts.push(i);
+                if let Some(end) = line[i..].find('>') {
+                    i += end + 1;
+                    continue;
+                } else {
+                    return Err(invalid());
+                }
+            }
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1
+            }
+            if bytes.get(end) == Some(&b'=') {
+                starts.push(i)
+            }
+        }
+        i += 1;
+    }
+    if quoted {
+        return Err(invalid());
+    }
+    if starts.first() != Some(&0) {
+        return Err(invalid());
+    }
+    let mut tokens = Vec::new();
+    for (n, start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).copied().unwrap_or(line.len());
+        let token = line[*start..end].trim();
+        if token.starts_with('<') {
+            let close = token.find('>').unwrap();
+            tokens.push(token[..=close].into());
+            if !token[close + 1..].trim().is_empty() {
+                return Err(invalid());
+            }
+        } else {
+            tokens.push(token.into())
+        }
+    }
+    Ok(tokens)
+}
+pub(super) fn case_path(p: &Path) -> PathBuf {
+    if p.exists() {
+        return p.to_owned();
+    }
+    let Some(parent) = p.parent() else {
+        return p.to_owned();
+    };
+    let parent = case_path(parent);
+    p.file_name()
+        .and_then(|name| {
+            std::fs::read_dir(parent)
+                .ok()?
+                .flatten()
+                .find(|entry| entry.file_name().eq_ignore_ascii_case(name))
+                .map(|e| e.path())
+        })
+        .unwrap_or_else(|| p.into())
+}
+struct Parser<'a> {
+    root: &'a Path,
+    options: &'a SfzProgramOptions,
+    defs: HashMap<String, String>,
+    stack: HashSet<PathBuf>,
+    bytes: usize,
+    group_id: usize,
+    levels: [Opcodes; 4],
+    section: String,
+    base: PathBuf,
+    curve: Opcodes,
+    program: Program,
+}
+impl Parser<'_> {
+    fn level(&self) -> Option<usize> {
+        ["<global>", "<master>", "<group>", "<region>"]
+            .iter()
+            .position(|s| *s == self.section)
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        if self.section == "<region>" {
+            let ops = std::mem::take(&mut self.levels[3]);
+            let sample = ops.get("sample").ok_or_else(invalid)?;
+            let path = if sample == "*silence" {
+                PathBuf::new()
+            } else {
+                clean_path(&self.base.join(sample.trim_matches('"').replace('\\', "/")))
+            };
+            if self.program.regions.len() >= 65536 {
+                return Err(invalid());
+            }
+            self.program.regions.push(SourceRegion {
+                path,
+                ops,
+                group_id: self.group_id,
+            });
+        } else if self.section == "<curve>" {
+            let id = self
+                .curve
+                .remove("curve_index")
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?;
+            let mut points = BTreeMap::from([(0usize, 0f32), (127, 1.)]);
+            for (k, v) in std::mem::take(&mut self.curve) {
+                if let Some(n) = k.strip_prefix('v') {
+                    let i = n.parse::<usize>().map_err(|_| invalid())?;
+                    let v = v.parse::<f32>().map_err(|_| invalid())?;
+                    if i > 127 || !v.is_finite() {
+                        return Err(invalid());
+                    }
+                    points.insert(i, v);
+                }
+            }
+            let mut table = vec![0.; 128];
+            let points = points.into_iter().collect::<Vec<_>>();
+            for pair in points.windows(2) {
+                let ((a, x), (b, y)) = (pair[0], pair[1]);
+                for i in a..=b {
+                    table[i] = x + (y - x) * (i - a) as f32 / (b - a) as f32
+                }
+            }
+            self.program.curves.insert(id, table);
+        }
+        Ok(())
+    }
+    fn overlay(&self, p: &Path) -> Option<&String> {
+        let key = p.strip_prefix(self.root).unwrap_or(p).to_str()?;
+        self.options
+            .source_overlays
+            .get(key)
+            .or_else(|| self.options.source_overlays.get(p.to_str()?))
+    }
+    fn file(&mut self, p: &Path) -> io::Result<()> {
+        let p = case_path(&clean_path(p));
+        let identity = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if self.stack.len() >= 64 || !self.stack.insert(identity.clone()) {
+            return Err(invalid());
+        }
+        let text = match self.overlay(&p) {
+            Some(src) => src.clone(),
+            None => std::fs::read_to_string(&p)?,
+        };
+        self.source(&text, p.parent().unwrap_or(self.root))?;
+        self.stack.remove(&identity);
+        Ok(())
+    }
+    fn source(&mut self, src: &str, dir: &Path) -> io::Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(src.len())
+            .filter(|n| *n <= 64 * 1024 * 1024)
+            .ok_or_else(invalid)?;
+        let mut block = false;
+        for line in src.trim_start_matches('\u{feff}').lines() {
+            let line = strip_comments(line, &mut block);
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#define") {
+                let (key, v) = rest
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((rest.trim(), ""));
+                if !self.options.defines.contains_key(key)
+                    && !self
+                        .options
+                        .defines
+                        .contains_key(key.trim_start_matches('$'))
+                {
+                    self.defs.insert(key.into(), expand(v.trim(), &self.defs)?);
+                }
+                continue;
+            }
+            let line = expand(line, &self.defs)?;
+            if let Some(rest) = line.strip_prefix("#include") {
+                let name = rest.trim().trim_matches('"').replace('\\', "/");
+                let p = [dir, self.root, &self.base]
+                    .map(|d| clean_path(&d.join(&name)))
+                    .into_iter()
+                    .find(|p| self.overlay(p).is_some() || case_path(p).is_file())
+                    .ok_or(io::ErrorKind::NotFound)?;
+                self.file(&p)?;
+                continue;
+            }
+            for token in tokenize(&line)? {
+                if token.starts_with('<') {
+                    self.finish()?;
+                    self.section = token.to_ascii_lowercase();
+                    if let Some(n) = self.level() {
+                        if n < 3 {
+                            self.group_id += 1;
+                        }
+                        let inherited = if n == 0 {
+                            Opcodes::new()
+                        } else {
+                            self.levels[n - 1].clone()
+                        };
+                        self.levels[n..].fill(inherited);
+                    }
+                } else if let Some((k, v)) = token.split_once('=') {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim().trim_matches('"');
+                    if let Some(n) = self.level() {
+                        for scope in &mut self.levels[n..] {
+                            scope.insert(k.clone(), v.into());
+                        }
+                    } else if self.section == "<curve>" {
+                        self.curve.insert(k, v.into());
+                    } else if self.section == "<control>" {
+                        if k == "default_path" {
+                            self.base =
+                                clean_path(&self.root.join(v.trim_matches('"').replace('\\', "/")))
+                        } else if let Some(n) = k
+                            .strip_prefix("set_cc")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .filter(|i| *i < 128)
+                        {
+                            self.program.cc[n] = Some(
+                                v.parse::<f32>().map_err(|_| invalid())?.clamp(0., 127.) / 127.,
+                            );
+                        } else if let Some(n) = k
+                            .strip_prefix("set_hdcc")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .filter(|i| *i < 128)
+                        {
+                            self.program.cc[n] =
+                                Some(v.parse::<f32>().map_err(|_| invalid())?.clamp(0., 1.));
+                        } else if let Some(n) =
+                            k.strip_prefix("label_cc").and_then(|n| n.parse().ok())
+                        {
+                            self.program.labels.insert(n, v.into());
+                        }
+                    }
+                }
+            }
+        }
+        if block {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+pub(super) fn parse(
+    path: Option<&Path>,
+    text: &str,
+    root: &Path,
+    opts: &SfzProgramOptions,
+) -> io::Result<Program> {
+    let mut p = Parser {
+        root,
+        options: opts,
+        defs: opts
+            .defines
+            .iter()
+            .map(|(k, v)| (format!("${}", k.trim_start_matches('$')), v.clone()))
+            .collect(),
+        stack: HashSet::new(),
+        bytes: 0,
+        group_id: 0,
+        levels: Default::default(),
+        section: String::new(),
+        base: root.into(),
+        curve: Default::default(),
+        program: Default::default(),
+    };
+    if let Some(path) = path {
+        p.file(path)?
+    } else {
+        p.source(text, root)?
+    }
+    p.finish()?;
+    Ok(p.program)
+}
+pub(super) fn directory(dir: &Path) -> io::Result<Program> {
     let mut roots = Vec::new();
     for ent in std::fs::read_dir(dir)? {
         let path = ent?.path();
@@ -279,18 +448,26 @@ pub(super) fn directory(dir: &Path) -> io::Result<Vec<Region>> {
             ((u16::from(root) + u16::from(*next)) / 2) as u8
         });
         for (i, (_, path)) in roots[start..end].iter().enumerate() {
-            regions.push(Region {
+            regions.push(SourceRegion {
                 path: path.clone(),
-                root,
-                low,
-                high,
-                length: count as u32,
-                position: i as u32 + 1,
-                ..Default::default()
+                group_id: start,
+                ops: [
+                    ("pitch_keycenter", root as u32),
+                    ("lokey", low as u32),
+                    ("hikey", high as u32),
+                    ("seq_length", count as u32),
+                    ("seq_position", i as u32 + 1),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.to_string()))
+                .collect(),
             });
         }
         low = high.saturating_add(1);
         start = end;
     }
-    Ok(regions)
+    Ok(Program {
+        regions,
+        ..Default::default()
+    })
 }
