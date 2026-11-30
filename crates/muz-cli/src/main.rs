@@ -23,7 +23,7 @@ use muz_types::{
     SessionTopology, TrackBinding, VoiceMode,
 };
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
-use muzdesk::{DeskLaunchOptions, run_desk};
+use muzdesk::{DeskLaunchOptions, run_check_engine, run_desk};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -100,11 +100,15 @@ enum Command {
         #[arg(long)]
         fresh: bool,
     },
-    /// Launch `mz desk` companion UI (or run headless `--check-render` verification)
+    /// Launch `mz desk` companion UI (or run headless `--check-render` / `--check-engine` verification)
     Desk {
         path: Option<PathBuf>,
         #[arg(long)]
         check_render: Option<PathBuf>,
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long)]
+        check_engine: bool,
         #[arg(long, default_value = "1680x980")]
         size: String,
         #[arg(long)]
@@ -239,27 +243,43 @@ fn main() -> Result<()> {
         Command::Desk {
             path,
             check_render,
+            scene,
+            check_engine,
             size,
             silent,
         } => {
             let (w, h) = parse_viewport_size(&size)?;
-            let mut opts = DeskLaunchOptions {
+            let opts = DeskLaunchOptions {
                 project_path: path.map(|p| p.to_string_lossy().into_owned()),
                 check_render_out: check_render
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
-                silent: silent || check_render.is_some(),
+                scene,
+                check_engine,
+                silent: silent || check_render.is_some() || check_engine,
                 viewport: (w, h),
                 scale: 1.0,
             };
-            if opts.check_render_out.is_some() {
-                opts.silent = true;
-            }
-            if let Some(report) = run_desk(opts)? {
+            if check_engine {
+                let rep = run_check_engine(&opts)?;
                 println!(
-                    "desk check-render ok: {}x{} ({:?}, {} UI instances) -> {}",
+                    "desk check-engine ok: piece=`{}` frames={} master_peak={:.3} strip_peak={:.3} loop_wrap={} noodle_peak={:.3} cas_rev={} abx={} snd_fds={}",
+                    rep.piece_name,
+                    rep.frames_advanced,
+                    rep.master_peak,
+                    rep.max_strip_peak,
+                    rep.loop_wrapped,
+                    rep.paused_noodle_peak,
+                    rep.cas_revision_after,
+                    rep.abx_switched,
+                    rep.snd_fd_count,
+                );
+            } else if let Some(report) = run_desk(opts)? {
+                println!(
+                    "desk check-render ok: {}x{} scene=`{}` ({:?}, {} UI instances) -> {}",
                     report.width,
                     report.height,
+                    report.scene,
                     report.backend,
                     report.instance_count,
                     check_render.unwrap().display()
