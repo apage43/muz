@@ -1,0 +1,3049 @@
+//! Modal lossless lexer and recursive-descent parser for `.mz` source files.
+//!
+//! Guarantees exact CST losslessness: `parse(path, src).cst.text() == src` for every input.
+
+use crate::ast::*;
+use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, parse_scientific_pitch};
+use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity, Meter, VocalMode};
+
+#[derive(Clone, Debug)]
+pub struct ParseOutput {
+    pub cst: SyntaxNode,
+    pub file: SourceFile,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Checks `.mz` extension and rejects legacy `.muz` v1 idioms (`phrase("...")`, `drum_grid("...")`).
+pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if path.ends_with(".muz") {
+        out.push(Diagnostic {
+            code: "E0001".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: path.to_owned(),
+            span: ByteSpan { start: 0, end: 0 },
+            message: "expected `.mz` source file; legacy `.muz` v1 files belong in muz1-archive"
+                .to_owned(),
+        });
+    }
+    for (needle, msg) in [
+        (
+            "phrase(\"",
+            "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`",
+        ),
+        (
+            "drum_grid(\"",
+            "legacy string `drum_grid(\"...\")` is replaced by typed `drums { | ... | }` blocks in `.mz`",
+        ),
+    ] {
+        let mut search_from = 0;
+        while let Some(rel) = src[search_from..].find(needle) {
+            let offset = search_from + rel;
+            out.push(Diagnostic {
+                code: "E0002".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: path.to_owned(),
+                span: ByteSpan {
+                    start: offset as u32,
+                    end: (offset + needle.len()) as u32,
+                },
+                message: msg.to_owned(),
+            });
+            search_from = offset + needle.len();
+        }
+    }
+    out
+}
+
+/// Parses a `.mz` source file into a lossless CST, typed AST, and diagnostics.
+pub fn parse(path: &str, src: &str) -> ParseOutput {
+    let mut diagnostics = check_extension_and_legacy_guard(path, src);
+    let mut parser = Parser::new(path, src);
+    let file = parser.parse_source_file();
+    diagnostics.extend(std::mem::take(&mut parser.diagnostics));
+    let cst = parser.finish_root();
+    ParseOutput {
+        cst,
+        file,
+        diagnostics,
+    }
+}
+
+struct NodeBuilder {
+    kind: SyntaxKind,
+    start: u32,
+    children: Vec<SyntaxElement>,
+}
+
+struct Parser<'a> {
+    file: &'a str,
+    src: &'a str,
+    pos: usize,
+    stack: Vec<NodeBuilder>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(file: &'a str, src: &'a str) -> Self {
+        Self {
+            file,
+            src,
+            pos: 0,
+            stack: vec![NodeBuilder {
+                kind: SyntaxKind::SourceFile,
+                start: 0,
+                children: Vec::new(),
+            }],
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn finish_root(mut self) -> SyntaxNode {
+        // Consume any trailing bytes as error tokens so losslessness always holds.
+        if self.pos < self.src.len() {
+            self.consume_trivia();
+            if self.pos < self.src.len() {
+                let start = self.pos;
+                self.pos = self.src.len();
+                self.push_token(SyntaxKind::ErrorToken, start, self.pos);
+            }
+        }
+        while self.stack.len() > 1 {
+            self.finish_node();
+        }
+        let root = self.stack.pop().unwrap();
+        SyntaxNode::new(root.kind, root.start, self.pos as u32, root.children)
+    }
+
+    fn start_node(&mut self, kind: SyntaxKind) {
+        self.stack.push(NodeBuilder {
+            kind,
+            start: self.pos as u32,
+            children: Vec::new(),
+        });
+    }
+
+    fn finish_node(&mut self) -> ByteSpan {
+        let nb = self.stack.pop().expect("balanced CST node stack");
+        let end = self.pos as u32;
+        let span = ByteSpan {
+            start: nb.start,
+            end,
+        };
+        let node = SyntaxNode::new(nb.kind, nb.start, end, nb.children);
+        self.stack
+            .last_mut()
+            .expect("root node exists")
+            .children
+            .push(SyntaxElement::Node(node));
+        span
+    }
+
+    fn push_token(&mut self, kind: SyntaxKind, start: usize, end: usize) -> SyntaxToken {
+        let tok = SyntaxToken {
+            kind,
+            text: self.src[start..end].to_owned(),
+            span: ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            },
+        };
+        self.stack
+            .last_mut()
+            .expect("root node exists")
+            .children
+            .push(SyntaxElement::Token(tok.clone()));
+        tok
+    }
+
+    fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+        self.diagnostics.push(Diagnostic {
+            code: code.to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: self.file.to_owned(),
+            span,
+            message: msg.into(),
+        });
+    }
+
+    fn remaining(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    /// Consumes whitespace, newlines, and `//` / `/* */` comments into the current CST node.
+    fn consume_trivia(&mut self) {
+        loop {
+            let rem = self.remaining();
+            if rem.is_empty() {
+                break;
+            }
+            if rem.starts_with("\r\n") {
+                let s = self.pos;
+                self.pos += 2;
+                self.push_token(SyntaxKind::Newline, s, self.pos);
+            } else if rem.starts_with('\n') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::Newline, s, self.pos);
+            } else if rem.starts_with([' ', '\t', '\r']) {
+                let s = self.pos;
+                while let Some(b) = self.src.as_bytes().get(self.pos) {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        if *b == b'\r' && self.src.as_bytes().get(self.pos + 1) == Some(&b'\n') {
+                            break;
+                        }
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.push_token(SyntaxKind::Whitespace, s, self.pos);
+            } else if rem.starts_with("//") {
+                let s = self.pos;
+                while let Some(b) = self.src.as_bytes().get(self.pos) {
+                    if *b == b'\n' || *b == b'\r' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                self.push_token(SyntaxKind::LineComment, s, self.pos);
+            } else if rem.starts_with("/*") {
+                let s = self.pos;
+                self.pos += 2;
+                let mut depth = 1usize;
+                while self.pos < self.src.len() && depth > 0 {
+                    if self.remaining().starts_with("/*") {
+                        depth += 1;
+                        self.pos += 2;
+                    } else if self.remaining().starts_with("*/") {
+                        depth -= 1;
+                        self.pos += 2;
+                    } else {
+                        self.pos += self.remaining().chars().next().unwrap().len_utf8();
+                    }
+                }
+                if depth > 0 {
+                    self.error(
+                        "E0100",
+                        ByteSpan {
+                            start: s as u32,
+                            end: self.pos as u32,
+                        },
+                        "unterminated block comment `/*`",
+                    );
+                }
+                self.push_token(SyntaxKind::BlockComment, s, self.pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Consumes horizontal whitespace and comments, stopping before newlines.
+    fn consume_inline_trivia(&mut self) {
+        loop {
+            let rem = self.remaining();
+            if rem.is_empty() {
+                break;
+            }
+            if rem.starts_with([' ', '\t']) {
+                let s = self.pos;
+                while let Some(b) = self.src.as_bytes().get(self.pos) {
+                    if matches!(b, b' ' | b'\t') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.push_token(SyntaxKind::Whitespace, s, self.pos);
+            } else if rem.starts_with("//") {
+                let s = self.pos;
+                while let Some(b) = self.src.as_bytes().get(self.pos) {
+                    if *b == b'\n' || *b == b'\r' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                self.push_token(SyntaxKind::LineComment, s, self.pos);
+            } else if rem.starts_with("/*") {
+                let s = self.pos;
+                self.pos += 2;
+                let mut depth = 1usize;
+                while self.pos < self.src.len() && depth > 0 {
+                    if self.remaining().starts_with("/*") {
+                        depth += 1;
+                        self.pos += 2;
+                    } else if self.remaining().starts_with("*/") {
+                        depth -= 1;
+                        self.pos += 2;
+                    } else {
+                        self.pos += self.remaining().chars().next().unwrap().len_utf8();
+                    }
+                }
+                self.push_token(SyntaxKind::BlockComment, s, self.pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Peeks the next non-trivia byte offset without consuming trivia.
+    fn peek_non_trivia_pos(&self) -> usize {
+        let mut p = self.pos;
+        let bytes = self.src.as_bytes();
+        while p < bytes.len() {
+            match bytes[p] {
+                b' ' | b'\t' | b'\r' | b'\n' => p += 1,
+                b'/' if bytes.get(p + 1) == Some(&b'/') => {
+                    p += 2;
+                    while p < bytes.len() && bytes[p] != b'\n' {
+                        p += 1;
+                    }
+                }
+                b'/' if bytes.get(p + 1) == Some(&b'*') => {
+                    p += 2;
+                    let mut depth = 1;
+                    while p < bytes.len() && depth > 0 {
+                        if bytes[p] == b'/' && bytes.get(p + 1) == Some(&b'*') {
+                            depth += 1;
+                            p += 2;
+                        } else if bytes[p] == b'*' && bytes.get(p + 1) == Some(&b'/') {
+                            depth -= 1;
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        p
+    }
+
+    fn peek_normal(&self) -> Option<(SyntaxKind, &'a str, usize, usize)> {
+        let start = self.peek_non_trivia_pos();
+        self.scan_normal_at(start)
+    }
+
+    fn peek_normal_kind(&self) -> Option<SyntaxKind> {
+        self.peek_normal().map(|(k, _, _, _)| k)
+    }
+
+    fn peek_is_newline_before_token(&self) -> bool {
+        let target = self.peek_non_trivia_pos();
+        self.src[self.pos..target].contains('\n')
+    }
+
+    fn scan_normal_at(&self, start: usize) -> Option<(SyntaxKind, &'a str, usize, usize)> {
+        let rem = &self.src[start..];
+        if rem.is_empty() {
+            return None;
+        }
+        let bytes = rem.as_bytes();
+        // Multi-char punctuation
+        if rem.starts_with("->") {
+            return Some((SyntaxKind::Arrow, "->", start, start + 2));
+        }
+        if rem.starts_with("~>") {
+            return Some((SyntaxKind::TildeArrow, "~>", start, start + 2));
+        }
+        if rem.starts_with("..") {
+            return Some((SyntaxKind::DotDot, "..", start, start + 2));
+        }
+        if rem.starts_with("#{") {
+            return Some((SyntaxKind::HashLBrace, "#{", start, start + 2));
+        }
+        if rem.starts_with("==") {
+            return Some((SyntaxKind::EqEq, "==", start, start + 2));
+        }
+        if rem.starts_with("!=") {
+            return Some((SyntaxKind::NotEq, "!=", start, start + 2));
+        }
+        if rem.starts_with("<=") {
+            return Some((SyntaxKind::LtEq, "<=", start, start + 2));
+        }
+        if rem.starts_with(">=") {
+            return Some((SyntaxKind::GtEq, ">=", start, start + 2));
+        }
+
+        // String literal
+        if bytes[0] == b'"' {
+            let mut i = 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            return Some((SyntaxKind::StringLit, &rem[..i], start, start + i));
+        }
+
+        // Number + optional unit suffix
+        if bytes[0].is_ascii_digit() {
+            let mut i = 0;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut is_float = false;
+            if i < bytes.len()
+                && bytes[i] == b'.'
+                && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())
+            {
+                is_float = true;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            // Check unit suffix attached immediately to the number
+            let unit_len = scan_unit_suffix(&rem[i..]);
+            if unit_len > 0 {
+                let end = start + i + unit_len;
+                return Some((SyntaxKind::UnitLit, &rem[..i + unit_len], start, end));
+            }
+            let kind = if is_float {
+                SyntaxKind::FloatLit
+            } else {
+                SyntaxKind::IntLit
+            };
+            return Some((kind, &rem[..i], start, start + i));
+        }
+
+        // Uppercase scientific pitch literal in normal mode (e.g. `G3`, `F5`, `F#4`, `Bb3`)
+        if matches!(bytes[0], b'A'..=b'G') {
+            if let Some(len) = scan_uppercase_pitch_lit(rem) {
+                return Some((SyntaxKind::PitchLit, &rem[..len], start, start + len));
+            }
+        }
+
+        // Identifier / keyword
+        if is_ident_start(bytes[0]) {
+            let mut i = 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let text = &rem[..i];
+            let kind = keyword_kind(text).unwrap_or(SyntaxKind::Ident);
+            return Some((kind, text, start, start + i));
+        }
+
+        // Single-char punctuation
+        let kind = match bytes[0] {
+            b'{' => SyntaxKind::LBrace,
+            b'}' => SyntaxKind::RBrace,
+            b'[' => SyntaxKind::LBracket,
+            b']' => SyntaxKind::RBracket,
+            b'(' => SyntaxKind::LParen,
+            b')' => SyntaxKind::RParen,
+            b'|' => SyntaxKind::Pipe,
+            b',' => SyntaxKind::Comma,
+            b':' => SyntaxKind::Colon,
+            b';' => SyntaxKind::Semi,
+            b'.' => SyntaxKind::Dot,
+            b'=' => SyntaxKind::Eq,
+            b'<' => SyntaxKind::Lt,
+            b'>' => SyntaxKind::Gt,
+            b'+' => SyntaxKind::Plus,
+            b'-' => SyntaxKind::Minus,
+            b'*' => SyntaxKind::Star,
+            b'/' => SyntaxKind::Slash,
+            b'%' => SyntaxKind::Percent,
+            b'@' => SyntaxKind::At,
+            b'#' => SyntaxKind::Hash,
+            b'~' => SyntaxKind::Tilde,
+            b'!' => SyntaxKind::Bang,
+            _ => {
+                let ch_len = rem.chars().next().unwrap().len_utf8();
+                return Some((SyntaxKind::ErrorToken, &rem[..ch_len], start, start + ch_len));
+            }
+        };
+        Some((kind, &rem[..1], start, start + 1))
+    }
+
+    fn bump_normal(&mut self) -> Option<SyntaxToken> {
+        self.consume_trivia();
+        let (kind, _, start, end) = self.scan_normal_at(self.pos)?;
+        self.pos = end;
+        Some(self.push_token(kind, start, end))
+    }
+
+    fn eat_normal(&mut self, expected: SyntaxKind) -> Option<SyntaxToken> {
+        if self.peek_normal_kind() == Some(expected) {
+            self.bump_normal()
+        } else {
+            None
+        }
+    }
+
+    fn expect_normal(&mut self, expected: SyntaxKind, what: &str) -> Option<SyntaxToken> {
+        if let Some(tok) = self.eat_normal(expected) {
+            Some(tok)
+        } else {
+            let p = self.peek_non_trivia_pos() as u32;
+            let found = self
+                .peek_normal()
+                .map(|(_, t, _, _)| format!("`{t}`"))
+                .unwrap_or_else(|| "end of file".to_owned());
+            self.error(
+                "E0101",
+                ByteSpan { start: p, end: p },
+                format!("expected {what}, found {found}"),
+            );
+            None
+        }
+    }
+
+    fn expect_ident_or_kw(&mut self, what: &str) -> Option<Ident> {
+        self.consume_trivia();
+        let (kind, _, start, end) = match self.scan_normal_at(self.pos) {
+            Some(v) => v,
+            None => {
+                let p = self.pos as u32;
+                self.error("E0101", ByteSpan { start: p, end: p }, format!("expected {what}, found EOF"));
+                return None;
+            }
+        };
+        if kind == SyntaxKind::Ident || kind.is_keyword() {
+            self.pos = end;
+            let tok = self.push_token(kind, start, end);
+            Some(Ident {
+                name: tok.text,
+                span: tok.span,
+            })
+        } else {
+            self.error(
+                "E0101",
+                ByteSpan {
+                    start: start as u32,
+                    end: end as u32,
+                },
+                format!("expected {what}, found `{}`", &self.src[start..end]),
+            );
+            None
+        }
+    }
+
+    fn expect_string_lit(&mut self) -> Option<(String, ByteSpan)> {
+        let tok = self.expect_normal(SyntaxKind::StringLit, "string literal")?;
+        Some((unquote_string(&tok.text), tok.span))
+    }
+
+    // ========================================================================
+    // Top-level SourceFile
+    // ========================================================================
+
+    fn parse_source_file(&mut self) -> SourceFile {
+        let mut items = Vec::new();
+        loop {
+            self.consume_trivia();
+            if self.is_eof() {
+                break;
+            }
+            let Some((kind, _, _, _)) = self.peek_normal() else {
+                break;
+            };
+            let before = self.pos;
+            let item = match kind {
+                SyntaxKind::KwPiece => self.parse_piece_decl().map(Item::Piece),
+                SyntaxKind::KwUse => self.parse_use_decl().map(Item::Use),
+                SyntaxKind::KwPub => self.parse_pub_item(),
+                SyntaxKind::KwAsset => self.parse_asset_decl(false).map(Item::Asset),
+                SyntaxKind::KwLet => self.parse_let_decl(false).map(Item::Let),
+                SyntaxKind::KwFn => self.parse_fn_decl(false).map(Item::Fn),
+                SyntaxKind::KwMeter => self.parse_meter_decl().map(Item::Meter),
+                SyntaxKind::KwTempo => self.parse_tempo_decl().map(Item::Tempo),
+                SyntaxKind::KwKey => self.parse_key_decl().map(Item::Key),
+                SyntaxKind::KwForm => self.parse_form_decl().map(Item::Form),
+                SyntaxKind::KwHarmony => self.parse_harmony_decl().map(Item::Harmony),
+                SyntaxKind::KwPatch => self.parse_patch_decl(false).map(Item::Patch),
+                SyntaxKind::KwPart => self.parse_part_decl().map(Item::Part),
+                SyntaxKind::KwOverride => self.parse_override_decl().map(Item::Override),
+                SyntaxKind::KwTrack => self.parse_track_decl().map(Item::Track),
+                SyntaxKind::KwBus => self.parse_bus_decl().map(Item::Bus),
+                SyntaxKind::KwAutomate => self.parse_automate_decl().map(Item::Automate),
+                SyntaxKind::KwGate => self.parse_gate_decl().map(Item::Gate),
+                SyntaxKind::Semi => {
+                    self.bump_normal();
+                    None
+                }
+                _ => {
+                    if let Some(tok) = self.bump_normal() {
+                        self.error(
+                            "E0102",
+                            tok.span,
+                            format!("unexpected token `{}` at top level", tok.text),
+                        );
+                    }
+                    None
+                }
+            };
+            if let Some(it) = item {
+                items.push(it);
+            }
+            if self.pos == before {
+                // Guarantee forward progress on malformed input
+                let s = self.pos;
+                self.pos += self.remaining().chars().next().map_or(1, |c| c.len_utf8());
+                self.push_token(SyntaxKind::ErrorToken, s, self.pos);
+            }
+        }
+        SourceFile { items }
+    }
+
+    fn parse_pub_item(&mut self) -> Option<Item> {
+        self.consume_trivia();
+        self.bump_normal(); // `pub`
+        match self.peek_normal_kind() {
+            Some(SyntaxKind::KwAsset) => self.parse_asset_decl(true).map(Item::Asset),
+            Some(SyntaxKind::KwLet) => self.parse_let_decl(true).map(Item::Let),
+            Some(SyntaxKind::KwFn) => self.parse_fn_decl(true).map(Item::Fn),
+            Some(SyntaxKind::KwPatch) => self.parse_patch_decl(true).map(Item::Patch),
+            _ => {
+                let p = self.peek_non_trivia_pos() as u32;
+                self.error(
+                    "E0101",
+                    ByteSpan { start: p, end: p },
+                    "expected `asset`, `let`, `fn`, or `patch` after `pub`",
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_piece_decl(&mut self) -> Option<PieceDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::PieceDecl);
+        self.bump_normal(); // piece
+        let name = self.expect_ident_or_kw("piece name")?;
+        let span = self.finish_node();
+        Some(PieceDecl { name, span })
+    }
+
+    fn parse_use_decl(&mut self) -> Option<UseDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::UseDecl);
+        self.bump_normal(); // use
+        let (path, _) = self.expect_string_lit()?;
+        let alias = if self.eat_normal(SyntaxKind::KwAs).is_some() {
+            self.expect_ident_or_kw("import alias")
+        } else {
+            None
+        };
+        let span = self.finish_node();
+        Some(UseDecl { path, alias, span })
+    }
+
+    fn parse_asset_decl(&mut self, is_pub: bool) -> Option<AssetDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::AssetDecl);
+        self.bump_normal(); // asset
+        let name = self.expect_ident_or_kw("asset name")?;
+        self.expect_normal(SyntaxKind::Eq, "`=`")?;
+        let (path, _) = self.expect_string_lit()?;
+        let span = self.finish_node();
+        Some(AssetDecl {
+            is_pub,
+            name,
+            path,
+            span,
+        })
+    }
+
+    fn parse_let_decl(&mut self, is_pub: bool) -> Option<LetDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::LetDecl);
+        self.bump_normal(); // let
+        let name = self.expect_ident_or_kw("binding name")?;
+        let ty = if self.eat_normal(SyntaxKind::Colon).is_some() {
+            self.parse_type_ref()
+        } else {
+            None
+        };
+        self.expect_normal(SyntaxKind::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        self.eat_normal(SyntaxKind::Semi);
+        let span = self.finish_node();
+        Some(LetDecl {
+            is_pub,
+            name,
+            ty,
+            value,
+            span,
+        })
+    }
+
+    fn parse_type_ref(&mut self) -> Option<TypeRef> {
+        let ident = self.expect_ident_or_kw("type name")?;
+        Some(TypeRef {
+            name: ident.name,
+            span: ident.span,
+        })
+    }
+
+    fn parse_param_list(&mut self) -> Vec<ParamDecl> {
+        let mut params = Vec::new();
+        self.consume_trivia();
+        self.start_node(SyntaxKind::ParamList);
+        if self.expect_normal(SyntaxKind::LParen, "`(`").is_none() {
+            self.finish_node();
+            return params;
+        }
+        loop {
+            if self.peek_normal_kind() == Some(SyntaxKind::RParen) || self.peek_normal().is_none() {
+                break;
+            }
+            self.consume_trivia();
+            self.start_node(SyntaxKind::Param);
+            let Some(name) = self.expect_ident_or_kw("parameter name") else {
+                self.finish_node();
+                break;
+            };
+            let ty = if self.eat_normal(SyntaxKind::Colon).is_some() {
+                self.parse_type_ref()
+            } else {
+                None
+            };
+            let default = if self.eat_normal(SyntaxKind::Eq).is_some() {
+                self.parse_expr()
+            } else {
+                None
+            };
+            let span = self.finish_node();
+            params.push(ParamDecl {
+                name,
+                ty,
+                default,
+                span,
+            });
+            if self.eat_normal(SyntaxKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect_normal(SyntaxKind::RParen, "`)`");
+        self.finish_node();
+        params
+    }
+
+    fn parse_fn_decl(&mut self, is_pub: bool) -> Option<FnDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::FnDecl);
+        self.bump_normal(); // fn
+        let name = self.expect_ident_or_kw("function name")?;
+        let params = self.parse_param_list();
+        let return_ty = if self.eat_normal(SyntaxKind::Colon).is_some()
+            || self.eat_normal(SyntaxKind::Arrow).is_some()
+        {
+            self.parse_type_ref()
+        } else {
+            None
+        };
+        let mut body = Vec::new();
+        let mut tail = None;
+        if self.eat_normal(SyntaxKind::Eq).is_some() {
+            tail = self.parse_expr().map(Box::new);
+        } else if self.expect_normal(SyntaxKind::LBrace, "`{`").is_some() {
+            let (stmts, t) = self.parse_block_contents();
+            body = stmts;
+            tail = t;
+            self.expect_normal(SyntaxKind::RBrace, "`}`");
+        }
+        let span = self.finish_node();
+        Some(FnDecl {
+            is_pub,
+            name,
+            params,
+            return_ty,
+            body,
+            tail,
+            span,
+        })
+    }
+
+    fn parse_block_contents(&mut self) -> (Vec<Stmt>, Option<Box<Expr>>) {
+        let mut stmts = Vec::new();
+        let mut tail: Option<Box<Expr>> = None;
+        loop {
+            if self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.peek_normal().is_none() {
+                break;
+            }
+            let before = self.pos;
+            match self.peek_normal_kind() {
+                Some(SyntaxKind::KwLet) => {
+                    if let Some(ld) = self.parse_let_decl(false) {
+                        stmts.push(Stmt::Let(ld));
+                    }
+                }
+                Some(SyntaxKind::KwNode) => {
+                    if let Some(ns) = self.parse_node_stmt() {
+                        stmts.push(Stmt::Node(ns));
+                    }
+                }
+                Some(SyntaxKind::KwOut) => {
+                    self.consume_trivia();
+                    self.start_node(SyntaxKind::OutStmt);
+                    self.bump_normal();
+                    if let Some(expr) = self.parse_expr() {
+                        self.eat_normal(SyntaxKind::Semi);
+                        let span = self.finish_node();
+                        stmts.push(Stmt::Out(expr, span));
+                    } else {
+                        self.finish_node();
+                    }
+                }
+                Some(SyntaxKind::KwReturn) => {
+                    let tok = self.bump_normal().unwrap();
+                    let val = if self.peek_normal_kind() == Some(SyntaxKind::Semi)
+                        || self.peek_normal_kind() == Some(SyntaxKind::RBrace)
+                    {
+                        None
+                    } else {
+                        self.parse_expr()
+                    };
+                    self.eat_normal(SyntaxKind::Semi);
+                    stmts.push(Stmt::Return(val, tok.span));
+                }
+                _ => {
+                    if let Some(expr) = self.parse_expr() {
+                        let has_semi = self.eat_normal(SyntaxKind::Semi).is_some();
+                        if !has_semi && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
+                            tail = Some(Box::new(expr));
+                        } else {
+                            stmts.push(Stmt::Expr(expr));
+                        }
+                    }
+                }
+            }
+            if self.pos == before {
+                self.bump_normal();
+            }
+        }
+        (stmts, tail)
+    }
+
+    fn parse_section_ref(&mut self) -> Option<SectionRef> {
+        let name = self.expect_ident_or_kw("section name")?;
+        let mut end = name.span.end;
+        let occurrence = if self.eat_normal(SyntaxKind::Hash).is_some() {
+            let num_tok = self.expect_normal(SyntaxKind::IntLit, "section occurrence number")?;
+            end = num_tok.span.end;
+            num_tok.text.parse::<u32>().ok()
+        } else {
+            None
+        };
+        Some(SectionRef {
+            name: name.name,
+            occurrence,
+            span: ByteSpan {
+                start: name.span.start,
+                end,
+            },
+        })
+    }
+
+    fn parse_meter_value(&mut self) -> Option<Meter> {
+        let num_tok = self.expect_normal(SyntaxKind::IntLit, "meter numerator")?;
+        self.expect_normal(SyntaxKind::Slash, "`/`")?;
+        let den_tok = self.expect_normal(SyntaxKind::IntLit, "meter denominator")?;
+        let beats = num_tok.text.parse::<u8>().unwrap_or(4);
+        let unit = den_tok.text.parse::<u8>().unwrap_or(4);
+        if unit == 0 || !unit.is_power_of_two() {
+            self.error(
+                "E0103",
+                den_tok.span,
+                format!("meter denominator `{unit}` must be a positive power of two"),
+            );
+        }
+        Some(Meter { beats, unit })
+    }
+
+    fn parse_meter_decl(&mut self) -> Option<MeterDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::MeterDecl);
+        self.bump_normal(); // meter
+        let default = self.parse_meter_value()?;
+        let mut overrides = Vec::new();
+        while self.eat_normal(SyntaxKind::Comma).is_some() {
+            let sec = self.parse_section_ref()?;
+            self.expect_normal(SyntaxKind::Colon, "`:`")?;
+            let meter = self.parse_meter_value()?;
+            let span = ByteSpan {
+                start: sec.span.start,
+                end: self.pos as u32,
+            };
+            overrides.push(MeterOverride {
+                section: sec,
+                meter,
+                span,
+            });
+        }
+        let span = self.finish_node();
+        Some(MeterDecl {
+            default,
+            overrides,
+            span,
+        })
+    }
+
+    fn parse_bpm_value(&mut self) -> Option<f64> {
+        let tok = self.bump_normal()?;
+        match tok.kind {
+            SyntaxKind::UnitLit => {
+                let (val, unit) = parse_number_with_unit(&tok.text);
+                if unit != UnitSuffix::Bpm {
+                    self.error(
+                        "E0104",
+                        tok.span,
+                        format!("expected `bpm` tempo literal, found `{}`", tok.text),
+                    );
+                }
+                Some(val)
+            }
+            SyntaxKind::IntLit | SyntaxKind::FloatLit => {
+                let val = tok.text.replace('_', "").parse::<f64>().unwrap_or(120.0);
+                Some(val)
+            }
+            _ => {
+                self.error(
+                    "E0104",
+                    tok.span,
+                    format!("expected tempo literal (e.g. `124bpm`), found `{}`", tok.text),
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_tempo_spec(&mut self) -> Option<TempoSpec> {
+        if self.eat_normal(SyntaxKind::KwRamp).is_some() {
+            self.expect_normal(SyntaxKind::LParen, "`(`")?;
+            let start_bpm = self.parse_bpm_value()?;
+            self.expect_normal(SyntaxKind::Arrow, "`->`")?;
+            let end_bpm = self.parse_bpm_value()?;
+            self.expect_normal(SyntaxKind::RParen, "`)`")?;
+            Some(TempoSpec::Ramp { start_bpm, end_bpm })
+        } else {
+            let bpm = self.parse_bpm_value()?;
+            Some(TempoSpec::Constant(bpm))
+        }
+    }
+
+    fn parse_tempo_decl(&mut self) -> Option<TempoDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::TempoDecl);
+        self.bump_normal(); // tempo
+        let default = self.parse_tempo_spec()?;
+        let mut overrides = Vec::new();
+        while self.eat_normal(SyntaxKind::Comma).is_some() {
+            let sec = self.parse_section_ref()?;
+            self.expect_normal(SyntaxKind::Colon, "`:`")?;
+            let tempo = self.parse_tempo_spec()?;
+            let span = ByteSpan {
+                start: sec.span.start,
+                end: self.pos as u32,
+            };
+            overrides.push(TempoOverride {
+                section: sec,
+                tempo,
+                span,
+            });
+        }
+        let span = self.finish_node();
+        Some(TempoDecl {
+            default,
+            overrides,
+            span,
+        })
+    }
+
+    fn parse_key_decl(&mut self) -> Option<KeyDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::KeyDecl);
+        self.bump_normal(); // key
+        self.consume_trivia();
+        // Scan pitch class root including optional `#` or `b`
+        let root_start = self.pos;
+        let rem = self.remaining();
+        let Some((root, consumed)) = parse_pitch_class(rem) else {
+            let p = self.pos as u32;
+            self.error("E0105", ByteSpan { start: p, end: p }, "expected key root pitch class (e.g. `E`, `F#`, `Bb`)");
+            self.finish_node();
+            return None;
+        };
+        self.pos += consumed;
+        self.push_token(SyntaxKind::Ident, root_start, self.pos);
+
+        let mode_ident = self.expect_ident_or_kw("key mode (e.g. `major`, `minor`, `dorian`)")?;
+        let mode = match parse_key_mode(&mode_ident.name) {
+            Some(m) => m,
+            None => {
+                self.error(
+                    "E0105",
+                    mode_ident.span,
+                    format!("unknown key mode `{}`; expected major, minor, dorian, phrygian, lydian, mixolydian, or locrian", mode_ident.name),
+                );
+                muz_types::KeyMode::Major
+            }
+        };
+        let span = self.finish_node();
+        Some(KeyDecl { root, mode, span })
+    }
+
+    fn parse_form_decl(&mut self) -> Option<FormDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::FormDecl);
+        self.bump_normal(); // form
+        let mut entries = Vec::new();
+        loop {
+            // Stop at newline unless followed by `ident : int` or comma
+            let has_comma = self.eat_normal(SyntaxKind::Comma).is_some();
+            if !has_comma && !entries.is_empty() && self.peek_is_newline_before_token() {
+                break;
+            }
+            // Check lookahead for `<ident> : <int>`
+            let Some((kind, _, _, after_name)) = self.peek_normal() else {
+                break;
+            };
+            if kind != SyntaxKind::Ident && !kind.is_keyword() {
+                break;
+            }
+            // Peek after the identifier to verify `:` follows
+            let mut look = after_name;
+            let bytes = self.src.as_bytes();
+            while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                look += 1;
+            }
+            if bytes.get(look) != Some(&b':') {
+                if entries.is_empty() {
+                    self.error(
+                        "E0101",
+                        ByteSpan {
+                            start: look as u32,
+                            end: look as u32,
+                        },
+                        "expected `:` and bar count in `form` declaration",
+                    );
+                }
+                break;
+            }
+            let section = self.expect_ident_or_kw("section name")?;
+            self.expect_normal(SyntaxKind::Colon, "`:`")?;
+            let bars_tok = self.expect_normal(SyntaxKind::IntLit, "bar count")?;
+            let bars = bars_tok.text.parse::<u32>().unwrap_or(4);
+            let span = ByteSpan {
+                start: section.span.start,
+                end: bars_tok.span.end,
+            };
+            entries.push(FormEntry {
+                section,
+                bars,
+                span,
+            });
+        }
+        let span = self.finish_node();
+        Some(FormDecl { entries, span })
+    }
+
+    // ========================================================================
+    // Modal Harmony Parser: `harmony verse = | Em7 | Cmaj7 | G | D/F# | * 2`
+    // ========================================================================
+
+    fn parse_harmony_decl(&mut self) -> Option<HarmonyDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::HarmonyDecl);
+        self.bump_normal(); // harmony
+        let section = self.parse_section_ref()?;
+        self.eat_normal(SyntaxKind::Eq);
+        let (bars, repeat) = self.parse_harmony_bars()?;
+        let span = self.finish_node();
+        Some(HarmonyDecl {
+            section,
+            bars,
+            repeat,
+            span,
+        })
+    }
+
+    fn parse_harmony_bars(&mut self) -> Option<(Vec<HarmonyBar>, u32)> {
+        let braced = self.eat_normal(SyntaxKind::LBrace).is_some();
+        self.expect_normal(SyntaxKind::Pipe, "`|` to begin harmony bars")?;
+        let mut bars = Vec::new();
+        loop {
+            self.consume_inline_trivia();
+            if braced {
+                self.consume_trivia();
+            }
+            // Check end of bar sequence
+            if self.is_eof() {
+                break;
+            }
+            if braced && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
+                break;
+            }
+            if !braced && self.peek_is_newline_before_token() {
+                break;
+            }
+            if self.peek_normal_kind() == Some(SyntaxKind::Star) {
+                break;
+            }
+            let bar_start = self.pos as u32;
+            let mut atoms = Vec::new();
+            loop {
+                self.consume_inline_trivia();
+                if braced && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
+                    break;
+                }
+                let rem = self.remaining();
+                if rem.is_empty() || rem.starts_with('\n') || rem.starts_with("\r\n") {
+                    break;
+                }
+                if rem.starts_with('|') {
+                    self.pos += 1;
+                    self.push_token(SyntaxKind::Pipe, self.pos - 1, self.pos);
+                    break;
+                }
+                if rem.starts_with("#{") {
+                    if let Some(expr) = self.parse_interpolation() {
+                        atoms.push(HarmonyAtom::Interpolation(expr));
+                    }
+                    continue;
+                }
+                if rem.starts_with('%') {
+                    let s = self.pos;
+                    self.pos += 1;
+                    let tok = self.push_token(SyntaxKind::Percent, s, self.pos);
+                    atoms.push(HarmonyAtom::RepeatPrev(tok.span));
+                    continue;
+                }
+                // Scan chord symbol greedily up to whitespace, `|`, `}`, or comment
+                let s = self.pos;
+                while self.pos < self.src.len() {
+                    let b = self.src.as_bytes()[self.pos];
+                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'}' | b'*') {
+                        break;
+                    }
+                    if b == b'/' && matches!(self.src.as_bytes().get(self.pos + 1), Some(b'/' | b'*')) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos == s {
+                    break;
+                }
+                let tok = self.push_token(SyntaxKind::ChordLit, s, self.pos);
+                if tok.text.eq_ignore_ascii_case("NC") || tok.text == "-" {
+                    atoms.push(HarmonyAtom::NoChord(tok.span));
+                } else {
+                    match parse_chord_spec(&tok.text) {
+                        Ok(spec) => atoms.push(HarmonyAtom::Chord(spec, tok.span)),
+                        Err(msg) => self.error("E0106", tok.span, msg),
+                    }
+                }
+            }
+            let bar_end = self.pos as u32;
+            if !atoms.is_empty() {
+                bars.push(HarmonyBar {
+                    atoms,
+                    span: ByteSpan {
+                        start: bar_start,
+                        end: bar_end,
+                    },
+                });
+            } else {
+                break;
+            }
+            // Check if next non-inline token is `*` or another bar on same line
+            self.consume_inline_trivia();
+            if self.remaining().starts_with('*')
+                || self.remaining().is_empty()
+                || self.remaining().starts_with('\n')
+                || self.remaining().starts_with("\r\n")
+                || (braced && self.remaining().starts_with('}'))
+            {
+                if braced && (self.remaining().starts_with('\n') || self.remaining().starts_with("\r\n")) {
+                    self.consume_trivia();
+                    if self.eat_normal(SyntaxKind::Pipe).is_some() {
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        let repeat = if self.eat_normal(SyntaxKind::Star).is_some() {
+            let tok = self.expect_normal(SyntaxKind::IntLit, "repeat count")?;
+            tok.text.parse::<u32>().unwrap_or(1)
+        } else {
+            1
+        };
+        if braced {
+            self.expect_normal(SyntaxKind::RBrace, "`}`");
+        }
+        Some((bars, repeat))
+    }
+
+    // ========================================================================
+    // Patch Declaration: `patch name(params) : Instrument | Fx { ... }`
+    // ========================================================================
+
+    fn parse_node_stmt(&mut self) -> Option<NodeStmt> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::NodeStmt);
+        self.bump_normal(); // node
+        let name = self.expect_ident_or_kw("node identifier")?;
+        self.expect_normal(SyntaxKind::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        self.eat_normal(SyntaxKind::Semi);
+        let span = self.finish_node();
+        Some(NodeStmt { name, value, span })
+    }
+
+    fn parse_patch_decl(&mut self, is_pub: bool) -> Option<PatchDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::PatchDecl);
+        self.bump_normal(); // patch
+        let name = self.expect_ident_or_kw("patch name")?;
+        let params = self.parse_param_list();
+        let kind = if self.eat_normal(SyntaxKind::Colon).is_some() {
+            let k_ident = self.expect_ident_or_kw("`Instrument` or `Fx`")?;
+            match k_ident.name.as_str() {
+                "Instrument" => PatchKind::Instrument,
+                "Fx" | "FX" => PatchKind::Fx,
+                other => {
+                    self.error(
+                        "E0107",
+                        k_ident.span,
+                        format!("unknown patch kind `{other}`; expected `Instrument` or `Fx`"),
+                    );
+                    PatchKind::Instrument
+                }
+            }
+        } else {
+            PatchKind::Instrument
+        };
+        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let (stmts, tail) = self.parse_block_contents();
+        let mut out_expr = tail.map(|b| *b);
+        for s in &stmts {
+            if let Stmt::Out(e, _) = s {
+                out_expr = Some(e.clone());
+            }
+        }
+        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        let span = self.finish_node();
+        Some(PatchDecl {
+            is_pub,
+            name,
+            params,
+            kind,
+            stmts,
+            out_expr,
+            span,
+        })
+    }
+
+    // ========================================================================
+    // Part & Override Declarations
+    // ========================================================================
+
+    fn parse_part_kind(&mut self) -> Option<PartKind> {
+        let ident = self.expect_ident_or_kw("part voice mode")?;
+        match ident.name.as_str() {
+            "Poly" => Some(PartKind::Poly),
+            "Mono" => Some(PartKind::Mono),
+            "MonoLegato" => Some(PartKind::MonoLegato),
+            "PolyLegato" => Some(PartKind::PolyLegato),
+            "Drums" => Some(PartKind::Drums),
+            "Vocal" => {
+                let mut voice = "default".to_owned();
+                let mut mode = VocalMode::Melody;
+                if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
+                    let args = self.parse_call_args();
+                    for arg in args {
+                        match arg.name.as_ref().map(|i| i.name.as_str()) {
+                            Some("voice") => {
+                                if let ExprKind::StringLit(s) = arg.value.kind {
+                                    voice = s;
+                                }
+                            }
+                            Some("mode") => {
+                                if let ExprKind::Ident(m) = arg.value.kind {
+                                    mode = match m.as_str() {
+                                        "Melody" => VocalMode::Melody,
+                                        "Rap" => VocalMode::Rap,
+                                        "Spoken" => VocalMode::Spoken,
+                                        "Choir" => VocalMode::Choir,
+                                        _ => VocalMode::Melody,
+                                    };
+                                }
+                            }
+                            None => {
+                                if let ExprKind::StringLit(s) = arg.value.kind {
+                                    voice = s;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(PartKind::Vocal { voice, mode })
+            }
+            other => {
+                self.error(
+                    "E0108",
+                    ident.span,
+                    format!("unknown part kind `{other}`; expected Poly, Mono, MonoLegato, PolyLegato, Drums, or Vocal(...)"),
+                );
+                Some(PartKind::Poly)
+            }
+        }
+    }
+
+    fn parse_part_decl(&mut self) -> Option<PartDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::PartDecl);
+        self.bump_normal(); // part
+        let name = self.expect_ident_or_kw("part name")?;
+        let section = if self.eat_normal(SyntaxKind::KwIn).is_some() {
+            self.parse_section_ref()
+        } else {
+            None
+        };
+        let kind = if self.eat_normal(SyntaxKind::Colon).is_some() {
+            self.parse_part_kind()?
+        } else {
+            PartKind::Poly
+        };
+        let body = self.parse_part_body()?;
+        let span = self.finish_node();
+        Some(PartDecl {
+            name,
+            section,
+            kind,
+            body,
+            span,
+        })
+    }
+
+    fn parse_bar_range_brackets(&mut self) -> Option<BarRange> {
+        if self.peek_normal_kind() != Some(SyntaxKind::LBracket) {
+            return None;
+        }
+        let open = self.bump_normal()?;
+        self.eat_normal(SyntaxKind::KwBars);
+        let start_tok = self.expect_normal(SyntaxKind::IntLit, "start bar number")?;
+        self.expect_normal(SyntaxKind::DotDot, "`..`")?;
+        let end_tok = self.expect_normal(SyntaxKind::IntLit, "end bar number")?;
+        let close = self.expect_normal(SyntaxKind::RBracket, "`]`")?;
+        Some(BarRange {
+            start_bar: start_tok.text.parse().unwrap_or(1),
+            end_bar: end_tok.text.parse().unwrap_or(1),
+            span: ByteSpan {
+                start: open.span.start,
+                end: close.span.end,
+            },
+        })
+    }
+
+    fn parse_override_decl(&mut self) -> Option<OverrideDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::OverrideDecl);
+        self.bump_normal(); // override
+        let section = self.parse_section_ref()?;
+        self.expect_normal(SyntaxKind::Slash, "`/`")?;
+        let part = self.expect_ident_or_kw("part name")?;
+        let bars = self.parse_bar_range_brackets();
+        let body = self.parse_part_body()?;
+        let span = self.finish_node();
+        Some(OverrideDecl {
+            section,
+            part,
+            bars,
+            body,
+            span,
+        })
+    }
+
+    fn parse_part_body(&mut self) -> Option<PartBody> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::Block);
+        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let mut local_meter = None;
+        let mut local_harmony = None;
+        let mut score = None;
+        let mut drums = None;
+        let mut lyrics = None;
+        let mut modifiers = Vec::new();
+
+        loop {
+            if self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.peek_normal().is_none() {
+                break;
+            }
+            let before = self.pos;
+            match self.peek_normal_kind() {
+                Some(SyntaxKind::KwMeter) => {
+                    self.bump_normal();
+                    local_meter = self.parse_meter_value();
+                }
+                Some(SyntaxKind::KwHarmony) => {
+                    self.bump_normal();
+                    self.eat_normal(SyntaxKind::Eq);
+                    local_harmony = self.parse_harmony_bars();
+                }
+                Some(SyntaxKind::KwScore) => {
+                    score = self.parse_score_block();
+                }
+                Some(SyntaxKind::KwDrums) => {
+                    drums = self.parse_drums_block();
+                }
+                Some(SyntaxKind::KwLyrics) => {
+                    self.consume_trivia();
+                    self.start_node(SyntaxKind::LyricsClause);
+                    self.bump_normal();
+                    if let Some((text, sp)) = self.expect_string_lit() {
+                        lyrics = Some((text, sp));
+                    }
+                    self.finish_node();
+                }
+                Some(SyntaxKind::KwWith) => {
+                    self.consume_trivia();
+                    self.start_node(SyntaxKind::WithClause);
+                    self.bump_normal();
+                    loop {
+                        if let Some(m) = self.parse_expr() {
+                            modifiers.push(m);
+                        }
+                        if self.eat_normal(SyntaxKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    self.finish_node();
+                }
+                _ => {
+                    if let Some(tok) = self.bump_normal() {
+                        self.error(
+                            "E0109",
+                            tok.span,
+                            format!("unexpected `{}` inside part body", tok.text),
+                        );
+                    }
+                }
+            }
+            if self.pos == before {
+                self.bump_normal();
+            }
+        }
+        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        let span = self.finish_node();
+        Some(PartBody {
+            local_meter,
+            local_harmony,
+            score,
+            drums,
+            lyrics,
+            modifiers,
+            span,
+        })
+    }
+
+    // ========================================================================
+    // Modal Score Parser: `score { | [^1 ^3 ^5 ^7]:e. [:x]:s r:e | * 8 }`
+    // ========================================================================
+
+    fn parse_score_block(&mut self) -> Option<ScoreBlock> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::ScoreBlock);
+        self.bump_normal(); // score
+        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let mut segments = Vec::new();
+        loop {
+            self.consume_trivia();
+            if self.is_eof() || self.remaining().starts_with('}') {
+                break;
+            }
+            let seg_start = self.pos as u32;
+            let mut bars = Vec::new();
+            if self.remaining().starts_with('|') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::Pipe, s, self.pos);
+            }
+            loop {
+                self.consume_trivia();
+                if self.is_eof()
+                    || self.remaining().starts_with('}')
+                    || self.remaining().starts_with('*')
+                {
+                    break;
+                }
+                let bar = self.parse_score_bar();
+                let had_items = !bar.items.is_empty();
+                if had_items {
+                    bars.push(bar);
+                }
+                // Check if `*` repeat follows right after the closing `|`
+                self.consume_inline_trivia();
+                if self.remaining().starts_with('*') {
+                    break;
+                }
+                self.consume_trivia();
+                if self.is_eof() || self.remaining().starts_with('}') {
+                    break;
+                }
+                if self.remaining().starts_with('|') {
+                    // Opening `|` on a new line
+                    let s = self.pos;
+                    self.pos += 1;
+                    self.push_token(SyntaxKind::Pipe, s, self.pos);
+                } else if !had_items {
+                    // Avoid infinite loop
+                    break;
+                }
+            }
+            let repeat = if self.eat_normal(SyntaxKind::Star).is_some() {
+                self.expect_normal(SyntaxKind::IntLit, "bar repeat count")
+                    .and_then(|t| t.text.parse::<u32>().ok())
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let seg_end = self.pos as u32;
+            if !bars.is_empty() {
+                segments.push(ScoreSegment {
+                    bars,
+                    repeat,
+                    span: ByteSpan {
+                        start: seg_start,
+                        end: seg_end,
+                    },
+                });
+            }
+        }
+        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        let span = self.finish_node();
+        Some(ScoreBlock { segments, span })
+    }
+
+    fn parse_score_bar(&mut self) -> ScoreBar {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::ScoreBar);
+        let mut items = Vec::new();
+        let mut pending_slur_open = false;
+
+        loop {
+            self.consume_inline_trivia();
+            let rem = self.remaining();
+            if rem.is_empty() || rem.starts_with('}') || rem.starts_with('*') {
+                break;
+            }
+            if rem.starts_with('\n') || rem.starts_with("\r\n") {
+                self.consume_trivia();
+                continue;
+            }
+            if rem.starts_with('|') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::Pipe, s, self.pos);
+                break;
+            }
+            if rem.starts_with('(') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::LParen, s, self.pos);
+                pending_slur_open = true;
+                continue;
+            }
+            if rem.starts_with(')') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::RParen, s, self.pos);
+                if let Some(
+                    ScoreItem::Note { slur_end, .. } | ScoreItem::Chord { slur_end, .. },
+                ) = items.last_mut()
+                {
+                    *slur_end = true;
+                }
+                continue;
+            }
+            if rem.starts_with("#{") {
+                if let Some(expr) = self.parse_interpolation() {
+                    let sp = expr.span;
+                    items.push(ScoreItem::Interpolation { expr, span: sp });
+                }
+                continue;
+            }
+            if rem.starts_with('[') {
+                if let Some(mut chord) = self.parse_score_chord() {
+                    if pending_slur_open {
+                        if let ScoreItem::Chord { slur_start, .. } = &mut chord {
+                            *slur_start = true;
+                        }
+                        pending_slur_open = false;
+                    }
+                    items.push(chord);
+                }
+                continue;
+            }
+            // Rest: `r` followed by `:`, whitespace, `|`, `)`, `(`, or `}`
+            if rem.starts_with('r')
+                && rem
+                    .as_bytes()
+                    .get(1)
+                    .is_none_or(|b| matches!(b, b':' | b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'}' | b'(' | b')'))
+            {
+                let s = self.pos;
+                self.pos += 1;
+                let tok = self.push_token(SyntaxKind::RestLit, s, self.pos);
+                let duration = self.try_parse_duration();
+                let end = duration.map_or(tok.span.end, |d| d.span.end);
+                items.push(ScoreItem::Rest {
+                    duration,
+                    span: ByteSpan {
+                        start: tok.span.start,
+                        end,
+                    },
+                });
+                continue;
+            }
+            // Single note / chord degree / mute
+            let before = self.pos;
+            if let Some(mut note) = self.parse_score_note() {
+                if pending_slur_open {
+                    if let ScoreItem::Note { slur_start, .. } = &mut note {
+                        *slur_start = true;
+                    }
+                    pending_slur_open = false;
+                }
+                items.push(note);
+                continue;
+            }
+            if self.pos == before {
+                let s = self.pos;
+                self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
+                let tok = self.push_token(SyntaxKind::ErrorToken, s, self.pos);
+                self.error(
+                    "E0110",
+                    tok.span,
+                    format!("unexpected token `{}` inside `score` block", tok.text),
+                );
+            }
+        }
+        let span = self.finish_node();
+        ScoreBar { items, span }
+    }
+
+    fn parse_score_chord(&mut self) -> Option<ScoreItem> {
+        self.start_node(SyntaxKind::ScoreChord);
+        let s = self.pos;
+        self.pos += 1;
+        self.push_token(SyntaxKind::LBracket, s, self.pos);
+        let mut pitches = Vec::new();
+        loop {
+            self.consume_inline_trivia();
+            let rem = self.remaining();
+            if rem.is_empty() || rem.starts_with(']') || rem.starts_with('|') || rem.starts_with('}') {
+                break;
+            }
+            if let Some(gp) = self.parse_gliding_pitch() {
+                pitches.push(gp);
+            } else {
+                let err_s = self.pos;
+                self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
+                let tok = self.push_token(SyntaxKind::ErrorToken, err_s, self.pos);
+                self.error(
+                    "E0110",
+                    tok.span,
+                    format!("unexpected `{}` inside chord `[...]`", tok.text),
+                );
+            }
+        }
+        if self.remaining().starts_with(']') {
+            let cs = self.pos;
+            self.pos += 1;
+            self.push_token(SyntaxKind::RBracket, cs, self.pos);
+        } else {
+            let p = self.pos as u32;
+            self.error("E0110", ByteSpan { start: p, end: p }, "expected `]` to close chord");
+        }
+        let duration = self.try_parse_duration();
+        let (slur_start, slur_end, annotations) = self.parse_post_note_modifiers();
+        let span = self.finish_node();
+        Some(ScoreItem::Chord {
+            pitches,
+            duration,
+            annotations,
+            slur_start,
+            slur_end,
+            span,
+        })
+    }
+
+    fn parse_score_note(&mut self) -> Option<ScoreItem> {
+        self.start_node(SyntaxKind::ScoreNote);
+        let Some(pitch) = self.parse_gliding_pitch() else {
+            self.finish_node();
+            return None;
+        };
+        let duration = self.try_parse_duration();
+        let (slur_start, slur_end, annotations) = self.parse_post_note_modifiers();
+        let span = self.finish_node();
+        Some(ScoreItem::Note {
+            pitch,
+            duration,
+            annotations,
+            slur_start,
+            slur_end,
+            span,
+        })
+    }
+
+    fn parse_post_note_modifiers(&mut self) -> (bool, bool, Vec<NoteAnnotation>) {
+        let mut slur_start = false;
+        let mut slur_end = false;
+        let mut annotations = Vec::new();
+        loop {
+            if self.remaining().starts_with('(') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::LParen, s, self.pos);
+                slur_start = true;
+                continue;
+            }
+            if self.remaining().starts_with(')') {
+                let s = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::RParen, s, self.pos);
+                slur_end = true;
+                continue;
+            }
+            if self.remaining().starts_with('@') {
+                if let Some(ann) = self.parse_note_annotation() {
+                    annotations.push(ann);
+                }
+                continue;
+            }
+            break;
+        }
+        (slur_start, slur_end, annotations)
+    }
+
+    fn parse_note_annotation(&mut self) -> Option<NoteAnnotation> {
+        let at_start = self.pos;
+        self.pos += 1;
+        self.push_token(SyntaxKind::At, at_start, self.pos);
+        let name_start = self.pos;
+        while self.pos < self.src.len() && is_ident_continue(self.src.as_bytes()[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos == name_start {
+            self.error(
+                "E0111",
+                ByteSpan {
+                    start: at_start as u32,
+                    end: self.pos as u32,
+                },
+                "expected annotation name after `@`",
+            );
+            return None;
+        }
+        let name_tok = self.push_token(SyntaxKind::Ident, name_start, self.pos);
+        if self.remaining().starts_with('(') {
+            let args = self.parse_call_args();
+            let end = self.pos as u32;
+            let span = ByteSpan {
+                start: at_start as u32,
+                end,
+            };
+            let first_expr = args.into_iter().next().map(|a| a.value);
+            match name_tok.text.as_str() {
+                "vel" | "velocity" => first_expr.map(|expr| NoteAnnotation::Velocity { expr, span }),
+                "glide" => first_expr.map(|expr| NoteAnnotation::Glide { expr, span }),
+                _ => Some(NoteAnnotation::Articulation {
+                    name: name_tok.text,
+                    span,
+                }),
+            }
+        } else {
+            let span = ByteSpan {
+                start: at_start as u32,
+                end: name_tok.span.end,
+            };
+            if let Some(vel) = dynamic_velocity(&name_tok.text) {
+                Some(NoteAnnotation::Dynamic {
+                    name: name_tok.text,
+                    velocity: vel,
+                    span,
+                })
+            } else {
+                Some(NoteAnnotation::Articulation {
+                    name: name_tok.text,
+                    span,
+                })
+            }
+        }
+    }
+
+    fn parse_gliding_pitch(&mut self) -> Option<GlidingPitch> {
+        let start = self.pos as u32;
+        let from = self.parse_pitch_atom()?;
+        let mut to = None;
+        let mut tie_next = false;
+        if self.remaining().starts_with("~>") {
+            let s = self.pos;
+            self.pos += 2;
+            self.push_token(SyntaxKind::TildeArrow, s, self.pos);
+            to = self.parse_pitch_atom();
+            if to.is_none() {
+                let p = self.pos as u32;
+                self.error(
+                    "E0110",
+                    ByteSpan { start: p, end: p },
+                    "expected target pitch after `~>`",
+                );
+            }
+        } else if self.remaining().starts_with('~') {
+            let s = self.pos;
+            self.pos += 1;
+            self.push_token(SyntaxKind::Tilde, s, self.pos);
+            tie_next = true;
+        }
+        let end = self.pos as u32;
+        Some(GlidingPitch {
+            from,
+            to,
+            tie_next,
+            span: ByteSpan { start, end },
+        })
+    }
+
+    fn parse_pitch_atom(&mut self) -> Option<PitchAtom> {
+        let rem = self.remaining();
+        let s = self.pos;
+        // Percussive mute `:x` or `x`
+        if rem.starts_with(":x") {
+            self.pos += 2;
+            let tok = self.push_token(SyntaxKind::MuteLit, s, self.pos);
+            return Some(PitchAtom::Mute(tok.span));
+        }
+        if rem.starts_with('x')
+            && rem
+                .as_bytes()
+                .get(1)
+                .is_none_or(|b| matches!(b, b':' | b' ' | b'\t' | b']' | b'|' | b')' | b'(' | b'@' | b'\n'))
+        {
+            self.pos += 1;
+            let tok = self.push_token(SyntaxKind::MuteLit, s, self.pos);
+            return Some(PitchAtom::Mute(tok.span));
+        }
+
+        // Chord degree: `^1`, `#^4`, `b^7`, `^3_5` (optional `_octave`)
+        if rem.starts_with('^') || rem.starts_with("#^") || rem.starts_with("b^") {
+            let (mut i, accidental): (usize, i8) = if rem.starts_with("#^") {
+                (2, 1)
+            } else if rem.starts_with("b^") {
+                (2, -1)
+            } else {
+                (1, 0)
+            };
+            let deg_start = i;
+            if rem.as_bytes().get(i) == Some(&b'-') {
+                i += 1;
+            }
+            while rem.as_bytes().get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+            if i == deg_start {
+                return None;
+            }
+            let degree = rem[deg_start..i].parse::<i8>().unwrap_or(1);
+            let mut octave: i8 = 4;
+            if rem.as_bytes().get(i) == Some(&b'_') {
+                let oct_start = i + 1;
+                let mut j = oct_start;
+                if rem.as_bytes().get(j) == Some(&b'-') {
+                    j += 1;
+                }
+                while rem.as_bytes().get(j).is_some_and(|b| b.is_ascii_digit()) {
+                    j += 1;
+                }
+                if j > oct_start {
+                    octave = rem[oct_start..j].parse::<i8>().unwrap_or(4);
+                    i = j;
+                }
+            }
+            self.pos += i;
+            let tok = self.push_token(SyntaxKind::DegreeLit, s, self.pos);
+            return Some(PitchAtom::ChordDegree {
+                degree,
+                accidental,
+                octave,
+                span: tok.span,
+            });
+        }
+
+        // Scientific pitch: `[a-gA-G][#b]?-?[0-9]`
+        if let Some(len) = scan_any_pitch_lit(rem) {
+            let text = rem[..len].to_owned();
+            if let Some(midi) = parse_scientific_pitch(&text) {
+                self.pos += len;
+                let tok = self.push_token(SyntaxKind::PitchLit, s, self.pos);
+                return Some(PitchAtom::Scientific {
+                    text,
+                    midi,
+                    span: tok.span,
+                });
+            }
+        }
+        None
+    }
+
+    fn try_parse_duration(&mut self) -> Option<DurationSpec> {
+        if !self.remaining().starts_with(':') {
+            return None;
+        }
+        let s = self.pos;
+        let rem = &self.remaining()[1..];
+        let mut i = 0;
+        let bytes = rem.as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        let (mut numer, mut denom): (i64, i64) = match bytes[0] {
+            b'w' => {
+                i = 1;
+                (4, 1)
+            }
+            b'h' => {
+                i = 1;
+                (2, 1)
+            }
+            b'q' => {
+                i = 1;
+                (1, 1)
+            }
+            b'e' => {
+                i = 1;
+                (1, 2)
+            }
+            b's' => {
+                i = 1;
+                (1, 4)
+            }
+            b't' => {
+                i = 1;
+                (1, 8)
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let n = rem[..i].parse::<i64>().unwrap_or(1);
+                if bytes.get(i) == Some(&b'/') {
+                    i += 1;
+                    let d_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let d = rem[d_start..i].parse::<i64>().unwrap_or(1).max(1);
+                    (n, d)
+                } else {
+                    (n, 1)
+                }
+            }
+            _ => return None,
+        };
+        // Dotted durations: `.` -> *3/2, `..` -> *7/4
+        if rem[i..].starts_with("..") {
+            numer *= 7;
+            denom *= 4;
+            i += 2;
+        } else if rem[i..].starts_with('.') {
+            numer *= 3;
+            denom *= 2;
+            i += 1;
+        }
+        // Tuplet divisor: `/3`, `/5`, etc.
+        if bytes.get(i) == Some(&b'/') {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let div = rem[i + 1..j].parse::<i64>().unwrap_or(1).max(1);
+                denom *= div;
+                i = j;
+            }
+        }
+        self.pos = s + 1 + i;
+        let tok = self.push_token(SyntaxKind::DurationLit, s, self.pos);
+        Some(DurationSpec {
+            beats_numer: numer,
+            beats_denom: denom,
+            span: tok.span,
+        })
+    }
+
+    // ========================================================================
+    // Modal Drums Parser:
+    // `drums { | kick: x . . . x . . . | snare: . . x . . . x . | * N }`
+    // ========================================================================
+
+    fn parse_drums_block(&mut self) -> Option<DrumsBlock> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::DrumsBlock);
+        self.bump_normal(); // drums
+        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let mut groups = Vec::new();
+        loop {
+            self.consume_trivia();
+            if self.is_eof() || self.remaining().starts_with('}') {
+                break;
+            }
+            let group_start = self.pos as u32;
+            let mut lanes = Vec::new();
+            loop {
+                self.consume_trivia();
+                if self.is_eof()
+                    || self.remaining().starts_with('}')
+                    || self.remaining().starts_with('*')
+                {
+                    break;
+                }
+                if self.remaining().starts_with('|') {
+                    let s = self.pos;
+                    self.pos += 1;
+                    self.push_token(SyntaxKind::Pipe, s, self.pos);
+                    self.consume_inline_trivia();
+                    // Trailing pipe before `*` or newline or `}`
+                    if self.remaining().starts_with('*')
+                        || self.remaining().starts_with('}')
+                        || self.remaining().starts_with('\n')
+                        || self.remaining().starts_with("\r\n")
+                        || self.remaining().is_empty()
+                    {
+                        continue;
+                    }
+                }
+                if let Some(lane) = self.parse_drum_lane() {
+                    lanes.push(lane);
+                } else {
+                    break;
+                }
+            }
+            let repeat = if self.eat_normal(SyntaxKind::Star).is_some() {
+                self.expect_normal(SyntaxKind::IntLit, "drum repeat count")
+                    .and_then(|t| t.text.parse::<u32>().ok())
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let group_end = self.pos as u32;
+            if !lanes.is_empty() {
+                groups.push(DrumGroup {
+                    lanes,
+                    repeat,
+                    span: ByteSpan {
+                        start: group_start,
+                        end: group_end,
+                    },
+                });
+            } else {
+                break;
+            }
+        }
+        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        let span = self.finish_node();
+        Some(DrumsBlock { groups, span })
+    }
+
+    fn parse_drum_lane(&mut self) -> Option<DrumLane> {
+        self.consume_inline_trivia();
+        let rem = self.remaining();
+        if rem.is_empty() || !is_ident_start(rem.as_bytes()[0]) {
+            return None;
+        }
+        self.start_node(SyntaxKind::DrumLane);
+        let name_s = self.pos;
+        while self.pos < self.src.len() && is_ident_continue(self.src.as_bytes()[self.pos]) {
+            self.pos += 1;
+        }
+        let name_tok = self.push_token(SyntaxKind::Ident, name_s, self.pos);
+        let name = Ident {
+            name: name_tok.text,
+            span: name_tok.span,
+        };
+        self.consume_inline_trivia();
+        if self.remaining().starts_with(':') {
+            let cs = self.pos;
+            self.pos += 1;
+            self.push_token(SyntaxKind::Colon, cs, self.pos);
+        } else {
+            let p = self.pos as u32;
+            self.error("E0112", ByteSpan { start: p, end: p }, "expected `:` after drum lane name");
+        }
+        let mut steps = Vec::new();
+        loop {
+            self.consume_inline_trivia();
+            let rem = self.remaining();
+            if rem.is_empty()
+                || rem.starts_with('|')
+                || rem.starts_with('}')
+                || rem.starts_with('*')
+                || rem.starts_with('\n')
+                || rem.starts_with("\r\n")
+            {
+                break;
+            }
+            let b = rem.as_bytes()[0];
+            let step = match b {
+                b'x' => Some(DrumStepKind::Hit),
+                b'X' => Some(DrumStepKind::Accent),
+                b'o' | b'O' => Some(DrumStepKind::Open),
+                b'g' | b'G' => Some(DrumStepKind::Ghost),
+                b'.' | b'-' => Some(DrumStepKind::Rest),
+                _ => None,
+            };
+            if let Some(kind) = step {
+                let ss = self.pos;
+                self.pos += 1;
+                let tok = self.push_token(SyntaxKind::DrumStepLit, ss, self.pos);
+                steps.push((kind, tok.span));
+            } else {
+                let ss = self.pos;
+                self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
+                let tok = self.push_token(SyntaxKind::ErrorToken, ss, self.pos);
+                self.error(
+                    "E0112",
+                    tok.span,
+                    format!("invalid drum step `{}`; expected x, X, o, g, or .", tok.text),
+                );
+            }
+        }
+        let span = self.finish_node();
+        Some(DrumLane { name, steps, span })
+    }
+
+    // ========================================================================
+    // Track, Bus, Automate, Gate
+    // ========================================================================
+
+    fn parse_optional_gain_at(&mut self) -> Option<(f32, ByteSpan)> {
+        if self.eat_normal(SyntaxKind::At).is_none() {
+            return None;
+        }
+        let expr = self.parse_unary_expr()?;
+        let val = eval_db_expr(&expr).unwrap_or(0.0);
+        Some((val as f32, expr.span))
+    }
+
+    fn parse_track_decl(&mut self) -> Option<TrackDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::TrackDecl);
+        self.bump_normal(); // track
+        let name = self.expect_ident_or_kw("track name")?;
+        self.expect_normal(SyntaxKind::Eq, "`=`")?;
+
+        let mut stages = Vec::new();
+        stages.push(self.parse_stage_expr()?);
+        while self.eat_normal(SyntaxKind::Arrow).is_some() {
+            stages.push(self.parse_stage_expr()?);
+        }
+        let gain_db = self.parse_optional_gain_at();
+        let span = self.finish_node();
+
+        if stages.len() < 2 {
+            self.error(
+                "E0113",
+                span,
+                "track declaration requires at least `<device> -> <bus>`",
+            );
+            return None;
+        }
+        let bus_expr = stages.pop().unwrap();
+        let output_bus = match bus_expr.kind {
+            ExprKind::Ident(b) => Ident {
+                name: b,
+                span: bus_expr.span,
+            },
+            _ => {
+                self.error("E0113", bus_expr.span, "expected target bus identifier");
+                Ident {
+                    name: "master".to_owned(),
+                    span: bus_expr.span,
+                }
+            }
+        };
+
+        let (part, device, inserts) = match stages.len() {
+            1 => (None, stages.remove(0), Vec::new()),
+            2 => {
+                let first = stages.remove(0);
+                let second = stages.remove(0);
+                let second_is_fx_list = matches!(second.kind, ExprKind::List(_));
+                if second_is_fx_list {
+                    let fx = unwrap_fx_list(second);
+                    (None, first, fx)
+                } else if let ExprKind::Ident(part_name) = first.kind {
+                    (
+                        Some(Ident {
+                            name: part_name,
+                            span: first.span,
+                        }),
+                        second,
+                        Vec::new(),
+                    )
+                } else {
+                    (None, first, vec![second])
+                }
+            }
+            _ => {
+                let first = stages.remove(0);
+                let second = stages.remove(0);
+                let mut fx = Vec::new();
+                for s in stages {
+                    fx.extend(unwrap_fx_list(s));
+                }
+                let part = match first.kind {
+                    ExprKind::Ident(part_name) => Some(Ident {
+                        name: part_name,
+                        span: first.span,
+                    }),
+                    _ => {
+                        self.error("E0113", first.span, "expected part identifier before `->`");
+                        None
+                    }
+                };
+                (part, second, fx)
+            }
+        };
+
+        Some(TrackDecl {
+            name,
+            part,
+            device,
+            inserts,
+            output_bus,
+            gain_db,
+            span,
+        })
+    }
+
+    fn parse_bus_decl(&mut self) -> Option<BusDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::BusDecl);
+        self.bump_normal(); // bus
+        let name = self.expect_ident_or_kw("bus name")?;
+        self.expect_normal(SyntaxKind::Eq, "`=`")?;
+
+        let mut inserts = Vec::new();
+        let mut output_bus = None;
+        if self.peek_normal_kind() != Some(SyntaxKind::Arrow)
+            && self.peek_normal_kind() != Some(SyntaxKind::At)
+        {
+            if let Some(expr) = self.parse_stage_expr() {
+                inserts = unwrap_fx_list(expr);
+            }
+        }
+        if self.eat_normal(SyntaxKind::Arrow).is_some() {
+            output_bus = self.expect_ident_or_kw("target bus name");
+        }
+        let gain_db = self.parse_optional_gain_at();
+        let span = self.finish_node();
+        Some(BusDecl {
+            name,
+            inserts,
+            output_bus,
+            gain_db,
+            span,
+        })
+    }
+
+    fn parse_automate_decl(&mut self) -> Option<AutomateDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::AutomateDecl);
+        self.bump_normal(); // automate
+        let mut target_path = Vec::new();
+        target_path.push(self.expect_ident_or_kw("automation target")?);
+        while self.eat_normal(SyntaxKind::Dot).is_some() {
+            target_path.push(self.expect_ident_or_kw("parameter name")?);
+        }
+        self.expect_normal(SyntaxKind::KwIn, "`in`")?;
+        let section = self.parse_section_ref()?;
+        let bars = self.parse_bar_range_brackets();
+        self.expect_normal(SyntaxKind::Colon, "`:`")?;
+        let from = self.parse_additive_expr()?;
+        self.expect_normal(SyntaxKind::Arrow, "`->`")?;
+        let to = self.parse_additive_expr()?;
+        let smooth = if self.eat_normal(SyntaxKind::KwSmooth).is_some() {
+            true
+        } else {
+            self.eat_normal(SyntaxKind::KwLinear);
+            false
+        };
+        let span = self.finish_node();
+        Some(AutomateDecl {
+            target_path,
+            section,
+            bars,
+            from,
+            to,
+            smooth,
+            span,
+        })
+    }
+
+    fn parse_gate_decl(&mut self) -> Option<GateDecl> {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::GateDecl);
+        self.bump_normal(); // gate
+        let target = self.expect_ident_or_kw("gate target")?;
+        self.expect_normal(SyntaxKind::Colon, "`:`")?;
+        let mut rules = Vec::new();
+        loop {
+            let name = self.expect_ident_or_kw("gate rule name")?;
+            let args = if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
+                self.parse_call_args()
+            } else {
+                Vec::new()
+            };
+            let end = self.pos as u32;
+            rules.push(GateRuleAst {
+                span: ByteSpan {
+                    start: name.span.start,
+                    end,
+                },
+                name,
+                args,
+            });
+            if self.eat_normal(SyntaxKind::Comma).is_none() {
+                break;
+            }
+        }
+        let span = self.finish_node();
+        Some(GateDecl {
+            target,
+            rules,
+            span,
+        })
+    }
+
+    // ========================================================================
+    // Expressions
+    // ========================================================================
+
+    fn parse_interpolation(&mut self) -> Option<Expr> {
+        self.start_node(SyntaxKind::Interpolation);
+        let s = self.pos;
+        self.pos += 2; // #{
+        self.push_token(SyntaxKind::HashLBrace, s, self.pos);
+        let expr = self.parse_expr()?;
+        self.expect_normal(SyntaxKind::RBrace, "`}` to close `#{...}` interpolation");
+        self.finish_node();
+        Some(expr)
+    }
+
+    /// Parses a single pipeline stage (stops before `->` and `@`).
+    fn parse_stage_expr(&mut self) -> Option<Expr> {
+        self.parse_postfix_expr()
+    }
+
+    fn parse_expr(&mut self) -> Option<Expr> {
+        self.parse_send_expr()
+    }
+
+    fn parse_send_expr(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_range_expr()?;
+        if self.eat_normal(SyntaxKind::At).is_some() {
+            let rhs = self.parse_range_expr()?;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::SendAt,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_range_expr(&mut self) -> Option<Expr> {
+        // Prefix comparison in gate rules: `< -1.0dBTP`, `> 0.95`
+        if let Some(op) = match self.peek_normal_kind() {
+            Some(SyntaxKind::Lt) => Some(BinaryOp::Lt),
+            Some(SyntaxKind::LtEq) => Some(BinaryOp::LtEq),
+            Some(SyntaxKind::Gt) => Some(BinaryOp::Gt),
+            Some(SyntaxKind::GtEq) => Some(BinaryOp::GtEq),
+            _ => None,
+        } {
+            let tok = self.bump_normal()?;
+            let rhs = self.parse_comparison_expr()?;
+            let span = ByteSpan {
+                start: tok.span.start,
+                end: rhs.span.end,
+            };
+            return Some(Expr {
+                kind: ExprKind::PrefixCmp {
+                    op,
+                    rhs: Box::new(rhs),
+                },
+                span,
+            });
+        }
+        let mut lhs = self.parse_comparison_expr()?;
+        if self.eat_normal(SyntaxKind::DotDot).is_some() {
+            let rhs = self.parse_comparison_expr()?;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Range,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        } else if self.eat_normal(SyntaxKind::Arrow).is_some() {
+            let rhs = self.parse_comparison_expr()?;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Arrow,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_comparison_expr(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_additive_expr()?;
+        while let Some(op) = match self.peek_normal_kind() {
+            Some(SyntaxKind::EqEq) => Some(BinaryOp::Eq),
+            Some(SyntaxKind::NotEq) => Some(BinaryOp::NotEq),
+            Some(SyntaxKind::Lt) => Some(BinaryOp::Lt),
+            Some(SyntaxKind::LtEq) => Some(BinaryOp::LtEq),
+            Some(SyntaxKind::Gt) => Some(BinaryOp::Gt),
+            Some(SyntaxKind::GtEq) => Some(BinaryOp::GtEq),
+            _ => None,
+        } {
+            self.bump_normal();
+            let rhs = self.parse_additive_expr()?;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_additive_expr(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_mul_expr()?;
+        while let Some(op) = match self.peek_normal_kind() {
+            Some(SyntaxKind::Plus) => Some(BinaryOp::Add),
+            Some(SyntaxKind::Minus) => Some(BinaryOp::Sub),
+            _ => None,
+        } {
+            self.bump_normal();
+            let rhs = self.parse_mul_expr()?;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul_expr(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_unary_expr()?;
+        while let Some(op) = match self.peek_normal_kind() {
+            Some(SyntaxKind::Star) => Some(BinaryOp::Mul),
+            Some(SyntaxKind::Slash) => Some(BinaryOp::Div),
+            _ => None,
+        } {
+            self.bump_normal();
+            let rhs = self.parse_unary_expr()?;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary_expr(&mut self) -> Option<Expr> {
+        match self.peek_normal_kind() {
+            Some(SyntaxKind::Minus) => {
+                let tok = self.bump_normal()?;
+                let inner = self.parse_unary_expr()?;
+                let span = ByteSpan {
+                    start: tok.span.start,
+                    end: inner.span.end,
+                };
+                Some(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(inner),
+                    },
+                    span,
+                })
+            }
+            Some(SyntaxKind::Plus) => {
+                let tok = self.bump_normal()?;
+                let inner = self.parse_unary_expr()?;
+                let span = ByteSpan {
+                    start: tok.span.start,
+                    end: inner.span.end,
+                };
+                Some(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Pos,
+                        expr: Box::new(inner),
+                    },
+                    span,
+                })
+            }
+            Some(SyntaxKind::Bang) => {
+                let tok = self.bump_normal()?;
+                let inner = self.parse_unary_expr()?;
+                let span = ByteSpan {
+                    start: tok.span.start,
+                    end: inner.span.end,
+                };
+                Some(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(inner),
+                    },
+                    span,
+                })
+            }
+            _ => self.parse_postfix_expr(),
+        }
+    }
+
+    fn parse_postfix_expr(&mut self) -> Option<Expr> {
+        let mut expr = self.parse_primary_expr()?;
+        loop {
+            if self.eat_normal(SyntaxKind::Dot).is_some() {
+                let field = self.expect_ident_or_kw("field name")?;
+                let span = ByteSpan {
+                    start: expr.span.start,
+                    end: field.span.end,
+                };
+                expr = Expr {
+                    kind: ExprKind::Field {
+                        base: Box::new(expr),
+                        field,
+                    },
+                    span,
+                };
+            } else if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
+                let args = self.parse_call_args();
+                let span = ByteSpan {
+                    start: expr.span.start,
+                    end: self.pos as u32,
+                };
+                expr = Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(expr),
+                        args,
+                    },
+                    span,
+                };
+            } else {
+                break;
+            }
+        }
+        Some(expr)
+    }
+
+    fn parse_call_args(&mut self) -> Vec<CallArg> {
+        let mut args = Vec::new();
+        self.consume_trivia();
+        self.start_node(SyntaxKind::ArgList);
+        if self.expect_normal(SyntaxKind::LParen, "`(`").is_none() {
+            self.finish_node();
+            return args;
+        }
+        loop {
+            if self.peek_normal_kind() == Some(SyntaxKind::RParen) || self.peek_normal().is_none() {
+                break;
+            }
+            self.consume_trivia();
+            self.start_node(SyntaxKind::Arg);
+            // Check for named argument `<ident> = <expr>`
+            let named = if let Some((kind, _, _, after_ident)) = self.peek_normal() {
+                if kind == SyntaxKind::Ident || kind.is_keyword() {
+                    let mut p = after_ident;
+                    let bytes = self.src.as_bytes();
+                    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                        p += 1;
+                    }
+                    bytes.get(p) == Some(&b'=') && bytes.get(p + 1) != Some(&b'=')
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let arg = if named {
+                let name = self.expect_ident_or_kw("argument name");
+                self.expect_normal(SyntaxKind::Eq, "`=`");
+                let value = self.parse_expr();
+                let span = self.finish_node();
+                value.map(|v| CallArg { name, value: v, span })
+            } else {
+                let value = self.parse_expr();
+                let span = self.finish_node();
+                value.map(|v| CallArg {
+                    name: None,
+                    value: v,
+                    span,
+                })
+            };
+
+            if let Some(a) = arg {
+                // Support space-separated modifier idiom like `strum(down 4ms)`!
+                let is_direction_word = a.name.is_none()
+                    && matches!(&a.value.kind, ExprKind::Ident(s) if s == "down" || s == "up");
+                args.push(a);
+                if is_direction_word
+                    && !matches!(
+                        self.peek_normal_kind(),
+                        Some(SyntaxKind::Comma | SyntaxKind::RParen) | None
+                    )
+                {
+                    if let Some(extra) = self.parse_expr() {
+                        let sp = extra.span;
+                        args.push(CallArg {
+                            name: None,
+                            value: extra,
+                            span: sp,
+                        });
+                    }
+                }
+            } else {
+                break;
+            }
+            if self.eat_normal(SyntaxKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect_normal(SyntaxKind::RParen, "`)`");
+        self.finish_node();
+        args
+    }
+
+    fn parse_primary_expr(&mut self) -> Option<Expr> {
+        let (kind, _, _, _) = self.peek_normal()?;
+        match kind {
+            SyntaxKind::IntLit | SyntaxKind::FloatLit => {
+                let tok = self.bump_normal()?;
+                let val = tok.text.replace('_', "").parse::<f64>().unwrap_or(0.0);
+                Some(Expr {
+                    kind: ExprKind::Number {
+                        value: val,
+                        unit: UnitSuffix::None,
+                        raw: tok.text,
+                    },
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::UnitLit => {
+                let tok = self.bump_normal()?;
+                let (value, unit) = parse_number_with_unit(&tok.text);
+                Some(Expr {
+                    kind: ExprKind::Number {
+                        value,
+                        unit,
+                        raw: tok.text,
+                    },
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::KwTrue => {
+                let tok = self.bump_normal()?;
+                Some(Expr {
+                    kind: ExprKind::Bool(true),
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::KwFalse => {
+                let tok = self.bump_normal()?;
+                Some(Expr {
+                    kind: ExprKind::Bool(false),
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::StringLit => {
+                let tok = self.bump_normal()?;
+                Some(Expr {
+                    kind: ExprKind::StringLit(unquote_string(&tok.text)),
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::PitchLit => {
+                let tok = self.bump_normal()?;
+                let midi = parse_scientific_pitch(&tok.text).unwrap_or(60.0);
+                Some(Expr {
+                    kind: ExprKind::PitchLit {
+                        text: tok.text,
+                        midi,
+                    },
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::Ident
+            | SyntaxKind::KwGate
+            | SyntaxKind::KwKey
+            | SyntaxKind::KwMeter
+            | SyntaxKind::KwTempo
+            | SyntaxKind::KwRamp
+            | SyntaxKind::KwSmooth
+            | SyntaxKind::KwLinear
+            | SyntaxKind::KwPart
+            | SyntaxKind::KwTrack
+            | SyntaxKind::KwBus
+            | SyntaxKind::KwScore
+            | SyntaxKind::KwDrums => {
+                let tok = self.bump_normal()?;
+                Some(Expr {
+                    kind: ExprKind::Ident(tok.text),
+                    span: tok.span,
+                })
+            }
+            SyntaxKind::LParen => {
+                let open = self.bump_normal()?;
+                let inner = self.parse_expr()?;
+                let close = self.expect_normal(SyntaxKind::RParen, "`)`");
+                Some(Expr {
+                    kind: inner.kind,
+                    span: ByteSpan {
+                        start: open.span.start,
+                        end: close.map_or(inner.span.end, |c| c.span.end),
+                    },
+                })
+            }
+            SyntaxKind::LBracket => {
+                let open = self.bump_normal()?;
+                let mut elems = Vec::new();
+                loop {
+                    if self.peek_normal_kind() == Some(SyntaxKind::RBracket)
+                        || self.peek_normal().is_none()
+                    {
+                        break;
+                    }
+                    if let Some(el) = self.parse_expr() {
+                        elems.push(el);
+                    } else {
+                        break;
+                    }
+                    if self.eat_normal(SyntaxKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let close = self.expect_normal(SyntaxKind::RBracket, "`]`");
+                Some(Expr {
+                    kind: ExprKind::List(elems),
+                    span: ByteSpan {
+                        start: open.span.start,
+                        end: close.map_or(self.pos as u32, |c| c.span.end),
+                    },
+                })
+            }
+            SyntaxKind::LBrace => {
+                let open = self.bump_normal()?;
+                let (stmts, tail) = self.parse_block_contents();
+                let close = self.expect_normal(SyntaxKind::RBrace, "`}`");
+                Some(Expr {
+                    kind: ExprKind::Block { stmts, tail },
+                    span: ByteSpan {
+                        start: open.span.start,
+                        end: close.map_or(self.pos as u32, |c| c.span.end),
+                    },
+                })
+            }
+            SyntaxKind::KwIf => {
+                let tok = self.bump_normal()?;
+                let cond = self.parse_expr()?;
+                let then_branch = self.parse_primary_expr()?;
+                let else_branch = if self.eat_normal(SyntaxKind::KwElse).is_some() {
+                    self.parse_primary_expr().map(Box::new)
+                } else {
+                    None
+                };
+                let end = else_branch
+                    .as_ref()
+                    .map_or(then_branch.span.end, |e| e.span.end);
+                Some(Expr {
+                    kind: ExprKind::If {
+                        cond: Box::new(cond),
+                        then_branch: Box::new(then_branch),
+                        else_branch,
+                    },
+                    span: ByteSpan {
+                        start: tok.span.start,
+                        end,
+                    },
+                })
+            }
+            _ => {
+                let tok = self.bump_normal()?;
+                self.error(
+                    "E0114",
+                    tok.span,
+                    format!("expected expression, found `{}`", tok.text),
+                );
+                None
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Lexical Helpers
+// ============================================================================
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn keyword_kind(s: &str) -> Option<SyntaxKind> {
+    match s {
+        "piece" => Some(SyntaxKind::KwPiece),
+        "use" => Some(SyntaxKind::KwUse),
+        "as" => Some(SyntaxKind::KwAs),
+        "asset" => Some(SyntaxKind::KwAsset),
+        "let" => Some(SyntaxKind::KwLet),
+        "fn" => Some(SyntaxKind::KwFn),
+        "pub" => Some(SyntaxKind::KwPub),
+        "meter" => Some(SyntaxKind::KwMeter),
+        "tempo" => Some(SyntaxKind::KwTempo),
+        "key" => Some(SyntaxKind::KwKey),
+        "form" => Some(SyntaxKind::KwForm),
+        "harmony" => Some(SyntaxKind::KwHarmony),
+        "patch" => Some(SyntaxKind::KwPatch),
+        "node" => Some(SyntaxKind::KwNode),
+        "out" => Some(SyntaxKind::KwOut),
+        "part" => Some(SyntaxKind::KwPart),
+        "in" => Some(SyntaxKind::KwIn),
+        "with" => Some(SyntaxKind::KwWith),
+        "score" => Some(SyntaxKind::KwScore),
+        "drums" => Some(SyntaxKind::KwDrums),
+        "lyrics" => Some(SyntaxKind::KwLyrics),
+        "override" => Some(SyntaxKind::KwOverride),
+        "bars" => Some(SyntaxKind::KwBars),
+        "track" => Some(SyntaxKind::KwTrack),
+        "bus" => Some(SyntaxKind::KwBus),
+        "automate" => Some(SyntaxKind::KwAutomate),
+        "gate" => Some(SyntaxKind::KwGate),
+        "ramp" => Some(SyntaxKind::KwRamp),
+        "smooth" => Some(SyntaxKind::KwSmooth),
+        "linear" => Some(SyntaxKind::KwLinear),
+        "true" => Some(SyntaxKind::KwTrue),
+        "false" => Some(SyntaxKind::KwFalse),
+        "if" => Some(SyntaxKind::KwIf),
+        "else" => Some(SyntaxKind::KwElse),
+        "return" => Some(SyntaxKind::KwReturn),
+        _ => None,
+    }
+}
+
+fn scan_unit_suffix(rem: &str) -> usize {
+    const UNITS: &[&str] = &[
+        "ticks", "beats", "dBTP", "LUFS", "kHz", "bpm", "Hz", "ms", "dB", "LU", "st", "%", "s",
+        "c",
+    ];
+    for &u in UNITS {
+        if let Some(after) = rem.strip_prefix(u) {
+            if u == "%" || after.as_bytes().first().is_none_or(|b| !is_ident_continue(*b)) {
+                return u.len();
+            }
+        }
+    }
+    0
+}
+
+pub fn parse_number_with_unit(raw: &str) -> (f64, UnitSuffix) {
+    const SUFFIXES: &[(&str, UnitSuffix)] = &[
+        ("ticks", UnitSuffix::Ticks),
+        ("beats", UnitSuffix::Beats),
+        ("dBTP", UnitSuffix::DbTp),
+        ("LUFS", UnitSuffix::Lufs),
+        ("kHz", UnitSuffix::KHz),
+        ("bpm", UnitSuffix::Bpm),
+        ("Hz", UnitSuffix::Hz),
+        ("ms", UnitSuffix::Millis),
+        ("dB", UnitSuffix::Db),
+        ("LU", UnitSuffix::Lu),
+        ("st", UnitSuffix::Semitones),
+        ("%", UnitSuffix::Percent),
+        ("s", UnitSuffix::Seconds),
+        ("c", UnitSuffix::Cents),
+    ];
+    for &(suf, kind) in SUFFIXES {
+        if let Some(num_str) = raw.strip_suffix(suf) {
+            let val = num_str.replace('_', "").parse::<f64>().unwrap_or(0.0);
+            return (val, kind);
+        }
+    }
+    let val = raw.replace('_', "").parse::<f64>().unwrap_or(0.0);
+    (val, UnitSuffix::None)
+}
+
+fn scan_uppercase_pitch_lit(rem: &str) -> Option<usize> {
+    let bytes = rem.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[0], b'A'..=b'G') {
+        return None;
+    }
+    let mut i = 1;
+    if matches!(bytes.get(i), Some(b'#' | b'b')) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
+        i += 2;
+    } else if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i += 1;
+    } else {
+        return None;
+    }
+    if bytes.get(i).is_some_and(|b| is_ident_continue(*b)) {
+        return None;
+    }
+    Some(i)
+}
+
+fn scan_any_pitch_lit(rem: &str) -> Option<usize> {
+    let bytes = rem.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[0], b'a'..=b'g' | b'A'..=b'G') {
+        return None;
+    }
+    let mut i = 1;
+    if matches!(bytes.get(i), Some(b'#' | b'b')) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
+        i += 2;
+    } else if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i += 1;
+    } else {
+        return None;
+    }
+    if bytes.get(i).is_some_and(|b| is_ident_continue(*b)) {
+        return None;
+    }
+    Some(i)
+}
+
+fn dynamic_velocity(name: &str) -> Option<f32> {
+    match name {
+        "ppp" => Some(0.18),
+        "pp" => Some(0.30),
+        "p" => Some(0.45),
+        "mp" => Some(0.60),
+        "mf" => Some(0.74),
+        "f" => Some(0.86),
+        "ff" => Some(0.95),
+        "fff" => Some(1.0),
+        _ => None,
+    }
+}
+
+fn unquote_string(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unwrap_fx_list(expr: Expr) -> Vec<Expr> {
+    match expr.kind {
+        ExprKind::List(items) => items,
+        _ => vec![expr],
+    }
+}
+
+fn eval_db_expr(expr: &Expr) -> Option<f64> {
+    match &expr.kind {
+        ExprKind::Number { value, .. } => Some(*value),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => eval_db_expr(expr).map(|v| -v),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => eval_db_expr(expr),
+        _ => None,
+    }
+}

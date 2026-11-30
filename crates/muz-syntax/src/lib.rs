@@ -1,35 +1,193 @@
 //! Lossless concrete syntax tree (CST), modal `score` / `drums` / `harmony`
-//! lexer, `.mz` v1-file guard, and canonical `mz fmt` formatter.
+//! lexer & parser, `.mz` v1-file guard, and canonical `mz fmt` formatter.
 
-use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
+pub mod ast;
+pub mod chord;
+pub mod cst;
+pub mod fmt;
+pub mod parser;
+
+pub use ast::*;
+pub use chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, parse_scientific_pitch};
+pub use cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, splice_token_span};
+pub use fmt::{format_cst, format_source};
+pub use parser::{ParseOutput, check_extension_and_legacy_guard, parse, parse_number_with_unit};
 
 pub const MZ_EXTENSION: &str = "mz";
 
-/// Rejects legacy `.muz` v1 idioms (`phrase("...")`, `drum_grid("...")`) with a clear diagnostic.
-pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    if path.ends_with(".muz") {
-        out.push(Diagnostic {
-            code: "E0001".to_owned(),
-            severity: DiagnosticSeverity::Error,
-            file: path.to_owned(),
-            span: ByteSpan { start: 0, end: 0 },
-            message: "expected `.mz` source file; legacy `.muz` v1 files belong in muz1-archive"
-                .to_owned(),
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use muz_types::{KeyMode, PitchClass};
+
+    const ARCHITECTURE_EXAMPLE: &str = r#"piece centrifuge
+
+meter 4/4, bridge#1: 7/8
+tempo 124bpm, outro#1: ramp(124bpm -> 98bpm)
+key E minor
+form intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4
+
+harmony verse = | Em7 | Cmaj7 | G | D/F# | * 2
+harmony chorus = | Cmaj7 | D6 | Em9 | Bm7 | * 2
+
+patch glass_lead(cutoff: Freq = 1.8kHz, drive: Ratio = 25%) : Instrument {
+  node lfo = osc.sine(5.2Hz)
+  node osc1 = osc.saw(note.freq * detune(+4c))
+  node osc2 = osc.saw(note.freq * detune(-4c))
+  node flt = filter.svf_lp((osc1 + osc2) * 0.5, cutoff + lfo * 180Hz, q = 0.8)
+  out stereo(tanh(flt * (1 + drive * 3)) * env.adsr(8ms, 180ms, 65%, 240ms))
+}
+
+part gtr_rhythm in chorus : Poly {
+  score {
+    | [^1 ^3 ^5 ^7]:e. [:x]:s r:e [^1 ^3 ^5]:q | * 8
+  }
+  with strum(down 4ms), gate(78%)
+}
+
+part lead_vox in chorus#1 : Vocal(voice = "alto_warm", mode = Melody) {
+  score {
+    | r:q e5:q( g5:q f#5:e e5:e) | d5:h. r:q |
+  }
+  lyrics "hold lied ~ ~ ~ | home"
+  with vibrato(rate = 5.4Hz, depth = 32c, delay = 220ms)
+}
+
+override chorus#2 / gtr_rhythm [bars 7..9] {
+  score {
+    | [e4~>f#4 g4~>a4 b4~>c#5]:h@glide(38ms) [f#4 a4 c#5]:h | [g4 b4 d5]:w |
+  }
+}
+
+track gtr = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
+  -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB
+track vocal = lead_vox -> vocal.synth()
+  -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
+bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> master @ -1.0dB
+
+automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
+
+gate vocal: prosody(max_phrase = 5.5s), range(G3..F5)
+gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+"#;
+
+    #[test]
+    fn architecture_example_parses_losslessly_and_getput_holds() {
+        let parsed = parse("piece.mz", ARCHITECTURE_EXAMPLE);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        // Exact CST lossless round-trip
+        assert_eq!(parsed.cst.text(), ARCHITECTURE_EXAMPLE);
+        // Canonical GetPut formatting identity
+        let formatted = format_cst(&parsed.cst);
+        assert_eq!(formatted, ARCHITECTURE_EXAMPLE);
+        // Strictly idempotent
+        assert_eq!(format_source("piece.mz", &formatted).unwrap(), formatted);
+        // Verify key parsed items
+        assert!(parsed.file.items.len() >= 15);
     }
-    if let Some(offset) = src.find("phrase(\"") {
-        out.push(Diagnostic {
-            code: "E0002".to_owned(),
-            severity: DiagnosticSeverity::Error,
-            file: path.to_owned(),
-            span: ByteSpan {
-                start: offset as u32,
-                end: (offset + 8) as u32,
+
+    #[test]
+    fn formatter_normalizes_whitespace_and_preserves_every_comment() {
+        let messy = r#"// Top file header comment
+piece   demo   // inline piece comment
+
+/* block comment explaining meter */
+meter    4/4 ,   bridge#1:   7/8
+
+
+// Harmony comment
+harmony   verse  =  |  Em7  |  Cmaj7  |  G  |  D/F#  |  *   2
+
+part kit in verse : Drums {
+  // groove lane comment
+  drums {
+    | kick: x . . . x . . . | snare: . . x . . . x . | hat: x x x x x x x x | * 4
+  }
+}
+"#;
+        let parsed = parse("demo.mz", messy);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.cst.text(), messy);
+
+        let formatted = format_source("demo.mz", messy).unwrap();
+        assert!(formatted.contains("// Top file header comment"));
+        assert!(formatted.contains("// inline piece comment"));
+        assert!(formatted.contains("/* block comment explaining meter */"));
+        assert!(formatted.contains("// Harmony comment"));
+        assert!(formatted.contains("// groove lane comment"));
+        // Idempotent
+        let formatted2 = format_source("demo.mz", &formatted).unwrap();
+        assert_eq!(formatted, formatted2);
+    }
+
+    #[test]
+    fn chord_parser_covers_all_qualities_and_slash_bass() {
+        let em7 = parse_chord_spec("Em7").unwrap();
+        assert_eq!(em7.root, PitchClass::E);
+        assert_eq!(em7.intervals_semitones, vec![0, 3, 7, 10]);
+        assert_eq!(em7.bass, PitchClass::E);
+
+        let df = parse_chord_spec("D/F#").unwrap();
+        assert_eq!(df.root, PitchClass::D);
+        assert_eq!(df.intervals_semitones, vec![0, 4, 7]);
+        assert_eq!(df.bass, PitchClass::Fs);
+
+        for sym in [
+            "C", "Cm", "C6", "C7", "Cmaj7", "Cm7", "Cm9", "C9", "C11", "C13", "Cdim", "Cdim7",
+            "Caug", "Csus2", "Csus4", "Cadd9", "Bm7b5", "F#m9/C#",
+        ] {
+            assert!(parse_chord_spec(sym).is_ok(), "failed to parse {sym}");
+        }
+        assert_eq!(parse_key_mode("dorian"), Some(KeyMode::Dorian));
+        assert_eq!(parse_key_mode("Locrian"), Some(KeyMode::Locrian));
+    }
+
+    #[test]
+    fn legacy_v1_guards_emit_e0001_and_e0002() {
+        let diags = check_extension_and_legacy_guard(
+            "old.muz",
+            "let a = phrase(\"e4 q\")\nlet b = drum_grid(\"x...\")\n",
+        );
+        assert_eq!(diags.len(), 3);
+        assert_eq!(diags[0].code, "E0001");
+        assert_eq!(diags[1].code, "E0002");
+        assert_eq!(diags[2].code, "E0002");
+    }
+
+    #[test]
+    fn drums_interpolations_tuplets_and_iso_splice() {
+        let src = r#"use "std/perform.mz"
+asset kick_wav = "packs/virtuosity/kick.sfz"
+let density: Int = 4
+
+part groove in verse : Drums {
+  drums {
+    | kick: x . . . X . . . | snare: . . x . . . g . | hat: x x o x x x o x | * 2
+  }
+}
+
+part lead in verse : MonoLegato {
+  score {
+    | e4:q/3 f#4:q/3 g4:q/3 #{density} e5:e.@mf@vel(80%) |
+  }
+}
+"#;
+        let parsed = parse("groove.mz", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.cst.text(), src);
+        let spliced = splice_token_span(
+            src,
+            muz_types::ByteSpan {
+                start: src.find("80%").unwrap() as u32,
+                end: (src.find("80%").unwrap() + 3) as u32,
             },
-            message: "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`"
-                .to_owned(),
-        });
+            "92%",
+        )
+        .unwrap();
+        assert!(spliced.contains("@vel(92%)"));
     }
-    out
 }

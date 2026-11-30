@@ -2426,9 +2426,12 @@ dependencies = [
 name = "muz-score"
 version = "0.2.0"
 dependencies = [
+ "muz-proto",
  "muz-sema",
+ "muz-syntax",
  "muz-types",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
