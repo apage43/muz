@@ -1,0 +1,241 @@
+use crate::metric;
+use muz_perform::PerformedTone;
+use muz_score::PartScore;
+use muz_types::{CANONICAL_PPQ, FormSpine, GateMetric, GateSeverity, ScoreTick};
+use std::sync::LazyLock;
+
+mod pronunciation;
+
+pub use pronunciation::{WordSyllable, lookup_word_phones, word_syllables};
+
+const BREATH_S: f64 = 0.15;
+const CLUSTER_MIN_S: f64 = 0.09;
+// Stabilize threshold comparisons after subtracting absolute performed times.
+const TIME_EPSILON_S: f64 = 1e-9;
+
+static LEXICON: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+    // CMUdict 74790861, subset selected by English word frequency and singing vocabulary.
+    // The redistribution notice is in cmudict.LICENSE.
+    include_str!("cmudict.txt")
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect()
+});
+
+fn rest_before(release: f64, onset: f64) -> bool {
+    onset - release >= BREATH_S - TIME_EPSILON_S
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeterPosition {
+    Downbeat,
+    Beat,
+    Offbeat,
+}
+
+fn meter_position(spine: &FormSpine, part_id: &str, tick: ScoreTick) -> Option<MeterPosition> {
+    use MeterPosition::*;
+
+    let section = spine
+        .sections
+        .iter()
+        .find(|section| section.span.start <= tick && tick < section.span.end)?;
+    let meter = spine.meter_at(part_id, tick)?;
+    if meter.unit == 0 || meter.beats == 0 {
+        return None;
+    }
+    // Scale ticks rather than rounding beat durations for unusual denominators.
+    let units = i128::from(tick.0) - i128::from(section.span.start.0);
+    let units = units * i128::from(meter.unit);
+    let pulse = i128::from(4 * CANONICAL_PPQ);
+    let compound = meter.unit >= 8 && meter.beats > 3 && meter.beats % 3 == 0;
+    let beat = if compound { 3 * pulse } else { pulse };
+    if units % (pulse * i128::from(meter.beats)) == 0 {
+        Some(Downbeat)
+    } else if units % beat == 0 {
+        Some(Beat)
+    } else {
+        Some(Offbeat)
+    }
+}
+
+fn longest_phrase(tones: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let mut sung: Vec<_> = tones.filter(|(onset, release)| onset < release).collect();
+    sung.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut longest: f64 = 0.0;
+    let mut start = 0.0;
+    let mut end = f64::NEG_INFINITY;
+    for (onset, release) in sung {
+        if rest_before(end, onset) {
+            start = onset;
+        }
+        end = end.max(release);
+        longest = longest.max(end - start);
+    }
+    longest
+}
+
+/// Check lyric-covered performed tones against breath, meter and articulation limits.
+pub fn check_part_prosody(
+    part: &PartScore,
+    tones: &[PerformedTone],
+    spine: &FormSpine,
+    max_phrase_s: f64,
+) -> Vec<GateMetric> {
+    use GateSeverity::*;
+    use MeterPosition::*;
+
+    let mut ordered: Vec<_> = tones.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.tick_span
+            .start
+            .cmp(&b.tick_span.start)
+            .then_with(|| a.onset.0.total_cmp(&b.onset.0))
+    });
+    let mut sung = vec![false; ordered.len()];
+    let mut syllables: Vec<_> = part.syllables.iter().collect();
+    syllables.sort_by_key(|syllable| syllable.span.start);
+    let mut shortest_cluster: Option<f64> = None;
+    let mut misplaced_codas = 0;
+    let mut inversions = 0_u32;
+    let mut compared_stress = false;
+    let mut previous = None;
+
+    for syllable in syllables {
+        let start = ordered.partition_point(|tone| tone.tick_span.start < syllable.span.start);
+        let end = ordered.partition_point(|tone| tone.tick_span.start < syllable.span.end);
+        if end <= start {
+            previous = None;
+            continue;
+        }
+        let covered = &ordered[start..end];
+        sung[start..end].fill(true);
+        let mut coda_valid = true;
+        let mut release = f64::NEG_INFINITY;
+        for (index, tone) in covered.iter().enumerate() {
+            release = release.max(tone.release.0);
+            let nucleus = tone
+                .phones
+                .iter()
+                .position(|phone| phone == &syllable.nucleus_vowel);
+            let (expected_onset, expected_coda) = (
+                if index == 0 {
+                    syllable.onset_consonants.as_slice()
+                } else {
+                    &[]
+                },
+                if index + 1 == covered.len() {
+                    syllable.coda_consonants.as_slice()
+                } else {
+                    &[]
+                },
+            );
+            if let Some(nucleus) = nucleus {
+                coda_valid &= tone.phones[nucleus + 1..] == *expected_coda;
+            } else if !expected_coda.is_empty() || !tone.phones.is_empty() {
+                coda_valid = false;
+            }
+
+            let consonants = nucleus.map_or(expected_onset.len() + expected_coda.len(), |_| {
+                tone.phones.len() - 1
+            });
+            if consonants >= 3 {
+                let duration = (tone.release.0 - tone.onset.0).max(0.0);
+                shortest_cluster = Some(shortest_cluster.map_or(duration, |old| old.min(duration)));
+            }
+        }
+        misplaced_codas += usize::from(!coda_valid);
+
+        // The score has no word boundaries. Compare adjacent stress-tagged syllables
+        // within a breath group as a proxy for lexical adjacency.
+        let stress = pronunciation::stress(&syllable.nucleus_vowel);
+        let position = meter_position(spine, &part.part_id, covered[0].tick_span.start);
+        let current = stress.zip(position);
+        if let (Some((prior, prior_release)), Some(this)) = (previous, current)
+            && !rest_before(prior_release, covered[0].onset.0)
+        {
+            compared_stress = true;
+            if matches!(
+                (prior, this),
+                ((0, Downbeat), (1, Offbeat)) | ((1, Offbeat), (0, Downbeat))
+            ) {
+                inversions += 1;
+            }
+        }
+        previous = current.map(|this| (this, release));
+    }
+
+    let phrase = longest_phrase(
+        ordered
+            .iter()
+            .zip(sung)
+            .filter(|(tone, covered)| *covered || !tone.phones.is_empty())
+            .map(|(tone, _)| (tone.onset.0, tone.release.0)),
+    );
+    let target = &part.part_id;
+    let cluster_severity = match shortest_cluster {
+        Some(value) if value < CLUSTER_MIN_S - TIME_EPSILON_S => Warn,
+        _ => Pass,
+    };
+    vec![
+        metric(
+            "prosody.max_phrase",
+            target,
+            None,
+            phrase,
+            Some(max_phrase_s),
+            if phrase > max_phrase_s + TIME_EPSILON_S {
+                Fail
+            } else {
+                Pass
+            },
+        ),
+        metric(
+            "prosody.stress_meter",
+            target,
+            None,
+            f64::from(inversions),
+            Some(0.0),
+            if inversions > 0 {
+                Warn
+            } else if compared_stress {
+                Pass
+            } else {
+                Info
+            },
+        ),
+        metric(
+            "prosody.consonant_cluster",
+            target,
+            None,
+            shortest_cluster.unwrap_or(CLUSTER_MIN_S),
+            Some(CLUSTER_MIN_S),
+            cluster_severity,
+        ),
+        metric(
+            "prosody.syllable_coda",
+            target,
+            None,
+            misplaced_codas as f64,
+            Some(0.0),
+            if misplaced_codas > 0 { Fail } else { Pass },
+        ),
+    ]
+}
+
+/// Report the performed pitch nearest to or furthest beyond its range boundary.
+pub fn check_pitch_range(
+    target: &str,
+    tones: &[PerformedTone],
+    min_midi: f64,
+    max_midi: f64,
+) -> Vec<GateMetric> {
+    let check = tones
+        .iter()
+        .map(|tone| crate::range_check(tone.pitch_midi, min_midi, max_midi))
+        .min_by(|a, b| a.margin.total_cmp(&b.margin));
+    check
+        .into_iter()
+        .map(|check| check.into_metric("range", target, None))
+        .collect()
+}

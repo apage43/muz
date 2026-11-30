@@ -1,0 +1,387 @@
+use super::*;
+use muz_perform::lower_part;
+use muz_score::{PitchSpec, ScoreEvent, SyllableSpan, ToneAtom};
+use muz_types::{
+    CANONICAL_PPQ, DefId, Meter, ScoreTick, SectionSpine, TempoCurve, TickSpan, TieFrom,
+};
+use std::f64::consts::{FRAC_PI_4, TAU};
+use std::time::{Duration, Instant};
+
+fn find<'a>(metrics: &'a [GateMetric], id: &str) -> &'a GateMetric {
+    metrics.iter().find(|metric| metric.gate_id == id).unwrap()
+}
+
+fn vocal_fixture(bars: i64, word: &str) -> (PartScore, FormSpine) {
+    let meter = Meter { beats: 4, unit: 4 };
+    let bar = meter.bar_ticks().0;
+    let eighth = CANONICAL_PPQ / 2;
+    let spine = FormSpine {
+        sections: vec![SectionSpine {
+            id: "verse".into(),
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(bar * bars),
+            },
+            meter,
+            tempo: TempoCurve::ConstantBpm(120.0),
+            harmony: Vec::new(),
+        }],
+        ..FormSpine::default()
+    };
+    let mut part = PartScore {
+        part_id: "vocal".into(),
+        ..PartScore::default()
+    };
+    let syllables = word_syllables(word);
+    for i in 0..bars {
+        for (j, (onset, nucleus, coda, _)) in syllables.iter().enumerate() {
+            let id = DefId(part.events.len() as u64);
+            let tick = i * bar + j as i64 * eighth;
+            part.events.push(ScoreEvent::Voicing {
+                voicing_id: id,
+                at: ScoreTick(tick),
+                dur: ScoreTick(eighth),
+                tones: vec![ToneAtom {
+                    id,
+                    pitch: PitchSpec::Midi(65.0),
+                    velocity: 1.0,
+                    tie_from: None,
+                }],
+                strum: None,
+                gate: 1.0,
+            });
+            part.syllables.push(SyllableSpan {
+                span: TickSpan {
+                    start: ScoreTick(tick),
+                    end: ScoreTick(tick + eighth),
+                },
+                onset_consonants: onset.clone(),
+                nucleus_vowel: nucleus.clone(),
+                coda_consonants: coda.clone(),
+            });
+        }
+    }
+    (part, spine)
+}
+
+#[test]
+fn cmudict_and_spelling_fallback_preserve_stress_and_phone_order() {
+    assert_eq!(
+        lookup_word_phones("“MuSiC!”"),
+        ["M", "Y", "UW1", "Z", "IH0", "K"]
+    );
+    assert_eq!(lookup_word_phones("you’ve"), lookup_word_phones("you've"));
+    assert_eq!(
+        word_syllables("airborne")
+            .iter()
+            .map(|s| s.3)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        word_syllables("about"),
+        vec![
+            (vec![], "AH0".to_owned(), vec![], 0),
+            (vec!["B".into()], "AW1".into(), vec!["T".into()], 1),
+        ]
+    );
+
+    let word = "splavification";
+    let phones = lookup_word_phones(word);
+    let syllables = word_syllables(word);
+    assert!(syllables.len() >= 4);
+    assert_eq!(syllables[syllables.len() - 2].3, 1);
+    let joined: Vec<_> = syllables
+        .into_iter()
+        .flat_map(|(onset, vowel, coda, _)| onset.into_iter().chain([vowel]).chain(coda))
+        .collect();
+    assert_eq!(phones, joined);
+    assert_eq!(lookup_word_phones("…"), ["AH1"]);
+}
+
+#[test]
+fn prosody_checks_a_64_bar_vocal_in_under_ten_milliseconds() {
+    let (clean, spine) = vocal_fixture(64, "music");
+    let clean_tones = lower_part(&clean, &spine).unwrap();
+    let (inverted, _) = vocal_fixture(64, "about");
+    let inverted_tones = lower_part(&inverted, &spine).unwrap();
+
+    let start = Instant::now();
+    let clean_metrics = check_part_prosody(&clean, &clean_tones, &spine, 3.0);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_millis(10), "{elapsed:?}");
+    assert!(
+        clean_metrics
+            .iter()
+            .all(|m| m.severity == GateSeverity::Pass)
+    );
+
+    let metrics = check_part_prosody(&inverted, &inverted_tones, &spine, 0.4);
+    let breath = find(&metrics, "prosody.max_phrase");
+    assert_eq!((breath.severity, breath.value), (GateSeverity::Fail, 0.5));
+    let stress = find(&metrics, "prosody.stress_meter");
+    assert_eq!((stress.severity, stress.value), (GateSeverity::Warn, 64.0));
+}
+
+#[test]
+fn prosody_uses_performed_breaths_and_checks_melisma_articulation() {
+    let (mut part, spine) = vocal_fixture(1, "music");
+    let end = part.syllables[1].span.end;
+    let first = &mut part.syllables[0];
+    first.span.end = end;
+    first.coda_consonants = vec!["S".into(), "T".into(), "S".into()];
+    part.syllables.truncate(1);
+
+    let mut tones = lower_part(&part, &spine).unwrap();
+    tones[0].release = Seconds(0.1);
+    tones[1].release = Seconds(0.33);
+    tones.reverse();
+    let metrics = check_part_prosody(&part, &tones, &spine, 0.15);
+    let breath = find(&metrics, "prosody.max_phrase");
+    assert_eq!((breath.value, breath.severity), (0.1, GateSeverity::Pass));
+    assert_eq!(
+        find(&metrics, "prosody.consonant_cluster").severity,
+        GateSeverity::Warn
+    );
+    assert_eq!(
+        find(&metrics, "prosody.syllable_coda").severity,
+        GateSeverity::Pass
+    );
+
+    let coda = tones[0].phones.split_off(1);
+    tones[1].phones.extend(coda);
+    let metrics = check_part_prosody(&part, &tones, &spine, 0.15);
+    assert_eq!(
+        find(&metrics, "prosody.syllable_coda").severity,
+        GateSeverity::Fail
+    );
+}
+
+#[test]
+fn static_declarations_use_the_target_performance_and_return_typed_results() {
+    let (part, spine) = vocal_fixture(1, "music");
+    let target = part.part_id.clone();
+    let tones = lower_part(&part, &spine).unwrap();
+    let parts = BTreeMap::from([(target.clone(), part)]);
+    let performed = BTreeMap::from([(target.clone(), (tones, vec![]))]);
+    let decls = [GateDecl {
+        target,
+        rules: vec![
+            GateRule::Prosody { max_phrase_s: 1.0 },
+            GateRule::PitchRange {
+                min_midi: 66.0,
+                max_midi: 72.0,
+            },
+            GateRule::SampleOverrun,
+            GateRule::TruePeakMax { max_dbtp: -1.0 },
+        ],
+    }];
+    let metrics = evaluate_static_gates(&decls, &parts, &performed, &spine);
+    assert_eq!(metrics.len(), 6);
+    let range = find(&metrics, "range");
+    assert_eq!(
+        (range.value, range.threshold, range.severity),
+        (65.0, Some(66.0), GateSeverity::Fail)
+    );
+    assert_eq!(
+        find(&metrics, "sample.overrun").severity,
+        GateSeverity::Info
+    );
+}
+
+#[test]
+fn sample_glide_integrates_exponential_rate_in_both_directions() {
+    let (part, spine) = vocal_fixture(1, "music");
+    let mut tones = lower_part(&part, &spine).unwrap();
+    tones[1].tie_from = Some(TieFrom {
+        prev_tone: tones[0].tone_id,
+        glide: Seconds(0.25),
+    });
+    for (first, second, first_rate) in [(60.0, 72.0, 1.0), (72.0, 60.0, 2.0)] {
+        tones[0].pitch_midi = first;
+        tones[1].pitch_midi = second;
+        let metrics = check_voice_sample_overruns(
+            &part.part_id,
+            &tones,
+            &[(0, false), (0, true)],
+            60.0,
+            Seconds(0.5),
+        );
+        let expected = 0.25 * (first_rate + std::f64::consts::LN_2.recip());
+        assert_eq!(metrics.len(), 1);
+        assert!((metrics[0].value - expected).abs() < 1e-12);
+    }
+}
+
+const RATE: u32 = 48_000;
+
+fn sine(hz: f64, amplitude: f64, frames: usize) -> Vec<f32> {
+    (0..frames)
+        .map(|i| (amplitude * (TAU * hz * i as f64 / f64::from(RATE)).sin()) as f32)
+        .collect()
+}
+
+#[test]
+fn stereo_sine_has_expected_lufs_lra_crest_and_mid_side() {
+    let wave = sine(1000.0, 10.0_f64.powf(-18.0 / 20.0), RATE as usize * 4);
+    let audio = AudioMeasurements::new(&wave, &wave, RATE);
+    assert!(
+        (audio.integrated_lufs + 18.0).abs() < 0.1,
+        "{}",
+        audio.integrated_lufs
+    );
+    assert!(audio.lra_lu.abs() < 0.1);
+    assert!((audio.crest_db - 3.0103).abs() < 0.001);
+    assert_eq!(audio.mid_side_db, f64::INFINITY);
+}
+
+#[test]
+fn oversampling_catches_a_full_scale_inter_sample_peak() {
+    // Use a quarter-sample-rate sine so the phase-shifted native samples are all ±1.
+    let wave: Vec<_> = (0..2048)
+        .map(|i| {
+            // A smooth edge taper keeps transient peaks below the interior peak.
+            let edge = i.min(2047 - i).min(256) as f64 / 256.0;
+            let window = 0.5 - 0.5 * (std::f64::consts::PI * edge).cos();
+            (std::f64::consts::SQRT_2 * (TAU * i as f64 / 4.0 + FRAC_PI_4).sin() * window) as f32
+        })
+        .collect();
+    assert!(wave.iter().all(|sample| sample.abs() <= 1.0));
+    let audio = AudioMeasurements::new(&wave, &wave, RATE);
+    assert!(
+        (audio.true_peak_dbtp - 3.0103).abs() < 0.01,
+        "{}",
+        audio.true_peak_dbtp
+    );
+}
+
+#[test]
+fn welch_ltas_discriminates_bands_including_anti_phase_audio() {
+    let low = sine(1000.0, 0.2, RATE as usize);
+    let high = sine(6000.0, 0.2, RATE as usize);
+    let inverse: Vec<_> = high.iter().map(|&s| -s).collect();
+    let low = AudioMeasurements::new(&low, &low, RATE);
+    let high = AudioMeasurements::new(&high, &inverse, RATE);
+    assert!(low.ltas_band_db(4000.0, 8000.0) < -60.0);
+    assert!(high.ltas_band_db(4000.0, 8000.0) > -0.01);
+    assert!(high.ltas_band_db(2000.0, 4000.0) < -60.0);
+    assert!(high.ltas_band_db(8000.0, 16000.0) < -60.0);
+    assert!(low.ltas_third_octave_db(1000.0) > -0.01);
+    assert_eq!(high.ltas_band_db(0.0, 24000.0), 0.0);
+}
+
+#[test]
+fn sub_correlation_filters_treble_and_stem_null_measures_rms_residual() {
+    let bass = sine(60.0, 0.25, 8192);
+    let treble = sine(6000.0, 0.75, bass.len());
+    let left: Vec<_> = bass.iter().zip(&treble).map(|(a, b)| a + b).collect();
+    let right: Vec<_> = bass.iter().zip(&treble).map(|(a, b)| b - a).collect();
+    let audio = AudioMeasurements::new(&left, &right, RATE);
+    assert!(audio.sub_mono_correlation(150.0) < -0.98);
+    assert!(audio.sub_mono_correlation(24000.0) > 0.75);
+    assert!(stem_null_diff_db(&left, &right, &left, &right) <= -240.0);
+    assert!((stem_null_diff_db(&[0.0], &[0.0], &[0.1], &[0.1]) + 20.0).abs() < 1e-6);
+    assert_eq!(
+        stem_null_diff_db(&left, &right, &left[1..], &right),
+        f64::INFINITY
+    );
+}
+
+#[test]
+fn acoustic_declarations_match_target_and_apply_each_threshold() {
+    let wave = sine(1000.0, 0.1, RATE as usize / 2);
+    let right = vec![0.0; wave.len()];
+    let decls = [
+        GateDecl {
+            target: "other".into(),
+            rules: vec![GateRule::SampleOverrun],
+        },
+        GateDecl {
+            target: "mix".into(),
+            rules: vec![
+                GateRule::LufsRange {
+                    min_lufs: -24.0,
+                    max_lufs: -22.0,
+                },
+                GateRule::LraMax { max_lu: 0.5 },
+                GateRule::TruePeakMax { max_dbtp: -21.0 },
+                GateRule::CrestFactorMin { min_db: 5.0 },
+                GateRule::LtasBand {
+                    low_hz: 800.0,
+                    high_hz: 1250.0,
+                    min_db: -1.0,
+                    max_db: 0.0,
+                },
+                GateRule::LtasBand {
+                    low_hz: 4000.0,
+                    high_hz: 8000.0,
+                    min_db: -6.0,
+                    max_db: 0.0,
+                },
+                GateRule::MidSideRatio {
+                    min_db: -1.0,
+                    max_db: 1.0,
+                },
+                GateRule::SubMonoCorr {
+                    cutoff_hz: 150.0,
+                    min_corr: 0.9,
+                },
+                GateRule::StemNull {
+                    max_diff_db: -120.0,
+                },
+            ],
+        },
+    ];
+    let metrics = evaluate_acoustic_gates(
+        &decls,
+        "mix",
+        Some("verse"),
+        &wave,
+        &right,
+        RATE,
+        Some((&wave, &right)),
+    );
+    assert_eq!(metrics.len(), 9);
+    assert!(
+        metrics
+            .iter()
+            .all(|m| m.target == "mix" && m.section.as_deref() == Some("verse"))
+    );
+    for id in [
+        "lufs",
+        "lra",
+        "crest",
+        "ltas.800-1250",
+        "ms_ratio",
+        "stem_null",
+    ] {
+        assert_eq!(find(&metrics, id).severity, GateSeverity::Pass, "{id}");
+    }
+    for id in ["true_peak", "ltas.4000-8000", "sub_mono_corr"] {
+        assert_eq!(find(&metrics, id).severity, GateSeverity::Fail, "{id}");
+    }
+}
+
+#[test]
+fn baseline_deltas_match_gate_target_and_section_exactly() {
+    let make =
+        |id, target, section, value| metric(id, target, section, value, None, GateSeverity::Pass);
+    let baseline = [
+        make("crest", "mix", Some("verse"), 3.25),
+        make("crest", "mix", None, 4.0),
+        make("crest", "other", Some("verse"), 9.0),
+        make("lra", "mix", Some("verse"), 1.0),
+    ];
+    let mut current = [
+        make("crest", "mix", None, 3.5),
+        make("crest", "mix", Some("verse"), 5.75),
+        make("crest", "mix", Some("chorus"), 4.25),
+        make("lra", "mix", Some("verse"), 1.75),
+    ];
+    current[2].baseline_delta = Some(99.0);
+    attach_baseline_deltas(&mut current, &baseline);
+    assert_eq!(
+        current.map(|m| m.baseline_delta),
+        [Some(-0.5), Some(2.5), None, Some(0.75)]
+    );
+}

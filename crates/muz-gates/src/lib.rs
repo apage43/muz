@@ -6,8 +6,15 @@
 //! Emits structured `muz_types::GateMetric` records; human presentation lives
 //! in `muz-cli` and `docs/`.
 
+pub mod acoustic;
+pub mod prosody;
+
+pub use acoustic::{AudioMeasurements, stem_null_diff_db};
+pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, word_syllables};
+
 use muz_perform::PerformedTone;
-use muz_types::{GateMetric, GateSeverity, Seconds};
+use muz_score::PartScore;
+use muz_types::{FormSpine, GateDecl, GateMetric, GateRule, GateSeverity, Seconds};
 use std::collections::BTreeMap;
 
 /// Exact variable-speed sample consumption integrating `2^((p(t) - root)/12) dt`
@@ -30,10 +37,17 @@ pub fn check_voice_sample_overruns(
                 .get(&vid)
                 .copied()
                 .unwrap_or((0.0, t.pitch_midi));
-            let glide_s = t.tie_from.map_or(0.0, |tf| tf.glide.0).min(dur);
+            let glide_s = t.tie_from.map_or(0.0, |tf| tf.glide.0).clamp(0.0, dur);
             let steady_s = dur - glide_s;
             let rate_start = 2.0_f64.powf((prev_pitch - root_midi) / 12.0);
-            let glide_consumed = 0.5 * (rate_start + rate_target) * glide_s;
+            // Pitch is linear in semitones, so playback rate is exponential.
+            let log_ratio = (t.pitch_midi - prev_pitch).abs() * std::f64::consts::LN_2 / 12.0;
+            let glide_rate = if log_ratio == 0.0 {
+                rate_target
+            } else {
+                rate_start.max(rate_target) * (-(-log_ratio).exp_m1() / log_ratio)
+            };
+            let glide_consumed = glide_rate * glide_s;
             prev_consumed + glide_consumed + rate_target * steady_s
         } else {
             rate_target * dur
@@ -52,6 +66,199 @@ pub fn check_voice_sample_overruns(
         }
     }
     metrics
+}
+
+fn metric(
+    gate_id: &str,
+    target: &str,
+    section: Option<&str>,
+    value: f64,
+    threshold: Option<f64>,
+    severity: GateSeverity,
+) -> GateMetric {
+    GateMetric {
+        gate_id: gate_id.to_owned(),
+        target: target.to_owned(),
+        section: section.map(str::to_owned),
+        value,
+        baseline_delta: None,
+        threshold,
+        severity,
+    }
+}
+
+struct ThresholdCheck {
+    value: f64,
+    threshold: f64,
+    margin: f64,
+}
+
+impl ThresholdCheck {
+    fn minimum(value: f64, threshold: f64) -> Self {
+        Self {
+            value,
+            threshold,
+            margin: value - threshold,
+        }
+    }
+
+    fn maximum(value: f64, threshold: f64) -> Self {
+        Self {
+            value,
+            threshold,
+            margin: threshold - value,
+        }
+    }
+
+    fn into_metric(self, gate_id: &str, target: &str, section: Option<&str>) -> GateMetric {
+        let severity = if self.margin.is_nan() {
+            GateSeverity::Info
+        } else if self.margin < 0.0 {
+            GateSeverity::Fail
+        } else {
+            GateSeverity::Pass
+        };
+        metric(
+            gate_id,
+            target,
+            section,
+            self.value,
+            Some(self.threshold),
+            severity,
+        )
+    }
+}
+
+fn range_check(value: f64, min: f64, max: f64) -> ThresholdCheck {
+    let lower = ThresholdCheck::minimum(value, min);
+    let upper = ThresholdCheck::maximum(value, max);
+    if lower.margin < upper.margin {
+        lower
+    } else {
+        upper
+    }
+}
+
+/// Evaluate score and performance rules for the declared parts.
+///
+/// Sample overruns require asset root and duration. Resolve those inputs before
+/// calling [`check_voice_sample_overruns`].
+#[allow(clippy::type_complexity)]
+pub fn evaluate_static_gates(
+    decls: &[GateDecl],
+    parts: &BTreeMap<String, PartScore>,
+    performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    spine: &FormSpine,
+) -> Vec<GateMetric> {
+    let mut metrics = Vec::new();
+    for decl in decls {
+        let Some((tones, _)) = performed.get(&decl.target) else {
+            continue;
+        };
+        for rule in &decl.rules {
+            match *rule {
+                GateRule::Prosody { max_phrase_s } => {
+                    if let Some(part) = parts.get(&decl.target) {
+                        metrics.extend(check_part_prosody(part, tones, spine, max_phrase_s));
+                    }
+                }
+                GateRule::PitchRange { min_midi, max_midi } => {
+                    metrics.extend(check_pitch_range(&decl.target, tones, min_midi, max_midi));
+                }
+                GateRule::SampleOverrun => metrics.push(metric(
+                    "sample.overrun",
+                    &decl.target,
+                    None,
+                    f64::NAN,
+                    None,
+                    GateSeverity::Info,
+                )),
+                _ => {}
+            }
+        }
+    }
+    metrics
+}
+
+/// Evaluate acoustic declarations for one rendered target and optional section.
+pub fn evaluate_acoustic_gates(
+    decls: &[GateDecl],
+    target: &str,
+    section: Option<&str>,
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+    reference_stem: Option<(&[f32], &[f32])>,
+) -> Vec<GateMetric> {
+    use GateRule::*;
+    use ThresholdCheck as Check;
+
+    let measurements = std::cell::OnceCell::new();
+    let audio = || measurements.get_or_init(|| AudioMeasurements::new(left, right, sample_rate));
+    let mut metrics = Vec::new();
+    for rule in decls
+        .iter()
+        .filter(|decl| decl.target == target)
+        .flat_map(|decl| &decl.rules)
+    {
+        let (id, check) = match *rule {
+            LufsRange { min_lufs, max_lufs } => (
+                "lufs",
+                range_check(audio().integrated_lufs, min_lufs, max_lufs),
+            ),
+            LraMax { max_lu } => ("lra", Check::maximum(audio().lra_lu, max_lu)),
+            TruePeakMax { max_dbtp } => (
+                "true_peak",
+                Check::maximum(audio().true_peak_dbtp, max_dbtp),
+            ),
+            CrestFactorMin { min_db } => ("crest", Check::minimum(audio().crest_db, min_db)),
+            LtasBand {
+                low_hz,
+                high_hz,
+                min_db,
+                max_db,
+            } => {
+                // Include the frequency interval in the key for baseline matching.
+                let id = format!("ltas.{low_hz}-{high_hz}");
+                let check = range_check(audio().ltas_band_db(low_hz, high_hz), min_db, max_db);
+                metrics.push(check.into_metric(&id, target, section));
+                continue;
+            }
+            MidSideRatio { min_db, max_db } => {
+                ("ms_ratio", range_check(audio().mid_side_db, min_db, max_db))
+            }
+            SubMonoCorr {
+                cutoff_hz,
+                min_corr,
+            } => (
+                "sub_mono_corr",
+                Check::minimum(audio().sub_mono_correlation(cutoff_hz), min_corr),
+            ),
+            StemNull { max_diff_db } => {
+                let diff = reference_stem.map_or(f64::NAN, |(ref_l, ref_r)| {
+                    stem_null_diff_db(left, right, ref_l, ref_r)
+                });
+                ("stem_null", Check::maximum(diff, max_diff_db))
+            }
+            Prosody { .. } | PitchRange { .. } | SampleOverrun => continue,
+        };
+        metrics.push(check.into_metric(id, target, section));
+    }
+    metrics
+}
+
+pub fn attach_baseline_deltas(current: &mut [GateMetric], baseline: &[GateMetric]) {
+    fn key(metric: &GateMetric) -> (&str, &str, Option<&str>) {
+        (&metric.gate_id, &metric.target, metric.section.as_deref())
+    }
+
+    let mut values = BTreeMap::new();
+    for metric in baseline {
+        values.entry(key(metric)).or_insert(metric.value);
+    }
+    for metric in current {
+        metric.baseline_delta = values.get(&key(metric)).map(|prior| metric.value - prior);
+    }
 }
 
 #[cfg(test)]
@@ -135,3 +342,6 @@ mod tests {
         assert!((overruns[0].value - 4.0).abs() < 1e-6);
     }
 }
+
+#[cfg(test)]
+mod verification;
