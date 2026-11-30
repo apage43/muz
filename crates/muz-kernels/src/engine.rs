@@ -1,0 +1,141 @@
+use crate::{processor::Ramp, state::State};
+use muz_rt::*;
+use muz_types::*;
+
+pub(crate) trait Unit: State + Send {
+    const MAGIC: u32;
+    fn reset(&mut self, rate: u32);
+    fn event(&mut self, _event: GestureKind, _rate: u32) {}
+    fn tick(&mut self, params: &[f32], rate: f32, input: [f32; 2]) -> [f32; 2];
+    fn horizon(&self, rate: u32) -> RenderHorizon {
+        RenderHorizon::ExactCheckpoint {
+            prefix_digest: 0,
+            max_interval_frames: rate.into(),
+        }
+    }
+}
+
+pub struct Engine<U> {
+    id: NodeId,
+    rate: u32,
+    defaults: Vec<f32>,
+    ramps: Vec<Ramp>,
+    values: Vec<f32>,
+    pub(crate) unit: U,
+}
+#[allow(private_bounds)]
+impl<U: Unit> Engine<U> {
+    pub(crate) fn build(id: NodeId, rate: u32, unit: U, defaults: Vec<f32>) -> Self {
+        let ramps = defaults
+            .iter()
+            .map(|&value| Ramp {
+                value,
+                target: value,
+                remaining: 0,
+            })
+            .collect();
+        Self {
+            id,
+            rate,
+            ramps,
+            values: defaults.clone(),
+            defaults,
+            unit,
+        }
+    }
+    pub(crate) fn configure(&mut self, index: ParamIdx, value: f32) {
+        if let Some(r) = self.ramps.get_mut(index.0 as usize)
+            && value.is_finite()
+        {
+            r.set(value, 0);
+            self.defaults[index.0 as usize] = value;
+        }
+    }
+}
+impl<U: Unit> SnapshotBlob for Engine<U> {
+    fn snapshot_byte_len(&self) -> usize {
+        10 + self.unit.bytes() + self.ramps.bytes()
+    }
+    fn write_snapshot(&self, rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        if self.rate != rate {
+            return Err(SnapshotError::SampleRateMismatch {
+                expected: self.rate,
+                found: rate,
+            });
+        }
+        let mut w = SnapshotWriter::new(dst);
+        w.write_header(U::MAGIC, 1, rate)?;
+        self.ramps.encode(&mut w)?;
+        self.unit.encode(&mut w)?;
+        Ok(w.position())
+    }
+    fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        let mut r = SnapshotReader::new(src);
+        r.read_header(U::MAGIC, 1, rate)?;
+        if src.len() < self.snapshot_byte_len() {
+            return Err(SnapshotError::BufferTooSmall {
+                required_bytes: self.snapshot_byte_len(),
+            });
+        }
+        if rate != self.rate {
+            return Err(SnapshotError::SampleRateMismatch {
+                expected: self.rate,
+                found: rate,
+            });
+        }
+        self.ramps.decode(&mut r)?;
+        self.unit.decode(&mut r)
+    }
+}
+impl<U: Unit> AudioKernel for Engine<U> {
+    fn node_id(&self) -> NodeId {
+        self.id
+    }
+    fn horizon(&self) -> RenderHorizon {
+        self.unit.horizon(self.rate)
+    }
+    fn reset(&mut self, rate: u32) {
+        self.rate = rate;
+        self.unit.reset(rate);
+        for (r, &v) in self.ramps.iter_mut().zip(&self.defaults) {
+            r.set(v, 0);
+        }
+    }
+    fn process(&mut self, _t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+        let mut events = events.iter().peekable();
+        for i in 0..audio.frames {
+            while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
+                let (idx, v, frames) = match e.kind {
+                    GestureKind::ParamSet { param, value } => (param, value, 0),
+                    GestureKind::ParamLinearRamp {
+                        param,
+                        target,
+                        duration_frames,
+                    } => (param, target, duration_frames),
+                    kind => {
+                        self.unit.event(kind, self.rate);
+                        continue;
+                    }
+                };
+                if let Some(r) = self.ramps.get_mut(idx.0 as usize) {
+                    r.set(v, frames)
+                }
+            }
+            for (v, r) in self.values.iter_mut().zip(&mut self.ramps) {
+                *v = r.value;
+                r.advance();
+            }
+            let input = std::array::from_fn(|ch| {
+                audio
+                    .inputs
+                    .get(ch)
+                    .or(audio.inputs.first())
+                    .map_or(0., |x| x[i])
+            });
+            let y = self.unit.tick(&self.values, self.rate as f32, input);
+            for (ch, out) in audio.outputs.iter_mut().enumerate() {
+                out[i] = y[ch % 2];
+            }
+        }
+    }
+}

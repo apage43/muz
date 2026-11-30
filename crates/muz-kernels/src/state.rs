@@ -1,6 +1,9 @@
 use muz_rt::{SnapshotError, SnapshotReader, SnapshotWriter};
-pub(crate) trait State: Copy {
+pub(crate) trait State {
     const SIZE: usize;
+    fn bytes(&self) -> usize {
+        Self::SIZE
+    }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError>;
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError>;
 }
@@ -55,6 +58,42 @@ macro_rules! state {
             fn decode(&mut self, _reader: &mut muz_rt::SnapshotReader<'_>) -> Result<(), muz_rt::SnapshotError> {
                 $(self.$field.decode(_reader)?;)*
                 Ok(())
+            }
+        }
+    }
+}
+impl<T: State> State for Vec<T> {
+    const SIZE: usize = 0;
+    fn bytes(&self) -> usize {
+        if T::SIZE != 0 {
+            self.len() * T::SIZE
+        } else {
+            self.iter().map(State::bytes).sum()
+        }
+    }
+    fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
+        for x in self {
+            x.encode(w)?;
+        }
+        Ok(())
+    }
+    fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
+        for x in self {
+            x.decode(r)?;
+        }
+        Ok(())
+    }
+}
+macro_rules! payload {
+    ($name:ty, $($field:ident),+ ) => {
+        impl crate::state::State for $name {
+            const SIZE:usize=0;
+            fn bytes(&self)->usize { 0 $( + self.$field.bytes() )+ }
+            fn encode(&self,w:&mut muz_rt::SnapshotWriter<'_>)->Result<(),muz_rt::SnapshotError>{
+                $(self.$field.encode(w)?;)+ Ok(())
+            }
+            fn decode(&mut self,r:&mut muz_rt::SnapshotReader<'_>)->Result<(),muz_rt::SnapshotError>{
+                $(self.$field.decode(r)?;)+ Ok(())
             }
         }
     }

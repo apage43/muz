@@ -5,7 +5,7 @@ use crate::{
 use muz_types::*;
 use std::{io, path::Path};
 
-const IDS: [&str; 11] = [
+const IDS: [&str; 19] = [
     "synth.studio",
     "synth.drums",
     "sampler.clean_strat",
@@ -17,6 +17,14 @@ const IDS: [&str; 11] = [
     "fx.comp",
     "fx.amp_crunch",
     "bus.stereo",
+    "sampler.sfz",
+    "sampler.dir",
+    "synth.waveguide",
+    "fx.convolution",
+    "fx.reverb",
+    "fx.delay",
+    "fx.eq",
+    "fx.rack",
 ];
 fn linear(min: f32, max: f32) -> ParamScale {
     ParamScale::Linear { min, max }
@@ -33,7 +41,12 @@ fn device(id: &str) -> DeviceSpec {
     let category = match id {
         "vocal.synth" => DeviceCategory::VocalSynth,
         "bus.stereo" => DeviceCategory::BusFx,
-        "synth.studio" | "synth.drums" | "sampler.clean_strat" => DeviceCategory::Instrument,
+        "synth.studio"
+        | "synth.drums"
+        | "sampler.clean_strat"
+        | "sampler.sfz"
+        | "sampler.dir"
+        | "synth.waveguide" => DeviceCategory::Instrument,
         _ => DeviceCategory::InsertFx,
     };
     let params: Vec<(&str, f32, ParamScale)> = match id {
@@ -86,6 +99,28 @@ fn device(id: &str) -> DeviceSpec {
             ("tone_hz", 4500., HZ),
             ("output_db", -6., DB),
         ],
+        "synth.waveguide" => vec![
+            ("gain_db", -12., DB),
+            ("feedback", 0.995, linear(0., 1.)),
+            ("damping", 0.18, linear(0., 1.)),
+            ("excitation", 0., ParamScale::Stepped { steps: 3 }),
+        ],
+        "fx.delay" => vec![
+            ("time_s", 0.25, linear(0., 2.)),
+            ("feedback", 0.35, linear(-1., 1.)),
+            ("mix", 0.3, linear(0., 1.)),
+        ],
+        "fx.reverb" => vec![
+            ("feedback", 0.82, linear(0., 1.)),
+            ("damping", 0.35, linear(0., 1.)),
+            ("mix", 0.18, linear(0., 1.)),
+        ],
+        "fx.convolution" | "fx.rack" => vec![("mix", 1., linear(0., 1.))],
+        "fx.eq" => vec![
+            ("frequency_hz", 1000., HZ),
+            ("q", 0.707, linear(0.1, 32.)),
+            ("gain_db", 0., DB),
+        ],
         "bus.stereo" => vec![("gain_db", 0., DB), ("pan", 0., linear(-1., 1.))],
         _ => vec![("gain_db", 0., DB)],
     };
@@ -136,9 +171,85 @@ fn configured<D: Dsp + 'static>(
     }
     Box::new(kernel)
 }
+fn setup<U: engine::Unit + 'static>(
+    mut k: engine::Engine<U>,
+    instance: &DeviceInstanceSpec,
+) -> Box<dyn AudioKernel> {
+    for p in &instance.spec.params {
+        k.configure(p.index, p.default_value);
+    }
+    for &(idx, value) in &instance.param_values {
+        k.configure(idx, value);
+    }
+    Box::new(k)
+}
 pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Box<dyn AudioKernel> {
     let id = instance.node_id;
+    if let Some(p) = &instance.patch {
+        if let Ok(k) = PatchJitKernel::new(id, sample_rate, p.clone()) {
+            return setup(k, instance);
+        }
+        if let Ok(k) = VoicePatchKernel::new(id, sample_rate, p.clone()) {
+            return setup(k, instance);
+        }
+    }
+    let asset = instance
+        .asset_path
+        .as_deref()
+        .map(|path| samples::resolve(Path::new(path)));
     match instance.spec.type_id.as_str() {
+        "sampler.sfz" | "sampler.dir" | "sampler.clean_strat"
+            if asset.is_some() || instance.spec.type_id != "sampler.clean_strat" =>
+        {
+            if let Some(path) = asset
+                && let Ok(k) = SfzKernel::load(id, sample_rate, &path)
+            {
+                return setup(k, instance);
+            }
+            let mut k = StudioSynthKernel::new(id, sample_rate);
+            for p in device("sampler.clean_strat").params {
+                k.configure(p.index, p.default_value);
+            }
+            for &(idx, val) in &instance.param_values {
+                k.configure(idx, val);
+            }
+            Box::new(k)
+        }
+        "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), instance),
+        "fx.delay" => setup(DelayKernel::new(id, sample_rate), instance),
+        "fx.reverb" => setup(ReverbKernel::new(id, sample_rate), instance),
+        "fx.eq" => configured(ParametricEqKernel::new(id, sample_rate), instance),
+        "fx.rack" => {
+            let mut k = RackKernel::new(id, sample_rate, vec![]);
+            for &(idx, v) in &instance.param_values {
+                if idx.0 == 0 {
+                    k.configure(v);
+                }
+            }
+            Box::new(k)
+        }
+        "fx.convolution" => {
+            let (rate, left, right) = asset
+                .and_then(|p| samples::load(&p).ok())
+                .unwrap_or_else(|| (sample_rate, vec![1.], vec![1.]));
+            let resample = |v: Vec<f32>| {
+                if rate == sample_rate || v.is_empty() {
+                    return v;
+                }
+                let n = (v.len() as u64 * u64::from(sample_rate)).div_ceil(u64::from(rate));
+                (0..n)
+                    .map(|i| {
+                        let pos = i as f64 * f64::from(rate) / f64::from(sample_rate);
+                        let j = pos as usize;
+                        v[j] + (v[(j + 1).min(v.len() - 1)] - v[j]) * pos.fract() as f32
+                    })
+                    .collect()
+            };
+            setup(
+                ConvolutionKernel::new(id, sample_rate, &resample(left), &resample(right)),
+                instance,
+            )
+        }
         "synth.studio" | "sampler.clean_strat" | "vocal.synth" => {
             configured(StudioSynthKernel::new(id, sample_rate), instance)
         }

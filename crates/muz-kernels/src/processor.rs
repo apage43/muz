@@ -28,7 +28,7 @@ impl Ramp {
         }
     }
 }
-pub(crate) trait Dsp: State + Default + Send {
+pub(crate) trait Dsp: State + Copy + Default + Send {
     const MAGIC: u32;
     fn event(&mut self, _event: GestureKind) {}
     fn sample(
