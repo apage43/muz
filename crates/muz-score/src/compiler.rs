@@ -1383,6 +1383,12 @@ fn build_session_topology(
             .iter()
             .find(|d| d.path == node_prefix)
             .or_else(|| {
+                devices.iter().find(|d| {
+                    d.path == format!("{}.inst", full_path[0])
+                        || d.path == format!("{}.instrument", full_path[0])
+                })
+            })
+            .or_else(|| {
                 devices
                     .iter()
                     .find(|d| d.path.starts_with(&format!("{node_prefix}.")) || d.path == full_path[0])

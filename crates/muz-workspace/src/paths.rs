@@ -44,7 +44,12 @@ pub(crate) fn tree(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
             let entry = entry?;
             let kind = entry.file_type()?;
             let path = entry.path();
-            if kind.is_dir() && !matches!(entry.file_name().as_bytes(), b".muzdesk" | b".git") {
+            if kind.is_dir()
+                && !matches!(
+                    entry.file_name().as_bytes(),
+                    b".muzdesk" | b".git" | b"revisions" | b"target" | b"out" | b"stems" | b"vocals"
+                )
+            {
                 visit(&path, files)?;
             } else if path.extension().is_some_and(|ext| ext == "mz") {
                 if !kind.is_file() {
