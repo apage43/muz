@@ -1,0 +1,97 @@
+// Single-File Full-Band + Vocal Example (`examples/centrifuge_band.mz`)
+// Exercises FormSpine meter/tempo changes, structured harmony, lexical-node patch,
+// chord-degree guitar strums, vocal slurs + lyrics, scoped overrides, sidechain
+// bus routing, parameter automation, and static + acoustic verification gates.
+
+piece centrifuge
+
+meter 4/4, bridge#1: 7/8
+tempo 124bpm, outro#1: ramp(124bpm -> 98bpm)
+key E minor
+form intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4
+
+harmony intro = | Em7 | Cmaj7 | * 2
+harmony verse = | Em7 | Cmaj7 | G | D/F# | * 2
+harmony chorus = | Cmaj7 | D6 | Em9 | Bm7 | * 2
+harmony bridge = | Am7 | Bm7 | Cmaj7 | Dsus4 |
+harmony outro = | Em7 | Cmaj7 | Em9 | Em9 |
+
+patch glass_lead(cutoff: Freq = 1.8kHz, drive: Ratio = 25%) : Instrument {
+  node lfo = osc.sine(5.2Hz)
+  node osc1 = osc.saw(note.freq * detune(+4c))
+  node osc2 = osc.saw(note.freq * detune(-4c))
+  node flt = filter.svf_lp((osc1 + osc2) * 0.5, cutoff + lfo * 180Hz, q = 0.8)
+  node env = env.adsr(8ms, 180ms, 65%, 240ms)
+  out stereo(tanh(flt * (1 + drive * 3)) * env * note.vel)
+}
+
+part drums_main in verse : Drums {
+  drums {
+    | kick: X . . . x . x . |
+    | snare: . . X . . . X g |
+    | hat: x x x x x x o x | * 8
+  }
+  with humanize(time = 6ms, vel = 8%)
+}
+
+part drums_main in chorus : Drums {
+  drums {
+    | kick: X . x . x . X . |
+    | snare: . . X . . . X . |
+    | hat: X x o x X x o x | * 8
+  }
+  with humanize(time = 5ms, vel = 9%)
+}
+
+part drums_main in bridge#1 : Drums {
+  drums {
+    | kick: X . . x . x . |
+    | snare: . . X . . . X |
+    | hat: x x x x x o x | * 4
+  }
+  with humanize(time = 4ms, vel = 7%)
+}
+
+part gtr_rhythm in chorus : Poly {
+  score {
+    | [^1 ^3 ^5 ^7]:e. [:x]:s r:e [^1 ^3 ^5]:q | * 8
+  }
+  with strum(down 4ms), gate(78%)
+}
+
+part lead_synth in verse : MonoLegato {
+  score {
+    | r:q b4:q e5:q f#5:q | g5:h. r:q | r:q d5:q g5:q f#5:q | e5:h. r:q | * 2
+  }
+  with gate(90%)
+}
+
+part lead_vox in chorus#1 : Vocal(voice = "alto_warm", mode = Melody) {
+  score {
+    | r:q e5:q( g5:q f#5:e e5:e) | d5:h. r:q | r:q b4:q( d5:q e5:q) | f#5:h. r:q | * 2
+  }
+  lyrics "hold on ~ ~ ~ | home | still warm ~ ~ | now | hold on ~ ~ ~ | home | still warm ~ ~ | now"
+  with vibrato(rate = 5.4Hz, depth = 32c, delay = 220ms)
+}
+
+override chorus#2 / gtr_rhythm [bars 7..9] {
+  score {
+    | [e4~>f#4 g4~>a4 b4~>c#5]:h@glide(38ms) [f#4 a4 c#5]:h | [g4 b4 d5]:w |
+  }
+}
+
+track kit = drums_main -> synth.drums ()
+  -> [hp(28Hz), comp(thresh = -12dB, ratio = 3.0)] -> band_bus @ -2.0dB
+track gtr = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
+  -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB
+track lead = lead_synth -> glass_lead(cutoff = 1.8kHz, drive = 25%)
+  -> [hp(120Hz)] -> band_bus @ -5.0dB
+track vocal = lead_vox -> vocal.synth()
+  -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
+
+bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> master @ -1.0dB
+
+automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
+
+gate vocal: prosody(max_phrase = 5.5s), range(G3..F5)
+gate master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)

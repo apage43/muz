@@ -1,0 +1,70 @@
+// Standard Library: Vocal Phrasing, Vibrato, Choir, & Prosody Defaults (`std/vocals.mz`)
+// Provides idiomatic vocal modulation profiles, double-tracking parameters,
+// prosody breath ceilings, and a lexical-node choir/guide synth patch.
+
+// Prosody phrase-duration ceilings by vocal style (for `gate ...: prosody(...)`)
+let prosody_max_phrase_ballad: Time = 6.5s
+let prosody_max_phrase_pop: Time = 5.5s
+let prosody_max_phrase_rock: Time = 5.0s
+let prosody_max_phrase_rap: Time = 4.2s
+
+// Vibrato rate, depth, and onset-delay presets
+let vibrato_intimate_rate: Freq = 4.8Hz
+let vibrato_intimate_depth: Semitones = 18c
+let vibrato_intimate_delay: Time = 280ms
+
+let vibrato_alto_rate: Freq = 5.4Hz
+let vibrato_alto_depth: Semitones = 30c
+let vibrato_alto_delay: Time = 220ms
+
+let vibrato_soaring_rate: Freq = 5.8Hz
+let vibrato_soaring_depth: Semitones = 42c
+let vibrato_soaring_delay: Time = 160ms
+
+// Double-track and choir thickening offsets
+let double_detune_left: Semitones = -7c
+let double_detune_right: Semitones = 7c
+let double_timing_spread: Time = 14ms
+let choir_trim_db: Db = -5.5dB
+
+// Vocal phrasing vibrato helper for intimate verses.
+fn vibrato_intimate() {
+  vibrato(rate = 4.8Hz, depth = 18c, delay = 280ms)
+}
+
+// Vocal phrasing vibrato helper for warm lead choruses.
+fn vibrato_warm_lead() {
+  vibrato(rate = 5.4Hz, depth = 30c, delay = 220ms)
+}
+
+// Vocal phrasing vibrato helper for sustained climax notes.
+fn vibrato_soaring() {
+  vibrato(rate = 5.8Hz, depth = 42c, delay = 160ms)
+}
+
+// Lush stereo choir pad built from detuned saw/triangle voices and vocal formant filters.
+patch choir_pad(formant_a: Freq = 720Hz, formant_b: Freq = 1.35kHz, warmth: Ratio = 40%) : Instrument {
+  node vib = osc.sine(5.1Hz)
+  node v_left = osc.saw(note.freq * detune(-8c) + vib * 1.4Hz)
+  node v_center = osc.triangle(note.freq + vib * 1.1Hz)
+  node v_right = osc.saw(note.freq * detune(+8c) - vib * 1.4Hz)
+  node breath = noise.white()
+  node air = filter.svf_bp(breath, 2.4kHz, q = 1.6)
+  node f_left = filter.svf_bp(v_left * 0.65 + v_center * 0.35, formant_a, q = 1.8)
+  node f_right = filter.svf_bp(v_right * 0.65 + v_center * 0.35, formant_b, q = 1.8)
+  node warm_l = filter.svf_lp(f_left + v_center * warmth, 3.2kHz, q = 0.7)
+  node warm_r = filter.svf_lp(f_right + v_center * warmth, 3.2kHz, q = 0.7)
+  node env = env.adsr(140ms, 260ms, 82%, 480ms)
+  out stereo((warm_l + air * 0.06) * env * note.vel, (warm_r + air * 0.06) * env * note.vel)
+}
+
+// Clean mono guide-vocal synth for sketching melodies before external GPU vocal renders.
+patch vocal_guide(brightness: Freq = 1.9kHz, vib_rate: Freq = 5.3Hz) : Instrument {
+  node lfo = osc.sine(vib_rate)
+  node core = osc.saw(note.freq + lfo * 1.8Hz)
+  node sub = osc.sine(note.freq)
+  node vowel = filter.svf_bp(core, 950Hz, q = 1.5)
+  node body = filter.svf_lp(vowel * 0.6 + sub * 0.4, brightness, q = 0.8)
+  node env = env.adsr(28ms, 140ms, 78%, 180ms)
+  out stereo(tanh(body * 1.2) * env * note.vel)
+}

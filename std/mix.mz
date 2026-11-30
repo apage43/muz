@@ -1,0 +1,80 @@
+// Standard Library: Mixing Strips, Bus Chains, & Mastering Targets (`std/mix.mz`)
+// Idiomatic channel strips, parallel compression settings, saturation FX patches,
+// and quantitative mastering gate targets.
+
+// Standard gain-staging reference levels
+let track_headroom_db: Db = -6.0dB
+let vocal_lead_trim_db: Db = -2.0dB
+let drum_bus_trim_db: Db = -1.5dB
+let bass_track_trim_db: Db = -3.5dB
+let guitar_rhythm_trim_db: Db = -4.5dB
+let parallel_crush_send_db: Db = -10.0dB
+let band_bus_trim_db: Db = -1.0dB
+
+// High-pass / low-pass cleanup corner frequencies
+let vocal_hp_hz: Freq = 105Hz
+let guitar_hp_hz: Freq = 85Hz
+let bass_hp_hz: Freq = 32Hz
+let drum_oh_hp_hz: Freq = 140Hz
+let sub_mono_cutoff_hz: Freq = 150Hz
+
+// Mastering gate reference bounds (modern full-band dynamic master)
+let master_lufs_min: Db = -10.5LUFS
+let master_lufs_max: Db = -8.5LUFS
+let master_lra_max: Db = 9.0LU
+let master_true_peak_max: Db = -1.0dBTP
+let master_crest_min: Db = 7.5dB
+let sub_mono_corr_min: Float = 0.95
+
+// Streaming-friendly dynamic master bounds
+let dynamic_lufs_min: Db = -14.5LUFS
+let dynamic_lufs_max: Db = -12.5LUFS
+
+// Gentle analog-style soft-clip saturator FX patch with lexical node state.
+patch tape_warmth(drive: Ratio = 22%, tone: Freq = 11.5kHz) : Fx {
+  node input_l = osc.sine(0Hz)
+  node lpf = filter.one_pole_lp(input_l, tone)
+  out stereo(tanh(lpf * (1 + drive * 2.0)))
+}
+
+// High-pass + warm saturation cleanup FX patch.
+patch clean_preamp(hp_freq: Freq = 80Hz, warmth: Ratio = 15%) : Fx {
+  node input_sig = osc.sine(0Hz)
+  node hpf = filter.svf_hp(input_sig, hp_freq, q = 0.71)
+  out stereo(tanh(hpf * (1 + warmth * 1.6)))
+}
+
+// Lead vocal insert chain: high-pass cleanup + controlled 3.5:1 compression.
+fn vocal_strip(hp_cut: Freq = 105Hz, thresh: Db = -18dB) {
+  [hp(hp_cut), comp(thresh = thresh, ratio = 3.5)]
+}
+
+// Rhythm guitar crunch insert chain: low-end trim + musical amp drive.
+fn guitar_crunch_strip(hp_cut: Freq = 85Hz, gain: Ratio = 42%) {
+  [hp(hp_cut), amp.crunch(gain = gain)]
+}
+
+// Clean guitar insert chain: high-pass + gentle dynamic leveling.
+fn guitar_clean_strip(hp_cut: Freq = 90Hz, thresh: Db = -16dB) {
+  [hp(hp_cut), comp(thresh = thresh, ratio = 2.2)]
+}
+
+// Bass guitar / synth bass insert chain: sub-rumble filter + solid 4:1 glue.
+fn bass_strip(hp_cut: Freq = 32Hz, thresh: Db = -14dB) {
+  [hp(hp_cut), comp(thresh = thresh, ratio = 4.0)]
+}
+
+// Drum bus glue chain: light punchy compression.
+fn drum_bus_strip(thresh: Db = -12dB) {
+  [hp(28Hz), comp(thresh = thresh, ratio = 3.0)]
+}
+
+// Parallel drum crush bus chain: heavy compression for blended punch.
+fn parallel_drum_crush(thresh: Db = -26dB) {
+  [hp(60Hz), comp(thresh = thresh, ratio = 8.0)]
+}
+
+// Master bus polish chain: sub-rumble safety + subtle 1.8:1 bus glue.
+fn master_glue_strip(thresh: Db = -10dB) {
+  [hp(24Hz), comp(thresh = thresh, ratio = 1.8)]
+}

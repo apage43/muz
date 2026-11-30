@@ -1,0 +1,170 @@
+// Sample Pack Wrapper: Sonatina Symphonic Orchestra (`packs/sonatina.mz`)
+// Resolves orchestral SFZ programs relative to `$XDG_DATA_HOME/mz/packs/`.
+
+// Strings
+asset violins_1_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/1st Violins Sustain.sfz"
+asset violins_1_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/1st Violins Legato.sfz"
+asset violins_1_staccato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/1st Violins Staccato.sfz"
+asset violins_1_pizz_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/1st Violins Pizzicato.sfz"
+asset violins_2_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/2nd Violins Sustain.sfz"
+asset violas_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/Violas Sustain.sfz"
+asset celli_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/Celli Sustain.sfz"
+asset celli_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/Celli Legato.sfz"
+asset basses_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/Basses Sustain.sfz"
+asset all_strings_ks_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/All Strings KS.sfz"
+asset violin_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/Violin Solo 1 Legato.sfz"
+asset cello_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Strings - Performance/Cello Solo Legato.sfz"
+
+// Woodwinds
+asset flute_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Woodwinds - Performance/Flute Solo 1 Legato.sfz"
+asset oboe_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Woodwinds - Performance/Oboe Solo Legato.sfz"
+asset clarinet_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Woodwinds - Performance/Clarinet Solo Legato.sfz"
+asset bassoon_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Woodwinds - Performance/Bassoon Solo Legato.sfz"
+asset cor_anglais_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Woodwinds - Performance/Cor Anglais Solo Legato.sfz"
+
+// Brass
+asset horns_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Horns Sustain.sfz"
+asset horn_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Horn Solo Legato.sfz"
+asset trumpet_solo_legato_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Trumpet Solo Legato.sfz"
+asset trombones_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Trombones Sustain.sfz"
+asset tuba_sustain_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Tuba Sustain.sfz"
+
+// Keys, Harp, Chorus, & Percussion
+asset grand_piano_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Grand Piano/Grand Piano.sfz"
+asset concert_harp_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Concert Harp.sfz"
+asset harpsichord_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Harpsichord/Harpsichord Full.sfz"
+asset pipe_organ_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Organ/Organ All Stops.sfz"
+asset mixed_chorus_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Chorus - Performance/Mixed Chorus.sfz"
+asset timpani_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Percussion/Timpani.sfz"
+asset marimba_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Percussion/Marimba Hits.sfz"
+asset vibraphone_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Percussion/Vibraphone.sfz"
+asset glockenspiel_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Percussion/Glockenspiel.sfz"
+asset celeste_sfz = "sonatina/assets/sso/Sonatina Symphonic Orchestra/Percussion/Celeste.sfz"
+
+fn violins_1(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = violins_1_sustain_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn violins_1_legato(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = violins_1_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn violins_1_staccato(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = violins_1_staccato_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn violins_1_pizzicato(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = violins_1_pizz_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn violins_2(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = violins_2_sustain_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn violas(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = violas_sustain_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn celli(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = celli_sustain_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn celli_legato(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = celli_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn basses(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = basses_sustain_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn strings_ensemble(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = all_strings_ks_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn solo_violin(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = violin_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn solo_cello(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = cello_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn flute(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = flute_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn oboe(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = oboe_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn clarinet(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = clarinet_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn bassoon(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = bassoon_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn cor_anglais(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = cor_anglais_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn horns(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = horns_sustain_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn horn_solo(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = horn_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn trumpet(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = trumpet_solo_legato_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn trombones(gain: Db = -1.5dB): Instrument {
+  sampler.sfz(path = trombones_sustain_sfz, voice_mode = PolyLegato, gain = gain)
+}
+
+fn tuba(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = tuba_sustain_sfz, voice_mode = MonoLegato, gain = gain)
+}
+
+fn grand_piano(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = grand_piano_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn concert_harp(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = concert_harp_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn harpsichord(gain: Db = -2.0dB): Instrument {
+  sampler.sfz(path = harpsichord_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn pipe_organ(gain: Db = -2.0dB): Instrument {
+  sampler.sfz(path = pipe_organ_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn mixed_chorus(gain: Db = -2.0dB): Instrument {
+  sampler.sfz(path = mixed_chorus_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn timpani(gain: Db = 0.0dB): Instrument {
+  sampler.sfz(path = timpani_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn marimba(gain: Db = -1.0dB): Instrument {
+  sampler.sfz(path = marimba_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn vibraphone(gain: Db = -1.5dB): Instrument {
+  sampler.sfz(path = vibraphone_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn glockenspiel(gain: Db = -3.0dB): Instrument {
+  sampler.sfz(path = glockenspiel_sfz, voice_mode = Poly, gain = gain)
+}
+
+fn celeste(gain: Db = -2.0dB): Instrument {
+  sampler.sfz(path = celeste_sfz, voice_mode = Poly, gain = gain)
+}

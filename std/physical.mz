@@ -1,0 +1,64 @@
+// Standard Library: Physical-Modeling Instruments (`std/physical.mz`)
+// Expressive lexical-`node` waveguide and modal synthesis patches supporting
+// Cranelift `patch_jit` compilation and exact `SnapshotBlob` checkpoints.
+
+// Warm nylon-string plucked guitar using Karplus-Strong waveguide synthesis.
+patch plucked_nylon(damping: Ratio = 42%, body_tone: Freq = 2.4kHz) : Instrument {
+  node burst = noise.white()
+  node exc_env = env.adsr(1ms, 14ms, 0%, 10ms)
+  node excite = filter.svf_lp(burst * exc_env, 3.6kHz, q = 0.75)
+  node str = waveguide.string(excite, note.freq, 99%, damping)
+  node body = filter.svf_lp(str, body_tone, q = 0.85)
+  node amp_env = env.adsr(2ms, 320ms, 48%, 380ms)
+  out stereo(tanh(body * 1.4) * amp_env * note.vel)
+}
+
+// Brighter steel-string acoustic pluck with crisp pick transient and stereo body shimmer.
+patch steel_acoustic(damping: Ratio = 28%, brilliance: Freq = 4.2kHz) : Instrument {
+  node pick_noise = noise.white()
+  node pick_env = env.adsr(1ms, 9ms, 0%, 8ms)
+  node exc = filter.svf_bp(pick_noise * pick_env, 3.2kHz, q = 0.9)
+  node str_l = waveguide.string(exc, note.freq * detune(-2c), 99%, damping)
+  node str_r = waveguide.string(exc, note.freq * detune(+2c), 99%, damping)
+  node body_l = filter.svf_lp(str_l, brilliance, q = 0.75)
+  node body_r = filter.svf_lp(str_r, brilliance, q = 0.75)
+  node env = env.adsr(2ms, 280ms, 55%, 420ms)
+  out stereo(tanh(body_l * 1.35) * env * note.vel, tanh(body_r * 1.35) * env * note.vel)
+}
+
+// Fingered electric bass combining a tight waveguide core with fundamental sine weight.
+patch electric_finger_bass(tone: Freq = 920Hz, drive: Ratio = 18%) : Instrument {
+  node pluck_noise = noise.white()
+  node pluck_env = env.adsr(1ms, 12ms, 0%, 8ms)
+  node exc = filter.svf_lp(pluck_noise * pluck_env, 1.4kHz, q = 0.8)
+  node string_sig = waveguide.string(exc, note.freq, 99%, 52%)
+  node fund = osc.sine(note.freq)
+  node cab = filter.svf_lp(string_sig * 0.7 + fund * 0.45, tone, q = 0.85)
+  node env = env.adsr(4ms, 220ms, 70%, 160ms)
+  out stereo(tanh(cab * (1 + drive * 2.2)) * env * note.vel)
+}
+
+// Struck wooden mallet (marimba/vibraphone character) with harmonic overtone partials.
+patch struck_mallet(hardness: Freq = 3.2kHz, decay_tone: Freq = 1.9kHz) : Instrument {
+  node strike = noise.white()
+  node strike_env = env.adsr(1ms, 7ms, 0%, 5ms)
+  node click = filter.svf_bp(strike * strike_env, hardness, q = 1.4)
+  node p1 = osc.sine(note.freq)
+  node p2 = osc.sine(note.freq * 4.0)
+  node p2_env = env.adsr(1ms, 95ms, 0%, 60ms)
+  node bar = filter.one_pole_lp(p1 + p2 * 0.22 * p2_env + click * 0.35, decay_tone)
+  node main_env = env.adsr(2ms, 340ms, 10%, 420ms)
+  out stereo(bar * main_env * note.vel)
+}
+
+// Resonant metallic bell with detuned stereo shimmer partials.
+patch resonant_bell(shimmer: Ratio = 32%, brightness: Freq = 5.4kHz) : Instrument {
+  node fund = osc.sine(note.freq)
+  node over_l = osc.triangle(note.freq * 2.756)
+  node over_r = osc.triangle(note.freq * 2.764)
+  node upper_env = env.adsr(1ms, 420ms, 8%, 720ms)
+  node body_env = env.adsr(2ms, 850ms, 12%, 1.2s)
+  node filt_l = filter.svf_lp(fund * body_env + over_l * shimmer * upper_env, brightness, q = 0.7)
+  node filt_r = filter.svf_lp(fund * body_env + over_r * shimmer * upper_env, brightness, q = 0.7)
+  out stereo(filt_l * note.vel, filt_r * note.vel)
+}

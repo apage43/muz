@@ -1,0 +1,59 @@
+// Polyrhythm Etude — Polymetric Ostinato & Flute Lead (`examples/polyrhythm_etude/lead.mz`)
+// Demonstrates lexical `LocalTonalScope` (5/8 ostinato against global 4/4),
+// custom lexical-`node` synth patch, expressive woodwind melody, and automation.
+
+use "std/woodwinds.mz"
+
+patch glass_ostinato(cutoff: Freq = 1.9kHz, drive: Ratio = 18%) : Instrument {
+  node lfo = osc.sine(4.6Hz)
+  node osc1 = osc.triangle(note.freq * detune(+3c))
+  node osc2 = osc.saw(note.freq * detune(-3c))
+  node flt = filter.svf_lp(osc1 * 0.65 + osc2 * 0.35, cutoff + lfo * 160Hz, q = 0.9)
+  node env = env.adsr(6ms, 140ms, 45%, 190ms)
+  out stereo(tanh(flt * (1 + drive * 2.0)) * env * note.vel)
+}
+
+part ostinato in chorus : Poly {
+  meter 5/8
+  score {
+    | ^1:e ^3:e ^5:e ^7:e ^5:e | ^1:e ^5:e ^3:e ^7:e ^3:e | * 6
+  }
+  with gate(68%), humanize(time = 4ms, vel = 7%)
+}
+
+part melody in verse : MonoLegato {
+  score {
+    | r:q d5:q( f5:q e5:q) | d5:h. r:q | r:q c5:q( d5:q e5:q) | g5:h. r:q | * 2
+  }
+  with gate(94%)
+}
+
+part melody in chorus#1 : MonoLegato {
+  score {
+    | r:q f5:q( g5:q a5:q)@mp | g5:h. f5:q | e5:q( d5:q c5:q d5:q) | a4:h. r:q | * 2
+  }
+  with gate(96%)
+}
+
+part melody in bridge#1 : MonoLegato {
+  score {
+    | g5:q. f5:q d5:q | e5:q. d5:q c5:q | d5:q. f5:q a5:q | g5:h. r:e |
+  }
+  with gate(92%)
+}
+
+override chorus#2 / melody [bars 1..5] {
+  score {
+    | r:q f5:q( a5:q c6:q)@f | bb5:h a5:h | g5:q( f5:q e5:q f5:q) | d5:h. r:q |
+  }
+}
+
+track ostinato_trk = ostinato -> glass_ostinato(cutoff = 1.8kHz, drive = 18%)
+  -> [hp(140Hz), comp(thresh = -16dB, ratio = 2.4)] -> band_bus @ -5.5dB
+
+track flute_trk = melody -> concert_flute(breath_level = 14%, vib_rate = 5.2Hz)
+  -> [hp(180Hz), comp(thresh = -18dB, ratio = 2.5)] -> master @ -2.5dB
+
+automate ostinato_trk.glass_ostinato.cutoff in chorus#2 [bars 1..9]: 1.4kHz -> 3.4kHz smooth
+
+gate flute_trk: range(D4..D6)

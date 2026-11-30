@@ -1,0 +1,70 @@
+// Standard Library: Arrangement Helpers (`std/arrange.mz`)
+// Pure musical constants and structural helpers for section lengths,
+// transition swells, drop-outs, and octave doublings.
+
+// Canonical bar and phrase sizing constants
+let intro_bars: Int = 4
+let verse_bars: Int = 8
+let pre_chorus_bars: Int = 4
+let chorus_bars: Int = 8
+let bridge_bars: Int = 4
+let outro_bars: Int = 4
+
+// Pitch transposition offsets for arrangement doublings
+let unison_offset: Semitones = 0st
+let octave_up_offset: Semitones = 12st
+let octave_down_offset: Semitones = -12st
+let fifth_above_offset: Semitones = 7st
+let double_track_detune_pos: Semitones = 6c
+let double_track_detune_neg: Semitones = -6c
+
+// Dynamic lift and transition trim targets
+let verse_bed_trim: Db = -3.0dB
+let pre_chorus_lift: Db = -1.5dB
+let chorus_lift: Db = 0.0dB
+let bridge_pullback: Db = -2.5dB
+let dropout_trim: Db = -18.0dB
+let swell_start_db: Db = -14.0dB
+let swell_peak_db: Db = -1.0dB
+
+// Gate ratios for arrangement density control
+let dropout_gate: Ratio = 25%
+let tight_staccato_gate: Ratio = 45%
+let groove_pocket_gate: Ratio = 78%
+let pad_legato_gate: Ratio = 98%
+
+// Tempo transition ratios
+let ballad_tempo: Bpm = 78bpm
+let midtempo_groove: Bpm = 108bpm
+let driving_rock_tempo: Bpm = 126bpm
+let uptempo_pulse: Bpm = 142bpm
+
+// Compute total bars across a pair of consecutive sections.
+fn phrase_bars(a: Int, b: Int): Int {
+  a + b
+}
+
+// Compute an octave transposition offset in semitones.
+fn octave_shift(octaves: Int): Semitones {
+  octaves * 12st
+}
+
+// Compute a section dynamic level from a base level plus an arrangement lift.
+fn section_gain(base_db: Db, lift_db: Db): Db {
+  base_db + lift_db
+}
+
+// Compute a bar-scaled swell duration for transitions.
+fn swell_time(ms_per_beat: Time, beats: Int): Time {
+  ms_per_beat * beats
+}
+
+// Scale a base velocity ratio for drop-out or breakdown passages.
+fn dropout_scale(base_vel: Ratio, reduction: Ratio = 65%): Ratio {
+  base_vel * reduction
+}
+
+// Compute target end tempo for a ritardando or accelerando ramp.
+fn tempo_delta(start_bpm: Bpm, shift_bpm: Bpm): Bpm {
+  start_bpm + shift_bpm
+}
