@@ -269,6 +269,25 @@ impl VocalCache {
             .ok()
     }
 
+    /// Fast non-decoding check whether an external-backend full-track render is cached.
+    pub fn has_external_hit(&self, request: &VocalSynthRequest) -> bool {
+        let key = Self::key(request);
+        self.lru
+            .get(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.tag == EXTERNAL_TAG)
+    }
+
+    /// Fast non-decoding check whether an external-backend render for one phrase is cached.
+    pub fn has_phrase_hit(&self, request: &VocalSynthRequest) -> bool {
+        self.lru
+            .get(&request.request_digest)
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.tag == EXTERNAL_TAG)
+    }
+
     /// Stores audio, returning its path. A cache write failure must not discard
     /// a finished render.
     fn store(

@@ -17,6 +17,8 @@ pub struct PerformedTone {
     pub velocity: f32,
     pub tie_from: Option<TieFrom>,
     pub phones: Vec<String>,
+    #[serde(default)]
+    pub lyric: String,
 }
 
 pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, &'static str> {
@@ -62,6 +64,7 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                         velocity: t.velocity,
                         tie_from: t.tie_from,
                         phones: Vec::new(),
+                        lyric: String::new(),
                     });
                 }
             }
@@ -82,6 +85,9 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
             let mut p = Vec::new();
             if pos == 0 {
                 p.extend(syl.onset_consonants.clone());
+                if !syl.text.is_empty() {
+                    tones_out[ti].lyric = syl.text.clone();
+                }
             }
             p.push(syl.nucleus_vowel.clone());
             if pos + 1 == count {

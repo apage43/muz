@@ -948,7 +948,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 if x1 < 0.0 || x0 > grid_w {
                     continue;
                 }
-                let tail_w = (x1 - x0).clamp(24.0, grid_w * 0.28);
+                let tail_w = (x1 - x0).clamp(24.0, (grid_w * 0.28).max(24.0));
                 canvas = canvas.child(
                     row()
                         .size(tail_w, nh)
@@ -1028,6 +1028,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         }
 
         // Editable sketch notes sitting on their exact chromatic MIDI row
+        let vocal_tr = s.vocals.track_by_index(s.selected_track);
         for note in &s.sketch.notes {
             let midi = s.sketch.resolve_note_midi(note).unwrap_or(60.0);
             let target_i = midi.round() as i16;
@@ -1063,6 +1064,12 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 theme::track(s.selected_track)
             };
             let label = muz_sketch::format_midi_name(midi);
+            let syl_text = vocal_tr.and_then(|vt| {
+                vt.syllables
+                    .iter()
+                    .find(|sy| (sy.at_tick.0 - note.atom.at.0).abs() <= CANONICAL_PPQ / 16)
+                    .map(|sy| sy.text.as_str())
+            });
             let vel_pct = (note.atom.velocity * 100.0).round() as u32;
             let note_id = note.id;
             let note_vel = note.atom.velocity;
@@ -1123,9 +1130,13 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     },
                 )
                 .cursor(Cursor::Grab)
-                .help(format!(
-                    "{label} · velocity {vel_pct}% · drag to move, right-click to delete"
-                ))
+                .help(if let Some(syl) = syl_text {
+                    format!(
+                        "{label} · \"{syl}\" · velocity {vel_pct}% · drag to move, right-click to delete"
+                    )
+                } else {
+                    format!("{label} · velocity {vel_pct}% · drag to move, right-click to delete")
+                })
                 .on_secondary_press_local(
                     move |st: &mut DeskState, _e: PointerEvent, _tx: &mut Tx| {
                         if st.sketch.delete_note(note_id).is_ok() {
@@ -1165,7 +1176,18 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 })
                 .absolute(nx, ny);
 
-            if nw >= 28.0 {
+            if let Some(syl) = syl_text {
+                if nw >= 22.0 {
+                    let bar_label = if nw >= 64.0 {
+                        format!("{syl} ({label})")
+                    } else {
+                        syl.to_owned()
+                    };
+                    note_el = note_el.child(meta_bold(bar_label, theme::well()).truncate());
+                } else {
+                    note_el = note_el.child(el().grow(1.0));
+                }
+            } else if nw >= 28.0 {
                 note_el = note_el.child(meta_mono(label, theme::well()).truncate());
             } else {
                 note_el = note_el.child(el().grow(1.0));

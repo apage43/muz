@@ -1,0 +1,463 @@
+//! Vocal track & lyric model for `mz desk` (v1 parity):
+//! - Breath-delimited lyric phrases (`sung()` hyphen joining, 44-char clipped playhead readout)
+//! - Per-note inline syllable labels (excluding melisma continuations)
+//! - Multi-voice lead-over-harmony priority for the top-bar live playhead lyric strip
+//! - Vocal synthesis backend / cache status inspection and background synthesis requests.
+
+use crate::engine::{DEFAULT_SAMPLE_RATE, build_vocal_synth_request_for_track};
+use muz_perform::lower_part_performed;
+use muz_plugins::vocal_runner::{VocalBackend, VocalCache, plan_vocal_phrases};
+use muz_score::{CompiledWorkspace, ScoreEvent, resolve_pitch};
+use muz_types::{
+    DeviceCategory, NodeId, ScoreTick, SessionTopology, VocalMode, VoiceMode,
+};
+use std::collections::BTreeMap;
+
+/// Maximum characters displayed in the top-bar live lyric readout (matches v1).
+pub const LYRIC_CHARS: usize = 44;
+
+/// Default breath gap (seconds) that splits consecutive vocal phrases (matches `vocal_runner`).
+const PHRASE_GAP_SECS: f64 = 0.5;
+const MAX_PHRASE_SECS: f64 = 22.0;
+
+/// Join hyphenated lyric syllables into natural sung words:
+/// `"wa- ter"` / `"be- -hind"` -> `"water"` / `"behind"`.
+pub fn sung(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut join_next = false;
+    for tok in raw.split_whitespace() {
+        let stripped_left = tok.trim_start_matches('-');
+        let ends_hyphen = stripped_left.ends_with('-');
+        let body = stripped_left.trim_end_matches('-');
+        if body.is_empty() {
+            if ends_hyphen {
+                join_next = true;
+            }
+            continue;
+        }
+        if !out.is_empty() && !join_next {
+            out.push(' ');
+        }
+        out.push_str(body);
+        join_next = ends_hyphen;
+    }
+    out
+}
+
+/// Truncate a lyric line to `max_chars` Unicode scalar values, appending `…` if clipped.
+pub fn clip_lyric(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+/// One inline syllable label anchored to a melodic note in Arrangement / Sketch lanes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeskSyllableLabel {
+    pub at_tick: ScoreTick,
+    pub end_tick: ScoreTick,
+    pub midi: f32,
+    pub text: String,
+    pub melisma: bool,
+}
+
+/// One breath-delimited sung phrase on a vocal track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeskVocalPhrase {
+    pub start_tick: ScoreTick,
+    pub end_tick: ScoreTick,
+    pub start_s: f64,
+    pub dur_s: f64,
+    pub text: String,
+    pub sung_text: String,
+    pub cached: bool,
+    pub has_expr: bool,
+}
+
+/// Vocal metadata, cache status, phrases, and inline syllable labels for one track.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeskVocalTrack {
+    pub track_idx: usize,
+    pub track_id: String,
+    pub part_id: String,
+    pub device_node: Option<NodeId>,
+    pub voice: String,
+    pub mode: String,
+    pub backend_label: String,
+    pub has_external_backend: bool,
+    pub phrases: Vec<DeskVocalPhrase>,
+    pub syllables: Vec<DeskSyllableLabel>,
+}
+
+impl DeskVocalTrack {
+    pub fn cached_count(&self) -> usize {
+        self.phrases.iter().filter(|p| p.cached).count()
+    }
+
+    pub fn missing_count(&self) -> usize {
+        self.phrases.iter().filter(|p| !p.cached).count()
+    }
+
+    pub fn status_summary(&self) -> String {
+        let total = self.phrases.len();
+        if total == 0 {
+            return "no phrases".to_owned();
+        }
+        let missing = self.missing_count();
+        if missing == 0 {
+            format!("{total} phrase(s) ready")
+        } else if missing == total {
+            format!("{missing} phrase(s) not synthesized")
+        } else {
+            format!("{}/{total} ready ({missing} pending)", total - missing)
+        }
+    }
+}
+
+/// Piece-wide vocal track & lyric index kept in `DeskState`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeskVocals {
+    pub tracks: Vec<DeskVocalTrack>,
+    pub has_external_backend: bool,
+    pub backend_label: String,
+}
+
+impl DeskVocals {
+    pub fn has_vocals(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
+    pub fn has_lyrics(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| !t.phrases.is_empty() || !t.syllables.is_empty())
+    }
+
+    pub fn missing_phrases(&self) -> usize {
+        self.tracks.iter().map(DeskVocalTrack::missing_count).sum()
+    }
+
+    pub fn total_phrases(&self) -> usize {
+        self.tracks.iter().map(|t| t.phrases.len()).sum()
+    }
+
+    pub fn track_by_index(&self, track_idx: usize) -> Option<&DeskVocalTrack> {
+        self.tracks.iter().find(|t| t.track_idx == track_idx)
+    }
+
+    pub fn track_by_node(&self, node_id: NodeId) -> Option<&DeskVocalTrack> {
+        self.tracks
+            .iter()
+            .find(|t| t.device_node == Some(node_id))
+    }
+
+    /// Return the formatted live lyric line at `tick` (lead-over-harmony priority:
+    /// iterates vocal tracks in piece order and takes the first active phrase).
+    pub fn line_at(&self, tick: ScoreTick) -> Option<String> {
+        for tr in &self.tracks {
+            if let Some(ph) = tr
+                .phrases
+                .iter()
+                .find(|p| tick >= p.start_tick && tick < p.end_tick && !p.sung_text.is_empty())
+            {
+                return Some(format!("♪ {}", clip_lyric(&ph.sung_text, LYRIC_CHARS)));
+            }
+        }
+        None
+    }
+
+    /// Return the active syllable label on `track_idx` at `tick` (used for subtle emphasis).
+    pub fn active_syllable_at(&self, track_idx: usize, tick: ScoreTick) -> Option<&DeskSyllableLabel> {
+        self.track_by_index(track_idx).and_then(|tr| {
+            tr.syllables
+                .iter()
+                .find(|s| tick >= s.at_tick && tick < s.end_tick)
+        })
+    }
+}
+
+fn vocal_mode_label(mode: VocalMode) -> &'static str {
+    match mode {
+        VocalMode::Melody => "melody",
+        VocalMode::Rap => "rap",
+        VocalMode::Spoken => "spoken",
+        VocalMode::Choir => "choir",
+    }
+}
+
+/// Extract vocal track metadata, breath-delimited phrases, inline syllable labels, and
+/// cache status from a compiled workspace & session topology.
+pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVocals {
+    let backend = VocalBackend::from_env();
+    let (has_external_backend, backend_label) = match &backend {
+        VocalBackend::Builtin => (false, "Builtin formant".to_owned()),
+        VocalBackend::Command { program, .. } => {
+            let name = program
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("external")
+                .to_owned();
+            (true, name)
+        }
+    };
+    let cache = has_external_backend
+        .then(|| VocalCache::open_default(2 * 1024 * 1024 * 1024).ok())
+        .flatten();
+
+    let dev_by_id: BTreeMap<NodeId, _> = topo.devices.iter().map(|d| (d.node_id, d)).collect();
+    let mut tracks = Vec::new();
+
+    for (ti, tr) in topo.tracks.iter().enumerate() {
+        let Some(part_id) = tr.part_id.as_deref() else {
+            continue;
+        };
+        let Some(part) = ws.parts.get(part_id) else {
+            continue;
+        };
+        let dev = tr.instrument_node.and_then(|nid| dev_by_id.get(&nid).copied());
+        let is_vocal_device = dev.is_some_and(|d| d.spec.category == DeviceCategory::VocalSynth);
+        let has_part_syllables = !part.syllables.is_empty();
+        if !is_vocal_device && !has_part_syllables {
+            continue;
+        }
+
+        let (voice, mode) = match dev
+            .map(|d| &d.voice_mode)
+            .filter(|vm| matches!(vm, VoiceMode::Vocal { .. }))
+            .or_else(|| ws.part_voice_modes.get(part_id))
+        {
+            Some(VoiceMode::Vocal { voice, mode }) => (
+                if voice.is_empty() {
+                    "default".to_owned()
+                } else {
+                    voice.clone()
+                },
+                vocal_mode_label(*mode).to_owned(),
+            ),
+            _ => (
+                dev.and_then(|d| d.asset_path.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".to_owned()),
+                "melody".to_owned(),
+            ),
+        };
+
+        // 1. Build inline syllable labels anchored to their voicing pitch & tick span.
+        let mut note_pitch_by_start: BTreeMap<i64, f32> = BTreeMap::new();
+        for ev in &part.events {
+            let ScoreEvent::Voicing { at, tones, .. } = ev;
+            if let Some(first_tone) = tones.first() {
+                let midi = resolve_pitch(&first_tone.pitch, part_id, *at, &topo.spine)
+                    .unwrap_or(60.0) as f32;
+                note_pitch_by_start.entry(at.0).or_insert(midi);
+            }
+        }
+        let mut syllables = Vec::with_capacity(part.syllables.len());
+        for syl in &part.syllables {
+            let label = if !syl.text.is_empty() {
+                syl.text.clone()
+            } else {
+                syl.nucleus_vowel.to_ascii_lowercase()
+            };
+            if label.is_empty() {
+                continue;
+            }
+            let midi = note_pitch_by_start
+                .get(&syl.span.start.0)
+                .copied()
+                .unwrap_or(64.0);
+            // Melisma detection: multiple voicing events inside this single syllable span
+            let covered_notes = part
+                .events
+                .iter()
+                .filter(|ev| match ev {
+                    ScoreEvent::Voicing { at, .. } => {
+                        *at >= syl.span.start && *at < syl.span.end
+                    }
+                })
+                .count();
+            syllables.push(DeskSyllableLabel {
+                at_tick: syl.span.start,
+                end_tick: syl.span.end,
+                midi,
+                text: label,
+                melisma: covered_notes > 1,
+            });
+        }
+
+        // 2. Check expression metadata on this part
+        let perf = ws.part_performance.get(part_id);
+        let has_any_expr = perf.is_some_and(|p| {
+            p.tone_meta
+                .values()
+                .any(|m| !m.express.is_empty() || m.bend_semitones.is_some())
+        });
+
+        // 3. Build breath-delimited phrases (matching vocal_runner's 0.5s gap & 22s cap)
+        let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
+        if is_vocal_device && has_external_backend {
+            if let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
+                && let Ok(req) = build_vocal_synth_request_for_track(
+                    &voice,
+                    &performed.tones,
+                    DEFAULT_SAMPLE_RATE,
+                    topo,
+                )
+                && let Ok(planned) = plan_vocal_phrases(&req)
+            {
+                let whole_cached = cache
+                    .as_ref()
+                    .is_some_and(|c| c.has_external_hit(&req));
+                for ph in planned {
+                    let sr = ph.request.sample_rate.max(1) as f64;
+                    let start_s = ph.start_frame as f64 / sr;
+                    let dur_s = (ph.request.total_frames as f64 / sr).max(0.05);
+                    let end_s = start_s + dur_s;
+                    let start_tick = seconds_to_tick_approx(&topo.spine, start_s);
+                    let end_tick = seconds_to_tick_approx(&topo.spine, end_s);
+                    let raw_text: String = ph
+                        .request
+                        .notes
+                        .iter()
+                        .map(|n| n.lyric.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let sung_text = sung(&raw_text);
+                    let cached = whole_cached
+                        || cache
+                            .as_ref()
+                            .is_some_and(|c| c.has_phrase_hit(&ph.request));
+                    phrases.push(DeskVocalPhrase {
+                        start_tick,
+                        end_tick,
+                        start_s,
+                        dur_s: (end_s - start_s).max(0.05),
+                        text: raw_text,
+                        sung_text,
+                        cached,
+                        has_expr: has_any_expr,
+                    });
+                }
+            }
+        }
+
+        // Fallback / builtin phrase grouping directly from `syllables` (works for both
+        // `vocal.synth` builtin formant AND any melodic part carrying `lyrics "..."`!).
+        if phrases.is_empty() && !syllables.is_empty() {
+            let mut cur_start_tick = syllables[0].at_tick;
+            let mut cur_end_tick = syllables[0].end_tick;
+            let mut cur_start_s = topo.spine.ticks_to_seconds(cur_start_tick).0;
+            let mut cur_end_s = topo.spine.ticks_to_seconds(cur_end_tick).0;
+            let mut cur_words: Vec<String> = vec![syllables[0].text.clone()];
+
+            for syl in syllables.iter().skip(1) {
+                let s0 = topo.spine.ticks_to_seconds(syl.at_tick).0;
+                let s1 = topo.spine.ticks_to_seconds(syl.end_tick).0;
+                let gap = s0 - cur_end_s;
+                let span_s = s1 - cur_start_s;
+                if gap >= PHRASE_GAP_SECS || span_s > MAX_PHRASE_SECS {
+                    let raw = cur_words.join(" ");
+                    let joined = sung(&raw);
+                    phrases.push(DeskVocalPhrase {
+                        start_tick: cur_start_tick,
+                        end_tick: cur_end_tick,
+                        start_s: cur_start_s,
+                        dur_s: (cur_end_s - cur_start_s).max(0.05),
+                        text: raw,
+                        sung_text: joined,
+                        cached: !has_external_backend || !is_vocal_device,
+                        has_expr: has_any_expr,
+                    });
+                    cur_start_tick = syl.at_tick;
+                    cur_end_tick = syl.end_tick;
+                    cur_start_s = s0;
+                    cur_end_s = s1;
+                    cur_words = vec![syl.text.clone()];
+                } else {
+                    cur_end_tick = cur_end_tick.max(syl.end_tick);
+                    cur_end_s = cur_end_s.max(s1);
+                    cur_words.push(syl.text.clone());
+                }
+            }
+            let raw = cur_words.join(" ");
+            let joined = sung(&raw);
+            phrases.push(DeskVocalPhrase {
+                start_tick: cur_start_tick,
+                end_tick: cur_end_tick,
+                start_s: cur_start_s,
+                dur_s: (cur_end_s - cur_start_s).max(0.05),
+                text: raw,
+                sung_text: joined,
+                cached: !has_external_backend || !is_vocal_device,
+                has_expr: has_any_expr,
+            });
+        }
+
+        tracks.push(DeskVocalTrack {
+            track_idx: ti,
+            track_id: tr.track_id.clone(),
+            part_id: part_id.to_owned(),
+            device_node: tr.instrument_node,
+            voice,
+            mode,
+            backend_label: backend_label.clone(),
+            has_external_backend: has_external_backend && is_vocal_device,
+            phrases,
+            syllables,
+        });
+    }
+
+    DeskVocals {
+        tracks,
+        has_external_backend,
+        backend_label,
+    }
+}
+
+fn seconds_to_tick_approx(spine: &muz_types::FormSpine, target_s: f64) -> ScoreTick {
+    let end_tick = spine
+        .sections
+        .last()
+        .map_or(ScoreTick::ZERO, |s| s.span.end);
+    if target_s <= 0.0 || end_tick.0 <= 0 {
+        return ScoreTick::ZERO;
+    }
+    // Binary search on monotonic ticks_to_seconds (exact across ramps & piecewise tempo maps)
+    let mut lo = 0i64;
+    let mut hi = end_tick.0;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if spine.ticks_to_seconds(ScoreTick(mid)).0 < target_s {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    ScoreTick(lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sung_joins_hyphenated_syllables_and_clips_cleanly() {
+        assert_eq!(sung("wa- ter falls be- -hind"), "water falls behind");
+        assert_eq!(sung("hold the light"), "hold the light");
+        assert_eq!(clip_lyric("short line", 44), "short line");
+        let clipped = clip_lyric("a very long sung lyric phrase that exceeds twenty chars", 20);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.chars().count() <= 20);
+    }
+}

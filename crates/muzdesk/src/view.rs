@@ -41,7 +41,80 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
     match s.stage {
         Stage::Timeline => {
-            center_col = center_col.child(arrangement_panel(s, &l));
+            let mut arr_box = el()
+                .key("arr-stage-wrap")
+                .size(l.center_w, l.stage_h)
+                .clip_rounded(0.0)
+                .child(arrangement_panel(s, &l));
+
+            if let Some((target_name, phase_msg)) = s.piece_loading_summary() {
+                let compiling_new = s.loading_piece_label.is_some();
+                let show_old_note = compiling_new
+                    && !s.topology.piece_name.is_empty()
+                    && s.topology.piece_name != target_name
+                    && !s.topology.tracks.is_empty();
+                let subtitle = if show_old_note {
+                    format!(
+                        "{phase_msg} · Previous piece ({}) is paused until {target_name} is ready",
+                        s.topology.piece_name
+                    )
+                } else {
+                    phase_msg.to_owned()
+                };
+
+                let mut card = row()
+                    .key("piece-loading-banner")
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(theme::panel())
+                    .border(1.5, theme::accent())
+                    .child(dot(8.0, theme::accent()))
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(heading_text(format!("Switching to {target_name}")))
+                            .child(meta_text(subtitle, theme::dim())),
+                    );
+
+                if s.play_when_ready {
+                    card = card.child(
+                        row()
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(4.0)
+                            .fill(theme::ok())
+                            .child(meta_mono("▶ Will play when ready", theme::well())),
+                    );
+                } else {
+                    card = card.child(
+                        compact_button(
+                            "loading-queue-play",
+                            "Play when ready",
+                            "Queue playback to start automatically as soon as loading finishes",
+                        )
+                        .on_press(|st: &mut DeskState| st.play()),
+                    );
+                }
+
+                // Dim the old arrangement clearly while compiling a new piece so it's unmistakable
+                // that the old piece is inactive and we're waiting on the switch.
+                let overlay = el()
+                    .key("piece-loading-overlay")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(if compiling_new {
+                        theme::shade(0.45)
+                    } else {
+                        theme::shade(0.22)
+                    })
+                    .center()
+                    .child(card);
+                arr_box = arr_box.child(overlay);
+            }
+
+            center_col = center_col.child(arr_box);
 
             if let Some(dock) = s.dock
                 && l.dock_h > 0.0
@@ -180,8 +253,11 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     .help_keys(["Ctrl", "B"])
     .on_press(|st: &mut DeskState| st.toggle_library_drawer());
 
-    let piece_label = match &s.loading_piece_label {
-        Some(lbl) => format!("Loading {lbl}…"),
+    let loading_summary = s.piece_loading_summary();
+    let is_loading_piece = loading_summary.is_some();
+    let piece_label = match &loading_summary {
+        Some((lbl, _)) if s.loading_piece_label.is_some() => format!("Compiling {lbl}…"),
+        Some((lbl, _)) => format!("Loading {lbl}…"),
         None => s.topology.piece_name.clone(),
     };
     let piece_btn = row()
@@ -190,12 +266,16 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .gap(6.0)
         .px(10.0)
         .h(28.0)
-        .max_w(if compact { 168.0 } else { 232.0 })
+        .max_w(if compact { 176.0 } else { 244.0 })
         .radius(6.0)
-        .fill(theme::raised())
+        .fill(if is_loading_piece {
+            theme::accent_fill()
+        } else {
+            theme::raised()
+        })
         .border(
             1.0,
-            if s.loading_piece_label.is_some() {
+            if is_loading_piece {
                 theme::accent()
             } else {
                 theme::line_strong()
@@ -204,10 +284,13 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
-        .help("Switch piece")
+        .help(match &loading_summary {
+            Some((lbl, phase)) => format!("Switching to {lbl}: {phase}"),
+            None => "Switch piece".into(),
+        })
         .help_keys(["Ctrl", "K"])
         .on_press(|st: &mut DeskState| st.library.toggle_picker())
-        .children(s.loading_piece_label.is_some().then(|| dot(6.0, theme::accent())))
+        .children(is_loading_piece.then(|| dot(6.0, theme::accent())))
         .child(
             styled_text(&piece_label, theme::type_heading(), theme::text())
                 .min_w(0.0)
@@ -229,20 +312,51 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .help_keys(["Home"])
         .on_press(|st: &mut DeskState| st.jump_home());
 
-    let play_btn = toggle(
-        "transport-play",
-        if s.playing { "Pause" } else { "Play" },
-        s.playing,
-        theme::ok(),
-        theme::well(),
-        if s.playing {
-            "Pause playback"
+    let play_btn = if let Some((target, phase)) = &loading_summary {
+        let lbl = if s.play_when_ready {
+            "Queued"
         } else {
-            "Start playback"
-        },
-    )
-    .help_keys(["Space"])
-    .on_press(|st: &mut DeskState| st.toggle_play());
+            "Loading…"
+        };
+        let tip = if s.play_when_ready {
+            format!("Queued to play {target} once ready ({phase}) — click or press Space to cancel")
+        } else {
+            format!("{target} is still loading ({phase}) — click or press Space to play automatically when ready")
+        };
+        toggle(
+            "transport-play",
+            lbl,
+            s.play_when_ready,
+            theme::ok(),
+            theme::well(),
+            tip,
+        )
+        .border(
+            1.0,
+            if s.play_when_ready {
+                theme::ok()
+            } else {
+                theme::accent()
+            },
+        )
+        .help_keys(["Space"])
+        .on_press(|st: &mut DeskState| st.toggle_play())
+    } else {
+        toggle(
+            "transport-play",
+            if s.playing { "Pause" } else { "Play" },
+            s.playing,
+            theme::ok(),
+            theme::well(),
+            if s.playing {
+                "Pause playback"
+            } else {
+                "Start playback"
+            },
+        )
+        .help_keys(["Space"])
+        .on_press(|st: &mut DeskState| st.toggle_play())
+    };
 
     let loop_btn = toggle(
         "transport-loop",
@@ -341,8 +455,57 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .child(loop_btn)
         .child(follow_btn)
         .child(clock_box)
-        .child(context_readout)
-        .child(master_mini);
+        .child(context_readout);
+
+    if !compact && s.vocals.has_lyrics() {
+        let lyric_w = if l.vw >= 1560.0 { 208.0 } else { 148.0 };
+        center_group = center_group.child(
+            row()
+                .key("top-live-lyric")
+                .items_center()
+                .w(lyric_w)
+                .h(24.0)
+                .px(4.0)
+                .clip_rounded(0.0)
+                .cursor(Cursor::Default)
+                .help("Words sung at the playhead (lead vocal track priority)")
+                .child(
+                    text("")
+                        .w((lyric_w - 8.0).max(40.0))
+                        .font(theme::type_meta())
+                        .color(theme::accent())
+                        .truncate_fade()
+                        .live_text(&s.live.lyric_text),
+                ),
+        );
+    }
+
+    center_group = center_group.child(master_mini);
+
+    let missing_vocals = s.vocals.missing_phrases();
+    if s.synthesizing_vocals || missing_vocals > 0 {
+        let lbl = if s.synthesizing_vocals {
+            "♪ Synthesizing…".to_owned()
+        } else {
+            format!("♪ Synthesize {missing_vocals}")
+        };
+        let tip = if s.synthesizing_vocals {
+            format!("Synthesizing vocal phrases via {}…", s.vocals.backend_label)
+        } else {
+            format!(
+                "Synthesize {missing_vocals} uncached vocal phrase(s) via {}",
+                s.vocals.backend_label
+            )
+        };
+        center_group = center_group.child(
+            compact_button("top-vocal-synth", lbl, tip)
+                .h(28.0)
+                .px(9.0)
+                .fill(theme::warn_fill())
+                .border(1.0, theme::warn())
+                .on_press(|st: &mut DeskState| st.synthesize_vocals(false)),
+        );
+    }
 
     if s.pending_workspace.is_some() {
         center_group = center_group.child(
@@ -970,14 +1133,15 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         let track_col = theme::track(s.selected_track);
 
         // Captured notes
+        let max_cap_x0 = (roll_w - 6.0).max(0.0);
         for cn in &s.noodle.captured {
             let x0 = (((cn.start_tick.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
-                .clamp(0.0, roll_w - 4.0);
-            let x1 = (((cn.start_tick.0 + cn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
-                .clamp(x0 + 5.0, roll_w);
+                .clamp(0.0, max_cap_x0);
+            let raw_x1 = (((cn.start_tick.0 + cn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+                .clamp(x0, roll_w);
             let norm_p = ((cn.pitch_midi.saturating_sub(p_lo)) as f32 / p_span).clamp(0.0, 1.0);
             let y = pad_y + (1.0 - norm_p) * usable_h;
-            let nw = (x1 - x0).max(6.0);
+            let nw = (raw_x1 - x0).max(6.0).min((roll_w - x0).max(1.0));
             let note_id = cn.id;
             let midi = cn.pitch_midi as f64;
             let vel = cn.velocity;
@@ -1035,16 +1199,18 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         }
 
         // Currently held live notes (glowing accent)
+        let max_held_x0 = (roll_w - 8.0).max(0.0);
         for (hi_idx, hn) in held_notes.iter().enumerate() {
             let x0 = (((hn.start_tick.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
-                .clamp(0.0, roll_w - 4.0);
-            let x1 = (((hn.start_tick.0 + hn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
-                .clamp(x0 + 8.0, roll_w);
+                .clamp(0.0, max_held_x0);
+            let raw_x1 = (((hn.start_tick.0 + hn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+                .clamp(x0, roll_w);
+            let nw = (raw_x1 - x0).max(8.0).min((roll_w - x0).max(1.0));
             let norm_p = ((hn.pitch_midi.saturating_sub(p_lo)) as f32 / p_span).clamp(0.0, 1.0);
             let y = pad_y + (1.0 - norm_p) * usable_h;
             replay_roll = replay_roll.child(
                 el().key(format!("rb-held-{hi_idx}"))
-                    .size((x1 - x0).max(8.0), bar_h)
+                    .size(nw, bar_h)
                     .radius(2.0)
                     .fill(theme::accent())
                     .border(1.0, theme::text())

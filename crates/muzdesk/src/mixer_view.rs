@@ -2495,7 +2495,160 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
     let slider_w = (inner_w - 20.0).max(120.0);
     let mut groups_col = col().w(inner_w).gap(10.0);
 
-    if groups_order.is_empty() {
+    // Vocal & Lyrics section (v1 parity): voice/mode/backend facts, synthesize trigger,
+    // and clickable breath-delimited Phrases (N) list that seeks the playhead on click.
+    let vocal_tr = (!st.is_bus)
+        .then(|| s.vocals.track_by_index(si))
+        .flatten()
+        .or_else(|| s.vocals.track_by_node(st.node_id));
+    if let Some(vt) = vocal_tr {
+        let missing = vt.missing_count();
+        let status_pill = if s.synthesizing_vocals {
+            tag("Synthesizing…", theme::warn_fill(), theme::warn())
+        } else if missing > 0 {
+            tag(format!("{missing} pending"), theme::warn_fill(), theme::warn())
+        } else if vt.phrases.is_empty() {
+            tag("No lyrics", theme::well(), theme::dim())
+        } else {
+            tag("Ready", theme::ok_fill(), theme::ok())
+        };
+
+        let mut vocal_card = col()
+            .key(format!("insp-vocal-card-{si}"))
+            .w(inner_w)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(theme::bg())
+            .border(1.0, theme::line())
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(body_bold("♪ Vocal & Lyrics", theme::text()))
+                    .child(status_pill),
+            )
+            .child(
+                meta_text(
+                    format!("{} · {} · {}", vt.voice, vt.mode, vt.backend_label),
+                    theme::dim(),
+                )
+                .truncate(),
+            );
+
+        if vt.has_external_backend || missing > 0 {
+            let fresh = missing == 0;
+            let btn_lbl = if s.synthesizing_vocals {
+                "Synthesizing…"
+            } else if missing > 0 {
+                "Synthesize uncached"
+            } else {
+                "Re-synthesize"
+            };
+            vocal_card = vocal_card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(meta_text(vt.status_summary(), theme::faint()))
+                    .child(
+                        compact_button(
+                            format!("insp-vocal-synth-{si}"),
+                            btn_lbl,
+                            if fresh {
+                                "Force fresh vocal synthesis for this piece"
+                            } else {
+                                "Synthesize uncached vocal phrases"
+                            },
+                        )
+                        .on_press(move |state: &mut DeskState| state.synthesize_vocals(fresh)),
+                    ),
+            );
+        }
+
+        if !vt.phrases.is_empty() {
+            let ph_tick = s.playhead_tick();
+            let mut phrases_list = col().w_full().gap(3.0);
+            for (pi, ph) in vt.phrases.iter().enumerate() {
+                let start_tick = ph.start_tick;
+                let is_active = ph_tick >= ph.start_tick && ph_tick < ph.end_tick;
+                let bb = s.format_tick_bar_beat_short(ph.start_tick);
+                let phrase_display = if ph.sung_text.is_empty() {
+                    "(vocalise)".to_owned()
+                } else {
+                    ph.sung_text.clone()
+                };
+                let tip = format!(
+                    "{:.2}s · {:.1}s · {} — click to seek",
+                    ph.start_s, ph.dur_s, phrase_display
+                );
+                let mut prow = row()
+                    .key(format!("insp-vocal-phrase-{si}-{pi}"))
+                    .w_full()
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .items_center()
+                    .radius(4.0)
+                    .fill(if is_active {
+                        theme::accent_fill()
+                    } else {
+                        theme::well()
+                    })
+                    .border(
+                        1.0,
+                        if is_active {
+                            theme::accent()
+                        } else {
+                            theme::line()
+                        },
+                    )
+                    .hover(theme::hover())
+                    .press(theme::press())
+                    .cursor(Cursor::Default)
+                    .help(tip)
+                    .on_press(move |state: &mut DeskState| state.seek_to_tick(start_tick))
+                    .child(meta_mono(bb, theme::faint()).w(36.0))
+                    .child(meta_bold(
+                        if ph.cached { "●" } else { "○" },
+                        if ph.cached { theme::ok() } else { theme::warn() },
+                    ))
+                    .child(
+                        meta_text(
+                            &phrase_display,
+                            if is_active { theme::text() } else { theme::dim() },
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(&phrase_display),
+                    );
+                if ph.has_expr {
+                    prow = prow.child(meta_bold("✦ expr", theme::accent()));
+                }
+                phrases_list = phrases_list.child(prow);
+            }
+
+            vocal_card = vocal_card
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(meta_bold(
+                            format!("Phrases ({})", vt.phrases.len()),
+                            theme::dim(),
+                        ))
+                        .child(meta_text("Click to seek", theme::faint())),
+                )
+                .child(phrases_list);
+        }
+
+        groups_col = groups_col.child(vocal_card);
+    }
+
+    if groups_order.is_empty() && vocal_tr.is_none() {
         groups_col = groups_col.child(body_text(
             "No adjustable parameters on this strip.",
             theme::faint(),

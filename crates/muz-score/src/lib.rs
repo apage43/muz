@@ -98,6 +98,8 @@ pub struct ToneAtom {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyllableSpan {
     pub span: TickSpan,
+    #[serde(default)]
+    pub text: String,
     pub onset_consonants: Vec<String>,
     pub nucleus_vowel: String,
     pub coda_consonants: Vec<String>,

@@ -23,6 +23,7 @@ pub mod state;
 pub mod switcher_view;
 pub mod theme;
 pub mod view;
+pub mod vocals;
 pub mod watcher;
 pub mod widgets;
 
@@ -2183,5 +2184,193 @@ track lead = lead -> synth.studio() -> master
         assert!(st.loading_piece_label.is_none());
         assert!(st.engine.is_some(), "engine must start once initial compile lands");
         st.shutdown();
+    }
+
+    #[test]
+    fn replay_buffer_right_edge_held_and_captured_notes_never_panic_on_clamp() {
+        let mut st = DeskState::demo_session(true);
+        st.keys_open = true;
+        st.viewport = (1280.0, 800.0);
+        let nid = st.selected_instrument_node().expect("instrument node");
+        let q = CANONICAL_PPQ;
+
+        // Simulate noodling 16 bars into a piece with a captured note and a live held note right
+        // at the far right edge of the Replay Buffer (previously triggered `f32::clamp` min > max).
+        let base_tick = ScoreTick(16 * 4 * q);
+        st.seek_to_tick(ScoreTick(base_tick.0 + q / 2));
+        st.noodle.note_on(None, nid, 60, 100, base_tick);
+        st.noodle
+            .note_off(None, nid, 60, ScoreTick(base_tick.0 + q / 16));
+        st.noodle
+            .note_on(None, nid, 64, 110, ScoreTick(base_tick.0 + q / 2));
+
+        let mut rt = Runtime::new(
+            st,
+            view::desk_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("kb-replay-roll").is_some());
+
+        // Also stress-test narrow compact layout with a single right-edge held note
+        rt.state.noodle.captured.clear();
+        rt.state.seek_to_tick(ScoreTick(base_tick.0 + q / 2 + 10));
+        rt.state.viewport = (820.0, 620.0);
+        rt.frame(0.032);
+        rt.frame(0.048);
+        assert!(rt.presented("kb-replay-roll").is_some());
+    }
+
+    #[test]
+    fn piece_switch_pauses_old_piece_queues_play_and_shows_loading_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece_a = tmp.path().join("piece_a.mz");
+        let piece_b = tmp.path().join("piece_b.mz");
+        std::fs::write(
+            &piece_a,
+            "piece alpha_song\ntempo 120bpm\nmeter 4/4\nform main:4\npart lead in main : Poly { score { | C4:w | D4:w | E4:w | G4:w | } }\ntrack lead = lead -> synth.studio() -> master\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &piece_b,
+            "piece beta_song\ntempo 132bpm\nmeter 4/4\nform main:4\npart lead in main : Poly { score { | A4:w | G4:w | E4:w | C4:w | } }\ntrack lead = lead -> synth.studio() -> master\n",
+        )
+        .unwrap();
+
+        let mut st = DeskState::load_project_dir(&piece_a, true);
+        st.playing = true;
+        st.open_piece_path(&piece_b);
+
+        // Immediately paused old piece and entered switching state
+        assert!(!st.playing, "opening a new piece must immediately pause the old piece");
+        assert!(st.is_piece_loading(), "piece must report loading during compile");
+
+        // Pressing Play / Space while switching queues playback instead of resuming the old piece
+        st.toggle_play();
+        assert!(
+            !st.playing,
+            "pressing Play during piece switch must NOT resume playing the old piece"
+        );
+        assert!(
+            st.play_when_ready,
+            "pressing Play during piece switch must queue auto-play when ready"
+        );
+
+        // Switching scrim & banner must render cleanly in the Arrangement stage
+        let mut rt = Runtime::new(
+            st,
+            view::desk_view,
+            (1440.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("piece-loading-overlay").is_some());
+        assert!(rt.presented("piece-loading-banner").is_some());
+
+        // Wait for async compilation of piece_b to complete -> auto-starts playback!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if rt.state.poll_background_jobs() && !rt.state.is_piece_loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.topology.piece_name, "beta_song");
+        assert!(
+            rt.state.playing,
+            "queued play_when_ready must auto-start playback once the new piece is ready"
+        );
+        assert!(!rt.state.play_when_ready);
+        rt.state.shutdown();
+    }
+
+    #[test]
+    fn vocal_tracks_display_lyrics_inline_top_bar_sketch_and_clickable_inspector_phrases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vocal_piece = tmp.path().join("vocal_parity.mz");
+        std::fs::write(
+            &vocal_piece,
+            r#"
+piece vocal_parity_test
+tempo 120bpm
+meter 4/4
+form main:4
+part lead_vox in main : Vocal(voice = "alto", mode = Melody) {
+    score { | c4:q d4:q e4:q g4:q | a4:h r:h | c5:q b4:q a4:h | g4:w | }
+    lyrics "wa- ter falls ~ | high | sha- dows fade | home"
+}
+part harm_vox in main : Vocal(voice = "soprano", mode = Melody) {
+    score { | e4:h g4:h | c5:h r:h | e4:h d4:h | c4:w | }
+    lyrics "ah ~ | ooh | ah ~ | ooh"
+}
+track lead_vox = lead_vox -> vocal.synth() -> master
+track harm_vox = harm_vox -> vocal.synth() -> master
+"#,
+        )
+        .unwrap();
+
+        let mut st = DeskState::load_project_dir(&vocal_piece, true);
+        assert!(st.vocals.has_vocals());
+        assert!(st.vocals.has_lyrics());
+        assert_eq!(st.vocals.tracks.len(), 2);
+
+        let lead = st.vocals.track_by_index(0).expect("lead vocal track");
+        assert_eq!(lead.voice, "alto");
+        assert!(
+            lead.syllables.iter().any(|s| s.text == "wa-"),
+            "hyphenated syllable text should be preserved: {:?}",
+            lead.syllables
+        );
+        assert!(
+            lead.phrases.len() >= 2,
+            "half-note rest (1.0s > 0.5s breath gap) must split breath-delimited phrases: {:?}",
+            lead.phrases
+        );
+        assert!(
+            lead.phrases[0].sung_text.contains("water falls"),
+            "sung() must join hyphenated syllables in phrase display: {:?}",
+            lead.phrases[0].sung_text
+        );
+
+        // Lead-over-harmony priority at tick 0 -> picks lead_vox's phrase
+        let line0 = st
+            .vocals
+            .line_at(ScoreTick::ZERO)
+            .expect("live lyric line at tick 0");
+        assert!(line0.starts_with("♪ water falls"), "got: {line0}");
+
+        // Seeking to phrase 2 updates playhead and live lyric text
+        let p1_tick = lead.phrases[1].start_tick;
+        st.seek_to_tick(p1_tick);
+        let line1 = st.vocals.line_at(p1_tick).expect("live lyric line at phrase 2");
+        assert!(line1.contains("shadows fade"), "got: {line1}");
+
+        // Render full UI with Inspector open and verify top-bar lyric, lane badge, and clickable phrases
+        st.select_track(0);
+        st.rail = Some(state::Rail::Inspector);
+        st.viewport = (1680.0, 980.0);
+        let mut rt = Runtime::new(
+            st,
+            view::desk_view,
+            (1680.0, 980.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("top-live-lyric").is_some());
+        assert!(rt.presented("lane-vocal-badge-0").is_some());
+        assert!(rt.presented("insp-vocal-card-0").is_some());
+        assert!(rt.presented("insp-vocal-phrase-0-0").is_some());
+        assert!(rt.presented("insp-vocal-phrase-0-1").is_some());
+
+        // Also verify embedded `examples/centrifuge_band.mz` extracts its vocal track cleanly
+        let demo = DeskState::demo_session(true);
+        assert!(
+            demo.vocals.has_vocals() && demo.vocals.has_lyrics(),
+            "embedded centrifuge_band.mz should surface its vocal track and lyrics"
+        );
     }
 }

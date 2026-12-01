@@ -1090,7 +1090,7 @@ fn build_vocal_synth_request(
             vibrato_depth_cents: 28.0,
             vibrato_delay_s: 0.20,
             velocity: t.velocity,
-            lyric: String::new(),
+            lyric: t.lyric.clone(),
             slur: t.tie_from.is_some(),
             scoop_cents: 0.0,
             fall_cents: 0.0,

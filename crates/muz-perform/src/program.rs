@@ -559,6 +559,7 @@ mod tests {
             velocity: 0.,
             tie_from: None,
             phones: vec![],
+            lyric: String::new(),
         };
         let mut tones = vec![tone; 4];
         tones[0].velocity = 1.;
@@ -617,6 +618,7 @@ mod tests {
             velocity: 0.8,
             tie_from: None,
             phones: vec![],
+            lyric: String::new(),
         };
         // Note 0 -> Note 1: gap = 0.08 beats (<= 0.125 beats, typical 92% gate) -> MUST slur
         // Note 1 -> Note 2: gap = 0.5 beats (rest) -> MUST NOT slur

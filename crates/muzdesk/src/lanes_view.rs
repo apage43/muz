@@ -1214,6 +1214,62 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                         },
                     ));
 
+                let vocal_pill = s.vocals.track_by_index(ti).map(|vt| {
+                    let missing = vt.missing_count();
+                    let needs_synth = missing > 0 || s.synthesizing_vocals;
+                    let badge_fg = if needs_synth {
+                        theme::warn()
+                    } else {
+                        track_col
+                    };
+                    let badge_bg = if needs_synth {
+                        theme::warn_fill()
+                    } else {
+                        theme::well()
+                    };
+                    let tip = if missing > 0 {
+                        format!(
+                            "Vocal · {} ({}, {}) — {}\nClick to synthesize uncached phrases",
+                            vt.voice,
+                            vt.mode,
+                            vt.backend_label,
+                            vt.status_summary()
+                        )
+                    } else {
+                        format!(
+                            "Vocal · {} ({}, {}) — {}\nClick to open vocal phrases in Inspector",
+                            vt.voice,
+                            vt.mode,
+                            vt.backend_label,
+                            vt.status_summary()
+                        )
+                    };
+                    el()
+                        .key(format!("lane-vocal-badge-{ti}"))
+                        .h(20.0)
+                        .px(5.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(badge_bg)
+                        .border(1.0, if needs_synth { theme::warn() } else { theme::line() })
+                        .hover(theme::hover())
+                        .press(theme::press())
+                        .cursor(Cursor::Default)
+                        .help(tip)
+                        .on_press(move |st: &mut DeskState| {
+                            if missing > 0 {
+                                st.synthesize_vocals(false);
+                            } else {
+                                st.select_track(ti);
+                                st.rail = Some(crate::state::Rail::Inspector);
+                            }
+                        })
+                        .child(meta_bold(
+                            if missing > 0 { "♪!" } else { "♪" },
+                            badge_fg,
+                        ))
+                });
+
                 let lane_header = el()
                     .key(format!("lane-hdr-{ti}"))
                     .size(lane_hdr_w, this_h)
@@ -1239,6 +1295,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                             .items_center()
                             .justify_between()
                             .child(name_btn)
+                            .children(vocal_pill)
                             .children(tr_auto_pill)
                             .child(
                                 row()
@@ -1628,6 +1685,126 @@ fn lane_timeline_body(
                 .size(timeline_w, lane_h)
                 .absolute(0.0, 0.0),
         );
+
+        // Vocal track overlays (v1 parity):
+        // 1) 2px amber bottom-edge warning strip on uncached phrases
+        // 2) 2-row anti-collision inline syllable pills + dim overflow ticks
+        if !is_group
+            && lane_h >= 24.0
+            && let Some(vt) = s.vocals.track_by_index(primary_ti)
+        {
+            for (pi, ph) in vt.phrases.iter().enumerate() {
+                if ph.cached {
+                    continue;
+                }
+                let px0 = geom.tick_to_x(ph.start_tick);
+                let px1 = geom.tick_to_x(ph.end_tick);
+                if px1 <= 0.0 || px0 >= timeline_w {
+                    continue;
+                }
+                let x0 = px0.clamp(0.0, timeline_w);
+                let x1 = px1.clamp(x0, timeline_w);
+                let bw = (x1 - x0).max(3.0).min((timeline_w - x0).max(0.0));
+                if bw > 0.5 {
+                    lane_body = lane_body.child(
+                        el().key(format!("voc-uncached-{primary_ti}-{pi}"))
+                            .size(bw, 2.0)
+                            .fill(theme::warn())
+                            .help("Not synthesized yet — click ♪ to synthesize")
+                            .absolute(x0, (lane_h - 3.0).max(0.0)),
+                    );
+                }
+            }
+
+            if !vt.syllables.is_empty() {
+                const LYRIC_H: f32 = 14.0;
+                const MAX_VISIBLE_SYLLABLES: usize = 2500;
+                let note_h = (lane_h * 0.11).clamp(2.4, 5.2);
+                let pad_y = 4.0_f32;
+                let usable_h = (lane_h - note_h - pad_y * 2.0).max(2.0);
+                let (p_lo, p_hi) = s
+                    .track_pitch_ranges
+                    .get(primary_ti)
+                    .copied()
+                    .unwrap_or((48.0, 76.0));
+                let span_p = (p_hi - p_lo).max(1.0);
+                let mut row_end = [-1e9_f32; 2];
+                let mut drawn = 0usize;
+
+                for syl in &vt.syllables {
+                    if drawn >= MAX_VISIBLE_SYLLABLES {
+                        break;
+                    }
+                    let x = geom.tick_to_x(syl.at_tick);
+                    if x < -60.0 || x > timeline_w + 4.0 {
+                        continue;
+                    }
+                    let pill_w = (syl.text.chars().count() as f32 * 6.6 + 8.0).clamp(16.0, 124.0);
+                    let p_norm = ((syl.midi - p_lo) / span_p).clamp(0.0, 1.0);
+                    let note_y = pad_y + (1.0 - p_norm) * usable_h;
+
+                    let below_y = note_y + note_h + 2.0;
+                    let above_y = note_y - LYRIC_H - 2.0;
+
+                    if x >= row_end[0] + 2.0 {
+                        let y = if below_y + LYRIC_H <= lane_h - 2.0 {
+                            below_y
+                        } else {
+                            above_y.max(1.0)
+                        }
+                        .clamp(1.0, (lane_h - LYRIC_H - 1.0).max(1.0));
+                        row_end[0] = x + pill_w;
+                        drawn += 1;
+                        lane_body = lane_body.child(
+                            el().h(LYRIC_H)
+                                .px(3.0)
+                                .center()
+                                .radius(3.0)
+                                .fill(theme::shade(0.74))
+                                .border(0.5, color.alpha(if muted { 0.20 } else { 0.42 }))
+                                .absolute(x.clamp(0.0, (timeline_w - 14.0).max(0.0)), y)
+                                .child(meta_bold(
+                                    &syl.text,
+                                    if muted { theme::dim() } else { theme::text() },
+                                )),
+                        );
+                    } else if lane_h >= 34.0 && x >= row_end[1] + 2.0 {
+                        let y = if above_y >= 1.0 {
+                            above_y
+                        } else {
+                            (lane_h - LYRIC_H - 3.0).max(1.0)
+                        }
+                        .clamp(1.0, (lane_h - LYRIC_H - 1.0).max(1.0));
+                        row_end[1] = x + pill_w;
+                        drawn += 1;
+                        lane_body = lane_body.child(
+                            el().h(LYRIC_H)
+                                .px(3.0)
+                                .center()
+                                .radius(3.0)
+                                .fill(theme::shade(0.74))
+                                .border(0.5, color.alpha(if muted { 0.20 } else { 0.42 }))
+                                .absolute(x.clamp(0.0, (timeline_w - 14.0).max(0.0)), y)
+                                .child(meta_bold(
+                                    &syl.text,
+                                    if muted { theme::dim() } else { theme::text() },
+                                )),
+                        );
+                    } else {
+                        drawn += 1;
+                        lane_body = lane_body.child(
+                            el().size(2.0, 8.0)
+                                .radius(1.0)
+                                .fill(theme::dim())
+                                .absolute(
+                                    x.clamp(0.0, (timeline_w - 2.0).max(0.0)),
+                                    (lane_h - 10.0).max(2.0),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Review note pins on this lane

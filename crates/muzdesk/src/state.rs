@@ -9,13 +9,14 @@ use crate::engine::{
     DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_concrete_target,
     compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
     first_sounding_tick, measure_piece_cpu_offline, render_piece_bounce_offline,
-    render_track_stem_offline, render_workspace_span_clip,
+    render_track_stem_offline, render_workspace_span_clip, synthesize_workspace_vocals_offline,
 };
 use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
 use crate::mix::{compute_live_mix_state, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
 use crate::player::BounceClip;
 use crate::theme;
+use crate::vocals::{DeskVocals, extract_vocals};
 use crate::watcher::{WatchEvent, WorkspaceWatcher};
 use muz_kb::{KeyboardEvent, KeyboardState};
 use muz_proto::{
@@ -360,6 +361,9 @@ pub enum BgCompletion {
         path: PathBuf,
         switching_piece: bool,
         result: Result<(Box<CompiledWorkspace>, Option<PathBuf>, String), String>,
+    },
+    VocalsSynthesized {
+        result: Result<usize, String>,
     },
 }
 
@@ -1093,6 +1097,10 @@ pub struct DeskState {
     pub clip_contours: Vec<Vec<NoteContourPt>>,
     pub track_pitch_ranges: Vec<(f32, f32)>,
     pub drum_tracks: Vec<bool>,
+    /// Piece-wide vocal tracks, inline syllable labels, breath-delimited phrases, and cache state.
+    pub vocals: DeskVocals,
+    /// True while a background vocal synthesis job is running.
+    pub synthesizing_vocals: bool,
     pub node_cpu_pct: BTreeMap<NodeId, f32>,
     pub measured_cpu_pct: BTreeMap<NodeId, f32>,
     pub freeze_states: BTreeMap<String, FreezeStatus>,
@@ -1102,6 +1110,12 @@ pub struct DeskState {
     pub active_bg_job: Option<BgJobProgress>,
     pub pending_compile_seq: u64,
     pub loading_piece_label: Option<String>,
+    /// Piece name while the audio loader thread is still building instruments/samples for a
+    /// newly opened or switched piece (prevents accidentally playing the old piece).
+    pub engine_loading_piece: Option<String>,
+    /// If the user presses Play while a piece switch is still compiling or loading instruments,
+    /// start playing automatically the instant the new piece is ready.
+    pub play_when_ready: bool,
     /// Optional piece path deferred to background compilation right after the window opens.
     pub pending_initial_target: Option<PathBuf>,
 
@@ -1366,6 +1380,7 @@ impl DeskState {
         );
 
         let first_sec_span = topo.spine.sections.first().map(|s| s.span);
+        let vocals = extract_vocals(&ws, &topo);
         let freeze_states: BTreeMap<String, FreezeStatus> = topo
             .tracks
             .iter()
@@ -1466,6 +1481,8 @@ impl DeskState {
             clip_contours,
             track_pitch_ranges,
             drum_tracks,
+            vocals,
+            synthesizing_vocals: false,
             node_cpu_pct: BTreeMap::new(),
             measured_cpu_pct: BTreeMap::new(),
             freeze_states,
@@ -1475,6 +1492,8 @@ impl DeskState {
             active_bg_job: None,
             pending_compile_seq: 0,
             loading_piece_label: None,
+            engine_loading_piece: None,
+            play_when_ready: false,
             pending_initial_target: None,
             library,
             auto_follow: true,
@@ -1517,6 +1536,9 @@ impl DeskState {
                         overrides: mix.overrides,
                         muted_edges: mix.muted_edges,
                     });
+                    if handle.is_load_pending() {
+                        self.engine_loading_piece = Some(self.topology.piece_name.clone());
+                    }
                     self.engine = Some(handle);
                 }
                 Err(e) => {
@@ -1635,6 +1657,23 @@ impl DeskState {
         }
     }
 
+    /// Returns `true` while switching/opening a piece is still compiling `.mz` or
+    /// loading instruments/samples on the background audio loader thread.
+    pub fn is_piece_loading(&self) -> bool {
+        self.loading_piece_label.is_some() || self.engine_loading_piece.is_some()
+    }
+
+    /// `(target_piece_name, stage_description)` when a piece switch or initial load is in flight.
+    pub fn piece_loading_summary(&self) -> Option<(String, &'static str)> {
+        if let Some(lbl) = &self.loading_piece_label {
+            Some((lbl.clone(), "Compiling source…"))
+        } else if let Some(lbl) = &self.engine_loading_piece {
+            Some((lbl.clone(), "Loading instruments & audio…"))
+        } else {
+            None
+        }
+    }
+
     /// Open a different `.mz` piece or directory asynchronously on a background thread
     /// so the UI event loop NEVER freezes while compiling large multi-file arrangements.
     pub fn open_piece_path(&mut self, path: &Path) {
@@ -1644,10 +1683,17 @@ impl DeskState {
             .and_then(|n| n.to_str())
             .unwrap_or("piece")
             .to_owned();
+        // Immediately silence the previous piece so switching never leaves old audio running
+        if self.playing {
+            self.pause();
+        }
+        self.panic_audition();
+        self.play_when_ready = false;
+        self.engine_loading_piece = None;
         self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
         let seq = self.pending_compile_seq;
         self.loading_piece_label = Some(label.clone());
-        self.set_status(format!("Loading {label}…"));
+        self.set_status(format!("Compiling {label}…"));
 
         let path_owned = path.to_path_buf();
         let tx = self.bg_jobs.sender();
@@ -1754,8 +1800,15 @@ impl DeskState {
                     match result {
                         Ok((ws, root, status)) => {
                             self.finish_open_piece(&path, *ws, root, status, switching_piece);
+                            if self.engine_loading_piece.is_none()
+                                && std::mem::take(&mut self.play_when_ready)
+                            {
+                                self.play();
+                            }
                         }
                         Err(err) => {
+                            self.play_when_ready = false;
+                            self.engine_loading_piece = None;
                             self.set_error(format!("Could not load {label}: {err}"));
                         }
                     }
@@ -1838,9 +1891,75 @@ impl DeskState {
                         }
                     }
                 }
+                BgCompletion::VocalsSynthesized { result } => {
+                    self.synthesizing_vocals = false;
+                    match result {
+                        Ok(count) => {
+                            self.vocals = extract_vocals(&self.workspace, &self.topology);
+                            self.sync_live_bindings();
+                            if let Some(eng) = &self.engine {
+                                eng.send(EngineCmd::LoadWorkspace(Box::new(
+                                    self.workspace.clone(),
+                                )));
+                            }
+                            if count > 0 {
+                                self.set_status(format!("Synthesized {count} vocal track(s)"));
+                            } else {
+                                self.set_status("Vocal synthesis up to date");
+                            }
+                        }
+                        Err(err) => {
+                            self.set_error(format!("Vocal synthesis failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        if self.loading_piece_label.is_none()
+            && self.engine_loading_piece.is_some()
+            && self.engine.as_ref().is_some_and(|e| !e.is_load_pending())
+            && let Some(ready_name) = self.engine_loading_piece.take()
+        {
+            changed = true;
+            if std::mem::take(&mut self.play_when_ready) {
+                self.play();
+            } else {
+                self.set_status(format!("Ready · {ready_name}"));
             }
         }
         changed
+    }
+
+    /// Synthesize uncached (or all, when `fresh == true`) vocal tracks in the background,
+    /// then refresh phrase cache status and hot-reload the audio engine.
+    pub fn synthesize_vocals(&mut self, fresh: bool) {
+        if self.synthesizing_vocals {
+            return;
+        }
+        if !self.vocals.has_vocals() {
+            self.set_status("No vocal tracks in this piece");
+            return;
+        }
+        self.synthesizing_vocals = true;
+        self.set_status(if fresh {
+            "Re-synthesizing vocal tracks…"
+        } else {
+            "Synthesizing vocals…"
+        });
+        let ws = self.workspace.clone();
+        let tx = self.bg_jobs.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::Builder::new()
+            .name("mz-desk-vocals".into())
+            .spawn(move || {
+                let result = synthesize_workspace_vocals_offline(&ws, DEFAULT_SAMPLE_RATE, fresh)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgCompletion::VocalsSynthesized { result });
+                if let Some(w) = &waker.0 {
+                    w();
+                }
+            })
+            .ok();
     }
 
     /// Hot-swap a compiled workspace.
@@ -1885,11 +2004,13 @@ impl DeskState {
         let (new_clips, new_contours, new_pitch_ranges) =
             build_timeline_clips(&ws, &topo, &new_drum_tracks);
         let new_auto_lanes = build_automation_lanes(&ws, &topo);
+        let new_vocals = extract_vocals(&ws, &topo);
 
         self.workspace = ws.clone();
         self.topology = topo;
         self.strips = new_strips;
         self.drum_tracks = new_drum_tracks;
+        self.vocals = new_vocals;
         self.timeline_clips = new_clips;
         self.clip_contours = new_contours;
         self.track_pitch_ranges = new_pitch_ranges;
@@ -2003,6 +2124,9 @@ impl DeskState {
 
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::LoadWorkspace(Box::new(ws)));
+            if switching_piece {
+                self.engine_loading_piece = Some(self.topology.piece_name.clone());
+            }
             eng.send(EngineCmd::SetLooping(self.looping));
             eng.send(EngineCmd::SetLoop(self.loop_span));
             if reset_playhead {
@@ -2035,6 +2159,11 @@ impl DeskState {
     // ---- Transport & Navigation ----
 
     pub fn play(&mut self) {
+        if let Some((target, _)) = self.piece_loading_summary() {
+            self.play_when_ready = true;
+            self.set_status(format!("Will play {target} as soon as it finishes loading…"));
+            return;
+        }
         if !self.looping && self.playhead_tick() >= self.total_ticks() {
             self.telemetry.current_tick = 0;
             self.telemetry.current_frame = 0;
@@ -2057,6 +2186,7 @@ impl DeskState {
     }
 
     pub fn pause(&mut self) {
+        self.play_when_ready = false;
         self.playing = false;
         self.telemetry.playing = 0;
         if let Some(eng) = &self.engine {
@@ -2066,6 +2196,15 @@ impl DeskState {
     }
 
     pub fn toggle_play(&mut self) {
+        if let Some((target, _)) = self.piece_loading_summary() {
+            self.play_when_ready = !self.play_when_ready;
+            self.set_status(if self.play_when_ready {
+                format!("Queued to play {target} as soon as it's ready…")
+            } else {
+                format!("Loading {target}… (play cancelled)")
+            });
+            return;
+        }
         if self.playing {
             self.pause();
         } else {
@@ -4918,6 +5057,25 @@ impl DeskState {
         format!("{bar_num:02}:1.0")
     }
 
+    /// Format any score tick as compact `bar:beat` (e.g. `"05:1"`), used for vocal phrases.
+    pub fn format_tick_bar_beat_short(&self, tick: ScoreTick) -> String {
+        let mut bar_num: u32 = 1;
+        for sec in &self.topology.spine.sections {
+            let b_ticks = sec.meter.bar_ticks().0.max(1);
+            if tick < sec.span.end {
+                let rel = (tick.0 - sec.span.start.0).max(0);
+                let bars_in = (rel / b_ticks) as u32;
+                let rem = rel % b_ticks;
+                let beat_ticks = (CANONICAL_PPQ * 4) / sec.meter.unit.max(1) as i64;
+                let beat = (rem / beat_ticks) + 1;
+                return format!("{:02}:{beat}", bar_num + bars_in);
+            }
+            let sec_bars = ((sec.span.end.0 - sec.span.start.0) / b_ticks) as u32;
+            bar_num += sec_bars;
+        }
+        format!("{bar_num:02}:1")
+    }
+
     pub fn active_section(&self) -> Option<&SectionSpine> {
         let tick = self.playhead_tick();
         self.topology
@@ -5060,10 +5218,12 @@ impl DeskState {
         };
         let bb = self.playhead_bar_beat();
         let secs = self.playhead_seconds().0;
+        let lyric = self.vocals.line_at(self.playhead_tick()).unwrap_or_default();
         self.live.sync_from_telemetry(
             &self.telemetry,
             &bb,
             secs,
+            &lyric,
             arr_x,
             overview_x,
             sketch_x,
@@ -5084,13 +5244,16 @@ pub fn setup(s: &mut DeskState, waker: Waker) {
 pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
     let mut structural_change = false;
 
-    // 1. Drain background worker completions (PieceCompiled, Freeze, Render & Play, Measure CPU, A/B/X)
+    // 1. Drain background worker completions (PieceCompiled, EngineLoadReady, Freeze, Render & Play, Measure CPU, A/B/X, Vocals)
     if s.poll_background_jobs() {
         structural_change = true;
     }
 
-    if s.loading_piece_label.is_some() {
+    if s.is_piece_loading() {
         tx.wake_after(Duration::from_millis(40));
+    }
+    if s.synthesizing_vocals {
+        tx.wake_after(Duration::from_millis(80));
     }
 
     // Update freezing progress percentage on status if a freeze job is running

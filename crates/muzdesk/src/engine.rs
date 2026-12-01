@@ -434,6 +434,56 @@ fn vocal_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
     ((total_seconds * f64::from(sample_rate)).ceil() as u64).max(256)
 }
 
+pub(crate) fn build_vocal_synth_request_for_track(
+    voice_id: &str,
+    tones: &[PerformedTone],
+    sample_rate: u32,
+    topo: &SessionTopology,
+) -> Result<VocalSynthRequest> {
+    let total_frames = vocal_piece_frames(topo, sample_rate);
+    build_vocal_synth_request(voice_id, tones, sample_rate, total_frames)
+}
+
+/// Synthesize all vocal tracks in `ws` off the UI thread (warming the disk `VocalCache`
+/// so reloading the audio engine picks up the synthesized audio immediately).
+pub fn synthesize_workspace_vocals_offline(
+    ws: &CompiledWorkspace,
+    sample_rate: u32,
+    fresh: bool,
+) -> Result<usize> {
+    let topo = ensure_renderable_topology(ws);
+    let dev_by_id: BTreeMap<NodeId, _> = topo.devices.iter().map(|d| (d.node_id, d)).collect();
+    let mut synthesized_tracks = 0usize;
+    for tr in &topo.tracks {
+        let Some(nid) = tr.instrument_node else {
+            continue;
+        };
+        let Some(dev) = dev_by_id.get(&nid) else {
+            continue;
+        };
+        if dev.spec.category != DeviceCategory::VocalSynth {
+            continue;
+        }
+        let Some(part_id) = tr.part_id.as_deref() else {
+            continue;
+        };
+        let Some(part) = ws.parts.get(part_id) else {
+            continue;
+        };
+        let perf = ws.part_performance.get(part_id);
+        let performed = lower_part_performed(part, perf, &topo.spine)
+            .map_err(|e| anyhow::anyhow!("vocal lower failed for `{part_id}`: {e}"))?;
+        let voice_id = match &dev.voice_mode {
+            VoiceMode::Vocal { voice, .. } if !voice.is_empty() => voice.as_str(),
+            _ => dev.asset_path.as_deref().unwrap_or("default"),
+        };
+        let req = build_vocal_synth_request_for_track(voice_id, &performed.tones, sample_rate, &topo)?;
+        let _ = synthesize_vocals(&req, None, fresh)?;
+        synthesized_tracks += 1;
+    }
+    Ok(synthesized_tracks)
+}
+
 fn build_vocal_synth_request(
     voice_id: &str,
     tones: &[PerformedTone],
@@ -467,7 +517,7 @@ fn build_vocal_synth_request(
             vibrato_depth_cents: 28.0,
             vibrato_delay_s: 0.20,
             velocity: t.velocity,
-            lyric: String::new(),
+            lyric: t.lyric.clone(),
             slur: t.tie_from.is_some(),
             scoop_cents: 0.0,
             fall_cents: 0.0,
@@ -1125,6 +1175,7 @@ pub struct SharedTelemetry {
     node_cpu_pct: Mutex<BTreeMap<NodeId, f32>>,
     seq: AtomicU64,
     loaded_generation: AtomicU64,
+    loaded_seq: AtomicU64,
     active_playing: AtomicBool,
     live_auditioning: AtomicBool,
     /// `0` = inactive; `1..=10001` = noodle replay progress in `[0.0, 1.0]`.
@@ -1140,6 +1191,7 @@ impl SharedTelemetry {
             node_cpu_pct: Mutex::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
             loaded_generation: AtomicU64::new(0),
+            loaded_seq: AtomicU64::new(0),
             active_playing: AtomicBool::new(initial.playing != 0),
             live_auditioning: AtomicBool::new(false),
             noodle_replay_progress: AtomicU32::new(0),
@@ -1189,11 +1241,16 @@ impl SharedTelemetry {
         self.loaded_generation.load(Ordering::Acquire)
     }
 
+    pub fn loaded_seq(&self) -> u64 {
+        self.loaded_seq.load(Ordering::Acquire)
+    }
+
     pub fn is_ready(&self) -> bool {
         self.loaded_generation() > 0
     }
 
-    fn mark_loaded(&self) {
+    fn mark_loaded(&self, seq: u64) {
+        self.loaded_seq.store(seq, Ordering::Release);
         self.loaded_generation.fetch_add(1, Ordering::Release);
     }
 
@@ -1529,6 +1586,12 @@ impl EngineHandle {
 
     pub fn is_ready(&self) -> bool {
         self.inner.telemetry.is_ready()
+    }
+
+    /// Returns `true` while a queued initial load or workspace switch is still being prepared
+    /// off-thread by the audio loader (SFZ/FLAC/CLAP instantiation) and has not yet swapped in.
+    pub fn is_load_pending(&self) -> bool {
+        self.inner.telemetry.loaded_seq() < self.inner.load_seq.load(Ordering::Acquire)
     }
 
     /// Wait up to `timeout` for the background engine worker to finish compiling
@@ -1993,7 +2056,7 @@ impl EngineWorker {
         self.warm_next = None;
         self.start_warming();
         self.publish_snapshot(0);
-        self.telemetry.mark_loaded();
+        self.telemetry.mark_loaded(prep.seq);
     }
 
     fn start_warming(&mut self) {

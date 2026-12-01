@@ -390,7 +390,8 @@ impl NoodleBuffer {
             (ScoreTick::ZERO, ScoreTick(CANONICAL_PPQ * 4))
         } else {
             let min_span = CANONICAL_PPQ * 2;
-            (ScoreTick(lo), ScoreTick(hi.max(lo + min_span)))
+            let right_pad = CANONICAL_PPQ / 4;
+            (ScoreTick(lo), ScoreTick((hi + right_pad).max(lo + min_span)))
         }
     }
 
@@ -489,7 +490,7 @@ impl NoodleBuffer {
                 ScoreTick(
                     cn.start_tick
                         .0
-                        .clamp(sketch.span.start.0, sketch.span.end.0 - step),
+                        .clamp(sketch.span.start.0, (sketch.span.end.0 - step).max(sketch.span.start.0)),
                 )
             } else {
                 let rel = (cn.start_tick.0 - first_t).max(0);

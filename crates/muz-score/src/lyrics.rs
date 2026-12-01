@@ -169,18 +169,26 @@ pub fn align_lyrics_to_events(
         if ev_idx >= spans.len() {
             break;
         }
-        // Support hyphen-separated multi-syllable words like `wa-ter`
+        // Support hyphen-separated multi-syllable words like `wa-ter` or trailing `be-`
+        let trailing_hyphen = raw_tok.ends_with('-');
         let sub_syllables: Vec<&str> = raw_tok
             .split('-')
             .filter(|s| !s.is_empty())
             .collect();
-        for syl_text in sub_syllables {
+        let sub_len = sub_syllables.len();
+        for (si, syl_text) in sub_syllables.into_iter().enumerate() {
             if ev_idx >= spans.len() || (has_barlines && spans[ev_idx].start >= bar_end) {
                 break;
             }
             let (onset, nucleus, coda) = split_syllable_phones(syl_text);
+            let display_text = if si + 1 < sub_len || trailing_hyphen {
+                format!("{syl_text}-")
+            } else {
+                syl_text.to_owned()
+            };
             out.push(SyllableSpan {
                 span: spans[ev_idx],
+                text: display_text,
                 onset_consonants: onset,
                 nucleus_vowel: nucleus,
                 coda_consonants: coda,

@@ -111,6 +111,7 @@ pub struct LiveBindings {
     pub sketch_playhead: Live<[f32; 2]>,
     pub clock_text: LiveText,
     pub secs_text: LiveText,
+    pub lyric_text: LiveText,
     pub cpu_text: LiveText,
     pub master_text: LiveText,
     pub master_l: LiveBar,
@@ -146,6 +147,7 @@ impl LiveBindings {
             sketch_playhead: Live::new([0.0, 0.0]),
             clock_text: LiveText::new("01:1.0"),
             secs_text: LiveText::new("0.00s"),
+            lyric_text: LiveText::new(""),
             cpu_text: LiveText::new("CPU 0.0% · 48000Hz · 0 xruns"),
             master_text: LiveText::new("Master -inf dBFS"),
             master_l: LiveBar::default(),
@@ -175,6 +177,7 @@ impl LiveBindings {
         snap: &ShmTelemetrySnapshot,
         bar_beat: &str,
         secs: f64,
+        lyric: &str,
         arr_playhead_x: f32,
         overview_playhead_x: f32,
         sketch_playhead_x: Option<f32>,
@@ -191,6 +194,7 @@ impl LiveBindings {
         }
         self.clock_text.set(bar_beat.to_owned());
         self.secs_text.set(format!("{secs:.2}s"));
+        self.lyric_text.set(lyric.to_owned());
 
         let cpu_pct = snap.cpu_load_permille as f32 / 10.0;
         self.cpu_text.set(format!(

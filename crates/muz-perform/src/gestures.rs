@@ -728,6 +728,7 @@ mod tests {
                 glide: Seconds(0.038),
             }),
             phones: vec![],
+            lyric: String::new(),
         };
         let events = lower_to_gestures(&[tone], &[(0, true)], &[], None, &spine, 1000, 120, 130);
         assert_eq!(events.len(), 1);
