@@ -4,15 +4,139 @@
 use crate::{ScoreEvent, SyllableSpan};
 use muz_types::{ScoreTick, TickSpan};
 
-/// Splits an English/ASCII syllable word into `(onset_consonants, nucleus_vowel, coda_consonants)`.
+fn is_arpabet_vowel_base(phone: &str) -> bool {
+    matches!(
+        phone,
+        "AA" | "AE"
+            | "AH"
+            | "AO"
+            | "AW"
+            | "AY"
+            | "EH"
+            | "ER"
+            | "EY"
+            | "IH"
+            | "IY"
+            | "OW"
+            | "OY"
+            | "UH"
+            | "UW"
+    )
+}
+
+fn is_arpabet_consonant(phone: &str) -> bool {
+    matches!(
+        phone,
+        "B" | "CH"
+            | "D"
+            | "DH"
+            | "F"
+            | "G"
+            | "HH"
+            | "JH"
+            | "K"
+            | "L"
+            | "M"
+            | "N"
+            | "NG"
+            | "P"
+            | "R"
+            | "S"
+            | "SH"
+            | "T"
+            | "TH"
+            | "V"
+            | "W"
+            | "Y"
+            | "Z"
+            | "ZH"
+    )
+}
+
+/// Parses a single CMUdict/ARPAbet vowel token carrying a stress digit (`0`, `1`, or `2`),
+/// e.g. `"OW1"`, `"AH0"`, `"AY2"` (case-insensitive, ignoring surrounding punctuation).
+fn parse_stressed_arpabet_vowel(tok: &str) -> Option<String> {
+    let alnum: String = tok
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = alnum.as_bytes();
+    if bytes.len() == 3
+        && matches!(bytes[2], b'0' | b'1' | b'2')
+        && is_arpabet_vowel_base(&alnum[..2])
+    {
+        return Some(alnum);
+    }
+    None
+}
+
+/// Parses a whitespace-separated CMUdict/ARPAbet phone sequence for one syllable
+/// (e.g. `"HH OW1 L D"` or `"B AW1 T"`), preserving any vowel stress digit (`0`/`1`/`2`).
+fn parse_arpabet_sequence(word: &str) -> Option<(Vec<String>, String, Vec<String>)> {
+    if !word.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut phones = Vec::new();
+    let mut vowel_idx = None;
+    for raw in word.split_whitespace() {
+        let tok: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if tok.is_empty() {
+            continue;
+        }
+        let is_vowel = is_arpabet_vowel_base(&tok) || parse_stressed_arpabet_vowel(&tok).is_some();
+        if is_vowel {
+            if vowel_idx.is_none() {
+                vowel_idx = Some(phones.len());
+            }
+            phones.push(tok);
+        } else if is_arpabet_consonant(&tok) {
+            phones.push(tok);
+        } else {
+            return None;
+        }
+    }
+    let vi = vowel_idx?;
+    let onset = phones[..vi].to_vec();
+    let nucleus = phones[vi].clone();
+    let coda = phones[vi + 1..].to_vec();
+    Some((onset, nucleus, coda))
+}
+
+fn with_stress(mut nucleus: String, stress: Option<char>) -> String {
+    if let Some(digit) = stress {
+        nucleus.push(digit);
+    }
+    nucleus
+}
+
+/// Splits an English/ASCII syllable word (or CMUdict ARPAbet phone token) into
+/// `(onset_consonants, nucleus_vowel, coda_consonants)`, preserving CMUdict vowel
+/// stress digits (`0`, `1`, `2`) when present.
 pub fn split_syllable_phones(word: &str) -> (Vec<String>, String, Vec<String>) {
+    if let Some(seq) = parse_arpabet_sequence(word) {
+        return seq;
+    }
+    if let Some(vowel) = parse_stressed_arpabet_vowel(word) {
+        return (Vec::new(), vowel, Vec::new());
+    }
+
+    let stress_digit = word.chars().rev().find(|c| matches!(c, '0' | '1' | '2'));
     let cleaned: String = word
         .chars()
         .filter(|c| c.is_ascii_alphabetic())
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if cleaned.is_empty() {
-        return (Vec::new(), "AH".to_owned(), Vec::new());
+        return (
+            Vec::new(),
+            with_stress("AH".to_owned(), stress_digit),
+            Vec::new(),
+        );
     }
 
     let bytes = cleaned.as_bytes();
@@ -33,7 +157,11 @@ pub fn split_syllable_phones(word: &str) -> (Vec<String>, String, Vec<String>) {
             .iter()
             .map(|&b| (b as char).to_ascii_uppercase().to_string())
             .collect();
-        return (onset, "AH".to_owned(), Vec::new());
+        return (
+            onset,
+            with_stress("AH".to_owned(), stress_digit),
+            Vec::new(),
+        );
     };
 
     let mut v_end = vs + 1;
@@ -53,7 +181,7 @@ pub fn split_syllable_phones(word: &str) -> (Vec<String>, String, Vec<String>) {
     let coda_str = &cleaned[v_end..coda_end];
 
     let onset = map_consonant_cluster(onset_str);
-    let nucleus = map_vowel_cluster(vowel_str, has_silent_e);
+    let nucleus = with_stress(map_vowel_cluster(vowel_str, has_silent_e), stress_digit);
     let coda = map_consonant_cluster(coda_str);
     (onset, nucleus, coda)
 }
@@ -171,10 +299,7 @@ pub fn align_lyrics_to_events(
         }
         // Support hyphen-separated multi-syllable words like `wa-ter` or trailing `be-`
         let trailing_hyphen = raw_tok.ends_with('-');
-        let sub_syllables: Vec<&str> = raw_tok
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let sub_syllables: Vec<&str> = raw_tok.split('-').filter(|s| !s.is_empty()).collect();
         let sub_len = sub_syllables.len();
         for (si, syl_text) in sub_syllables.into_iter().enumerate() {
             if ev_idx >= spans.len() || (has_barlines && spans[ev_idx].start >= bar_end) {
@@ -198,4 +323,117 @@ pub fn align_lyrics_to_events(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PitchSpec, ToneAtom};
+    use muz_types::{CANONICAL_PPQ, DefId};
+
+    #[test]
+    fn split_syllable_phones_preserves_cmudict_stress_digits() {
+        assert_eq!(
+            split_syllable_phones("OW1"),
+            (Vec::<String>::new(), "OW1".to_owned(), Vec::<String>::new())
+        );
+        assert_eq!(
+            split_syllable_phones("AH0"),
+            (Vec::<String>::new(), "AH0".to_owned(), Vec::<String>::new())
+        );
+        assert_eq!(
+            split_syllable_phones("EY2"),
+            (Vec::<String>::new(), "EY2".to_owned(), Vec::<String>::new())
+        );
+        assert_eq!(
+            split_syllable_phones("ER0"),
+            (Vec::<String>::new(), "ER0".to_owned(), Vec::<String>::new())
+        );
+        assert_eq!(
+            split_syllable_phones("HH OW1 L D"),
+            (
+                vec!["HH".to_owned()],
+                "OW1".to_owned(),
+                vec!["L".to_owned(), "D".to_owned()]
+            )
+        );
+        assert_eq!(
+            split_syllable_phones("home1"),
+            (vec!["H".to_owned()], "OW1".to_owned(), vec!["M".to_owned()])
+        );
+        assert_eq!(
+            split_syllable_phones("the0"),
+            (
+                vec!["TH".to_owned()],
+                "EH0".to_owned(),
+                Vec::<String>::new()
+            )
+        );
+        assert_eq!(
+            split_syllable_phones("air2"),
+            (Vec::<String>::new(), "EY2".to_owned(), vec!["R".to_owned()])
+        );
+        // Untagged English syllables retain existing behavior
+        assert_eq!(
+            split_syllable_phones("hold"),
+            (
+                vec!["H".to_owned()],
+                "AO".to_owned(),
+                vec!["L".to_owned(), "D".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn align_lyrics_preserves_stress_tagged_nuclei_across_hyphen_and_tokens() {
+        let eighth = ScoreTick(CANONICAL_PPQ / 2);
+        let events = vec![
+            ScoreEvent::Voicing {
+                voicing_id: DefId(1),
+                at: ScoreTick(0),
+                dur: eighth,
+                tones: vec![ToneAtom {
+                    id: DefId(1),
+                    pitch: PitchSpec::Midi(64.0),
+                    velocity: 0.9,
+                    tie_from: None,
+                }],
+                strum: None,
+                gate: 1.0,
+            },
+            ScoreEvent::Voicing {
+                voicing_id: DefId(2),
+                at: eighth,
+                dur: eighth,
+                tones: vec![ToneAtom {
+                    id: DefId(2),
+                    pitch: PitchSpec::Midi(67.0),
+                    velocity: 0.9,
+                    tie_from: None,
+                }],
+                strum: None,
+                gate: 1.0,
+            },
+        ];
+
+        let arpabet = align_lyrics_to_events(
+            "AH0 AW1",
+            &events,
+            ScoreTick(CANONICAL_PPQ * 4),
+            ScoreTick(0),
+        );
+        assert_eq!(arpabet.len(), 2);
+        assert_eq!(arpabet[0].nucleus_vowel, "AH0");
+        assert_eq!(arpabet[1].nucleus_vowel, "AW1");
+
+        let tagged = align_lyrics_to_events(
+            "a0-bout1",
+            &events,
+            ScoreTick(CANONICAL_PPQ * 4),
+            ScoreTick(0),
+        );
+        assert_eq!(tagged.len(), 2);
+        assert_eq!(tagged[0].nucleus_vowel, "AE0");
+        assert_eq!(tagged[1].nucleus_vowel, "AW1");
+    }
 }

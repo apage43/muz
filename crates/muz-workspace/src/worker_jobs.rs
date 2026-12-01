@@ -1,5 +1,5 @@
 use super::*;
-use muz_gates::{evaluate_acoustic_gates, evaluate_static_gates};
+use muz_gates::{evaluate_acoustic_gates, evaluate_static_gates_with_tracks};
 use muz_graph::GraphExecutor;
 use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
 use muz_perform::{allocate_voices, lower_part, lower_to_gestures};
@@ -148,7 +148,7 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
     }
     let gates = matches!(req, DaemonRequest::RunGates { .. });
     let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
-        evaluate_static_gates(&topo.gates, &ws.parts, &parts, &topo.spine)
+        evaluate_static_gates_with_tracks(&topo.gates, &topo.tracks, &ws.parts, &parts, &topo.spine)
     } else {
         Vec::new()
     };
@@ -325,6 +325,49 @@ mod tests {
                 discovered_count: 0
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn check_target_resolves_track_named_prosody_and_warns_unresolved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("vocal_check.mz");
+        std::fs::write(
+            &file,
+            r#"piece vocal_check
+meter 4/4
+tempo 120bpm
+form verse:1
+
+part lead_vox in verse#1 : Vocal(voice = "alto", mode = Melody) {
+  score { | e4:e f4:e r:q r:h | }
+  lyrics "a-bout"
+}
+
+track vocal = lead_vox -> vocal.synth() -> master
+
+check vocal: prosody(max_phrase = 5.0s)
+check missing_trk: prosody(max_phrase = 5.0s)
+"#,
+        )?;
+        let path = file.to_string_lossy().into_owned();
+        let DaemonResponse::GateReport { metrics, .. } =
+            execute(dir.path(), DaemonRequest::CheckTarget { path })?
+        else {
+            anyhow::bail!("expected GateReport");
+        };
+        let stress = metrics
+            .iter()
+            .find(|m| m.gate_id == "prosody.stress_meter" && m.target == "vocal")
+            .expect("expected prosody.stress_meter for track `vocal`");
+        assert_eq!(stress.severity, muz_types::GateSeverity::Warn);
+        assert_eq!(stress.value, 1.0);
+
+        let unresolved = metrics
+            .iter()
+            .find(|m| m.gate_id == "target.unresolved" && m.target == "missing_trk")
+            .expect("expected target.unresolved warning for `missing_trk`");
+        assert_eq!(unresolved.severity, muz_types::GateSeverity::Warn);
         Ok(())
     }
 }

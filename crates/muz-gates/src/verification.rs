@@ -481,3 +481,187 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
     assert_eq!(bm.severity, GateSeverity::Fail);
     assert_eq!(bm.value, (CANONICAL_PPQ / 2) as f64);
 }
+
+#[test]
+fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
+    use muz_score::align_lyrics_to_events;
+    use muz_types::TrackBinding;
+
+    let meter = Meter { beats: 4, unit: 4 };
+    let bar = meter.bar_ticks();
+    let eighth = ScoreTick(CANONICAL_PPQ / 2);
+    let spine = FormSpine {
+        sections: vec![SectionSpine {
+            id: "verse".into(),
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: bar,
+            },
+            meter,
+            tempo: TempoCurve::ConstantBpm(120.0),
+            harmony: Vec::new(),
+            meter_changes: Vec::new(),
+        }],
+        ..FormSpine::default()
+    };
+
+    let events = vec![
+        ScoreEvent::Voicing {
+            voicing_id: DefId(1),
+            at: ScoreTick(0),
+            dur: eighth,
+            tones: vec![ToneAtom {
+                id: DefId(1),
+                pitch: PitchSpec::Midi(64.0),
+                velocity: 0.9,
+                tie_from: None,
+            }],
+            strum: None,
+            gate: 1.0,
+        },
+        ScoreEvent::Voicing {
+            voicing_id: DefId(2),
+            at: eighth,
+            dur: eighth,
+            tones: vec![ToneAtom {
+                id: DefId(2),
+                pitch: PitchSpec::Midi(67.0),
+                velocity: 0.9,
+                tie_from: None,
+            }],
+            strum: None,
+            gate: 1.0,
+        },
+    ];
+
+    // 1. Plain English `lyrics "a-bout"` placed with unstressed "a-" on Downbeat and
+    //    stressed "bout" on Offbeat -> track-named check resolves to `lead_vox` and catches inversion.
+    let inverted_part = PartScore {
+        part_id: "lead_vox".into(),
+        events: events.clone(),
+        syllables: align_lyrics_to_events("a-bout", &events, bar, ScoreTick(0)),
+    };
+    let inverted_tones = lower_part(&inverted_part, &spine).unwrap();
+    let tracks = vec![
+        TrackBinding {
+            track_id: "vocal".into(),
+            part_id: Some("lead_vox".into()),
+            instrument_node: None,
+            insert_nodes: Vec::new(),
+            output_bus: "master".into(),
+            send_gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            extra_sends: Vec::new(),
+        },
+        TrackBinding {
+            track_id: "empty_trk".into(),
+            part_id: None,
+            instrument_node: None,
+            insert_nodes: Vec::new(),
+            output_bus: "master".into(),
+            send_gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            extra_sends: Vec::new(),
+        },
+    ];
+    let decls = vec![
+        GateDecl {
+            target: "vocal".into(),
+            rules: vec![
+                GateRule::Prosody { max_phrase_s: 5.0 },
+                GateRule::PitchRange {
+                    min_midi: 60.0,
+                    max_midi: 72.0,
+                },
+            ],
+        },
+        // Unresolved unknown target with static rule -> Warn
+        GateDecl {
+            target: "ghost_track".into(),
+            rules: vec![GateRule::Prosody { max_phrase_s: 5.0 }],
+        },
+        // Track binding with no part_id -> Warn
+        GateDecl {
+            target: "empty_trk".into(),
+            rules: vec![GateRule::PitchRange {
+                min_midi: 60.0,
+                max_midi: 72.0,
+            }],
+        },
+        // Acoustic-only bus check must NOT trigger `target.unresolved`
+        GateDecl {
+            target: "master".into(),
+            rules: vec![GateRule::TruePeakMax { max_dbtp: -1.0 }],
+        },
+    ];
+
+    let metrics = evaluate_static_gates_with_tracks(
+        &decls,
+        &tracks,
+        &BTreeMap::from([("lead_vox".into(), inverted_part)]),
+        &BTreeMap::from([("lead_vox".into(), (inverted_tones, vec![]))]),
+        &spine,
+    );
+
+    let stress = find(&metrics, "prosody.stress_meter");
+    assert_eq!(stress.target, "vocal");
+    assert_eq!(stress.severity, GateSeverity::Warn);
+    assert_eq!(stress.value, 1.0);
+    assert_eq!(
+        find(&metrics, "prosody.syllable_coda").severity,
+        GateSeverity::Pass
+    );
+    let range = find(&metrics, "range");
+    assert_eq!(range.target, "vocal");
+    assert_eq!(range.severity, GateSeverity::Pass);
+
+    let unresolved: Vec<&GateMetric> = metrics
+        .iter()
+        .filter(|m| m.gate_id == "target.unresolved")
+        .collect();
+    assert_eq!(unresolved.len(), 2);
+    assert!(unresolved.iter().all(|m| m.severity == GateSeverity::Warn));
+    assert_eq!(unresolved[0].target, "ghost_track");
+    assert_eq!(unresolved[1].target, "empty_trk");
+
+    // 2. Aligned English `lyrics "mu-sic"` (stressed Downbeat -> unstressed Offbeat) passes
+    //    with `compared_stress=true` (Pass, NOT Info), and explicit stress-tagged lyrics
+    //    `"AH0 AW1"` also catch inversion directly via `split_syllable_phones`.
+    let aligned_part = PartScore {
+        part_id: "lead_vox".into(),
+        events: events.clone(),
+        syllables: align_lyrics_to_events("mu-sic", &events, bar, ScoreTick(0)),
+    };
+    let aligned_tones = lower_part(&aligned_part, &spine).unwrap();
+    let aligned_metrics = evaluate_static_gates_with_tracks(
+        &decls[..1],
+        &tracks,
+        &BTreeMap::from([("lead_vox".into(), aligned_part)]),
+        &BTreeMap::from([("lead_vox".into(), (aligned_tones, vec![]))]),
+        &spine,
+    );
+    let aligned_stress = find(&aligned_metrics, "prosody.stress_meter");
+    assert_eq!(aligned_stress.severity, GateSeverity::Pass);
+    assert_eq!(aligned_stress.value, 0.0);
+
+    let arpabet_part = PartScore {
+        part_id: "lead_vox".into(),
+        events: events.clone(),
+        syllables: align_lyrics_to_events("AH0 AW1", &events, bar, ScoreTick(0)),
+    };
+    let arpabet_tones = lower_part(&arpabet_part, &spine).unwrap();
+    let arpabet_metrics = evaluate_static_gates_with_tracks(
+        &decls[..1],
+        &tracks,
+        &BTreeMap::from([("lead_vox".into(), arpabet_part)]),
+        &BTreeMap::from([("lead_vox".into(), (arpabet_tones, vec![]))]),
+        &spine,
+    );
+    let arpabet_stress = find(&arpabet_metrics, "prosody.stress_meter");
+    assert_eq!(arpabet_stress.severity, GateSeverity::Warn);
+    assert_eq!(arpabet_stress.value, 1.0);
+}

@@ -14,7 +14,7 @@ pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, wor
 
 use muz_perform::PerformedTone;
 use muz_score::PartScore;
-use muz_types::{FormSpine, GateDecl, GateMetric, GateRule, GateSeverity, Seconds};
+use muz_types::{FormSpine, GateDecl, GateMetric, GateRule, GateSeverity, Seconds, TrackBinding};
 use std::collections::BTreeMap;
 
 /// Exact variable-speed sample consumption integrating `2^((p(t) - root)/12) dt`
@@ -204,27 +204,68 @@ pub fn check_monophonic(
     )
 }
 
-/// Evaluate score and performance rules for the declared parts.
+fn is_static_rule(rule: &GateRule) -> bool {
+    matches!(
+        rule,
+        GateRule::Prosody { .. }
+            | GateRule::PitchRange { .. }
+            | GateRule::Monophonic { .. }
+            | GateRule::SampleOverrun
+    )
+}
+
+/// Evaluate score and performance rules for the declared parts or tracks.
+///
+/// Resolves each `decl.target` first directly against `performed` (part id), then via
+/// `tracks` (`TrackBinding::track_id` -> `TrackBinding::part_id`). Declarations with
+/// static rules whose target resolves to neither a part nor a track with a bound part
+/// emit a `target.unresolved` warning metric rather than silently returning no metrics.
 ///
 /// Sample overruns require asset root and duration. Resolve those inputs before
 /// calling [`check_voice_sample_overruns`].
 #[allow(clippy::type_complexity)]
-pub fn evaluate_static_gates(
+pub fn evaluate_static_gates_with_tracks(
     decls: &[GateDecl],
+    tracks: &[TrackBinding],
     parts: &BTreeMap<String, PartScore>,
     performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
     spine: &FormSpine,
 ) -> Vec<GateMetric> {
     let mut metrics = Vec::new();
     for decl in decls {
-        let Some((tones, _)) = performed.get(&decl.target) else {
+        if !decl.rules.iter().any(is_static_rule) {
+            continue;
+        }
+        let resolved_part_id = if performed.contains_key(&decl.target) {
+            Some(decl.target.as_str())
+        } else {
+            tracks
+                .iter()
+                .find(|t| t.track_id == decl.target)
+                .and_then(|t| t.part_id.as_deref())
+                .filter(|part_id| performed.contains_key(*part_id))
+        };
+        let Some(part_id) = resolved_part_id else {
+            metrics.push(metric(
+                "target.unresolved",
+                &decl.target,
+                None,
+                1.0,
+                None,
+                GateSeverity::Warn,
+            ));
             continue;
         };
+        let (tones, _) = &performed[part_id];
         for rule in &decl.rules {
             match *rule {
                 GateRule::Prosody { max_phrase_s } => {
-                    if let Some(part) = parts.get(&decl.target) {
-                        metrics.extend(check_part_prosody(part, tones, spine, max_phrase_s));
+                    if let Some(part) = parts.get(part_id) {
+                        let mut prosody = check_part_prosody(part, tones, spine, max_phrase_s);
+                        for m in &mut prosody {
+                            m.target = decl.target.clone();
+                        }
+                        metrics.extend(prosody);
                     }
                 }
                 GateRule::PitchRange { min_midi, max_midi } => {
@@ -233,7 +274,7 @@ pub fn evaluate_static_gates(
                 GateRule::Monophonic { max_overlap_ticks } => {
                     metrics.push(check_monophonic(
                         &decl.target,
-                        parts.get(&decl.target),
+                        parts.get(part_id),
                         tones,
                         max_overlap_ticks,
                     ));
@@ -251,6 +292,20 @@ pub fn evaluate_static_gates(
         }
     }
     metrics
+}
+
+/// Evaluate score and performance rules for the declared parts.
+///
+/// Sample overruns require asset root and duration. Resolve those inputs before
+/// calling [`check_voice_sample_overruns`].
+#[allow(clippy::type_complexity)]
+pub fn evaluate_static_gates(
+    decls: &[GateDecl],
+    parts: &BTreeMap<String, PartScore>,
+    performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    spine: &FormSpine,
+) -> Vec<GateMetric> {
+    evaluate_static_gates_with_tracks(decls, &[], parts, performed, spine)
 }
 
 /// Evaluate acoustic declarations for one rendered target and optional section.

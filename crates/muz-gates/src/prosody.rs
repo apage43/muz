@@ -75,6 +75,63 @@ fn longest_phrase(tones: impl Iterator<Item = (f64, f64)>) -> f64 {
     longest
 }
 
+fn strip_stress(phone: &str) -> &str {
+    phone.trim_end_matches(|c: char| matches!(c, '0'..='2'))
+}
+
+fn vowel_matches(phone: &str, nucleus: &str) -> bool {
+    phone == nucleus || strip_stress(phone) == strip_stress(nucleus)
+}
+
+/// Resolves per-syllable lexical stress (`0`, `1`, `2`) in order:
+/// 1. Explicit CMUdict stress digit already present on `SyllableSpan::nucleus_vowel`.
+/// 2. Embedded CMUdict / spelling-fallback lookup on hyphen-rejoined `SyllableSpan::text`.
+fn resolve_syllable_stresses(syllables: &[&muz_score::SyllableSpan]) -> Vec<Option<u8>> {
+    let mut stresses: Vec<Option<u8>> = syllables
+        .iter()
+        .map(|s| pronunciation::stress(&s.nucleus_vowel))
+        .collect();
+
+    let mut i = 0;
+    while i < syllables.len() {
+        let start = i;
+        let mut word = String::new();
+        loop {
+            let text = syllables[i].text.trim();
+            let continues = text.ends_with('-');
+            word.push_str(text.trim_end_matches('-'));
+            i += 1;
+            if !continues || i >= syllables.len() {
+                break;
+            }
+        }
+        let group_len = i - start;
+        if stresses[start..i].iter().all(Option::is_some) {
+            continue;
+        }
+        if !word.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let ws = pronunciation::word_syllables(&word);
+        if ws.len() == group_len {
+            for (offset, (_, _, _, stress)) in ws.into_iter().enumerate() {
+                stresses[start + offset].get_or_insert(stress);
+            }
+        } else if group_len == 1 {
+            if let Some(&(_, _, _, stress)) = ws.first() {
+                stresses[start].get_or_insert(stress);
+            }
+        } else if !ws.is_empty() {
+            for offset in 0..group_len {
+                let idx = (offset * ws.len()) / group_len;
+                stresses[start + offset].get_or_insert(ws[idx].3);
+            }
+        }
+    }
+
+    stresses
+}
+
 /// Check lyric-covered performed tones against breath, meter and articulation limits.
 pub fn check_part_prosody(
     part: &PartScore,
@@ -95,13 +152,14 @@ pub fn check_part_prosody(
     let mut sung = vec![false; ordered.len()];
     let mut syllables: Vec<_> = part.syllables.iter().collect();
     syllables.sort_by_key(|syllable| syllable.span.start);
+    let resolved_stresses = resolve_syllable_stresses(&syllables);
     let mut shortest_cluster: Option<f64> = None;
     let mut misplaced_codas = 0;
     let mut inversions = 0_u32;
     let mut compared_stress = false;
     let mut previous = None;
 
-    for syllable in syllables {
+    for (syllable, stress) in syllables.into_iter().zip(resolved_stresses) {
         let start = ordered.partition_point(|tone| tone.tick_span.start < syllable.span.start);
         let end = ordered.partition_point(|tone| tone.tick_span.start < syllable.span.end);
         if end <= start {
@@ -117,7 +175,7 @@ pub fn check_part_prosody(
             let nucleus = tone
                 .phones
                 .iter()
-                .position(|phone| phone == &syllable.nucleus_vowel);
+                .position(|phone| vowel_matches(phone, &syllable.nucleus_vowel));
             let (expected_onset, expected_coda) = (
                 if index == 0 {
                     syllable.onset_consonants.as_slice()
@@ -146,9 +204,7 @@ pub fn check_part_prosody(
         }
         misplaced_codas += usize::from(!coda_valid);
 
-        // The score has no word boundaries. Compare adjacent stress-tagged syllables
-        // within a breath group as a proxy for lexical adjacency.
-        let stress = pronunciation::stress(&syllable.nucleus_vowel);
+        // Compare adjacent stress-tagged syllables within a breath group against meter.
         let position = meter_position(spine, &part.part_id, covered[0].tick_span.start);
         let current = stress.zip(position);
         if let (Some((prior, prior_release)), Some(this)) = (previous, current)
