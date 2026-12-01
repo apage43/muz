@@ -58,12 +58,81 @@ pub fn generate_procedural_ir(spec: &ProceduralIrSpec, sample_rate: f64) -> (Vec
                 let pan = (2. * random(&mut rng) - 1.) * (1. - blend);
                 add_mode(&mut ir, [f, amplitude, t60, pan], rate, phase, blend);
             }
-            let [left, right] = ir;
+            let [mut left, mut right] = ir;
+            let low_min = low_modes
+                .iter()
+                .map(|m| f64::from(m[0]))
+                .filter(|f| f.is_finite() && *f > 0.)
+                .fold(f64::INFINITY, f64::min);
+            let f_min = f64::from(lo).min(low_min);
+            normalize_plate_ir(&mut left, &mut right, f_min, f64::from(hi), rate);
             (left, right)
         }
         ProceduralIrSpec::MinPhase { points_hz_db, taps } => {
             let ir = minimum_phase(&Curve::new(points_hz_db), *taps, rate);
             (ir.clone(), ir)
+        }
+    }
+}
+
+fn normalize_plate_ir(left: &mut [f32], right: &mut [f32], f_min: f64, f_max: f64, rate: f64) {
+    let taps = left.len().min(right.len());
+    if taps == 0 {
+        return;
+    }
+    let n = (2 * taps).next_power_of_two().max(64);
+    let mut planner = FftPlanner::new();
+    let fft = planner.plan_fft_forward(n);
+    let mut spec_l = vec![Complex64::default(); n];
+    let mut spec_r = vec![Complex64::default(); n];
+    for i in 0..taps {
+        spec_l[i].re = f64::from(left[i]);
+        spec_r[i].re = f64::from(right[i]);
+    }
+    fft.process(&mut spec_l);
+    fft.process(&mut spec_r);
+
+    let lo = f_min.clamp(20., 0.45 * rate);
+    let hi = f_max.clamp(lo, 0.49 * rate);
+    let k_lo = ((lo * n as f64 / rate).floor() as usize).max(1);
+    let k_hi = ((hi * n as f64 / rate).ceil() as usize).min(n / 2);
+
+    let mut weighted_power = 0.0f64;
+    let mut weight_sum = 0.0f64;
+    let mut peak_power = 0.0f64;
+    if k_hi >= k_lo {
+        for k in k_lo..=k_hi {
+            let f = k as f64 * rate / n as f64;
+            let w = 1. / f.max(20.);
+            let p = 0.5 * (spec_l[k].norm_sqr() + spec_r[k].norm_sqr());
+            weighted_power += w * p;
+            weight_sum += w;
+            peak_power = peak_power.max(p);
+        }
+    }
+
+    let rms = if weight_sum > 0. && weighted_power > 0. {
+        // Normalize passband RMS to unity while capping extreme narrowband mode peaks
+        // so resonant A0/B1 modes stay within realistic wooden-plate headroom (~+9.5 dB).
+        let passband_rms = (weighted_power / weight_sum).sqrt();
+        let peak_cap = peak_power.sqrt() / 3.0;
+        passband_rms.max(peak_cap)
+    } else {
+        let energy: f64 = left
+            .iter()
+            .zip(right.iter())
+            .map(|(&l, &r)| f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r))
+            .sum();
+        (0.5 * energy).sqrt()
+    };
+
+    if rms.is_finite() && rms > 1e-12 {
+        let inv = (1. / rms) as f32;
+        for s in left.iter_mut() {
+            *s *= inv;
+        }
+        for s in right.iter_mut() {
+            *s *= inv;
         }
     }
 }

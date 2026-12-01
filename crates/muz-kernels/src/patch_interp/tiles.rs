@@ -131,8 +131,7 @@ impl Tiles {
                     dest.copy_from_slice(&self.parameters[idx.0 as usize][..n])
                 }
                 _ if scalar[i] => dest.fill(frame.eval_with(i, op, |j| prior[usize::from(j)][0])),
-                OscSaw { state_slot, freq }
-                | OscSine { state_slot, freq }
+                OscSaw { state_slot, freq } | OscSine { state_slot, freq }
                     if scalar[freq as usize] =>
                 {
                     let step = (finite(prior[freq as usize][0]) / frame.c.note[3]).clamp(0., 0.5);
@@ -422,6 +421,7 @@ impl<B: Backend> Patch<B> {
                     params,
                     c: Context {
                         note: [hz(pitch), note.velocity, note.gate, self.effective_rate],
+                        voice: i as u16,
                         pitch,
                         target: hz(note.pitch.target + self.bend),
                         age: 0.,

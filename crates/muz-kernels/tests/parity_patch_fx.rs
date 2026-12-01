@@ -1915,3 +1915,331 @@ fn direct_triangle_matches_leaky_square_integrator() {
         assert_eq!(v, integrator);
     }
 }
+
+fn dbfs(v: f32) -> f32 {
+    20. * v.abs().max(1e-12).log10()
+}
+
+fn pearson_corr(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len()) as f64;
+    let mean_a = a.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let mean_b = b.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut da = 0.0;
+    let mut db = 0.0;
+    for (&x, &y) in a.iter().zip(b) {
+        let dx = f64::from(x) - mean_a;
+        let dy = f64::from(y) - mean_b;
+        num += dx * dy;
+        da += dx * dx;
+        db += dy * dy;
+    }
+    num / (da * db).sqrt().max(1e-24)
+}
+
+#[test]
+fn delay_read_allpass_code_2_and_bowed_cello_waveguide_render_cleanly() {
+    use PatchOp::*;
+    // 1. Verify DelayRead interp=2 ("allpass"/"thiran" from muz-sema) validates and preserves energy.
+    let allpass = PatchProgram {
+        delay_line_slots: 1,
+        ..fx_patch(
+            vec![
+                Const(4.5 / RATE as f32),
+                Const(0.),
+                AudioInL,
+                DelayRead {
+                    delay_slot: 0,
+                    delay_s: 0,
+                    max_s: 0.01,
+                    interp: 2,
+                },
+                DelayWrite {
+                    delay_slot: 0,
+                    input: 2,
+                    feedback: 1,
+                    damping: 1,
+                },
+            ],
+            3,
+            3,
+        )
+    };
+    let mut ap_k = VoicePatchKernel::new(ID, RATE, allpass).unwrap();
+    let ap_y = render(&mut ap_k, 0, &impulse(256), &[]);
+    close(ap_y[0].iter().map(|v| v * v).sum(), 1.0, 1e-5);
+
+    // 2. Bowed cello waveguide using interp=2, oversample=2, and Poly + MonoLegato voice modes.
+    let ops = vec![
+        Const(55.0),    // 0
+        Const(10000.0), // 1
+        NoteFreq,       // 2
+        Clamp {
+            src: 2,
+            min: 0,
+            max: 1,
+        }, // 3
+        Recip(3),       // 4
+        Const(0.00025), // 5
+        Const(0.024),   // 6
+        Clamp {
+            src: 4,
+            min: 5,
+            max: 6,
+        }, // 7: period
+        Const(0.14),    // 8
+        Mul(7, 8),      // 9: bridge_delay_s
+        Const(0.86),    // 10
+        Mul(7, 10),     // 11: nut_delay_s
+        DelayRead {
+            delay_slot: 0,
+            delay_s: 9,
+            max_s: 0.008,
+            interp: 2,
+        }, // 12: bridge_dl
+        DelayRead {
+            delay_slot: 1,
+            delay_s: 11,
+            max_s: 0.025,
+            interp: 2,
+        }, // 13: nut_dl
+        Const(1850.0),  // 14: brightness
+        OnePoleLp {
+            state_slot: 0,
+            input: 12,
+            cutoff_hz: 14,
+        }, // 15
+        Const(-0.978),  // 16
+        Mul(15, 16),    // 17: vb
+        Const(2405.0),  // 18: brightness * 1.3
+        OnePoleLp {
+            state_slot: 1,
+            input: 13,
+            cutoff_hz: 18,
+        }, // 19
+        Const(-0.988),  // 20
+        Mul(19, 20),    // 21: vn
+        EnvAdsr {
+            state_slot: 2,
+            attack_s: 0.095,
+            decay_s: 0.24,
+            sustain: 0.88,
+            release_s: 0.32,
+            one_shot: false,
+        }, // 22: bow_env
+        NoteVelocity,   // 23: vel
+        Const(0.15),    // 24
+        Const(0.24),    // 25
+        Mul(23, 25),    // 26
+        Add(24, 26),    // 27
+        Mul(27, 22),    // 28: v_bow
+        Const(0.50),    // 29
+        Const(0.50),    // 30
+        Mul(23, 30),    // 31
+        Add(29, 31),    // 32: force base
+        Const(0.35),    // 33
+        Const(0.65),    // 34
+        Mul(22, 34),    // 35
+        Add(33, 35),    // 36
+        Mul(32, 36),    // 37: force
+        Const(1.0),     // 38: z_eff
+        BowJunction {
+            state_slot: 6,
+            v_h: 17,
+            v_bow: 28,
+            force: 37,
+            v_hr: 21,
+            z_eff: 38,
+            mu_s: 0.94,
+            mu_d: 0.32,
+            v0: 0.04,
+            noise: 0.024,
+        }, // 39: f_bow
+        Const(0.5),     // 40
+        Mul(39, 40),    // 41: f_bow * 0.5
+        Add(21, 41),    // 42: bridge_in
+        Add(17, 41),    // 43: nut_in
+        Const(0.0),     // 44: zero
+        DelayWrite {
+            delay_slot: 0,
+            input: 42,
+            feedback: 44,
+            damping: 44,
+        }, // 45
+        DelayWrite {
+            delay_slot: 1,
+            input: 43,
+            feedback: 44,
+            damping: 44,
+        }, // 46
+        Const(52.0),    // 47: hp cutoff
+        OnePoleHp {
+            state_slot: 7,
+            input: 12,
+            cutoff_hz: 47,
+        }, // 48: dc
+        Tanh(48),       // 49
+        Mul(49, 22),    // 50
+        Mul(50, 23),    // 51
+        Const(0.52),    // 52
+        Mul(51, 52),    // 53: out
+    ];
+    let p = PatchProgram {
+        state_f32_slots: 12,
+        delay_line_slots: 2,
+        oversample: 2,
+        feedback_edges: vec![(45, 12), (46, 13)],
+        ..program(ops, 53, 53)
+    };
+    for mode in [VoiceMode::Poly, VoiceMode::MonoLegato] {
+        let mut d = instance("bus.stereo");
+        d.spec.type_id = "patch.cello".into();
+        d.spec.category = DeviceCategory::Instrument;
+        d.spec.params.clear();
+        d.voice_mode = mode.clone();
+        d.patch = Some(p.clone());
+        let mut k = instantiate_kernel(&d, RATE);
+        let y = render(&mut *k, 0, &silence(24_000), &[note(0, 48, 0)]);
+        assert!(y[0].iter().all(|x| x.is_finite()));
+        let steady = &y[0][8_000..24_000];
+        let peak = steady.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        let dc = steady.iter().copied().sum::<f32>() / steady.len() as f32;
+        let peak_db = dbfs(peak);
+        assert!(
+            peak_db > -30.0 && peak_db < -6.0,
+            "mode={mode:?} peak_db={peak_db:.2} dc={dc:.4}"
+        );
+        assert!(dc.abs() < 0.05, "mode={mode:?} dc={dc:.4}");
+    }
+}
+
+#[test]
+fn plate_body_ir_convolved_with_minus_10_dbfs_stays_near_unity() {
+    let cello = ProceduralIrSpec::PlateBody {
+        low_modes: vec![
+            [98.0, 0.085, 0.36, 0.0],
+            [142.0, -0.080, 0.25, 0.0],
+            [195.0, 0.090, 0.20, 0.0],
+        ],
+        f_lo: 240.0,
+        f_hi: 11000.0,
+        density: 0.030,
+        eta_curve: vec![
+            [125.0, 0.048],
+            [250.0, 0.044],
+            [500.0, 0.036],
+            [1000.0, 0.028],
+            [2000.0, 0.022],
+            [4000.0, 0.020],
+            [8000.0, 0.022],
+        ],
+        direct_ratio: vec![
+            [100.0, 0.08],
+            [300.0, 0.20],
+            [700.0, 0.45],
+            [1500.0, 1.0],
+            [3000.0, 1.8],
+            [6000.0, 3.0],
+        ],
+        taps: 12288,
+        seed: 1,
+    };
+    let (ir_l, ir_r) = generate_procedural_ir(&cello, f64::from(RATE));
+    assert_eq!(ir_l.len(), 12288);
+    assert_ne!(ir_l, ir_r, "plate body IR should preserve stereo character");
+    let total_energy: f32 = ir_l.iter().map(|v| v * v).sum();
+    let tail_energy: f32 = ir_l[1024..4096].iter().map(|v| v * v).sum();
+    assert!(
+        tail_energy > total_energy * 0.01,
+        "wooden soundboard decay tail must persist (tail={tail_energy}, total={total_energy})"
+    );
+
+    let mut d = instance("fx.convolution");
+    d.extra = Some(Box::new(DeviceExtraSpec {
+        procedural_ir: Some(cello),
+        ..DeviceExtraSpec::default()
+    }));
+    let mut k = instantiate_kernel(&d, RATE);
+    // -10 dBFS peak (~0.3162) sawtooth at 130.81 Hz (C3 cello note).
+    let amp = 10f32.powf(-10.0 / 20.0);
+    let n = 48_000;
+    let saw: Vec<f32> = (0..n)
+        .map(|i| {
+            let phase = (i as f32 * 130.81 / RATE as f32).fract();
+            amp * (2.0 * phase - 1.0)
+        })
+        .collect();
+    let y = render(&mut *k, 0, &[saw.clone(), saw], &[]);
+    assert!(y[0].iter().chain(&y[1]).all(|x| x.is_finite()));
+    let steady = &y[0][16_000..];
+    let peak = steady.iter().map(|v| v.abs()).fold(0f32, f32::max);
+    let rms = (steady.iter().map(|&v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+    let peak_db = dbfs(peak);
+    let rms_db = dbfs(rms);
+    assert!(
+        peak_db > -20.0 && peak_db < -4.0,
+        "cello plate_body_ir saw peak_db={peak_db:.2} rms_db={rms_db:.2}"
+    );
+    assert!(
+        rms_db > -22.0 && rms_db < -6.0,
+        "cello plate_body_ir saw rms_db={rms_db:.2}"
+    );
+}
+
+#[test]
+fn noise_white_nodes_are_decorrelated_and_deterministic() {
+    use PatchOp::*;
+    let p = PatchProgram {
+        state_f32_slots: 2,
+        ..program(
+            vec![NoiseWhite { state_slot: 0 }, NoiseWhite { state_slot: 1 }],
+            0,
+            1,
+        )
+    };
+    let mut a = PatchJitKernel::new(ID, RATE, p.clone()).unwrap();
+    let mut b = PatchJitKernel::new(ID, RATE, p.clone()).unwrap();
+    let ya = render(&mut a, 0, &silence(16_384), &[note(0, 60, 0)]);
+    let yb = render(&mut b, 0, &silence(16_384), &[note(0, 60, 0)]);
+
+    // Bit-identical across two deterministic runs.
+    assert_eq!(
+        ya[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        yb[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        ya[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        yb[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Uncorrelated stereo noise between the two noise.white() nodes in one voice.
+    let lr_corr = pearson_corr(&ya[0], &ya[1]);
+    assert!(
+        lr_corr.abs() < 0.15,
+        "expected |LR_corr| < 0.15, got {lr_corr:.4}"
+    );
+
+    // Snapshot save/restore mid-stream remains bit-identical.
+    let mut snap = vec![0u8; a.snapshot_byte_len()];
+    a.write_snapshot(RATE, &mut snap).unwrap();
+    let mut restored = PatchJitKernel::new(ID, RATE, p.clone()).unwrap();
+    restored.read_snapshot(RATE, &snap).unwrap();
+    let cont_a = continuation(&mut a, 16_384, &silence(1024), &[]);
+    let cont_r = continuation(&mut restored, 16_384, &silence(1024), &[]);
+    assert_eq!(cont_a, cont_r);
+
+    // Also verify two distinct polyphonic voice slots produce uncorrelated noise.
+    let p_mono = PatchProgram {
+        state_f32_slots: 1,
+        ..program(vec![NoiseWhite { state_slot: 0 }], 0, 0)
+    };
+    let mut v0 = PatchJitKernel::new(ID, RATE, p_mono.clone()).unwrap();
+    let mut v1 = PatchJitKernel::new(ID, RATE, p_mono).unwrap();
+    let y0 = render(&mut v0, 0, &silence(16_384), &[note(0, 60, 0)]);
+    let y1 = render(&mut v1, 0, &silence(16_384), &[note(0, 60, 1)]);
+    let voice_corr = pearson_corr(&y0[0], &y1[0]);
+    assert!(
+        voice_corr.abs() < 0.15,
+        "expected |voice_corr| < 0.15, got {voice_corr:.4}"
+    );
+}

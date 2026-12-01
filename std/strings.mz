@@ -5,75 +5,75 @@
 
 // --- Calibrated Wooden Plate Soundboard IR Configs (`plate_body_ir`) ------------------
 // Physical Helmholtz air / corpus dipole / top-plate low modes (`A0, B1-/T1, B1+/T2`),
-// Cremer bending-wave modal density, orthotropic spruce/maple wood loss `eta_curve`,
-// and direct-to-reverberant ratio.
+// encoded as `[freq_hz, signed_gain, t60_s, pan]`, Cremer bending-wave modal density,
+// orthotropic spruce/maple wood loss `eta_curve`, and direct-to-reverberant ratio.
 
 let body_configs = {
   cello: {
-    low_modes: [[98.0, 16.0, 2.2, 1.0], [142.0, 16.0, 2.0, -1.0], [195.0, 18.0, 2.2, 1.0]],
+    low_modes: [[98.0, 0.085, 0.36, 0.0], [142.0, -0.080, 0.25, 0.0], [195.0, 0.090, 0.20, 0.0]],
     f_lo: 240.0, f_hi: 11000.0, density: 0.030,
     eta_curve: [[125.0, 0.048], [250.0, 0.044], [500.0, 0.036], [1000.0, 0.028], [2000.0, 0.022], [4000.0, 0.020], [8000.0, 0.022]],
     direct_ratio: [[100.0, 0.08], [300.0, 0.20], [700.0, 0.45], [1500.0, 1.0], [3000.0, 1.8], [6000.0, 3.0]],
     taps: 12288, seed: 1
   },
   pizzicato_cello: {
-    low_modes: [[98.0, 12.0, 2.0, 1.0], [145.0, 14.0, 1.8, -1.0], [195.0, 14.0, 2.0, 1.0]],
+    low_modes: [[98.0, 0.085, 0.27, 0.0], [145.0, -0.080, 0.21, 0.0], [195.0, 0.090, 0.16, 0.0]],
     f_lo: 240.0, f_hi: 11000.0, density: 0.045,
     eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
     direct_ratio: [[100.0, 0.16], [300.0, 0.55], [700.0, 1.5], [1500.0, 3.6], [3000.0, 8.0], [6000.0, 16.0]],
     taps: 4096, seed: 2
   },
   viola: {
-    low_modes: [[224.0, 15.0, 2.16, 1.0], [368.0, 17.2, 1.84, -1.0], [442.0, 16.1, 2.08, 1.0]],
+    low_modes: [[224.0, 0.090, 0.15, 0.0], [368.0, -0.080, 0.103, 0.0], [442.0, 0.090, 0.080, 0.0]],
     f_lo: 480.0, f_hi: 11500.0, density: 0.018,
     eta_curve: [[125.0, 0.048], [250.0, 0.044], [500.0, 0.036], [1000.0, 0.028], [2000.0, 0.022], [4000.0, 0.020], [8000.0, 0.022]],
     direct_ratio: [[100.0, 0.12], [300.0, 0.34], [700.0, 0.80], [1500.0, 1.6], [3000.0, 2.8], [6000.0, 4.5]],
     taps: 4096, seed: 12
   },
   pizzicato_viola: {
-    low_modes: [[224.0, 12.0, 2.0, 1.0], [368.0, 14.0, 1.8, -1.0], [442.0, 14.0, 2.0, 1.0]],
+    low_modes: [[224.0, 0.085, 0.118, 0.0], [368.0, -0.075, 0.084, 0.0], [442.0, 0.085, 0.070, 0.0]],
     f_lo: 480.0, f_hi: 11500.0, density: 0.028,
     eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
     direct_ratio: [[100.0, 0.16], [300.0, 0.55], [700.0, 1.5], [1500.0, 3.6], [3000.0, 8.0], [6000.0, 16.0]],
     taps: 4096, seed: 10
   },
   violin: {
-    low_modes: [[275.0, 18.0, 2.2, 1.0], [462.0, 34.0, 2.0, -1.0], [535.0, 38.0, 2.4, 1.0]],
+    low_modes: [[275.0, 0.095, 0.144, 0.0], [462.0, -0.085, 0.162, 0.0], [535.0, 0.100, 0.156, 0.0]],
     f_lo: 580.0, f_hi: 12000.0, density: 0.024,
     eta_curve: [[125.0, 0.048], [250.0, 0.044], [500.0, 0.036], [1000.0, 0.028], [2000.0, 0.022], [4000.0, 0.020], [8000.0, 0.022]],
     direct_ratio: [[100.0, 0.08], [300.0, 0.20], [700.0, 0.45], [1500.0, 1.0], [3000.0, 1.8], [6000.0, 3.0]],
     taps: 4096, seed: 2
   },
   pizzicato_violin: {
-    low_modes: [[275.0, 13.0, 2.0, 1.0], [462.0, 18.0, 1.8, -1.0], [535.0, 18.0, 2.0, 1.0]],
+    low_modes: [[275.0, 0.090, 0.104, 0.0], [462.0, -0.080, 0.086, 0.0], [535.0, 0.090, 0.074, 0.0]],
     f_lo: 580.0, f_hi: 12000.0, density: 0.036,
     eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
     direct_ratio: [[100.0, 0.16], [300.0, 0.55], [700.0, 1.5], [1500.0, 3.6], [3000.0, 8.0], [6000.0, 16.0]],
     taps: 4096, seed: 2
   },
   bass: {
-    low_modes: [[64.7, 22.0, 3.6, 1.0], [105.7, 16.0, 1.3, 1.0], [185.0, 14.0, 1.0, 1.0]],
+    low_modes: [[64.7, 0.095, 0.45, 0.0], [105.7, 0.080, 0.28, 0.0], [185.0, 0.080, 0.16, 0.0]],
     f_lo: 120.0, f_hi: 8000.0, density: 0.085,
     eta_curve: [[80.0, 0.052], [160.0, 0.048], [320.0, 0.042], [1000.0, 0.034], [2500.0, 0.028], [6000.0, 0.028]],
     direct_ratio: [[100.0, 0.22], [300.0, 0.75], [700.0, 1.8], [1500.0, 4.0], [3000.0, 8.5], [6000.0, 16.0]],
     taps: 10240, seed: 4
   },
   steel_guitar: {
-    low_modes: [[100.0, 14.0, 2.4, 1.0], [198.0, 16.0, 2.5, -1.0], [405.0, 14.0, 1.8, 1.0]],
+    low_modes: [[100.0, 0.090, 0.308, 0.0], [198.0, -0.095, 0.178, 0.0], [405.0, 0.080, 0.076, 0.0]],
     f_lo: 430.0, f_hi: 12000.0, density: 0.055,
     eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
     direct_ratio: [[100.0, 0.14], [300.0, 0.45], [700.0, 1.3], [1500.0, 3.2], [3000.0, 7.5], [6000.0, 16.0]],
     taps: 4096, seed: 2
   },
   nylon_guitar: {
-    low_modes: [[96.0, 14.0, 2.6, 1.0], [192.0, 16.0, 2.7, -1.0], [390.0, 14.0, 1.9, 1.0]],
+    low_modes: [[96.0, 0.095, 0.321, 0.0], [192.0, -0.100, 0.183, 0.0], [390.0, 0.085, 0.079, 0.0]],
     f_lo: 420.0, f_hi: 11500.0, density: 0.055,
     eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
     direct_ratio: [[100.0, 0.12], [300.0, 0.40], [700.0, 1.1], [1500.0, 2.8], [3000.0, 6.5], [6000.0, 14.0]],
     taps: 4096, seed: 1
   },
   harp: {
-    low_modes: [[112.0, 11.0, 2.0, 1.0], [215.0, 13.0, 2.1, -1.0], [340.0, 13.0, 2.0, 1.0]],
+    low_modes: [[112.0, 0.080, 0.216, 0.0], [215.0, -0.085, 0.133, 0.0], [340.0, 0.085, 0.084, 0.0]],
     f_lo: 370.0, f_hi: 11500.0, density: 0.028,
     eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
     direct_ratio: [[100.0, 0.14], [300.0, 0.45], [700.0, 1.3], [1500.0, 3.2], [3000.0, 7.5], [6000.0, 16.0]],
@@ -141,21 +141,21 @@ patch solo_violin(brightness: Freq = 3.4kHz, bow_rosin: Ratio = 10%) : Instrumen
   node vib = osc.sine(5.7Hz)
   node vib_env = env.adsr(240ms, 130ms, 100%, 160ms)
   node f = note.freq + vib * vib_env * (2.2Hz + note.expression * 1.4Hz)
-  node period = clamp(recip(max(f, 180Hz)), 0.00018s, 0.008s)
+  node period = clamp(recip(clamp(f, 160Hz, 16kHz)), 0.00018s, 0.008s)
   node bow_env = env.adsr(75ms, 180ms, 88%, 240ms)
   node bridge_dl = delay.read(period * 0.13, max_s = 0.004s, interp = "allpass")
   node nut_dl = delay.read(period * 0.87, max_s = 0.012s, interp = "allpass")
   node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.975
   node vn = filter.one_pole_lp(nut_dl, brightness * 1.4) * -0.985
-  node v_bow = (0.18 + 0.30 * note.vel + note.pressure * 0.22) * bow_env
-  node force = clamp(0.42 + 0.35 * note.vel + note.brightness * 0.25, 0.08, 1.4)
-  node f_bow = bow_junction(vb + vn, v_bow, force, 0.08, 0.5, mu_s = 0.82, mu_d = 0.34, v0 = 0.02, noise = bow_rosin * 0.25)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 1.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 1.0, damping = 0.0)
+  node v_bow = (0.16 + 0.24 * note.vel + note.pressure * 0.14) * bow_env
+  node force = clamp((0.46 + 0.34 * note.vel + note.pressure * 0.24 + note.brightness * 0.16) * (0.35 + 0.65 * bow_env), 0.10, 1.6)
+  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.92, mu_d = 0.32, v0 = 0.04, noise = bow_rosin * 0.25)
+  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
+  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
   node bridge = filter.svf_bp(bridge_dl, 1.15kHz, q = 1.35)
   node body = filter.svf_lp(bridge_dl * 0.68 + bridge * 0.42, brightness, q = 0.82)
   node dc = filter.one_pole_hp(body, 140Hz)
-  out stereo(tanh(dc * 1.2) * bow_env * note.vel)
+  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.55)
 }
 
 // Expressive solo viola: darker corpus resonance and warmer alto register.
@@ -164,21 +164,21 @@ patch viola(brightness: Freq = 2.6kHz, bow_rosin: Ratio = 11%) : Instrument {
   node vib = osc.sine(5.3Hz)
   node vib_env = env.adsr(260ms, 140ms, 100%, 170ms)
   node f = note.freq + vib * vib_env * (1.8Hz + note.expression * 1.1Hz)
-  node period = clamp(recip(max(f, 120Hz)), 0.0002s, 0.012s)
+  node period = clamp(recip(clamp(f, 110Hz, 14kHz)), 0.0002s, 0.012s)
   node bow_env = env.adsr(85ms, 200ms, 88%, 270ms)
   node bridge_dl = delay.read(period * 0.14, max_s = 0.005s, interp = "allpass")
   node nut_dl = delay.read(period * 0.86, max_s = 0.015s, interp = "allpass")
   node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.976
   node vn = filter.one_pole_lp(nut_dl, brightness * 1.35) * -0.986
-  node v_bow = (0.18 + 0.30 * note.vel + note.pressure * 0.22) * bow_env
-  node force = clamp(0.45 + 0.35 * note.vel + note.brightness * 0.25, 0.08, 1.4)
-  node f_bow = bow_junction(vb + vn, v_bow, force, 0.08, 0.5, mu_s = 0.82, mu_d = 0.35, v0 = 0.02, noise = bow_rosin * 0.25)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 1.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 1.0, damping = 0.0)
+  node v_bow = (0.16 + 0.24 * note.vel + note.pressure * 0.14) * bow_env
+  node force = clamp((0.48 + 0.34 * note.vel + note.pressure * 0.24 + note.brightness * 0.16) * (0.35 + 0.65 * bow_env), 0.10, 1.6)
+  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.92, mu_d = 0.32, v0 = 0.04, noise = bow_rosin * 0.25)
+  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
+  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
   node chest = filter.svf_bp(bridge_dl, 620Hz, q = 1.4)
   node body = filter.svf_lp(bridge_dl * 0.68 + chest * 0.38, brightness, q = 0.82)
   node dc = filter.one_pole_hp(body, 95Hz)
-  out stereo(tanh(dc * 1.2) * bow_env * note.vel)
+  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.55)
 }
 
 // Warm solo cello: Friedlander `bow_junction` waveguide + chest formant + lyrical vibrato.
@@ -187,42 +187,42 @@ patch solo_cello(brightness: Freq = 1.85kHz, warmth: Ratio = 42%) : Instrument {
   node vib = osc.sine(4.9Hz)
   node vib_env = env.adsr(280ms, 160ms, 100%, 180ms)
   node f = note.freq + vib * vib_env * (1.4Hz + note.expression * 0.9Hz)
-  node period = clamp(recip(max(f, 60Hz)), 0.00025s, 0.024s)
+  node period = clamp(recip(clamp(f, 55Hz, 10kHz)), 0.00025s, 0.024s)
   node bow_env = env.adsr(95ms, 240ms, 88%, 320ms)
   node bridge_dl = delay.read(period * 0.14, max_s = 0.008s, interp = "allpass")
   node nut_dl = delay.read(period * 0.86, max_s = 0.025s, interp = "allpass")
   node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.978
   node vn = filter.one_pole_lp(nut_dl, brightness * 1.3) * -0.988
-  node v_bow = (0.16 + 0.30 * note.vel + note.pressure * 0.22) * bow_env
-  node force = clamp(0.48 + 0.36 * note.vel + note.brightness * 0.24, 0.10, 1.5)
-  node f_bow = bow_junction(vb + vn, v_bow, force, 0.08, 0.5, mu_s = 0.84, mu_d = 0.35, v0 = 0.02, noise = 0.024)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 1.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 1.0, damping = 0.0)
+  node v_bow = (0.15 + 0.24 * note.vel + note.pressure * 0.14) * bow_env
+  node force = clamp((0.50 + 0.34 * note.vel + note.pressure * 0.24 + note.brightness * 0.16) * (0.35 + 0.65 * bow_env), 0.10, 1.6)
+  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.94, mu_d = 0.32, v0 = 0.04, noise = 0.024)
+  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
+  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
   node fund = osc.triangle(f)
   node chest = filter.svf_bp(bridge_dl, 340Hz, q = 1.45)
-  node body = filter.svf_lp(bridge_dl * 0.64 + fund * (warmth * 0.55) + chest * 0.36, brightness, q = 0.82)
+  node body = filter.svf_lp(bridge_dl * 0.64 + fund * (warmth * 0.42) + chest * 0.36, brightness, q = 0.82)
   node dc = filter.one_pole_hp(body, 52Hz)
-  out stereo(tanh(dc * 1.2) * bow_env * note.vel)
+  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.52)
 }
 
 // Bowed contrabass: deep low-register waveguide string with Helmholtz bass emphasis.
 patch contrabass(brightness: Freq = 1.1kHz, bow_weight: Ratio = 55%) : Instrument {
   oversample(2)
-  node period = clamp(recip(max(note.freq, 36Hz)), 0.0004s, 0.036s)
+  node period = clamp(recip(clamp(note.freq, 30Hz, 6kHz)), 0.0004s, 0.036s)
   node bow_env = env.adsr(110ms, 260ms, 88%, 340ms)
   node bridge_dl = delay.read(period * 0.15, max_s = 0.01s, interp = "allpass")
   node nut_dl = delay.read(period * 0.85, max_s = 0.04s, interp = "allpass")
   node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.98
   node vn = filter.one_pole_lp(nut_dl, brightness * 1.25) * -0.99
-  node v_bow = (0.15 + 0.28 * note.vel) * bow_env
-  node force = clamp(0.4 + bow_weight * 0.6, 0.12, 1.5)
-  node f_bow = bow_junction(vb + vn, v_bow, force, 0.08, 0.5, mu_s = 0.85, mu_d = 0.36, v0 = 0.02, noise = 0.02)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 1.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 1.0, damping = 0.0)
+  node v_bow = (0.14 + 0.24 * note.vel + note.pressure * 0.12) * bow_env
+  node force = clamp((0.46 + bow_weight * 0.48 + note.vel * 0.20) * (0.35 + 0.65 * bow_env), 0.12, 1.6)
+  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.95, mu_d = 0.33, v0 = 0.04, noise = 0.02)
+  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
+  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
   node air_mode = filter.svf_bp(bridge_dl, 92Hz, q = 1.6)
   node body = filter.svf_lp(bridge_dl * 0.72 + air_mode * 0.35, brightness, q = 0.8)
   node dc = filter.one_pole_hp(body, 32Hz)
-  out stereo(tanh(dc * 1.2) * bow_env * note.vel)
+  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.55)
 }
 
 // Wide stereo chamber string section using four mutually detuned bowed voices.

@@ -98,12 +98,43 @@ fn voice_gains(expression: &[f32]) -> [f32; 2] {
     }
 }
 
+#[inline]
+fn mix32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+#[inline]
+fn white_noise_step(slot_ref: &mut f32, state_slot: u16, voice: u16) -> f32 {
+    let mut st = slot_ref.to_bits();
+    if st == 0 {
+        let seed = (u32::from(voice).wrapping_add(1) << 16)
+            ^ u32::from(state_slot)
+                .wrapping_add(1)
+                .wrapping_mul(0x9e37_79b9);
+        st = mix32(seed);
+        if st == 0 {
+            st = 0x6d2b_79f5;
+        }
+    }
+    st ^= st << 13;
+    st ^= st >> 17;
+    st ^= st << 5;
+    *slot_ref = f32::from_bits(st);
+    (mix32(st) as i32) as f32 * (1.0 / 2_147_483_648.0)
+}
+
 fn node(
     op: &PatchOp,
     v: impl Fn(u16) -> f32,
     s: &mut [f32],
     base: usize,
     rate: f32,
+    voice: u16,
 ) -> f32 {
     use PatchOp::*;
     match op {
@@ -129,10 +160,7 @@ fn node(
             }
         }
         &NoiseWhite { state_slot } => {
-            let p = &mut s[state_slot as usize];
-            let n = p.to_bits().wrapping_mul(1664525).wrapping_add(1013904223);
-            *p = f32::from_bits(n);
-            (n as i32) as f32 / 2147483648.
+            white_noise_step(&mut s[state_slot as usize], state_slot, voice)
         }
         &FilterSvfLp {
             state_slot,
@@ -318,7 +346,7 @@ fn validate(p: &PatchProgram) -> Result<(), PatchError> {
                     && reg(delay_s)
                     && max_s.is_finite()
                     && max_s >= 0.
-                    && interp <= 1
+                    && interp <= 2
             }
             &DelayWrite {
                 delay_slot,
@@ -495,7 +523,7 @@ impl Plan {
                     | Hold { .. }
                     | ZoneReader { .. }
                     | KeysHeld { .. }
-                    | DelayRead { interp: 1, .. }
+                    | DelayRead { interp: 1 | 2, .. }
             ) {
                 slots[i] = nodes;
                 nodes += 1;
@@ -936,6 +964,7 @@ fn envelope(
 #[derive(Clone, Copy)]
 struct Context<'a> {
     note: [f32; 4],
+    voice: u16,
     pitch: f32,
     target: f32,
     age: f32,
@@ -1151,7 +1180,7 @@ impl StepContext<'_> {
                     let whole = delay as usize;
                     tap(whole) + delay.fract() * (tap(whole + 1) - tap(whole))
                 };
-                if interp == 1 {
+                if interp == 1 || interp == 2 {
                     let prev = &mut nodes[plan.slots[i]].data[0];
                     let y = if delay >= 1.5 {
                         let whole = (delay - 0.5).floor() as usize;
@@ -1295,7 +1324,7 @@ impl StepContext<'_> {
                         zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
                     })
             }
-            _ => node(op, at, s, p.state_f32_slots as usize, rate),
+            _ => node(op, at, s, p.state_f32_slots as usize, rate, c.voice),
         }
     }
 
@@ -1902,6 +1931,7 @@ impl<B: Backend> Patch<B> {
                 params,
                 c: Context {
                     note,
+                    voice: i as u16,
                     pitch: n.pitch.value + self.bend,
                     target: freq(1, target),
                     age: (n.age - n.start) as f32 / effective_rate,
@@ -1920,11 +1950,7 @@ impl<B: Backend> Patch<B> {
                 }
             }
             frame.finish(&self.regs);
-            let mut gains = if self.program.is_fx {
-                [1.; 2]
-            } else {
-                n.gains
-            };
+            let mut gains = if self.program.is_fx { [1.; 2] } else { n.gains };
             if n.choke_total != 0 {
                 let choke = n.choke as f32 / n.choke_total as f32;
                 gains = gains.map(|gain| gain * choke);
