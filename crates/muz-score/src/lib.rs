@@ -2147,4 +2147,133 @@ track t = p -> synth.studio() -> master
             "Rc-backed Value evaluation must stay fast (took {elapsed:?})"
         );
     }
+
+    #[test]
+    fn json_encode_part_lyrics_and_plugin_options_compile_cleanly() {
+        let src = r#"
+piece clap_vocal_test
+tempo 120bpm
+meter 4/4
+form verse:2
+
+part lead in verse : Vocal(voice = "singer", mode = Melody) {
+  score {
+    | d4:q e4:q f#4:q( g4:q) | a4:h r:h |
+  }
+  lyrics "o- pen sky ~ | home"
+}
+
+part drum_key in verse : Drums {
+  drums {
+    kick: x... .... .... ....
+  }
+}
+
+let extracted = part_lyrics(lead)
+check extracted == "open sky ~ home"
+
+let payload = json_encode({
+  version: 1,
+  lyrics: extracted,
+  body: { female: 0.25, child: 0.0 },
+  flag: true,
+  items: [1, 2, 3],
+  nothing: null
+})
+
+track kick = drum_key -> synth.drums() -> master
+track vox = lead -> clap("synth_alias", {
+  state_nih_json: payload,
+  offline: true,
+  bend_range: { up: 2, down: 2 },
+  keyswitch_mode: "latched",
+  legato_notes: true,
+  sidechain: kick @ -6dB,
+  params: {
+    p100: 0.42,
+    Breath: 0.65,
+    Restart: true
+  }
+}) -> master
+
+automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
+"#;
+        let ws = compile_source_str("clap_vocal_test.mz", src)
+            .expect("json_encode, part_lyrics, extended plugin options, and external automate must compile");
+        let vox_dev = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.plugin_bundle_id.as_deref() == Some("synth_alias"))
+            .expect("hosted plugin device present");
+        assert_eq!(vox_dev.spec.sidechain_in_channels, 2);
+        let extra = vox_dev.extra.as_ref().expect("extra present");
+        assert!(extra.offline_render);
+        assert!(extra.plugin_legato_notes);
+        assert_eq!(extra.plugin_bend_range, Some((2.0, 2.0)));
+        assert_eq!(extra.plugin_keyswitch_mode.as_deref(), Some("latched"));
+        assert_eq!(extra.clap_param_values, vec![(100, 0.42)]);
+        assert!(extra.plugin_named_params.contains(&("Breath".to_owned(), 0.65)));
+        assert!(extra.plugin_named_params.contains(&("Restart".to_owned(), 1.0)));
+        let json_str = extra.plugin_state_nih_json.as_deref().expect("state_nih_json set");
+        let parsed: serde_json::Value = serde_json::from_str(json_str).expect("valid JSON");
+        assert_eq!(parsed["lyrics"], "open sky ~ home");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["body"]["female"], 0.25);
+        assert_eq!(parsed["flag"], true);
+        assert!(parsed["nothing"].is_null());
+
+        let auto = ws
+            .topology
+            .automations
+            .iter()
+            .find(|a| a.target_node == vox_dev.node_id)
+            .expect("external automation recorded");
+        assert_eq!(auto.param, muz_types::UNRESOLVED_EXTERNAL_PARAM);
+        assert_eq!(auto.node_path, "vox.synth_alias.Bright");
+    }
+
+    #[test]
+    fn extract_part_lyrics_handles_hyphens_melismas_punctuation_and_non_sung() {
+        use crate::eval::{PatternNote, PatternVal, extract_part_lyrics};
+        use muz_types::CANONICAL_PPQ;
+        let mk = |at: i64, tag: &str, slur: bool, ks: Option<u8>| PatternNote {
+            at_ticks: at * CANONICAL_PPQ,
+            dur_ticks: CANONICAL_PPQ,
+            pitch: PitchSpec::Midi(60.0),
+            velocity: 0.8,
+            gate: 0.9,
+            tag: tag.to_owned(),
+            tags: Vec::new(),
+            articulation: String::new(),
+            glide_s: 0.0,
+            slur,
+            tie: false,
+            strum: None,
+            express: BTreeMap::new(),
+            cc: Vec::new(),
+            bend: None,
+            ks,
+            voicing_group: (at + 1) as u64,
+        };
+        let pat = PatternVal {
+            notes: vec![
+                mk(0, "don't,", false, None),
+                mk(1, "ev-", false, None),
+                mk(2, "er-", false, None),
+                mk(3, "y!", false, None),
+                mk(4, "slur", true, None),
+                mk(5, "", true, None),
+                mk(6, "ks", false, Some(24)),
+                mk(7, "breath", false, None),
+                mk(8, "far-", false, None),
+                mk(9, "-ther", false, None),
+                mk(10, "a-way.", false, None),
+            ],
+            span_ticks: 11 * CANONICAL_PPQ,
+            gestures: Vec::new(),
+            modifiers: Vec::new(),
+        };
+        assert_eq!(extract_part_lyrics(&pat), "don't every ~ ~ farther away");
+    }
 }

@@ -8,6 +8,7 @@ let orbitcab_alias = "orbitcab"
 let pianoteq_alias = "default"
 let chowtape_alias = "chowtape"
 let surge_alias = "surge"
+let chimera_alias = "chimera"
 
 // OrbitCab CLAP amp/cabinet insert (`com.darwinscat.orbitcab`).
 // Tone decisions (preamp capture, power stage, cabinet IR) live in the project's
@@ -63,3 +64,83 @@ fn chowtape(mix = 0.32, drive = 0.20, saturation = 0.30, offline = true) = plugi
 
 // Harder record-head drive/saturation CHOWTape preset with caller-selected wet mix.
 fn chowtape_driven(mix = 0.35, offline = true) = chowtape(mix, 0.42, 0.48, offline)
+
+// Unit-to-normalized [0..1] parameter helpers for CHIMERA CLAP (`com.github.jamesondh.chimera`).
+// Use these both in `chimera(...)` and inside `automate <track>.chimera.<Param> = curve(...)`.
+fn chimera_gain_db(db = 0.0) = clamp((db + 30.0) / 42.0, 0.0, 1.0)
+fn chimera_vibrato_cents(cents = 35.0) = clamp(cents / 120.0, 0.0, 1.0)
+fn chimera_vibrato_rate_hz(hz = 6.0) = clamp((hz - 3.5) / 4.0, 0.0, 1.0)
+fn chimera_breath_cmh2o(cmh2o = 7.2) = clamp((cmh2o - 2.0) / 20.0, 0.0, 1.0)
+fn chimera_pressed_pct(pct = 50.0) = clamp(pct / 100.0, 0.0, 1.0)
+fn chimera_bright_pct(pct = 25.0) = clamp(pct / 100.0, 0.0, 1.0)
+fn chimera_breathy_pct(pct = 15.0) = clamp(pct / 100.0, 0.0, 1.0)
+fn chimera_rough_pct(pct = 10.0) = clamp(pct / 100.0, 0.0, 1.0)
+fn chimera_fry_pct(pct = 0.0) = clamp(pct / 100.0, 0.0, 1.0)
+fn chimera_glide_ms(ms = 60.0) = pow(clamp((ms - 5.0) / 595.0, 0.0, 1.0), 0.25)
+fn chimera_ring_pct(pct = 0.0) = clamp(pct / 100.0, 0.0, 1.0)
+fn chimera_restart_lyrics(enabled = true) = if enabled { 1.0 } else { 0.0 }
+
+// CHIMERA physical-modeling CLAP vocal synthesizer (`com.github.jamesondh.chimera`).
+// Builds framed `nih-plug` JSON state (`lyrics`, `body: {female, child}`, `mode`, `startSyllable`),
+// applies physical-unit initial parameters, and enables `legato_notes` so `.mz` slurs/melismas
+// (`~`) emit overlapping legato NoteOn transitions synchronized 1:1 with `part_lyrics(part)`.
+fn chimera(
+  lyrics = "",
+  female = 0.0,
+  child = 0.0,
+  mode = "sing",
+  start_syllable = 0,
+  gain_db = 0.0,
+  vibrato_cents = 35.0,
+  vibrato_rate_hz = 6.0,
+  breath_cmh2o = 7.2,
+  pressed_pct = 50.0,
+  bright_pct = 25.0,
+  breathy_pct = 15.0,
+  rough_pct = 10.0,
+  fry_pct = 0.0,
+  glide_ms = 60.0,
+  ring_pct = 0.0,
+  restart_lyrics = true,
+  bend_range = 2.0,
+  offline = true,
+  legato_notes = true,
+  params = {}
+) {
+  let settings_json = json_encode({
+    version: 1,
+    lyrics: lyrics,
+    body: {
+      female: clamp(female, 0.0, 1.0),
+      child: clamp(child, 0.0, 1.0)
+    },
+    mode: mode,
+    startSyllable: round(max(0.0, start_syllable))
+  })
+  let state_json = json_encode({
+    version: "0.2.1",
+    params: {},
+    fields: { settings: settings_json }
+  })
+  let base_params = {
+    Gain: chimera_gain_db(gain_db),
+    Vibrato: chimera_vibrato_cents(vibrato_cents),
+    VibratoRate: chimera_vibrato_rate_hz(vibrato_rate_hz),
+    Breath: chimera_breath_cmh2o(breath_cmh2o),
+    Pressed: chimera_pressed_pct(pressed_pct),
+    Bright: chimera_bright_pct(bright_pct),
+    Breathy: chimera_breathy_pct(breathy_pct),
+    Rough: chimera_rough_pct(rough_pct),
+    Fry: chimera_fry_pct(fry_pct),
+    Glide: chimera_glide_ms(glide_ms),
+    Ring: chimera_ring_pct(ring_pct),
+    RestartLyricsOnPlay: chimera_restart_lyrics(restart_lyrics)
+  }
+  plugin(chimera_alias, {
+    state_nih_json: state_json,
+    offline: offline,
+    bend_range: bend_range,
+    legato_notes: legato_notes,
+    params: merge(base_params, params)
+  })
+}

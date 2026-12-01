@@ -28,13 +28,14 @@ pub use editor::{
 };
 pub use host::{
     Activation, ActivationConfig, BlockTransport, HostError, HostedPluginKernel, MainThreadGuard,
-    MainThreadHost, NoteRef, ParamEvent, ParamMapping, ParamSlot, PluginBlock, PluginController,
-    PluginDeviceOptions, PluginError, PluginEvent, PluginFormat, PluginHandle, PluginParamSummary,
-    PluginProcessor, RenderMode, TimedEvent, inspect_plugin_params, parse_clap_param_key,
+    MainThreadHost, NoteExpressionKind, NoteRef, ParamEvent, ParamMapping, ParamSlot, PluginBlock,
+    PluginController, PluginDeviceOptions, PluginError, PluginEvent, PluginFormat, PluginHandle,
+    PluginParamSummary, PluginProcessor, RenderMode, TimedEvent, inspect_plugin_params,
+    parse_clap_param_key, plugin_input_fingerprint, resolve_external_automations,
     resolve_param_key, scan_plugin_paths,
 };
 pub use midi::{BendRange, KeyswitchMode};
-pub use state::read_state_file;
+pub use state::{encode_nih_plug_state, read_state_file};
 pub use stem_cache::{StemCache, StemCacheError, StemKey, StemRender, StereoStem};
 pub use vocal_playback::{VocalAudioBuffer, VocalPlaybackKernel};
 pub use vocal_runner::{

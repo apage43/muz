@@ -571,6 +571,105 @@ impl GestureSchedule {
             .max()
     }
 
+    /// Deterministic 64-bit digest of all scheduled gestures targeting `node`
+    /// (notes, glides, expressions, CCs, pitch bends, keyswitches, and automations).
+    pub fn node_event_digest(&self, node: NodeId) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, b"mz-gestures-v1");
+        mix(&mut h, &self.rate.to_le_bytes());
+        if let Some(list) = self.events.get(&node) {
+            mix(&mut h, &(list.len() as u64).to_le_bytes());
+            for &(frame, kind) in list {
+                mix(&mut h, &frame.to_le_bytes());
+                match kind {
+                    GestureKind::NoteOn {
+                        voice_slot,
+                        voicing_id,
+                        tone_id,
+                        pitch_midi,
+                        velocity,
+                    } => {
+                        mix(&mut h, &[1]);
+                        mix(&mut h, &voice_slot.to_le_bytes());
+                        mix(&mut h, &voicing_id.0.to_le_bytes());
+                        mix(&mut h, &tone_id.0.to_le_bytes());
+                        mix(&mut h, &pitch_midi.to_bits().to_le_bytes());
+                        mix(&mut h, &velocity.to_bits().to_le_bytes());
+                    }
+                    GestureKind::NoteGlide {
+                        voice_slot,
+                        voicing_id,
+                        tone_id,
+                        target_pitch_midi,
+                        glide_frames,
+                        velocity,
+                    } => {
+                        mix(&mut h, &[2]);
+                        mix(&mut h, &voice_slot.to_le_bytes());
+                        mix(&mut h, &voicing_id.0.to_le_bytes());
+                        mix(&mut h, &tone_id.0.to_le_bytes());
+                        mix(&mut h, &target_pitch_midi.to_bits().to_le_bytes());
+                        mix(&mut h, &glide_frames.to_le_bytes());
+                        mix(&mut h, &velocity.to_bits().to_le_bytes());
+                    }
+                    GestureKind::NoteOff {
+                        voice_slot,
+                        tone_id,
+                        release_velocity,
+                    } => {
+                        mix(&mut h, &[3]);
+                        mix(&mut h, &voice_slot.to_le_bytes());
+                        mix(&mut h, &tone_id.0.to_le_bytes());
+                        mix(&mut h, &release_velocity.to_bits().to_le_bytes());
+                    }
+                    GestureKind::VoiceExpression {
+                        voice_slot,
+                        param,
+                        value,
+                    } => {
+                        mix(&mut h, &[4]);
+                        mix(&mut h, &voice_slot.to_le_bytes());
+                        mix(&mut h, &param.0.to_le_bytes());
+                        mix(&mut h, &value.to_bits().to_le_bytes());
+                    }
+                    GestureKind::ParamSet { param, value } => {
+                        mix(&mut h, &[5]);
+                        mix(&mut h, &param.0.to_le_bytes());
+                        mix(&mut h, &value.to_bits().to_le_bytes());
+                    }
+                    GestureKind::ParamLinearRamp {
+                        param,
+                        target,
+                        duration_frames,
+                    } => {
+                        mix(&mut h, &[6]);
+                        mix(&mut h, &param.0.to_le_bytes());
+                        mix(&mut h, &target.to_bits().to_le_bytes());
+                        mix(&mut h, &duration_frames.to_le_bytes());
+                    }
+                    GestureKind::ControlChange { cc, value } => {
+                        mix(&mut h, &[7, cc]);
+                        mix(&mut h, &value.to_bits().to_le_bytes());
+                    }
+                    GestureKind::PitchBend { semitones } => {
+                        mix(&mut h, &[8]);
+                        mix(&mut h, &semitones.to_bits().to_le_bytes());
+                    }
+                    GestureKind::Keyswitch { key } => {
+                        mix(&mut h, &[9, key]);
+                    }
+                }
+            }
+        }
+        h
+    }
+
     /// Maximum simultaneous scratch demand including automation chase on a seek.
     pub fn block_capacity(&self, node: NodeId, frames: u32) -> usize {
         let mut peak = 0;

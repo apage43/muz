@@ -694,7 +694,8 @@ impl<'a> ExprChecker<'a> {
                     "detune" => DimType::Scalar,
                     "curve" => DimType::Curve,
                     "note" | "rest" | "chord" | "seq" | "stack" => DimType::Pattern,
-                    "fx" | "rack" | "kit" | "plugin" => DimType::Device,
+                    "fx" | "rack" | "kit" | "plugin" | "clap" | "vst3" => DimType::Device,
+                    "json_encode" | "part_lyrics" => DimType::String,
                     other if crate::types::resolve_builtin_type_id(other).is_some()
                         || matches!(other, "strum" | "gate" | "vibrato" | "swing" | "humanize") =>
                     {

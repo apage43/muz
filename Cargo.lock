@@ -2432,6 +2432,7 @@ dependencies = [
  "muz-syntax",
  "muz-types",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 

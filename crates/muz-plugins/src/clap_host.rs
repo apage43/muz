@@ -3,9 +3,9 @@
 
 use crate::editor::ResizeRequest;
 use crate::host::{
-    Activation, ActivationConfig, Attachment, HostError, MAX_PORTS, ParamMapping, ParamSlot,
-    PluginBlock, PluginController, PluginEvent, PluginProcessor, PortBuffers, RenderMode,
-    bundle_binary, check_port_layout, lookup_native, native_index,
+    Activation, ActivationConfig, Attachment, HostError, MAX_PORTS, NoteExpressionKind,
+    ParamMapping, ParamSlot, PluginBlock, PluginController, PluginEvent, PluginProcessor,
+    PortBuffers, RenderMode, bundle_binary, check_port_layout, lookup_native, native_index,
 };
 use crate::midi::{control_change_bytes, pitch_bend_bytes};
 use crate::state::{MAX_STATE_BYTES, decode_clap};
@@ -1360,6 +1360,20 @@ impl ClapProcessor {
                     self.push_tuning(time, note.note_id, note.key, semitones_from_key);
                 }
             }
+            PluginEvent::NoteExpression { note, kind, value } => {
+                if self.notes.dialect == NoteDialect::Clap {
+                    let expr_id = match kind {
+                        NoteExpressionKind::Volume => CLAP_NOTE_EXPRESSION_VOLUME,
+                        NoteExpressionKind::Pan => CLAP_NOTE_EXPRESSION_PAN,
+                        NoteExpressionKind::Tuning => CLAP_NOTE_EXPRESSION_TUNING,
+                        NoteExpressionKind::Vibrato => CLAP_NOTE_EXPRESSION_VIBRATO,
+                        NoteExpressionKind::Expression => CLAP_NOTE_EXPRESSION_EXPRESSION,
+                        NoteExpressionKind::Brightness => CLAP_NOTE_EXPRESSION_BRIGHTNESS,
+                        NoteExpressionKind::Pressure => CLAP_NOTE_EXPRESSION_PRESSURE,
+                    };
+                    self.push_expression(time, expr_id, (note.note_id, 0, note.key), value);
+                }
+            }
             PluginEvent::ControlChange { controller, value } => {
                 if self.notes.midi {
                     self.push_midi(time, control_change_bytes(controller, value));
@@ -1445,12 +1459,17 @@ impl PluginProcessor for ClapProcessor {
         }
 
         let seconds = transport.start_frame as f64 / f64::from(transport.sample_rate.max(1));
+        let has_tsig = transport.tsig_num > 0 && transport.tsig_denom > 0;
+        let mut transport_flags = CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+            | CLAP_TRANSPORT_IS_PLAYING;
+        if has_tsig {
+            transport_flags |= CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+        }
         let clap_transport = clap_event_transport {
             header: header::<clap_event_transport>(0, CLAP_EVENT_TRANSPORT),
-            flags: CLAP_TRANSPORT_HAS_TEMPO
-                | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
-                | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
-                | CLAP_TRANSPORT_IS_PLAYING,
+            flags: transport_flags,
             song_pos_beats: (transport.start_beat * CLAP_BEATTIME_FACTOR as f64).round() as i64,
             song_pos_seconds: (seconds * CLAP_SECTIME_FACTOR as f64).round() as i64,
             tempo: transport.tempo_bpm,
@@ -1459,10 +1478,10 @@ impl PluginProcessor for ClapProcessor {
             loop_end_beats: 0,
             loop_start_seconds: 0,
             loop_end_seconds: 0,
-            bar_start: 0,
-            bar_number: 0,
-            tsig_num: 0,
-            tsig_denom: 0,
+            bar_start: (transport.bar_start_beats * CLAP_BEATTIME_FACTOR as f64).round() as i64,
+            bar_number: transport.bar_number,
+            tsig_num: transport.tsig_num,
+            tsig_denom: transport.tsig_denom,
         };
 
         if !self.failed {

@@ -69,6 +69,7 @@ struct MockController {
     report: mpsc::SyncSender<Vec<Seen>>,
     attached: Arc<AtomicBool>,
     bend_by_expression: bool,
+    state: Vec<u8>,
 }
 
 impl PluginController for MockController {
@@ -98,10 +99,11 @@ impl PluginController for MockController {
         Ok(())
     }
     fn save_state(&mut self) -> Result<Vec<u8>, HostError> {
-        Err(HostError::StateUnsupported)
+        Ok(self.state.clone())
     }
-    fn load_state(&mut self, _: &[u8]) -> Result<(), HostError> {
-        Err(HostError::StateUnsupported)
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+        self.state = bytes.to_vec();
+        Ok(())
     }
     fn open_editor(&mut self, _: ParentWindowHandle) -> Result<PluginEditorSession, HostError> {
         Err(EditorError::NoGui.into())
@@ -153,6 +155,7 @@ fn mock() -> (Box<MockController>, mpsc::Receiver<Vec<Seen>>) {
         report,
         attached: Arc::new(AtomicBool::new(false)),
         bend_by_expression: false,
+        state: Vec::new(),
     });
     (controller, received)
 }
@@ -537,6 +540,9 @@ fn midi_log(seen: &[Seen], block_starts: &[u32]) -> Vec<(u32, String)> {
                     "tune {} {semitones_from_key} {semitones_from_onset}",
                     note.key
                 ),
+                PluginEvent::NoteExpression { note, kind, value } => {
+                    format!("expr {} {kind:?} {value}", note.key)
+                }
                 PluginEvent::Param { .. } => "param".into(),
             };
             (block_starts[block] + s.at, text)
@@ -815,4 +821,183 @@ fn device_instances_overlay_alias_defaults() {
         inspect_plugin_params("/nonexistent/Missing.vst3"),
         Err(PluginError::Host(HostError::MissingEntryPoint { .. }))
     ));
+}
+
+#[test]
+fn voice_expression_legato_notes_nih_state_automations_and_meter_map() {
+    let json = r#"{"version":"0.2.1","params":{}}"#;
+    let framed = crate::state::encode_nih_plug_state(json);
+    assert_eq!(&framed[..8], &(json.len() as u64).to_le_bytes());
+    assert_eq!(&framed[8..], json.as_bytes());
+
+    let (mut controller, received) = mock();
+    controller.spec.params[1].label = "Mode".into();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut opts = PluginDeviceOptions::default();
+    opts.state_nih_json = Some(json.to_owned());
+    opts.legato_notes = true;
+    host.configure(handle, &opts).unwrap();
+    assert_eq!(host.save_state(handle).unwrap(), framed);
+
+    // External automation resolution maps named & numeric keys to real ParamIdx
+    let mut autos = vec![
+        muz_types::AutomationSegment {
+            target_node: NodeId(7),
+            node_path: "vox.synth.Mode".into(),
+            param: muz_types::UNRESOLVED_EXTERNAL_PARAM,
+            span: muz_types::TickSpan::default(),
+            from_value: 0.0,
+            to_value: 1.0,
+            smooth: true,
+            waypoints: Vec::new(),
+        },
+        muz_types::AutomationSegment {
+            target_node: NodeId(7),
+            node_path: "vox.synth.p900".into(),
+            param: muz_types::UNRESOLVED_EXTERNAL_PARAM,
+            span: muz_types::TickSpan::default(),
+            from_value: 0.0,
+            to_value: 50.0,
+            smooth: false,
+            waypoints: Vec::new(),
+        },
+        muz_types::AutomationSegment {
+            target_node: NodeId(7),
+            node_path: "vox.synth.NoSuchParam".into(),
+            param: muz_types::UNRESOLVED_EXTERNAL_PARAM,
+            span: muz_types::TickSpan::default(),
+            from_value: 0.0,
+            to_value: 1.0,
+            smooth: false,
+            waypoints: Vec::new(),
+        },
+    ];
+    let mut handles = BTreeMap::new();
+    handles.insert(NodeId(7), handle);
+    let warnings = resolve_external_automations(&mut host, &handles, &mut autos);
+    assert_eq!(autos[0].param, ParamIdx(1));
+    assert_eq!(autos[1].param, ParamIdx(0));
+    assert_eq!(autos[2].param, muz_types::UNRESOLVED_EXTERNAL_PARAM);
+    assert_eq!(warnings.len(), 1);
+
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(7), 0)
+        .unwrap();
+    let mut spine = muz_types::FormSpine::default();
+    let beat = muz_types::CANONICAL_PPQ;
+    spine.sections.push(muz_types::SectionSpine {
+        id: "a".into(),
+        span: muz_types::TickSpan {
+            start: muz_types::ScoreTick(0),
+            end: muz_types::ScoreTick(4 * beat),
+        },
+        meter: muz_types::Meter { beats: 4, unit: 4 },
+        tempo: muz_types::TempoCurve::ConstantBpm(120.0),
+        harmony: Vec::new(),
+        meter_changes: Vec::new(),
+    });
+    spine.sections.push(muz_types::SectionSpine {
+        id: "b".into(),
+        span: muz_types::TickSpan {
+            start: muz_types::ScoreTick(4 * beat),
+            end: muz_types::ScoreTick(11 * beat / 2),
+        },
+        meter: muz_types::Meter { beats: 7, unit: 8 },
+        tempo: muz_types::TempoCurve::ConstantBpm(120.0),
+        harmony: Vec::new(),
+        meter_changes: Vec::new(),
+    });
+    kernel.set_meter_map(&spine);
+    assert_eq!(MeterSpan::resolve(&kernel.meters, 2.0), (4, 4, 0, 0.0));
+    assert_eq!(MeterSpan::resolve(&kernel.meters, 4.5), (7, 8, 1, 4.0));
+
+    let events = [
+        gesture(
+            0,
+            GestureKind::NoteOn {
+                voice_slot: 0,
+                voicing_id: DefId(1),
+                tone_id: DefId(1),
+                pitch_midi: 60.0,
+                velocity: 0.8,
+            },
+        ),
+        gesture(
+            4,
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param: ParamIdx(6), // brightness
+                value: 0.75,
+            },
+        ),
+        gesture(
+            8,
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param: ParamIdx(7), // pressure
+                value: 0.6,
+            },
+        ),
+        gesture(
+            12,
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param: ParamIdx(5), // vibrato
+                value: 0.4,
+            },
+        ),
+        // With legato_notes: true, NoteGlide emits overlapping NoteOn(62) BEFORE NoteOff(60)
+        gesture(
+            20,
+            GestureKind::NoteGlide {
+                voice_slot: 0,
+                voicing_id: DefId(2),
+                tone_id: DefId(2),
+                target_pitch_midi: 62.0,
+                glide_frames: 32,
+                velocity: 0.75,
+            },
+        ),
+        gesture(
+            40,
+            GestureKind::NoteOff {
+                voice_slot: 0,
+                tone_id: DefId(2),
+                release_velocity: 0.0,
+            },
+        ),
+    ];
+    let mut left = vec![0.0; 64];
+    run(&mut kernel, &events, &mut left);
+    drop(kernel);
+
+    let seen = received.recv().unwrap();
+    let exprs: Vec<_> = seen
+        .iter()
+        .filter_map(|s| match s.event {
+            PluginEvent::NoteExpression { kind, value, .. } => Some((s.at, kind, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exprs,
+        vec![
+            (4, NoteExpressionKind::Brightness, 0.75),
+            (8, NoteExpressionKind::Pressure, 0.6_f32 as f64),
+            (12, NoteExpressionKind::Vibrato, 0.4_f32 as f64),
+        ]
+    );
+    let note_seq: Vec<_> = seen
+        .iter()
+        .filter_map(|s| match s.event {
+            PluginEvent::NoteOn { note, .. } => Some((s.at, "on", note.key)),
+            PluginEvent::NoteOff { note, .. } => Some((s.at, "off", note.key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        note_seq,
+        vec![(0, "on", 60), (20, "on", 62), (20, "off", 60), (40, "off", 62)]
+    );
 }

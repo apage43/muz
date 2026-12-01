@@ -346,3 +346,61 @@ fn independent_opaque_processors_can_overlap() {
         None,
     );
 }
+
+#[test]
+fn frozen_downstream_stem_prunes_upstream_slot_needed() {
+    let mut t = session();
+    // Chain: NodeId(0) (instrument, non-tap) -> NodeId(1) (insert/tap) -> NodeId(2) (master)
+    t.edges = vec![
+        AudioEdge {
+            from: NodeId(0),
+            to: NodeId(1),
+            gain_db: 0.0,
+            is_sidechain: false,
+        },
+        AudioEdge {
+            from: NodeId(1),
+            to: NodeId(2),
+            gain_db: 0.0,
+            is_sidechain: false,
+        },
+    ];
+    t.tracks = vec![TrackBinding {
+        track_id: "lead".into(),
+        part_id: None,
+        instrument_node: Some(NodeId(0)),
+        insert_nodes: vec![NodeId(1)],
+        output_bus: "master".into(),
+        send_gain_db: 0.0,
+        pan: 0.0,
+        mute: false,
+        solo: false,
+        extra_sends: Vec::new(),
+    }];
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for id in [NodeId(0), NodeId(1), NodeId(2)] {
+        kernels.insert(
+            id,
+            Box::new(Probe {
+                id,
+                latency: 0,
+                counter: 0,
+            }),
+        );
+    }
+    let mut exec = GraphExecutor::new(&t, kernels).unwrap();
+    assert!(exec.is_slot_needed(NodeId(0)));
+    assert!(exec.is_slot_needed(NodeId(1)));
+    assert!(exec.is_slot_needed(NodeId(2)));
+
+    exec.set_frozen_stem(NodeId(1), std::sync::Arc::new((vec![0.5; 256], vec![0.5; 256])));
+    assert!(
+        !exec.is_slot_needed(NodeId(0)),
+        "upstream node behind a frozen stem must not be marked needed"
+    );
+    assert!(exec.is_slot_needed(NodeId(1)));
+    assert!(exec.is_slot_needed(NodeId(2)));
+
+    exec.clear_frozen_stem(NodeId(1));
+    assert!(exec.is_slot_needed(NodeId(0)));
+}

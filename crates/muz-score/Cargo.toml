@@ -11,6 +11,7 @@ muz-sema = { workspace = true }
 muz-syntax = { workspace = true }
 muz-types = { workspace = true }
 serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

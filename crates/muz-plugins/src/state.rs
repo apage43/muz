@@ -52,6 +52,16 @@ pub fn read_state_file(path: &Path) -> Result<Vec<u8>, PluginError> {
     Ok(bytes)
 }
 
+/// Frames a UTF-8 JSON document for `nih-plug` CLAP state loading:
+/// `[8-byte little-endian u64 byte length][UTF-8 JSON]`.
+pub fn encode_nih_plug_state(json: &str) -> Vec<u8> {
+    let bytes = json.as_bytes();
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
 /// Component state plus the optional separate controller state.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StateChunks<'a> {

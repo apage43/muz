@@ -9,10 +9,10 @@ The single `mz` binary drives static and acoustic verification (`mz check`), for
 | Command | Summary | Key Flags |
 | --- | --- | --- |
 | `mz check <path>` | Parse CST, check units/effects/lexical `node` rules, bind `FormSpine`, and run static `check` rules (`prosody`, `range`, `monophonic`, `overrun`, boolean `check <expr>`). | `--audio` (run acoustic rendered checks), `--section <sec#k>` |
-| `mz eval <path>` | Inspect resolved `FormSpine` sections, harmony timelines, `PartScore` counts, and `SessionTopology`. | — |
+| `mz eval <path>` | Inspect resolved `FormSpine` sections, harmony timelines, `PartScore` counts, `SessionTopology`, and (with `--json`) `part_performance`, second-resolved `timeline`, and lowered `performed` events/gestures. | `--json` |
 | `mz fmt [paths...]` | Canonical lossless CST formatter preserving all comments. | `--check` exits non-zero if formatting differs. |
 | `mz render <path>` | Offline audio render using `RenderHorizon` planning. | `-o/--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` |
-| `mz stems <path>` | Export per-track stems and warm bounded WavPack stem caches. | — |
+| `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus output stems) and warm bounded WavPack stem caches. | `-o/--out-dir <dir>`, `--buses` |
 | `mz dawproject <path> -o <file>` | Export a single-source `DAWProject` session bundle. | `--strict` fails on any `Approximated` or `Dropped` fidelity issue. |
 | `mz vocals <path>` | Synthesize or warm cached vocal parts via configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | — |
 | `mz desk [path]` | Launch the `mz desk` GPU companion UI. | `--silent`, `--scene <name>`, `--check-render <out.png>`, `--check-engine` |
@@ -31,7 +31,7 @@ Section renders (`mz render --section chorus#2`) avoid re-rendering from bar 1 w
 | --- | --- | --- |
 | `ExactFiniteHistory { frames }` | Replays exact window from `max(0, start - frames)` | FIR convolution (`plate_body_ir`, `modal_ir`, `minphase_ir`), pure delays, unlooped samples |
 | `ExactCheckpoint { prefix_digest, max_interval_frames }` | Restores flat `SnapshotBlob` arena state bit-accurately | Native synths, `patch` / `patch_jit`, all 40 native FX/racks/kits, native SFZ & `sampler.zones` |
-| `OpaqueCachedStem { input_digest }` | Reuses bounded LRU WavPack stems in `$XDG_CACHE_HOME/mz/stems/` | External CLAP/VST3 plugins (`--fresh` bypasses cache; offline mode sets `CLAP_RENDER_OFFLINE`) |
+| `OpaqueCachedStem { input_digest }` | Reuses bounded LRU stems in `$XDG_CACHE_HOME/mz/stems/` (hashing scheduled gestures, `.state` / `state_nih_json` bytes, and resolved plugin metadata/params). On cold `--section` renders, pre-rolls from frame 0 to preserve stateful/sequential-syllable alignment and warms the cache. | External CLAP/VST3 plugins (`--fresh` bypasses cache; offline mode sets `CLAP_RENDER_OFFLINE`) |
 | `ApproximateAudition { pre_roll_frames, noise_floor_db }` | Fast pre-roll approximation | Explicit `--preview` only — **forbidden** for final masters and `mz check --audio` |
 
 ---

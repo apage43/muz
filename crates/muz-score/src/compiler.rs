@@ -580,6 +580,7 @@ fn compile_loaded_sources_with_imports(
         &mut eval,
     ));
     let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut deferred_lets: Vec<(String, LetDecl)> = Vec::new();
 
     for (path, analysis) in &analyses {
         let mod_key = path.to_string_lossy().to_string();
@@ -665,23 +666,25 @@ fn compile_loaded_sources_with_imports(
         }
 
         let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
+        let mut defer_remaining_lets = false;
         for item in &analysis.ast.items {
             match item {
-                Item::Let(ld) => match eval.eval_expr(&ld.value, &BTreeMap::new()) {
-                    Ok(v) => {
-                        eval.module_env_mut(&mod_key)
-                            .insert(ld.name.name.clone(), v);
+                Item::Let(ld) => {
+                    if defer_remaining_lets {
+                        deferred_lets.push((mod_key.clone(), ld.clone()));
+                    } else {
+                        match eval.eval_expr(&ld.value, &BTreeMap::new()) {
+                            Ok(v) => {
+                                eval.module_env_mut(&mod_key)
+                                    .insert(ld.name.name.clone(), v);
+                            }
+                            Err(_) => {
+                                defer_remaining_lets = true;
+                                deferred_lets.push((mod_key.clone(), ld.clone()));
+                            }
+                        }
                     }
-                    Err(msg) => {
-                        diagnostics.push(Diagnostic {
-                            code: "E0302".to_owned(),
-                            severity: DiagnosticSeverity::Error,
-                            file: mod_key.clone(),
-                            span: ld.span,
-                            message: msg,
-                        });
-                    }
-                },
+                }
                 Item::Patch(pd) => {
                     let (mod_consts, mod_extern) = extract_patch_extern_data(
                         eval.modules.get(&mod_key),
@@ -1002,7 +1005,7 @@ fn compile_loaded_sources_with_imports(
             let local_meter = spine
                 .meter_at(&ov.part.name, win_start)
                 .unwrap_or(sec.meter);
-            let (evs, syls, perf_chunk, _, ov_opts) = lower_part_body(
+            let (evs, syls, perf_chunk, ov_pat_chunk, ov_opts) = lower_part_body(
                 &ov.part.name,
                 &ov.body,
                 win_start,
@@ -1048,6 +1051,19 @@ fn compile_loaded_sources_with_imports(
                     .retain(|s| s.span.start < win_start || s.span.start >= win_end);
                 entry.syllables.extend(syls);
             }
+            let pv_entry = part_patterns.entry(ov.part.name.clone()).or_default();
+            pv_entry
+                .notes
+                .retain(|n| n.at_ticks < win_start.0 || n.at_ticks >= win_end.0);
+            pv_entry.notes.extend(ov_pat_chunk.notes);
+            pv_entry.notes.sort_by_key(|n| n.at_ticks);
+            pv_entry.gestures.extend(ov_pat_chunk.gestures);
+            pv_entry.recompute_span();
+            let pat_rc = Rc::new(pv_entry.clone());
+            eval.module_env_mut(mod_key)
+                .insert(ov.part.name.clone(), Value::Pattern(pat_rc.clone()));
+            eval.module_env_mut(&primary_mod_key)
+                .insert(ov.part.name.clone(), Value::Pattern(pat_rc));
         }
     }
 
@@ -1056,6 +1072,24 @@ fn compile_loaded_sources_with_imports(
             ScoreEvent::Voicing { at, .. } => *at,
         });
         part.syllables.sort_by_key(|s| s.span.start);
+    }
+
+    // Re-evaluate `let` bindings that depended on `part` values (e.g. `part_lyrics(lead)`).
+    for (mk, ld) in &deferred_lets {
+        match eval.eval_in_module(mk, &ld.value, &BTreeMap::new()) {
+            Ok(v) => {
+                eval.module_env_mut(mk).insert(ld.name.name.clone(), v);
+            }
+            Err(msg) => {
+                diagnostics.push(Diagnostic {
+                    code: "E0302".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mk.clone(),
+                    span: ld.span,
+                    message: msg,
+                });
+            }
+        }
     }
 
     // Phase 6: Evaluate programmatic `check <bool_expr>` assertions & lower declarative `check <target>:` rules
@@ -1631,12 +1665,17 @@ fn lower_pattern_to_events(
                 tie_from,
             });
             if !n.articulation.is_empty()
+                || !n.tag.is_empty()
                 || !n.tags.is_empty()
                 || !n.express.is_empty()
                 || !n.cc.is_empty()
                 || n.bend.is_some()
                 || n.ks.is_some()
             {
+                let mut tags = n.tags.clone();
+                if !n.tag.is_empty() && !tags.iter().any(|t| t == &n.tag) {
+                    tags.insert(0, n.tag.clone());
+                }
                 metas.insert(
                     tid,
                     TonePerformanceMeta {
@@ -1645,7 +1684,7 @@ fn lower_pattern_to_events(
                         } else {
                             Some(n.articulation.clone())
                         },
-                        tags: n.tags.clone(),
+                        tags,
                         express: n.express.clone(),
                         cc: n.cc.clone(),
                         bend_semitones: n.bend,
@@ -2027,6 +2066,39 @@ fn lower_part_body(
     } else {
         Vec::new()
     };
+
+    // Stamp aligned `lyrics "..."` syllables onto `pat_notes` so `part_lyrics(part)` works
+    // identically for declarative `lyrics "..."` blocks and `vocals.sing(...)` patterns.
+    if !syllables.is_empty() {
+        for syl in &syllables {
+            let mut covered: Vec<usize> = pat_notes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.at_ticks >= syl.span.start.0 && n.at_ticks < syl.span.end.0)
+                .map(|(i, _)| i)
+                .collect();
+            covered.sort_by_key(|&i| (pat_notes[i].at_ticks, i));
+            let mut last_onset: Option<(i64, u64)> = None;
+            let mut onset_rank = 0usize;
+            for i in covered {
+                let key = (pat_notes[i].at_ticks, pat_notes[i].voicing_group);
+                if pat_notes[i].voicing_group != 0 && last_onset == Some(key) {
+                    continue;
+                }
+                if pat_notes[i].voicing_group != 0 {
+                    last_onset = Some(key);
+                }
+                if pat_notes[i].tag.is_empty() {
+                    if onset_rank == 0 {
+                        pat_notes[i].tag = syl.text.clone();
+                    } else {
+                        pat_notes[i].tag = "~".to_owned();
+                    }
+                }
+                onset_rank += 1;
+            }
+        }
+    }
 
     let mut pat_val = PatternVal {
         notes: pat_notes,
@@ -3490,7 +3562,7 @@ fn build_session_topology(
             idx
         } else if dev.spec.category == DeviceCategory::ExternalPlugin && dev.spec.params.is_empty()
         {
-            ParamIdx(0)
+            muz_types::UNRESOLVED_EXTERNAL_PARAM
         } else {
             let valid_params: Vec<&str> = dev.spec.params.iter().map(|p| p.id.as_str()).collect();
             let hint = if valid_params.is_empty() {

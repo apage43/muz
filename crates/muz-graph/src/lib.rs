@@ -229,6 +229,31 @@ impl CompiledGraph {
         }
         self
     }
+    /// Returns the propagated content digest for `id`, including upstream topology,
+    /// device configuration, automations, and caller-supplied source digests.
+    pub fn node_input_digest(&self, id: NodeId) -> Option<u64> {
+        self.input_digests.get(&id).copied()
+    }
+
+    /// Returns `(node_id, input_digest)` for all `OpaqueCachedStem` nodes in topological order.
+    pub fn opaque_stem_nodes(&self) -> Vec<(NodeId, u64)> {
+        self.waves
+            .iter()
+            .flatten()
+            .filter_map(|&id| match self.nodes.get(&id)?.horizon {
+                RenderHorizon::OpaqueCachedStem { input_digest } => {
+                    let digest = if input_digest != 0 {
+                        input_digest
+                    } else {
+                        self.input_digests.get(&id).copied().unwrap_or(0)
+                    };
+                    Some((id, digest))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn plan_section_render(
         &self,
         spine: &FormSpine,

@@ -21,26 +21,27 @@ Use this skill when generating offline audio-reactive visualizations or animated
 
 ## Workflow
 
-### 1. Extract `FormSpine` Metadata and Per-Track Stems
+### 1. Extract `FormSpine` Metadata and Per-Track / Bus Stems
 
-Inspect resolved piece structure and render isolated stems plus the final stereo mix:
+Inspect resolved piece structure, lowered performance events/lyrics/gestures, and render isolated stems (including wet amp/sub-bus/FX bus taps via `--buses`) plus the final stereo mix:
 
 ```bash
 mz check <piece_dir>
-mz eval  <piece_dir>
-mz stems <piece_dir>
+mz eval --json <piece_dir> > /tmp/vis_eval.json
+mz stems --buses <piece_dir> -o /tmp/vis_stems
 mz render <piece_dir> -o /tmp/vis_master.wav
 ```
 
 Map the following musical signals into visualizer control envelopes:
-- **Section & Form Transitions (`FormSpine.sections`):** Smooth crossfades or scene state transitions at exact section onset times (`Seconds`).
-- **Beat & Meter Grid (`Meter`, `TempoCurve`):** Exact downbeat pulses and polymetric accents computed from `ScoreTick` (`960,000` PPQ) without beat-tracker drift.
-- **Harmonic Tension (`ChordSpec`):** Color hue or interval geometry mapped from chord root pitch class and quality (triads vs extended `maj7`/`m9`/suspended voicings).
-- **Per-Stem Envelopes:**
-  - `drums` stem (sub-150 Hz band + transient flux) → radial impulse / impact scale.
+- **Section & Form Transitions (`timeline.sections`):** Smooth crossfades or scene state transitions at exact resolved `start_s`/`end_s` times (`Seconds`).
+- **Beat, Meter & Automation Grid (`Meter`, `TempoCurve`, `timeline.automations`):** Exact downbeat pulses, polymetric accents (`ScoreTick` at `960,000` PPQ), and macro automation waypoints (`time_s`) without beat-tracker drift.
+- **Harmonic Tension (`timeline.sections[*].harmony`):** Color hue or interval geometry mapped from chord root pitch class, quality (`intervals_semitones`), and `at_s`.
+- **Performed Notes, Lyrics & Gestures (`performed.<part>` & `part_performance`):** Sample-accurate `onset_s`/`release_s`, MIDI pitch, velocity, resolved syllable `lyric`/`tags`/`slur`, and `gestures` (`pitch_bend`, `control_change`, `keyswitch` with `time_s`) for lyric choreography, vocal tract animation, and expressive accents.
+- **Per-Track & Bus Stem Envelopes (`<track>.wav` and `bus_<id>.wav`):**
+  - Drum track / `bus_drum_bus` / `bus_kick_bus` stems (sub-150 Hz band + transient flux) → radial impulse / impact scale.
   - `bass` stem (RMS envelope, 40–160 Hz) → low-frequency field depth / slow warp.
-  - `harmony` / `guitar` / `keys` stems (spectral centroid & stereo width) → texture spread and shimmer.
-  - `lead` / `vocal` stems (pitch contour & mid-band energy, 300 Hz–4 kHz) → focal trajectory / ribbon luminance.
+  - Wet amp/harmony/guitar/keys stems (e.g. `bus_amp_*`, `bus_hall`, `bus_echo`, spectral centroid & stereo width) → texture spread and shimmer.
+  - Lead / vocal stems (pitch contour & mid-band energy, 300 Hz–4 kHz) → focal trajectory / ribbon luminance.
 
 ### 2. Enforce Smooth Visual Ergonomics
 

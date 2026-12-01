@@ -289,12 +289,6 @@ impl PatternNote {
                 out.gate = (f as f32).clamp(0.01, 2.0);
             }
         }
-        if let Some(Value::Str(s)) = rec.get("tag") {
-            out.tag = s.clone();
-            if !s.is_empty() && !out.tags.contains(s) {
-                out.tags.push(s.clone());
-            }
-        }
         if let Some(Value::List(xs)) = rec.get("tags") {
             out.tags = xs
                 .iter()
@@ -303,6 +297,12 @@ impl PatternNote {
                     _ => None,
                 })
                 .collect();
+        }
+        if let Some(Value::Str(s)) = rec.get("tag") {
+            out.tag = s.clone();
+            if !s.is_empty() && !out.tags.contains(s) {
+                out.tags.insert(0, s.clone());
+            }
         }
         if let Some(Value::Str(s)) = rec.get("articulation") {
             out.articulation = s.clone();
@@ -3082,6 +3082,39 @@ impl Evaluator {
                 );
                 return Ok(Value::record(rec));
             }
+            "json_encode" => {
+                let target = pos
+                    .first()
+                    .or_else(|| named.get("value"))
+                    .ok_or_else(|| "`json_encode(value)` requires one argument".to_owned())?;
+                let json = value_to_json(target)?;
+                let encoded = serde_json::to_string(&json)
+                    .map_err(|e| format!("`json_encode` failed: {e}"))?;
+                return Ok(Value::Str(encoded));
+            }
+            "part_lyrics" => {
+                let target = pos
+                    .first()
+                    .or_else(|| named.get("part"))
+                    .or_else(|| named.get("pattern"))
+                    .ok_or_else(|| {
+                        "`part_lyrics(part)` requires a part or pattern argument".to_owned()
+                    })?;
+                match target {
+                    Value::Pattern(p) => return Ok(Value::Str(extract_part_lyrics(p))),
+                    Value::Str(name) => {
+                        if let Some(Value::Pattern(p)) = self.lookup_var(name, &BTreeMap::new()) {
+                            return Ok(Value::Str(extract_part_lyrics(&p)));
+                        }
+                        return Err(format!("`part_lyrics`: unknown part `{name}`"));
+                    }
+                    _ => {
+                        return Err(
+                            "`part_lyrics(part)` expects a part or pattern value".to_owned(),
+                        );
+                    }
+                }
+            }
             "span" => {
                 let ticks = match pos.first() {
                     Some(Value::Pattern(p)) => p.span_ticks,
@@ -4180,37 +4213,86 @@ impl Evaluator {
         };
 
         let mut extra = DeviceExtraSpec::default();
-        if let Some(s) = merged.get("state").and_then(Value::as_str) {
+        if let Some(s) = merged.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             extra.plugin_state_path = Some(s.to_owned());
+        }
+        if let Some(s) = merged
+            .get("state_nih_json")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            extra.plugin_state_nih_json = Some(s.to_owned());
         }
         if let Some(b) = merged.get("offline") {
             extra.offline_render = b.as_bool();
         }
+        if let Some(b) = merged.get("legato_notes") {
+            extra.plugin_legato_notes = b.as_bool();
+        } else if let Some(mode) = merged.get("glide_mode").and_then(Value::as_str) {
+            extra.plugin_legato_notes = matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "legato" | "note" | "note_on" | "retrigger"
+            );
+        }
+        if let Some(br) = merged.get("bend_range") {
+            match br {
+                Value::Num { value, .. } if value.is_finite() => {
+                    let s = *value as f32;
+                    extra.plugin_bend_range = Some((s, s));
+                }
+                Value::Record(r) => {
+                    let up = r.get("up").and_then(Value::as_f64).unwrap_or(2.0) as f32;
+                    let down = r.get("down").and_then(Value::as_f64).unwrap_or(up as f64) as f32;
+                    extra.plugin_bend_range = Some((up, down));
+                }
+                _ => {}
+            }
+        }
+        if let Some(ks) = merged
+            .get("keyswitch_mode")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            extra.plugin_keyswitch_mode = Some(ks.to_ascii_lowercase());
+        }
+        let param_value_f64 = |v: &Value| -> Option<f64> {
+            match v {
+                Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+                _ => v.as_f64(),
+            }
+        };
         if let Some(Value::Record(params)) = merged.get("params") {
             for (k, v) in params.iter() {
-                if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
-                    if let Some(f) = v.as_f64() {
+                if let Some(f) = param_value_f64(v) {
+                    if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
                         extra.clap_param_values.push((pid, f));
+                    } else {
+                        extra.plugin_named_params.push((k.clone(), f));
                     }
                 }
             }
         }
         // Also accept direct `p<u32>` named keys in top-level record
         for (k, v) in &merged {
-            if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
-                if let Some(f) = v.as_f64() {
-                    extra.clap_param_values.push((pid, f));
-                }
+            if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok())
+                && let Some(f) = param_value_f64(v)
+            {
+                extra.clap_param_values.push((pid, f));
             }
         }
         let voice_mode = merged.get("voice_mode").and_then(parse_voice_mode);
+        let sidechain = merged.get("sidechain").and_then(|v| match v {
+            Value::SendAt { target, gain_db } => Some((target.clone(), *gain_db)),
+            Value::Str(s) if !s.is_empty() => Some((s.clone(), 0.0)),
+            _ => None,
+        });
 
         let spec = DeviceSpec {
             type_id: format!("plugin.{id}"),
             category: DeviceCategory::ExternalPlugin,
             audio_in_channels: 2,
             audio_out_channels: 2,
-            sidechain_in_channels: 0,
+            sidechain_in_channels: if sidechain.is_some() { 2 } else { 0 },
             params: Vec::new(),
             supports_exact_checkpoint: false,
         };
@@ -4223,7 +4305,7 @@ impl Evaluator {
             asset_path: None,
             plugin_bundle_id: Some(id),
             extra: Some(Box::new(extra)),
-            sidechain: None,
+            sidechain,
             kit_pads: None,
         }
     }
@@ -5340,4 +5422,132 @@ pub fn set_param(list: &mut Vec<(ParamIdx, f32)>, idx: ParamIdx, val: f32) {
     } else {
         list.push((idx, val));
     }
+}
+
+/// Converts a pure `.mz` `Value` into a `serde_json::Value` for `json_encode(...)`.
+pub fn value_to_json(val: &Value) -> Result<serde_json::Value, String> {
+    match val {
+        Value::Null => Ok(serde_json::Value::Null),
+        Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+        Value::Num { value, dim } => {
+            let n = if *dim == DimHint::Ticks {
+                *value / CANONICAL_PPQ as f64
+            } else {
+                *value
+            };
+            if !n.is_finite() {
+                return Err("`json_encode`: non-finite numeric value".to_owned());
+            }
+            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) && n.abs() < 9_007_199_254_740_992.0 {
+                // Keep integer literals clean (e.g. `version: 1`, `startSyllable: 0`) when exact,
+                // while preserving fractional values as JSON floats.
+                if *dim == DimHint::None && n == (n as i64) as f64 {
+                    return Ok(serde_json::Value::Number(serde_json::Number::from(n as i64)));
+                }
+            }
+            serde_json::Number::from_f64(n)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| "`json_encode`: failed encoding numeric value".to_owned())
+        }
+        Value::Str(s) => Ok(serde_json::Value::String(s.clone())),
+        Value::List(xs) => {
+            let mut arr = Vec::with_capacity(xs.len());
+            for x in xs.iter() {
+                arr.push(value_to_json(x)?);
+            }
+            Ok(serde_json::Value::Array(arr))
+        }
+        Value::Record(map) => {
+            let mut obj = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map.iter() {
+                obj.insert(k.clone(), value_to_json(v)?);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        _ => Err("`json_encode` only supports null, bool, number, string, list, and record values".to_owned()),
+    }
+}
+
+/// Extracts an ordered whitespace-separated lyric string from a `PatternVal`'s chronological
+/// note events for sequential-syllable vocal synthesizers:
+/// - Rejoins hyphenated multi-syllable words (`"be-"` + `"yond"` -> `"beyond"`).
+/// - Emits `"~"` for explicit melisma / tie / slur continuations.
+/// - Strips surrounding punctuation (preserving internal apostrophes) and skips non-sung/keyswitch events.
+pub fn extract_part_lyrics(pat: &PatternVal) -> String {
+    let mut indexed: Vec<(usize, &PatternNote)> = pat.notes.iter().enumerate().collect();
+    indexed.sort_by_key(|&(idx, n)| (n.at_ticks, idx));
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut in_hyphen_word = false;
+    let mut last_voicing: Option<(i64, u64)> = None;
+
+    let is_strip_punct = |c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '{' | '}');
+
+    for (_, n) in indexed {
+        if n.voicing_group != 0 && last_voicing == Some((n.at_ticks, n.voicing_group)) {
+            continue;
+        }
+        if n.ks.is_some() {
+            continue;
+        }
+        let raw = n.tag.trim();
+        if raw.eq_ignore_ascii_case("rest")
+            || raw.eq_ignore_ascii_case("breath")
+            || raw.eq_ignore_ascii_case("ks")
+        {
+            in_hyphen_word = false;
+            continue;
+        }
+        if n.voicing_group != 0 {
+            last_voicing = Some((n.at_ticks, n.voicing_group));
+        }
+
+        let is_melisma = matches!(raw, "~" | "-" | "_" | "+")
+            || raw.eq_ignore_ascii_case("slur")
+            || (raw.is_empty() && (n.slur || n.tie));
+
+        if is_melisma {
+            in_hyphen_word = false;
+            tokens.push("~".to_owned());
+            continue;
+        }
+        if raw.is_empty() {
+            in_hyphen_word = false;
+            continue;
+        }
+
+        let trimmed = raw.trim_matches(is_strip_punct);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let starts_hyphen = trimmed.starts_with('-');
+        let ends_hyphen = trimmed.ends_with('-');
+        let core: String = trimmed
+            .trim_matches('-')
+            .trim_matches(is_strip_punct)
+            .chars()
+            .filter(|&c| c != '-')
+            .collect();
+        if core.is_empty() {
+            if starts_hyphen || ends_hyphen {
+                in_hyphen_word = false;
+                tokens.push("~".to_owned());
+            }
+            continue;
+        }
+        if (in_hyphen_word || starts_hyphen) && !tokens.is_empty() {
+            if let Some(prev) = tokens.last_mut() {
+                if prev == "~" {
+                    tokens.push(core);
+                } else {
+                    prev.push_str(&core);
+                }
+            }
+        } else {
+            tokens.push(core);
+        }
+        in_hyphen_word = ends_hyphen;
+    }
+
+    tokens.join(" ")
 }

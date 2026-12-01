@@ -1663,6 +1663,46 @@ impl Vst3Processor {
                     },
                 ));
             }
+            PluginEvent::NoteExpression { note, kind, value } => {
+                use crate::host::NoteExpressionKind;
+                let (type_id, norm) = match kind {
+                    NoteExpressionKind::Volume => (
+                        NoteExpressionTypeIDs_::kVolumeTypeID,
+                        (value / 4.0).clamp(0.0, 1.0),
+                    ),
+                    NoteExpressionKind::Pan => (
+                        NoteExpressionTypeIDs_::kPanTypeID,
+                        value.clamp(0.0, 1.0),
+                    ),
+                    NoteExpressionKind::Tuning => (
+                        NoteExpressionTypeIDs_::kTuningTypeID,
+                        (0.5 + value / TUNING_SPAN).clamp(0.0, 1.0),
+                    ),
+                    NoteExpressionKind::Vibrato => (
+                        NoteExpressionTypeIDs_::kVibratoTypeID,
+                        value.clamp(0.0, 1.0),
+                    ),
+                    NoteExpressionKind::Expression => (
+                        NoteExpressionTypeIDs_::kExpressionTypeID,
+                        value.clamp(0.0, 1.0),
+                    ),
+                    NoteExpressionKind::Brightness => (
+                        NoteExpressionTypeIDs_::kBrightnessTypeID,
+                        value.clamp(0.0, 1.0),
+                    ),
+                    NoteExpressionKind::Pressure => return,
+                };
+                self.events.push(note_event(
+                    Event_::EventTypes_::kNoteExpressionValueEvent,
+                    Event__type0 {
+                        noteExpressionValue: NoteExpressionValueEvent {
+                            typeId: type_id,
+                            noteId: note.note_id,
+                            value: norm,
+                        },
+                    },
+                ));
+            }
         }
     }
 }

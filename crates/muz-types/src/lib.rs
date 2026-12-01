@@ -130,6 +130,10 @@ pub struct PartId(pub u32);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ParamIdx(pub u16);
 
+/// Compile-time placeholder for an `ExternalPlugin` automation target whose real `ParamIdx`
+/// is resolved against the loaded plugin descriptor at runtime via `node_path`'s parameter suffix.
+pub const UNRESOLVED_EXTERNAL_PARAM: ParamIdx = ParamIdx(u16::MAX);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ByteSpan {
     pub start: u32,
@@ -1099,9 +1103,19 @@ mod schema {
         #[serde(default)]
         pub plugin_state_path: Option<String>,
         #[serde(default)]
+        pub plugin_state_nih_json: Option<String>,
+        #[serde(default)]
         pub clap_param_values: Vec<(u32, f64)>,
         #[serde(default)]
+        pub plugin_named_params: Vec<(String, f64)>,
+        #[serde(default)]
         pub offline_render: bool,
+        #[serde(default)]
+        pub plugin_bend_range: Option<(f32, f32)>,
+        #[serde(default)]
+        pub plugin_keyswitch_mode: Option<String>,
+        #[serde(default)]
+        pub plugin_legato_notes: bool,
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

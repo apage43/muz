@@ -443,8 +443,11 @@ pub enum RenderMode {
 /// is. Applied by [`MainThreadHost::configure`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginDeviceOptions {
-    /// Loaded first.
+    /// Loaded first (ignored when `state_nih_json` is set or path is empty).
     pub state_path: Option<PathBuf>,
+    /// Raw UTF-8 JSON state document framed automatically as `[u64 LE len][JSON]`
+    /// for `nih-plug` CLAP plugins.
+    pub state_nih_json: Option<String>,
     /// `(parameter key, plugin-native value)`, sent after the state.
     pub params: Vec<(String, f64)>,
     /// Dense device values, sent after `params`.
@@ -455,6 +458,10 @@ pub struct PluginDeviceOptions {
     pub offline_render: bool,
     pub bend_range: BendRange,
     pub keyswitch_mode: KeyswitchMode,
+    /// When `true`, `GestureKind::NoteGlide` emits an overlapping `NoteOn` for the
+    /// target pitch before `NoteOff` of the previous note (monophonic legato /
+    /// sequential-syllable synths).
+    pub legato_notes: bool,
 }
 
 impl PluginDeviceOptions {
@@ -474,11 +481,35 @@ impl PluginDeviceOptions {
         let mut options = Self::from_alias(resolved);
         options.param_values = instance.param_values.clone();
         if let Some(extra) = &instance.extra {
-            if let Some(path) = &extra.plugin_state_path {
+            if let Some(path) = extra.plugin_state_path.as_deref().filter(|s| !s.is_empty()) {
                 options.state_path = Some(path.into());
             }
+            if let Some(json) = extra
+                .plugin_state_nih_json
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                options.state_nih_json = Some(json.to_owned());
+            }
+            options
+                .params
+                .extend(extra.plugin_named_params.iter().cloned());
             options.native_params = extra.clap_param_values.clone();
             options.offline_render = extra.offline_render;
+            if let Some((up, down)) = extra.plugin_bend_range {
+                let range = BendRange { up, down };
+                if range.is_valid() {
+                    options.bend_range = range;
+                }
+            }
+            if let Some(mode) = extra.plugin_keyswitch_mode.as_deref() {
+                match mode {
+                    "transient" => options.keyswitch_mode = KeyswitchMode::Transient,
+                    "latched" => options.keyswitch_mode = KeyswitchMode::Latched,
+                    _ => {}
+                }
+            }
+            options.legato_notes = extra.plugin_legato_notes;
         }
         options
     }
@@ -529,6 +560,17 @@ pub struct NoteRef {
     pub key: i16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteExpressionKind {
+    Volume,
+    Pan,
+    Tuning,
+    Vibrato,
+    Expression,
+    Brightness,
+    Pressure,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PluginEvent {
     Param {
@@ -551,6 +593,11 @@ pub enum PluginEvent {
         note: NoteRef,
         semitones_from_key: f32,
         semitones_from_onset: f32,
+    },
+    NoteExpression {
+        note: NoteRef,
+        kind: NoteExpressionKind,
+        value: f64,
     },
     /// MIDI control change with seven-bit data.
     ControlChange {
@@ -577,6 +624,10 @@ pub struct BlockTransport {
     pub start_beat: f64,
     pub tempo_bpm: f64,
     pub sample_rate: u32,
+    pub tsig_num: u16,
+    pub tsig_denom: u16,
+    pub bar_number: i32,
+    pub bar_start_beats: f64,
 }
 
 /// One plugin-sized window into the engine's audio block.
@@ -708,6 +759,7 @@ struct Settings {
     offline_render: bool,
     bend_range: BendRange,
     keyswitch_mode: KeyswitchMode,
+    legato_notes: bool,
 }
 
 /// Owns every plugin instance on one thread. All lifecycle, GUI and state calls
@@ -811,7 +863,14 @@ impl MainThreadHost {
         if self.slot(handle)?.active {
             return Err(HostError::AlreadyActive.into());
         }
-        if let Some(path) = &options.state_path {
+        if let Some(json) = options.state_nih_json.as_deref().filter(|s| !s.is_empty()) {
+            let framed = state::encode_nih_plug_state(json);
+            self.load_state(handle, &framed)?;
+        } else if let Some(path) = options
+            .state_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             self.load_state_file(handle, path)?;
         }
         let slot = self.slot(handle)?;
@@ -860,6 +919,7 @@ impl MainThreadHost {
             offline_render: options.offline_render,
             bend_range: options.bend_range,
             keyswitch_mode: options.keyswitch_mode,
+            legato_notes: options.legato_notes,
         };
         Ok(())
     }
@@ -978,6 +1038,7 @@ impl MainThreadHost {
         kernel.translator.set_current(&current);
         kernel.set_bend_range(slot.settings.bend_range);
         kernel.set_keyswitch_mode(slot.settings.keyswitch_mode);
+        kernel.set_legato_notes(slot.settings.legato_notes);
         if !slot.settings.initial.is_empty() {
             kernel.set_initial(slot.settings.initial.as_slice().into());
             for &(index, native) in &slot.settings.initial {
@@ -1141,6 +1202,148 @@ impl MainThreadHost {
     }
 }
 
+/// Resolves compile-time placeholder parameter indices (`UNRESOLVED_EXTERNAL_PARAM`) on
+/// `AutomationSegment`s targeting loaded external plugins using the parameter key suffix of
+/// `AutomationSegment::node_path` (e.g. `voice.chimera.Breath` -> `"Breath"` or `p766560352`).
+/// Returns human-readable warnings for any parameter keys that could not be resolved.
+pub fn resolve_external_automations(
+    host: &mut MainThreadHost,
+    handles: &BTreeMap<NodeId, PluginHandle>,
+    automations: &mut [muz_types::AutomationSegment],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for seg in automations.iter_mut() {
+        let Some(&handle) = handles.get(&seg.target_node) else {
+            continue;
+        };
+        if seg.param != muz_types::UNRESOLVED_EXTERNAL_PARAM {
+            continue;
+        }
+        let key = seg
+            .node_path
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if key.is_empty() {
+            warnings.push(format!(
+                "automation target `{}` is missing a parameter name",
+                seg.node_path
+            ));
+            continue;
+        }
+        match host.resolve_param(handle, key) {
+            Ok(idx) => seg.param = idx,
+            Err(err) => warnings.push(format!(
+                "automation target `{}`: parameter `{key}` could not be resolved on external plugin ({err})",
+                seg.node_path
+            )),
+        }
+    }
+    warnings
+}
+
+/// Computes a deterministic 64-bit fingerprint for an external plugin instance covering its
+/// resolved binary metadata, alias configuration, `.state` file bytes, `state_nih_json` bytes,
+/// initial parameters, bend/keyswitch/legato settings, sample rate, and render mode.
+pub fn plugin_input_fingerprint(
+    instance: &DeviceInstanceSpec,
+    sample_rate: u32,
+    offline: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mix_str = |h: &mut u64, s: &str| {
+        mix(h, &(s.len() as u64).to_le_bytes());
+        mix(h, s.as_bytes());
+    };
+    mix(&mut h, b"mz-plugin-fp-v1");
+    mix(&mut h, &sample_rate.to_le_bytes());
+    mix(&mut h, &[u8::from(offline)]);
+    mix_str(&mut h, &instance.spec.type_id);
+    if let Some(id) = &instance.plugin_bundle_id {
+        mix_str(&mut h, id);
+    }
+    if let Some(asset) = &instance.asset_path {
+        mix_str(&mut h, asset);
+    }
+    for &(idx, val) in &instance.param_values {
+        mix(&mut h, &idx.0.to_le_bytes());
+        mix(&mut h, &val.to_bits().to_le_bytes());
+    }
+    if let Ok(resolved) = device_reference(instance) {
+        let canonical = resolved
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| resolved.path.clone());
+        mix_str(&mut h, &canonical.to_string_lossy());
+        if let Some(bin) = bundle_binary(&canonical)
+            && let Ok(meta) = std::fs::metadata(&bin)
+        {
+            mix(&mut h, &meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                mix(&mut h, &dur.as_secs().to_le_bytes());
+                mix(&mut h, &dur.subsec_nanos().to_le_bytes());
+            }
+        }
+        mix(&mut h, &[resolved.format as u8]);
+        if let Some(pid) = &resolved.plugin_id {
+            mix_str(&mut h, pid);
+        }
+        let options = PluginDeviceOptions::from_instance(instance, &resolved);
+        mix(&mut h, &[u8::from(options.offline_render), u8::from(options.legato_notes)]);
+        mix(&mut h, &options.bend_range.up.to_bits().to_le_bytes());
+        mix(&mut h, &options.bend_range.down.to_bits().to_le_bytes());
+        mix(&mut h, &[options.keyswitch_mode as u8]);
+        if let Some(json) = &options.state_nih_json {
+            mix(&mut h, b"nih:");
+            mix_str(&mut h, json);
+        } else if let Some(path) = options
+            .state_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            mix(&mut h, b"file:");
+            mix_str(&mut h, &path.to_string_lossy());
+            if let Ok(bytes) = state::read_state_file(path) {
+                mix(&mut h, &(bytes.len() as u64).to_le_bytes());
+                mix(&mut h, &bytes);
+            }
+        }
+        for (k, v) in &options.params {
+            mix_str(&mut h, k);
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+        for &(id, v) in &options.native_params {
+            mix(&mut h, &id.to_le_bytes());
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+    } else if let Some(extra) = &instance.extra {
+        if let Some(json) = &extra.plugin_state_nih_json {
+            mix_str(&mut h, json);
+        }
+        if let Some(path) = &extra.plugin_state_path {
+            mix_str(&mut h, path);
+        }
+        for (k, v) in &extra.plugin_named_params {
+            mix_str(&mut h, k);
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+        for &(id, v) in &extra.clap_param_values {
+            mix(&mut h, &id.to_le_bytes());
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+    }
+    h
+}
+
 // ============================================================================
 // Real-time kernel adapter
 // ============================================================================
@@ -1165,6 +1368,7 @@ struct Performance {
     bend_range: BendRange,
     keyswitch_mode: KeyswitchMode,
     bend_by_expression: bool,
+    legato_notes: bool,
     /// Semitones added to every note when bending by expression.
     bend: f32,
     /// The pitch wheel is away from centre.
@@ -1638,6 +1842,44 @@ impl Translator {
                 if !target_pitch_midi.is_finite() {
                     return;
                 }
+                if self.performance.legato_notes {
+                    let previous = self.voices[i];
+                    let note = NoteRef {
+                        note_id: self.next_id(),
+                        key: target_pitch_midi.round().clamp(0.0, 127.0) as i16,
+                    };
+                    let bend = self.performance.bend;
+                    self.voices[i] = Voice {
+                        active: true,
+                        gliding: false,
+                        tone: tone_id,
+                        note,
+                        onset_pitch: target_pitch_midi,
+                        onset_bend: bend,
+                        pitch: target_pitch_midi,
+                        target: target_pitch_midi,
+                        glide_left: 0,
+                    };
+                    // Emit new NoteOn BEFORE old NoteOff so monophonic legato / sequential-syllable
+                    // synths observe an overlapping key transition.
+                    self.push(
+                        offset,
+                        PluginEvent::NoteOn {
+                            note,
+                            velocity: velocity.clamp(0.0, 1.0),
+                            tuning_semitones: (target_pitch_midi - f64::from(note.key)) as f32
+                                + bend,
+                        },
+                    );
+                    self.push(
+                        offset,
+                        PluginEvent::NoteOff {
+                            note: previous.note,
+                            velocity: 0.0,
+                        },
+                    );
+                    return;
+                }
                 if self.ramping.is_empty() && self.gliding.is_empty() {
                     self.countdown = CONTROL_FRAMES;
                 }
@@ -1678,15 +1920,52 @@ impl Translator {
                 param,
                 value,
             } => {
-                // Index 0 is the performance layer's velocity channel, already
-                // carried by the note itself.
                 let voice = self.voices[index(voice_slot)];
-                let per_voice = self
-                    .slots
-                    .get(usize::from(param.0))
-                    .is_some_and(|s| s.per_voice);
-                if param.0 != 0 && voice.active && per_voice && self.writable(param, value) {
-                    self.emit_param(offset, param, value, Some(voice.note));
+                if !voice.active || !value.is_finite() {
+                    return;
+                }
+                let expr = match param.0 {
+                    0 | 4 => Some((NoteExpressionKind::Volume, f64::from(value).clamp(0.0, 4.0))),
+                    1 => Some((NoteExpressionKind::Pan, f64::from(value).clamp(0.0, 1.0))),
+                    2 => Some((
+                        NoteExpressionKind::Expression,
+                        f64::from(value).clamp(0.0, 1.0),
+                    )),
+                    3 => Some((
+                        NoteExpressionKind::Tuning,
+                        f64::from(value).clamp(-120.0, 120.0),
+                    )),
+                    5 => Some((
+                        NoteExpressionKind::Vibrato,
+                        f64::from(value).clamp(0.0, 1.0),
+                    )),
+                    6 => Some((
+                        NoteExpressionKind::Brightness,
+                        f64::from(value).clamp(0.0, 1.0),
+                    )),
+                    7 => Some((
+                        NoteExpressionKind::Pressure,
+                        f64::from(value).clamp(0.0, 1.0),
+                    )),
+                    _ => None,
+                };
+                if let Some((kind, value)) = expr {
+                    self.push(
+                        offset,
+                        PluginEvent::NoteExpression {
+                            note: voice.note,
+                            kind,
+                            value,
+                        },
+                    );
+                } else {
+                    let per_voice = self
+                        .slots
+                        .get(usize::from(param.0))
+                        .is_some_and(|s| s.per_voice);
+                    if per_voice && self.writable(param, value) {
+                        self.emit_param(offset, param, value, Some(voice.note));
+                    }
                 }
             }
             GestureKind::ParamSet { param, value } => self.set_param(offset, param, value),
@@ -1699,6 +1978,38 @@ impl Translator {
             GestureKind::PitchBend { semitones } => self.pitch_bend(offset, semitones),
             GestureKind::Keyswitch { key } => self.keyswitch(offset, key),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MeterSpan {
+    start_beat: f64,
+    tsig_num: u16,
+    tsig_denom: u16,
+    bar_beats: f64,
+    start_bar: i32,
+}
+
+impl MeterSpan {
+    fn resolve(meters: &[MeterSpan], beat: f64) -> (u16, u16, i32, f64) {
+        let beat = beat.max(0.0);
+        let span = if meters.is_empty() {
+            MeterSpan {
+                start_beat: 0.0,
+                tsig_num: 4,
+                tsig_denom: 4,
+                bar_beats: 4.0,
+                start_bar: 0,
+            }
+        } else {
+            let idx = meters.partition_point(|m| m.start_beat <= beat + 1e-9);
+            meters[idx.saturating_sub(1)]
+        };
+        let bar_beats = span.bar_beats.max(1e-6);
+        let rel_bars = ((beat - span.start_beat).max(0.0) / bar_beats).floor() as i32;
+        let bar_number = span.start_bar.saturating_add(rel_bars);
+        let bar_start_beats = span.start_beat + f64::from(rel_bars) * bar_beats;
+        (span.tsig_num, span.tsig_denom, bar_number, bar_start_beats)
     }
 }
 
@@ -1716,6 +2027,7 @@ pub struct HostedPluginKernel {
     /// `(parameter, plugin-native value)`.
     initial: Box<[(ParamIdx, f64)]>,
     apply_initial: bool,
+    meters: Box<[MeterSpan]>,
 }
 
 impl HostedPluginKernel {
@@ -1742,6 +2054,7 @@ impl HostedPluginKernel {
             translator,
             initial: Box::default(),
             apply_initial: false,
+            meters: Box::default(),
         }
     }
 
@@ -1776,6 +2089,54 @@ impl HostedPluginKernel {
     /// Call before rendering.
     pub fn set_keyswitch_mode(&mut self, mode: KeyswitchMode) {
         self.translator.performance.keyswitch_mode = mode;
+    }
+
+    /// When enabled, `GestureKind::NoteGlide` sends an overlapping `NoteOn` for
+    /// the target pitch before `NoteOff` of the previous note. Call before rendering.
+    pub fn set_legato_notes(&mut self, enabled: bool) {
+        self.translator.performance.legato_notes = enabled;
+    }
+
+    /// Precomputes time-signature and bar boundaries from `FormSpine` so
+    /// `BlockTransport` reports exact `tsig_num`, `tsig_denom`, `bar_number`,
+    /// and `bar_start_beats` with zero audio-thread allocations. Call before rendering.
+    pub fn set_meter_map(&mut self, spine: &muz_types::FormSpine) {
+        let mut raw: Vec<(f64, u16, u16)> = Vec::new();
+        for sec in &spine.sections {
+            let s_beat = sec.span.start.to_beats().0;
+            raw.push((s_beat, u16::from(sec.meter.beats), u16::from(sec.meter.unit)));
+            for &(tick, meter) in &sec.meter_changes {
+                raw.push((tick.to_beats().0, u16::from(meter.beats), u16::from(meter.unit)));
+            }
+        }
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut spans: Vec<MeterSpan> = Vec::with_capacity(raw.len());
+        let mut bar_cursor = 0_i32;
+        for (start_beat, num, denom) in raw {
+            let num = num.max(1);
+            let denom = denom.max(1);
+            let bar_beats = f64::from(num) * 4.0 / f64::from(denom);
+            if let Some(prev) = spans.last_mut() {
+                if (start_beat - prev.start_beat).abs() < 1e-9 {
+                    prev.tsig_num = num;
+                    prev.tsig_denom = denom;
+                    prev.bar_beats = bar_beats;
+                    continue;
+                }
+                let elapsed_bars =
+                    ((start_beat - prev.start_beat).max(0.0) / prev.bar_beats.max(1e-6)).round()
+                        as i32;
+                bar_cursor = prev.start_bar.saturating_add(elapsed_bars);
+            }
+            spans.push(MeterSpan {
+                start_beat,
+                tsig_num: num,
+                tsig_denom: denom,
+                bar_beats,
+                start_bar: bar_cursor,
+            });
+        }
+        self.meters = spans.into_boxed_slice();
     }
 
     /// Whether the processor was activated for offline rendering.
@@ -1903,12 +2264,19 @@ impl AudioKernel for HostedPluginKernel {
             for event in &mut translator.events[first..end] {
                 event.offset -= start;
             }
+            let block_beat = start_beat + beats_per_frame * f64::from(start);
+            let (tsig_num, tsig_denom, bar_number, bar_start_beats) =
+                MeterSpan::resolve(&self.meters, block_beat);
             self.processor.process(PluginBlock {
                 transport: BlockTransport {
                     start_frame: transport.start_frame.saturating_add(u64::from(start)),
-                    start_beat: start_beat + beats_per_frame * f64::from(start),
+                    start_beat: block_beat,
                     tempo_bpm: beats_per_frame * rate * 60.0,
                     sample_rate: self.config.sample_rate,
+                    tsig_num,
+                    tsig_denom,
+                    bar_number,
+                    bar_start_beats,
                 },
                 events: &translator.events[first..end],
                 audio: &mut *audio,

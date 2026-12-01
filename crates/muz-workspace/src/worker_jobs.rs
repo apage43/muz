@@ -139,7 +139,7 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
     };
     let (revision, ws) =
         crate::CollaborationStore::open(root)?.compile_snapshot(Path::new(path))?;
-    let topo = ensure_renderable_topology(&ws);
+    let mut topo = ensure_renderable_topology(&ws);
     let mut parts = BTreeMap::new();
     for (id, part) in &ws.parts {
         let tones = lower_part(part, &topo.spine).map_err(anyhow::Error::msg)?;
@@ -166,9 +166,48 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
             nodes.insert(node, part);
         }
     }
-    let mut kernels = BTreeMap::new();
+    let mut plugin_host = muz_plugins::MainThreadHost::new();
+    let mut plugin_handles = BTreeMap::new();
+    let mut resolved_devices = BTreeMap::new();
     for device in &topo.devices {
         let resolved = muz_score::resolve_device_paths(device, &ws.root_dir);
+        let is_ext = resolved
+            .plugin_bundle_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || resolved.spec.category == DeviceCategory::ExternalPlugin;
+        if is_ext && let Ok(handle) = plugin_host.load_device(&resolved) {
+            plugin_handles.insert(device.node_id, handle);
+        }
+        resolved_devices.insert(device.node_id, resolved);
+    }
+    let _ = muz_plugins::resolve_external_automations(
+        &mut plugin_host,
+        &plugin_handles,
+        &mut topo.automations,
+    );
+    let mut kernels: BTreeMap<NodeId, Box<dyn muz_rt::AudioKernel>> = BTreeMap::new();
+    for device in &topo.devices {
+        let resolved = resolved_devices
+            .get(&device.node_id)
+            .cloned()
+            .unwrap_or_else(|| muz_score::resolve_device_paths(device, &ws.root_dir));
+        if let Some(&handle) = plugin_handles.get(&device.node_id)
+            && let Ok(mut hosted) = plugin_host.activate_in_mode(
+                handle,
+                muz_plugins::ActivationConfig {
+                    sample_rate: RATE,
+                    max_block_frames: 256,
+                    offline: true,
+                },
+                device.node_id,
+                0,
+            )
+        {
+            hosted.set_meter_map(&topo.spine);
+            kernels.insert(device.node_id, Box::new(hosted));
+            continue;
+        }
         let mut kernel = instantiate_kernel(&resolved, RATE);
         kernel.reset(RATE);
         kernels.insert(device.node_id, kernel);
@@ -193,34 +232,40 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
         )
     };
     let mut stems = BTreeMap::new();
-    let mut render = |at, frames, capture| {
-        executor.render(
-            &topo.spine,
-            RATE,
-            at,
-            frames,
-            |node, slice| {
-                let (tones, voices) = nodes
-                    .get(&node)
-                    .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
-                lower_to_gestures(
-                    tones,
-                    voices,
-                    &topo.automations,
-                    Some(node),
-                    &topo.spine,
-                    RATE,
-                    slice.start_frame,
-                    slice.frames,
-                )
-            },
-            if capture { Some(&mut stems) } else { None },
-        )
+    let (left, right) = {
+        let mut render = |at, frames, capture| {
+            executor.render(
+                &topo.spine,
+                RATE,
+                at,
+                frames,
+                |node, slice| {
+                    let (tones, voices) = nodes
+                        .get(&node)
+                        .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
+                    lower_to_gestures(
+                        tones,
+                        voices,
+                        &topo.automations,
+                        Some(node),
+                        &topo.spine,
+                        RATE,
+                        slice.start_frame,
+                        slice.frames,
+                    )
+                },
+                if capture { Some(&mut stems) } else { None },
+            )
+        };
+        if from < start {
+            render(from, (start - from) as usize, false);
+        }
+        render(start, (end - start) as usize, gates)
     };
-    if from < start {
-        render(from, (start - from) as usize, false);
+    drop(executor);
+    for handle in plugin_handles.into_values() {
+        let _ = plugin_host.unload(handle);
     }
-    let (left, right) = render(start, (end - start) as usize, gates);
     if gates {
         metrics.extend(evaluate_acoustic_gates(
             &topo.gates,

@@ -177,6 +177,7 @@ pub fn expression_lane_slot(name: &str) -> Option<u16> {
         "expression" | "expr" => Some(2),
         "tuning" | "pitch" => Some(3),
         "level" => Some(4),
+        "vibrato" => Some(5),
         "brightness" | "timbre" => Some(6),
         "pressure" | "aftertouch" => Some(7),
         _ => None,

@@ -537,6 +537,13 @@ impl GraphExecutor {
         }
     }
 
+    /// Whether `id` is currently scheduled for execution (not pruned behind a downstream frozen stem).
+    pub fn is_slot_needed(&self, id: NodeId) -> bool {
+        self.indices
+            .get(&id)
+            .is_some_and(|&slot| self.slots[slot].needed)
+    }
+
     /// Mute specific directed audio edges `(from, to)` during live mixing (e.g. suppressing
     /// dry-to-master bleed when soloing an aux/FX return bus). Zero allocations in audio processing.
     pub fn set_muted_edges(&mut self, muted: &std::collections::BTreeSet<(NodeId, NodeId)>) {
@@ -773,8 +780,22 @@ impl GraphExecutor {
         sample_rate: u32,
         start_frame: u64,
         frames: usize,
+        events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
+        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
+    ) -> StereoBuffer {
+        self.render_with_events_and_nodes(spine, sample_rate, start_frame, frames, events, stems, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_events_and_nodes(
+        &mut self,
+        spine: &impl TransportClock,
+        sample_rate: u32,
+        start_frame: u64,
+        frames: usize,
         mut events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
         stems: Option<&mut BTreeMap<String, StereoBuffer>>,
+        node_captures: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
     ) -> StereoBuffer {
         for slot in &mut self.slots {
             for input in &mut slot.inputs {
@@ -797,6 +818,16 @@ impl GraphExecutor {
                 }
             }
         }
+        let mut node_taps = Vec::new();
+        if let Some(captures) = node_captures.filter(|_| frames > 0) {
+            for (&id, buf) in captures {
+                if let Some(&slot) = self.indices.get(&id) {
+                    buf.0.reserve(frames);
+                    buf.1.reserve(frames);
+                    node_taps.push((slot, buf));
+                }
+            }
+        }
         let mut master = (Vec::with_capacity(frames), Vec::with_capacity(frames));
         for offset in (0..frames).step_by(BLOCK) {
             let n = (frames - offset).min(BLOCK);
@@ -807,6 +838,9 @@ impl GraphExecutor {
             );
             self.process_block(transport, sample_rate, &mut events);
             for (slot, buf) in &mut taps {
+                append(buf, &self.slots[*slot].node.as_ref().unwrap().output, n);
+            }
+            for (slot, buf) in &mut node_taps {
                 append(buf, &self.slots[*slot].node.as_ref().unwrap().output, n);
             }
             if let Some(id) = self.master {
