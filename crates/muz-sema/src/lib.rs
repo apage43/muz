@@ -136,15 +136,55 @@ automate gtr.cutoff in verse [bars 1..4]: 440Hz -> 100ms smooth
 
     #[test]
     fn patch_enforces_lexical_node_for_stateful_operators() {
-        let inline_osc = r#"
-patch illegal() : Instrument {
-  out stereo(osc.saw(note.freq) * env.adsr(5ms, 100ms, 50%, 100ms))
+        let let_osc = r#"
+patch illegal_let() : Instrument {
+  let s = osc.saw(note.freq)
+  out stereo(s * env.adsr(5ms, 100ms, 50%, 100ms))
 }
 "#;
-        let analysis = QueryDb::check_source_once("bad_patch.mz", inline_osc);
+        let analysis = QueryDb::check_source_once("bad_let_osc.mz", let_osc);
         assert!(
             analysis.diagnostics.iter().any(|d| d.code == "E0210"),
-            "expected E0210 lexical node error, got {:?}",
+            "expected E0210 lexical node error on `let s = osc.saw(...)`, got {:?}",
+            analysis.diagnostics
+        );
+
+        let let_env = r#"
+patch illegal_let_env() : Instrument {
+  let e = env.adsr(5ms, 100ms, 50%, 100ms)
+  node s = osc.saw(note.freq)
+  out stereo(s * e)
+}
+"#;
+        let analysis = QueryDb::check_source_once("bad_let_env.mz", let_env);
+        assert!(
+            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            "expected E0210 lexical node error on `let e = env.adsr(...)`, got {:?}",
+            analysis.diagnostics
+        );
+
+        let nested_delay = r#"
+patch illegal_nested_delay() : Instrument {
+  node x = filter.one_pole_lp(delay.read(10ms, max_s = 50ms), 1kHz)
+  out stereo(x)
+}
+"#;
+        let analysis = QueryDb::check_source_once("bad_nested_delay.mz", nested_delay);
+        assert!(
+            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            "expected E0210 on nested `delay.read(...)`, got {:?}",
+            analysis.diagnostics
+        );
+
+        let out_delay = r#"
+patch illegal_out_delay() : Instrument {
+  out stereo(delay.read(10ms, max_s = 50ms))
+}
+"#;
+        let analysis = QueryDb::check_source_once("bad_out_delay.mz", out_delay);
+        assert!(
+            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            "expected E0210 on `delay.read(...)` inside `out`, got {:?}",
             analysis.diagnostics
         );
 
@@ -538,5 +578,268 @@ patch lfo_tri_test() : Fx {
             assert!((tri - exp_tri).abs() < 1e-5, "lfo_tri({beats})={tri} != {exp_tri}");
             assert!((saw - exp_saw).abs() < 1e-5, "lfo_saw({beats})={saw} != {exp_saw}");
         }
+    }
+
+    #[test]
+    fn patch_min_max_scalar_math_and_unknown_call_diagnostics() {
+        let src = r#"
+patch min_max_math(
+  floor_v: Ratio = max(0.02, min(0.5, abs(-0.15))),
+  ceil_v: Ratio = clamp(1.5, 0.0, 0.8)
+) : Instrument {
+  let lo = max(note.vel, 0.02)
+  let hi = min(note.vel, 0.5)
+  out stereo(lo, hi)
+}
+
+patch scalar_math(x: Scalar = 2.0, db: Db = -6.0dB) : Instrument {
+  let a = exp(ln(x)) + pow(x, 3.0) + db_to_lin(db)
+  let m = hz_to_midi(midi_to_hz(69.0))
+  let d = lin_to_db(db_to_lin(db))
+  out stereo(a + (m - 69.0), d / 1dB)
+}
+"#;
+        let analysis = QueryDb::check_source_once("math_patch.mz", src);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analysis.diagnostics
+        );
+
+        let mm = &analysis.patches["min_max_math"];
+        assert!((mm.device_spec.params[0].default_value - 0.15).abs() < 1e-6);
+        assert!((mm.device_spec.params[1].default_value - 0.8).abs() < 1e-6);
+        assert!(
+            mm.program
+                .ops
+                .iter()
+                .filter(|op| matches!(op, PatchOp::Clamp { .. }))
+                .count()
+                >= 2,
+            "max/min must lower to PatchOp::Clamp, ops: {:?}",
+            mm.program.ops
+        );
+
+        let eval_prog = |prog: &muz_types::PatchProgram, vel: f32, params: &[f32]| -> (f32, f32) {
+            let mut regs = vec![0.0_f32; prog.ops.len()];
+            for (i, op) in prog.ops.iter().enumerate() {
+                regs[i] = match op {
+                    PatchOp::Const(v) => *v,
+                    PatchOp::Param(idx) => params.get(idx.0 as usize).copied().unwrap_or(0.0),
+                    PatchOp::NoteVelocity => vel,
+                    PatchOp::Add(a, b) => regs[*a as usize] + regs[*b as usize],
+                    PatchOp::Sub(a, b) => regs[*a as usize] - regs[*b as usize],
+                    PatchOp::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
+                    PatchOp::Div(a, b) => regs[*a as usize] / regs[*b as usize],
+                    PatchOp::Clamp { src, min, max } => {
+                        let lo = regs[*min as usize];
+                        let hi = regs[*max as usize];
+                        regs[*src as usize].clamp(lo.min(hi), lo.max(hi))
+                    }
+                    PatchOp::Exp2(x) => regs[*x as usize].clamp(-100.0, 100.0).exp2(),
+                    PatchOp::Log2(x) => regs[*x as usize].max(1e-20).log2(),
+                    other => panic!("unexpected op {other:?}"),
+                };
+            }
+            (regs[prog.out_left as usize], regs[prog.out_right as usize])
+        };
+
+        // max(note.vel, 0.02) and min(note.vel, 0.5) must be exact and non-zero
+        let (lo_low, hi_low) = eval_prog(&mm.program, 0.0, &[]);
+        assert!((lo_low - 0.02).abs() < 1e-6, "max(0.0, 0.02) = {lo_low}");
+        assert!((hi_low - 0.0).abs() < 1e-6, "min(0.0, 0.5) = {hi_low}");
+        let (lo_mid, hi_mid) = eval_prog(&mm.program, 0.8, &[]);
+        assert!((lo_mid - 0.8).abs() < 1e-6, "max(0.8, 0.02) = {lo_mid}");
+        assert!((hi_mid - 0.5).abs() < 1e-6, "min(0.8, 0.5) = {hi_mid}");
+
+        let sm = &analysis.patches["scalar_math"].program;
+        let (a_val, d_val) = eval_prog(sm, 1.0, &[2.0, -6.0]);
+        let expected_a = 2.0_f32 + 8.0 + 10.0_f32.powf(-6.0 / 20.0);
+        assert!(
+            (a_val - expected_a).abs() < 1e-4,
+            "expected {expected_a}, got {a_val}"
+        );
+        assert!((d_val - (-6.0)).abs() < 1e-4, "expected -6.0, got {d_val}");
+
+        // Dimension mismatch in `max` emits E0201
+        let bad_dim = QueryDb::check_source_once(
+            "bad_max_dim.mz",
+            "patch p() : Instrument { let x = max(440Hz, 10ms)\n out stereo(0) }",
+        );
+        assert!(
+            bad_dim.diagnostics.iter().any(|d| d.code == "E0201"),
+            "expected E0201 for max(440Hz, 10ms), got {:?}",
+            bad_dim.diagnostics
+        );
+
+        // Unknown call inside `patch` fails loudly with E0213 instead of silent zero
+        let bad_call = QueryDb::check_source_once(
+            "bad_call.mz",
+            r#"
+patch bad_unknown() : Instrument {
+  node x = nonexistent_dsp_helper(note.vel, 0.5)
+  out stereo(x)
+}
+"#,
+        );
+        assert!(
+            bad_call.diagnostics.iter().any(|d| d.code == "E0213"),
+            "expected E0213 for unknown call in patch, got {:?}",
+            bad_call.diagnostics
+        );
+    }
+
+    #[test]
+    fn patch_nested_stateful_operators_and_out_expr_lower_in_post_order() {
+        let src = r#"
+patch chained_filters(cut: Freq = 2.4kHz) : Instrument {
+  node sig = osc.saw(note.freq)
+  node flt = filter.svf_lp(filter.svf_hp(sig, 135Hz), cut, q = 0.8)
+  node fizz = filter.svf_bp(noise.white(), 8kHz, q = 2.0)
+  node neg_flt = -filter.one_pole_lp(fizz, 4kHz)
+  node wt = wavetable([[0, 1, 0, -1]], freq = note.freq + osc.sine(5Hz) * 2Hz)
+  out stereo(tanh(filter.one_pole_hp(flt + neg_flt + wt, 300Hz)) * env.adsr(25ms, 120ms, 86%, 160ms))
+}
+
+patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
+  oversample(2)
+  node half_p = clamp(0.5 * recip(max(note.freq, 80Hz)), 0.0002s, 0.025s)
+  node bore   = delay.read(half_p, max_s = 0.03s, interp = "allpass")
+  node back   = filter.one_pole_lp(bore, cutoff) * -0.95
+  node flow   = shape(note.vel * 0.85 - back * 2.0, [[-1, -0.4], [0, 0], [0.5, 0.35], [1, 0]], adaa = true)
+  delay.write(bore, back + flow, feedback = 1.0, damping = 0.0)
+  out stereo(tanh(filter.one_pole_hp(bore, 300Hz)) * env.adsr(25ms, 120ms, 86%, 160ms))
+}
+"#;
+        let analysis = QueryDb::check_source_once("nested_stateful.mz", src);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analysis.diagnostics
+        );
+
+        let prog = &analysis.patches["chained_filters"].program;
+        // Verify deterministic left-to-right post-order and distinct monotonic state slots:
+        let hp_pos = prog
+            .ops
+            .iter()
+            .position(|op| matches!(op, PatchOp::FilterSvfHp { .. }))
+            .expect("FilterSvfHp lowered");
+        let lp_pos = prog
+            .ops
+            .iter()
+            .position(|op| matches!(op, PatchOp::FilterSvfLp { .. }))
+            .expect("FilterSvfLp lowered");
+        assert!(hp_pos < lp_pos, "inner hp must precede outer lp");
+        if let (
+            PatchOp::FilterSvfHp {
+                state_slot: hp_slot,
+                ..
+            },
+            PatchOp::FilterSvfLp {
+                state_slot: lp_slot,
+                input: lp_in,
+                ..
+            },
+        ) = (&prog.ops[hp_pos], &prog.ops[lp_pos])
+        {
+            assert_eq!(*lp_in as usize, hp_pos, "lp input must wire directly from hp");
+            assert!(
+                *hp_slot + 2 <= *lp_slot,
+                "hp and lp must own distinct monotonic state slots ({hp_slot} vs {lp_slot})"
+            );
+        }
+
+        let noise_pos = prog
+            .ops
+            .iter()
+            .position(|op| matches!(op, PatchOp::NoiseWhite { .. }))
+            .expect("NoiseWhite lowered");
+        let bp_pos = prog
+            .ops
+            .iter()
+            .position(|op| matches!(op, PatchOp::FilterSvfBp { .. }))
+            .expect("FilterSvfBp lowered");
+        assert!(noise_pos < bp_pos, "inline noise.white() must precede filter.svf_bp");
+        if let (
+            PatchOp::NoiseWhite {
+                state_slot: n_slot,
+            },
+            PatchOp::FilterSvfBp {
+                state_slot: bp_slot,
+                input: bp_in,
+                ..
+            },
+        ) = (&prog.ops[noise_pos], &prog.ops[bp_pos])
+        {
+            assert_eq!(*bp_in as usize, noise_pos);
+            assert!(*n_slot < *bp_slot);
+        }
+
+        assert!(
+            prog.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::OnePoleHp { .. })),
+            "out stereo(tanh(filter.one_pole_hp(...))) must lower OnePoleHp"
+        );
+        assert!(
+            prog.ops.iter().any(|op| matches!(op, PatchOp::EnvAdsr { .. })),
+            "out env.adsr(...) must lower EnvAdsr"
+        );
+
+        let reed = &analysis.patches["warm_reed"].program;
+        assert!(reed.ops.iter().any(|op| matches!(op, PatchOp::Clamp { .. })));
+        assert!(reed.ops.iter().any(|op| matches!(op, PatchOp::OnePoleHp { .. })));
+        assert!(reed.ops.iter().any(|op| matches!(op, PatchOp::EnvAdsr { .. })));
+    }
+
+    #[test]
+    fn all_std_modules_compile_cleanly_with_sema() {
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let mut checked = 0usize;
+        let mut entries: Vec<_> = std::fs::read_dir(&std_dir)
+            .expect("read std/ directory")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "mz"))
+            .collect();
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
+            let path = entry.path();
+            let src = std::fs::read_to_string(&path).expect("read std .mz");
+            let file_str = path.to_string_lossy().to_string();
+            let analysis = QueryDb::check_source_once(&file_str, &src);
+            assert!(
+                analysis.diagnostics.is_empty(),
+                "std module {} failed sema with diagnostics: {:?}",
+                path.display(),
+                analysis.diagnostics
+            );
+            checked += 1;
+        }
+        assert!(checked >= 15, "expected to check all std/*.mz files, checked {checked}");
+
+        // Verify `std/synthesis.mz::moving_texture` resolved its local `curve_pts` table
+        let synth_src = std::fs::read_to_string(std_dir.join("synthesis.mz")).unwrap();
+        let synth = QueryDb::check_source_once("std/synthesis.mz", &synth_src);
+        let mt = &synth.patches["moving_texture"].program;
+        assert_eq!(mt.shape_tables.len(), 1);
+        assert_eq!(mt.shape_tables[0].len(), 5);
+
+        // Verify `std/woodwinds.mz::concert_flute` lowered `max(...)` to `PatchOp::Clamp`
+        let ww_src = std::fs::read_to_string(std_dir.join("woodwinds.mz")).unwrap();
+        let ww = QueryDb::check_source_once("std/woodwinds.mz", &ww_src);
+        let flute = &ww.patches["concert_flute"].program;
+        assert!(
+            flute
+                .ops
+                .iter()
+                .filter(|op| matches!(op, PatchOp::Clamp { .. }))
+                .count()
+                >= 5,
+            "concert_flute should lower both `clamp(...)` and `max(...)` to PatchOp::Clamp"
+        );
     }
 }

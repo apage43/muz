@@ -68,6 +68,7 @@ pub fn compile_patch_with_extern(
         env: BTreeMap::new(),
         param_defaults: BTreeMap::new(),
         node_delay_refs: BTreeMap::new(),
+        local_table_exprs: BTreeMap::new(),
     };
 
     // Register typed patch parameters as `Param(ParamIdx(i))`
@@ -132,12 +133,15 @@ pub fn compile_patch_with_extern(
         });
     }
 
+    let table_let_indices =
+        collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
+
     let mut out_pair: Option<(u16, u16)> = None;
-    for stmt in &patch.stmts {
+    for (stmt_idx, stmt) in patch.stmts.iter().enumerate() {
         match stmt {
             Stmt::Node(ns) => {
                 let before_delays = lowerer.delay_line_slots;
-                let (idx, dim) = lowerer.lower_expr(&ns.value, StateContext::NodeRhs);
+                let (idx, dim) = lowerer.lower_expr(&ns.value, StateContext::NodeTop);
                 lowerer.env.insert(ns.name.name.clone(), (idx, dim));
                 if lowerer.delay_line_slots > before_delays {
                     if let Some(PatchOp::DelayRead { delay_slot, .. }) =
@@ -153,6 +157,25 @@ pub fn compile_patch_with_extern(
                 if ld.name.name == "oversample" {
                     let (v, _) = lowerer.eval_const_param(&ld.value);
                     lowerer.oversample = normalize_oversample(v);
+                }
+                if table_let_indices.contains(&stmt_idx) {
+                    if let Some(ty) = &ld.ty {
+                        let expected = DimType::from_type_ref(ty);
+                        if !DimType::List.is_compatible_with(expected) {
+                            lowerer.error(
+                                "E0202",
+                                ld.value.span,
+                                format!(
+                                    "binding `{}` declared as `{expected}`, found `List`",
+                                    ld.name.name
+                                ),
+                            );
+                        }
+                    }
+                    lowerer
+                        .local_table_exprs
+                        .insert(ld.name.name.clone(), ld.value.clone());
+                    continue;
                 }
                 let (idx, dim) = lowerer.lower_expr(&ld.value, StateContext::PureOnly);
                 if let Some(ty) = &ld.ty {
@@ -185,7 +208,7 @@ pub fn compile_patch_with_extern(
                             continue;
                         }
                         if path == "delay.write" {
-                            lowerer.lower_expr(e, StateContext::NodeRhs);
+                            lowerer.lower_expr(e, StateContext::StatefulExpr);
                             continue;
                         }
                     }
@@ -262,12 +285,27 @@ fn normalize_oversample(v: f64) -> u8 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StateContext {
-    /// Direct RHS of `node <id> = ...`: all stateful ops permitted at top of RHS.
-    NodeRhs,
-    /// Inside `out ...`: `env.adsr(...)`/`env.mseg(...)` permitted inline; other stateful ops require `node`.
-    OutExpr,
-    /// Anywhere else (`let`, nested call arguments): stateful ops forbidden.
+    /// Direct top-level RHS of `node <id> = ...`: all stateful ops permitted, including `delay.read`.
+    NodeTop,
+    /// Nested inside a `node` RHS or inside `out ...`: stateful operators lower in deterministic
+    /// left-to-right post-order with distinct monotonic `state_slot`s; `delay.read` remains
+    /// restricted to top-level `node <id> = delay.read(...)`.
+    StatefulExpr,
+    /// Inside `let` bindings and bare statements: stateful ops forbidden (`E0210`).
     PureOnly,
+}
+
+impl StateContext {
+    fn nested(self) -> Self {
+        match self {
+            Self::NodeTop | Self::StatefulExpr => Self::StatefulExpr,
+            Self::PureOnly => Self::PureOnly,
+        }
+    }
+
+    fn allows_stateful(self) -> bool {
+        !matches!(self, Self::PureOnly)
+    }
 }
 
 struct PatchLowerer<'a> {
@@ -287,6 +325,7 @@ struct PatchLowerer<'a> {
     env: BTreeMap<String, (u16, DimType)>,
     param_defaults: BTreeMap<String, (f64, DimType)>,
     node_delay_refs: BTreeMap<String, (u16, u16)>,
+    local_table_exprs: BTreeMap<String, Expr>,
 }
 
 impl<'a> PatchLowerer<'a> {
@@ -356,6 +395,99 @@ impl<'a> PatchLowerer<'a> {
                 .or_else(|| self.global_consts.get(id))
                 .copied()
                 .unwrap_or((0.0, DimType::Any)),
+            ExprKind::Call { callee, args } => {
+                let path = expr_dotted_name(callee).unwrap_or_default();
+                let eval_arg = |this: &mut Self, idx: usize, default: f64| -> (f64, DimType) {
+                    args.get(idx)
+                        .map(|a| this.eval_const_param(&a.value))
+                        .unwrap_or((default, DimType::Scalar))
+                };
+                match path.as_str() {
+                    "min" => {
+                        let (lv, ld) = eval_arg(self, 0, 0.0);
+                        let (rv, rd) = eval_arg(self, 1, lv);
+                        (lv.min(rv), check_add_sub(ld, rd).unwrap_or(DimType::Any))
+                    }
+                    "max" => {
+                        let (lv, ld) = eval_arg(self, 0, 0.0);
+                        let (rv, rd) = eval_arg(self, 1, lv);
+                        (lv.max(rv), check_add_sub(ld, rd).unwrap_or(DimType::Any))
+                    }
+                    "clamp" => {
+                        let (v, vd) = eval_arg(self, 0, 0.0);
+                        let (lo, _) = eval_arg(self, 1, -1.0);
+                        let (hi, _) = eval_arg(self, 2, 1.0);
+                        (v.clamp(lo.min(hi), lo.max(hi)), vd)
+                    }
+                    "abs" => {
+                        let (v, vd) = eval_arg(self, 0, 0.0);
+                        (v.abs(), vd)
+                    }
+                    "sqrt" => {
+                        let (v, _) = eval_arg(self, 0, 0.0);
+                        (v.max(0.0).sqrt(), DimType::Scalar)
+                    }
+                    "exp" => {
+                        let (v, _) = eval_arg(self, 0, 0.0);
+                        (v.exp(), DimType::Scalar)
+                    }
+                    "exp2" => {
+                        let (v, _) = eval_arg(self, 0, 0.0);
+                        (v.exp2(), DimType::Scalar)
+                    }
+                    "ln" | "log" => {
+                        let (v, _) = eval_arg(self, 0, 1.0);
+                        (v.max(1e-30).ln(), DimType::Scalar)
+                    }
+                    "log2" => {
+                        let (v, _) = eval_arg(self, 0, 1.0);
+                        (v.max(1e-30).log2(), DimType::Scalar)
+                    }
+                    "pow" => {
+                        let (a, _) = eval_arg(self, 0, 0.0);
+                        let (b, _) = eval_arg(self, 1, 1.0);
+                        (a.powf(b), DimType::Scalar)
+                    }
+                    "recip" => {
+                        let (v, vd) = eval_arg(self, 0, 1.0);
+                        let out_dim = match vd {
+                            DimType::Hz => DimType::Seconds,
+                            DimType::Seconds => DimType::Hz,
+                            other => other,
+                        };
+                        (if v.abs() > 1e-20 { v.recip() } else { 0.0 }, out_dim)
+                    }
+                    "db_to_lin" | "gain_of" => {
+                        let (db, _) = eval_arg(self, 0, 0.0);
+                        (10.0_f64.powf(db / 20.0), DimType::Scalar)
+                    }
+                    "lin_to_db" | "db_of" => {
+                        let (x, _) = eval_arg(self, 0, 1.0);
+                        (20.0 * x.max(1e-12).log10(), DimType::Db)
+                    }
+                    "midi_to_hz" => {
+                        let (m, _) = eval_arg(self, 0, 69.0);
+                        (440.0 * 2.0_f64.powf((m - 69.0) / 12.0), DimType::Hz)
+                    }
+                    "hz_to_midi" => {
+                        let (hz, _) = eval_arg(self, 0, 440.0);
+                        (69.0 + 12.0 * (hz.max(1e-6) / 440.0).log2(), DimType::Scalar)
+                    }
+                    "sin" => {
+                        let (v, _) = eval_arg(self, 0, 0.0);
+                        (v.sin(), DimType::Scalar)
+                    }
+                    "cos" => {
+                        let (v, _) = eval_arg(self, 0, 0.0);
+                        (v.cos(), DimType::Scalar)
+                    }
+                    "tanh" => {
+                        let (v, _) = eval_arg(self, 0, 0.0);
+                        (v.tanh(), DimType::Scalar)
+                    }
+                    _ => (0.0, DimType::Any),
+                }
+            }
             _ => (0.0, DimType::Any),
         }
     }
@@ -373,11 +505,11 @@ impl<'a> PatchLowerer<'a> {
             if let Some(path) = expr_dotted_name(callee) {
                 if path == "stereo" {
                     if args.len() == 1 {
-                        let (m, _) = self.lower_expr(&args[0].value, StateContext::OutExpr);
+                        let (m, _) = self.lower_expr(&args[0].value, StateContext::StatefulExpr);
                         return (m, m);
                     } else if args.len() == 2 {
-                        let (l, _) = self.lower_expr(&args[0].value, StateContext::OutExpr);
-                        let (r, _) = self.lower_expr(&args[1].value, StateContext::OutExpr);
+                        let (l, _) = self.lower_expr(&args[0].value, StateContext::StatefulExpr);
+                        let (r, _) = self.lower_expr(&args[1].value, StateContext::StatefulExpr);
                         return (l, r);
                     } else {
                         self.error(
@@ -394,7 +526,7 @@ impl<'a> PatchLowerer<'a> {
                 }
             }
         }
-        let (m, _) = self.lower_expr(expr, StateContext::OutExpr);
+        let (m, _) = self.lower_expr(expr, StateContext::StatefulExpr);
         (m, m)
     }
 
@@ -409,6 +541,10 @@ impl<'a> PatchLowerer<'a> {
             ExprKind::Bool(b) => {
                 let idx = self.push_op(PatchOp::Const(if *b { 1.0 } else { 0.0 }));
                 (idx, DimType::Bool)
+            }
+            ExprKind::PitchLit { midi, .. } => {
+                let idx = self.push_op(PatchOp::Const(*midi as f32));
+                (idx, DimType::Pitch)
             }
             ExprKind::Ident(name) => {
                 if self.asset_names.contains(name) {
@@ -532,31 +668,22 @@ impl<'a> PatchLowerer<'a> {
                 self.lower_expr(base, StateContext::PureOnly)
             }
             ExprKind::Unary { op, expr: inner } => match op {
-                UnaryOp::Pos => self.lower_expr(inner, ctx),
+                UnaryOp::Pos => self.lower_expr(inner, ctx.nested()),
                 UnaryOp::Neg => {
-                    let sub_ctx = if ctx == StateContext::NodeRhs {
-                        StateContext::NodeRhs
-                    } else {
-                        StateContext::PureOnly
-                    };
-                    let (v, dim) = self.lower_expr(inner, sub_ctx);
+                    let (v, dim) = self.lower_expr(inner, ctx.nested());
                     let zero = self.push_op(PatchOp::Const(0.0));
                     let sub = self.push_op(PatchOp::Sub(zero, v));
                     (sub, dim)
                 }
                 UnaryOp::Not => {
-                    let (v, _) = self.lower_expr(inner, StateContext::PureOnly);
+                    let (v, _) = self.lower_expr(inner, ctx.nested());
                     let one = self.push_op(PatchOp::Const(1.0));
                     let sub = self.push_op(PatchOp::Sub(one, v));
                     (sub, DimType::Bool)
                 }
             },
             ExprKind::Binary { op, lhs, rhs } => {
-                let sub_ctx = match ctx {
-                    StateContext::NodeRhs => StateContext::NodeRhs,
-                    StateContext::OutExpr => StateContext::OutExpr,
-                    StateContext::PureOnly => StateContext::PureOnly,
-                };
+                let sub_ctx = ctx.nested();
                 let (l_idx, l_dim) = self.lower_expr(lhs, sub_ctx);
                 let (r_idx, r_dim) = self.lower_expr(rhs, sub_ctx);
                 match op {
@@ -618,25 +745,38 @@ impl<'a> PatchLowerer<'a> {
         span: ByteSpan,
         ctx: StateContext,
     ) -> (u16, DimType) {
-        // Enforce lexical `node` state identity!
-        if is_strict_stateful_op(path) && ctx != StateContext::NodeRhs {
+        // Enforce lexical `node` state identity:
+        // - `delay.read` must be the direct top-level RHS of `node <id> = delay.read(...)`
+        //   so `delay.write` can target it by name.
+        // - Other stateful operators and envelopes are permitted inside `node` RHS and `out`
+        //   (lowering in deterministic left-to-right post-order with monotonic `state_slot`s),
+        //   while remaining forbidden inside `let` bindings (`StateContext::PureOnly`).
+        if path == "delay.read" && ctx != StateContext::NodeTop {
+            self.error(
+                "E0210",
+                span,
+                "stateful operator `delay.read` inside `patch` must be bound directly via `node <id> = delay.read(...)`",
+            );
+        } else if (is_strict_stateful_op(path) || path == "delay.write") && !ctx.allows_stateful() {
             self.error(
                 "E0210",
                 span,
                 format!(
-                    "stateful operator `{path}` inside `patch` must be bound via lexical `node <id> = {path}(...)`"
+                    "stateful operator `{path}` inside `patch` cannot be bound via `let`; use lexical `node <id> = {path}(...)` or place it in a `node`/`out` expression"
                 ),
             );
         }
-        if is_env_op(path) && ctx == StateContext::PureOnly {
+        if is_env_op(path) && !ctx.allows_stateful() {
             self.error(
                 "E0210",
                 span,
                 format!(
-                    "stateful envelope `{path}` must be bound via `node <id> = {path}(...)` (or placed directly in `out`)"
+                    "stateful envelope `{path}` cannot be bound via `let`; use `node <id> = {path}(...)` or place it in a `node`/`out` expression"
                 ),
             );
         }
+
+        let arg_ctx = ctx.nested();
 
         match path {
             "detune" => {
@@ -679,14 +819,14 @@ impl<'a> PatchLowerer<'a> {
             "tanh" => {
                 let src = args
                     .first()
-                    .map(|a| self.lower_expr(&a.value, StateContext::PureOnly).0)
+                    .map(|a| self.lower_expr(&a.value, arg_ctx).0)
                     .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
                 (self.push_op(PatchOp::Tanh(src)), DimType::Signal)
             }
             "clip" => {
                 let src = args
                     .first()
-                    .map(|a| self.lower_expr(&a.value, StateContext::PureOnly).0)
+                    .map(|a| self.lower_expr(&a.value, arg_ctx).0)
                     .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
                 let min = args
                     .get(1)
@@ -702,17 +842,59 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "clamp" => {
-                let (src, sdim) = self.lower_arg_by_pos_or_name(args, 0, "src", 0.0, DimType::Signal);
-                let (min, _) = self.lower_arg_by_pos_or_name(args, 1, "min", -1.0, sdim);
-                let (max, _) = self.lower_arg_by_pos_or_name(args, 2, "max", 1.0, sdim);
+                let (src, sdim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "src", 0.0, DimType::Signal, arg_ctx);
+                let (min, _) =
+                    self.lower_arg_by_pos_or_name(args, 1, "min", -1.0, sdim, arg_ctx);
+                let (max, _) =
+                    self.lower_arg_by_pos_or_name(args, 2, "max", 1.0, sdim, arg_ctx);
                 (self.push_op(PatchOp::Clamp { src, min, max }), sdim)
             }
+            "max" | "min" => {
+                let (mut acc, mut acc_dim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "a", 0.0, DimType::Scalar, arg_ctx);
+                let (b, b_dim) =
+                    self.lower_arg_by_pos_or_name(args, 1, "b", 0.0, acc_dim, arg_ctx);
+                let mut rhs_list = vec![(b, b_dim)];
+                if args.iter().all(|a| a.name.is_none()) && args.len() > 2 {
+                    for extra in &args[2..] {
+                        rhs_list.push(self.lower_expr(&extra.value, arg_ctx));
+                    }
+                }
+                for (rhs, rhs_dim) in rhs_list {
+                    acc_dim = match check_add_sub(acc_dim, rhs_dim) {
+                        Ok(d) => d,
+                        Err(msg) => {
+                            self.error("E0201", span, format!("`{path}`: {msg}"));
+                            DimType::Any
+                        }
+                    };
+                    acc = if path == "max" {
+                        let hi = self.push_op(PatchOp::Const(f32::MAX));
+                        self.push_op(PatchOp::Clamp {
+                            src: acc,
+                            min: rhs,
+                            max: hi,
+                        })
+                    } else {
+                        let lo = self.push_op(PatchOp::Const(-f32::MAX));
+                        self.push_op(PatchOp::Clamp {
+                            src: acc,
+                            min: lo,
+                            max: rhs,
+                        })
+                    };
+                }
+                (acc, acc_dim)
+            }
             "abs" => {
-                let (src, dim) = self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal);
+                let (src, dim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal, arg_ctx);
                 (self.push_op(PatchOp::Abs(src)), dim)
             }
             "recip" => {
-                let (src, dim) = self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar);
+                let (src, dim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
                 let out_dim = match dim {
                     DimType::Hz => DimType::Seconds,
                     DimType::Seconds => DimType::Hz,
@@ -721,19 +903,82 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(PatchOp::Recip(src)), out_dim)
             }
             "exp2" => {
-                let (src, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Scalar);
+                let (src, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Scalar, arg_ctx);
                 (self.push_op(PatchOp::Exp2(src)), DimType::Signal)
             }
             "log2" => {
-                let (src, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar);
+                let (src, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
                 (self.push_op(PatchOp::Log2(src)), DimType::Signal)
             }
             "sqrt" => {
-                let (src, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar);
+                let (src, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
                 (self.push_op(PatchOp::Sqrt(src)), DimType::Signal)
             }
+            "exp" => {
+                let (x, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Scalar, arg_ctx);
+                let log2_e = self.push_op(PatchOp::Const(std::f32::consts::LOG2_E));
+                let scaled = self.push_op(PatchOp::Mul(x, log2_e));
+                (self.push_op(PatchOp::Exp2(scaled)), DimType::Signal)
+            }
+            "ln" | "log" => {
+                let (x, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let l2 = self.push_op(PatchOp::Log2(x));
+                let ln_2 = self.push_op(PatchOp::Const(std::f32::consts::LN_2));
+                (self.push_op(PatchOp::Mul(l2, ln_2)), DimType::Signal)
+            }
+            "pow" => {
+                let (base, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "base", 1.0, DimType::Scalar, arg_ctx);
+                let (exp, _) =
+                    self.lower_arg_by_pos_or_name(args, 1, "exp", 1.0, DimType::Scalar, arg_ctx);
+                let l2 = self.push_op(PatchOp::Log2(base));
+                let prod = self.push_op(PatchOp::Mul(l2, exp));
+                (self.push_op(PatchOp::Exp2(prod)), DimType::Signal)
+            }
+            "db_to_lin" | "gain_of" => {
+                let (db, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "db", 0.0, DimType::Db, arg_ctx);
+                let scale = self.push_op(PatchOp::Const(std::f32::consts::LOG2_10 / 20.0));
+                let prod = self.push_op(PatchOp::Mul(db, scale));
+                (self.push_op(PatchOp::Exp2(prod)), DimType::Scalar)
+            }
+            "lin_to_db" | "db_of" => {
+                let (x, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let l2 = self.push_op(PatchOp::Log2(x));
+                let scale = self.push_op(PatchOp::Const(20.0 / std::f32::consts::LOG2_10));
+                (self.push_op(PatchOp::Mul(l2, scale)), DimType::Db)
+            }
+            "midi_to_hz" => {
+                let (m, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "midi", 69.0, DimType::Scalar, arg_ctx);
+                let c69 = self.push_op(PatchOp::Const(69.0));
+                let diff = self.push_op(PatchOp::Sub(m, c69));
+                let inv12 = self.push_op(PatchOp::Const(1.0 / 12.0));
+                let oct = self.push_op(PatchOp::Mul(diff, inv12));
+                let ratio = self.push_op(PatchOp::Exp2(oct));
+                let c440 = self.push_op(PatchOp::Const(440.0));
+                (self.push_op(PatchOp::Mul(c440, ratio)), DimType::Hz)
+            }
+            "hz_to_midi" => {
+                let (hz, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "hz", 440.0, DimType::Hz, arg_ctx);
+                let inv440 = self.push_op(PatchOp::Const(1.0 / 440.0));
+                let ratio = self.push_op(PatchOp::Mul(hz, inv440));
+                let oct = self.push_op(PatchOp::Log2(ratio));
+                let c12 = self.push_op(PatchOp::Const(12.0));
+                let semi = self.push_op(PatchOp::Mul(oct, c12));
+                let c69 = self.push_op(PatchOp::Const(69.0));
+                (self.push_op(PatchOp::Add(c69, semi)), DimType::Scalar)
+            }
             "sin" => {
-                let (x, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal);
+                let (x, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal, arg_ctx);
                 let inv_tau = self.push_op(PatchOp::Const(1.0 / std::f32::consts::TAU));
                 let phase = self.push_op(PatchOp::Mul(x, inv_tau));
                 let zero = self.push_op(PatchOp::Const(0.0));
@@ -752,7 +997,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "cos" => {
-                let (x, _) = self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal);
+                let (x, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal, arg_ctx);
                 let inv_tau = self.push_op(PatchOp::Const(1.0 / std::f32::consts::TAU));
                 let scaled = self.push_op(PatchOp::Mul(x, inv_tau));
                 let quarter = self.push_op(PatchOp::Const(0.25));
@@ -775,9 +1021,16 @@ impl<'a> PatchLowerer<'a> {
             "lfo.sync" => {
                 let (rate_beats, _) = if self.find_arg_by_pos_or_name(args, 0, "rate_beats").is_some()
                 {
-                    self.lower_arg_by_pos_or_name(args, 0, "rate_beats", 1.0, DimType::Scalar)
+                    self.lower_arg_by_pos_or_name(
+                        args,
+                        0,
+                        "rate_beats",
+                        1.0,
+                        DimType::Scalar,
+                        arg_ctx,
+                    )
                 } else {
-                    self.lower_arg_by_pos_or_name(args, 0, "rate", 1.0, DimType::Scalar)
+                    self.lower_arg_by_pos_or_name(args, 0, "rate", 1.0, DimType::Scalar, arg_ctx)
                 };
                 let wf_expr = self
                     .find_arg_by_pos_or_name(args, 1, "wave")
@@ -786,7 +1039,7 @@ impl<'a> PatchLowerer<'a> {
                     .map(|e| self.parse_waveform_code(e))
                     .unwrap_or(0);
                 let (phase_off, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "phase", 0.0, DimType::Scalar);
+                    self.lower_arg_by_pos_or_name(args, 2, "phase", 0.0, DimType::Scalar, arg_ctx);
                 let beats = self.push_op(PatchOp::SongBeats);
                 let prod = self.push_op(PatchOp::Mul(beats, rate_beats));
                 let total_phase = self.push_op(PatchOp::Add(prod, phase_off));
@@ -834,7 +1087,7 @@ impl<'a> PatchLowerer<'a> {
                 );
                 let src = args
                     .first()
-                    .map(|a| self.lower_expr(&a.value, ctx).0)
+                    .map(|a| self.lower_expr(&a.value, arg_ctx).0)
                     .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
                 (src, DimType::Stereo)
             }
@@ -843,7 +1096,8 @@ impl<'a> PatchLowerer<'a> {
                 let waveform = wf_expr
                     .map(|e| self.parse_waveform_code(e))
                     .unwrap_or(0);
-                let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 1, "freq", 440.0, DimType::Hz);
+                let (freq, fdim) =
+                    self.lower_arg_by_pos_or_name(args, 1, "freq", 440.0, DimType::Hz, arg_ctx);
                 if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
                     self.error(
                         "E0201",
@@ -851,9 +1105,12 @@ impl<'a> PatchLowerer<'a> {
                         format!("`osc` frequency expects `Hz`, found `{fdim}`"),
                     );
                 }
-                let (duty, _) = self.lower_arg_by_pos_or_name(args, 2, "duty", 0.5, DimType::Ratio);
-                let (fm, _) = self.lower_arg_by_pos_or_name(args, 3, "fm", 0.0, DimType::Signal);
-                let (phase, _) = self.lower_arg_by_pos_or_name(args, 4, "phase", 0.0, DimType::Signal);
+                let (duty, _) =
+                    self.lower_arg_by_pos_or_name(args, 2, "duty", 0.5, DimType::Ratio, arg_ctx);
+                let (fm, _) =
+                    self.lower_arg_by_pos_or_name(args, 3, "fm", 0.0, DimType::Signal, arg_ctx);
+                let (phase, _) =
+                    self.lower_arg_by_pos_or_name(args, 4, "phase", 0.0, DimType::Signal, arg_ctx);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::Osc {
@@ -868,7 +1125,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "osc.sine" | "osc.saw" => {
-                let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz);
+                let (freq, fdim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz, arg_ctx);
                 if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
                     self.error(
                         "E0201",
@@ -884,7 +1142,8 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(op), DimType::Signal)
             }
             "osc.triangle" | "osc.tri" => {
-                let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz);
+                let (freq, fdim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz, arg_ctx);
                 if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
                     self.error(
                         "E0201",
@@ -909,7 +1168,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "osc.square" => {
-                let (freq, fdim) = self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz);
+                let (freq, fdim) =
+                    self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz, arg_ctx);
                 if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
                     self.error(
                         "E0201",
@@ -917,7 +1177,8 @@ impl<'a> PatchLowerer<'a> {
                         format!("`osc.square` frequency expects `Hz`, found `{fdim}`"),
                     );
                 }
-                let (duty, _) = self.lower_arg_by_pos_or_name(args, 1, "duty", 0.5, DimType::Ratio);
+                let (duty, _) =
+                    self.lower_arg_by_pos_or_name(args, 1, "duty", 0.5, DimType::Ratio, arg_ctx);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::OscSquare {
@@ -936,17 +1197,18 @@ impl<'a> PatchLowerer<'a> {
                 let table_idx = self.wavetables.len() as u16;
                 self.wavetables.push(frames);
                 let (freq, _) = if let Some(fe) = self.find_arg_by_pos_or_name(args, 1, "freq") {
-                    self.lower_expr(fe, StateContext::PureOnly)
+                    self.lower_expr(fe, arg_ctx)
                 } else {
                     (self.push_op(PatchOp::NoteFreq), DimType::Hz)
                 };
                 let (position, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "position", 0.0, DimType::Ratio);
+                    self.lower_arg_by_pos_or_name(args, 2, "position", 0.0, DimType::Ratio, arg_ctx);
                 let warp_mode = self
                     .find_arg_by_pos_or_name(args, 3, "warp_mode")
                     .map(|e| self.parse_warp_mode_code(e))
                     .unwrap_or(0);
-                let (warp, _) = self.lower_arg_by_pos_or_name(args, 4, "warp", 0.0, DimType::Ratio);
+                let (warp, _) =
+                    self.lower_arg_by_pos_or_name(args, 4, "warp", 0.0, DimType::Ratio, arg_ctx);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::Wavetable {
@@ -961,7 +1223,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "shape" => {
-                let (src, _) = self.lower_arg_by_pos_or_name(args, 0, "src", 0.0, DimType::Signal);
+                let (src, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "src", 0.0, DimType::Signal, arg_ctx);
                 let points = self
                     .find_arg_by_pos_or_name(args, 1, "points")
                     .map(|e| self.extract_shape_points(e))
@@ -989,11 +1252,16 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "bow_junction" => {
-                let (v_h, _) = self.lower_arg_by_pos_or_name(args, 0, "v_h", 0.0, DimType::Signal);
-                let (v_bow, _) = self.lower_arg_by_pos_or_name(args, 1, "v_bow", 0.2, DimType::Signal);
-                let (force, _) = self.lower_arg_by_pos_or_name(args, 2, "force", 0.5, DimType::Signal);
-                let (v_hr, _) = self.lower_arg_by_pos_or_name(args, 3, "v_hr", 0.0, DimType::Signal);
-                let (z_eff, _) = self.lower_arg_by_pos_or_name(args, 4, "z_eff", 1.0, DimType::Scalar);
+                let (v_h, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "v_h", 0.0, DimType::Signal, arg_ctx);
+                let (v_bow, _) =
+                    self.lower_arg_by_pos_or_name(args, 1, "v_bow", 0.2, DimType::Signal, arg_ctx);
+                let (force, _) =
+                    self.lower_arg_by_pos_or_name(args, 2, "force", 0.5, DimType::Signal, arg_ctx);
+                let (v_hr, _) =
+                    self.lower_arg_by_pos_or_name(args, 3, "v_hr", 0.0, DimType::Signal, arg_ctx);
+                let (z_eff, _) =
+                    self.lower_arg_by_pos_or_name(args, 4, "z_eff", 1.0, DimType::Scalar, arg_ctx);
                 let (mu_s, _) = self.const_arg_by_pos_or_name(args, 5, "mu_s", 0.8, DimType::Scalar);
                 let (mu_d, _) = self.const_arg_by_pos_or_name(args, 6, "mu_d", 0.35, DimType::Scalar);
                 let (v0, _) = self.const_arg_by_pos_or_name(args, 7, "v0", 0.02, DimType::Scalar);
@@ -1016,10 +1284,12 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "resonator" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
-                let (freq_hz, _) = self.lower_arg_by_pos_or_name(args, 1, "freq", 440.0, DimType::Hz);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
+                let (freq_hz, _) =
+                    self.lower_arg_by_pos_or_name(args, 1, "freq", 440.0, DimType::Hz, arg_ctx);
                 let (decay_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "decay", 0.5, DimType::Seconds);
+                    self.lower_arg_by_pos_or_name(args, 2, "decay", 0.5, DimType::Seconds, arg_ctx);
                 let state_slot = self.alloc_state(2);
                 (
                     self.push_op(PatchOp::Resonator {
@@ -1032,8 +1302,14 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "delay.read" => {
-                let (delay_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "delay_s", 0.01, DimType::Seconds);
+                let (delay_s, _) = self.lower_arg_by_pos_or_name(
+                    args,
+                    0,
+                    "delay_s",
+                    0.01,
+                    DimType::Seconds,
+                    arg_ctx,
+                );
                 let (max_s, _) =
                     self.const_arg_by_pos_or_name(args, 1, "max_s", 0.1, DimType::Seconds);
                 let interp = self
@@ -1062,11 +1338,18 @@ impl<'a> PatchLowerer<'a> {
                         }
                     })
                     .unwrap_or((0, 0));
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 1, "input", 0.0, DimType::Signal);
-                let (feedback, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "feedback", 1.0, DimType::Ratio);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 1, "input", 0.0, DimType::Signal, arg_ctx);
+                let (feedback, _) = self.lower_arg_by_pos_or_name(
+                    args,
+                    2,
+                    "feedback",
+                    1.0,
+                    DimType::Ratio,
+                    arg_ctx,
+                );
                 let (damping, _) =
-                    self.lower_arg_by_pos_or_name(args, 3, "damping", 0.0, DimType::Ratio);
+                    self.lower_arg_by_pos_or_name(args, 3, "damping", 0.0, DimType::Ratio, arg_ctx);
                 let write_idx = self.push_op(PatchOp::DelayWrite {
                     delay_slot,
                     input,
@@ -1084,9 +1367,10 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "filter.svf_lp" | "filter.svf_hp" | "filter.svf_bp" | "filter.notch" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
                 let (cutoff_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 1000.0, DimType::Hz);
+                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 1000.0, DimType::Hz, arg_ctx);
                 if !cdim.is_compatible_with(DimType::Hz) {
                     self.error(
                         "E0201",
@@ -1094,7 +1378,8 @@ impl<'a> PatchLowerer<'a> {
                         format!("`{path}` cutoff expects `Hz`, found `{cdim}`"),
                     );
                 }
-                let (q, _) = self.lower_arg_by_pos_or_name(args, 2, "q", 0.707, DimType::Scalar);
+                let (q, _) =
+                    self.lower_arg_by_pos_or_name(args, 2, "q", 0.707, DimType::Scalar, arg_ctx);
                 let state_slot = self.alloc_state(2);
                 let op = match path {
                     "filter.svf_lp" => PatchOp::FilterSvfLp {
@@ -1125,9 +1410,10 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(op), DimType::Signal)
             }
             "filter.one_pole_lp" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
                 let (cutoff_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 1000.0, DimType::Hz);
+                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 1000.0, DimType::Hz, arg_ctx);
                 if !cdim.is_compatible_with(DimType::Hz) {
                     self.error(
                         "E0201",
@@ -1146,9 +1432,10 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "filter.one_pole_hp" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
                 let (cutoff_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 30.0, DimType::Hz);
+                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 30.0, DimType::Hz, arg_ctx);
                 if !cdim.is_compatible_with(DimType::Hz) {
                     self.error(
                         "E0201",
@@ -1167,9 +1454,10 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "filter.allpass1" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
                 let (freq_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "freq", 1000.0, DimType::Hz);
+                    self.lower_arg_by_pos_or_name(args, 1, "freq", 1000.0, DimType::Hz, arg_ctx);
                 if !cdim.is_compatible_with(DimType::Hz) {
                     self.error(
                         "E0201",
@@ -1252,11 +1540,12 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "slew" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
                 let (rise_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "rise", 0.01, DimType::Seconds);
+                    self.lower_arg_by_pos_or_name(args, 1, "rise", 0.01, DimType::Seconds, arg_ctx);
                 let (fall_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "fall", 0.01, DimType::Seconds);
+                    self.lower_arg_by_pos_or_name(args, 2, "fall", 0.01, DimType::Seconds, arg_ctx);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::Slew {
@@ -1269,9 +1558,10 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "hold" => {
-                let (input, _) = self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal);
+                let (input, _) =
+                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
                 let (rate_hz, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "rate_hz", 10.0, DimType::Hz);
+                    self.lower_arg_by_pos_or_name(args, 1, "rate_hz", 10.0, DimType::Hz, arg_ctx);
                 let state_slot = self.alloc_state(2);
                 (
                     self.push_op(PatchOp::Hold {
@@ -1290,7 +1580,7 @@ impl<'a> PatchLowerer<'a> {
                 let (ch, _) =
                     self.const_arg_by_pos_or_name(args, 1, "channel", 0.0, DimType::Scalar);
                 let (speed, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "speed", 1.0, DimType::Scalar);
+                    self.lower_arg_by_pos_or_name(args, 2, "speed", 1.0, DimType::Scalar, arg_ctx);
                 let state_slot = self.alloc_state(4);
                 (
                     self.push_op(PatchOp::ZoneReader {
@@ -1303,9 +1593,9 @@ impl<'a> PatchLowerer<'a> {
             }
             "waveguide.string" => {
                 let (excite, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "excite", 0.0, DimType::Signal);
+                    self.lower_arg_by_pos_or_name(args, 0, "excite", 0.0, DimType::Signal, arg_ctx);
                 let (freq_hz, fdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "freq", 220.0, DimType::Hz);
+                    self.lower_arg_by_pos_or_name(args, 1, "freq", 220.0, DimType::Hz, arg_ctx);
                 if !fdim.is_compatible_with(DimType::Hz) {
                     self.error(
                         "E0201",
@@ -1313,10 +1603,16 @@ impl<'a> PatchLowerer<'a> {
                         format!("`waveguide.string` frequency expects `Hz`, found `{fdim}`"),
                     );
                 }
-                let (feedback, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "feedback", 0.992, DimType::Ratio);
+                let (feedback, _) = self.lower_arg_by_pos_or_name(
+                    args,
+                    2,
+                    "feedback",
+                    0.992,
+                    DimType::Ratio,
+                    arg_ctx,
+                );
                 let (damping, _) =
-                    self.lower_arg_by_pos_or_name(args, 3, "damping", 0.3, DimType::Ratio);
+                    self.lower_arg_by_pos_or_name(args, 3, "damping", 0.3, DimType::Ratio, arg_ctx);
                 let delay_slot = self.alloc_delay();
                 (
                     self.push_op(PatchOp::WaveguideString {
@@ -1330,10 +1626,16 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             _ => {
+                let label = if path.is_empty() { "<expr>" } else { path };
+                self.error(
+                    "E0213",
+                    span,
+                    format!("unknown or unsupported call `{label}(...)` inside real-time `patch`"),
+                );
                 for a in args {
-                    self.lower_expr(&a.value, StateContext::PureOnly);
+                    self.lower_expr(&a.value, arg_ctx);
                 }
-                (self.push_op(PatchOp::Const(0.0)), DimType::Signal)
+                (self.push_op(PatchOp::Const(0.0)), DimType::Any)
             }
         }
     }
@@ -1364,16 +1666,17 @@ impl<'a> PatchLowerer<'a> {
         name: &str,
         default_val: f32,
         default_dim: DimType,
+        ctx: StateContext,
     ) -> (u16, DimType) {
         if let Some(named) = args
             .iter()
             .find(|a| a.name.as_ref().is_some_and(|n| n.name == name))
         {
-            return self.lower_expr(&named.value, StateContext::PureOnly);
+            return self.lower_expr(&named.value, ctx);
         }
         let positional: Vec<&CallArg> = args.iter().filter(|a| a.name.is_none()).collect();
         if let Some(a) = positional.get(pos) {
-            return self.lower_expr(&a.value, StateContext::PureOnly);
+            return self.lower_expr(&a.value, ctx);
         }
         (self.push_op(PatchOp::Const(default_val)), default_dim)
     }
@@ -1442,13 +1745,28 @@ impl<'a> PatchLowerer<'a> {
         }
     }
 
+    fn resolve_local_table_expr(&self, expr: &Expr) -> Expr {
+        let mut cur = expr.clone();
+        for _ in 0..8 {
+            if let ExprKind::Ident(name) = &cur.kind
+                && let Some(next) = self.local_table_exprs.get(name)
+            {
+                cur = next.clone();
+                continue;
+            }
+            break;
+        }
+        cur
+    }
+
     fn extract_shape_points(&mut self, expr: &Expr) -> Vec<[f32; 2]> {
-        if let Some(name) = expr_dotted_name(expr) {
+        let resolved = self.resolve_local_table_expr(expr);
+        if let Some(name) = expr_dotted_name(&resolved) {
             if let Some(tbl) = self.extern_data.shape_tables.get(&name) {
                 return tbl.clone();
             }
         }
-        if let ExprKind::List(items) = &expr.kind {
+        if let ExprKind::List(items) = &resolved.kind {
             let mut pts = Vec::with_capacity(items.len());
             for it in items {
                 if let ExprKind::List(pair) = &it.kind {
@@ -1467,12 +1785,13 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn extract_wavetable_frames(&mut self, expr: &Expr) -> Vec<Vec<f32>> {
-        if let Some(name) = expr_dotted_name(expr) {
+        let resolved = self.resolve_local_table_expr(expr);
+        if let Some(name) = expr_dotted_name(&resolved) {
             if let Some(tbl) = self.extern_data.wavetables.get(&name) {
                 return tbl.clone();
             }
         }
-        if let ExprKind::List(frames) = &expr.kind {
+        if let ExprKind::List(frames) = &resolved.kind {
             let mut out = Vec::with_capacity(frames.len());
             for fr in frames {
                 if let ExprKind::List(samples) = &fr.kind {
@@ -1493,8 +1812,9 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn extract_mseg_segments(&mut self, expr: &Expr) -> Vec<(f32, f32, f32)> {
+        let resolved = self.resolve_local_table_expr(expr);
         let mut segs = Vec::new();
-        if let ExprKind::List(items) = &expr.kind {
+        if let ExprKind::List(items) = &resolved.kind {
             for it in items {
                 if let ExprKind::List(tup) = &it.kind {
                     if tup.len() >= 2 {
@@ -1523,13 +1843,14 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn extract_sample_zones(&mut self, expr: &Expr) -> Vec<SampleZoneSpec> {
-        if let Some(name) = expr_dotted_name(expr) {
+        let resolved = self.resolve_local_table_expr(expr);
+        if let Some(name) = expr_dotted_name(&resolved) {
             if let Some(zones) = self.extern_data.sample_zones.get(&name) {
                 return zones.clone();
             }
         }
         let mut out = Vec::new();
-        if let ExprKind::List(items) = &expr.kind {
+        if let ExprKind::List(items) = &resolved.kind {
             for it in items {
                 if let ExprKind::Record(entries) = &it.kind {
                     let mut z = SampleZoneSpec::default();
@@ -1634,4 +1955,223 @@ fn is_strict_stateful_op(path: &str) -> bool {
 
 fn is_env_op(path: &str) -> bool {
     path.starts_with("env.")
+}
+
+fn is_table_arg(path: &str, pos_idx: Option<usize>, arg_name: Option<&str>) -> bool {
+    match path {
+        "shape" => arg_name == Some("points") || (arg_name.is_none() && pos_idx == Some(1)),
+        "wavetable" => arg_name == Some("frames") || (arg_name.is_none() && pos_idx == Some(0)),
+        "zone_reader" => arg_name == Some("zones") || (arg_name.is_none() && pos_idx == Some(0)),
+        "env.mseg" => {
+            matches!(arg_name, Some("attack" | "release"))
+                || (arg_name.is_none() && matches!(pos_idx, Some(0 | 1)))
+        }
+        _ => false,
+    }
+}
+
+fn collect_stmt_ident_uses(
+    stmt: &Stmt,
+    table_uses: &mut BTreeSet<String>,
+    signal_uses: &mut BTreeSet<String>,
+) {
+    match stmt {
+        Stmt::Let(ld) => collect_expr_ident_uses(&ld.value, table_uses, signal_uses),
+        Stmt::Node(ns) => collect_expr_ident_uses(&ns.value, table_uses, signal_uses),
+        Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => {
+            collect_expr_ident_uses(e, table_uses, signal_uses);
+        }
+        Stmt::Return(None, _) => {}
+    }
+}
+
+fn collect_expr_ident_uses(
+    expr: &Expr,
+    table_uses: &mut BTreeSet<String>,
+    signal_uses: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Ident(id) => {
+            signal_uses.insert(id.clone());
+        }
+        ExprKind::Field { base, .. } => {
+            collect_expr_ident_uses(base, table_uses, signal_uses);
+        }
+        ExprKind::Index { base, index } => {
+            collect_expr_ident_uses(base, table_uses, signal_uses);
+            collect_expr_ident_uses(index, table_uses, signal_uses);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Spread(inner)
+        | ExprKind::PrefixCmp { rhs: inner, .. } => {
+            collect_expr_ident_uses(inner, table_uses, signal_uses);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_ident_uses(lhs, table_uses, signal_uses);
+            collect_expr_ident_uses(rhs, table_uses, signal_uses);
+        }
+        ExprKind::Call { callee, args } => {
+            let path = expr_dotted_name(callee).unwrap_or_default();
+            let mut pos_idx = 0usize;
+            for arg in args {
+                let this_pos = if arg.name.is_none() {
+                    let p = pos_idx;
+                    pos_idx += 1;
+                    Some(p)
+                } else {
+                    None
+                };
+                let arg_name = arg.name.as_ref().map(|n| n.name.as_str());
+                if is_table_arg(&path, this_pos, arg_name) {
+                    if let ExprKind::Ident(id) = &arg.value.kind {
+                        table_uses.insert(id.clone());
+                    }
+                    continue;
+                }
+                collect_expr_ident_uses(&arg.value, table_uses, signal_uses);
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                collect_expr_ident_uses(item, table_uses, signal_uses);
+            }
+        }
+        ExprKind::Record(entries) => {
+            for entry in entries {
+                match entry {
+                    RecordEntry::Field { value, .. } => {
+                        collect_expr_ident_uses(value, table_uses, signal_uses);
+                    }
+                    RecordEntry::Spread { expr: e, .. } => {
+                        collect_expr_ident_uses(e, table_uses, signal_uses);
+                    }
+                }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_ident_uses(cond, table_uses, signal_uses);
+            collect_expr_ident_uses(then_branch, table_uses, signal_uses);
+            if let Some(eb) = else_branch {
+                collect_expr_ident_uses(eb, table_uses, signal_uses);
+            }
+        }
+        ExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                collect_stmt_ident_uses(s, table_uses, signal_uses);
+            }
+            if let Some(t) = tail {
+                collect_expr_ident_uses(t, table_uses, signal_uses);
+            }
+        }
+        ExprKind::Lambda { body, .. } => {
+            collect_expr_ident_uses(body, table_uses, signal_uses);
+        }
+        ExprKind::Number { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::PitchLit { .. }
+        | ExprKind::Score(_)
+        | ExprKind::Drums(_) => {}
+    }
+}
+
+fn expr_contains_stateful_op(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            let path = expr_dotted_name(callee).unwrap_or_default();
+            if is_strict_stateful_op(&path) || is_env_op(&path) || path == "delay.write" {
+                return true;
+            }
+            args.iter().any(|a| expr_contains_stateful_op(&a.value))
+        }
+        ExprKind::Field { base, .. } => expr_contains_stateful_op(base),
+        ExprKind::Index { base, index } => {
+            expr_contains_stateful_op(base) || expr_contains_stateful_op(index)
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Spread(inner)
+        | ExprKind::PrefixCmp { rhs: inner, .. } => expr_contains_stateful_op(inner),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_contains_stateful_op(lhs) || expr_contains_stateful_op(rhs)
+        }
+        ExprKind::List(items) => items.iter().any(expr_contains_stateful_op),
+        ExprKind::Record(entries) => entries.iter().any(|e| match e {
+            RecordEntry::Field { value, .. } => expr_contains_stateful_op(value),
+            RecordEntry::Spread { expr: s, .. } => expr_contains_stateful_op(s),
+        }),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_stateful_op(cond)
+                || expr_contains_stateful_op(then_branch)
+                || else_branch.as_deref().is_some_and(expr_contains_stateful_op)
+        }
+        ExprKind::Block { stmts, tail } => {
+            stmts.iter().any(|s| match s {
+                Stmt::Let(ld) => expr_contains_stateful_op(&ld.value),
+                Stmt::Node(ns) => expr_contains_stateful_op(&ns.value),
+                Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => {
+                    expr_contains_stateful_op(e)
+                }
+                Stmt::Return(None, _) => false,
+            }) || tail.as_deref().is_some_and(expr_contains_stateful_op)
+        }
+        ExprKind::Lambda { body, .. } => expr_contains_stateful_op(body),
+        ExprKind::Number { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::PitchLit { .. }
+        | ExprKind::Ident(_)
+        | ExprKind::Score(_)
+        | ExprKind::Drums(_) => false,
+    }
+}
+
+/// Identifies `let` statements inside a `patch` whose bindings are used exclusively
+/// in compile-time table positions (`shape(..., points)`, `wavetable(frames, ...)`,
+/// `zone_reader(zones, ...)`, `env.mseg(attack, release, ...)`).
+fn collect_table_only_let_indices(stmts: &[Stmt], out_expr: Option<&Expr>) -> BTreeSet<usize> {
+    let mut table_uses = BTreeSet::new();
+    let mut signal_uses = BTreeSet::new();
+    let mut table_let_indices = BTreeSet::new();
+
+    if let Some(e) = out_expr {
+        collect_expr_ident_uses(e, &mut table_uses, &mut signal_uses);
+    }
+
+    for (idx, stmt) in stmts.iter().enumerate().rev() {
+        match stmt {
+            Stmt::Let(ld) => {
+                let name = &ld.name.name;
+                let is_table_only = table_uses.contains(name) && !signal_uses.contains(name);
+                table_uses.remove(name);
+                signal_uses.remove(name);
+                if is_table_only && !expr_contains_stateful_op(&ld.value) {
+                    table_let_indices.insert(idx);
+                    if let ExprKind::Ident(rhs_id) = &ld.value.kind {
+                        table_uses.insert(rhs_id.clone());
+                    }
+                } else {
+                    collect_expr_ident_uses(&ld.value, &mut table_uses, &mut signal_uses);
+                }
+            }
+            Stmt::Node(ns) => {
+                table_uses.remove(&ns.name.name);
+                signal_uses.remove(&ns.name.name);
+                collect_expr_ident_uses(&ns.value, &mut table_uses, &mut signal_uses);
+            }
+            Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => {
+                collect_expr_ident_uses(e, &mut table_uses, &mut signal_uses);
+            }
+            Stmt::Return(None, _) => {}
+        }
+    }
+
+    table_let_indices
 }
