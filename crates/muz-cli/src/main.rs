@@ -460,6 +460,30 @@ pub fn run_check(path: &Path) -> Result<String> {
     Ok(report)
 }
 
+fn format_static_check_warning(w: &GateMetric) -> String {
+    let sec_suffix = w
+        .section
+        .as_deref()
+        .map(|s| format!(" in section `{s}`"))
+        .unwrap_or_default();
+    if w.gate_id == "target.unresolved" {
+        format!(
+            "warning[check:{}]: target `{}`{sec_suffix} did not match any part or bound track",
+            w.gate_id, w.target
+        )
+    } else if let Some(threshold) = w.threshold {
+        format!(
+            "warning[check:{}]: target `{}`{sec_suffix} reported static check warning (value={:.3}, threshold={:.3})",
+            w.gate_id, w.target, w.value, threshold
+        )
+    } else {
+        format!(
+            "warning[check:{}]: target `{}`{sec_suffix} reported static check warning (value={:.3})",
+            w.gate_id, w.target, w.value
+        )
+    }
+}
+
 pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
     let ws = compile_or_report(path)?;
     let topo = ensure_renderable_topology(&ws);
@@ -490,6 +514,10 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             m.value = sanitize_json_f64(m.value);
             m.threshold = m.threshold.map(sanitize_json_f64);
         }
+        let warnings: Vec<&GateMetric> = metrics
+            .iter()
+            .filter(|m| m.severity == GateSeverity::Warn)
+            .collect();
         let failures: Vec<&GateMetric> = metrics
             .iter()
             .filter(|m| m.severity == GateSeverity::Fail)
@@ -498,8 +526,15 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         if opts.json {
             return Ok((serde_json::to_string_pretty(&metrics)?, failed));
         }
+        let mut warn_lines = Vec::with_capacity(warnings.len());
+        for w in &warnings {
+            let line = format_static_check_warning(w);
+            eprintln!("{line}");
+            warn_lines.push(line);
+        }
         if failed {
-            let mut err_lines = Vec::with_capacity(failures.len());
+            let mut err_lines = Vec::with_capacity(warn_lines.len() + failures.len());
+            err_lines.extend(warn_lines);
             for f in &failures {
                 let line = format!(
                     "error[check:{}]: target `{}` failed static check (value={:.3}, threshold={:?})",
@@ -524,7 +559,11 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             ws.topology.tracks.len(),
             total_checks,
         );
-        return Ok((summary, false));
+        if warn_lines.is_empty() {
+            return Ok((summary, false));
+        }
+        warn_lines.push(summary);
+        return Ok((warn_lines.join("\n"), false));
     }
 
     // Audio mode: render master + stems through exact RenderHorizon graph and run acoustic checks
@@ -1181,16 +1220,22 @@ fn build_vocal_synth_requests(
 ) -> Result<Vec<VocalSynthRequest>> {
     let perf = ws.part_performance.get(part_id);
     let dev_opts = dev.and_then(|d| ws.device_vocal_opts.get(&d.node_id));
-    let part_vibrato = perf.and_then(|p| {
-        p.modifiers.iter().rev().find_map(|m| match m {
-            PerformModifier::Vibrato {
-                rate_hz,
-                depth_cents,
-                delay_s,
-            } => Some((*rate_hz as f32, *depth_cents as f32, *delay_s as f32)),
-            _ => None,
+    let section_modes = ws.part_section_voice_modes.get(part_id);
+    let has_section_modes = section_modes.is_some_and(|list| !list.is_empty());
+    let unsectioned_part_vibrato = (!has_section_modes)
+        .then(|| {
+            perf.and_then(|p| {
+                p.modifiers.iter().rev().find_map(|m| match m {
+                    PerformModifier::Vibrato {
+                        rate_hz,
+                        depth_cents,
+                        delay_s,
+                    } => Some((*rate_hz as f32, *depth_cents as f32, *delay_s as f32)),
+                    _ => None,
+                })
+            })
         })
-    });
+        .flatten();
 
     let mut prev_by_id = BTreeMap::new();
     for t in tones {
@@ -1201,10 +1246,27 @@ fn build_vocal_synth_requests(
     let mut group_notes: BTreeMap<VocalGroupKey, Vec<VocalNoteSegment>> = BTreeMap::new();
 
     for t in tones {
-        let sec_vm = ws.section_voice_mode_at(part_id, t.tick_span.start);
         let mut eff_opts = dev_opts.cloned().unwrap_or_default();
-        if let Some(svm) = sec_vm {
-            eff_opts.merge_from(&svm.synth_opts);
+        if let Some((rate, depth, delay)) = unsectioned_part_vibrato {
+            eff_opts.vibrato_rate_hz = Some(rate);
+            eff_opts.vibrato_depth_cents = Some(depth);
+            eff_opts.vibrato_delay_s = Some(delay);
+        }
+        let sec_vm = ws.section_voice_mode_at(part_id, t.tick_span.start);
+        if let Some(modes) = section_modes {
+            let mut covering: Vec<_> = modes
+                .iter()
+                .filter(|svm| {
+                    t.tick_span.start >= svm.span.start && t.tick_span.start < svm.span.end
+                })
+                .collect();
+            // Merge wider section spans before narrower bar-range overrides so overrides win.
+            covering.sort_by(|a, b| {
+                (b.span.end.0 - b.span.start.0).cmp(&(a.span.end.0 - a.span.start.0))
+            });
+            for svm in covering {
+                eff_opts.merge_from(&svm.synth_opts);
+            }
         }
 
         let voice_id = sec_vm
@@ -1239,6 +1301,14 @@ fn build_vocal_synth_requests(
         {
             eff_opts.prompt_wav = Some(art.to_owned());
         }
+        if let Some(seed_val) = meta.and_then(|m| {
+            m.tags.iter().rev().find_map(|tag| {
+                tag.strip_prefix("seed:")
+                    .and_then(|raw| raw.parse::<u64>().ok())
+            })
+        }) {
+            eff_opts.seed = Some(seed_val);
+        }
 
         let (prompt_wav, prompt_text) = match eff_opts.prompt_wav.as_deref() {
             Some(raw) => (
@@ -1257,32 +1327,15 @@ fn build_vocal_synth_requests(
             },
         };
 
-        let sec_vib = sec_vm.and_then(|s| {
-            s.synth_opts
-                .vibrato_rate_hz
-                .zip(s.synth_opts.vibrato_depth_cents)
-                .zip(s.synth_opts.vibrato_delay_s)
-                .map(|((r, d), del)| (r, d, del))
-        });
-        let dev_vib = dev_opts.and_then(|o| {
-            (o.vibrato_rate_hz.is_some()
-                || o.vibrato_depth_cents.is_some()
-                || o.vibrato_delay_s.is_some())
-            .then_some((
-                o.vibrato_rate_hz.unwrap_or(DEFAULT_VOCAL_VIBRATO_RATE_HZ),
-                o.vibrato_depth_cents
-                    .unwrap_or(DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS),
-                o.vibrato_delay_s.unwrap_or(DEFAULT_VOCAL_VIBRATO_DELAY_S),
-            ))
-        });
-        let (vibrato_rate_hz, vibrato_depth_cents, vibrato_delay_s) = sec_vib
-            .or(part_vibrato)
-            .or(dev_vib)
-            .unwrap_or((
-                DEFAULT_VOCAL_VIBRATO_RATE_HZ,
-                DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS,
-                DEFAULT_VOCAL_VIBRATO_DELAY_S,
-            ));
+        let vibrato_rate_hz = eff_opts
+            .vibrato_rate_hz
+            .unwrap_or(DEFAULT_VOCAL_VIBRATO_RATE_HZ);
+        let vibrato_depth_cents = eff_opts
+            .vibrato_depth_cents
+            .unwrap_or(DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS);
+        let vibrato_delay_s = eff_opts
+            .vibrato_delay_s
+            .unwrap_or(DEFAULT_VOCAL_VIBRATO_DELAY_S);
 
         let (scoop_cents, fall_cents) = extract_tone_scoop_fall(
             meta,
@@ -1397,30 +1450,46 @@ fn build_single_vocal_request(
     })
 }
 
+fn format_vocal_fallback_warning(
+    part_id: &str,
+    resolution: &VocalBackendResolution,
+    output: &VocalRenderOutput,
+    has_lyrics: bool,
+) -> Option<String> {
+    resolution
+        .builtin_fallback_reason(output, has_lyrics)
+        .map(|reason| match reason {
+            VocalFallbackReason::UnconfiguredBackend { checked_config } => {
+                let checked = checked_config
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "~/.config/mz/vocals.json".to_owned());
+                format!(
+                    "warning[vocal]: part `{part_id}` fell back to built-in formant synth because no external vocal backend is configured (checked `{checked}`); lyrics will not be intelligible — set $MZ_VOCAL_BACKEND or configure ~/.config/mz/vocals.json (or set MZ_VOCAL_BACKEND=builtin to select builtin explicitly)"
+                )
+            }
+            VocalFallbackReason::ExplicitBuiltin => {
+                format!(
+                    "warning[vocal]: part `{part_id}` rendered with built-in formant synth (explicit builtin backend)"
+                )
+            }
+        })
+}
+
 fn emit_vocal_fallback_warning(
     part_id: &str,
     resolution: &VocalBackendResolution,
     output: &VocalRenderOutput,
     has_lyrics: bool,
 ) {
-    if let Some(reason) = resolution.builtin_fallback_reason(output, has_lyrics) {
-        match reason {
-            VocalFallbackReason::UnconfiguredBackend { checked_config } => {
-                let checked = checked_config
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "~/.config/mz/vocals.json".to_owned());
-                eprintln!(
-                    "warning[vocal]: part `{part_id}` fell back to built-in formant synth because no external vocal backend is configured (checked `{checked}`); lyrics will not be intelligible — set $MZ_VOCAL_BACKEND or configure ~/.config/mz/vocals.json (or set MZ_VOCAL_BACKEND=builtin to select builtin explicitly)"
-                );
-            }
-            VocalFallbackReason::ExplicitBuiltin => {
-                eprintln!(
-                    "warning[vocal]: part `{part_id}` rendered with built-in formant synth (explicit builtin backend)"
-                );
-            }
-        }
+    if let Some(msg) = format_vocal_fallback_warning(part_id, resolution, output, has_lyrics) {
+        eprintln!("{msg}");
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FORCE_BUILTIN_VOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn synthesize_vocal_requests_for_part(
@@ -1432,10 +1501,21 @@ fn synthesize_vocal_requests_for_part(
     total_frames: u64,
     fallback_to_builtin_on_err: bool,
 ) -> Result<VocalRenderOutput> {
+    #[cfg(test)]
+    let force_builtin = TEST_FORCE_BUILTIN_VOCAL.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let force_builtin = false;
+
     let mut outputs = Vec::with_capacity(requests.len());
     let mut last_resolution: Option<VocalBackendResolution> = None;
     let mut fell_back_on_error = false;
     for req in requests {
+        if force_builtin {
+            let out = synthesize_vocals_builtin(req, None, fresh)
+                .map_err(|e| anyhow::anyhow!("built-in vocal synthesis failed: {e}"))?;
+            outputs.push(out);
+            continue;
+        }
         match synthesize_vocals_resolved(req, None, fresh) {
             Ok((out, res)) => {
                 last_resolution = Some(res);
@@ -3272,8 +3352,21 @@ track lead = lead -> synth.studio(release = 1ms) -> master
         );
     }
 
+    fn with_builtin_vocal_backend<T>(f: impl FnOnce() -> T) -> T {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_FORCE_BUILTIN_VOCAL.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_FORCE_BUILTIN_VOCAL.with(|c| c.replace(true));
+        let _guard = Guard(prev);
+        f()
+    }
+
     #[test]
     fn cli_vocal_synth_streams_through_inserts_and_handles_extra_sends_and_bus_pan() {
+        with_builtin_vocal_backend(|| {
         let dir = tempfile::tempdir().unwrap();
         let vocal_file = dir.path().join("vocal_demo.mz");
         std::fs::write(
@@ -3395,6 +3488,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             r_peak < 1e-5,
             "expected silent right channel for BusBinding::pan = -1.0, got {r_peak}"
         );
+        });
     }
 
     #[test]
@@ -3924,5 +4018,251 @@ track lead = p -> synth.studio() -> sub_bus
         let master_len = std::fs::metadata(buses_dir.join("bus_master.wav")).unwrap().len();
         assert_eq!(lead_len, sub_len, "bus stem length must match track stem length");
         assert_eq!(lead_len, master_len, "master bus stem length must match track stem length");
+    }
+
+    #[test]
+    fn static_check_surfaces_track_prosody_and_unresolved_target_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("prosody_warn.mz");
+        std::fs::write(
+            &src_path,
+            r#"piece prosody_warn
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1
+harmony verse = | Cmaj7 |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | c5:e d5:e e5:e f5:e r:h | }
+  lyrics "a-lone a-gain"
+}
+
+track vocal_trk = lead_vox -> vocal.synth() -> master
+
+check vocal_trk: prosody(max_phrase = 5.0s)
+check missing_trk: prosody(max_phrase = 5.0s)
+"#,
+        )
+        .unwrap();
+
+        let (report, failed) =
+            run_check_with_options(&src_path, &CheckOptions::default()).unwrap();
+        assert!(
+            !failed,
+            "warnings must not cause non-zero check failure; report:\n{report}"
+        );
+        assert!(
+            report.contains("warning[check:prosody.stress_meter]: target `vocal_trk`"),
+            "expected track-named prosody stress warning in check output, got:\n{report}"
+        );
+        assert!(
+            report.contains("warning[check:target.unresolved]: target `missing_trk`"),
+            "expected unresolved target warning in check output, got:\n{report}"
+        );
+        assert!(
+            report.contains("ok: prosody_warn"),
+            "expected summary line alongside warnings, got:\n{report}"
+        );
+    }
+
+    #[test]
+    fn vocal_synth_requests_merge_partial_vibrato_without_cross_section_bleed_and_read_std_seed() {
+        let std_vocals = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../std/vocals.mz")
+            .canonicalize()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("vocal_partial_vib.mz");
+        std::fs::write(
+            &src_path,
+            format!(
+                r#"piece vocal_partial_vib
+use "{}" as vocals
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1 bridge:1 chorus:1
+harmony verse = | Cmaj7 |
+harmony bridge = | Am7 |
+harmony chorus = | G7 |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {{
+  score {{ | c5:h d5:h | }}
+  lyrics "hold on"
+}}
+
+part lead_vox in bridge : Vocal(voice = "alto_warm", mode = Melody) {{
+  score {{ | e5:h f5:h | }}
+  lyrics "stay warm"
+  with {{ vibrato_depth: 40c }}
+}}
+
+part lead_vox in chorus : Vocal(voice = "alto_warm", mode = Melody) {{
+  score {{ | g5:h a5:h | }}
+  lyrics "fly high"
+  with vibrato(rate = 6.2Hz, depth = 48c, delay = 110ms)
+}}
+
+let seeded_pat = vocals.seed(score {{ | c5:h d5:h | }}, 9001)
+part seeded_vox in verse : Vocal(voice = "alto_warm", mode = Melody) = seeded_pat
+
+track vocal = lead_vox -> vocal.synth(vibrato_rate = 5.0Hz) -> master
+track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
+"#,
+                std_vocals.display()
+            ),
+        )
+        .unwrap();
+
+        let ws = compile_or_report(&src_path).unwrap();
+        let topo = ensure_renderable_topology(&ws);
+        let total_frames = total_piece_frames(&topo, DEFAULT_SAMPLE_RATE);
+
+        let vocal_tr = topo.tracks.iter().find(|t| t.track_id == "vocal").unwrap();
+        let vocal_dev = topo
+            .devices
+            .iter()
+            .find(|d| Some(d.node_id) == vocal_tr.instrument_node)
+            .unwrap();
+        let lead_part = &ws.parts["lead_vox"];
+        let lead_perf = ws.part_performance.get("lead_vox");
+        let lead_performed = lower_part_performed(lead_part, lead_perf, &topo.spine).unwrap();
+
+        let reqs = build_vocal_synth_requests(
+            &ws,
+            "lead_vox",
+            Some(vocal_dev),
+            &lead_performed.tones,
+            DEFAULT_SAMPLE_RATE,
+            total_frames,
+        )
+        .unwrap();
+        assert_eq!(reqs.len(), 1);
+        let notes = &reqs[0].notes;
+        assert_eq!(notes.len(), 6);
+
+        // Verse (notes 0..2): inherits device vibrato_rate=5.0Hz + default depth/delay; NO chorus bleed!
+        for n in &notes[0..2] {
+            assert!((n.vibrato_rate_hz - 5.0).abs() < 1e-4, "verse rate={}", n.vibrato_rate_hz);
+            assert!(
+                (n.vibrato_depth_cents - DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS).abs() < 1e-3,
+                "chorus vibrato bled into verse: depth={}",
+                n.vibrato_depth_cents
+            );
+            assert!(
+                (n.vibrato_delay_s - DEFAULT_VOCAL_VIBRATO_DELAY_S).abs() < 1e-4,
+                "chorus vibrato bled into verse: delay={}",
+                n.vibrato_delay_s
+            );
+        }
+
+        // Bridge (notes 2..4): partial `with { vibrato_depth: 40c }` merges over device rate=5.0Hz & default delay
+        for n in &notes[2..4] {
+            assert!((n.vibrato_rate_hz - 5.0).abs() < 1e-4, "bridge rate={}", n.vibrato_rate_hz);
+            assert!((n.vibrato_depth_cents - 40.0).abs() < 1e-3, "bridge depth={}", n.vibrato_depth_cents);
+            assert!(
+                (n.vibrato_delay_s - DEFAULT_VOCAL_VIBRATO_DELAY_S).abs() < 1e-4,
+                "bridge delay={}",
+                n.vibrato_delay_s
+            );
+        }
+
+        // Chorus (notes 4..6): explicit full vibrato
+        for n in &notes[4..6] {
+            assert!((n.vibrato_rate_hz - 6.2).abs() < 1e-4);
+            assert!((n.vibrato_depth_cents - 48.0).abs() < 1e-3);
+            assert!((n.vibrato_delay_s - 0.11).abs() < 1e-4);
+        }
+
+        // `std/vocals.mz::seed(pat, 9001)` overrides device seed=42 cleanly
+        let seeded_tr = topo.tracks.iter().find(|t| t.track_id == "seeded").unwrap();
+        let seeded_dev = topo
+            .devices
+            .iter()
+            .find(|d| Some(d.node_id) == seeded_tr.instrument_node)
+            .unwrap();
+        let seeded_part = &ws.parts["seeded_vox"];
+        let seeded_perf = ws.part_performance.get("seeded_vox");
+        let seeded_performed = lower_part_performed(seeded_part, seeded_perf, &topo.spine).unwrap();
+        let seeded_reqs = build_vocal_synth_requests(
+            &ws,
+            "seeded_vox",
+            Some(seeded_dev),
+            &seeded_performed.tones,
+            DEFAULT_SAMPLE_RATE,
+            total_frames,
+        )
+        .unwrap();
+        assert_eq!(seeded_reqs.len(), 1);
+        assert_eq!(seeded_reqs[0].seed, Some(9001));
+    }
+
+    #[test]
+    fn vocal_fallback_warning_reports_unconfigured_and_explicit_builtin_backends() {
+        use muz_plugins::vocal_runner::{VocalBackend, VocalBackendOrigin, VocalSource};
+
+        let builtin_out = VocalRenderOutput {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            left: vec![0.0; 128],
+            right: vec![0.0; 128],
+            cache_hit: false,
+            audio_path: None,
+            phrases: Vec::new(),
+            source: VocalSource::BuiltinFormant,
+        };
+        let ext_out = VocalRenderOutput {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            left: vec![0.0; 128],
+            right: vec![0.0; 128],
+            cache_hit: false,
+            audio_path: None,
+            phrases: Vec::new(),
+            source: VocalSource::ExternalBackend,
+        };
+
+        let unconfigured = VocalBackendResolution {
+            backend: VocalBackend::Builtin,
+            origin: VocalBackendOrigin::UnconfiguredFallback {
+                checked_config: Some(PathBuf::from("/tmp/empty-cfg/mz/vocals.json")),
+            },
+        };
+        let warn_msg =
+            format_vocal_fallback_warning("lead_vox", &unconfigured, &builtin_out, true)
+                .expect("unconfigured lyric vocal fallback must warn");
+        assert!(warn_msg.contains("warning[vocal]"), "got: {warn_msg}");
+        assert!(warn_msg.contains("lead_vox"), "got: {warn_msg}");
+        assert!(
+            warn_msg.contains("/tmp/empty-cfg/mz/vocals.json"),
+            "got: {warn_msg}"
+        );
+        assert!(warn_msg.contains("MZ_VOCAL_BACKEND"), "got: {warn_msg}");
+        assert!(
+            format_vocal_fallback_warning("lead_vox", &unconfigured, &builtin_out, false).is_none(),
+            "lyric-less vocal part must not emit unconfigured fallback warning"
+        );
+        // Smoke-check the stderr emitter helper itself
+        emit_vocal_fallback_warning("lead_vox", &unconfigured, &builtin_out, true);
+
+        let explicit_builtin = VocalBackendResolution {
+            backend: VocalBackend::Builtin,
+            origin: VocalBackendOrigin::EnvBuiltin,
+        };
+        let explicit_msg =
+            format_vocal_fallback_warning("lead_vox", &explicit_builtin, &builtin_out, true)
+                .expect("explicit builtin lyric vocal should emit notice");
+        assert!(
+            explicit_msg.contains("explicit builtin backend"),
+            "got: {explicit_msg}"
+        );
+
+        let external = VocalBackendResolution {
+            backend: VocalBackend::Builtin,
+            origin: VocalBackendOrigin::EnvCommand,
+        };
+        assert!(
+            format_vocal_fallback_warning("lead_vox", &external, &ext_out, true).is_none(),
+            "external vocal render must not emit fallback warning"
+        );
     }
 }

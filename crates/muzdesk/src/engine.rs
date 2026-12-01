@@ -630,16 +630,22 @@ fn build_vocal_synth_requests(
 ) -> Result<Vec<VocalSynthRequest>> {
     let perf = ws.part_performance.get(part_id);
     let dev_opts = dev.and_then(|d| ws.device_vocal_opts.get(&d.node_id));
-    let part_vibrato = perf.and_then(|p| {
-        p.modifiers.iter().rev().find_map(|m| match m {
-            PerformModifier::Vibrato {
-                rate_hz,
-                depth_cents,
-                delay_s,
-            } => Some((*rate_hz as f32, *depth_cents as f32, *delay_s as f32)),
-            _ => None,
+    let section_modes = ws.part_section_voice_modes.get(part_id);
+    let has_section_modes = section_modes.is_some_and(|list| !list.is_empty());
+    let unsectioned_part_vibrato = (!has_section_modes)
+        .then(|| {
+            perf.and_then(|p| {
+                p.modifiers.iter().rev().find_map(|m| match m {
+                    PerformModifier::Vibrato {
+                        rate_hz,
+                        depth_cents,
+                        delay_s,
+                    } => Some((*rate_hz as f32, *depth_cents as f32, *delay_s as f32)),
+                    _ => None,
+                })
+            })
         })
-    });
+        .flatten();
 
     let mut prev_by_id = BTreeMap::new();
     for t in tones {
@@ -650,10 +656,27 @@ fn build_vocal_synth_requests(
     let mut group_notes: BTreeMap<VocalGroupKey, Vec<VocalNoteSegment>> = BTreeMap::new();
 
     for t in tones {
-        let sec_vm = ws.section_voice_mode_at(part_id, t.tick_span.start);
         let mut eff_opts = dev_opts.cloned().unwrap_or_default();
-        if let Some(svm) = sec_vm {
-            eff_opts.merge_from(&svm.synth_opts);
+        if let Some((rate, depth, delay)) = unsectioned_part_vibrato {
+            eff_opts.vibrato_rate_hz = Some(rate);
+            eff_opts.vibrato_depth_cents = Some(depth);
+            eff_opts.vibrato_delay_s = Some(delay);
+        }
+        let sec_vm = ws.section_voice_mode_at(part_id, t.tick_span.start);
+        if let Some(modes) = section_modes {
+            let mut covering: Vec<_> = modes
+                .iter()
+                .filter(|svm| {
+                    t.tick_span.start >= svm.span.start && t.tick_span.start < svm.span.end
+                })
+                .collect();
+            // Merge wider section spans before narrower bar-range overrides so overrides win.
+            covering.sort_by(|a, b| {
+                (b.span.end.0 - b.span.start.0).cmp(&(a.span.end.0 - a.span.start.0))
+            });
+            for svm in covering {
+                eff_opts.merge_from(&svm.synth_opts);
+            }
         }
 
         let voice_id = sec_vm
@@ -688,6 +711,14 @@ fn build_vocal_synth_requests(
         {
             eff_opts.prompt_wav = Some(art.to_owned());
         }
+        if let Some(seed_val) = meta.and_then(|m| {
+            m.tags.iter().rev().find_map(|tag| {
+                tag.strip_prefix("seed:")
+                    .and_then(|raw| raw.parse::<u64>().ok())
+            })
+        }) {
+            eff_opts.seed = Some(seed_val);
+        }
 
         let (prompt_wav, prompt_text) = match eff_opts.prompt_wav.as_deref() {
             Some(raw) => (
@@ -706,32 +737,15 @@ fn build_vocal_synth_requests(
             },
         };
 
-        let sec_vib = sec_vm.and_then(|s| {
-            s.synth_opts
-                .vibrato_rate_hz
-                .zip(s.synth_opts.vibrato_depth_cents)
-                .zip(s.synth_opts.vibrato_delay_s)
-                .map(|((r, d), del)| (r, d, del))
-        });
-        let dev_vib = dev_opts.and_then(|o| {
-            (o.vibrato_rate_hz.is_some()
-                || o.vibrato_depth_cents.is_some()
-                || o.vibrato_delay_s.is_some())
-            .then_some((
-                o.vibrato_rate_hz.unwrap_or(DEFAULT_VOCAL_VIBRATO_RATE_HZ),
-                o.vibrato_depth_cents
-                    .unwrap_or(DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS),
-                o.vibrato_delay_s.unwrap_or(DEFAULT_VOCAL_VIBRATO_DELAY_S),
-            ))
-        });
-        let (vibrato_rate_hz, vibrato_depth_cents, vibrato_delay_s) = sec_vib
-            .or(part_vibrato)
-            .or(dev_vib)
-            .unwrap_or((
-                DEFAULT_VOCAL_VIBRATO_RATE_HZ,
-                DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS,
-                DEFAULT_VOCAL_VIBRATO_DELAY_S,
-            ));
+        let vibrato_rate_hz = eff_opts
+            .vibrato_rate_hz
+            .unwrap_or(DEFAULT_VOCAL_VIBRATO_RATE_HZ);
+        let vibrato_depth_cents = eff_opts
+            .vibrato_depth_cents
+            .unwrap_or(DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS);
+        let vibrato_delay_s = eff_opts
+            .vibrato_delay_s
+            .unwrap_or(DEFAULT_VOCAL_VIBRATO_DELAY_S);
 
         let (scoop_cents, fall_cents) = extract_tone_scoop_fall(
             meta,
@@ -3901,5 +3915,80 @@ track vocal = lead_vox -> vocal.synth(
         assert!((reqs[0].notes[0].fall_cents + 25.0).abs() < 1e-3);
         assert!((reqs[1].notes[0].vibrato_rate_hz - 5.9).abs() < 1e-4);
         assert!((reqs[1].notes[0].vibrato_depth_cents - 38.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extract_vocals_merges_partial_vibrato_without_cross_section_bleed() {
+        let src = r#"piece desk_vocal_partial_vib
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1 bridge:1 chorus:1
+harmony verse = | Cmaj7 |
+harmony bridge = | Am7 |
+harmony chorus = | G7 |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+}
+
+part lead_vox in bridge : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | e5:h f5:h | }
+  lyrics "stay warm"
+  with { vibrato_depth: 40c }
+}
+
+part lead_vox in chorus : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | g5:h a5:h | }
+  lyrics "fly high"
+  with vibrato(rate = 6.1Hz, depth = 46c, delay = 120ms)
+}
+
+track vocal = lead_vox -> vocal.synth(vibrato_rate = 5.0Hz) -> master
+"#;
+        let ws = compile_source_str("desk_vocal_partial_vib.mz", src).unwrap();
+        let topo = ensure_renderable_topology(&ws);
+        let tr = &topo.tracks[0];
+        let dev = topo
+            .devices
+            .iter()
+            .find(|d| Some(d.node_id) == tr.instrument_node)
+            .unwrap();
+        let part = &ws.parts["lead_vox"];
+        let perf = ws.part_performance.get("lead_vox");
+        let performed = lower_part_performed(part, perf, &topo.spine).unwrap();
+
+        let reqs = build_vocal_synth_requests_for_track(
+            &ws,
+            "lead_vox",
+            Some(dev),
+            &performed.tones,
+            DEFAULT_SAMPLE_RATE,
+            &topo,
+        )
+        .unwrap();
+        assert_eq!(reqs.len(), 1);
+        let notes = &reqs[0].notes;
+        assert_eq!(notes.len(), 6);
+
+        // Verse: inherits device vibrato_rate=5.0Hz + default depth/delay, no bleed from chorus
+        for n in &notes[0..2] {
+            assert!((n.vibrato_rate_hz - 5.0).abs() < 1e-4);
+            assert!((n.vibrato_depth_cents - DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS).abs() < 1e-3);
+            assert!((n.vibrato_delay_s - DEFAULT_VOCAL_VIBRATO_DELAY_S).abs() < 1e-4);
+        }
+        // Bridge: partial vibrato_depth=40c merges over device rate=5.0Hz + default delay
+        for n in &notes[2..4] {
+            assert!((n.vibrato_rate_hz - 5.0).abs() < 1e-4);
+            assert!((n.vibrato_depth_cents - 40.0).abs() < 1e-3);
+            assert!((n.vibrato_delay_s - DEFAULT_VOCAL_VIBRATO_DELAY_S).abs() < 1e-4);
+        }
+        // Chorus: full explicit vibrato
+        for n in &notes[4..6] {
+            assert!((n.vibrato_rate_hz - 6.1).abs() < 1e-4);
+            assert!((n.vibrato_depth_cents - 46.0).abs() < 1e-3);
+            assert!((n.vibrato_delay_s - 0.12).abs() < 1e-4);
+        }
     }
 }
