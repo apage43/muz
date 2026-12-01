@@ -16,13 +16,20 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
 use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
 use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
+use muz_plugins::vocal_runner::{
+    VocalBackendResolution, VocalFallbackReason, mix_vocal_renders, resolve_voice_prompt,
+    synthesize_vocals_builtin, synthesize_vocals_resolved,
+};
 use muz_plugins::{
     ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
-    synthesize_vocals,
+    VocalRenderOutput,
 };
 use muz_proto::{ShmTelemetrySnapshot, VocalNoteSegment, VocalSynthRequest};
 use muz_rt::{AudioBlock, AudioKernel, PcmRingCursors, SnapshotBlob, SnapshotError};
-use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str, compile_target};
+use muz_score::{
+    CompiledWorkspace, ExpressCurve, PerformModifier, ScoreEvent, TonePerformanceMeta,
+    compile_source_str, compile_target, resolve_relative_asset,
+};
 use muz_types::{
     AudioEdge, BusBinding, CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec,
     FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, RenderHorizon, ScoreTick, Seconds,
@@ -434,14 +441,93 @@ fn vocal_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
     ((total_seconds * f64::from(sample_rate)).ceil() as u64).max(256)
 }
 
+const DEFAULT_VOCAL_VIBRATO_RATE_HZ: f32 = 5.4;
+const DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS: f32 = 28.0;
+const DEFAULT_VOCAL_VIBRATO_DELAY_S: f32 = 0.20;
+
+fn expand_user_path(root_dir: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    resolve_relative_asset(root_dir, trimmed)
+}
+
+fn extract_tone_scoop_fall(
+    meta: Option<&TonePerformanceMeta>,
+    default_scoop: f32,
+    default_fall: f32,
+) -> (f32, f32) {
+    let mut scoop = default_scoop;
+    let mut fall = default_fall;
+    if let Some(m) = meta {
+        if let Some(c) = m.express.get("scoop_cents") {
+            scoop = c.sample(0.0);
+        } else if let Some(ExpressCurve::Piecewise(pts)) = m.express.get("tuning")
+            && pts.len() >= 2
+            && pts[0].0 <= 0.05
+            && pts[0].1.abs() > 1e-4
+            && pts[1].1.abs() <= 1e-4
+        {
+            scoop = pts[0].1 * 100.0;
+        } else if let Some(st) = m.bend_semitones
+            && st.abs() > 1e-4
+        {
+            scoop = st * 100.0;
+        }
+
+        if let Some(c) = m.express.get("fall_cents") {
+            fall = c.sample(1.0);
+        } else if let Some(ExpressCurve::Piecewise(pts)) = m.express.get("tuning")
+            && pts.len() >= 2
+        {
+            let last = pts[pts.len() - 1];
+            let prev = pts[pts.len() - 2];
+            if last.0 >= 0.95 && last.1.abs() > 1e-4 && prev.1.abs() <= 1e-4 {
+                fall = last.1 * 100.0;
+            }
+        }
+    }
+    (scoop, fall)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VocalGroupKey {
+    voice_id: String,
+    prompt_wav: Option<String>,
+    prompt_text: Option<String>,
+    control_mode: Option<String>,
+    cfg_bits: Option<u32>,
+    steps: Option<u32>,
+    seed: Option<u64>,
+    phrase_gap_bits: Option<u64>,
+}
+
+pub(crate) fn build_vocal_synth_requests_for_track(
+    ws: &CompiledWorkspace,
+    part_id: &str,
+    dev: Option<&DeviceInstanceSpec>,
+    tones: &[PerformedTone],
+    sample_rate: u32,
+    topo: &SessionTopology,
+) -> Result<Vec<VocalSynthRequest>> {
+    let total_frames = vocal_piece_frames(topo, sample_rate);
+    build_vocal_synth_requests(ws, part_id, dev, tones, sample_rate, total_frames)
+}
+
+#[allow(dead_code)]
 pub(crate) fn build_vocal_synth_request_for_track(
-    voice_id: &str,
+    ws: &CompiledWorkspace,
+    part_id: &str,
+    dev: Option<&DeviceInstanceSpec>,
     tones: &[PerformedTone],
     sample_rate: u32,
     topo: &SessionTopology,
 ) -> Result<VocalSynthRequest> {
     let total_frames = vocal_piece_frames(topo, sample_rate);
-    build_vocal_synth_request(voice_id, tones, sample_rate, total_frames)
+    build_vocal_synth_request(ws, part_id, dev, tones, sample_rate, total_frames)
 }
 
 /// Synthesize all vocal tracks in `ws` off the UI thread (warming the disk `VocalCache`
@@ -453,6 +539,7 @@ pub fn synthesize_workspace_vocals_offline(
 ) -> Result<usize> {
     let topo = ensure_renderable_topology(ws);
     let dev_by_id: BTreeMap<NodeId, _> = topo.devices.iter().map(|d| (d.node_id, d)).collect();
+    let total_frames = vocal_piece_frames(&topo, sample_rate);
     let mut synthesized_tracks = 0usize;
     for tr in &topo.tracks {
         let Some(nid) = tr.instrument_node else {
@@ -473,36 +560,190 @@ pub fn synthesize_workspace_vocals_offline(
         let perf = ws.part_performance.get(part_id);
         let performed = lower_part_performed(part, perf, &topo.spine)
             .map_err(|e| anyhow::anyhow!("vocal lower failed for `{part_id}`: {e}"))?;
-        let voice_id = match &dev.voice_mode {
-            VoiceMode::Vocal { voice, .. } if !voice.is_empty() => voice.as_str(),
-            _ => dev.asset_path.as_deref().unwrap_or("default"),
-        };
-        let req = build_vocal_synth_request_for_track(voice_id, &performed.tones, sample_rate, &topo)?;
-        let _ = synthesize_vocals(&req, None, fresh)?;
+        let reqs = build_vocal_synth_requests(
+            ws,
+            part_id,
+            Some(dev),
+            &performed.tones,
+            sample_rate,
+            total_frames,
+        )?;
+        let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
+            || !part.syllables.is_empty();
+        let mut dummy_warnings = Vec::new();
+        let _ = synthesize_desk_vocal_requests(
+            part_id,
+            &reqs,
+            has_lyrics,
+            fresh,
+            sample_rate,
+            total_frames,
+            false,
+            &mut dummy_warnings,
+        )?;
         synthesized_tracks += 1;
     }
     Ok(synthesized_tracks)
 }
 
+#[allow(dead_code)]
 fn build_vocal_synth_request(
-    voice_id: &str,
+    ws: &CompiledWorkspace,
+    part_id: &str,
+    dev: Option<&DeviceInstanceSpec>,
     tones: &[PerformedTone],
     sample_rate: u32,
     total_frames: u64,
 ) -> Result<VocalSynthRequest> {
-    use sha2::{Digest, Sha256};
+    let mut reqs = build_vocal_synth_requests(ws, part_id, dev, tones, sample_rate, total_frames)?;
+    if let Some(first) = reqs.drain(..).next() {
+        Ok(first)
+    } else {
+        let voice_id = ws
+            .distinct_vocal_voices(part_id)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "default_vocal".to_owned());
+        build_single_vocal_request(
+            &voice_id,
+            Vec::new(),
+            sample_rate,
+            total_frames,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+}
 
-    let mut notes = Vec::with_capacity(tones.len());
+fn build_vocal_synth_requests(
+    ws: &CompiledWorkspace,
+    part_id: &str,
+    dev: Option<&DeviceInstanceSpec>,
+    tones: &[PerformedTone],
+    sample_rate: u32,
+    total_frames: u64,
+) -> Result<Vec<VocalSynthRequest>> {
+    let perf = ws.part_performance.get(part_id);
+    let dev_opts = dev.and_then(|d| ws.device_vocal_opts.get(&d.node_id));
+    let part_vibrato = perf.and_then(|p| {
+        p.modifiers.iter().rev().find_map(|m| match m {
+            PerformModifier::Vibrato {
+                rate_hz,
+                depth_cents,
+                delay_s,
+            } => Some((*rate_hz as f32, *depth_cents as f32, *delay_s as f32)),
+            _ => None,
+        })
+    });
+
     let mut prev_by_id = BTreeMap::new();
     for t in tones {
         prev_by_id.insert(t.tone_id, t.pitch_midi);
     }
+
+    let mut group_order: Vec<VocalGroupKey> = Vec::new();
+    let mut group_notes: BTreeMap<VocalGroupKey, Vec<VocalNoteSegment>> = BTreeMap::new();
+
     for t in tones {
+        let sec_vm = ws.section_voice_mode_at(part_id, t.tick_span.start);
+        let mut eff_opts = dev_opts.cloned().unwrap_or_default();
+        if let Some(svm) = sec_vm {
+            eff_opts.merge_from(&svm.synth_opts);
+        }
+
+        let voice_id = sec_vm
+            .and_then(|svm| match &svm.voice_mode {
+                VoiceMode::Vocal { voice, .. } if !voice.is_empty() => Some(voice.as_str()),
+                _ => None,
+            })
+            .or_else(|| eff_opts.voice.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| match ws.part_voice_modes.get(part_id) {
+                Some(VoiceMode::Vocal { voice, .. }) if !voice.is_empty() => Some(voice.as_str()),
+                _ => None,
+            })
+            .or_else(|| {
+                dev.and_then(|d| match &d.voice_mode {
+                    VoiceMode::Vocal { voice, .. } if !voice.is_empty() => Some(voice.as_str()),
+                    _ => None,
+                })
+            })
+            .unwrap_or("default_vocal")
+            .to_owned();
+
+        let meta = perf.and_then(|p| p.tone_meta.get(&t.tone_id));
+        if eff_opts.control_mode.is_none()
+            && let Some(art) = meta.and_then(|m| m.articulation.as_deref())
+            && matches!(art, "score" | "melody")
+        {
+            eff_opts.control_mode = Some(art.to_owned());
+        }
+        if eff_opts.prompt_wav.is_none()
+            && let Some(art) = meta.and_then(|m| m.articulation.as_deref())
+            && (art.ends_with(".wav") || art.ends_with(".flac") || art.contains('/'))
+        {
+            eff_opts.prompt_wav = Some(art.to_owned());
+        }
+
+        let (prompt_wav, prompt_text) = match eff_opts.prompt_wav.as_deref() {
+            Some(raw) => (
+                Some(expand_user_path(&ws.root_dir, raw)),
+                eff_opts.prompt_text.clone(),
+            ),
+            None => match resolve_voice_prompt(&voice_id) {
+                Some((cfg_wav, cfg_text)) => {
+                    let text = match eff_opts.prompt_text.as_deref() {
+                        Some(explicit) if explicit != "ah" => Some(explicit.to_owned()),
+                        other => cfg_text.or_else(|| other.map(str::to_owned)),
+                    };
+                    (Some(cfg_wav), text)
+                }
+                None => (None, eff_opts.prompt_text.clone()),
+            },
+        };
+
+        let sec_vib = sec_vm.and_then(|s| {
+            s.synth_opts
+                .vibrato_rate_hz
+                .zip(s.synth_opts.vibrato_depth_cents)
+                .zip(s.synth_opts.vibrato_delay_s)
+                .map(|((r, d), del)| (r, d, del))
+        });
+        let dev_vib = dev_opts.and_then(|o| {
+            (o.vibrato_rate_hz.is_some()
+                || o.vibrato_depth_cents.is_some()
+                || o.vibrato_delay_s.is_some())
+            .then_some((
+                o.vibrato_rate_hz.unwrap_or(DEFAULT_VOCAL_VIBRATO_RATE_HZ),
+                o.vibrato_depth_cents
+                    .unwrap_or(DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS),
+                o.vibrato_delay_s.unwrap_or(DEFAULT_VOCAL_VIBRATO_DELAY_S),
+            ))
+        });
+        let (vibrato_rate_hz, vibrato_depth_cents, vibrato_delay_s) = sec_vib
+            .or(part_vibrato)
+            .or(dev_vib)
+            .unwrap_or((
+                DEFAULT_VOCAL_VIBRATO_RATE_HZ,
+                DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS,
+                DEFAULT_VOCAL_VIBRATO_DELAY_S,
+            ));
+
+        let (scoop_cents, fall_cents) = extract_tone_scoop_fall(
+            meta,
+            eff_opts.scoop_cents.unwrap_or(0.0),
+            eff_opts.fall_cents.unwrap_or(0.0),
+        );
+
         let (glide_from_midi, glide_s) = match t.tie_from {
             Some(tf) => (prev_by_id.get(&tf.prev_tone).copied(), tf.glide.0),
             None => (None, 0.0),
         };
-        notes.push(VocalNoteSegment {
+        let seg = VocalNoteSegment {
             onset_s: t.onset.0,
             release_s: t.release.0,
             pitch_midi: t.pitch_midi,
@@ -513,21 +754,79 @@ fn build_vocal_synth_request(
             } else {
                 t.phones.clone()
             },
-            vibrato_rate_hz: 5.4,
-            vibrato_depth_cents: 28.0,
-            vibrato_delay_s: 0.20,
+            vibrato_rate_hz,
+            vibrato_depth_cents,
+            vibrato_delay_s,
             velocity: t.velocity,
             lyric: t.lyric.clone(),
             slur: t.tie_from.is_some(),
-            scoop_cents: 0.0,
-            fall_cents: 0.0,
-        });
+            scoop_cents,
+            fall_cents,
+        };
+
+        let key = VocalGroupKey {
+            voice_id,
+            prompt_wav,
+            prompt_text,
+            control_mode: eff_opts.control_mode,
+            cfg_bits: eff_opts.cfg.map(f32::to_bits),
+            steps: eff_opts.steps,
+            seed: eff_opts.seed,
+            phrase_gap_bits: eff_opts.phrase_gap_s.map(f64::to_bits),
+        };
+        if !group_notes.contains_key(&key) {
+            group_order.push(key.clone());
+        }
+        group_notes.entry(key).or_default().push(seg);
     }
+
+    let mut requests = Vec::with_capacity(group_order.len());
+    for key in group_order {
+        let notes = group_notes.remove(&key).unwrap_or_default();
+        requests.push(build_single_vocal_request(
+            &key.voice_id,
+            notes,
+            sample_rate,
+            total_frames,
+            key.prompt_wav,
+            key.prompt_text,
+            key.control_mode,
+            key.cfg_bits.map(f32::from_bits),
+            key.steps,
+            key.seed,
+            key.phrase_gap_bits.map(f64::from_bits),
+        )?);
+    }
+    Ok(requests)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_vocal_request(
+    voice_id: &str,
+    notes: Vec<VocalNoteSegment>,
+    sample_rate: u32,
+    total_frames: u64,
+    prompt_wav: Option<String>,
+    prompt_text: Option<String>,
+    control_mode: Option<String>,
+    cfg: Option<f32>,
+    steps: Option<u32>,
+    seed: Option<u64>,
+    phrase_gap_s: Option<f64>,
+) -> Result<VocalSynthRequest> {
+    use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
     hasher.update(voice_id.as_bytes());
     hasher.update(sample_rate.to_le_bytes());
     hasher.update(total_frames.to_le_bytes());
+    hasher.update(serde_json::to_vec(&prompt_wav)?);
+    hasher.update(serde_json::to_vec(&prompt_text)?);
+    hasher.update(serde_json::to_vec(&control_mode)?);
+    hasher.update(serde_json::to_vec(&cfg)?);
+    hasher.update(serde_json::to_vec(&steps)?);
+    hasher.update(serde_json::to_vec(&seed)?);
+    hasher.update(serde_json::to_vec(&phrase_gap_s)?);
     hasher.update(serde_json::to_vec(&notes)?);
     let request_digest = format!("{:x}", hasher.finalize());
 
@@ -537,14 +836,69 @@ fn build_vocal_synth_request(
         sample_rate,
         total_frames,
         notes,
-        prompt_wav: None,
-        prompt_text: None,
-        control_mode: None,
-        cfg: None,
-        steps: None,
-        seed: None,
-        phrase_gap_s: None,
+        prompt_wav,
+        prompt_text,
+        control_mode,
+        cfg,
+        steps,
+        seed,
+        phrase_gap_s,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_desk_vocal_requests(
+    part_id: &str,
+    requests: &[VocalSynthRequest],
+    has_lyrics: bool,
+    fresh: bool,
+    sample_rate: u32,
+    total_frames: u64,
+    fallback_to_builtin_on_err: bool,
+    warnings: &mut Vec<String>,
+) -> Result<VocalRenderOutput> {
+    let mut outputs = Vec::with_capacity(requests.len());
+    let mut last_resolution: Option<VocalBackendResolution> = None;
+    let mut fell_back_on_error = false;
+    for req in requests {
+        match synthesize_vocals_resolved(req, None, fresh) {
+            Ok((out, res)) => {
+                last_resolution = Some(res);
+                outputs.push(out);
+            }
+            Err(err) if fallback_to_builtin_on_err => {
+                if !fell_back_on_error {
+                    let msg = format!(
+                        "external vocal backend failed for `{part_id}` ({err}); falling back to built-in formant synth"
+                    );
+                    eprintln!("warning[desk:vocal]: {msg}");
+                    warnings.push(msg);
+                    fell_back_on_error = true;
+                }
+                let out = synthesize_vocals_builtin(req, None, fresh)
+                    .map_err(|e| anyhow::anyhow!("built-in vocal fallback failed: {e}"))?;
+                outputs.push(out);
+            }
+            Err(err) => return Err(anyhow::anyhow!("vocal synthesis failed: {err}")),
+        }
+    }
+    let mixed = mix_vocal_renders(outputs, sample_rate, total_frames);
+    if !fell_back_on_error
+        && let Some(res) = last_resolution.as_ref()
+        && let Some(VocalFallbackReason::UnconfiguredBackend { checked_config }) =
+            res.builtin_fallback_reason(&mixed, has_lyrics)
+    {
+        let checked = checked_config
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.config/mz/vocals.json".to_owned());
+        let msg = format!(
+            "part `{part_id}` fell back to built-in formant synth (no external vocal backend configured; checked `{checked}`) — set $MZ_VOCAL_BACKEND or configure ~/.config/mz/vocals.json"
+        );
+        eprintln!("warning[desk:vocal]: {msg}");
+        warnings.push(msg);
+    }
+    Ok(mixed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -627,19 +981,35 @@ fn instantiate_desk_kernels(
             && let Some((tones, _)) = lowered_by_inst.get(&dev.node_id)
             && !tones.is_empty()
         {
-            let voice_id = match ws.part_voice_modes.get(part_id).or(Some(&dev.voice_mode)) {
-                Some(VoiceMode::Vocal { voice, .. }) if !voice.is_empty() => voice.clone(),
-                _ => "default_vocal".to_owned(),
-            };
-            match build_vocal_synth_request(&voice_id, tones, sample_rate, total_vocal_frames)
-                .and_then(|req| {
-                    synthesize_vocals(&req, None, false)
-                        .map_err(|e| anyhow::anyhow!("vocal synthesis failed: {e}"))
-                })
-                .and_then(|out| {
-                    VocalAudioBuffer::from_render(out)
-                        .map_err(|e| anyhow::anyhow!("vocal buffer failed: {e}"))
-                }) {
+            let has_lyrics = tones.iter().any(|t| !t.lyric.trim().is_empty())
+                || ws
+                    .parts
+                    .get(part_id)
+                    .is_some_and(|p| !p.syllables.is_empty());
+            match build_vocal_synth_requests(
+                ws,
+                part_id,
+                Some(dev),
+                tones,
+                sample_rate,
+                total_vocal_frames,
+            )
+            .and_then(|reqs| {
+                synthesize_desk_vocal_requests(
+                    part_id,
+                    &reqs,
+                    has_lyrics,
+                    false,
+                    sample_rate,
+                    total_vocal_frames,
+                    true,
+                    warnings,
+                )
+            })
+            .and_then(|out| {
+                VocalAudioBuffer::from_render(out)
+                    .map_err(|e| anyhow::anyhow!("vocal buffer failed: {e}"))
+            }) {
                 Ok(buf) => {
                     let inner = VocalPlaybackKernel::new(dev.node_id, Arc::new(buf));
                     let mut kernel: Box<dyn AudioKernel> = match &playing_flag {
@@ -3462,5 +3832,74 @@ track lead = p -> synth.studio() -> master
             peak_replay > 1e-3,
             "PlayNoodleReplay must audition captured notes cleanly, got {peak_replay}"
         );
+    }
+
+    #[test]
+    fn desk_vocal_synth_requests_forward_opts_and_preserve_section_voices() {
+        let src = r#"piece desk_vocal_sections
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1 chorus:1
+harmony verse = | Cmaj7 |
+harmony chorus = | G7 |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+  with vibrato(rate = 5.1Hz, depth = 24c, delay = 210ms)
+}
+
+part lead_vox in chorus : Vocal(voice = "tenor_bright", mode = Melody) {
+  score { | g5:h a5:h | }
+  lyrics "fly high"
+  with vibrato(rate = 5.9Hz, depth = 38c, delay = 150ms)
+}
+
+track vocal = lead_vox -> vocal.synth(
+  control_mode = "melody",
+  cfg = 4.1,
+  steps = 48,
+  seed = 707,
+  scoop_cents = -50c,
+  fall_cents = -25c
+) -> master
+"#;
+        let ws = compile_source_str("desk_vocal_sections.mz", src).unwrap();
+        let topo = ensure_renderable_topology(&ws);
+        let tr = &topo.tracks[0];
+        let dev = topo
+            .devices
+            .iter()
+            .find(|d| Some(d.node_id) == tr.instrument_node)
+            .unwrap();
+        let part = &ws.parts["lead_vox"];
+        let perf = ws.part_performance.get("lead_vox");
+        let performed = lower_part_performed(part, perf, &topo.spine).unwrap();
+
+        let reqs = build_vocal_synth_requests_for_track(
+            &ws,
+            "lead_vox",
+            Some(dev),
+            &performed.tones,
+            DEFAULT_SAMPLE_RATE,
+            &topo,
+        )
+        .unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].voice_id, "alto_warm");
+        assert_eq!(reqs[1].voice_id, "tenor_bright");
+        for req in &reqs {
+            assert_eq!(req.control_mode.as_deref(), Some("melody"));
+            assert!((req.cfg.unwrap() - 4.1).abs() < 1e-4);
+            assert_eq!(req.steps, Some(48));
+            assert_eq!(req.seed, Some(707));
+        }
+        assert!((reqs[0].notes[0].vibrato_rate_hz - 5.1).abs() < 1e-4);
+        assert!((reqs[0].notes[0].vibrato_depth_cents - 24.0).abs() < 1e-3);
+        assert!((reqs[0].notes[0].scoop_cents + 50.0).abs() < 1e-3);
+        assert!((reqs[0].notes[0].fall_cents + 25.0).abs() < 1e-3);
+        assert!((reqs[1].notes[0].vibrato_rate_hz - 5.9).abs() < 1e-4);
+        assert!((reqs[1].notes[0].vibrato_depth_cents - 38.0).abs() < 1e-3);
     }
 }

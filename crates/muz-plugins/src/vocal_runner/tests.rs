@@ -368,6 +368,7 @@ fn public_entry_point_honors_the_environment() {
         child
             .args(["--exact", "vocal_runner::tests::environment_child"])
             .env(CHILD_DIR, dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("empty-xdg"))
             .env_remove(VOCAL_BACKEND_ENV)
             .stdout(Stdio::null());
         if configured {
@@ -814,4 +815,210 @@ fn builtin_voice_follows_velocity_scoops_falls_slurs_and_seed() {
     let mut seeded = request("e", vec![base.clone()]);
     seeded.seed = Some(99);
     assert_ne!(builtin(&seeded), plain);
+}
+
+#[test]
+fn vocals_json_backend_discovery_and_explicit_builtin_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let home = dir.path().join("home");
+    let mz_cfg = xdg.join("mz");
+    fs::create_dir_all(&mz_cfg).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    let vocals_json = mz_cfg.join("vocals.json");
+    fs::write(
+        &vocals_json,
+        r#"{
+            "backends": {
+                "other": { "command": ["~/bin/other-worker", "--flag"] },
+                "soulx": {
+                    "command": ["~/venv/bin/python", "~/workers/vocal_worker.py", "--mode", "v2"],
+                    "fingerprint_paths": ["~/workers/vocal_worker.py"]
+                }
+            },
+            "voices": {
+                "alto_warm": { "prompt_wav": "~/prompts/alto.wav", "prompt_text": "hold on" }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // 1. Unset MZ_VOCAL_BACKEND loads `soulx` from vocals.json and expands `~/`
+    let res = VocalBackend::resolve_from_env_with(|k| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(
+        res.origin,
+        VocalBackendOrigin::ConfigFile {
+            path: vocals_json.clone(),
+            backend_name: "soulx".to_owned(),
+        }
+    );
+    match &res.backend {
+        VocalBackend::Command { program, args, .. } => {
+            assert_eq!(program, &home.join("venv/bin/python"));
+            assert_eq!(
+                args,
+                &vec![
+                    home.join("workers/vocal_worker.py").into_os_string(),
+                    OsString::from("--mode"),
+                    OsString::from("v2"),
+                ]
+            );
+        }
+        other => panic!("expected Command backend from vocals.json, got {other:?}"),
+    }
+
+    // 2. Empty/whitespace MZ_VOCAL_BACKEND also falls through to vocals.json
+    let res_blank = VocalBackend::resolve_from_env_with(|k| match k {
+        VOCAL_BACKEND_ENV => Some(OsString::from("   ")),
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(res_blank.backend, res.backend);
+
+    // 3. Explicit default_backend picks named backend instead of soulx
+    fs::write(
+        &vocals_json,
+        r#"{
+            "default_backend": "other",
+            "backends": {
+                "other": { "command": ["~/bin/other-worker", "--flag"] },
+                "soulx": { "command": ["~/venv/bin/python"] }
+            }
+        }"#,
+    )
+    .unwrap();
+    let res_default = VocalBackend::resolve_from_env_with(|k| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(
+        res_default.origin,
+        VocalBackendOrigin::ConfigFile {
+            path: vocals_json.clone(),
+            backend_name: "other".to_owned(),
+        }
+    );
+
+    // 4. MZ_VOCAL_BACKEND=builtin overrides vocals.json and flags ExplicitBuiltin
+    assert_eq!(VocalBackend::parse(OsStr::new("builtin")), VocalBackend::Builtin);
+    assert_eq!(VocalBackend::parse(OsStr::new("BUILTIN")), VocalBackend::Builtin);
+    let res_builtin = VocalBackend::resolve_from_env_with(|k| match k {
+        VOCAL_BACKEND_ENV => Some(OsString::from("builtin")),
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(res_builtin.backend, VocalBackend::Builtin);
+    assert_eq!(res_builtin.origin, VocalBackendOrigin::EnvBuiltin);
+
+    // 5. Unconfigured env + missing vocals.json flags UnconfiguredBackend on lyric fallback
+    let empty_xdg = dir.path().join("missing-xdg");
+    let res_unconf = VocalBackend::resolve_from_env_with(|k| match k {
+        "XDG_CONFIG_HOME" => Some(empty_xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(res_unconf.backend, VocalBackend::Builtin);
+    assert_eq!(
+        res_unconf.origin,
+        VocalBackendOrigin::UnconfiguredFallback {
+            checked_config: Some(empty_xdg.join("mz/vocals.json")),
+        }
+    );
+    let cache = VocalCache::new(dir.path().join("cache"), 1 << 20).unwrap();
+    let out = synthesize_vocals_with(&phrase(), &cache, &res_unconf.backend, false).unwrap();
+    assert_eq!(
+        res_unconf.builtin_fallback_reason(&out, true),
+        Some(VocalFallbackReason::UnconfiguredBackend {
+            checked_config: Some(empty_xdg.join("mz/vocals.json")),
+        })
+    );
+    assert_eq!(res_unconf.builtin_fallback_reason(&out, false), None);
+    assert_eq!(
+        res_builtin.builtin_fallback_reason(&out, true),
+        Some(VocalFallbackReason::ExplicitBuiltin)
+    );
+
+    // 6. Voice prompt lookup reads vocals.json and voices.json
+    let voices_json = mz_cfg.join("voices.json");
+    fs::write(
+        &voices_json,
+        r#"{ "tenor_bright": { "prompt_wav": "prompts/tenor.wav", "prompt_text": "shine" } }"#,
+    )
+    .unwrap();
+    let resolved_tenor = resolve_voice_prompt_with("tenor_bright", |k| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(
+        resolved_tenor,
+        Some((
+            mz_cfg.join("prompts/tenor.wav").to_string_lossy().into_owned(),
+            Some("shine".to_owned()),
+        ))
+    );
+    assert_eq!(
+        resolve_voice_prompt_with("unknown_voice", |k| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            _ => None,
+        }),
+        None
+    );
+}
+
+#[test]
+fn public_entry_point_loads_vocals_json_when_env_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    mock_backend(dir.path(), ANSWER);
+    let script = dir.path().join("backend.sh");
+    let xdg = dir.path().join("xdg");
+    fs::create_dir_all(xdg.join("mz")).unwrap();
+    fs::write(
+        xdg.join("mz/vocals.json"),
+        serde_json::json!({
+            "backends": {
+                "soulx": { "command": ["/bin/sh", script.to_string_lossy()] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Unset MZ_VOCAL_BACKEND -> picks up vocals.json -> ExternalBackend
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "vocal_runner::tests::environment_child"])
+        .env(CHILD_DIR, dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove(VOCAL_BACKEND_ENV)
+        .stdout(Stdio::null());
+    assert!(child.status().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("source")).unwrap(),
+        "ExternalBackend"
+    );
+
+    // Explicit MZ_VOCAL_BACKEND=builtin -> overrides vocals.json -> BuiltinFormant
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut child2 = Command::new(std::env::current_exe().unwrap());
+    child2
+        .args(["--exact", "vocal_runner::tests::environment_child"])
+        .env(CHILD_DIR, dir2.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env(VOCAL_BACKEND_ENV, "builtin")
+        .stdout(Stdio::null());
+    assert!(child2.status().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(dir2.path().join("source")).unwrap(),
+        "BuiltinFormant"
+    );
 }

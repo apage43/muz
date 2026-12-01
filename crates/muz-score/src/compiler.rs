@@ -27,6 +27,98 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// Synthesis options collected from `vocal.synth(...)`, `with synth_opts(...)`,
+/// `with vibrato(...)`, or `Vocal(...)` attributes. All fields are optional so
+/// per-section overrides merge cleanly on top of device defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VocalSynthOptions {
+    pub voice: Option<String>,
+    pub prompt_wav: Option<String>,
+    pub prompt_text: Option<String>,
+    pub control_mode: Option<String>,
+    pub cfg: Option<f32>,
+    pub steps: Option<u32>,
+    pub seed: Option<u64>,
+    pub phrase_gap_s: Option<f64>,
+    pub scoop_cents: Option<f32>,
+    pub fall_cents: Option<f32>,
+    pub vibrato_rate_hz: Option<f32>,
+    pub vibrato_depth_cents: Option<f32>,
+    pub vibrato_delay_s: Option<f32>,
+}
+
+impl VocalSynthOptions {
+    pub fn is_empty(&self) -> bool {
+        self.voice.is_none()
+            && self.prompt_wav.is_none()
+            && self.prompt_text.is_none()
+            && self.control_mode.is_none()
+            && self.cfg.is_none()
+            && self.steps.is_none()
+            && self.seed.is_none()
+            && self.phrase_gap_s.is_none()
+            && self.scoop_cents.is_none()
+            && self.fall_cents.is_none()
+            && self.vibrato_rate_hz.is_none()
+            && self.vibrato_depth_cents.is_none()
+            && self.vibrato_delay_s.is_none()
+    }
+
+    /// Overlay present (`Some`) fields from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.voice.is_some() {
+            self.voice = other.voice.clone();
+        }
+        if other.prompt_wav.is_some() {
+            self.prompt_wav = other.prompt_wav.clone();
+        }
+        if other.prompt_text.is_some() {
+            self.prompt_text = other.prompt_text.clone();
+        }
+        if other.control_mode.is_some() {
+            self.control_mode = other.control_mode.clone();
+        }
+        if other.cfg.is_some() {
+            self.cfg = other.cfg;
+        }
+        if other.steps.is_some() {
+            self.steps = other.steps;
+        }
+        if other.seed.is_some() {
+            self.seed = other.seed;
+        }
+        if other.phrase_gap_s.is_some() {
+            self.phrase_gap_s = other.phrase_gap_s;
+        }
+        if other.scoop_cents.is_some() {
+            self.scoop_cents = other.scoop_cents;
+        }
+        if other.fall_cents.is_some() {
+            self.fall_cents = other.fall_cents;
+        }
+        if other.vibrato_rate_hz.is_some() {
+            self.vibrato_rate_hz = other.vibrato_rate_hz;
+        }
+        if other.vibrato_depth_cents.is_some() {
+            self.vibrato_depth_cents = other.vibrato_depth_cents;
+        }
+        if other.vibrato_delay_s.is_some() {
+            self.vibrato_delay_s = other.vibrato_delay_s;
+        }
+    }
+}
+
+/// Section/span-scoped `VoiceMode` and optional vocal synthesis overrides for a part.
+/// Preserves per-section `Vocal(voice = ...)` declarations when the same `part_id`
+/// switches voices across sections.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionVoiceMode {
+    pub section_id: String,
+    pub span: TickSpan,
+    pub voice_mode: VoiceMode,
+    pub synth_opts: VocalSynthOptions,
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledWorkspace {
     pub root_dir: PathBuf,
@@ -35,12 +127,55 @@ pub struct CompiledWorkspace {
     pub topology: SessionTopology,
     pub parts: BTreeMap<String, PartScore>,
     pub part_voice_modes: BTreeMap<String, VoiceMode>,
+    /// Span/section-keyed voice modes and vocal synthesis options per `part_id`.
+    pub part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>>,
+    /// Per-device vocal synthesis options extracted from `vocal.synth(...)` calls.
+    pub device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions>,
     pub part_performance: BTreeMap<String, PartPerformanceData>,
     pub check_assertions: Vec<CheckAssertionResult>,
     pub patches: BTreeMap<String, CompiledPatch>,
     pub assets: BTreeMap<String, String>,
     pub sources: BTreeMap<PathBuf, String>,
     pub query_db: QueryDb,
+}
+
+impl CompiledWorkspace {
+    /// Returns the active section-scoped voice mode & vocal synthesis options for
+    /// `part_id` at `tick`, if any section entry covers `tick`.
+    pub fn section_voice_mode_at(
+        &self,
+        part_id: &str,
+        tick: ScoreTick,
+    ) -> Option<&SectionVoiceMode> {
+        self.part_section_voice_modes.get(part_id).and_then(|list| {
+            list.iter()
+                .rev()
+                .find(|entry| tick >= entry.span.start && tick < entry.span.end)
+        })
+    }
+
+    /// Returns distinct non-empty vocal voice identifiers declared across sections
+    /// of `part_id` in chronological order.
+    pub fn distinct_vocal_voices(&self, part_id: &str) -> Vec<String> {
+        let mut voices = Vec::new();
+        if let Some(entries) = self.part_section_voice_modes.get(part_id) {
+            for entry in entries {
+                if let VoiceMode::Vocal { voice, .. } = &entry.voice_mode
+                    && !voice.is_empty()
+                    && !voices.contains(voice)
+                {
+                    voices.push(voice.clone());
+                }
+            }
+        }
+        if voices.is_empty()
+            && let Some(VoiceMode::Vocal { voice, .. }) = self.part_voice_modes.get(part_id)
+            && !voice.is_empty()
+        {
+            voices.push(voice.clone());
+        }
+        voices
+    }
 }
 
 /// Compiles a `.mz` file or multi-file piece directory using spine-first isolation.
@@ -687,6 +822,7 @@ fn compile_loaded_sources_with_imports(
 
     // Phase 4: Register part-local polymetric / polychordal overrides
     let mut part_voice_modes: BTreeMap<String, VoiceMode> = BTreeMap::new();
+    let mut part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>> = BTreeMap::new();
     for (mod_key, p) in &part_decls {
         part_voice_modes.insert(p.name.name.clone(), part_kind_to_voice_mode(&p.kind));
         if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
@@ -717,6 +853,7 @@ fn compile_loaded_sources_with_imports(
     let mut next_def_id: u64 = 1;
 
     for (mod_key, p) in &part_decls {
+        let vm = part_kind_to_voice_mode(&p.kind);
         let entry = parts
             .entry(p.name.name.clone())
             .or_insert_with(|| PartScore {
@@ -729,11 +866,37 @@ fn compile_loaded_sources_with_imports(
         if let Some(pat_expr) = &p.pattern_expr {
             match eval.eval_in_module(mod_key, pat_expr, &BTreeMap::new()) {
                 Ok(Value::Pattern(pat)) => {
+                    let secs = matching_sections(&spine, p.section.as_ref());
                     let offset = p
                         .section
                         .as_ref()
-                        .and_then(|sr| matching_sections(&spine, Some(sr)).first().map(|s| s.span.start))
+                        .and_then(|_| secs.first().map(|s| s.span.start))
                         .unwrap_or(ScoreTick::ZERO);
+                    let mut sec_opts = VocalSynthOptions::default();
+                    for m in &pat.modifiers {
+                        if let PerformModifier::Vibrato {
+                            rate_hz,
+                            depth_cents,
+                            delay_s,
+                        } = m
+                        {
+                            sec_opts.vibrato_rate_hz = Some(*rate_hz as f32);
+                            sec_opts.vibrato_depth_cents = Some(*depth_cents as f32);
+                            sec_opts.vibrato_delay_s = Some(*delay_s as f32);
+                        }
+                    }
+                    for sec in &secs {
+                        record_section_voice_mode(
+                            &mut part_section_voice_modes,
+                            &p.name.name,
+                            SectionVoiceMode {
+                                section_id: sec.id.clone(),
+                                span: sec.span,
+                                voice_mode: vm.clone(),
+                                synth_opts: sec_opts.clone(),
+                            },
+                        );
+                    }
                     let (evs, metas, gestures) =
                         lower_pattern_to_events(&pat, offset, &mut next_def_id);
                     entry.events.extend(evs);
@@ -766,7 +929,7 @@ fn compile_loaded_sources_with_imports(
                 let local_meter = spine
                     .meter_at(&p.name.name, sec.span.start)
                     .unwrap_or(sec.meter);
-                let (evs, syls, perf_chunk, pat_chunk) = lower_part_body(
+                let (evs, syls, perf_chunk, pat_chunk, sec_opts) = lower_part_body(
                     &p.name.name,
                     &p.body,
                     sec.span.start,
@@ -776,6 +939,16 @@ fn compile_loaded_sources_with_imports(
                     mod_key,
                     &mut eval,
                     &mut next_def_id,
+                );
+                record_section_voice_mode(
+                    &mut part_section_voice_modes,
+                    &p.name.name,
+                    SectionVoiceMode {
+                        section_id: sec.id.clone(),
+                        span: sec.span,
+                        voice_mode: vm.clone(),
+                        synth_opts: sec_opts,
+                    },
                 );
                 entry.events.extend(evs);
                 entry.syllables.extend(syls);
@@ -829,7 +1002,7 @@ fn compile_loaded_sources_with_imports(
             let local_meter = spine
                 .meter_at(&ov.part.name, win_start)
                 .unwrap_or(sec.meter);
-            let (evs, syls, perf_chunk, _) = lower_part_body(
+            let (evs, syls, perf_chunk, _, ov_opts) = lower_part_body(
                 &ov.part.name,
                 &ov.body,
                 win_start,
@@ -840,6 +1013,31 @@ fn compile_loaded_sources_with_imports(
                 &mut eval,
                 &mut next_def_id,
             );
+            if !ov_opts.is_empty() {
+                let base_vm = part_section_voice_modes
+                    .get(&ov.part.name)
+                    .and_then(|list| {
+                        list.iter()
+                            .rev()
+                            .find(|s| win_start >= s.span.start && win_start < s.span.end)
+                            .map(|s| s.voice_mode.clone())
+                    })
+                    .or_else(|| part_voice_modes.get(&ov.part.name).cloned())
+                    .unwrap_or(VoiceMode::Poly);
+                record_section_voice_mode(
+                    &mut part_section_voice_modes,
+                    &ov.part.name,
+                    SectionVoiceMode {
+                        section_id: sec.id.clone(),
+                        span: TickSpan {
+                            start: win_start,
+                            end: win_end,
+                        },
+                        voice_mode: base_vm,
+                        synth_opts: ov_opts,
+                    },
+                );
+            }
             entry.events.extend(evs);
             perf_entry.modifiers.extend(perf_chunk.modifiers);
             perf_entry.tone_meta.extend(perf_chunk.tone_meta);
@@ -909,6 +1107,7 @@ fn compile_loaded_sources_with_imports(
     }
 
     // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations, checks)
+    let mut device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions> = BTreeMap::new();
     let topology = build_session_topology(
         piece_name,
         spine,
@@ -920,6 +1119,7 @@ fn compile_loaded_sources_with_imports(
         &mut parts,
         &mut part_performance,
         &mut part_voice_modes,
+        &mut device_vocal_opts,
         &mut eval,
         &mut diagnostics,
     );
@@ -934,6 +1134,8 @@ fn compile_loaded_sources_with_imports(
         topology,
         parts,
         part_voice_modes,
+        part_section_voice_modes,
+        device_vocal_opts,
         part_performance,
         check_assertions,
         patches,
@@ -1499,17 +1701,25 @@ fn lower_part_body(
     Vec<crate::SyllableSpan>,
     PartPerformanceData,
     PatternVal,
+    VocalSynthOptions,
 ) {
     let mut events = Vec::new();
     let mut perf = PartPerformanceData::default();
     let mut pat_notes: Vec<PatternNote> = Vec::new();
+    let mut vocal_opts = VocalSynthOptions::default();
 
     // Evaluate all `with ...` modifiers through the pure evaluator!
     let mut strum: Option<(StrumDirection, Seconds)> = None;
     let mut default_gate = 0.92_f32;
     for m in &body.modifiers {
         if let Ok(val) = eval.eval_in_module(mod_key, m, &BTreeMap::new()) {
-            collect_modifier_value(val, &mut strum, &mut default_gate, &mut perf.modifiers);
+            collect_modifier_value(
+                val,
+                &mut strum,
+                &mut default_gate,
+                &mut perf.modifiers,
+                &mut vocal_opts,
+            );
         }
     }
 
@@ -1826,7 +2036,7 @@ fn lower_part_body(
     };
     pat_val.recompute_span();
 
-    (events, syllables, perf, pat_val)
+    (events, syllables, perf, pat_val, vocal_opts)
 }
 
 fn collect_modifier_value(
@@ -1834,6 +2044,7 @@ fn collect_modifier_value(
     strum: &mut Option<(StrumDirection, Seconds)>,
     default_gate: &mut f32,
     modifiers: &mut Vec<PerformModifier>,
+    vocal_opts: &mut VocalSynthOptions,
 ) {
     match val {
         Value::Modifier(m) => {
@@ -1844,16 +2055,175 @@ fn collect_modifier_value(
                 PerformModifier::Gate { ratio } => {
                     *default_gate = (*ratio as f32).clamp(0.05, 1.0);
                 }
+                PerformModifier::Vibrato {
+                    rate_hz,
+                    depth_cents,
+                    delay_s,
+                } => {
+                    vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
+                    vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
+                    vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
+                }
                 _ => {}
             }
             modifiers.push(m);
         }
+        Value::Record(rec) => {
+            for (k, v) in rec.iter() {
+                let _ = apply_vocal_synth_kv(vocal_opts, k, v);
+            }
+        }
         Value::List(xs) => {
             for x in xs.iter() {
-                collect_modifier_value(x.clone(), strum, default_gate, modifiers);
+                collect_modifier_value(x.clone(), strum, default_gate, modifiers, vocal_opts);
             }
         }
         _ => {}
+    }
+}
+
+fn record_section_voice_mode(
+    map: &mut BTreeMap<String, Vec<SectionVoiceMode>>,
+    part_id: &str,
+    entry: SectionVoiceMode,
+) {
+    let list = map.entry(part_id.to_owned()).or_default();
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|e| e.section_id == entry.section_id && e.span == entry.span)
+    {
+        existing.voice_mode = entry.voice_mode;
+        existing.synth_opts.merge_from(&entry.synth_opts);
+    } else {
+        list.push(entry);
+        list.sort_by_key(|e| (e.span.start.0, e.span.end.0));
+    }
+}
+
+fn value_to_cents(v: &Value) -> Option<f32> {
+    match v {
+        Value::Num {
+            value,
+            dim: DimHint::Semitones,
+        } => Some((value * 100.0) as f32),
+        other => other.as_f64().map(|f| f as f32),
+    }
+}
+
+fn apply_vocal_synth_kv(opts: &mut VocalSynthOptions, key: &str, v: &Value) -> bool {
+    match key {
+        "voice" | "voice_id" => {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                opts.voice = Some(s.to_owned());
+            }
+            true
+        }
+        "prompt_wav" | "prompt" => {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                opts.prompt_wav = Some(s.to_owned());
+            }
+            true
+        }
+        "prompt_text" => {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                opts.prompt_text = Some(s.to_owned());
+            }
+            true
+        }
+        "control_mode" | "control" => {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                opts.control_mode = Some(s.to_owned());
+            }
+            true
+        }
+        "cfg" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+            {
+                opts.cfg = Some(f as f32);
+            }
+            true
+        }
+        "steps" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 1.0
+            {
+                opts.steps = Some(f.round() as u32);
+            }
+            true
+        }
+        "seed" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                opts.seed = Some(f.round() as u64);
+            }
+            true
+        }
+        "phrase_gap_s" | "phrase_gap" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                opts.phrase_gap_s = Some(f);
+            }
+            true
+        }
+        "scoop_cents" | "scoop" => {
+            if let Some(c) = value_to_cents(v)
+                && c.is_finite()
+            {
+                opts.scoop_cents = Some(c);
+            }
+            true
+        }
+        "fall_cents" | "fall" => {
+            if let Some(c) = value_to_cents(v)
+                && c.is_finite()
+            {
+                opts.fall_cents = Some(c);
+            }
+            true
+        }
+        "vibrato_rate_hz" | "vibrato_rate" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                opts.vibrato_rate_hz = Some(f as f32);
+            }
+            true
+        }
+        "vibrato_depth_cents" | "vibrato_depth" => {
+            if let Some(c) = value_to_cents(v)
+                && c.is_finite()
+                && c >= 0.0
+            {
+                opts.vibrato_depth_cents = Some(c);
+            }
+            true
+        }
+        "vibrato_delay_s" | "vibrato_delay" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                opts.vibrato_delay_s = Some(f as f32);
+            }
+            true
+        }
+        "vibrato_delay_ms" => {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                opts.vibrato_delay_s = Some((f / 1000.0) as f32);
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -2266,6 +2636,7 @@ fn build_session_topology(
     parts: &mut BTreeMap<String, PartScore>,
     part_performance: &mut BTreeMap<String, PartPerformanceData>,
     part_voice_modes: &mut BTreeMap<String, VoiceMode>,
+    device_vocal_opts: &mut BTreeMap<NodeId, VocalSynthOptions>,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> SessionTopology {
@@ -2291,6 +2662,7 @@ fn build_session_topology(
     //    deciding whether a `kit(...)` track can stay on the fast `KitKernel` path or must
     //    desugar to per-pad chains (`<track>.<pad>`).
     let mut track_inst_eval: Vec<DeviceVal> = Vec::with_capacity(track_decls.len());
+    let mut track_vocal_opts: Vec<Option<VocalSynthOptions>> = Vec::with_capacity(track_decls.len());
     let mut track_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> =
         Vec::with_capacity(track_decls.len());
     let mut track_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(track_decls.len());
@@ -2328,7 +2700,7 @@ fn build_session_topology(
     }
     for (mk, t) in track_decls {
         bus_names_seen.insert(t.output_bus.name.clone());
-        let inst_val = eval_device_value(mk, &t.device, eval, diagnostics);
+        let (inst_val, vocal_opt) = eval_track_device(mk, &t.device, eval, diagnostics);
         if let Some((ref src, _)) = inst_val.sidechain {
             all_sidechain_targets.insert(src.clone());
         }
@@ -2350,6 +2722,7 @@ fn build_session_topology(
             }
         }
         track_inst_eval.push(inst_val);
+        track_vocal_opts.push(vocal_opt);
         let mut fx_vals_all = Vec::new();
         for ins_expr in &t.inserts {
             for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
@@ -2429,9 +2802,10 @@ fn build_session_topology(
 
     // Lower tracks (including compile-time desugaring for `kit(...)` tracks with per-pad FX,
     // sends, non-patch/sampler.zones sources, or `<track>.<pad>` sidechain/automation taps)
-    for ((((mk, tr), inst_val), tr_inserts), extra_sends) in track_decls
+    for (((((mk, tr), inst_val), tr_vocal_opts), tr_inserts), extra_sends) in track_decls
         .iter()
         .zip(track_inst_eval)
+        .zip(track_vocal_opts)
         .zip(track_inserts_eval)
         .zip(track_sends_eval)
     {
@@ -2652,6 +3026,17 @@ fn build_session_topology(
             track_inst_aliases.insert(format!("{}.{}", tr.name.name, inst_val.short_name), inst_id);
             if let Some(vm) = &inst_val.voice_mode {
                 voice_mode = vm.clone();
+            }
+            if let Some(vopts) = tr_vocal_opts {
+                if let Some(ref v) = vopts.voice
+                    && !matches!(&voice_mode, VoiceMode::Vocal { voice, .. } if !voice.is_empty())
+                {
+                    voice_mode = VoiceMode::Vocal {
+                        voice: v.clone(),
+                        mode: muz_types::VocalMode::Melody,
+                    };
+                }
+                device_vocal_opts.insert(inst_id, vopts);
             }
             let (mut inst_dev, sc) = inst_val.into_instance(inst_id, inst_path);
             inst_dev.voice_mode = voice_mode;
@@ -3621,6 +4006,175 @@ fn split_kit_part_by_pads(
     }
 }
 
+fn set_device_param(params: &mut Vec<(ParamIdx, f32)>, idx: ParamIdx, val: f32) {
+    if let Some((_, existing)) = params.iter_mut().find(|(i, _)| *i == idx) {
+        *existing = val;
+    } else {
+        params.push((idx, val));
+    }
+}
+
+fn eval_track_device(
+    mod_key: &str,
+    expr: &Expr,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (DeviceVal, Option<VocalSynthOptions>) {
+    if let ExprKind::Call { callee, args } = &expr.kind
+        && muz_sema::expr_dotted_name(callee).as_deref() == Some("vocal.synth")
+    {
+        let spec = eval.builtins["vocal.synth"].clone();
+        let mut param_values: Vec<(ParamIdx, f32)> = spec
+            .params
+            .iter()
+            .map(|p| (p.index, p.default_value))
+            .collect();
+        let mut vocal_opts = VocalSynthOptions::default();
+        let mut asset_path: Option<String> = None;
+        let mut custom_id: Option<String> = None;
+        let mut param_pos = 0usize;
+
+        for arg in args {
+            let val = match eval.eval_in_module(mod_key, &arg.value, &BTreeMap::new()) {
+                Ok(v) => v,
+                Err(msg) => {
+                    diagnostics.push(Diagnostic {
+                        code: "E0302".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: mod_key.to_owned(),
+                        span: arg.value.span,
+                        message: msg,
+                    });
+                    continue;
+                }
+            };
+            if let Some(name_ident) = &arg.name {
+                let k = name_ident.name.as_str();
+                if matches!(k, "opts" | "synth_opts")
+                    && let Value::Record(rec) = &val
+                {
+                    for (rk, rv) in rec.iter() {
+                        if !apply_vocal_synth_kv(&mut vocal_opts, rk, rv)
+                            && let Some(pidx) = resolve_param_idx(&spec, rk)
+                        {
+                            let pid = spec
+                                .params
+                                .iter()
+                                .find(|p| p.index == pidx)
+                                .map(|p| p.id.as_str())
+                                .unwrap_or(rk.as_str());
+                            if let Some(f) = rv.to_device_param_f32(pid) {
+                                set_device_param(&mut param_values, pidx, f);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if apply_vocal_synth_kv(&mut vocal_opts, k, &val) {
+                    continue;
+                }
+                match k {
+                    "id" => {
+                        if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+                            custom_id = Some(s.to_owned());
+                        }
+                    }
+                    "asset" | "path" => {
+                        if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+                            asset_path = Some(s.to_owned());
+                            if vocal_opts.prompt_wav.is_none() {
+                                vocal_opts.prompt_wav = Some(s.to_owned());
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(pidx) = resolve_param_idx(&spec, other) {
+                            let pid = spec
+                                .params
+                                .iter()
+                                .find(|p| p.index == pidx)
+                                .map(|p| p.id.as_str())
+                                .unwrap_or(other);
+                            if let Some(f) = val.to_device_param_f32(pid) {
+                                set_device_param(&mut param_values, pidx, f);
+                            }
+                        } else {
+                            let valid_params: Vec<&str> =
+                                spec.params.iter().map(|p| p.id.as_str()).collect();
+                            diagnostics.push(Diagnostic {
+                                code: "E0302".to_owned(),
+                                severity: DiagnosticSeverity::Error,
+                                file: mod_key.to_owned(),
+                                span: arg.value.span,
+                                message: format!(
+                                    "unknown parameter `{other}` for device `vocal.synth` (valid parameters: prompt_wav, prompt_text, control_mode, cfg, steps, seed, phrase_gap_s, scoop_cents, fall_cents, voice, opts, {})",
+                                    valid_params.join(", ")
+                                ),
+                            });
+                        }
+                    }
+                }
+            } else {
+                match val {
+                    Value::Record(rec) => {
+                        for (rk, rv) in rec.iter() {
+                            if !apply_vocal_synth_kv(&mut vocal_opts, rk, rv)
+                                && let Some(pidx) = resolve_param_idx(&spec, rk)
+                            {
+                                let pid = spec
+                                    .params
+                                    .iter()
+                                    .find(|p| p.index == pidx)
+                                    .map(|p| p.id.as_str())
+                                    .unwrap_or(rk.as_str());
+                                if let Some(f) = rv.to_device_param_f32(pid) {
+                                    set_device_param(&mut param_values, pidx, f);
+                                }
+                            }
+                        }
+                    }
+                    Value::Str(s) if !s.trim().is_empty() => {
+                        let trimmed = s.trim().to_owned();
+                        if trimmed.ends_with(".wav")
+                            || trimmed.ends_with(".flac")
+                            || trimmed.contains('/')
+                        {
+                            vocal_opts.prompt_wav = Some(trimmed);
+                        } else {
+                            vocal_opts.voice = Some(trimmed);
+                        }
+                    }
+                    other => {
+                        if let Some(p) = spec.params.get(param_pos)
+                            && let Some(f) = other.to_device_param_f32(&p.id)
+                        {
+                            set_device_param(&mut param_values, p.index, f);
+                        }
+                        param_pos += 1;
+                    }
+                }
+            }
+        }
+
+        let dev = DeviceVal {
+            short_name: custom_id.unwrap_or_else(|| "vocal.synth".to_owned()),
+            spec,
+            param_values,
+            voice_mode: None,
+            patch: None,
+            asset_path,
+            plugin_bundle_id: None,
+            extra: None,
+            sidechain: None,
+            kit_pads: None,
+        };
+        let opt = (!vocal_opts.is_empty()).then_some(vocal_opts);
+        return (dev, opt);
+    }
+
+    (eval_device_value(mod_key, expr, eval, diagnostics), None)
+}
+
 fn eval_device_value(
     mod_key: &str,
     expr: &Expr,
@@ -3939,5 +4493,125 @@ fn io_diag(path: &Path, message: String) -> Diagnostic {
         file: path.to_string_lossy().to_string(),
         span: ByteSpan { start: 0, end: 0 },
         message,
+    }
+}
+
+#[cfg(test)]
+mod vocal_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn per_section_vocal_voice_modes_do_not_collapse() {
+        let src = r#"piece multi_voice_test
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1 chorus:1
+harmony verse = | Cmaj7 |
+harmony chorus = | G7 |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+  with vibrato(rate = 4.9Hz, depth = 22c, delay = 250ms)
+}
+
+part lead_vox in chorus : Vocal(voice = "tenor_bright", mode = Melody) {
+  score { | g5:h a5:h | }
+  lyrics "fly high"
+  with vibrato(rate = 6.0Hz, depth = 40c, delay = 140ms)
+}
+
+track vocal = lead_vox -> vocal.synth(
+  prompt_wav = "prompts/custom.wav",
+  control_mode = "melody",
+  cfg = 4.2,
+  steps = 50,
+  seed = 77,
+  scoop_cents = -45c,
+  fall_cents = -30c
+) -> master
+"#;
+        let ws = compile_source_str("multi_voice_test.mz", src).expect("should compile");
+        assert_eq!(
+            ws.distinct_vocal_voices("lead_vox"),
+            vec!["alto_warm".to_owned(), "tenor_bright".to_owned()]
+        );
+
+        let verse_span = ws.topology.spine.sections[0].span;
+        let chorus_span = ws.topology.spine.sections[1].span;
+        let verse_vm = ws.section_voice_mode_at("lead_vox", verse_span.start).unwrap();
+        let chorus_vm = ws.section_voice_mode_at("lead_vox", chorus_span.start).unwrap();
+        assert_eq!(
+            verse_vm.voice_mode,
+            VoiceMode::Vocal {
+                voice: "alto_warm".to_owned(),
+                mode: muz_types::VocalMode::Melody,
+            }
+        );
+        assert_eq!(
+            chorus_vm.voice_mode,
+            VoiceMode::Vocal {
+                voice: "tenor_bright".to_owned(),
+                mode: muz_types::VocalMode::Melody,
+            }
+        );
+        assert!((verse_vm.synth_opts.vibrato_rate_hz.unwrap() - 4.9).abs() < 1e-4);
+        assert!((verse_vm.synth_opts.vibrato_depth_cents.unwrap() - 22.0).abs() < 1e-4);
+        assert!((chorus_vm.synth_opts.vibrato_rate_hz.unwrap() - 6.0).abs() < 1e-4);
+        assert!((chorus_vm.synth_opts.vibrato_depth_cents.unwrap() - 40.0).abs() < 1e-4);
+
+        let inst_node = ws.topology.tracks[0].instrument_node.unwrap();
+        let dev_opts = ws.device_vocal_opts.get(&inst_node).expect("device vocal opts");
+        assert_eq!(dev_opts.prompt_wav.as_deref(), Some("prompts/custom.wav"));
+        assert_eq!(dev_opts.control_mode.as_deref(), Some("melody"));
+        assert!((dev_opts.cfg.unwrap() - 4.2).abs() < 1e-4);
+        assert_eq!(dev_opts.steps, Some(50));
+        assert_eq!(dev_opts.seed, Some(77));
+        assert!((dev_opts.scoop_cents.unwrap() + 45.0).abs() < 1e-3);
+        assert!((dev_opts.fall_cents.unwrap() + 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn vocal_synth_accepts_synth_opts_record_and_with_clause() {
+        let src = r#"piece synth_opts_test
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1
+harmony verse = | Cmaj7 |
+
+let my_opts = {
+  prompt_wav: "prompts/record.wav",
+  prompt_text: "ah oh",
+  control_mode: "melody",
+  cfg: 3.8,
+  steps: 44,
+  seed: 123,
+  phrase_gap_s: 0.7
+}
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | c5:w | }
+  lyrics "home"
+  with { seed: 456, control_mode: "score" }
+}
+
+track vocal = lead_vox -> vocal.synth(my_opts) -> master
+"#;
+        let ws = compile_source_str("synth_opts_test.mz", src).expect("should compile");
+        let inst_node = ws.topology.tracks[0].instrument_node.unwrap();
+        let dev_opts = ws.device_vocal_opts.get(&inst_node).expect("device vocal opts");
+        assert_eq!(dev_opts.prompt_wav.as_deref(), Some("prompts/record.wav"));
+        assert_eq!(dev_opts.prompt_text.as_deref(), Some("ah oh"));
+        assert_eq!(dev_opts.control_mode.as_deref(), Some("melody"));
+        assert!((dev_opts.cfg.unwrap() - 3.8).abs() < 1e-4);
+        assert_eq!(dev_opts.steps, Some(44));
+        assert_eq!(dev_opts.seed, Some(123));
+        assert!((dev_opts.phrase_gap_s.unwrap() - 0.7).abs() < 1e-6);
+
+        let sec_vm = ws.section_voice_mode_at("lead_vox", ScoreTick::ZERO).unwrap();
+        assert_eq!(sec_vm.synth_opts.seed, Some(456));
+        assert_eq!(sec_vm.synth_opts.control_mode.as_deref(), Some("score"));
     }
 }

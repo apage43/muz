@@ -4,7 +4,7 @@
 //! - Multi-voice lead-over-harmony priority for the top-bar live playhead lyric strip
 //! - Vocal synthesis backend / cache status inspection and background synthesis requests.
 
-use crate::engine::{DEFAULT_SAMPLE_RATE, build_vocal_synth_request_for_track};
+use crate::engine::{DEFAULT_SAMPLE_RATE, build_vocal_synth_requests_for_track};
 use muz_perform::lower_part_performed;
 use muz_plugins::vocal_runner::{VocalBackend, VocalCache, plan_vocal_phrases};
 use muz_score::{CompiledWorkspace, ScoreEvent, resolve_pitch};
@@ -231,13 +231,16 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
             continue;
         }
 
+        let distinct_voices = ws.distinct_vocal_voices(part_id);
         let (voice, mode) = match dev
             .map(|d| &d.voice_mode)
             .filter(|vm| matches!(vm, VoiceMode::Vocal { .. }))
             .or_else(|| ws.part_voice_modes.get(part_id))
         {
             Some(VoiceMode::Vocal { voice, mode }) => (
-                if voice.is_empty() {
+                if !distinct_voices.is_empty() {
+                    distinct_voices.join(", ")
+                } else if voice.is_empty() {
                     "default".to_owned()
                 } else {
                     voice.clone()
@@ -245,9 +248,13 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 vocal_mode_label(*mode).to_owned(),
             ),
             _ => (
-                dev.and_then(|d| d.asset_path.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "default".to_owned()),
+                if !distinct_voices.is_empty() {
+                    distinct_voices.join(", ")
+                } else {
+                    dev.and_then(|d| d.asset_path.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "default".to_owned())
+                },
                 "melody".to_owned(),
             ),
         };
@@ -307,48 +314,54 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
         let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
         if is_vocal_device && has_external_backend {
             if let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
-                && let Ok(req) = build_vocal_synth_request_for_track(
-                    &voice,
+                && let Ok(reqs) = build_vocal_synth_requests_for_track(
+                    ws,
+                    part_id,
+                    dev,
                     &performed.tones,
                     DEFAULT_SAMPLE_RATE,
                     topo,
                 )
-                && let Ok(planned) = plan_vocal_phrases(&req)
             {
-                let whole_cached = cache
-                    .as_ref()
-                    .is_some_and(|c| c.has_external_hit(&req));
-                for ph in planned {
-                    let sr = ph.request.sample_rate.max(1) as f64;
-                    let start_s = ph.start_frame as f64 / sr;
-                    let dur_s = (ph.request.total_frames as f64 / sr).max(0.05);
-                    let end_s = start_s + dur_s;
-                    let start_tick = seconds_to_tick_approx(&topo.spine, start_s);
-                    let end_tick = seconds_to_tick_approx(&topo.spine, end_s);
-                    let raw_text: String = ph
-                        .request
-                        .notes
-                        .iter()
-                        .map(|n| n.lyric.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let sung_text = sung(&raw_text);
-                    let cached = whole_cached
-                        || cache
+                for req in &reqs {
+                    if let Ok(planned) = plan_vocal_phrases(req) {
+                        let whole_cached = cache
                             .as_ref()
-                            .is_some_and(|c| c.has_phrase_hit(&ph.request));
-                    phrases.push(DeskVocalPhrase {
-                        start_tick,
-                        end_tick,
-                        start_s,
-                        dur_s: (end_s - start_s).max(0.05),
-                        text: raw_text,
-                        sung_text,
-                        cached,
-                        has_expr: has_any_expr,
-                    });
+                            .is_some_and(|c| c.has_external_hit(req));
+                        for ph in planned {
+                            let sr = ph.request.sample_rate.max(1) as f64;
+                            let start_s = ph.start_frame as f64 / sr;
+                            let dur_s = (ph.request.total_frames as f64 / sr).max(0.05);
+                            let end_s = start_s + dur_s;
+                            let start_tick = seconds_to_tick_approx(&topo.spine, start_s);
+                            let end_tick = seconds_to_tick_approx(&topo.spine, end_s);
+                            let raw_text: String = ph
+                                .request
+                                .notes
+                                .iter()
+                                .map(|n| n.lyric.trim())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let sung_text = sung(&raw_text);
+                            let cached = whole_cached
+                                || cache
+                                    .as_ref()
+                                    .is_some_and(|c| c.has_phrase_hit(&ph.request));
+                            phrases.push(DeskVocalPhrase {
+                                start_tick,
+                                end_tick,
+                                start_s,
+                                dur_s: (end_s - start_s).max(0.05),
+                                text: raw_text,
+                                sung_text,
+                                cached,
+                                has_expr: has_any_expr,
+                            });
+                        }
+                    }
                 }
+                phrases.sort_by_key(|p| p.start_tick);
             }
         }
 
@@ -459,5 +472,33 @@ mod tests {
         let clipped = clip_lyric("a very long sung lyric phrase that exceeds twenty chars", 20);
         assert!(clipped.ends_with('…'));
         assert!(clipped.chars().count() <= 20);
+    }
+
+    #[test]
+    fn extract_vocals_preserves_multi_section_voices() {
+        let src = r#"piece desk_multi_voice
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1 chorus:1
+harmony verse = | Cmaj7 |
+harmony chorus = | G7 |
+
+part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+}
+
+part lead_vox in chorus : Vocal(voice = "tenor_bright", mode = Melody) {
+  score { | g5:h a5:h | }
+  lyrics "fly high"
+}
+
+track vocal = lead_vox -> vocal.synth() -> master
+"#;
+        let ws = muz_score::compile_source_str("desk_multi_voice.mz", src).unwrap();
+        let extracted = extract_vocals(&ws, &ws.topology);
+        assert_eq!(extracted.tracks.len(), 1);
+        assert_eq!(extracted.tracks[0].voice, "alto_warm, tenor_bright");
     }
 }

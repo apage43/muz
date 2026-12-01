@@ -214,6 +214,9 @@ pub fn apply_change_to_workspace(
         ws.topology = rebuilt.topology;
         ws.parts = rebuilt.parts;
         ws.part_voice_modes = rebuilt.part_voice_modes;
+        ws.part_section_voice_modes = rebuilt.part_section_voice_modes;
+        ws.device_vocal_opts = rebuilt.device_vocal_opts;
+        ws.part_performance = rebuilt.part_performance;
         ws.patches = rebuilt.patches;
         ws.assets = rebuilt.assets;
     }
