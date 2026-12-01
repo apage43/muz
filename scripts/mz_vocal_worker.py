@@ -58,8 +58,8 @@ Environment variables:
   - `MZ_VOCAL_CACHE_DIR`: Directory for stitched track WAV outputs.
     Defaults to `$XDG_CACHE_HOME/mz/vocals` (fallback `~/.cache/mz/vocals`).
   - `MZ_VOCAL_PROMPTS_DIR`: Optional directory containing `<voice_id>.wav` prompt references.
-  - `MZ_VOCAL_CONFIG`: Optional JSON map `{ "<voice_id>": { "prompt_wav": "...", "prompt_text": "..." } }`.
-    Defaults to `$XDG_CONFIG_HOME/mz/voices.json`.
+  - `MZ_VOCAL_CONFIG`: Optional JSON config file mapping voice IDs to prompt paths/metadata.
+    Defaults to searching `$XDG_CONFIG_HOME/mz/voices.json` and `$XDG_CONFIG_HOME/mz/vocals.json`.
 
 Stderr receives human-readable progress logs only; stdout is strictly pure JSON.
 """
@@ -67,6 +67,7 @@ Stderr receives human-readable progress logs only; stdout is strictly pure JSON.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -75,13 +76,22 @@ import re
 import sys
 import tempfile
 import time
+import wave
 from math import gcd
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import soundfile as sf
-from scipy.signal import resample_poly
+
+try:
+    import soundfile as sf
+except ImportError:
+    sf = None  # type: ignore[assignment]
+
+try:
+    from scipy.signal import resample_poly
+except ImportError:
+    resample_poly = None  # type: ignore[assignment]
 
 
 def _xdg_cache_dir() -> Path:
@@ -142,6 +152,14 @@ DEFAULT_FALL_MS = 120.0
 # Within-phrase velocity contour
 VEL_CONTOUR_MAX_DB = 6.0
 VEL_CONTOUR_SPAN = 0.15
+
+# Score-mode pitch centering, outlier-seed retry, and trailing <SP> tail trim
+DEFAULT_PSOLA_STRENGTH = 0.88
+DEFAULT_RETRY_P90_CENTS = 28.0
+DEFAULT_MAX_SEED_ATTEMPTS = 3
+DEFAULT_TAIL_HOLD_S = 0.11
+DEFAULT_TAIL_FADE_S = 0.09
+_RESERVED_CONFIG_KEYS = frozenset({"backends", "default_backend", "default_prompt_dir", "voices"})
 
 VOWEL_PREFIXES = (
     "AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY",
@@ -246,16 +264,24 @@ def resolve_override_phonemes(text: str | Sequence[str], valid_en: set[str]) -> 
 
 def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> List[List[str]]:
     """Convert note lyrics/phones into per-note ARPAbet lists, joining hyphenated
-    multi-syllable words for whole-word CMUdict accuracy."""
+    multi-syllable words for whole-word CMUdict accuracy and shifting trailing
+    coda consonants onto the final note of slurred melismas."""
     n = len(notes)
     result: List[Optional[List[str]]] = [None] * n
+    explicit_slur: List[bool] = [False] * n
     i = 0
     while i < n:
         note = notes[i]
         if note.get("slur"):
-            prev = result[i - 1] if i > 0 and result[i - 1] else ["AA1"]
-            vowels = [p for p in prev if is_vowel(p)]
-            result[i] = vowels[-1:] if vowels else prev
+            if note.get("phonemes") or note.get("phones"):
+                result[i] = resolve_override_phonemes(
+                    note.get("phonemes") or note.get("phones"), valid_en
+                )
+                explicit_slur[i] = True
+            else:
+                prev = result[i - 1] if i > 0 and result[i - 1] else ["AA1"]
+                vowels = [p for p in prev if is_vowel(p)]
+                result[i] = vowels[-1:] if vowels else prev
             i += 1
             continue
 
@@ -308,7 +334,33 @@ def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> 
         result[i] = g2p_word(lyric, valid_en)
         i += 1
 
-    return [r or ["AA1"] for r in result]
+    resolved = [r or ["AA1"] for r in result]
+
+    # Automatic melisma coda-shift: when a syllable is extended by one or more
+    # slurred notes without explicit per-slur phoneme overrides, sustain the open
+    # vowel across the initial and interior notes and move trailing coda
+    # consonants onto the final slurred note.
+    k = 0
+    while k < n:
+        if not notes[k].get("slur") and k + 1 < n and notes[k + 1].get("slur"):
+            end = k + 1
+            while end + 1 < n and notes[end + 1].get("slur"):
+                end += 1
+            if not any(explicit_slur[s_idx] for s_idx in range(k + 1, end + 1)):
+                base_ph = list(resolved[k])
+                v_idxs = [vi for vi, p in enumerate(base_ph) if is_vowel(p)]
+                if v_idxs and v_idxs[-1] < len(base_ph) - 1:
+                    last_v = v_idxs[-1]
+                    coda = base_ph[last_v + 1 :]
+                    resolved[k] = base_ph[: last_v + 1]
+                    for s_idx in range(k + 1, end):
+                        resolved[s_idx] = [base_ph[last_v]]
+                    resolved[end] = [base_ph[last_v]] + coda
+            k = end + 1
+        else:
+            k += 1
+
+    return resolved
 
 
 def note_expr(note: Dict[str, Any]) -> Dict[str, Any]:
@@ -335,63 +387,219 @@ def midi_hz(midi: Any) -> np.ndarray:
 # ----------------------------------------------------------------------------
 
 
+def _candidate_config_paths() -> List[Path]:
+    paths: List[Path] = []
+    env_cfg = os.environ.get("MZ_VOCAL_CONFIG")
+    if env_cfg:
+        paths.append(Path(env_cfg).expanduser())
+    cfg_dir = _xdg_config_dir() / "mz"
+    for name in ("voices.json", "vocals.json"):
+        cand = cfg_dir / name
+        if cand not in paths:
+            paths.append(cand)
+    return paths
+
+
+def _resolve_existing_file(raw_path: str, base_dirs: Sequence[Path]) -> Optional[Path]:
+    raw = str(raw_path).strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p if p.is_file() else None
+    for base in base_dirs:
+        cand = (base / p).expanduser()
+        if cand.is_file():
+            return cand
+    return p if p.is_file() else None
+
+
+def _parse_voice_entry(
+    entry: Any,
+    base_dirs: Sequence[Path],
+) -> Optional[Dict[str, Any]]:
+    if isinstance(entry, str):
+        resolved = _resolve_existing_file(entry, base_dirs)
+        if resolved is None:
+            return None
+        return {"prompt_wav": str(resolved), "prompt_text": "ah"}
+    if isinstance(entry, dict):
+        candidate = entry.get("prompt_wav") or entry.get("prompt")
+        if not candidate:
+            return None
+        resolved = _resolve_existing_file(str(candidate), base_dirs)
+        if resolved is None:
+            return None
+        profile: Dict[str, Any] = dict(entry)
+        profile["prompt_wav"] = str(resolved)
+        text_val = entry.get("prompt_text") or entry.get("text")
+        profile["prompt_text"] = str(text_val) if text_val else "ah"
+        meta_cand = entry.get("prompt_meta") or entry.get("meta")
+        if meta_cand:
+            resolved_meta = _resolve_existing_file(str(meta_cand), base_dirs)
+            if resolved_meta is not None:
+                profile["prompt_meta"] = str(resolved_meta)
+            else:
+                # Preserve expanded path so prompt_meta_path can surface a clear error.
+                mp = Path(str(meta_cand)).expanduser()
+                if not mp.is_absolute() and base_dirs:
+                    mp = base_dirs[0] / mp
+                profile["prompt_meta"] = str(mp)
+        return profile
+    return None
+
+
+def lookup_voice_config(voice_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
+    """Look up a voice profile from MZ_VOCAL_CONFIG, voices.json, or vocals.json.
+
+    Supports both flat `voices.json` mappings (`{ "<voice_id>": "..." | {...} }`)
+    and structured `vocals.json` configs (`{ "voices": { "<voice_id>": "..." | {...} } }`).
+    """
+    for cfg_path in _candidate_config_paths():
+        if not cfg_path.is_file():
+            continue
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            continue
+        base_dirs: List[Path] = []
+        raw_default_dir = data.get("default_prompt_dir")
+        if isinstance(raw_default_dir, str) and raw_default_dir.strip():
+            dd = Path(raw_default_dir).expanduser()
+            if not dd.is_absolute():
+                dd = cfg_path.parent / dd
+            base_dirs.append(dd)
+        base_dirs.append(cfg_path.parent)
+
+        entry = None
+        nested = data.get("voices")
+        if isinstance(nested, dict) and voice_id in nested:
+            entry = nested[voice_id]
+        elif voice_id not in _RESERVED_CONFIG_KEYS and voice_id in data:
+            entry = data[voice_id]
+
+        if entry is not None:
+            parsed = _parse_voice_entry(entry, base_dirs)
+            if parsed is not None:
+                return parsed, cfg_path
+    return None, None
+
+
 def resolve_voice_prompt(
     voice_id: str,
     prompt_wav: Optional[str],
     prompt_text: Optional[str],
 ) -> Tuple[str, str]:
-    """Resolve a reference prompt WAV + text from explicit args, voices.json, or prompts dir."""
-    if prompt_wav and os.path.isfile(prompt_wav):
-        return prompt_wav, prompt_text or "ah"
-
-    cfg_path = Path(
-        os.environ.get("MZ_VOCAL_CONFIG", str(_xdg_config_dir() / "mz" / "voices.json"))
-    ).expanduser()
-    if cfg_path.is_file():
-        voices = json.loads(cfg_path.read_text(encoding="utf-8"))
-        entry = voices.get(voice_id) if isinstance(voices, dict) else None
-        if isinstance(entry, str) and os.path.isfile(entry):
-            return entry, prompt_text or "ah"
-        if isinstance(entry, dict):
-            candidate = entry.get("prompt_wav") or entry.get("prompt")
-            if candidate:
-                p = Path(candidate).expanduser()
-                if not p.is_absolute():
-                    p = cfg_path.parent / p
-                if p.is_file():
-                    return str(p), prompt_text or str(entry.get("prompt_text") or "ah")
-
+    """Resolve a reference prompt WAV + text from explicit args, config files, or prompts dir."""
     prompts_dir = Path(
         os.environ.get("MZ_VOCAL_PROMPTS_DIR", str(_xdg_config_dir() / "mz" / "voices"))
     ).expanduser()
+
+    if prompt_wav:
+        explicit = _resolve_existing_file(prompt_wav, [prompts_dir])
+        if explicit is not None:
+            return str(explicit), prompt_text or "ah"
+
+    profile, _ = lookup_voice_config(voice_id)
+    if profile is not None:
+        return profile["prompt_wav"], prompt_text or str(profile.get("prompt_text") or "ah")
+
     for ext in (".wav", ".flac"):
         cand = prompts_dir / f"{voice_id}{ext}"
         if cand.is_file():
             return str(cand), prompt_text or "ah"
 
+    searched = ", ".join(str(p) for p in _candidate_config_paths())
     raise FileNotFoundError(
         f"no reference prompt WAV found for voice '{voice_id}'. "
-        f"Pass `prompt_wav`, configure {cfg_path}, or set MZ_VOCAL_PROMPTS_DIR."
+        f"Pass `prompt_wav`, configure {searched}, or set MZ_VOCAL_PROMPTS_DIR."
     )
 
 
+def _read_wav(path: str) -> Tuple[np.ndarray, int]:
+    if sf is not None:
+        y, sr = sf.read(path, dtype="float32")
+        return np.asarray(y, dtype=np.float32), int(sr)
+    with wave.open(path, "rb") as wf:
+        sr = wf.getframerate()
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if sampwidth == 1:
+        arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        vals = (
+            b[:, 0].astype(np.int32)
+            | (b[:, 1].astype(np.int32) << 8)
+            | (b[:, 2].astype(np.int32) << 16)
+        )
+        vals = np.where(vals & 0x800000, vals - 0x1000000, vals)
+        arr = vals.astype(np.float32) / float(1 << 23)
+    elif sampwidth == 4:
+        arr = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / float(1 << 31)
+    else:
+        raise ValueError(f"unsupported WAV sample width: {sampwidth}")
+    if n_channels > 1:
+        arr = arr.reshape(-1, n_channels)
+    return arr, sr
+
+
+def _write_wav(path: str, data: np.ndarray, sr: int) -> None:
+    arr = np.asarray(data, dtype=np.float32)
+    if sf is not None:
+        sf.write(path, arr, sr, subtype="PCM_24")
+        return
+    clipped = np.clip(arr, -1.0, 1.0)
+    pcm16 = np.round(clipped * 32767.0).astype(np.int16)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1 if pcm16.ndim == 1 else pcm16.shape[1])
+        wf.setsampwidth(2)
+        wf.setframerate(int(sr))
+        wf.writeframes(pcm16.tobytes())
+
+
+def _resample_audio(y: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    arr = np.asarray(y, dtype=np.float32)
+    if src_sr == dst_sr or len(arr) == 0:
+        return arr
+    if resample_poly is not None:
+        g = gcd(dst_sr, src_sr)
+        return np.asarray(resample_poly(arr, dst_sr // g, src_sr // g), dtype=np.float32)
+    out_len = max(1, int(round(len(arr) * (dst_sr / float(src_sr)))))
+    x_old = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+    return np.interp(x_new, x_old, arr).astype(np.float32)
+
+
+def _import_parselmouth():
+    try:
+        import parselmouth
+        from parselmouth.praat import call
+        return parselmouth, call
+    except ImportError:
+        return None, None
+
+
 def load_wav24(path: str) -> np.ndarray:
-    y, sr = sf.read(path)
+    y, sr = _read_wav(path)
     if y.ndim > 1:
         y = y.mean(axis=1)
     if sr != SOULX_SR:
-        g = gcd(SOULX_SR, sr)
-        y = resample_poly(y, SOULX_SR // g, sr // g)
+        y = _resample_audio(y, sr, SOULX_SR)
     return np.asarray(y, dtype=np.float32)
 
 
-def prompt_f0(y: np.ndarray) -> np.ndarray:
+def prompt_f0(y: np.ndarray, pitch_floor: float = 75.0) -> np.ndarray:
     """Praat F0 of a 24 kHz prompt, one value per SoulX frame (0 = unvoiced)."""
-    import parselmouth
-
     n_frames = int(len(y) / SOULX_HOP)
+    parselmouth, _ = _import_parselmouth()
+    if parselmouth is None:
+        return np.zeros(n_frames, dtype=np.float32)
+
     snd = parselmouth.Sound(y.astype(np.float64), sampling_frequency=SOULX_SR)
-    pitch = snd.to_pitch(time_step=FRAME_S, pitch_floor=75.0, pitch_ceiling=900.0)
+    pitch = snd.to_pitch(time_step=FRAME_S, pitch_floor=pitch_floor, pitch_ceiling=900.0)
     f0 = np.zeros(n_frames, dtype=np.float32)
     for idx in range(n_frames):
         val = pitch.get_value_at_time((idx + 0.5) * FRAME_S)
@@ -402,10 +610,11 @@ def prompt_f0(y: np.ndarray) -> np.ndarray:
 
 def prompt_meta_path(prompt_wav: str, prompt_meta: Optional[str]) -> Optional[str]:
     if prompt_meta:
-        if not os.path.isfile(prompt_meta):
+        expanded = str(Path(prompt_meta).expanduser())
+        if not os.path.isfile(expanded):
             raise FileNotFoundError(f"missing prompt metadata '{prompt_meta}'")
-        return prompt_meta
-    sibling = Path(prompt_wav).with_suffix(".meta.json")
+        return expanded
+    sibling = Path(prompt_wav).expanduser().with_suffix(".meta.json")
     return str(sibling) if sibling.is_file() else None
 
 
@@ -754,6 +963,178 @@ def normalize_phrase_rms(wav: np.ndarray, target_db: float) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def psola_pitch_center(
+    wav: np.ndarray,
+    sr: int,
+    durs_s: Sequence[float],
+    pitches: Sequence[int],
+    ntypes: Sequence[int],
+    strength: float = DEFAULT_PSOLA_STRENGTH,
+) -> np.ndarray:
+    """Gentle Praat PSOLA pitch-centering that corrects whole-note DC drift
+    while preserving consonants, vibrato, and micro-prosody.
+
+    Acts as a graceful no-op if `parselmouth` is unavailable or `strength <= 0`.
+    """
+    if strength <= 0.0 or len(wav) == 0:
+        return np.asarray(wav, dtype=np.float32)
+    parselmouth, call = _import_parselmouth()
+    if parselmouth is None or call is None:
+        return np.asarray(wav, dtype=np.float32)
+
+    snd = parselmouth.Sound(np.asarray(wav, dtype=np.float64), sampling_frequency=sr)
+    manip = call(snd, "To Manipulation", 0.01, 75.0, 900.0)
+    pitch_tier = call(manip, "Extract pitch tier")
+    n_pts = call(pitch_tier, "Get number of points")
+    if n_pts == 0:
+        return np.asarray(wav, dtype=np.float32)
+
+    times = np.array([call(pitch_tier, "Get time from index", i + 1) for i in range(n_pts)])
+    freqs = np.array([call(pitch_tier, "Get value at index", i + 1) for i in range(n_pts)])
+    midis = 69.0 + 12.0 * np.log2(np.maximum(freqs, 50.0) / 440.0)
+    new_midis = midis.copy()
+
+    t_cur = 0.0
+    for dur, target_m, ntype in zip(durs_s, pitches, ntypes):
+        t0, t1 = t_cur, t_cur + dur
+        t_cur = t1
+        if ntype == 1 or target_m <= 0:
+            continue
+        idxs = np.where((times >= t0) & (times <= t1))[0]
+        if len(idxs) < 3:
+            continue
+        core_mask = (times >= t0 + 0.15 * dur) & (times <= t1 - 0.10 * dur)
+        core_m = midis[core_mask] if np.any(core_mask) else midis[idxs]
+        valid_core = core_m[np.abs(core_m - target_m) < 4.0]
+        if len(valid_core) == 0:
+            continue
+        note_err = float(np.median(valid_core)) - float(target_m)
+        for k in idxs:
+            if abs(midis[k] - target_m) >= 4.0:
+                continue
+            dt_in = times[k] - t0
+            dt_out = t1 - times[k]
+            w = min(1.0, dt_in / 0.04) * min(1.0, dt_out / 0.03)
+            corrected = midis[k] - note_err * strength * w
+            rem = corrected - target_m
+            if abs(rem) > 0.35:
+                corrected -= np.sign(rem) * (abs(rem) - 0.35) * 0.55 * w
+            new_midis[k] = corrected
+
+    new_freqs = 440.0 * np.power(2.0, (new_midis - 69.0) / 12.0)
+    call(pitch_tier, "Remove points between", 0.0, float(len(wav) / sr) + 1.0)
+    for t_val, f_val in zip(times, new_freqs):
+        call(pitch_tier, "Add point", float(t_val), float(f_val))
+    call([manip, pitch_tier], "Replace pitch tier")
+    res = call(manip, "Get resynthesis (overlap-add)")
+    out = res.values[0].astype(np.float32)
+    if len(out) > len(wav):
+        out = out[: len(wav)]
+    elif len(out) < len(wav):
+        out = np.pad(out, (0, len(wav) - len(out)))
+    return out
+
+
+def measure_p90_pitch_err_cents(
+    wav24: np.ndarray,
+    durs_s: Sequence[float],
+    pitches: Sequence[int],
+    ntypes: Sequence[int],
+) -> Optional[float]:
+    """Measure P90 per-note pitch error in cents via Praat F0.
+
+    Returns `None` when `parselmouth` is unavailable so callers skip seed retries.
+    """
+    parselmouth, _ = _import_parselmouth()
+    if parselmouth is None:
+        return None
+    f0 = prompt_f0(wav24, pitch_floor=65.0)
+    errs: List[float] = []
+    t_cur = 0.0
+    for dur, midi, ntype in zip(durs_s, pitches, ntypes):
+        t0, t1 = t_cur, t_cur + dur
+        t_cur = t1
+        if ntype == 1 or midi <= 0 or dur < 0.12:
+            continue
+        i0 = int(round((t0 + 0.18 * dur) / FRAME_S))
+        i1 = min(len(f0), int(round((t1 - 0.12 * dur) / FRAME_S)))
+        seg = f0[i0:i1]
+        seg = seg[seg > 0]
+        if len(seg):
+            med_m = 69.0 + 12.0 * np.log2(float(np.median(seg)) / 440.0)
+            errs.append(abs(med_m - midi) * 100.0)
+    return float(np.percentile(errs, 90)) if errs else 0.0
+
+
+def soft_tail_trim(
+    wav24: np.ndarray,
+    durs: Sequence[float],
+    ntypes: Sequence[int],
+    sr: int = SOULX_SR,
+    hold_s: float = DEFAULT_TAIL_HOLD_S,
+    fade_s: float = DEFAULT_TAIL_FADE_S,
+) -> np.ndarray:
+    """Apply a smooth raised-cosine fade across a trailing `<SP>` pad to suppress
+    post-phrase breath/gasp artifacts while preserving natural release decay."""
+    out = np.asarray(wav24, dtype=np.float32).copy()
+    if ntypes and ntypes[-1] == 1 and durs[-1] > 0.12:
+        last_end_s = float(sum(durs[:-1]))
+        keep_idx = int(round((last_end_s + hold_s) * sr))
+        fade_len = int(round(fade_s * sr))
+        if keep_idx < len(out):
+            end_fade = min(len(out), keep_idx + fade_len)
+            n = end_fade - keep_idx
+            if n > 1:
+                ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n, dtype=np.float32)))
+                out[keep_idx:end_fade] *= ramp
+            if end_fade < len(out):
+                out[end_fade:] = 0.0
+    return out
+
+
+def _release_cuda_cache(torch_mod: Any, device: str, collect_gc: bool = False) -> None:
+    """Evict stale Python/CUDA allocations so 8 GB GPUs never fragment VRAM."""
+    if collect_gc:
+        gc.collect()
+    if device == "cuda" and hasattr(torch_mod, "cuda") and hasattr(torch_mod.cuda, "empty_cache"):
+        torch_mod.cuda.empty_cache()
+
+
+def _resolve_phrase_prompt(
+    p: Dict[str, Any],
+    req: Dict[str, Any],
+) -> Tuple[str, str, str, Optional[str], Dict[str, Any]]:
+    """Resolve voice ID, prompt WAV, prompt text, optional sidecar `.meta.json`,
+    and optional voice profile settings for a single Protocol v2 phrase."""
+    voice_id = str(
+        p.get("track")
+        or p.get("voice")
+        or p.get("voice_id")
+        or req.get("track")
+        or req.get("voice")
+        or req.get("voice_id")
+        or "default"
+    )
+    raw_prompt = (
+        p.get("prompt")
+        or p.get("prompt_wav")
+        or req.get("prompt")
+        or req.get("prompt_wav")
+    )
+    raw_text = p.get("prompt_text") or p.get("text") or req.get("prompt_text")
+    raw_meta = p.get("prompt_meta") or req.get("prompt_meta")
+
+    prompt_wav, prompt_text = resolve_voice_prompt(voice_id, raw_prompt, raw_text)
+    voice_cfg, _ = lookup_voice_config(voice_id)
+    cfg_dict = voice_cfg or {}
+
+    cfg_meta = None
+    if not raw_meta and cfg_dict.get("prompt_meta") and cfg_dict.get("prompt_wav") == prompt_wav:
+        cfg_meta = str(cfg_dict["prompt_meta"])
+    meta_path = prompt_meta_path(prompt_wav, raw_meta or cfg_meta)
+    return voice_id, prompt_wav, prompt_text, meta_path, cfg_dict
+
+
 # ----------------------------------------------------------------------------
 # muz2 Track-Level Request Adapter (Phrase Splitting & Stitching)
 # ----------------------------------------------------------------------------
@@ -785,14 +1166,28 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
     """Convert a `muz_proto::VocalSynthRequest` into a Protocol v2 phrase batch
     plus stitching metadata."""
     digest = str(req.get("request_digest") or hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()[:24])
-    voice_id = str(req.get("voice_id") or "default")
+    voice_id = str(req.get("voice_id") or req.get("voice") or req.get("track") or "default")
     sample_rate = int(req.get("sample_rate", 48000))
     total_frames = int(req.get("total_frames", 0))
     phrase_gap_s = float(req.get("phrase_gap_s") or DEFAULT_PHRASE_GAP_S)
-    control_mode = str(req.get("control_mode") or "score")
-    cfg_val = float(req.get("cfg") if req.get("cfg") is not None else 3.5)
-    steps_val = int(req.get("steps") if req.get("steps") is not None else 40)
-    base_seed = int(req.get("seed") if req.get("seed") is not None else 42)
+    voice_cfg, _ = lookup_voice_config(voice_id)
+    cfg_dict = voice_cfg or {}
+    control_mode = str(req.get("control_mode") or cfg_dict.get("control") or "score")
+    cfg_val = float(
+        req["cfg"]
+        if req.get("cfg") is not None
+        else (cfg_dict["cfg"] if cfg_dict.get("cfg") is not None else 3.5)
+    )
+    steps_val = int(
+        req["steps"]
+        if req.get("steps") is not None
+        else (cfg_dict["steps"] if cfg_dict.get("steps") is not None else 40)
+    )
+    base_seed = int(
+        req["seed"]
+        if req.get("seed") is not None
+        else (cfg_dict["seed"] if cfg_dict.get("seed") is not None else 42)
+    )
 
     cache_dir = _vocal_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -854,7 +1249,7 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
                 "expr": expr,
             })
 
-        phrases_v2.append({
+        phrase_entry: Dict[str, Any] = {
             "id": f"{digest}-p{idx}",
             "output_path": phrase_out,
             "track": voice_id,
@@ -868,9 +1263,12 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
             "pad_lead_s": pad_lead,
             "pad_tail_s": DEFAULT_PAD_TAIL_S,
             "duration_s": duration_s,
-            "options": {"vel_contour_db": 3.0},
+            "options": {"vel_contour_db": float(cfg_dict.get("vel_contour_db", 3.0))},
             "notes": v2_notes,
-        })
+        }
+        if req.get("prompt_meta"):
+            phrase_entry["prompt_meta"] = req["prompt_meta"]
+        phrases_v2.append(phrase_entry)
         placements.append((phrase_out, origin_s, duration_s))
 
     last_end_frames = max(int(math.ceil((orig + dur) * sample_rate)) for _, orig, dur in placements)
@@ -893,19 +1291,18 @@ def stitch_phrases(
     """Overlap-add rendered phrase WAVs onto the song timeline."""
     mix = np.zeros(total_frames, dtype=np.float32)
     for phrase_path, origin_s, _ in placements:
-        wav, sr = sf.read(phrase_path, dtype="float32")
+        wav, sr = _read_wav(phrase_path)
         if wav.ndim > 1:
             wav = wav.mean(axis=1)
         if sr != sample_rate:
-            g = gcd(sample_rate, sr)
-            wav = resample_poly(wav, sample_rate // g, sr // g).astype(np.float32)
+            wav = _resample_audio(wav, sr, sample_rate)
         start_idx = max(0, int(round(origin_s * sample_rate)))
         end_idx = min(total_frames, start_idx + len(wav))
         if end_idx > start_idx:
             mix[start_idx:end_idx] += wav[: end_idx - start_idx]
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = str(out_wav) + ".tmp.wav"
-    sf.write(tmp_path, mix, sample_rate, subtype="PCM_24")
+    _write_wav(tmp_path, mix, sample_rate)
     os.replace(tmp_path, out_wav)
     return out_wav
 
@@ -973,123 +1370,247 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
 
     out_sr = int(req.get("sample_rate", 48000))
     phrases = req["phrases"]
-    prompt_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    active_prompt_key: Optional[Tuple[str, str, str]] = None
+    active_prompt: Optional[Dict[str, Any]] = None
     rendered: List[str] = []
 
-    for idx, p in enumerate(phrases):
-        tp0 = time.time()
-        prompt_wav = p.get("prompt")
-        if not prompt_wav or not os.path.isfile(prompt_wav):
-            raise FileNotFoundError(
-                f"phrase {p['id']} (track {p['track']} #{p['phrase_index']}): missing prompt wav '{prompt_wav}'"
+    try:
+        for idx, p in enumerate(phrases):
+            tp0 = time.time()
+            phrase_id = str(p.get("id") or f"phrase-{idx}")
+            phrase_index = int(p.get("phrase_index", idx))
+            voice_id, prompt_wav, prompt_text, meta_path, voice_cfg = _resolve_phrase_prompt(p, req)
+
+            cache_key = (prompt_wav, prompt_text, meta_path or "")
+            if cache_key != active_prompt_key:
+                # 8 GB GPU VRAM hygiene: evict the previous encoded prompt before
+                # allocating the next prompt's CUDA tensors.
+                if active_prompt is not None:
+                    if isinstance(active_prompt, dict):
+                        active_prompt.clear()
+                    active_prompt = None
+                    active_prompt_key = None
+                    _release_cuda_cache(torch, device, collect_gc=True)
+                if meta_path:
+                    log(f"encoding prompt {Path(prompt_wav).name} (metadata {Path(meta_path).name})")
+                    p_meta = load_prompt_meta(meta_path, prompt_wav)
+                else:
+                    log(f"encoding prompt {Path(prompt_wav).name} (text='{prompt_text}')")
+                    p_meta = build_clean_prompt_meta(prompt_wav, prompt_text, valid_en)
+                p_item = dp.process(p_meta, prompt_wav)
+                clamp_mel2note(p_item)
+                active_prompt = p_item
+                active_prompt_key = cache_key
+
+            notes = p.get("notes") or []
+            if not notes:
+                n_samp = max(1, int(round(float(p["duration_s"]) * out_sr)))
+                out_dir = os.path.dirname(p["output_path"])
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+                _write_wav(p["output_path"], np.zeros(n_samp, dtype=np.float32), out_sr)
+                rendered.append(phrase_id)
+                continue
+
+            note_phones = resolve_phrase_phonemes(notes, valid_en)
+            opts = dict(p.get("options") or {})
+            if "vel_contour_db" not in opts and voice_cfg.get("vel_contour_db") is not None:
+                opts["vel_contour_db"] = voice_cfg["vel_contour_db"]
+
+            entries = layout_phrase(
+                notes,
+                note_phones,
+                float(p["duration_s"]),
+                float(p.get("pad_tail_s", DEFAULT_PAD_TAIL_S)),
+                opts,
             )
-        prompt_text = p.get("prompt_text") or "ah"
-        meta_path = prompt_meta_path(prompt_wav, p.get("prompt_meta"))
-        cache_key = (prompt_wav, prompt_text, meta_path or "")
-        if cache_key not in prompt_cache:
-            if meta_path:
-                log(f"encoding prompt {Path(prompt_wav).name} (metadata {Path(meta_path).name})")
-                p_meta = load_prompt_meta(meta_path, prompt_wav)
+            durs_f = [e.dur for e in entries]
+            phs_str = ["<SP>" if e.is_sp else "en_" + "-".join(e.arpa) for e in entries]
+            pitches = [e.midi for e in entries]
+            ntypes = [e.ntype for e in entries]
+            exprs = [note_expr(notes[e.note]) if e.note is not None else None for e in entries]
+
+            control = str(
+                p.get("control")
+                or req.get("control_mode")
+                or voice_cfg.get("control")
+                or "score"
+            )
+            if control not in ("score", "melody"):
+                log(f"unknown control mode '{control}'; falling back to 'score'")
+                control = "score"
+            cfg_val = float(
+                p["cfg"]
+                if p.get("cfg") is not None
+                else (voice_cfg["cfg"] if voice_cfg.get("cfg") is not None else 3.5)
+            )
+            n_steps = int(
+                p["steps"]
+                if p.get("steps") is not None
+                else (voice_cfg["steps"] if voice_cfg.get("steps") is not None else 40)
+            )
+            base_seed = int(
+                p["seed"]
+                if p.get("seed") is not None
+                else (voice_cfg["seed"] if voice_cfg.get("seed") is not None else 42)
+            )
+            if protocol < 2:
+                base_seed += phrase_index * 7
+
+            def _build_target_item(mode: str) -> Dict[str, Any]:
+                if mode == "score":
+                    total_frames = max(1, int(sum(durs_f) * SOULX_SR / SOULX_HOP))
+                    f0_str = " ".join(["0.0"] * total_frames)
+                else:
+                    f0_arr = build_melody_f0(durs_f, [e.arpa for e in entries], pitches, ntypes, exprs)
+                    f0_str = " ".join(f"{x:.1f}" for x in f0_arr)
+                target_meta = {
+                    "index": phrase_id,
+                    "language": "English",
+                    "time": [0, int(round(sum(durs_f) * 1000))],
+                    "duration": format_durations(durs_f),
+                    "text": " ".join(phs_str),
+                    "phoneme": " ".join(phs_str),
+                    "note_pitch": " ".join(str(x) for x in pitches),
+                    "note_type": " ".join(str(x) for x in ntypes),
+                    "f0": f0_str,
+                }
+                item = dp.process(target_meta, None)
+                clamp_mel2note(item)
+                return item
+
+            infer_target = _build_target_item(control)
+
+            if opts.get("psola") is False:
+                psola_strength = 0.0
+            elif opts.get("psola_strength") is not None:
+                psola_strength = float(opts["psola_strength"])
+            elif p.get("psola_strength") is not None:
+                psola_strength = float(p["psola_strength"])
+            elif voice_cfg.get("psola_strength") is not None:
+                psola_strength = float(voice_cfg["psola_strength"])
             else:
-                log(f"encoding prompt {Path(prompt_wav).name} (text='{prompt_text}')")
-                p_meta = build_clean_prompt_meta(prompt_wav, prompt_text, valid_en)
-            p_item = dp.process(p_meta, prompt_wav)
-            clamp_mel2note(p_item)
-            prompt_cache[cache_key] = p_item
-        infer_prompt = prompt_cache[cache_key]
+                psola_strength = DEFAULT_PSOLA_STRENGTH if control == "score" else 0.0
 
-        notes = p["notes"]
-        if not notes:
-            n_samp = max(1, int(round(float(p["duration_s"]) * out_sr)))
-            os.makedirs(os.path.dirname(p["output_path"]), exist_ok=True)
-            sf.write(p["output_path"], np.zeros(n_samp, dtype=np.float32), out_sr, subtype="PCM_24")
-            rendered.append(p["id"])
-            continue
-
-        note_phones = resolve_phrase_phonemes(notes, valid_en)
-        opts = p.get("options") or {}
-        entries = layout_phrase(
-            notes, note_phones, float(p["duration_s"]), float(p.get("pad_tail_s", DEFAULT_PAD_TAIL_S)), opts
-        )
-        durs_f = [e.dur for e in entries]
-        phs_str = ["<SP>" if e.is_sp else "en_" + "-".join(e.arpa) for e in entries]
-        pitches = [e.midi for e in entries]
-        ntypes = [e.ntype for e in entries]
-        exprs = [note_expr(notes[e.note]) if e.note is not None else None for e in entries]
-
-        control = str(p.get("control", "score"))
-        if control not in ("score", "melody"):
-            control = "score"
-        cfg_val = float(p.get("cfg", 3.5))
-        n_steps = int(p.get("steps", 40))
-        seed = int(p.get("seed", 42))
-        if protocol < 2:
-            seed += int(p.get("phrase_index", 0)) * 7
-
-        f0 = build_melody_f0(durs_f, [e.arpa for e in entries], pitches, ntypes, exprs)
-        meta = {
-            "index": p["id"],
-            "language": "English",
-            "time": [0, int(round(sum(durs_f) * 1000))],
-            "duration": format_durations(durs_f),
-            "text": " ".join(phs_str),
-            "phoneme": " ".join(phs_str),
-            "note_pitch": " ".join(str(x) for x in pitches),
-            "note_type": " ".join(str(x) for x in ntypes),
-            "f0": " ".join(f"{x:.1f}" for x in f0),
-        }
-
-        infer_target = dp.process(meta, None)
-        clamp_mel2note(infer_target)
-
-        torch.manual_seed(seed)
-        np.random.seed(seed & 0xFFFF_FFFF)
-        with torch.no_grad():
-            audio = model.infer(
-                {"prompt": infer_prompt, "target": infer_target},
-                auto_shift=bool(opts.get("auto_shift", False)),
-                pitch_shift=int(opts.get("pitch_shift", 0)),
-                n_steps=n_steps,
-                cfg=cfg_val,
-                control=control,
-                use_fp16=use_fp16,
+            if opts.get("seed_retry") is False:
+                max_attempts = 1
+            elif opts.get("max_seed_attempts") is not None:
+                max_attempts = max(1, int(opts["max_seed_attempts"]))
+            elif voice_cfg.get("max_seed_attempts") is not None:
+                max_attempts = max(1, int(voice_cfg["max_seed_attempts"]))
+            else:
+                max_attempts = DEFAULT_MAX_SEED_ATTEMPTS if control == "score" else 1
+            retry_p90_cents = float(
+                opts.get("retry_p90_cents", voice_cfg.get("retry_p90_cents", DEFAULT_RETRY_P90_CENTS))
             )
 
-        wav24 = audio.squeeze().float().cpu().numpy()
-        if out_sr != SOULX_SR:
-            g = gcd(out_sr, SOULX_SR)
-            wav_out = resample_poly(wav24, out_sr // g, SOULX_SR // g).astype(np.float32)
-        else:
-            wav_out = wav24.astype(np.float32)
+            best_wav24: Optional[np.ndarray] = None
+            best_p90: Optional[float] = None
+            chosen_seed = base_seed
 
-        contour = velocity_contour_db(notes, opts)
-        if contour is not None:
-            wav_out = apply_velocity_contour(wav_out, out_sr, note_spans(entries), contour)
+            for attempt in range(max_attempts):
+                attempt_seed = base_seed + attempt * 37
+                torch.manual_seed(attempt_seed)
+                np.random.seed(attempt_seed & 0xFFFF_FFFF)
+                try:
+                    with torch.no_grad():
+                        audio = model.infer(
+                            {"prompt": active_prompt, "target": infer_target},
+                            auto_shift=bool(opts.get("auto_shift", False)),
+                            pitch_shift=int(opts.get("pitch_shift", 0)),
+                            n_steps=n_steps,
+                            cfg=cfg_val,
+                            control=control,
+                            use_fp16=use_fp16,
+                        )
+                except (ValueError, NotImplementedError) as exc:
+                    if control != "score":
+                        raise
+                    log(f"control='score' failed ({exc}); falling back to control='melody'")
+                    control = "melody"
+                    del infer_target
+                    _release_cuda_cache(torch, device, collect_gc=False)
+                    infer_target = _build_target_item("melody")
+                    with torch.no_grad():
+                        audio = model.infer(
+                            {"prompt": active_prompt, "target": infer_target},
+                            auto_shift=bool(opts.get("auto_shift", False)),
+                            pitch_shift=int(opts.get("pitch_shift", 0)),
+                            n_steps=n_steps,
+                            cfg=cfg_val,
+                            control=control,
+                            use_fp16=use_fp16,
+                        )
 
-        fade = min(int(0.012 * out_sr), len(wav_out) // 4)
-        if fade > 1:
-            ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32))
-            wav_out[:fade] *= ramp
-            wav_out[-fade:] *= ramp[::-1]
+                cand = audio.squeeze().float().cpu().numpy()
+                del audio
+                _release_cuda_cache(torch, device, collect_gc=False)
 
-        if opts.get("normalize", True):
-            mean_vel = float(np.mean([float(n.get("velocity", 0.8)) for n in notes]))
-            target_rms = float(opts.get("target_rms_db", -21.5 + 5.0 * mean_vel))
-            wav_out = normalize_phrase_rms(wav_out, target_rms)
+                cand = psola_pitch_center(cand, SOULX_SR, durs_f, pitches, ntypes, strength=psola_strength)
+                p90 = (
+                    measure_p90_pitch_err_cents(cand, durs_f, pitches, ntypes)
+                    if max_attempts > 1
+                    else None
+                )
+                if best_wav24 is None or (p90 is not None and (best_p90 is None or p90 < best_p90)):
+                    best_wav24 = cand
+                    best_p90 = p90
+                    chosen_seed = attempt_seed
+                if p90 is None or p90 <= retry_p90_cents:
+                    break
+                if attempt + 1 < max_attempts:
+                    log(
+                        f"retry {voice_id}#{phrase_index} seed={attempt_seed} "
+                        f"had p90={p90:.1f}c > {retry_p90_cents:.1f}c"
+                    )
 
-        os.makedirs(os.path.dirname(p["output_path"]), exist_ok=True)
-        tmp_path = p["output_path"] + ".tmp.wav"
-        sf.write(tmp_path, wav_out, out_sr, subtype="PCM_24")
-        os.replace(tmp_path, p["output_path"])
-        rendered.append(p["id"])
+            del infer_target
+            _release_cuda_cache(torch, device, collect_gc=True)
 
-        log(
-            f"[{idx + 1}/{len(phrases)}] {p['track']}#{p['phrase_index']} "
-            f"({len(wav_out) / out_sr:.2f}s in {time.time() - tp0:.1f}s)"
-        )
+            assert best_wav24 is not None
+            wav24 = soft_tail_trim(best_wav24, durs_f, ntypes) if opts.get("soft_tail_trim", True) else best_wav24
+            wav_out = _resample_audio(wav24, SOULX_SR, out_sr)
 
-    if device == "cuda":
-        torch.cuda.empty_cache()
+            contour = velocity_contour_db(notes, opts)
+            if contour is not None:
+                wav_out = apply_velocity_contour(wav_out, out_sr, note_spans(entries), contour)
+
+            fade = min(int(0.012 * out_sr), len(wav_out) // 4)
+            if fade > 1:
+                ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32))
+                wav_out[:fade] *= ramp
+                wav_out[-fade:] *= ramp[::-1]
+
+            if opts.get("normalize", True):
+                mean_vel = float(np.mean([float(n.get("velocity", 0.8)) for n in notes]))
+                default_rms = (
+                    float(voice_cfg["target_rms_db"])
+                    if voice_cfg.get("target_rms_db") is not None
+                    else -21.5 + 5.0 * mean_vel
+                )
+                target_rms = float(opts.get("target_rms_db", default_rms))
+                wav_out = normalize_phrase_rms(wav_out, target_rms)
+
+            out_dir = os.path.dirname(p["output_path"])
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            tmp_path = p["output_path"] + ".tmp.wav"
+            _write_wav(tmp_path, wav_out, out_sr)
+            os.replace(tmp_path, p["output_path"])
+            rendered.append(phrase_id)
+
+            p90_note = f", p90={best_p90:.1f}c" if best_p90 is not None else ""
+            log(
+                f"[{idx + 1}/{len(phrases)}] {voice_id}#{phrase_index} "
+                f"(control={control}, seed={chosen_seed}{p90_note}, "
+                f"{len(wav_out) / out_sr:.2f}s in {time.time() - tp0:.1f}s)"
+            )
+    finally:
+        if isinstance(active_prompt, dict):
+            active_prompt.clear()
+        active_prompt = None
+        _release_cuda_cache(torch, device, collect_gc=True)
+
     log(f"completed {len(rendered)} phrase(s) in {time.time() - t0:.1f}s")
     return rendered
 
@@ -1113,7 +1634,7 @@ def main() -> None:
                 run_soulx(v2_req)
                 stitch_phrases(placements, out_wav, sample_rate, total_frames)
             else:
-                sf.write(str(out_wav), np.zeros(total_frames, dtype=np.float32), sample_rate, subtype="PCM_24")
+                _write_wav(str(out_wav), np.zeros(total_frames, dtype=np.float32), sample_rate)
             print(json.dumps({"ok": True, "audio_path": str(out_wav)}), flush=True)
     except Exception as exc:
         import traceback
