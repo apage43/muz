@@ -17,10 +17,6 @@ pub const PHRASE_PAD_TAIL_S: f64 = 0.35;
 /// Version of the batched `phrases` worker protocol.
 pub const WORKER_PROTOCOL_VERSION: u32 = 2;
 const WORKER_BACKEND: &str = "soulx";
-const DEFAULT_CONTROL: &str = "score";
-const DEFAULT_CFG: f32 = 3.5;
-const DEFAULT_STEPS: u32 = 40;
-const DEFAULT_SEED: u64 = 42;
 /// Absorbs floating-point error when comparing a rest against the gap.
 const GAP_TOLERANCE_S: f64 = 1e-9;
 
@@ -174,10 +170,14 @@ struct WorkerPhrase<'a> {
     prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_text: Option<&'a str>,
-    control: &'a str,
-    cfg: f32,
-    steps: u32,
-    seed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cfg: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
     pad_lead_s: f64,
     pad_tail_s: f64,
     duration_s: f64,
@@ -269,10 +269,10 @@ pub(crate) fn payload<'a>(pending: &[Pending<'a>]) -> Option<WorkerPayload<'a>> 
                         .map_or_else(|_| prompt.to_owned(), |p| p.to_string_lossy().into_owned())
                 }),
                 prompt_text: request.prompt_text.as_deref(),
-                control: request.control_mode.as_deref().unwrap_or(DEFAULT_CONTROL),
-                cfg: request.cfg.unwrap_or(DEFAULT_CFG),
-                steps: request.steps.unwrap_or(DEFAULT_STEPS),
-                seed: request.seed.unwrap_or(DEFAULT_SEED),
+                control: request.control_mode.as_deref(),
+                cfg: request.cfg,
+                steps: request.steps,
+                seed: request.seed,
                 pad_lead_s: PHRASE_PAD_LEAD_S,
                 pad_tail_s: PHRASE_PAD_TAIL_S,
                 duration_s: tidy(request.total_frames as f64 / f64::from(request.sample_rate)),

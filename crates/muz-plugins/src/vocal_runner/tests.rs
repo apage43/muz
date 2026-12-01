@@ -627,13 +627,13 @@ fn batching_workers_receive_the_soulx_form_once() {
             .all(|e| e.unwrap().file_type().unwrap().is_file())
     );
 
-    // Unset parameters take the worker's documented defaults.
+    // Unset parameters are omitted so the worker can apply per-voice `vocals.json` defaults.
     synthesize_vocals_with(&song(), &cache, &backend, false).unwrap();
     let defaults = &self::sent(dir.path(), 2)["phrases"][0];
-    assert_eq!(defaults["control"], "score");
-    assert_eq!(defaults["cfg"], 3.5);
-    assert_eq!(defaults["steps"], 40);
-    assert_eq!(defaults["seed"], 42);
+    assert!(defaults.get("control").is_none());
+    assert!(defaults.get("cfg").is_none());
+    assert!(defaults.get("steps").is_none());
+    assert!(defaults.get("seed").is_none());
     assert!(defaults.get("prompt").is_none());
 }
 
@@ -971,6 +971,49 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
             "HOME" => Some(home.as_os_str().to_os_string()),
             _ => None,
         }),
+        None
+    );
+
+    // 7. `default_prompt_dir` and `"text"` alias match `mz_vocal_worker.py` lookup
+    let studio_dir = home.join("studio_prompts");
+    fs::create_dir_all(&studio_dir).unwrap();
+    let soprano_wav = studio_dir.join("soprano.wav");
+    let cfg_fallback_wav = mz_cfg.join("local_alt.wav");
+    fs::write(&soprano_wav, b"wav1").unwrap();
+    fs::write(&cfg_fallback_wav, b"wav2").unwrap();
+    fs::write(
+        &vocals_json,
+        r#"{
+            "default_prompt_dir": "~/studio_prompts",
+            "voices": {
+                "soprano_air": { "prompt": "soprano.wav", "text": "light" },
+                "local_alt": { "prompt_wav": "local_alt.wav", "prompt_text": "", "text": "warm" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let env_lookup = |k: &str| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    };
+    assert_eq!(
+        resolve_voice_prompt_with("soprano_air", env_lookup),
+        Some((
+            soprano_wav.to_string_lossy().into_owned(),
+            Some("light".to_owned()),
+        ))
+    );
+    assert_eq!(
+        resolve_voice_prompt_with("local_alt", env_lookup),
+        Some((
+            cfg_fallback_wav.to_string_lossy().into_owned(),
+            Some("warm".to_owned()),
+        ))
+    );
+    // Reserved top-level keys in voices.json/vocals.json must not resolve as voices.
+    assert_eq!(
+        resolve_voice_prompt_with("default_prompt_dir", env_lookup),
         None
     );
 }

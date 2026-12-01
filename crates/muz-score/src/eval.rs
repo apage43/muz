@@ -2,6 +2,7 @@
 //! `Pattern` / `Device` / `Curve` / `Ir` / `Modifier` values, and built-in libraries.
 
 use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
+use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
 use crate::perf_meta::{ExpressCurve, PerformModifier, ScoreGesture, articulation_effect};
 use crate::PitchSpec;
 use muz_sema::{
@@ -443,6 +444,7 @@ pub struct DeviceVal {
     pub extra: Option<Box<DeviceExtraSpec>>,
     pub sidechain: Option<(String, f32)>,
     pub kit_pads: Option<Vec<KitPadVal>>,
+    pub vocal_opts: Option<VocalSynthOptions>,
 }
 
 impl DeviceVal {
@@ -464,6 +466,7 @@ impl DeviceVal {
             extra: None,
             sidechain: None,
             kit_pads: None,
+            vocal_opts: None,
         }
     }
 
@@ -690,6 +693,7 @@ pub struct Evaluator {
     pub spine: Option<FormSpine>,
     pub default_meter: Meter,
     pub next_group_id: u64,
+    part_patterns_by_name: BTreeMap<String, Rc<PatternVal>>,
     depth: usize,
 }
 
@@ -707,8 +711,21 @@ impl Evaluator {
             spine: None,
             default_meter: Meter { beats: 4, unit: 4 },
             next_group_id: 1,
+            part_patterns_by_name: BTreeMap::new(),
             depth: 0,
         }
+    }
+
+    pub fn register_part_pattern(&mut self, name: &str, pat: &Rc<PatternVal>) {
+        self.part_patterns_by_name
+            .insert(name.to_owned(), pat.clone());
+    }
+
+    pub fn part_pattern_name(&self, pat: &Rc<PatternVal>) -> Option<&str> {
+        self.part_patterns_by_name
+            .iter()
+            .find(|(_, rc)| Rc::ptr_eq(rc, pat))
+            .map(|(name, _)| name.as_str())
     }
 
     pub fn alloc_group(&mut self) -> u64 {
@@ -922,7 +939,11 @@ impl Evaluator {
                         _ => {
                             // Allow dotted routing references like `sidechain: drums.kick` even
                             // when a `part drums` is bound in the same module scope!
-                            if let Some(prefix) = expr_dotted_name(base) {
+                            if let Some(prefix) = self
+                                .part_pattern_name(&p)
+                                .map(str::to_owned)
+                                .or_else(|| expr_dotted_name(base))
+                            {
                                 Ok(Value::Str(format!("{prefix}.{}", field.name)))
                             } else {
                                 Ok(Value::Null)
@@ -1018,8 +1039,13 @@ impl Evaluator {
                 if *op == BinaryOp::SendAt {
                     let lv = self.eval_expr(lhs, locals)?;
                     let rv = self.eval_expr(rhs, locals)?;
-                    let target = match lv {
-                        Value::Str(s) => s,
+                    let target = match &lv {
+                        Value::Str(s) => s.clone(),
+                        Value::Pattern(p) => self
+                            .part_pattern_name(p)
+                            .map(str::to_owned)
+                            .or_else(|| expr_dotted_name(lhs))
+                            .unwrap_or_default(),
                         _ => expr_dotted_name(lhs).unwrap_or_default(),
                     };
                     let gain_db = rv.as_f64().unwrap_or(0.0) as f32;
@@ -1436,6 +1462,7 @@ impl Evaluator {
                     extra: None,
                     sidechain: None,
                     kit_pads: None,
+                    vocal_opts: None,
                 })))
             }
             other => Err(format!("attempted to call non-callable value `{other:?}`")),
@@ -1765,6 +1792,7 @@ impl Evaluator {
                             &mut d.extra,
                             &mut d.sidechain,
                             &mut custom_id,
+                            &mut d.vocal_opts,
                         )?;
                     }
                     if let Some(id) = custom_id {
@@ -3597,6 +3625,7 @@ impl Evaluator {
         let mut extra: Option<Box<DeviceExtraSpec>> = None;
         let mut sidechain = None;
         let mut custom_id: Option<String> = None;
+        let mut vocal_opts: Option<VocalSynthOptions> = None;
 
         let mut param_pos = 0usize;
         for v in pos {
@@ -3606,8 +3635,43 @@ impl Evaluator {
                         .get_or_insert_with(|| Box::new(DeviceExtraSpec::default()))
                         .procedural_ir = Some(ir);
                 }
+                Value::Str(s) if type_id == "vocal.synth" => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        let opts = vocal_opts.get_or_insert_with(VocalSynthOptions::default);
+                        if trimmed.ends_with(".wav")
+                            || trimmed.ends_with(".flac")
+                            || trimmed.contains('/')
+                        {
+                            opts.prompt_wav = Some(trimmed.to_owned());
+                        } else {
+                            opts.voice = Some(trimmed.to_owned());
+                        }
+                    }
+                }
                 Value::Str(s) if type_id.starts_with("sampler.") || type_id == "fx.convolution" => {
                     asset_path = Some(s);
+                }
+                Value::Record(rec) if type_id == "vocal.synth" => {
+                    let mut opts = vocal_opts.take().unwrap_or_default();
+                    for (rk, rv) in rec.iter() {
+                        if !apply_vocal_synth_kv(&mut opts, rk, rv)
+                            && let Some(pidx) = resolve_param_idx(&spec, rk)
+                        {
+                            let pid = spec
+                                .params
+                                .iter()
+                                .find(|p| p.index == pidx)
+                                .map(|p| p.id.as_str())
+                                .unwrap_or(rk.as_str());
+                            if let Some(f) = rv.to_device_param_f32(pid) {
+                                set_param(&mut param_values, pidx, f);
+                            }
+                        }
+                    }
+                    if !opts.is_empty() {
+                        vocal_opts = Some(opts);
+                    }
                 }
                 Value::Record(rec) => {
                     for (k, rv) in rec.iter() {
@@ -3621,6 +3685,7 @@ impl Evaluator {
                             &mut extra,
                             &mut sidechain,
                             &mut custom_id,
+                            &mut vocal_opts,
                         )?;
                     }
                 }
@@ -3657,6 +3722,7 @@ impl Evaluator {
                 &mut extra,
                 &mut sidechain,
                 &mut custom_id,
+                &mut vocal_opts,
             )?;
         }
 
@@ -3680,6 +3746,7 @@ impl Evaluator {
             extra,
             sidechain,
             kit_pads: None,
+            vocal_opts: vocal_opts.filter(|o| !o.is_empty()),
         })
     }
 
@@ -3695,7 +3762,42 @@ impl Evaluator {
         extra: &mut Option<Box<DeviceExtraSpec>>,
         sidechain: &mut Option<(String, f32)>,
         custom_id: &mut Option<String>,
+        vocal_opts: &mut Option<VocalSynthOptions>,
     ) -> Result<(), String> {
+        if spec.type_id == "vocal.synth" {
+            if matches!(k, "opts" | "synth_opts")
+                && let Value::Record(rec) = v
+            {
+                let mut opts = vocal_opts.take().unwrap_or_default();
+                for (rk, rv) in rec.iter() {
+                    if !apply_vocal_synth_kv(&mut opts, rk, rv)
+                        && let Some(pidx) = resolve_param_idx(spec, rk)
+                    {
+                        let pid = spec
+                            .params
+                            .iter()
+                            .find(|p| p.index == pidx)
+                            .map(|p| p.id.as_str())
+                            .unwrap_or(rk.as_str());
+                        if let Some(f) = rv.to_device_param_f32(pid) {
+                            set_param(param_values, pidx, f);
+                        }
+                    }
+                }
+                if !opts.is_empty() {
+                    *vocal_opts = Some(opts);
+                }
+                return Ok(());
+            }
+            let mut opts = vocal_opts.take().unwrap_or_default();
+            let matched = apply_vocal_synth_kv(&mut opts, k, v);
+            if !opts.is_empty() {
+                *vocal_opts = Some(opts);
+            }
+            if matched {
+                return Ok(());
+            }
+        }
         match k {
             "id" => {
                 if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
@@ -3718,6 +3820,13 @@ impl Evaluator {
                     }
                     Value::Str(s) if !s.is_empty() => {
                         *sidechain = Some((s.clone(), 0.0));
+                    }
+                    Value::Pattern(p) => {
+                        if let Some(name) = self.part_pattern_name(p)
+                            && !name.is_empty()
+                        {
+                            *sidechain = Some((name.to_owned(), 0.0));
+                        }
                     }
                     _ => {}
                 }
@@ -3778,8 +3887,14 @@ impl Evaluator {
                 }
             }
             "asset" | "sfz" | "path" => {
-                if let Some(s) = v.as_str() {
+                if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
                     *asset_path = Some(s.to_owned());
+                    if spec.type_id == "vocal.synth" {
+                        let opts = vocal_opts.get_or_insert_with(VocalSynthOptions::default);
+                        if opts.prompt_wav.is_none() {
+                            opts.prompt_wav = Some(s.to_owned());
+                        }
+                    }
                 }
             }
             "ir" => match v {
@@ -3802,6 +3917,13 @@ impl Evaluator {
                     if let Some(f) = v.to_device_param_f32(pid) {
                         set_param(param_values, pidx, f);
                     }
+                } else if spec.type_id == "vocal.synth" {
+                    let valid_params: Vec<&str> =
+                        spec.params.iter().map(|p| p.id.as_str()).collect();
+                    return Err(format!(
+                        "unknown parameter `{other}` for device `vocal.synth` (valid parameters: prompt_wav, prompt_text, control_mode, cfg, steps, seed, phrase_gap_s, scoop_cents, fall_cents, voice, opts, {})",
+                        valid_params.join(", ")
+                    ));
                 } else if self.builtins.contains_key(&spec.type_id) {
                     let valid_params: Vec<&str> =
                         spec.params.iter().map(|p| p.id.as_str()).collect();
@@ -4307,6 +4429,7 @@ impl Evaluator {
             extra: Some(Box::new(extra)),
             sidechain,
             kit_pads: None,
+            vocal_opts: None,
         }
     }
 

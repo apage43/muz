@@ -2187,6 +2187,85 @@ fn plate_body_ir_convolved_with_minus_10_dbfs_stays_near_unity() {
 }
 
 #[test]
+fn modal_bank_sympathy_ir_convolved_with_minus_10_dbfs_stays_near_unity() {
+    // Build a 24-mode cello open-string sympathetic resonance bank (C2, G2, D3, A3 x 6 partials).
+    let open_midis = [36.0_f32, 43.0, 50.0, 57.0];
+    let mut modes = Vec::new();
+    for m in open_midis {
+        let f0 = 440.0 * 2.0_f32.powf((m - 69.0) / 12.0);
+        let pitch_t60 = 4.2 * (220.0 / f0.max(32.0)).powf(0.35);
+        for k in 1..=6 {
+            let kf = k as f32;
+            let fk = f0 * kf * (1.0 + 0.00014 * kf * kf).sqrt();
+            let t60 = (pitch_t60 / kf.powf(0.72)).max(0.25);
+            let amp = 1.0 / kf.powf(1.25);
+            modes.push([fk, amp, t60, 0.0]);
+        }
+    }
+    let sympathy = ProceduralIrSpec::ModalBank {
+        modes,
+        taps: 32_768,
+        direct: 0.0,
+    };
+    let (ir_l, ir_r) = generate_procedural_ir(&sympathy, f64::from(RATE));
+    assert_eq!(ir_l.len(), 32_768);
+    assert!(ir_l.iter().chain(&ir_r).all(|v| v.is_finite()));
+
+    let mut d = instance("fx.convolution");
+    d.extra = Some(Box::new(DeviceExtraSpec {
+        procedural_ir: Some(sympathy),
+        ..DeviceExtraSpec::default()
+    }));
+    let mut k = instantiate_kernel(&d, RATE);
+    // -10 dBFS peak sawtooth at C2 (65.41 Hz), exciting all 6 C-string sympathetic partials.
+    let amp = 10f32.powf(-10.0 / 20.0);
+    let n = 48_000;
+    let saw: Vec<f32> = (0..n)
+        .map(|i| {
+            let phase = (i as f32 * 65.40639 / RATE as f32).fract();
+            amp * (2.0 * phase - 1.0)
+        })
+        .collect();
+    let y = render(&mut *k, 0, &[saw.clone(), saw], &[]);
+    assert!(y[0].iter().chain(&y[1]).all(|x| x.is_finite()));
+    let steady = &y[0][24_000..];
+    let peak = steady.iter().map(|v| v.abs()).fold(0f32, f32::max);
+    let rms = (steady.iter().map(|&v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+    let peak_db = dbfs(peak);
+    let rms_db = dbfs(rms);
+    assert!(
+        peak_db > -24.0 && peak_db < -2.0,
+        "modal_bank cello sympathy saw peak_db={peak_db:.2} rms_db={rms_db:.2}"
+    );
+    assert!(
+        rms_db > -28.0 && rms_db < -6.0,
+        "modal_bank cello sympathy saw rms_db={rms_db:.2}"
+    );
+
+    // Edge cases: empty mode list and zero-amplitude modes must not divide by zero or NaN.
+    for spec in [
+        ProceduralIrSpec::ModalBank {
+            modes: vec![],
+            taps: 256,
+            direct: 0.0,
+        },
+        ProceduralIrSpec::ModalBank {
+            modes: vec![[440.0, 0.0, 1.0, 0.0], [880.0, 0.0, 0.5, 0.5]],
+            taps: 256,
+            direct: 0.5,
+        },
+    ] {
+        let (l, r) = generate_procedural_ir(&spec, f64::from(RATE));
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        if let ProceduralIrSpec::ModalBank { direct, .. } = spec {
+            close(l[0], direct, 1e-6);
+            close(r[0], direct, 1e-6);
+            assert!(l[1..].iter().all(|&v| v == 0.0));
+        }
+    }
+}
+
+#[test]
 fn noise_white_nodes_are_decorrelated_and_deterministic() {
     use PatchOp::*;
     let p = PatchProgram {

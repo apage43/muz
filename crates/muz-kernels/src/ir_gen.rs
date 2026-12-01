@@ -20,12 +20,21 @@ pub fn generate_procedural_ir(spec: &ProceduralIrSpec, sample_rate: f64) -> (Vec
             for &mode in modes {
                 add_mode(&mut ir, mode, rate, 0., 1.);
             }
-            if *taps > 0 {
-                for ch in &mut ir {
-                    ch[0] += direct;
-                }
+            let [mut left, mut right] = ir;
+            let (f_min, f_max) = modes
+                .iter()
+                .map(|m| f64::from(m[0]))
+                .filter(|f| f.is_finite() && *f > 0. && *f < 0.5 * rate)
+                .fold((f64::INFINITY, 0.0_f64), |(lo, hi), f| {
+                    (lo.min(f), hi.max(f))
+                });
+            if f_min.is_finite() && f_max > 0. {
+                normalize_modal_ir(&mut left, &mut right, f_min, f_max, rate);
             }
-            let [left, right] = ir;
+            if *taps > 0 && direct.is_finite() {
+                left[0] += direct;
+                right[0] += direct;
+            }
             (left, right)
         }
         ProceduralIrSpec::PlateBody {
@@ -76,6 +85,24 @@ pub fn generate_procedural_ir(spec: &ProceduralIrSpec, sample_rate: f64) -> (Vec
 }
 
 fn normalize_plate_ir(left: &mut [f32], right: &mut [f32], f_min: f64, f_max: f64, rate: f64) {
+    normalize_ir_spectrum(left, right, f_min, f_max, rate, 3.0, false);
+}
+
+fn normalize_modal_ir(left: &mut [f32], right: &mut [f32], f_min: f64, f_max: f64, rate: f64) {
+    // Cap narrowband resonant mode peaks to +3.5 dB per channel while targeting unity
+    // passband RMS so multi-string sympathetic banks never explode above 0 dBFS.
+    normalize_ir_spectrum(left, right, f_min, f_max, rate, 1.5, true);
+}
+
+fn normalize_ir_spectrum(
+    left: &mut [f32],
+    right: &mut [f32],
+    f_min: f64,
+    f_max: f64,
+    rate: f64,
+    peak_headroom: f64,
+    fullband_channel_peak: bool,
+) {
     let taps = left.len().min(right.len());
     if taps == 0 {
         return;
@@ -104,19 +131,26 @@ fn normalize_plate_ir(left: &mut [f32], right: &mut [f32], f_min: f64, f_max: f6
         for k in k_lo..=k_hi {
             let f = k as f64 * rate / n as f64;
             let w = 1. / f.max(20.);
-            let p = 0.5 * (spec_l[k].norm_sqr() + spec_r[k].norm_sqr());
+            let pl = spec_l[k].norm_sqr();
+            let pr = spec_r[k].norm_sqr();
+            let p = 0.5 * (pl + pr);
             weighted_power += w * p;
             weight_sum += w;
-            peak_power = peak_power.max(p);
+            peak_power = peak_power.max(if fullband_channel_peak { pl.max(pr) } else { p });
+        }
+    }
+    if fullband_channel_peak {
+        for k in 1..=(n / 2) {
+            peak_power = peak_power.max(spec_l[k].norm_sqr().max(spec_r[k].norm_sqr()));
         }
     }
 
     let rms = if weight_sum > 0. && weighted_power > 0. {
-        // Normalize passband RMS to unity while capping extreme narrowband mode peaks
-        // so resonant A0/B1 modes stay within realistic wooden-plate headroom (~+9.5 dB).
         let passband_rms = (weighted_power / weight_sum).sqrt();
-        let peak_cap = peak_power.sqrt() / 3.0;
+        let peak_cap = peak_power.sqrt() / peak_headroom;
         passband_rms.max(peak_cap)
+    } else if fullband_channel_peak && peak_power > 0. {
+        peak_power.sqrt() / peak_headroom
     } else {
         let energy: f64 = left
             .iter()

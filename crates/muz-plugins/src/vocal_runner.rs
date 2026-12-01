@@ -222,6 +222,8 @@ struct VocalsConfigFile {
     #[serde(default)]
     default_backend: Option<String>,
     #[serde(default)]
+    default_prompt_dir: Option<String>,
+    #[serde(default)]
     backends: BTreeMap<String, VocalBackendConfigEntry>,
     #[serde(default)]
     voices: BTreeMap<String, serde_json::Value>,
@@ -296,9 +298,28 @@ fn backend_from_command_spec(spec: &CommandSpec, home: Option<&Path>) -> Option<
     }
 }
 
+fn voice_prompt_base_dirs(
+    default_prompt_dir: Option<&str>,
+    cfg_dir: &Path,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(raw) = default_prompt_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_tilde_str(raw, home);
+        let dir = if expanded.is_absolute() {
+            expanded
+        } else {
+            cfg_dir.join(expanded)
+        };
+        dirs.push(dir);
+    }
+    dirs.push(cfg_dir.to_path_buf());
+    dirs
+}
+
 fn parse_voice_prompt_entry(
     entry: &serde_json::Value,
-    base_dir: &Path,
+    base_dirs: &[PathBuf],
     home: Option<&Path>,
 ) -> Option<(String, Option<String>)> {
     let resolve_path = |raw: &str| -> Option<String> {
@@ -310,7 +331,15 @@ fn parse_voice_prompt_entry(
         let full = if expanded.is_absolute() {
             expanded
         } else {
-            base_dir.join(expanded)
+            base_dirs
+                .iter()
+                .map(|base| base.join(&expanded))
+                .find(|cand| cand.is_file())
+                .unwrap_or_else(|| {
+                    base_dirs
+                        .first()
+                        .map_or(expanded.clone(), |base| base.join(&expanded))
+                })
         };
         Some(full.to_string_lossy().into_owned())
     };
@@ -322,11 +351,14 @@ fn parse_voice_prompt_entry(
                 .or_else(|| map.get("prompt"))
                 .and_then(|v| v.as_str())?;
             let wav = resolve_path(raw_wav)?;
-            let text = map
-                .get("prompt_text")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let text = ["prompt_text", "text"]
+                .into_iter()
+                .find_map(|key| {
+                    map.get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .map(str::to_owned);
             Some((wav, text))
         }
@@ -347,6 +379,8 @@ pub fn resolve_voice_prompt_with(
     voice_id: &str,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Option<(String, Option<String>)> {
+    const RESERVED_KEYS: &[&str] = &["backends", "default_backend", "default_prompt_dir", "voices"];
+
     let voice_id = voice_id.trim();
     if voice_id.is_empty() {
         return None;
@@ -360,9 +394,12 @@ pub fn resolve_voice_prompt_with(
         if let Ok(text) = std::fs::read_to_string(&vocals_path)
             && let Ok(cfg) = serde_json::from_str::<VocalsConfigFile>(&text)
             && let Some(entry) = cfg.voices.get(voice_id)
-            && let Some(resolved) = parse_voice_prompt_entry(entry, dir, home.as_deref())
         {
-            return Some(resolved);
+            let base_dirs =
+                voice_prompt_base_dirs(cfg.default_prompt_dir.as_deref(), dir, home.as_deref());
+            if let Some(resolved) = parse_voice_prompt_entry(entry, &base_dirs, home.as_deref()) {
+                return Some(resolved);
+            }
         }
     }
 
@@ -377,11 +414,14 @@ pub fn resolve_voice_prompt_with(
         && let Some(obj) = val.as_object()
     {
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let default_prompt_dir = obj.get("default_prompt_dir").and_then(|v| v.as_str());
+        let base_dirs = voice_prompt_base_dirs(default_prompt_dir, base_dir, home.as_deref());
         let entry = obj
-            .get(voice_id)
-            .or_else(|| obj.get("voices").and_then(|v| v.get(voice_id)));
+            .get("voices")
+            .and_then(|v| v.get(voice_id))
+            .or_else(|| (!RESERVED_KEYS.contains(&voice_id)).then(|| obj.get(voice_id))?);
         if let Some(entry) = entry
-            && let Some(resolved) = parse_voice_prompt_entry(entry, base_dir, home.as_deref())
+            && let Some(resolved) = parse_voice_prompt_entry(entry, &base_dirs, home.as_deref())
         {
             return Some(resolved);
         }
