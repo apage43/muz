@@ -7,7 +7,191 @@ use crate::{
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
 use muz_types::*;
-use std::{collections::HashMap, io, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::SystemTime,
+};
+
+/// Upper bound on decoded stereo PCM retained strongly in the process-global
+/// LRU cache (256 MiB ≈ 33.5M stereo `f32` frames). Buffers still held by live
+/// `SampleZoneKernel` instances always remain deduplicated via the `Weak` map
+/// even if total live audio exceeds this budget.
+const MAX_STRONG_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const WEAK_PRUNE_INTERVAL: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SampleCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct StrongEntry {
+    rate: f64,
+    audio: Arc<[[f32; 2]]>,
+    bytes: usize,
+    seq: u64,
+}
+
+struct SampleCache {
+    weak: HashMap<SampleCacheKey, (f64, Weak<[[f32; 2]]>)>,
+    strong: HashMap<SampleCacheKey, StrongEntry>,
+    lru: BTreeMap<u64, SampleCacheKey>,
+    strong_by_path: HashMap<PathBuf, SampleCacheKey>,
+    strong_bytes: usize,
+    max_strong_bytes: usize,
+    next_seq: u64,
+    inserts_since_prune: usize,
+}
+
+impl SampleCache {
+    fn new(max_strong_bytes: usize) -> Self {
+        Self {
+            weak: HashMap::new(),
+            strong: HashMap::new(),
+            lru: BTreeMap::new(),
+            strong_by_path: HashMap::new(),
+            strong_bytes: 0,
+            max_strong_bytes,
+            next_seq: 0,
+            inserts_since_prune: 0,
+        }
+    }
+
+    fn get(&mut self, key: &SampleCacheKey) -> Option<(f64, Arc<[[f32; 2]]>)> {
+        if let Some(entry) = self.strong.get_mut(key) {
+            self.lru.remove(&entry.seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+            entry.seq = self.next_seq;
+            self.lru.insert(entry.seq, key.clone());
+            return Some((entry.rate, Arc::clone(&entry.audio)));
+        }
+        let upgraded = self
+            .weak
+            .get(key)
+            .map(|(rate, weak)| (*rate, weak.upgrade()));
+        match upgraded {
+            Some((rate, Some(audio))) => {
+                self.insert_strong(key.clone(), rate, Arc::clone(&audio));
+                Some((rate, audio))
+            }
+            Some((_, None)) => {
+                self.weak.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: SampleCacheKey,
+        rate: f64,
+        audio: Arc<[[f32; 2]]>,
+    ) -> (f64, Arc<[[f32; 2]]>) {
+        if let Some(existing) = self.get(&key) {
+            return existing;
+        }
+        self.weak
+            .insert(key.clone(), (rate, Arc::downgrade(&audio)));
+        self.insert_strong(key, rate, Arc::clone(&audio));
+        self.inserts_since_prune += 1;
+        if self.inserts_since_prune >= WEAK_PRUNE_INTERVAL {
+            self.inserts_since_prune = 0;
+            self.prune_dead_weak();
+        }
+        (rate, audio)
+    }
+
+    fn insert_strong(&mut self, key: SampleCacheKey, rate: f64, audio: Arc<[[f32; 2]]>) {
+        if self.strong.contains_key(&key) {
+            return;
+        }
+        if let Some(old_key) = self.strong_by_path.remove(&key.path)
+            && old_key != key
+        {
+            self.remove_strong(&old_key);
+        }
+        let bytes = audio.len().saturating_mul(std::mem::size_of::<[f32; 2]>());
+        if bytes > self.max_strong_bytes {
+            return;
+        }
+        while self.strong_bytes.saturating_add(bytes) > self.max_strong_bytes {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some(evicted) = self.strong.remove(&oldest_key) {
+                self.strong_bytes = self.strong_bytes.saturating_sub(evicted.bytes);
+                if self.strong_by_path.get(&oldest_key.path) == Some(&oldest_key) {
+                    self.strong_by_path.remove(&oldest_key.path);
+                }
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.lru.insert(seq, key.clone());
+        self.strong_by_path.insert(key.path.clone(), key.clone());
+        self.strong.insert(
+            key,
+            StrongEntry {
+                rate,
+                audio,
+                bytes,
+                seq,
+            },
+        );
+        self.strong_bytes = self.strong_bytes.saturating_add(bytes);
+    }
+
+    fn remove_strong(&mut self, key: &SampleCacheKey) {
+        if let Some(evicted) = self.strong.remove(key) {
+            self.lru.remove(&evicted.seq);
+            self.strong_bytes = self.strong_bytes.saturating_sub(evicted.bytes);
+            if self.strong_by_path.get(&key.path) == Some(key) {
+                self.strong_by_path.remove(&key.path);
+            }
+        }
+    }
+
+    fn prune_dead_weak(&mut self) {
+        self.weak.retain(|_, (_, weak)| weak.strong_count() > 0);
+    }
+}
+
+static SAMPLE_CACHE: LazyLock<Mutex<SampleCache>> =
+    LazyLock::new(|| Mutex::new(SampleCache::new(MAX_STRONG_CACHE_BYTES)));
+
+#[cfg(test)]
+static TEST_DECODE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn sample_cache_key(path: &Path) -> io::Result<SampleCacheKey> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&canonical)?;
+    Ok(SampleCacheKey {
+        path: canonical,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<[[f32; 2]]>)> {
+    let key = sample_cache_key(path)?;
+    {
+        let mut cache = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit);
+        }
+    }
+    let (sr, l, r) = samples::load(&key.path)?;
+    let audio: Arc<[[f32; 2]]> = l.into_iter().zip(r).map(|(a, b)| [a, b]).collect();
+    #[cfg(test)]
+    TEST_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut cache = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(cache.insert(key, sr as f64, audio))
+}
 struct Zone {
     spec: SampleZoneSpec,
     audio: Arc<[[f32; 2]]>,
@@ -86,7 +270,7 @@ impl SampleZoneKernel {
     ) -> io::Result<Self> {
         let mut zones = vec![];
         let mut timeline = vec![];
-        let mut cache = HashMap::new();
+        let mut local_cache: HashMap<PathBuf, (f64, Arc<[[f32; 2]]>)> = HashMap::new();
         for (spec, pan) in specs {
             let fail = || io::Error::from(io::ErrorKind::InvalidInput);
             if rate == 0
@@ -107,14 +291,11 @@ impl SampleZoneKernel {
             } else {
                 samples::resolve(path)
             };
-            let (sr, mut audio): (f64, Arc<[[f32; 2]]>) = match cache.get(&path) {
+            let (sr, mut audio): (f64, Arc<[[f32; 2]]>) = match local_cache.get(&path) {
                 Some(pair) => Clone::clone(pair),
                 None => {
-                    let (sr, l, r) = samples::load(&path)?;
-                    let audio: Arc<[[f32; 2]]> =
-                        l.into_iter().zip(r).map(|(a, b)| [a, b]).collect();
-                    let pair = (sr as f64, audio);
-                    cache.insert(path, pair.clone());
+                    let pair = load_cached_audio(&path)?;
+                    local_cache.insert(path, pair.clone());
                     pair
                 }
             };
@@ -494,5 +675,155 @@ impl AudioKernel for SampleZoneKernel {
     fn process(&mut self, t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
         self.0.unit.frame = t.start_frame;
         self.0.process(t, events, audio)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    fn zone_spec(path: &Path) -> SampleZoneSpec {
+        SampleZoneSpec {
+            path: path.to_string_lossy().into_owned(),
+            lokey: 0,
+            hikey: 127,
+            lovel: 0,
+            hivel: 127,
+            root_midi: 60.0,
+            gain_db: 0.0,
+            offset_s: 0.0,
+            end_s: None,
+            loop_bounds_s: None,
+            one_shot: false,
+            choke_group: None,
+            reverse: false,
+            stretch: 1.0,
+            warp: WarpMode::None,
+            song_seconds: None,
+        }
+    }
+
+    #[test]
+    fn sample_cache_reuses_arc_across_loads_and_invalidates_on_modify() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wav_path = tmp.path().join("tone.wav");
+
+        let frames_v1_l = vec![0.25f32; 64];
+        let frames_v1_r = vec![-0.25f32; 64];
+        crate::write_wav_stereo(&wav_path, 48_000, &frames_v1_l, &frames_v1_r).unwrap();
+
+        let before = TEST_DECODE_COUNT.load(Ordering::Relaxed);
+        let k1 = SampleZoneKernel::new(NodeId(1), 48_000, vec![zone_spec(&wav_path)]).unwrap();
+        let after_first = TEST_DECODE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(after_first, before + 1, "first load should decode once");
+
+        let k2 = SampleZoneKernel::new(NodeId(2), 48_000, vec![zone_spec(&wav_path)]).unwrap();
+        let after_second = TEST_DECODE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            after_second, after_first,
+            "second load of unchanged sample must hit the global cache without re-decoding"
+        );
+        assert!(
+            Arc::ptr_eq(&k1.0.unit.zones[0].audio, &k2.0.unit.zones[0].audio),
+            "cached sample loads must share the exact same Arc<[[f32; 2]]> buffer"
+        );
+
+        // Even after dropping both live kernels, strong LRU should still satisfy a reload.
+        let weak_ref = Arc::downgrade(&k1.0.unit.zones[0].audio);
+        drop(k1);
+        drop(k2);
+        let k3 = SampleZoneKernel::new(NodeId(3), 48_000, vec![zone_spec(&wav_path)]).unwrap();
+        assert_eq!(
+            TEST_DECODE_COUNT.load(Ordering::Relaxed),
+            after_first,
+            "reload after drop should hit strong LRU cache"
+        );
+        let prev_arc = weak_ref
+            .upgrade()
+            .expect("buffer should remain cached in strong LRU");
+        assert!(Arc::ptr_eq(&prev_arc, &k3.0.unit.zones[0].audio));
+
+        // 1) Modifying file size & contents must invalidate the cache entry.
+        let frames_v2_l = vec![0.5f32; 96];
+        let frames_v2_r = vec![-0.5f32; 96];
+        crate::write_wav_stereo(&wav_path, 48_000, &frames_v2_l, &frames_v2_r).unwrap();
+
+        let k4 = SampleZoneKernel::new(NodeId(4), 48_000, vec![zone_spec(&wav_path)]).unwrap();
+        let after_size_mod = TEST_DECODE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            after_size_mod,
+            after_first + 1,
+            "modifying file size must invalidate cache and re-decode"
+        );
+        assert!(
+            !Arc::ptr_eq(&k3.0.unit.zones[0].audio, &k4.0.unit.zones[0].audio),
+            "modified file must produce a new Arc buffer"
+        );
+        assert_eq!(k4.0.unit.zones[0].audio.len(), 96);
+        assert!((k4.0.unit.zones[0].audio[0][0] - 0.5).abs() < 1e-3);
+
+        // 2) Overwriting with identical file size but newer mtime must also invalidate cache.
+        let frames_v3_l = vec![0.75f32; 96];
+        let frames_v3_r = vec![-0.75f32; 96];
+        let old_mtime = std::fs::metadata(&wav_path).unwrap().modified().unwrap();
+        crate::write_wav_stereo(&wav_path, 48_000, &frames_v3_l, &frames_v3_r).unwrap();
+        let new_mtime = old_mtime + Duration::from_secs(2);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wav_path)
+            .unwrap()
+            .set_modified(new_mtime)
+            .unwrap();
+
+        let k5 = SampleZoneKernel::new(NodeId(5), 48_000, vec![zone_spec(&wav_path)]).unwrap();
+        assert_eq!(
+            TEST_DECODE_COUNT.load(Ordering::Relaxed),
+            after_size_mod + 1,
+            "updating mtime on same-size file must invalidate cache and re-decode"
+        );
+        assert!(!Arc::ptr_eq(&k4.0.unit.zones[0].audio, &k5.0.unit.zones[0].audio));
+        assert!((k5.0.unit.zones[0].audio[0][0] - 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sample_cache_lru_eviction_and_weak_pruning() {
+        // Budget holds at most two 4-frame stereo buffers (4 * 8 = 32 bytes each -> 64 bytes cap).
+        let mut cache = SampleCache::new(64);
+        let mk_key = |name: &str| SampleCacheKey {
+            path: PathBuf::from(name),
+            len: 32,
+            modified: None,
+        };
+        let mk_buf = |v: f32| -> Arc<[[f32; 2]]> { vec![[v, v]; 4].into() };
+
+        let k1 = mk_key("/a.wav");
+        let k2 = mk_key("/b.wav");
+        let k3 = mk_key("/c.wav");
+
+        let (_, a1) = cache.insert(k1.clone(), 48_000.0, mk_buf(1.0));
+        let (_, _a2) = cache.insert(k2.clone(), 48_000.0, mk_buf(2.0));
+        assert_eq!(cache.strong_bytes, 64);
+
+        // Inserting k3 evicts k1 from strong LRU, keeping strong_bytes within cap.
+        let (_, _a3) = cache.insert(k3.clone(), 48_000.0, mk_buf(3.0));
+        assert!(cache.strong_bytes <= 64);
+        assert!(!cache.strong.contains_key(&k1));
+
+        // While caller still holds `a1`, k1 still upgrades via the weak map!
+        let (_, upgraded) = cache.get(&k1).expect("live Arc must upgrade via weak map");
+        assert!(Arc::ptr_eq(&a1, &upgraded));
+
+        // Drop all strong refs to k2 and evict k2 from strong LRU, then prune dead weak entries.
+        drop(_a2);
+        let (_, _) = cache.insert(mk_key("/d.wav"), 48_000.0, mk_buf(4.0));
+        let (_, _) = cache.insert(mk_key("/e.wav"), 48_000.0, mk_buf(5.0));
+        assert!(!cache.strong.contains_key(&k2));
+        cache.prune_dead_weak();
+        assert!(
+            !cache.weak.contains_key(&k2),
+            "dead weak entries must be pruned cleanly"
+        );
     }
 }

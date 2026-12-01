@@ -563,7 +563,7 @@ impl DeskLayout {
 }
 
 /// A staged `.muzdesk/changes/<ulid>.toml` record annotated with its edit kind.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChangeCard {
     pub record: ChangeRecord,
     pub lens_grade: LensKind,
@@ -1558,7 +1558,12 @@ impl DeskState {
                 .compile_target_path
                 .clone()
                 .unwrap_or_else(|| root.clone());
-            if let Ok(w) = WorkspaceWatcher::start(root.clone(), target, waker) {
+            if let Ok(w) = WorkspaceWatcher::start_with_tracked_files(
+                root.clone(),
+                target,
+                self.workspace.loaded_files.clone(),
+                waker,
+            ) {
                 self.watcher = Some(w);
             }
         }
@@ -1587,37 +1592,64 @@ impl DeskState {
     }
 
     /// Reload `.muzdesk/{notes,requests,answers,changes}` from disk.
-    pub fn reload_collaboration_from_disk(&mut self, repo_root: &Path) {
+    /// Returns `true` when any collaboration record, revision, or ABX label changed.
+    pub fn reload_collaboration_from_disk(&mut self, repo_root: &Path) -> bool {
         let desk_dir = repo_root.join(".muzdesk");
         if !desk_dir.is_dir() {
-            return;
+            return false;
         }
+        let mut changed = false;
         if let Ok(store) = CollaborationStore::open(repo_root)
             && let Ok(rev) = store.revision()
         {
-            self.revision = rev;
-            self.lease_status = format!("Revision {rev}");
+            if self.revision != rev {
+                self.revision = rev;
+                changed = true;
+            }
+            let lease_status = format!("Revision {rev}");
+            if self.lease_status != lease_status {
+                self.lease_status = lease_status;
+                changed = true;
+            }
         }
         if let Ok(mut loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes")) {
             // Newest first (ULIDs are lexicographically chronological)
             loaded_notes.sort_by(|a, b| b.ulid.cmp(&a.ulid));
-            self.notes = loaded_notes;
+            if self.notes != loaded_notes {
+                self.notes = loaded_notes;
+                changed = true;
+            }
         }
         if let Ok(mut loaded_reqs) = load_toml_dir::<RequestRecord>(&desk_dir.join("requests")) {
             // Oldest first
             loaded_reqs.sort_by(|a, b| a.ulid.cmp(&b.ulid));
-            if let Some(req) = loaded_reqs.get(self.expanded_request_idx).or_else(|| loaded_reqs.first()) {
-                if let Some(a) = req.candidates.first() {
+            if let Some(req) = loaded_reqs
+                .get(self.expanded_request_idx)
+                .or_else(|| loaded_reqs.first())
+            {
+                if let Some(a) = req.candidates.first()
+                    && self.abx.label_a != a.label
+                {
                     self.abx.label_a = a.label.clone();
+                    changed = true;
                 }
-                if let Some(b) = req.candidates.get(1) {
+                if let Some(b) = req.candidates.get(1)
+                    && self.abx.label_b != b.label
+                {
                     self.abx.label_b = b.label.clone();
+                    changed = true;
                 }
             }
-            self.requests = loaded_reqs;
+            if self.requests != loaded_reqs {
+                self.requests = loaded_reqs;
+                changed = true;
+            }
         }
-        if let Ok(loaded_ans) = load_toml_dir::<AnswerRecord>(&desk_dir.join("answers")) {
+        if let Ok(loaded_ans) = load_toml_dir::<AnswerRecord>(&desk_dir.join("answers"))
+            && self.answers != loaded_ans
+        {
             self.answers = loaded_ans;
+            changed = true;
         }
         if let Ok(loaded_changes) = load_toml_dir::<ChangeRecord>(&desk_dir.join("changes")) {
             // Deduplicate by (node_path, param_id) keeping newest ULID if any stale duplicates exist on disk
@@ -1642,7 +1674,7 @@ impl DeskState {
                 }
                 deduped.push(rec);
             }
-            self.changes = deduped
+            let new_changes: Vec<ChangeCard> = deduped
                 .into_iter()
                 .map(|record| {
                     let lens_grade = classify_change_lens(&record);
@@ -1654,7 +1686,12 @@ impl DeskState {
                     }
                 })
                 .collect();
+            if self.changes != new_changes {
+                self.changes = new_changes;
+                changed = true;
+            }
         }
+        changed
     }
 
     /// Returns `true` while switching/opening a piece is still compiling `.mz` or
@@ -5298,8 +5335,9 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
                 structural_change = true;
             }
             WatchEvent::CollabChanged => {
-                if let Some(root) = s.project_root.clone() {
-                    s.reload_collaboration_from_disk(&root);
+                if let Some(root) = s.project_root.clone()
+                    && s.reload_collaboration_from_disk(&root)
+                {
                     structural_change = true;
                 }
             }
@@ -5309,13 +5347,9 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
     // 3. Periodic 1s `.muzdesk/` rescan
     if s.collab_poll.due(t_sec)
         && let Some(root) = s.project_root.clone()
+        && s.reload_collaboration_from_disk(&root)
     {
-        let prev_counts = (s.notes.len(), s.requests.len(), s.answers.len(), s.changes.len());
-        s.reload_collaboration_from_disk(&root);
-        let new_counts = (s.notes.len(), s.requests.len(), s.answers.len(), s.changes.len());
-        if new_counts != prev_counts {
-            structural_change = true;
-        }
+        structural_change = true;
     }
 
     // 4. Poll live engine telemetry & per-node CPU
@@ -6991,5 +7025,49 @@ fn classify_change_lens(rec: &ChangeRecord) -> LensKind {
         LensKind::Iso
     } else {
         LensKind::Proj
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_collaboration_from_disk_only_reports_actual_changes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let notes_dir = tmp.path().join(".muzdesk/notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let note_path = notes_dir.join("01TESTNOTE.toml");
+        std::fs::write(
+            &note_path,
+            "ulid = \"01TESTNOTE\"\nbase_revision = 0\nbody = \"first\"\nattached_changes = []\n",
+        )
+        .unwrap();
+
+        let mut st = DeskState::demo_session(true);
+        assert!(
+            st.reload_collaboration_from_disk(tmp.path()),
+            "initial load of new .muzdesk/ note must report changed=true"
+        );
+        assert_eq!(st.notes.len(), 1);
+        assert!(
+            !st.reload_collaboration_from_disk(tmp.path()),
+            "rescanning unchanged .muzdesk/ must return changed=false"
+        );
+
+        std::fs::write(
+            &note_path,
+            "ulid = \"01TESTNOTE\"\nbase_revision = 0\nbody = \"edited\"\nattached_changes = []\n",
+        )
+        .unwrap();
+        assert!(
+            st.reload_collaboration_from_disk(tmp.path()),
+            "editing an existing note body must report changed=true even when counts match"
+        );
+        assert_eq!(st.notes[0].body, "edited");
+        assert!(
+            !st.reload_collaboration_from_disk(tmp.path()),
+            "subsequent rescan after ingesting edit must return changed=false"
+        );
     }
 }
