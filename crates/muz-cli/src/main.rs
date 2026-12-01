@@ -2,7 +2,8 @@ mod render_profile;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use muz_gates::{
-    AudioMeasurements, attach_baseline_deltas, evaluate_acoustic_gates, evaluate_static_gates,
+    AudioMeasurements, attach_baseline_deltas, evaluate_acoustic_gates,
+    evaluate_static_gates_with_tracks,
 };
 use muz_graph::{GraphExecutor, StereoBuffer};
 use muz_interchange::{InterchangeError, export_dawproject, export_smf};
@@ -466,9 +467,14 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         performed_by_part.insert(part_id.clone(), (tones, allocs));
     }
 
-    let mut metrics =
-        evaluate_static_gates(&topo.gates, &ws.parts, &performed_by_part, &topo.spine);
-    append_monophonic_static_checks(&topo.gates, &ws.parts, &mut metrics);
+    let mut metrics = evaluate_static_gates_with_tracks(
+        &topo.gates,
+        &topo.tracks,
+        &ws.parts,
+        &performed_by_part,
+        &topo.spine,
+    );
+    append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
 
     if !run_audio {
         for m in &mut metrics {
@@ -693,11 +699,19 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
 
 fn append_monophonic_static_checks(
     decls: &[muz_types::GateDecl],
+    tracks: &[muz_types::TrackBinding],
     parts: &BTreeMap<String, muz_score::PartScore>,
     metrics: &mut Vec<GateMetric>,
 ) {
     for decl in decls {
-        let Some(part) = parts.get(&decl.target) else {
+        let part = parts.get(&decl.target).or_else(|| {
+            tracks
+                .iter()
+                .find(|t| t.track_id == decl.target)
+                .and_then(|t| t.part_id.as_deref())
+                .and_then(|pid| parts.get(pid))
+        });
+        let Some(part) = part else {
             continue;
         };
         for rule in &decl.rules {
@@ -3038,7 +3052,7 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
             }],
         }];
         let mut metrics = Vec::new();
-        append_monophonic_static_checks(&decls, &parts, &mut metrics);
+        append_monophonic_static_checks(&decls, &[], &parts, &mut metrics);
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].gate_id, "monophonic");
         assert_eq!(metrics[0].severity, GateSeverity::Fail);
