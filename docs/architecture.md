@@ -107,3 +107,26 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
    - `OpaqueCachedStem { input_digest }`: automatic bounded WavPack LRU stem memoization in `$XDG_CACHE_HOME/mz/stems/` for external CLAP/VST3 subgraphs (`--fresh` bypasses).
    - `ApproximateAudition { pre_roll_frames, noise_floor_db }`: explicit `--preview` mode only, never used for master exports or `mz check --audio`.
 4. **Multi-Client Fenced Daemon (`muz-workspace`):** One `mz-daemon` serves `mz desk` and concurrent CLI invocations over `muz-proto`, fencing state changes with `(client_id, lease_epoch, expected_revision, op_id)` and running offline renders and plugin scans in supervised out-of-process workers.
+
+---
+
+## 5. Crate Topology & Ownership Boundaries
+
+| Crate | Layer / Responsibility | Key Contracts |
+| --- | --- | --- |
+| `muz-types` | Spine: dimensional units, `ScoreTick` (`960,000` PPQ), `FormSpine`, `DeviceSpec`, `RenderHorizon`, typed `GateMetric` / `FidelityIssue` | `#![no_std]` core + `alloc` schemas |
+| `muz-rt` | Spine: `#![no_std]` zero-alloc `AudioKernel`, `SnapshotBlob`, `FadeMask`, 1-period `PcmRingCursors` | Zero `std`, zero `alloc`, `#![forbid(unsafe_code)]` |
+| `muz-proto` | Spine: unified wire & `.muzdesk/<kind>/<ulid>.toml` schemas (`ChangeRecord`, `FencedCommand`) | Single protocol in-process & over `daemon.sock` |
+| `muz-syntax` | Lossless CST, modal `score` / `drums` / `harmony` lexer, `mz fmt` | Preserves trivia; rejects legacy `.muz` idioms cleanly |
+| `muz-sema` | Static unit/type/effect (`pure`, `asset`, `seed`) checker & line-shift-invariant query DB | `SourceSpanTable` separated from `SemanticHash` |
+| `muz-score` | Layer `S`: spine-first part binding, `VoicingId × TieFrom × SyllableSpan`, `Iso`/`Proj`/`Opaque` `put` lenses | Isolated single-part `mz check <part>.mz` |
+| `muz-perform` | Layer `P`: bounded-radius bytecode VM, continuous `PerformedTone` & `GestureEvent` lowering, polyphonic voice allocation | Enforces locality radius `r` |
+| `muz-graph` | Layer `G`: topological wave routing, latency compensation, `RenderHorizon` section/stem planner | Frame-bounded causal horizons |
+| `muz-kernels` | Native synths (`StudioSynth`, `Sampler`, 12k-region SFZ, lexical-`node` `voice_patch` + Cranelift `patch_jit`), waveguides, convolution, FX, `WavPack` | Implements `AudioKernel` + `SnapshotBlob` |
+| `muz-plugins` | Dedicated `main_thread` CLAP & VST3 host, dense `ParamIdx` queues, X11/Wayland editor bridge | Zero string lookups on audio threads |
+| `muz-gates` | Embedded CMUdict prosody/slur aligner, variable-speed `sample.overrun` integral, BS.1770 LUFS/LRA, 4x true-peak, LTAS, M/S, stem-null | Emits `Vec<GateMetric>` (`< 10 ms` static prosody) |
+| `muz-interchange` | Single-source `DeviceState`, `DAWProject` bundle exporter, SMF loss-reporting adapter | `--strict` gates strictly on `Approximated`/`Dropped` |
+| `muz-workspace` | Multi-client lease-fenced `mz-daemon`, shm ring, out-of-process render/scan workers, bounded LRU `~/.cache/mz/{stems,vocals}`, anchor `rebase` | Supervised worker crash isolation |
+| `muz-clap` | `Muz2.clap` (`com.plausiblyreliable.muz2.{instrument,fx}`) | Shares `muz-kernels` + `muz-rt` directly |
+| `muz-sketch` / `muz-kb` / `muzdesk` | Native `rune` + `wgpu` studio companion (`mz desk`), `FormSpine` sketch roll, virtual keyboard, A/B/X comparator | Headless `--check-render` verification |
+| `muz-cli` | Single `mz` binary (`check`, `eval`, `fmt`, `render`, `stems`, `dawproject`, `vocals`, `devices`, `desk`, `note`, `request`, `stage`, `apply`, `docs`) | In-process or daemon-attached execution |

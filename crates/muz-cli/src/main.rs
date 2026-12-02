@@ -2701,22 +2701,20 @@ pub fn run_docs(topic: Option<&str>) -> Result<String> {
     const LANG: &str = include_str!("../../../docs/language-reference.md");
     const GATES: &str = include_str!("../../../docs/cli-and-gates.md");
     const DESK: &str = include_str!("../../../docs/desk-and-collaboration.md");
-    const PLAN: &str = include_str!("../../../docs/implementation-plan.md");
     const FRICTION: &str = include_str!("../../../docs/composer-friction.md");
 
     let key = topic.unwrap_or("index").trim().to_ascii_lowercase();
     match key.as_str() {
         "" | "index" | "readme" => Ok(format!(
-            "{INDEX}\n\nAvailable `mz docs <topic>` topics: index, lang, check, desk, architecture, plan, friction"
+            "{INDEX}\n\nAvailable `mz docs <topic>` topics: index, lang, check, desk, architecture, friction"
         )),
         "lang" | "language" | "language-reference" | "syntax" => Ok(LANG.to_owned()),
         "check" | "checks" | "gates" | "cli" | "cli-and-gates" => Ok(GATES.to_owned()),
         "desk" | "collab" | "desk-and-collaboration" => Ok(DESK.to_owned()),
         "arch" | "architecture" => Ok(ARCH.to_owned()),
-        "plan" | "implementation-plan" => Ok(PLAN.to_owned()),
         "friction" | "composer-friction" => Ok(FRICTION.to_owned()),
         other => bail!(
-            "unknown docs topic `{other}` (expected one of: index, lang, check, desk, architecture, plan, friction)"
+            "unknown docs topic `{other}` (expected one of: index, lang, check, desk, architecture, friction)"
         ),
     }
 }

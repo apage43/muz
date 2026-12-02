@@ -1,6 +1,6 @@
 # Working on muz2 (`mz`)
 
-These instructions apply to all work in this monorepo. Start with [docs/README.md](docs/README.md), [docs/architecture.md](docs/architecture.md), and [docs/implementation-plan.md](docs/implementation-plan.md).
+These instructions apply to all work in this monorepo. Start with [docs/README.md](docs/README.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Repository and Project Boundaries
 
@@ -18,6 +18,10 @@ This repository is public. Never mention any of the following in source, documen
 
 Describe real-world performance or arrangement shapes anonymously (for example, "a 24-track band arrangement with a 12,000-region SFZ guitar").
 
+## Live Documentation Only
+
+All documentation in-tip must be live. Stale documentation and completed plans are a liability that trips up both humans and agents. Nothing should remain in the working tree that a current user does not care about or a future implementer does not need. Source control (`git` history) is the archive—even when a plan was implemented, remove it once done rather than leaving historical writeups or retired checklists in-tip. In general, plans, resolved friction reports, and similar transient documents or entries must be removed in the commit that finally retires them.
+
 ## Hardware, Audio, Display, and Build Discipline
 
 - **Never open GUI windows or play audio on hardware devices during automated work.** Run headless checks (`--check-render`, offline renders, or private virtual displays) so the user's desktop and audio hardware are never disturbed.
@@ -30,4 +34,4 @@ Describe real-world performance or arrangement shapes anonymously (for example, 
 1. **Frozen Trait Spine (`muz-types`, `muz-rt`, `muz-proto`):** Cross-crate types, units (`ScoreTick` at `960,000` PPQ, `SongTime`, `Seconds`, `Db`, `Hz`), `DeviceSpec` schemas, `#![no_std]` `AudioKernel`/`SnapshotBlob` traits, and `muz-proto` wire/event schemas are architectural contracts. Workers assigned to downstream crates must implement these contracts as specified rather than altering shared spine crates unilaterally.
 2. **`muz-rt` Zero-Allocation Invariant:** `crates/muz-rt` is `#![no_std]` with zero heap allocator (`alloc` is forbidden). Never introduce `std`, heap allocation, string formatting, mutex locking, or spin-waiting on lower-priority threads inside `muz-rt` or real-time audio callbacks.
 3. **Prose, Language Surface, & UI Ownership:** All documentation (`docs/`, `README.md`, `skills/*/SKILL.md`), `.mz` standard library and pack modules (`std/`, `packs/`, `examples/`), CLI/diagnostic phrasing, and `mz desk` UI design are owned exclusively by Gemini agents running natively in Antigravity. External systems/DSP workers return typed Rust structs and enums (`GateMetric`, `FidelityIssue`, `SnapshotError`) without authoring user-facing prose or `.mz` library designs.
-4. **Composer Friction Protocol:** Before changing language semantics or engine primitives, read [docs/composer-friction.md](docs/composer-friction.md). Prefer small, orthogonal primitives in the core and express musical policies in `std/` or project `.mz` modules.
+4. **Composer Friction Protocol:** Before changing language semantics or engine primitives, read [docs/composer-friction.md](docs/composer-friction.md). Prefer small, orthogonal primitives in the core and express musical policies in `std/` or project `.mz` modules. Remove each resolved friction report from [docs/composer-friction.md](docs/composer-friction.md) in the commit that retires it.

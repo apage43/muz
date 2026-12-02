@@ -128,7 +128,7 @@ Every `.mz` piece compiles through three explicit, lossless layers (detailed in 
 | [`std/`](std/README.md) | Bundled, editable `.mz` standard library (physical models, strings, woodwinds, synths, wavetables, slicer, voicings, patterns, mixing, vocals, checks) |
 | [`examples/`](examples/README.md) | Self-contained single-file and multi-file `.mz` example pieces |
 | [`packs/`](packs/README.md) | Calibrated `.mz` wrapper definitions for optional external sample packs and studio plugins (no sample binaries committed) |
-| [`docs/`](docs/README.md) | Architecture, language, CLI, `mz desk`, implementation plan, and composer friction documentation |
+| [`docs/`](docs/README.md) | Architecture, language, CLI, `mz desk`, and composer friction reference documentation |
 | [`skills/`](skills/README.md) | Reusable agent workflow skills for `.muzdesk/` notes, A/B requests, verification, and visualizers |
 | [`scripts/`](scripts/README.md) | Optional Python helpers for singing-voice synthesis workers and plugin `.state` preset inspection |
 
@@ -141,4 +141,4 @@ Start with [docs/README.md](docs/README.md) (or run `mz docs`):
 - **Learning `.mz`?** [`.mz` Language Reference](docs/language-reference.md) and [`examples/`](examples/README.md)
 - **Running renders, checks, or DAW exports?** [CLI, Rendering, Verification, & Interchange](docs/cli-and-gates.md)
 - **Using `mz desk` or collaborating with agents?** [`mz desk` & Collaboration Reference](docs/desk-and-collaboration.md) and [`skills/`](skills/README.md)
-- **Working on the Rust engine?** [Architecture Specification](docs/architecture.md), [Implementation Plan](docs/implementation-plan.md), and [AGENTS.md](AGENTS.md)
+- **Working on the Rust engine?** [Architecture Specification](docs/architecture.md) and [AGENTS.md](AGENTS.md)
