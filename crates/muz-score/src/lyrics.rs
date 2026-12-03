@@ -4,6 +4,7 @@
 use crate::pronunciation::{stress, word_syllables};
 use crate::{ScoreEvent, SyllableSpan};
 use muz_types::{ScoreTick, TickSpan};
+use std::collections::BTreeMap;
 
 fn is_arpabet_vowel_base(phone: &str) -> bool {
     matches!(
@@ -335,6 +336,22 @@ fn written_stress(part: &str) -> Option<u8> {
         .find_map(|c| matches!(c, '0'..='2').then(|| c as u8 - b'0'))
 }
 
+/// The first place a lyric and its notes stop matching one to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LyricMismatch {
+    /// Start of the first note without a syllable, or, when syllables are left
+    /// over, of the bar (or last note) where they ran out.
+    pub at: ScoreTick,
+    /// A note was left without a syllable; otherwise a syllable has no note.
+    pub unsung_note: bool,
+    /// Whether the lyric has `|` barlines, so the counts are for that bar alone.
+    pub per_bar: bool,
+    /// Notes needing a syllable.
+    pub notes: usize,
+    /// Written syllables and `~` marks.
+    pub syllables: usize,
+}
+
 /// Aligns a `.mz` `lyrics "..."` string with melodic `ScoreEvent::Voicing` spans.
 ///
 /// - Each syllable token maps to the next voicing event.
@@ -346,6 +363,18 @@ pub fn align_lyrics_to_events(
     bar_ticks: ScoreTick,
     section_start: ScoreTick,
 ) -> Vec<SyllableSpan> {
+    align_lyrics(lyrics, events, bar_ticks, section_start).0
+}
+
+/// [`align_lyrics_to_events`], also reporting where the counts disagree. A tied
+/// or slurred note that is left without a syllable continues the previous one and
+/// is not a mismatch.
+pub fn align_lyrics(
+    lyrics: &str,
+    events: &[ScoreEvent],
+    bar_ticks: ScoreTick,
+    section_start: ScoreTick,
+) -> (Vec<SyllableSpan>, Option<LyricMismatch>) {
     let spans: Vec<TickSpan> = events
         .iter()
         .map(|ev| match ev {
@@ -355,11 +384,25 @@ pub fn align_lyrics_to_events(
             },
         })
         .collect();
+    let continues: Vec<bool> = events
+        .iter()
+        .map(|ev| match ev {
+            ScoreEvent::Voicing { tones, .. } => tones.iter().any(|t| t.tie_from.is_some()),
+        })
+        .collect();
 
     let mut out: Vec<SyllableSpan> = Vec::new();
     let mut ev_idx = 0usize;
     let mut bar_idx: i64 = 0;
     let has_barlines = lyrics.contains('|');
+    let mut tally = Tally {
+        counts: BTreeMap::new(),
+        first: None,
+        bar_ticks: bar_ticks.0.max(1),
+        section_start: section_start.0,
+        per_bar: has_barlines,
+        last_note: spans.last().map_or(section_start, |s| s.start),
+    };
     let phones = lyric_phones(lyrics);
     let mut written_idx = 0usize;
 
@@ -369,6 +412,9 @@ pub fn align_lyrics_to_events(
             bar_idx += 1;
             let next_bar_start = ScoreTick(section_start.0 + bar_idx * bar_ticks.0);
             while ev_idx < spans.len() && spans[ev_idx].start < next_bar_start {
+                if !continues[ev_idx] {
+                    tally.unsung(spans[ev_idx].start);
+                }
                 ev_idx += 1;
             }
             continue;
@@ -380,12 +426,12 @@ pub fn align_lyrics_to_events(
                 if let Some(last) = out.last_mut() {
                     last.span.end = spans[ev_idx].end;
                 }
+                tally.sung(spans[ev_idx].start);
                 ev_idx += 1;
+            } else {
+                tally.dropped(bar_idx);
             }
             continue;
-        }
-        if ev_idx >= spans.len() {
-            break;
         }
         // Support hyphen-separated multi-syllable words like `wa-ter` or trailing `be-`
         let trailing_hyphen = raw_tok.ends_with('-');
@@ -394,6 +440,9 @@ pub fn align_lyrics_to_events(
         for (si, syl_text) in sub_syllables.into_iter().enumerate() {
             let index = written_idx + si;
             if ev_idx >= spans.len() || (has_barlines && spans[ev_idx].start >= bar_end) {
+                for _ in si..sub_len {
+                    tally.dropped(bar_idx);
+                }
                 break;
             }
             let (onset, nucleus, coda) = phones[index].clone();
@@ -409,12 +458,76 @@ pub fn align_lyrics_to_events(
                 nucleus_vowel: nucleus,
                 coda_consonants: coda,
             });
+            tally.sung(spans[ev_idx].start);
             ev_idx += 1;
         }
         written_idx += sub_len;
     }
+    for (span, &continuation) in spans.iter().zip(&continues).skip(ev_idx) {
+        if !continuation {
+            tally.unsung(span.start);
+        }
+    }
 
-    out
+    (out, tally.mismatch())
+}
+
+/// Notes and syllables counted per bar while aligning.
+struct Tally {
+    /// Bar index to `(notes, syllables)`.
+    counts: BTreeMap<i64, (usize, usize)>,
+    /// First mismatch as `(bar index, tick, unsung note)`.
+    first: Option<(i64, ScoreTick, bool)>,
+    bar_ticks: i64,
+    section_start: i64,
+    per_bar: bool,
+    last_note: ScoreTick,
+}
+
+impl Tally {
+    fn bar(&self, tick: ScoreTick) -> i64 {
+        (tick.0 - self.section_start).div_euclid(self.bar_ticks)
+    }
+
+    fn sung(&mut self, tick: ScoreTick) {
+        let count = self.counts.entry(self.bar(tick)).or_default();
+        count.0 += 1;
+        count.1 += 1;
+    }
+
+    fn unsung(&mut self, tick: ScoreTick) {
+        let bar = self.bar(tick);
+        self.counts.entry(bar).or_default().0 += 1;
+        self.first.get_or_insert((bar, tick, true));
+    }
+
+    fn dropped(&mut self, lyric_bar: i64) {
+        // Without barlines the lyric does not say which bar it meant.
+        let (bar, tick) = if self.per_bar {
+            let start = self.section_start + lyric_bar * self.bar_ticks;
+            (lyric_bar, ScoreTick(start))
+        } else {
+            (self.bar(self.last_note), self.last_note)
+        };
+        self.counts.entry(bar).or_default().1 += 1;
+        self.first.get_or_insert((bar, tick, false));
+    }
+
+    fn mismatch(&self) -> Option<LyricMismatch> {
+        let (bar, at, unsung_note) = self.first?;
+        let (notes, syllables) = self
+            .counts
+            .iter()
+            .filter(|&(&b, _)| !self.per_bar || b == bar)
+            .fold((0, 0), |sum, (_, c)| (sum.0 + c.0, sum.1 + c.1));
+        Some(LyricMismatch {
+            at,
+            unsung_note,
+            per_bar: self.per_bar,
+            notes,
+            syllables,
+        })
+    }
 }
 
 #[cfg(test)]

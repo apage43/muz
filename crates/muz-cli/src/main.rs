@@ -484,6 +484,29 @@ fn format_static_check_warning(w: &GateMetric) -> String {
     }
 }
 
+/// Compile warnings as `--json` rows: gate `compile.<code>`, target
+/// `<file>:<line>`. They are not part of saved baselines.
+fn compile_warning_metrics(warnings: &[Diagnostic]) -> Vec<GateMetric> {
+    warnings
+        .iter()
+        .map(|d| {
+            let (line, _, _) = source_location(&d.file, d.span.start as usize);
+            let file = Path::new(&d.file)
+                .file_name()
+                .map_or_else(|| d.file.clone(), |n| n.to_string_lossy().into_owned());
+            GateMetric {
+                gate_id: format!("compile.{}", d.code),
+                target: format!("{file}:{line}"),
+                section: None,
+                value: 1.0,
+                baseline_delta: None,
+                threshold: Some(0.0),
+                severity: GateSeverity::Warn,
+            }
+        })
+        .collect()
+}
+
 pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
     let ws = compile_or_report(path)?;
     let topo = ensure_renderable_topology(&ws);
@@ -524,9 +547,14 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             .collect();
         let failed = !failures.is_empty();
         if opts.json {
+            metrics.extend(compile_warning_metrics(&ws.warnings));
             return Ok((serde_json::to_string_pretty(&metrics)?, failed));
         }
-        let mut warn_lines = Vec::with_capacity(warnings.len());
+        let mut warn_lines = Vec::with_capacity(warnings.len() + 1);
+        if !ws.warnings.is_empty() {
+            // Already on stderr from compilation; repeated here for the report.
+            warn_lines.push(render_diagnostics(&ws.warnings));
+        }
         for w in &warnings {
             let line = format_static_check_warning(w);
             eprintln!("{line}");
@@ -677,6 +705,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
 
     let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if opts.json {
+        metrics.extend(compile_warning_metrics(&ws.warnings));
         return Ok((serde_json::to_string_pretty(&metrics)?, failed));
     }
 
@@ -1772,6 +1801,9 @@ fn prepare_graph_with_schedule(
                 Ok(buf) => {
                     let mut vk = Box::new(VocalPlaybackKernel::new(dev.node_id, Arc::new(buf)));
                     vk.reset(sample_rate);
+                    // Plugin stems and checkpoints downstream must change with the audio.
+                    let source = source_digests.entry(dev.node_id).or_default();
+                    *source = combine_digest(*source, vk.content_id());
                     kernels.insert(dev.node_id, vk);
                     continue;
                 }
@@ -3054,7 +3086,12 @@ fn collect_mz_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 
 fn compile_or_report(path: &Path) -> Result<CompiledWorkspace> {
     match compile_target(path) {
-        Ok(ws) => Ok(ws),
+        Ok(ws) => {
+            if !ws.warnings.is_empty() {
+                eprintln!("{}", render_diagnostics(&ws.warnings));
+            }
+            Ok(ws)
+        }
         Err(diags) => {
             let rendered = render_diagnostics(&diags);
             eprintln!("{rendered}");
@@ -3360,6 +3397,114 @@ track lead = lead -> synth.studio(release = 1ms) -> master
         let prev = TEST_FORCE_BUILTIN_VOCAL.with(|c| c.replace(true));
         let _guard = Guard(prev);
         f()
+    }
+
+    const VOCAL_CHILD_DIR: &str = "MZ_TEST_FRESH_VOCALS_DIR";
+
+    /// Runs only inside the process spawned by the next test.
+    #[test]
+    fn fresh_vocals_child() {
+        let Some(dir) = std::env::var_os(VOCAL_CHILD_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let piece = dir.join("fresh_demo.mz");
+        std::fs::write(
+            &piece,
+            r#"piece fresh_demo
+meter 4/4
+tempo 120bpm
+form verse:1
+
+part vox in verse : Vocal(voice = "alto", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+}
+
+track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
+"#,
+        )
+        .unwrap();
+        let sing = |level: f32| {
+            let samples = vec![level; DEFAULT_SAMPLE_RATE as usize];
+            write_wav_stereo(&dir.join("voice.wav"), DEFAULT_SAMPLE_RATE, &samples, &samples)
+                .unwrap();
+        };
+        // The key under which stems of the whole mix would be cached.
+        let master_digest = || {
+            let ws = compile_or_report(&piece).unwrap();
+            let mut topo = ensure_renderable_topology(&ws);
+            let master = topo.buses.iter().find(|b| b.bus_id == "master").unwrap().node_id;
+            let (prepared, _) = prepare_graph_with_schedule(
+                &ws,
+                &mut topo,
+                DEFAULT_SAMPLE_RATE,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+            prepared.executor.graph().node_input_digest(master).unwrap()
+        };
+        sing(0.5);
+        let before = master_digest();
+        assert_eq!(master_digest(), before, "unchanged vocals must keep their stems");
+        sing(0.25);
+        run_vocals(&piece, None, true).unwrap();
+        assert_ne!(master_digest(), before, "stems of the old vocals would be replayed");
+    }
+
+    #[test]
+    fn check_json_lists_compile_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let piece = dir.path().join("short_bar.mz");
+        std::fs::write(
+            &piece,
+            "piece short_bar\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+             part p = score { | c4:h | }\ntrack t = p -> synth.studio() -> master\n",
+        )
+        .unwrap();
+        let (json, failed) = run_check_with_options(
+            &piece,
+            &CheckOptions {
+                audio: false,
+                section: None,
+                baseline: None,
+                save_baseline: None,
+                json: true,
+            },
+        )
+        .unwrap();
+        assert!(!failed);
+        let rows: Vec<GateMetric> = serde_json::from_str(&json).unwrap();
+        let row = rows.iter().find(|m| m.gate_id == "compile.W0301").unwrap();
+        assert_eq!(row.target, "short_bar.mz:5");
+        assert_eq!(row.severity, GateSeverity::Warn);
+    }
+
+    #[test]
+    fn fresh_vocals_replace_what_downstream_caches_were_fed() {
+        // A child process receives the variables, so this one is never mutated.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("backend.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "read -r line\nprintf '{{\"ok\":true,\"audio_path\":\"{}/voice.wav\"}}\\n'\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::fresh_vocals_child"])
+            .env(VOCAL_CHILD_DIR, dir.path())
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("MZ_VOCAL_BACKEND", format!("/bin/sh {}", script.display()))
+            .env_remove("MZ_VOCAL_CONFIG")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

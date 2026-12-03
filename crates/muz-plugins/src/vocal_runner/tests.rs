@@ -466,6 +466,68 @@ fn phrases_split_at_rests_but_not_inside_words_or_slurs() {
     );
 }
 
+#[test]
+fn a_fresh_synthesis_is_what_every_later_render_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), NATIVE);
+    let run = |request: &VocalSynthRequest, backend, fresh| {
+        synthesize_vocals_with(request, &cache, backend, fresh).unwrap()
+    };
+    // The same notes in a longer song, as with another export tail.
+    let mut longer = song();
+    longer.total_frames += u64::from(RATE);
+    assert_eq!(run(&song(), &backend, false).left[9_600], 0.5);
+
+    // The backend now sings differently, and only the longer song is redone.
+    let spec = hound::WavReader::open(dir.path().join("voice.wav"))
+        .unwrap()
+        .spec();
+    let mut writer = hound::WavWriter::create(dir.path().join("voice.wav"), spec).unwrap();
+    writer.write_sample(8192_i16).unwrap();
+    writer.finalize().unwrap();
+    assert_eq!(run(&longer, &backend, true).left[9_600], 0.25);
+
+    for backend in [&backend, &VocalBackend::Builtin] {
+        let output = run(&song(), backend, false);
+        assert_eq!(output.left[9_600], 0.25);
+        assert!(output.cache_hit);
+    }
+}
+
+#[test]
+fn long_phrases_are_divided_at_their_longest_rest() {
+    // Thirty one-second notes with no breath as long as the phrase gap.
+    let sung = |rests: &[(usize, f64)], tied: &[usize]| {
+        let mut notes = Vec::new();
+        let mut at = 0.0;
+        for i in 0..30 {
+            at += rests.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1);
+            let mut n = note(at, at + 0.9, 60.0, &["AA"]);
+            n.onset_s = at;
+            n.lyric = if tied.contains(&(i + 1)) { "to-" } else { "la" }.into();
+            notes.push(n);
+            at += 0.9;
+        }
+        let mut long = request("long", notes);
+        long.total_frames = u64::from(RATE) * 40;
+        plan_vocal_phrases(&long)
+            .unwrap()
+            .iter()
+            .map(|p| p.request.notes.len())
+            .collect::<Vec<_>>()
+    };
+    // The longest rest wins over later, shorter ones that would also fit.
+    assert_eq!(sung(&[(12, 0.4), (18, 0.2)], &[]), [12, 18]);
+    // Equal rests: the latest that fits.
+    assert_eq!(sung(&[(12, 0.4), (18, 0.4)], &[]), [18, 12]);
+    // A rest inside a hyphenated word is not a place to cut.
+    assert_eq!(sung(&[(12, 0.4), (18, 0.2)], &[12]), [18, 12]);
+    // A longer rest past the limit is out of reach of the first phrase, and
+    // the remainder fits without another cut.
+    assert_eq!(sung(&[(8, 0.2), (27, 0.45)], &[]), [8, 22]);
+}
+
 /// Saves each request and answers it with the shared voice file.
 const NATIVE: &str = r#"read -r line
 echo run >> calls

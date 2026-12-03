@@ -19,6 +19,9 @@ pub const WORKER_PROTOCOL_VERSION: u32 = 2;
 const WORKER_BACKEND: &str = "soulx";
 /// Absorbs floating-point error when comparing a rest against the gap.
 const GAP_TOLERANCE_S: f64 = 1e-9;
+/// Shorter silences between notes are articulation, not places to cut a long
+/// phrase.
+const MIN_CUT_REST_S: f64 = 0.05;
 
 /// One breath phrase of a vocal track.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,31 +73,77 @@ fn tidy(seconds: f64) -> f64 {
     (seconds * 1e4).round() / 1e4
 }
 
+/// Whether `next` belongs to the same syllable run as `previous`: a slur or the
+/// rest of a hyphenated word.
+fn tied(previous: &VocalNoteSegment, next: &VocalNoteSegment) -> bool {
+    next.slur || previous.lyric.ends_with('-')
+}
+
 /// Divides validated notes into phrases: a new one starts after a rest of at
-/// least `phrase_gap_s`, or when the phrase would exceed
-/// [`MAX_PHRASE_SECONDS`]. Slurs and the syllables of a hyphenated word are
+/// least `phrase_gap_s`, and a phrase longer than [`MAX_PHRASE_SECONDS`] is
+/// divided at its longest rest. Slurs and the syllables of a hyphenated word are
 /// never separated.
 fn group(notes: &[VocalNoteSegment], gap_s: f64) -> Vec<Vec<&VocalNoteSegment>> {
     let mut sorted: Vec<_> = notes.iter().collect();
     sorted.sort_by(|a, b| a.onset_s.total_cmp(&b.onset_s));
-    let mut groups: Vec<Vec<&VocalNoteSegment>> = Vec::new();
+    let mut breaths: Vec<Vec<&VocalNoteSegment>> = Vec::new();
     // Latest release in the current phrase; notes may overlap.
     let mut end = f64::NEG_INFINITY;
     for note in sorted {
-        let joins = groups.last().is_some_and(|phrase| {
-            let tied = note.slur || phrase.last().is_some_and(|p| p.lyric.ends_with('-'));
-            tied || (note.onset_s - end < gap_s - GAP_TOLERANCE_S
-                && note.release_s - phrase[0].onset_s <= MAX_PHRASE_SECONDS)
+        let joins = breaths.last().is_some_and(|phrase| {
+            phrase.last().is_some_and(|p| tied(p, note))
+                || note.onset_s - end < gap_s - GAP_TOLERANCE_S
         });
-        if joins && let Some(phrase) = groups.last_mut() {
+        if joins && let Some(phrase) = breaths.last_mut() {
             phrase.push(note);
             end = end.max(note.release_s);
         } else {
-            groups.push(vec![note]);
+            breaths.push(vec![note]);
             end = note.release_s;
         }
     }
+
+    let mut groups = Vec::new();
+    for breath in breaths {
+        let mut rest = breath.as_slice();
+        while let Some(cut) = cut_point(rest) {
+            let (head, tail) = rest.split_at(cut);
+            groups.push(head.to_vec());
+            rest = tail;
+        }
+        groups.push(rest.to_vec());
+    }
     groups
+}
+
+/// Where to divide a phrase that is too long: before the note following the
+/// longest rest that leaves the first part within [`MAX_PHRASE_SECONDS`], the
+/// latest such place when rests are equal. When none leaves it within the limit,
+/// the first place a cut is allowed. `None` when the phrase fits or cannot be
+/// divided.
+fn cut_point(phrase: &[&VocalNoteSegment]) -> Option<usize> {
+    let first = phrase.first()?.onset_s;
+    let fits = |release: f64| release - first <= MAX_PHRASE_SECONDS;
+    if phrase.iter().all(|n| fits(n.release_s)) {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    let mut end = phrase[0].release_s;
+    for i in 1..phrase.len() {
+        let note = phrase[i];
+        if !tied(phrase[i - 1], note) {
+            if !fits(end) {
+                return Some(best.map_or(i, |(at, _)| at));
+            }
+            let rest = note.onset_s - end;
+            let rest = if rest < MIN_CUT_REST_S { 0.0 } else { rest };
+            if best.is_none_or(|(_, longest)| rest >= longest - GAP_TOLERANCE_S) {
+                best = Some((i, rest));
+            }
+        }
+        end = end.max(note.release_s);
+    }
+    best.map(|(at, _)| at)
 }
 
 /// Plans the phrases of a validated request. Phrases starting at or after the

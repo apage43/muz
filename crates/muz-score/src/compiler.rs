@@ -3,9 +3,10 @@
 
 use crate::eval::{
     ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, default_drum_midi, record_to_sample_zone, resolve_param_idx,
+    PatternNote, PatternVal, Value, default_drum_midi, literal_bar_ticks, record_to_sample_zone,
+    resolve_param_idx,
 };
-use crate::lyrics::align_lyrics_to_events;
+use crate::lyrics::{LyricMismatch, align_lyrics};
 use crate::perf_meta::{
     CheckAssertionResult, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
     articulation_effect,
@@ -133,6 +134,8 @@ pub struct CompiledWorkspace {
     pub device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions>,
     pub part_performance: BTreeMap<String, PartPerformanceData>,
     pub check_assertions: Vec<CheckAssertionResult>,
+    /// Non-fatal diagnostics; the workspace is still renderable.
+    pub warnings: Vec<Diagnostic>,
     pub patches: BTreeMap<String, CompiledPatch>,
     pub assets: BTreeMap<String, String>,
     pub sources: BTreeMap<PathBuf, String>,
@@ -579,6 +582,14 @@ fn compile_loaded_sources_with_imports(
         &part_decls,
         &mut eval,
     ));
+    let declared_meters = eval
+        .spine
+        .iter()
+        .flat_map(|spine| &spine.sections)
+        .flat_map(|s| std::iter::once(s.meter).chain(s.meter_changes.iter().map(|&(_, m)| m)))
+        .chain(part_decls.iter().filter_map(|(_, p)| p.body.local_meter))
+        .chain([eval.default_meter]);
+    eval.declared_bar_ticks = declared_meters.map(|m| m.bar_ticks().0).collect();
     let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut deferred_lets: Vec<(String, LetDecl)> = Vec::new();
 
@@ -1210,6 +1221,7 @@ fn compile_loaded_sources_with_imports(
         device_vocal_opts,
         part_performance,
         check_assertions,
+        warnings: std::mem::take(&mut eval.warnings),
         patches,
         assets,
         sources,
@@ -1762,6 +1774,69 @@ fn lower_pattern_to_events(
     (events, metas, gestures)
 }
 
+/// Reports a `lyrics` string whose syllables do not match the part's notes.
+/// `lowered` is the span the part was lowered into: a section, or an override's
+/// window within one.
+#[allow(clippy::too_many_arguments)]
+fn warn_lyric_mismatch(
+    part_id: &str,
+    mismatch: LyricMismatch,
+    span: ByteSpan,
+    bar_ticks: ScoreTick,
+    lowered: TickSpan,
+    spine: &FormSpine,
+    mod_key: &str,
+    eval: &mut Evaluator,
+) {
+    let Some(section) = spine
+        .sections
+        .iter()
+        .find(|s| s.span.start <= lowered.start && lowered.start < s.span.end)
+    else {
+        return;
+    };
+    let bar = (mismatch.at.0 - section.span.start.0).div_euclid(bar_ticks.0.max(1)) + 1;
+    let id = &section.id;
+    // Barlines in the lyric can count past the bars the part has.
+    let place_in_form = if mismatch.at >= lowered.end {
+        format!("past the end of the part in section `{id}` (bar {bar})")
+    } else {
+        format!("bar {bar} of section `{id}`")
+    };
+    let LyricMismatch {
+        notes, syllables, ..
+    } = mismatch;
+    let message = if mismatch.per_bar {
+        let effect = if mismatch.unsung_note {
+            "a note gets no word"
+        } else {
+            "a syllable is dropped"
+        };
+        format!(
+            "part `{part_id}`: {place_in_form} has {notes} notes for {syllables} lyric syllables (`~` counts as one), so {effect}"
+        )
+    } else {
+        let place = if mismatch.unsung_note {
+            "the first note left without one is"
+        } else {
+            "the syllables run out of notes"
+        };
+        format!(
+            "part `{part_id}`: {notes} notes but {syllables} lyric syllables (`~` counts as one) in section `{id}`; {place} in bar {bar}. Words are handed out in order, so the slip may be earlier: add `|` barlines to the lyrics to find its bar"
+        )
+    };
+    let warning = Diagnostic {
+        code: "W0302".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        file: mod_key.to_owned(),
+        span,
+        message,
+    };
+    if !eval.warnings.contains(&warning) {
+        eval.warnings.push(warning);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_part_body(
     part_id: &str,
@@ -1809,6 +1884,7 @@ fn lower_part_body(
         let mut in_slur = false;
         let mut prev_tone_ids: Vec<DefId> = Vec::new();
         let mut pending_tie = false;
+        let mut bar_number = 0usize;
 
         for seg in &score.segments {
             for _ in 0..seg.repeat.max(1) {
@@ -1816,7 +1892,9 @@ fn lower_part_body(
                     if cursor >= section_end {
                         break;
                     }
+                    bar_number += 1;
                     let bar_start = cursor;
+                    let literal = literal_bar_ticks(bar, current_dur.0);
                     for item in &bar.items {
                         if cursor >= section_end {
                             break;
@@ -2002,7 +2080,17 @@ fn lower_part_body(
                             }
                         }
                     }
-                    let expected_bar_end = ScoreTick(bar_start.0 + bar_ticks.0);
+                    // The meter can change inside a section.
+                    let bar_meter = spine.meter_at(part_id, bar_start).unwrap_or(meter);
+                    eval.check_score_bar(
+                        mod_key,
+                        bar,
+                        bar_number,
+                        bar_meter,
+                        literal,
+                        cursor.0 - bar_start.0,
+                    );
+                    let expected_bar_end = ScoreTick(bar_start.0 + bar_meter.bar_ticks().0);
                     if cursor < expected_bar_end {
                         cursor = expected_bar_end;
                     }
@@ -2099,8 +2187,18 @@ fn lower_part_body(
         }
     }
 
-    let syllables = if let Some((lyr, _)) = &body.lyrics {
-        align_lyrics_to_events(lyr, &events, bar_ticks, section_start)
+    let syllables = if let Some((lyr, span)) = &body.lyrics {
+        let (syllables, mismatch) = align_lyrics(lyr, &events, bar_ticks, section_start);
+        if let Some(mismatch) = mismatch {
+            let lowered = TickSpan {
+                start: section_start,
+                end: section_end,
+            };
+            warn_lyric_mismatch(
+                part_id, mismatch, *span, bar_ticks, lowered, spine, mod_key, eval,
+            );
+        }
+        syllables
     } else {
         Vec::new()
     };

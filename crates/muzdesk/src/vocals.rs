@@ -310,7 +310,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 .any(|m| !m.express.is_empty() || m.bend_semitones.is_some())
         });
 
-        // 3. Build breath-delimited phrases (matching vocal_runner's 0.5s gap & 22s cap)
+        // 3. Build breath-delimited phrases (external backends use vocal_runner's plan)
         let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
         if is_vocal_device && has_external_backend {
             if let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
@@ -325,9 +325,6 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
             {
                 for req in &reqs {
                     if let Ok(planned) = plan_vocal_phrases(req) {
-                        let whole_cached = cache
-                            .as_ref()
-                            .is_some_and(|c| c.has_external_hit(req));
                         for ph in planned {
                             let sr = ph.request.sample_rate.max(1) as f64;
                             let start_s = ph.start_frame as f64 / sr;
@@ -344,10 +341,9 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             let sung_text = sung(&raw_text);
-                            let cached = whole_cached
-                                || cache
-                                    .as_ref()
-                                    .is_some_and(|c| c.has_phrase_hit(&ph.request));
+                            let cached = cache
+                                .as_ref()
+                                .is_some_and(|c| c.has_phrase_hit(&ph.request));
                             phrases.push(DeskVocalPhrase {
                                 start_tick,
                                 end_tick,

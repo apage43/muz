@@ -136,6 +136,11 @@ impl VocalPlaybackKernel {
         &self.audio
     }
 
+    /// Digest of the samples played, for keys of caches fed by this kernel.
+    pub fn content_id(&self) -> u64 {
+        self.content_id
+    }
+
     /// False after a `reset` to another rate; the kernel then renders silence.
     pub fn sample_rate_matches(&self) -> bool {
         self.rate_matches

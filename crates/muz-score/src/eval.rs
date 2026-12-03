@@ -11,12 +11,13 @@ use muz_sema::{
 };
 use muz_syntax::*;
 use muz_types::{
-    CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, FormSpine,
+    CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, Diagnostic,
+    DiagnosticSeverity, FormSpine,
     KitSpec, KitVoiceSource, KitVoiceSpec, Meter, NodeId, ParamIdx, ProceduralIrSpec,
     RackBranchSpec, RackModSource, RackModSpec, RackModTarget, RackSpec, SampleZoneSpec,
     ScoreTick, Seconds, SendRoute, SfzProgramOptions, StrumDirection, VoiceMode, WarpMode,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -692,6 +693,10 @@ pub struct Evaluator {
     pub current_module: String,
     pub spine: Option<FormSpine>,
     pub default_meter: Meter,
+    /// Bar lengths of every meter the piece declares anywhere, in ticks.
+    pub declared_bar_ticks: BTreeSet<i64>,
+    /// Non-fatal diagnostics collected while evaluating and lowering.
+    pub warnings: Vec<Diagnostic>,
     pub next_group_id: u64,
     part_patterns_by_name: BTreeMap<String, Rc<PatternVal>>,
     depth: usize,
@@ -710,10 +715,71 @@ impl Evaluator {
             current_module: String::new(),
             spine: None,
             default_meter: Meter { beats: 4, unit: 4 },
+            declared_bar_ticks: BTreeSet::new(),
+            warnings: Vec::new(),
             next_group_id: 1,
             part_patterns_by_name: BTreeMap::new(),
             depth: 0,
         }
+    }
+
+    /// Warns when a `score` bar does not fill exactly one bar of `meter`, which
+    /// pads it with silence or pushes everything after it late. `literal` is the
+    /// written length of a bar without `#{...}` splices. A spliced bar, or a
+    /// single event held across barlines, may last any whole number of bars.
+    /// Reported once per source bar.
+    pub(crate) fn check_score_bar(
+        &mut self,
+        file: &str,
+        bar: &ScoreBar,
+        number: usize,
+        meter: Meter,
+        literal: Option<i64>,
+        measured: i64,
+    ) {
+        // Rounding of uneven tuplets is not a wrong bar.
+        const TOLERANCE: i64 = 64;
+        let expected = meter.bar_ticks().0.max(1);
+        let length = literal.unwrap_or(measured);
+        let rest = length % expected;
+        let whole_bars =
+            length >= expected - TOLERANCE && rest.min(expected - rest) <= TOLERANCE;
+        let fits = if literal.is_some() {
+            (length - expected).abs() <= TOLERANCE || (bar.items.len() == 1 && whole_bars)
+        } else {
+            // A splice may span bars of other meters, which cannot be counted here.
+            length == 0 || whole_bars || self.declared_bar_ticks.iter().any(|&t| t != expected)
+        };
+        if fits
+            || self
+                .warnings
+                .iter()
+                .any(|d| d.code == "W0301" && d.file == file && d.span == bar.span)
+        {
+            return;
+        }
+        let beats = |ticks: i64| {
+            let text = format!("{:.3}", ticks as f64 / CANONICAL_PPQ as f64);
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        let effect = if length > expected {
+            "everything after it in this block starts late"
+        } else {
+            "the missing time is padded with silence"
+        };
+        self.warnings.push(Diagnostic {
+            code: "W0301".to_owned(),
+            severity: DiagnosticSeverity::Warning,
+            file: file.to_owned(),
+            span: bar.span,
+            message: format!(
+                "`score` bar {number} lasts {} quarter-note beats but a {}/{} bar holds {}; {effect}",
+                beats(length),
+                meter.beats,
+                meter.unit,
+                beats(expected),
+            ),
+        });
     }
 
     pub fn register_part_pattern(&mut self, name: &str, pat: &Rc<PatternVal>) {
@@ -4448,10 +4514,13 @@ impl Evaluator {
         let mut gestures: Vec<ScoreGesture> = Vec::new();
         let mut in_slur = false;
 
+        let mut bar_number = 0usize;
         for seg in &score.segments {
             for _ in 0..seg.repeat.max(1) {
                 for bar in &seg.bars {
+                    bar_number += 1;
                     let bar_start = cursor;
+                    let literal = literal_bar_ticks(bar, current_dur);
                     for item in &bar.items {
                         match item {
                             ScoreItem::Rest { duration, .. } => {
@@ -4593,6 +4662,19 @@ impl Evaluator {
                                 }
                             }
                         }
+                    }
+                    // A longer bar may be meant for a section in another meter.
+                    let length = literal.unwrap_or(cursor - bar_start);
+                    if !(length > bar_ticks && self.declared_bar_ticks.contains(&length)) {
+                        let file = self.current_module.clone();
+                        self.check_score_bar(
+                            &file,
+                            bar,
+                            bar_number,
+                            self.default_meter,
+                            literal,
+                            cursor - bar_start,
+                        );
                     }
                     let expected_end = bar_start + bar_ticks;
                     if cursor < expected_end {
@@ -4834,6 +4916,26 @@ struct EvalNoteAnn {
     cc: Vec<(u8, f32)>,
     bend: Option<f32>,
     ks: Option<u8>,
+}
+
+/// Written length of a bar in ticks, given the duration carried into it; `None`
+/// when a `#{...}` splice makes it depend on evaluation.
+pub(crate) fn literal_bar_ticks(bar: &ScoreBar, mut current: i64) -> Option<i64> {
+    let mut total = 0;
+    for item in &bar.items {
+        match item {
+            ScoreItem::Rest { duration, .. }
+            | ScoreItem::Note { duration, .. }
+            | ScoreItem::Chord { duration, .. } => {
+                if let Some(d) = duration {
+                    current = duration_spec_to_ticks(*d);
+                }
+                total += current;
+            }
+            ScoreItem::Interpolation { .. } => return None,
+        }
+    }
+    Some(total)
 }
 
 fn duration_spec_to_ticks(d: DurationSpec) -> i64 {

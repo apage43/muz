@@ -11,8 +11,10 @@
 //! * `{"ok": true, "rendered": [id, ...]}`, having written each listed phrase
 //!   to its `output_path`.
 //!
-//! Phrases and whole tracks are memoized in a bounded LRU keyed by every request
-//! field.
+//! External renders are memoized per phrase, built-in renders per whole track, in
+//! a bounded LRU keyed by every request field. An external track is assembled
+//! from its phrase entries on every call, so re-synthesizing a phrase is heard by
+//! every later render that sings it.
 
 mod phrases;
 
@@ -128,11 +130,11 @@ pub struct VocalRenderOutput {
     pub right: Vec<f32>,
     pub source: VocalSource,
     pub cache_hit: bool,
-    /// The cached WAV, absent when it could not be stored. It remains subject to
-    /// later eviction.
+    /// The cached WAV of a built-in render, absent when it could not be stored
+    /// and for external renders, which are only cached per phrase. It remains
+    /// subject to later eviction.
     pub audio_path: Option<PathBuf>,
-    /// How each phrase was obtained. Empty for built-in renders and whole-track
-    /// cache hits.
+    /// How each phrase was obtained. Empty for built-in renders.
     pub phrases: Vec<VocalPhraseRender>,
 }
 
@@ -649,23 +651,14 @@ impl VocalCache {
         content_digest("mz-vocal-2", request)
     }
 
-    /// A usable cached render of the whole track. External renders satisfy any
-    /// backend; built-in renders only satisfy the same built-in voice.
-    fn lookup(
-        &self,
-        request: &VocalSynthRequest,
-        backend: &VocalBackend,
-    ) -> Option<VocalRenderOutput> {
+    /// A cached built-in render of the whole track by the current voice.
+    fn lookup_builtin(&self, request: &VocalSynthRequest) -> Option<VocalRenderOutput> {
         let key = Self::key(request);
         // An unreadable entry is only a miss.
         let entry = self.lru.get(&key).ok()??;
-        let source = match entry.tag.as_str() {
-            EXTERNAL_TAG => VocalSource::ExternalBackend,
-            vocal_formant::VERSION if *backend == VocalBackend::Builtin => {
-                VocalSource::BuiltinFormant
-            }
-            _ => return None,
-        };
+        if entry.tag != vocal_formant::VERSION {
+            return None;
+        }
         let frames = request.total_frames as usize;
         match decode_wav(Cursor::new(entry.data), request.sample_rate, frames) {
             Ok((mut left, mut right)) => {
@@ -675,7 +668,7 @@ impl VocalCache {
                     sample_rate: request.sample_rate,
                     left,
                     right,
-                    source,
+                    source: VocalSource::BuiltinFormant,
                     cache_hit: true,
                     audio_path: Some(entry.path),
                     phrases: Vec::new(),
@@ -701,16 +694,6 @@ impl VocalCache {
                 let _ = self.lru.remove(key);
             })
             .ok()
-    }
-
-    /// Fast non-decoding check whether an external-backend full-track render is cached.
-    pub fn has_external_hit(&self, request: &VocalSynthRequest) -> bool {
-        let key = Self::key(request);
-        self.lru
-            .get(&key)
-            .ok()
-            .flatten()
-            .is_some_and(|e| e.tag == EXTERNAL_TAG)
     }
 
     /// Fast non-decoding check whether an external-backend render for one phrase is cached.
@@ -1134,9 +1117,6 @@ pub fn synthesize_vocals_with(
     fresh: bool,
 ) -> Result<VocalRenderOutput, VocalError> {
     validate(request)?;
-    if !fresh && let Some(hit) = cache.lookup(request, backend) {
-        return Ok(hit);
-    }
     let frames = request.total_frames as usize;
     let phrases = phrases::plan(request);
     let mut audio = BTreeMap::new();
@@ -1189,42 +1169,37 @@ pub fn synthesize_vocals_with(
         VocalBackend::Builtin => !renders.is_empty() && all_cached,
     };
 
-    let (left, right, source, tag, phrases, cache_hit) = if external {
+    if external {
+        // Never store the assembled track: it would shadow later phrase renders.
         let (left, right) = assemble(frames, &phrases, &audio);
-        let cache_hit = !renders.is_empty() && all_cached;
-        (
+        return Ok(VocalRenderOutput {
+            sample_rate: request.sample_rate,
             left,
             right,
-            VocalSource::ExternalBackend,
-            EXTERNAL_TAG,
-            renders,
-            cache_hit,
-        )
-    } else {
-        let mono = vocal_formant::render(request);
-        (
-            mono.clone(),
-            mono,
-            VocalSource::BuiltinFormant,
-            vocal_formant::VERSION,
-            Vec::new(),
-            false,
-        )
-    };
+            source: VocalSource::ExternalBackend,
+            cache_hit: !renders.is_empty() && all_cached,
+            audio_path: None,
+            phrases: renders,
+        });
+    }
+    if !fresh && let Some(hit) = cache.lookup_builtin(request) {
+        return Ok(hit);
+    }
+    let mono = vocal_formant::render(request);
     let audio_path = cache.store(
         &VocalCache::key(request),
         request.sample_rate,
-        (&left, &right),
-        tag,
+        (&mono, &mono),
+        vocal_formant::VERSION,
     )?;
     Ok(VocalRenderOutput {
         sample_rate: request.sample_rate,
-        left,
-        right,
-        source,
-        cache_hit,
+        left: mono.clone(),
+        right: mono,
+        source: VocalSource::BuiltinFormant,
+        cache_hit: false,
         audio_path,
-        phrases,
+        phrases: Vec::new(),
     })
 }
 

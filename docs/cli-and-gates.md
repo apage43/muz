@@ -14,7 +14,7 @@ The single `mz` binary drives static and acoustic verification (`mz check`), for
 | `mz render <path>` | Offline audio render using `RenderHorizon` planning. | `-o/--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` |
 | `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus output stems) and warm bounded WavPack stem caches. | `-o/--out-dir <dir>`, `--buses` |
 | `mz dawproject <path> -o <file>` | Export a single-source `DAWProject` session bundle. | `--strict` fails on any `Approximated` or `Dropped` fidelity issue. |
-| `mz vocals <path>` | Synthesize or warm cached vocal parts via configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | — |
+| `mz vocals <path>` | Synthesize or warm cached vocal parts via configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `-o/--out-dir <dir>`, `--fresh` re-synthesizes cached phrases |
 | `mz desk [path]` | Launch the `mz desk` GPU companion UI. | `--silent`, `--scene <name>`, `--check-render <out.png>`, `--check-engine` |
 | `mz note [path]` | List, inspect, or append `.muzdesk/notes/<ulid>.toml` entries. | — |
 | `mz request [path]` | Create or inspect `.muzdesk/requests/<ulid>.toml` A/B checkpoints. | — |
@@ -31,8 +31,16 @@ Section renders (`mz render --section chorus#2`) avoid re-rendering from bar 1 w
 | --- | --- | --- |
 | `ExactFiniteHistory { frames }` | Replays exact window from `max(0, start - frames)` | FIR convolution (`plate_body_ir`, `modal_ir`, `minphase_ir`), pure delays, unlooped samples |
 | `ExactCheckpoint { prefix_digest, max_interval_frames }` | Restores flat `SnapshotBlob` arena state bit-accurately | Native synths, `patch` / `patch_jit`, all 40 native FX/racks/kits, native SFZ & `sampler.zones` |
-| `OpaqueCachedStem { input_digest }` | Reuses bounded LRU stems in `$XDG_CACHE_HOME/mz/stems/` (hashing scheduled gestures, `.state` / `state_nih_json` bytes, and resolved plugin metadata/params). On cold `--section` renders, pre-rolls from frame 0 to preserve stateful/sequential-syllable alignment and warms the cache. | External CLAP/VST3 plugins (`--fresh` bypasses cache; offline mode sets `CLAP_RENDER_OFFLINE`) |
+| `OpaqueCachedStem { input_digest }` | Reuses bounded LRU stems in `$XDG_CACHE_HOME/mz/stems/` (hashing scheduled gestures, synthesized vocal audio, `.state` / `state_nih_json` bytes, and resolved plugin metadata/params). On cold `--section` renders, pre-rolls from frame 0 to preserve stateful/sequential-syllable alignment and warms the cache. | External CLAP/VST3 plugins (`--fresh` bypasses cache; offline mode sets `CLAP_RENDER_OFFLINE`) |
 | `ApproximateAudition { pre_roll_frames, noise_floor_db }` | Fast pre-roll approximation | Explicit `--preview` only — **forbidden** for final masters and `mz check --audio` |
+
+---
+
+### Vocal Synthesis Phrases & Cache
+
+An external vocal backend renders a track one phrase at a time. A phrase ends at a rest of at least `phrase_gap_s` (default 0.5 s). A phrase that would sing for more than 22 s is divided at its longest rest (of 50 ms or more) among those leaving the first part within the limit; equal rests resolve to the latest, and with no such rest the cut falls at the latest note that fits. Slurs and hyphenated words are never divided.
+
+External audio is cached per phrase only, and every command assembles tracks from those entries, so what `mz vocals --fresh` synthesizes with an external backend is what the next `mz render` plays. Built-in formant renders are cached per track. Without a backend, external phrases that cover a whole track are preferred over the formant voice, also after `mz vocals --fresh` has written a formant WAV.
 
 ---
 
@@ -41,6 +49,7 @@ Section renders (`mz render --section chorus#2`) avoid re-rendering from bar 1 w
 `muz-gates` evaluates declared `check <target>:` blocks and programmatic `check <bool_expr>` assertions, returning typed `CheckMetric` (`GateMetric`) records (`Pass`, `Info`, `Warn`, `Fail`).
 
 - **`mz check <path>`** runs fast static checks (`< 10 ms`) without rendering audio.
+- **Compile warnings** do not fail any command. `mz` commands that compile a target print them (`mz desk` does not): `W0301` (a `score` bar that does not match the meter) and `W0302` (`lyrics` syllables that do not match the notes). `mz check --json` also lists them as `compile.<code>` rows targeting `<file>:<line>`.
 - **`mz check --audio <path> [--section <sec#k>]`** renders the target (or section) through the exact `RenderHorizon` graph and evaluates both static and acoustic checks.
 
 | Rule | Phase | Description |
