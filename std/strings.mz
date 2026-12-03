@@ -1,4 +1,8 @@
 // Standard Library: Bowed & Plucked Strings + Wooden Plate Body IRs (`std/strings.mz`)
+// EXPERIMENTAL: the physically modeled string instruments here (bowed and plucked)
+// do not yet sound convincing. Do not use them in compositions; use sampled orchestral
+// instruments instead (`packs/sonatina.mz`, `packs/vsco2.mz`).
+// The body and sympathy IR effects are not covered by this warning.
 // Calibrated wooden soundboard IRs (`plate_body_ir`), sympathetic open-string halos
 // (`modal_ir`), hysteretic Friedlander stick-slip bowed string patches (`bow_junction`),
 // plucked acoustic guitars & harp, and string articulation helpers.

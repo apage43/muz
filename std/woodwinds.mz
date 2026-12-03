@@ -1,4 +1,7 @@
 // Standard Library: Calibrated Physical-Modeling Woodwinds (`std/woodwinds.mz`)
+// EXPERIMENTAL: the physically modeled woodwind instruments here
+// do not yet sound convincing. Do not use them in compositions; use sampled orchestral
+// instruments instead (`packs/sonatina.mz`, `packs/vsco2.mz`).
 // Flute, oboe, clarinet, bass clarinet, and bassoon waveguide instruments calibrated
 // against `std/woodwind_calibration.mz`, plus breath/slur/niente player helpers.
 

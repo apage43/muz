@@ -1,4 +1,7 @@
 // Standard Library: Physical-Modeling Primitives & Instruments (`std/physical.mz`)
+// EXPERIMENTAL (orchestral voices only): the bowed-string, reed, flute and brass bore models
+// do not yet sound convincing. Do not use them in compositions; use sampled orchestral
+// instruments instead (`packs/sonatina.mz`, `packs/vsco2.mz`).
 // Calibrated waveguide strings, cylindrical & conical bores, flue pipes, brass
 // lip bores, modal bars & bells, ADAA nonlinearities (Bernoulli reed, jet edge,
 // lip valve, Friedlander bow), and radiation filters.

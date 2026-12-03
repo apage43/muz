@@ -158,6 +158,8 @@ check disjoint(verse_lead, chorus_lead)
 
 ### Canonical 40 Built-In Devices
 
+> **Experimental:** the physically modeled orchestral instruments (`synth.bowed_string`, orchestral `synth.waveguide` voices, `std/strings.mz`, `std/woodwinds.mz`) do not yet sound convincing. Do not use them in compositions; use sampled orchestral instruments (`packs/sonatina.mz`, `packs/vsco2.mz`).
+
 - **Instruments & Samplers (8):** `synth.studio`, `synth.drums`, `synth.waveguide`, `synth.kit` (`kit(...)`), `sampler.clean_strat`, `sampler.sfz` (`sampler.sfz(...)`), `sampler.dir`, `sampler.zones` (`sampler.zones(...)`), plus `vocal.synth` and hosted `plugin(...)`.
 - **Mix, Dynamics, & Routing (12):** `bus.stereo`, `fx.gain` (`gain_db`, `invert`), `fx.hp`, `fx.lp`, `fx.bp`, `fx.eq` (`bell`/`low_shelf`/`high_shelf`/`notch`), `fx.dynamic_eq`, `fx.comp` (downward + upward compression, `knee_db`, `mix`), `fx.limiter` (lookahead true-peak), `fx.gate`, `fx.transient`, `fx.rack` (`rack(branches, mods = [...])`).
 - **Time, Space, Modulation, & Color (19):** `fx.delay`, `fx.reverb`, `fx.convolution` (file or `plate_body_ir`/`modal_ir`/`minphase_ir`), `fx.spring`, `fx.chorus`, `fx.allpass`, `fx.pitch_shift`, `fx.freq_shift`, `fx.sympathetic`, `fx.granular`, `fx.stereo`, `fx.rotary`, `fx.amp_crunch`, `fx.drive`, `fx.tape`, `fx.bitcrusher`, `fx.envelope_filter`, `fx.morph_filter`, `fx.stutter`.
