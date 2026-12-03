@@ -43,7 +43,22 @@ pub fn put_param_iso(
         .ok_or_else(|| LensError::AmbiguousOccurrence(OccurrencePath(vec![op.node_path.clone(), op.param_id.clone()])))?;
 
     let existing = &src[target_span.start as usize..target_span.end as usize];
-    let replacement = format_matching_unit(existing, op.to_value);
+    // A fader written as an expression has no literal unit to match; faders are dB.
+    let computed_fader = parsed.file.items.iter().any(|item| {
+        let fader = match item {
+            Item::Track(tr) => tr.gain_db.as_ref(),
+            Item::Bus(bus) => bus.gain_db.as_ref(),
+            _ => None,
+        };
+        fader.is_some_and(|g| {
+            g.span == target_span && !matches!(g.kind, ExprKind::Number { .. } | ExprKind::Unary { .. })
+        })
+    });
+    let replacement = if computed_fader {
+        format!("{}dB", trim_float(op.to_value))
+    } else {
+        format_matching_unit(existing, op.to_value)
+    };
     let updated_source = splice_token_span(src, target_span, &replacement)
         .map_err(|_| LensError::OpaqueTargetRequiresScopedOverride)?;
 
@@ -241,8 +256,8 @@ fn find_param_literal_span(
         match item {
             Item::Track(tr) if tr.name.name == root_name => {
                 if param_id == "gain" && sub_device.is_none() {
-                    if let Some((_, sp)) = tr.gain_db {
-                        return Some(sp);
+                    if let Some(g) = &tr.gain_db {
+                        return Some(g.span);
                     }
                 }
                 if let Some(sp) = find_named_arg_span(&tr.device, sub_device, param_id) {
@@ -256,8 +271,8 @@ fn find_param_literal_span(
             }
             Item::Bus(bus) if bus.name.name == root_name => {
                 if param_id == "gain" && sub_device.is_none() {
-                    if let Some((_, sp)) = bus.gain_db {
-                        return Some(sp);
+                    if let Some(g) = &bus.gain_db {
+                        return Some(g.span);
                     }
                 }
                 for ins in &bus.inserts {

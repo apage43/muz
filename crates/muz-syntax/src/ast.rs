@@ -319,7 +319,8 @@ pub struct TrackDecl {
     pub device: Expr,
     pub inserts: Vec<Expr>,
     pub output_bus: Ident,
-    pub gain_db: Option<(f32, ByteSpan)>,
+    /// Output fader expression following `@`, in dB.
+    pub gain_db: Option<Expr>,
     pub pan: Option<Expr>,
     pub sends: Option<Expr>,
     pub span: ByteSpan,
@@ -331,7 +332,8 @@ pub struct BusDecl {
     pub name: Ident,
     pub inserts: Vec<Expr>,
     pub output_bus: Option<Ident>,
-    pub gain_db: Option<(f32, ByteSpan)>,
+    /// Output fader expression following `@`, in dB.
+    pub gain_db: Option<Expr>,
     pub pan: Option<Expr>,
     pub sends: Option<Expr>,
     pub span: ByteSpan,

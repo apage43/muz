@@ -349,6 +349,9 @@ fn evaluate_item(
                 let (_, ei) = ctx.check_expr(ins);
                 effects = effects.union(ei);
             }
+            if let Some(g) = &tr.gain_db {
+                effects = effects.union(ctx.check_expr(g).1);
+            }
             if let Some(p) = &tr.pan {
                 effects = effects.union(ctx.check_expr(p).1);
             }
@@ -360,6 +363,9 @@ fn evaluate_item(
             for ins in &b.inserts {
                 let (_, ei) = ctx.check_expr(ins);
                 effects = effects.union(ei);
+            }
+            if let Some(g) = &b.gain_db {
+                effects = effects.union(ctx.check_expr(g).1);
             }
             if let Some(p) = &b.pan {
                 effects = effects.union(ctx.check_expr(p).1);

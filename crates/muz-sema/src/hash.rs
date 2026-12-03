@@ -315,9 +315,9 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
                 hash_expr(ins, h);
             }
             h.str(&d.output_bus.name);
-            if let Some((db, _)) = d.gain_db {
+            if let Some(g) = &d.gain_db {
                 h.u8(1);
-                h.f64(db as f64);
+                hash_expr(g, h);
             } else {
                 h.u8(0);
             }
@@ -348,9 +348,9 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             } else {
                 h.u8(0);
             }
-            if let Some((db, _)) = d.gain_db {
+            if let Some(g) = &d.gain_db {
                 h.u8(1);
-                h.f64(db as f64);
+                hash_expr(g, h);
             } else {
                 h.u8(0);
             }

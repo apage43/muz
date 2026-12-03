@@ -2292,13 +2292,9 @@ impl<'a> Parser<'a> {
     // Track, Bus, Automate, Gate
     // ========================================================================
 
-    fn parse_optional_gain_at(&mut self) -> Option<(f32, ByteSpan)> {
-        if self.eat_normal(SyntaxKind::At).is_none() {
-            return None;
-        }
-        let expr = self.parse_unary_expr()?;
-        let val = eval_db_expr(&expr).unwrap_or(0.0);
-        Some((val as f32, expr.span))
+    fn parse_optional_gain_at(&mut self) -> Option<Expr> {
+        self.eat_normal(SyntaxKind::At)?;
+        self.parse_additive_expr()
     }
 
     fn parse_optional_track_bus_props(&mut self) -> (Option<Expr>, Option<Expr>) {
@@ -3731,20 +3727,5 @@ fn unwrap_fx_list(expr: Expr) -> Vec<Expr> {
     match expr.kind {
         ExprKind::List(items) => items,
         _ => vec![expr],
-    }
-}
-
-fn eval_db_expr(expr: &Expr) -> Option<f64> {
-    match &expr.kind {
-        ExprKind::Number { value, .. } => Some(*value),
-        ExprKind::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => eval_db_expr(expr).map(|v| -v),
-        ExprKind::Unary {
-            op: UnaryOp::Pos,
-            expr,
-        } => eval_db_expr(expr),
-        _ => None,
     }
 }

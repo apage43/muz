@@ -3276,7 +3276,7 @@ fn build_session_topology(
             prev_node = fx_id;
         }
 
-        let send_gain_db = tr.gain_db.map_or(0.0, |(db, _)| db);
+        let send_gain_db = eval_fader_db(mk, tr.gain_db.as_ref(), eval, diagnostics);
         let pan = tr
             .pan
             .as_ref()
@@ -3388,7 +3388,7 @@ fn build_session_topology(
         explicit_buses.insert(b.name.name.clone());
         let bus_in_nid = bus_nodes[&b.name.name];
 
-        let gain_db = b.gain_db.map_or(0.0, |(db, _)| db);
+        let gain_db = eval_fader_db(mk, b.gain_db.as_ref(), eval, diagnostics);
         let pan = b
             .pan
             .as_ref()
@@ -4289,6 +4289,37 @@ fn eval_device_value(
             }
         }
     }
+}
+
+/// Evaluates a track or bus `@` fader to dB; an absent fader is unity.
+fn eval_fader_db(
+    mod_key: &str,
+    expr: Option<&Expr>,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> f32 {
+    let Some(expr) = expr else {
+        return 0.0;
+    };
+    let (code, message) = match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Ok(Value::Num {
+            value,
+            dim: DimHint::Db | DimHint::None,
+        }) if (value as f32).is_finite() => return value as f32,
+        Ok(_) => (
+            "E0309",
+            "fader after `@` must evaluate to a finite level in dB".to_owned(),
+        ),
+        Err(msg) => ("E0302", msg),
+    };
+    diagnostics.push(Diagnostic {
+        code: code.to_owned(),
+        severity: DiagnosticSeverity::Error,
+        file: mod_key.to_owned(),
+        span: expr.span,
+        message,
+    });
+    0.0
 }
 
 fn eval_fx_chain_values(

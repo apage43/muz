@@ -1476,6 +1476,101 @@ track lead = lead_p
     }
 
     #[test]
+    fn track_and_bus_fader_expressions_are_evaluated() {
+        let src = r#"
+piece fader_expr
+tempo 120bpm
+meter 4/4
+form main:1
+
+part p = score { c4:w }
+let levels = { lead: -6dB, bed: -9 }
+let trim = -4dB
+fn deeper() = trim - 8dB
+
+bus verb = [fx("fx.reverb", { mix: 1.0 })] -> master @ levels.bed
+bus group = @ trim + 1dB
+track a = p -> synth.studio() -> master @ levels.lead
+track b = p -> synth.studio() -> group @ trim, pan = 0.2
+track c = p -> synth.studio() -> master @ deeper() with pan = -0.2
+track d = p -> synth.studio() -> master @ -trim
+track e = p -> synth.studio() -> master @ trim * 0.5
+track f = p -> synth.studio() -> master
+"#;
+        let ws = compile_source_str("fader_expr.mz", src).expect("fader expressions compile");
+        let gain_of = |path: &str| {
+            ws.topology
+                .devices
+                .iter()
+                .find(|d| d.path == path)
+                .and_then(|d| d.param_values.iter().find(|(idx, _)| *idx == ParamIdx(0)))
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("no fader stage at `{path}`"))
+        };
+        for (path, expected) in [
+            ("a.out", -6.0),
+            ("b.out", -4.0),
+            ("c.out", -12.0),
+            ("d.out", 4.0),
+            ("e.out", -2.0),
+            ("f.out", 0.0),
+            ("verb", -9.0),
+            ("group", -3.0),
+        ] {
+            let got = gain_of(path);
+            assert!((got - expected).abs() < 1e-5, "{path}: expected {expected} dB, got {got}");
+        }
+    }
+
+    #[test]
+    fn parameter_override_replaces_a_computed_fader_with_a_db_literal() {
+        let src = "let levels = { lead: -6dB }\ntrack a = p -> synth.studio() -> master @ levels.lead, pan = 0.2\n";
+        let op = ParamOverrideOp {
+            node_path: "a".into(),
+            param: ParamIdx(0),
+            param_id: "gain".into(),
+            from_value: -6.0,
+            to_value: -3.5,
+        };
+        let owner = muz_types::ControlOwner::ExclusiveTrack { part_id: "a".into() };
+        let out = put_param_iso(src, &op, &owner, None).expect("fader override applies");
+        assert_eq!(out.updated_source, src.replace("@ levels.lead", "@ -3.5dB"));
+    }
+
+    #[test]
+    fn fader_expressions_that_are_not_a_level_are_diagnosed_at_their_span() {
+        for (target, fader) in [
+            ("track", "levels.missing"),
+            ("track", "nowhere"),
+            ("track", "\"loud\""),
+            ("track", "250ms"),
+            ("track", "1.0 / zero * 0.0 + big * big"),
+            ("bus", "levels"),
+            ("bus", "nowhere()"),
+        ] {
+            let decl = match target {
+                "track" => format!("track t = p -> synth.studio() -> master @ {fader}"),
+                _ => format!("bus b = -> master @ {fader}"),
+            };
+            let src = format!(
+                "piece bad_fader\ntempo 120bpm\nform main:1\npart p = score {{ c4:w }}\n\
+                 let levels = {{ lead: -6dB }}\nlet zero = 0\n\
+                 let big = 100000000000000000000000000000000000000.0\n{decl}\n"
+            );
+            let diags = match compile_source_str("bad_fader.mz", &src) {
+                Ok(_) => panic!("fader `{fader}` on a {target} must not compile"),
+                Err(d) => d,
+            };
+            assert!(
+                diags.iter().any(|d| {
+                    &src[d.span.start as usize..d.span.end as usize] == fader
+                }),
+                "no diagnostic spans `{fader}`: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_diagnostics_catch_typos_and_accept_transient_and_zones_params() {
         // 1. Misspelled automate parameter fails with E0306 listing valid params
         let bad_auto_param = compile_source_str(
