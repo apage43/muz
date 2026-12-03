@@ -6,7 +6,7 @@ use crate::{
 use muz_types::*;
 use std::{io, path::Path};
 
-const IDS: [&str; 40] = [
+const IDS: [&str; 42] = [
     "synth.studio",
     "synth.drums",
     "sampler.clean_strat",
@@ -21,8 +21,10 @@ const IDS: [&str; 40] = [
     "sampler.sfz",
     "sampler.dir",
     "synth.waveguide",
+    "synth.bowed_string",
     "fx.convolution",
     "fx.reverb",
+    "fx.stage",
     "fx.delay",
     "fx.eq",
     "fx.rack",
@@ -75,6 +77,7 @@ fn device(id: &str) -> DeviceSpec {
         | "sampler.sfz"
         | "sampler.dir"
         | "synth.waveguide"
+        | "synth.bowed_string"
         | "synth.kit"
         | "sampler.zones" => DeviceCategory::Instrument,
         _ => DeviceCategory::InsertFx,
@@ -145,6 +148,26 @@ fn device(id: &str) -> DeviceSpec {
             ("damping", 0.18, MIX),
             ("excitation", 0.0, stepped(3)),
         ],
+        "synth.bowed_string" => vec![
+            ("gain_db", 0.0, DB),
+            ("family", 0.0, stepped(4)),
+            ("articulation", 0.0, stepped(6)),
+            ("bow_force", 1.0, linear(0.0, 2.0)),
+            ("bow_speed", 1.0, linear(0.0, 2.0)),
+            ("bow_pos", 0.125, linear(0.04, 0.28)),
+            ("rosin", 0.28, MIX),
+            ("brightness", 4800.0, HZ),
+            ("vibrato_depth", 0.45, linear(0.0, 1.2)),
+            ("vibrato_rate", 5.4, linear(2.0, 9.0)),
+            ("mute", 0.0, MIX),
+            ("ensemble_size", 1.0, linear(1.0, 16.0)),
+            ("ensemble_spread", 0.55, MIX),
+            ("ensemble_detune", 6.5, linear(0.0, 30.0)),
+            ("ensemble_timing_ms", 12.0, linear(0.0, 50.0)),
+            ("body_mix", 0.85, MIX),
+            ("seed", 1.0, linear(0.0, 10000.0)),
+            ("glide_ms", 55.0, linear(0.0, 500.0)),
+        ],
         "fx.convolution" => vec![("mix", 1.0, MIX), ("gain_db", 0.0, DB)],
         "fx.reverb" => vec![
             ("feedback", 0.82, MIX),
@@ -154,6 +177,20 @@ fn device(id: &str) -> DeviceSpec {
             ("pre_delay_ms", 0.0, linear(0.0, 500.0)),
             ("early", 0.0, MIX),
             ("early_ms", 40.0, linear(1.0, 100.0)),
+        ],
+        "fx.stage" => vec![
+            ("stage_x", 0.0, PAN),
+            ("stage_y", 0.30, MIX),
+            ("room_size", 1.0, linear(0.5, 2.0)),
+            ("spot_mix", 0.42, MIX),
+            ("tree_mix", 0.62, MIX),
+            ("outrigger_mix", 0.38, MIX),
+            ("early_mix", 0.36, MIX),
+            ("hall_mix", 0.0, MIX),
+            ("rt60_s", 2.2, linear(0.4, 6.0)),
+            ("damping", 0.45, MIX),
+            ("width", 1.0, linear(0.0, 1.5)),
+            ("gain_db", 0.0, DB),
         ],
         "fx.delay" => vec![
             ("time_s", 0.25, linear(0.0, 2.0)),
@@ -459,6 +496,15 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
             Box::new(k)
         }
         "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), instance),
+        "synth.bowed_string" => {
+            let vals = values(instance);
+            let mut k = BowedStringKernel::new(id, sample_rate);
+            for (idx, &v) in vals.iter().enumerate() {
+                k.configure(ParamIdx(idx as u16), v);
+            }
+            k.sync_initial_params(&vals);
+            Box::new(k)
+        }
         "fx.gain" => configured(
             Processor::<PolarityGain>::build(id, sample_rate, &[0., 0.]),
             instance,
@@ -469,6 +515,13 @@ pub fn instantiate_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Bo
             sample_rate,
             values(instance),
         )),
+        "fx.stage" => {
+            let mut k = StageKernel::new(id, sample_rate);
+            for (idx, v) in values(instance).into_iter().enumerate() {
+                k.configure(ParamIdx(idx as u16), v);
+            }
+            Box::new(k)
+        }
         "fx.eq" => configured(
             Processor::<Eq>::build(id, sample_rate, &[1000., 0.707, 0., 0.]),
             instance,

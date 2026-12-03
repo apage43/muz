@@ -133,122 +133,358 @@ fn cello_sympathy(mix = 0.038) = sympathy([36, 43, 50, 57], mix)
 fn guitar_sympathy(mix = 0.032) = sympathy([40, 45, 50, 55, 59, 64], mix)
 fn harp_sympathy(mix = 0.045) = sympathy([36, 40, 43, 48, 52, 55, 60, 64, 67, 72, 76, 79], mix)
 
-// --- Calibrated Bowed & Plucked String Instruments ------------------------------------
+// --- Calibrated Bowed & Plucked String Instruments (`synth.bowed_string`) -------------
 
-// Expressive solo violin: Friedlander `bow_junction` waveguide + bridge formant + vibrato.
-patch solo_violin(brightness: Freq = 3.4kHz, bow_rosin: Ratio = 10%) : Instrument {
-  oversample(2)
-  node vib = osc.sine(5.7Hz)
-  node vib_env = env.adsr(240ms, 130ms, 100%, 160ms)
-  node f = note.freq + vib * vib_env * (2.2Hz + note.expression * 1.4Hz)
-  node period = clamp(recip(clamp(f, 160Hz, 16kHz)), 0.00018s, 0.008s)
-  node bow_env = env.adsr(75ms, 180ms, 88%, 240ms)
-  node bridge_dl = delay.read(period * 0.13, max_s = 0.004s, interp = "allpass")
-  node nut_dl = delay.read(period * 0.87, max_s = 0.012s, interp = "allpass")
-  node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.975
-  node vn = filter.one_pole_lp(nut_dl, brightness * 1.4) * -0.985
-  node v_bow = (0.16 + 0.24 * note.vel + note.pressure * 0.14) * bow_env
-  node force = clamp((0.46 + 0.34 * note.vel + note.pressure * 0.24 + note.brightness * 0.16) * (0.35 + 0.65 * bow_env), 0.10, 1.6)
-  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.92, mu_d = 0.32, v0 = 0.04, noise = bow_rosin * 0.25)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  node bridge = filter.svf_bp(bridge_dl, 1.15kHz, q = 1.35)
-  node body = filter.svf_lp(bridge_dl * 0.68 + bridge * 0.42, brightness, q = 0.82)
-  node dc = filter.one_pole_hp(body, 140Hz)
-  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.55)
+// Expressive solo violin: dual-polarization + torsional waveguide, thermal rosin,
+// shifted corpus modes, and full keyswitch articulation (`24..29`).
+fn solo_violin(
+  brightness: Freq = 4.6kHz,
+  bow_rosin: Ratio = 24%,
+  articulation = 0,
+  mute: Ratio = 0%,
+  seed = 1
+) = synth.bowed_string({
+  family: 0,
+  articulation: articulation,
+  bow_force: 1.0,
+  bow_speed: 1.0,
+  bow_pos: 0.125,
+  rosin: bow_rosin,
+  brightness: brightness,
+  vibrato_depth: 0.64,
+  vibrato_rate: 5.6,
+  mute: mute,
+  ensemble_size: 1,
+  body_mix: 0.85,
+  seed: seed,
+  glide_ms: 48.0
+})
+
+// Expressive solo viola: darker alto corpus and warm singing bow response.
+fn viola(
+  brightness: Freq = 3.4kHz,
+  bow_rosin: Ratio = 26%,
+  articulation = 0,
+  mute: Ratio = 0%,
+  seed = 12
+) = synth.bowed_string({
+  family: 1,
+  articulation: articulation,
+  bow_force: 1.02,
+  bow_speed: 1.0,
+  bow_pos: 0.13,
+  rosin: bow_rosin,
+  brightness: brightness,
+  vibrato_depth: 0.44,
+  vibrato_rate: 5.2,
+  mute: mute,
+  ensemble_size: 1,
+  body_mix: 0.88,
+  seed: seed,
+  glide_ms: 56.0
+})
+
+// Warm solo cello: deep wooden corpus, authoritative rosin grip, and lyrical vibrato.
+fn solo_cello(
+  brightness: Freq = 2.6kHz,
+  warmth: Ratio = 42%,
+  articulation = 0,
+  mute: Ratio = 0%,
+  seed = 21
+) = synth.bowed_string({
+  family: 2,
+  articulation: articulation,
+  bow_force: 1.05,
+  bow_speed: 1.0,
+  bow_pos: 0.135 + warmth * 0.025,
+  rosin: 0.28,
+  brightness: brightness,
+  vibrato_depth: 0.58,
+  vibrato_rate: 4.9,
+  mute: mute,
+  ensemble_size: 1,
+  body_mix: 0.90,
+  seed: seed,
+  glide_ms: 68.0
+})
+
+// Bowed contrabass: thunderous low-register dual-polarization + torsional waveguide.
+fn contrabass(
+  brightness: Freq = 1.6kHz,
+  bow_weight: Ratio = 55%,
+  articulation = 0,
+  mute: Ratio = 0%,
+  seed = 31
+) = synth.bowed_string({
+  family: 3,
+  articulation: articulation,
+  bow_force: 0.85 + bow_weight * 0.45,
+  bow_speed: 1.0,
+  bow_pos: 0.145,
+  rosin: 0.30,
+  brightness: brightness,
+  vibrato_depth: 0.28,
+  vibrato_rate: 4.3,
+  mute: mute,
+  ensemble_size: 1,
+  body_mix: 0.92,
+  seed: seed,
+  glide_ms: 82.0
+})
+
+// Wide stereo chamber string section using 6 real independent physically-modeled bowed players.
+fn chamber_ensemble(
+  cutoff: Freq = 3.8kHz,
+  width_detune: Ratio = 50%,
+  family = 0,
+  players = 6,
+  articulation = 0,
+  seed = 101
+) = synth.bowed_string({
+  family: family,
+  articulation: articulation,
+  bow_force: 1.0,
+  bow_speed: 1.0,
+  bow_pos: 0.13,
+  rosin: 0.24,
+  brightness: cutoff,
+  vibrato_depth: 0.42,
+  vibrato_rate: 5.3,
+  ensemble_size: players,
+  ensemble_spread: clamp(width_detune, 0.15, 0.95),
+  ensemble_detune: 4.5 + width_detune * 4.5,
+  ensemble_timing_ms: 11.0,
+  body_mix: 0.86,
+  seed: seed,
+  glide_ms: 55.0
+})
+
+// Crisp orchestral pizzicato strings on the dual-polarization waveguide (double-decay pluck).
+fn pizzicato_strings(
+  damping: Ratio = 58%,
+  body_cut: Freq = 2.4kHz,
+  family = 0,
+  players = 8,
+  seed = 201
+) = synth.bowed_string({
+  family: family,
+  articulation: 4,
+  brightness: clamp(body_cut * (1.25 - damping * 0.45), 900Hz, 9kHz),
+  ensemble_size: players,
+  ensemble_spread: 0.55,
+  ensemble_detune: 5.5,
+  ensemble_timing_ms: 10.0,
+  body_mix: 0.92,
+  seed: seed
+})
+
+// --- Full Cinematic Orchestral String Sections (1..16 Independent Physical Players) ---
+
+fn violins_1(
+  players = 14,
+  articulation = 0,
+  brightness: Freq = 4.8kHz,
+  rosin: Ratio = 25%,
+  mute: Ratio = 0%,
+  seed = 101
+) = synth.bowed_string({
+  family: 0,
+  articulation: articulation,
+  bow_force: 1.02,
+  bow_speed: 1.04,
+  bow_pos: 0.122,
+  rosin: rosin,
+  brightness: brightness,
+  vibrato_depth: 0.58,
+  vibrato_rate: 5.5,
+  mute: mute,
+  ensemble_size: players,
+  ensemble_spread: 0.55,
+  ensemble_detune: 6.8,
+  ensemble_timing_ms: 13.0,
+  body_mix: 0.86,
+  seed: seed,
+  glide_ms: 52.0
+})
+
+fn violins_2(
+  players = 12,
+  articulation = 0,
+  brightness: Freq = 4.2kHz,
+  rosin: Ratio = 24%,
+  mute: Ratio = 0%,
+  seed = 202
+) = synth.bowed_string({
+  family: 0,
+  articulation: articulation,
+  bow_force: 1.0,
+  bow_speed: 1.0,
+  bow_pos: 0.132,
+  rosin: rosin,
+  brightness: brightness,
+  vibrato_depth: 0.42,
+  vibrato_rate: 5.35,
+  mute: mute,
+  ensemble_size: players,
+  ensemble_spread: 0.50,
+  ensemble_detune: 6.5,
+  ensemble_timing_ms: 13.5,
+  body_mix: 0.88,
+  seed: seed,
+  glide_ms: 54.0
+})
+
+fn violas(
+  players = 10,
+  articulation = 0,
+  brightness: Freq = 3.2kHz,
+  rosin: Ratio = 26%,
+  mute: Ratio = 0%,
+  seed = 303
+) = synth.bowed_string({
+  family: 1,
+  articulation: articulation,
+  bow_force: 1.04,
+  bow_speed: 1.02,
+  bow_pos: 0.134,
+  rosin: rosin,
+  brightness: brightness,
+  vibrato_depth: 0.40,
+  vibrato_rate: 5.15,
+  mute: mute,
+  ensemble_size: players,
+  ensemble_spread: 0.48,
+  ensemble_detune: 6.2,
+  ensemble_timing_ms: 14.0,
+  body_mix: 0.88,
+  seed: seed,
+  glide_ms: 58.0
+})
+
+fn cellos(
+  players = 10,
+  articulation = 0,
+  brightness: Freq = 2.5kHz,
+  rosin: Ratio = 28%,
+  mute: Ratio = 0%,
+  seed = 404
+) = synth.bowed_string({
+  family: 2,
+  articulation: articulation,
+  bow_force: 1.08,
+  bow_speed: 1.04,
+  bow_pos: 0.136,
+  rosin: rosin,
+  brightness: brightness,
+  vibrato_depth: 0.42,
+  vibrato_rate: 4.85,
+  mute: mute,
+  ensemble_size: players,
+  ensemble_spread: 0.52,
+  ensemble_detune: 5.8,
+  ensemble_timing_ms: 14.5,
+  body_mix: 0.90,
+  seed: seed,
+  glide_ms: 68.0
+})
+
+fn basses(
+  players = 6,
+  articulation = 0,
+  brightness: Freq = 1.55kHz,
+  rosin: Ratio = 30%,
+  mute: Ratio = 0%,
+  seed = 505
+) = synth.bowed_string({
+  family: 3,
+  articulation: articulation,
+  bow_force: 1.12,
+  bow_speed: 1.02,
+  bow_pos: 0.145,
+  rosin: rosin,
+  brightness: brightness,
+  vibrato_depth: 0.24,
+  vibrato_rate: 4.2,
+  mute: mute,
+  ensemble_size: players,
+  ensemble_spread: 0.42,
+  ensemble_detune: 5.0,
+  ensemble_timing_ms: 16.0,
+  body_mix: 0.92,
+  seed: seed,
+  glide_ms: 80.0
+})
+
+// --- Scoring-Stage 2D Seating & Acoustic Helpers (`fx.stage`) -------------------------
+
+let stage_seats = {
+  solo_violin: { x: -0.22, y: 0.10 },
+  solo_cello:  { x:  0.24, y: 0.12 },
+  violins_1:   { x: -0.74, y: 0.22 },
+  violins_2:   { x: -0.34, y: 0.40 },
+  violins_2_antiphonal: { x: 0.56, y: 0.28 },
+  violas:      { x:  0.22, y: 0.44 },
+  cellos:      { x:  0.66, y: 0.24 },
+  basses:      { x:  0.78, y: 0.76 }
 }
 
-// Expressive solo viola: darker corpus resonance and warmer alto register.
-patch viola(brightness: Freq = 2.6kHz, bow_rosin: Ratio = 11%) : Instrument {
-  oversample(2)
-  node vib = osc.sine(5.3Hz)
-  node vib_env = env.adsr(260ms, 140ms, 100%, 170ms)
-  node f = note.freq + vib * vib_env * (1.8Hz + note.expression * 1.1Hz)
-  node period = clamp(recip(clamp(f, 110Hz, 14kHz)), 0.0002s, 0.012s)
-  node bow_env = env.adsr(85ms, 200ms, 88%, 270ms)
-  node bridge_dl = delay.read(period * 0.14, max_s = 0.005s, interp = "allpass")
-  node nut_dl = delay.read(period * 0.86, max_s = 0.015s, interp = "allpass")
-  node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.976
-  node vn = filter.one_pole_lp(nut_dl, brightness * 1.35) * -0.986
-  node v_bow = (0.16 + 0.24 * note.vel + note.pressure * 0.14) * bow_env
-  node force = clamp((0.48 + 0.34 * note.vel + note.pressure * 0.24 + note.brightness * 0.16) * (0.35 + 0.65 * bow_env), 0.10, 1.6)
-  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.92, mu_d = 0.32, v0 = 0.04, noise = bow_rosin * 0.25)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  node chest = filter.svf_bp(bridge_dl, 620Hz, q = 1.4)
-  node body = filter.svf_lp(bridge_dl * 0.68 + chest * 0.38, brightness, q = 0.82)
-  node dc = filter.one_pole_hp(body, 95Hz)
-  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.55)
+// Per-section scoring-stage positioner (Close Spot + Decca Tree L/C/R + Wide Outriggers + Image-Source ER).
+fn scoring_stage(
+  seat = "violins_1",
+  spot_mix = 0.42,
+  tree_mix = 0.64,
+  outrigger_mix = 0.38,
+  early_mix = 0.36,
+  hall_mix = 0.0,
+  room_size = 1.0,
+  damping = 0.44,
+  width = 1.0,
+  gain_db = 0dB
+) {
+  let pos = stage_seats[seat]
+  fx("fx.stage", {
+    stage_x: pos.x,
+    stage_y: pos.y,
+    room_size: room_size,
+    spot_mix: spot_mix,
+    tree_mix: tree_mix,
+    outrigger_mix: outrigger_mix,
+    early_mix: early_mix,
+    hall_mix: hall_mix,
+    damping: damping,
+    width: width,
+    gain_db: gain_db
+  })
 }
 
-// Warm solo cello: Friedlander `bow_junction` waveguide + chest formant + lyrical vibrato.
-patch solo_cello(brightness: Freq = 1.85kHz, warmth: Ratio = 42%) : Instrument {
-  oversample(2)
-  node vib = osc.sine(4.9Hz)
-  node vib_env = env.adsr(280ms, 160ms, 100%, 180ms)
-  node f = note.freq + vib * vib_env * (1.4Hz + note.expression * 0.9Hz)
-  node period = clamp(recip(clamp(f, 55Hz, 10kHz)), 0.00025s, 0.024s)
-  node bow_env = env.adsr(95ms, 240ms, 88%, 320ms)
-  node bridge_dl = delay.read(period * 0.14, max_s = 0.008s, interp = "allpass")
-  node nut_dl = delay.read(period * 0.86, max_s = 0.025s, interp = "allpass")
-  node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.978
-  node vn = filter.one_pole_lp(nut_dl, brightness * 1.3) * -0.988
-  node v_bow = (0.15 + 0.24 * note.vel + note.pressure * 0.14) * bow_env
-  node force = clamp((0.50 + 0.34 * note.vel + note.pressure * 0.24 + note.brightness * 0.16) * (0.35 + 0.65 * bow_env), 0.10, 1.6)
-  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.94, mu_d = 0.32, v0 = 0.04, noise = 0.024)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  node fund = osc.triangle(f)
-  node chest = filter.svf_bp(bridge_dl, 340Hz, q = 1.45)
-  node body = filter.svf_lp(bridge_dl * 0.64 + fund * (warmth * 0.42) + chest * 0.36, brightness, q = 0.82)
-  node dc = filter.one_pole_hp(body, 52Hz)
-  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.52)
-}
+// Shared scoring-stage late hall bus so all string sections glue inside one coherent room.
+fn scoring_hall(
+  rt60_s = 2.65,
+  room_size = 1.18,
+  damping = 0.44,
+  early_mix = 0.16,
+  width = 1.10,
+  gain_db = 0dB
+) = fx("fx.stage", {
+  stage_x: 0.0,
+  stage_y: 0.45,
+  room_size: room_size,
+  spot_mix: 0.0,
+  tree_mix: 0.0,
+  outrigger_mix: 0.0,
+  early_mix: early_mix,
+  hall_mix: 1.0,
+  rt60_s: rt60_s,
+  damping: damping,
+  width: width,
+  gain_db: gain_db
+})
 
-// Bowed contrabass: deep low-register waveguide string with Helmholtz bass emphasis.
-patch contrabass(brightness: Freq = 1.1kHz, bow_weight: Ratio = 55%) : Instrument {
-  oversample(2)
-  node period = clamp(recip(clamp(note.freq, 30Hz, 6kHz)), 0.0004s, 0.036s)
-  node bow_env = env.adsr(110ms, 260ms, 88%, 340ms)
-  node bridge_dl = delay.read(period * 0.15, max_s = 0.01s, interp = "allpass")
-  node nut_dl = delay.read(period * 0.85, max_s = 0.04s, interp = "allpass")
-  node vb = filter.one_pole_lp(bridge_dl, brightness) * -0.98
-  node vn = filter.one_pole_lp(nut_dl, brightness * 1.25) * -0.99
-  node v_bow = (0.14 + 0.24 * note.vel + note.pressure * 0.12) * bow_env
-  node force = clamp((0.46 + bow_weight * 0.48 + note.vel * 0.20) * (0.35 + 0.65 * bow_env), 0.12, 1.6)
-  node f_bow = bow_junction(vb, v_bow, force, vn, 1.0, mu_s = 0.95, mu_d = 0.33, v0 = 0.04, noise = 0.02)
-  delay.write(bridge_dl, vn + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  delay.write(nut_dl, vb + f_bow * 0.5, feedback = 0.0, damping = 0.0)
-  node air_mode = filter.svf_bp(bridge_dl, 92Hz, q = 1.6)
-  node body = filter.svf_lp(bridge_dl * 0.72 + air_mode * 0.35, brightness, q = 0.8)
-  node dc = filter.one_pole_hp(body, 32Hz)
-  out stereo(tanh(dc * 1.1) * bow_env * note.vel * 0.55)
-}
-
-// Wide stereo chamber string section using four mutually detuned bowed voices.
-patch chamber_ensemble(cutoff: Freq = 2.9kHz, width_detune: Ratio = 50%) : Instrument {
-  node lfo_l = osc.sine(4.8Hz)
-  node lfo_r = osc.sine(5.1Hz)
-  node v1 = osc.saw(note.freq * detune(-7c) + lfo_l * 1.1Hz)
-  node v2 = osc.saw(note.freq * detune(-2c) - lfo_r * 0.8Hz)
-  node v3 = osc.saw(note.freq * detune(+3c) + lfo_r * 1.0Hz)
-  node v4 = osc.saw(note.freq * detune(+8c) - lfo_l * 0.9Hz)
-  node left_mix = filter.svf_lp((v1 + v2 * width_detune) * 0.55, cutoff, q = 0.78)
-  node right_mix = filter.svf_lp((v4 + v3 * width_detune) * 0.55, cutoff, q = 0.78)
-  node env = env.adsr(180ms, 320ms, 85%, 520ms)
-  out stereo(left_mix * env * note.vel, right_mix * env * note.vel)
-}
-
-// Crisp chamber pizzicato strings modeled with a damped Karplus-Strong waveguide.
-patch pizzicato_strings(damping: Ratio = 58%, body_cut: Freq = 1.7kHz) : Instrument {
-  node pluck_n = noise.white()
-  node pluck_e = env.adsr(1ms, 10ms, 0%, 8ms)
-  node exc = filter.svf_lp(pluck_n * pluck_e, 2.2kHz, q = 0.8)
-  node str = waveguide.string(exc, note.freq, 96%, damping)
-  node body = filter.svf_lp(str, body_cut, q = 0.9)
-  node env = env.adsr(2ms, 180ms, 12%, 220ms)
-  out stereo(tanh(body * 1.35) * env * note.vel)
-}
+// Convenience insert chain: wooden plate body convolution (50% spruce plate + 50% open Bridge Hill air) + scoring-stage 2D seating.
+fn section_chain(body_name = "violin", seat = "violins_1", body_mix = 0.50, spot_mix = 0.38) = [
+  convolution(body_ir(body_name), mix = body_mix, gain_db = 0dB),
+  scoring_stage(seat, spot_mix = spot_mix)
+]
 
 // Concert harp: luminous dual-polarized plucked waveguide with long open decay.
 patch concert_harp(damping: Ratio = 22%, brilliance: Freq = 4.6kHz) : Instrument {
@@ -266,17 +502,21 @@ patch concert_harp(damping: Ratio = 22%, brilliance: Freq = 4.6kHz) : Instrument
 }
 
 // Canonical short aliases matching v1 `std/strings`.
-fn violin(brightness: Freq = 3.4kHz, bow_rosin: Ratio = 10%) = solo_violin(brightness, bow_rosin)
-fn cello(brightness: Freq = 1.85kHz, warmth: Ratio = 42%) = solo_cello(brightness, warmth)
+fn violin(brightness: Freq = 4.6kHz, bow_rosin: Ratio = 24%) = solo_violin(brightness, bow_rosin)
+fn cello(brightness: Freq = 2.6kHz, warmth: Ratio = 42%) = solo_cello(brightness, warmth)
 
-// --- String Articulation Helpers ------------------------------------------------------
+// --- String Articulation Helpers (Keyswitch 24..29 + Expression Curves) ---------------
 
 fn bow_swell(pattern, peak = 0.95, peak_at = 0.62) = pattern.express({
-  pressure: [[0.0, 0.20], [clamp(peak_at, 0.15, 0.85), peak], [1.0, 0.26]],
-  expression: [[0.0, 0.30], [clamp(peak_at, 0.15, 0.85), 0.92], [1.0, 0.35]]
+  pressure: [[0.0, 0.28], [clamp(peak_at, 0.15, 0.85), peak], [1.0, 0.32]],
+  expression: [[0.0, 0.30], [clamp(peak_at, 0.15, 0.85), 0.96], [1.0, 0.36]]
 })
 
-fn sul_ponticello(pattern) = pattern.express({ brightness: 0.92, pressure: 0.42 }).map_notes(fn(n) => { articulation: "ponticello" })
-fn sul_tasto(pattern) = pattern.express({ brightness: 0.16, pressure: 0.35 }).map_notes(fn(n) => { articulation: "tasto" })
-fn pizz(pattern) = pattern.gate(0.45).map_notes(fn(n) => { articulation: "pizz" })
-fn spiccato(pattern) = pattern.gate(0.38).map_notes(fn(n) => { articulation: "spiccato" })
+fn legato(pattern) = pattern.map_notes(fn(n) => { keyswitch: 24, articulation: "legato" })
+fn spiccato(pattern) = pattern.gate(0.42).map_notes(fn(n) => { keyswitch: 25, articulation: "spiccato" })
+fn marcato(pattern) = pattern.express({ pressure: 0.92, expression: 0.95 }).map_notes(fn(n) => { keyswitch: 26, articulation: "marcato" })
+fn tremolo(pattern) = pattern.map_notes(fn(n) => { keyswitch: 27, articulation: "tremolo" })
+fn pizz(pattern) = pattern.gate(0.48).map_notes(fn(n) => { keyswitch: 28, articulation: "pizz" })
+fn detache(pattern) = pattern.gate(0.86).map_notes(fn(n) => { keyswitch: 29, articulation: "detache" })
+fn sul_ponticello(pattern) = pattern.express({ brightness: 0.94, pressure: 0.55 }).map_notes(fn(n) => { articulation: "ponticello" })
+fn sul_tasto(pattern) = pattern.express({ brightness: 0.12, pressure: 0.36 }).map_notes(fn(n) => { articulation: "tasto" })

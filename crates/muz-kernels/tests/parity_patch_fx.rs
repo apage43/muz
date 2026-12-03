@@ -719,11 +719,11 @@ fn signal(start: usize, n: usize) -> [Vec<f32>; 2] {
 #[test]
 fn canonical_registry_and_all_creative_fx_have_exact_stereo_checkpoints() {
     let specs = builtin_device_specs();
-    assert_eq!(specs.len(), 40);
+    assert_eq!(specs.len(), 42);
     let mut ids: Vec<_> = specs.iter().map(|s| s.type_id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 40);
+    assert_eq!(ids.len(), 42);
     for spec in specs {
         assert!(
             spec.params

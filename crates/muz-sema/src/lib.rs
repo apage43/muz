@@ -258,11 +258,13 @@ fn pure_scale(x: Freq) : Freq { x * 2 }
     }
 
     #[test]
-    fn canonical_40_builtin_device_specs_and_all_30_new_patch_ops() {
+    fn canonical_42_builtin_device_specs_and_all_30_new_patch_ops() {
         let specs = builtin_device_specs();
-        assert_eq!(specs.len(), 40, "expected exact 40 canonical device specs");
+        assert_eq!(specs.len(), 42, "expected exact 42 canonical device specs");
         let ids: Vec<&str> = specs.iter().map(|s| s.type_id.as_str()).collect();
         for expected in [
+            "synth.bowed_string",
+            "fx.stage",
             "fx.gain",
             "fx.comp",
             "fx.limiter",

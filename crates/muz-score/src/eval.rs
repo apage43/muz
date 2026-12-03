@@ -1312,6 +1312,7 @@ impl Evaluator {
                         | "synth.drums"
                         | "synth.kit"
                         | "synth.waveguide"
+                        | "synth.bowed_string"
                         | "vocal.synth"
                         | "amp.crunch"
                         | "bus.stereo"
