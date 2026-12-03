@@ -8,6 +8,7 @@ pub mod eval;
 pub mod lens;
 pub mod lyrics;
 pub mod perf_meta;
+pub mod pronunciation;
 
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
 pub use lens::{
@@ -479,7 +480,7 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
         // Verify vocal melisma SyllableSpan (`hold`, `lied ~ ~ ~` covering 3 notes, `home`)
         let vox = &ws.parts["lead_vox"];
         assert_eq!(vox.syllables.len(), 3);
-        assert_eq!(vox.syllables[0].nucleus_vowel, "AO");
+        assert_eq!(vox.syllables[0].nucleus_vowel, "OW1");
         assert_eq!(vox.syllables[1].onset_consonants, vec!["L"]);
         assert_eq!(vox.syllables[1].coda_consonants, vec!["D"]);
         assert!(vox.syllables[1].span.end.0 > vox.syllables[1].span.start.0 + CANONICAL_PPQ);

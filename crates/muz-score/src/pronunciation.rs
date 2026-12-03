@@ -1,8 +1,23 @@
-use super::LEXICON;
+//! English pronunciation: embedded CMUdict with a spelling-rule fallback.
+//!
+//! Lyric alignment and the prosody gates share these lookups, so the phones sent
+//! to a singing backend are the ones the gates verify.
+
+use std::sync::LazyLock;
+
+static LEXICON: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+    // CMUdict, first pronunciation of each word. The redistribution notice is in
+    // cmudict.LICENSE.
+    include_str!("cmudict.txt")
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect()
+});
 
 pub type WordSyllable = (Vec<String>, String, Vec<String>, u8);
 
-pub(super) fn stress(phone: &str) -> Option<u8> {
+/// Stress digit (`0`, `1`, `2`) carried by an ARPAbet vowel.
+pub fn stress(phone: &str) -> Option<u8> {
     match phone.as_bytes().last()? {
         digit @ b'0'..=b'2' => Some(digit - b'0'),
         _ => None,

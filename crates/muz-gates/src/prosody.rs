@@ -2,25 +2,15 @@ use crate::metric;
 use muz_perform::PerformedTone;
 use muz_score::PartScore;
 use muz_types::{CANONICAL_PPQ, FormSpine, GateMetric, GateSeverity, ScoreTick};
-use std::sync::LazyLock;
 
-mod pronunciation;
-
-pub use pronunciation::{WordSyllable, lookup_word_phones, word_syllables};
+use muz_score::pronunciation;
+pub use muz_score::pronunciation::{WordSyllable, lookup_word_phones, word_syllables};
 
 const BREATH_S: f64 = 0.15;
 const CLUSTER_MIN_S: f64 = 0.09;
 // Stabilize threshold comparisons after subtracting absolute performed times.
 const TIME_EPSILON_S: f64 = 1e-9;
 
-static LEXICON: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
-    // CMUdict 74790861, subset selected by English word frequency and singing vocabulary.
-    // The redistribution notice is in cmudict.LICENSE.
-    include_str!("cmudict.txt")
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .collect()
-});
 
 fn rest_before(release: f64, onset: f64) -> bool {
     onset - release >= BREATH_S - TIME_EPSILON_S

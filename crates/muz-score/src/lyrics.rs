@@ -1,6 +1,7 @@
 //! Prosodic lyrics tokenizer lowering `lyrics "..."` (with melisma `~` and bar `|`
 //! markers) into orthogonal `SyllableSpan`s (`onset_consonants`, `nucleus_vowel`, `coda_consonants`).
 
+use crate::pronunciation::{stress, word_syllables};
 use crate::{ScoreEvent, SyllableSpan};
 use muz_types::{ScoreTick, TickSpan};
 
@@ -247,6 +248,93 @@ fn map_consonant_cluster(c: &str) -> Vec<String> {
     out
 }
 
+type Syllable = (Vec<String>, String, Vec<String>);
+
+/// Phones for each written syllable of a lyric, taken from whole-word
+/// pronunciations.
+///
+/// Hyphen-joined syllables, within one token (`wa-ter`) or across tokens
+/// (`wa- ter`), are looked up together. When the word has as many dictionary
+/// syllables as written ones they map one to one; a one-note word keeps every
+/// phone on that note. Otherwise each fragment is split from its own spelling.
+/// A written stress digit (`a0-bout1`) overrides the dictionary stress, and
+/// explicit ARPAbet vowel tokens (`AH0`) are used as written.
+fn lyric_phones(lyrics: &str) -> Vec<Syllable> {
+    let mut out = Vec::new();
+    let mut word: Vec<&str> = Vec::new();
+    for token in lyrics.split_whitespace() {
+        if matches!(token, "~" | "_" | "|") {
+            continue;
+        }
+        word.extend(token.split('-').filter(|part| !part.is_empty()));
+        if !token.ends_with('-') {
+            push_word(&word, &mut out);
+            word.clear();
+        }
+    }
+    push_word(&word, &mut out);
+    out
+}
+
+fn push_word(parts: &[&str], out: &mut Vec<Syllable>) {
+    if parts.is_empty() {
+        return;
+    }
+    let spelled: String = parts
+        .iter()
+        .flat_map(|part| part.chars())
+        .filter(|c| c.is_ascii_alphabetic() || matches!(c, '\'' | '\u{2019}'))
+        .collect();
+    let explicit = parts
+        .iter()
+        .any(|part| parse_stressed_arpabet_vowel(part).is_some() || part.contains(' '));
+    if explicit || !spelled.chars().any(|c| c.is_ascii_alphabetic()) {
+        out.extend(parts.iter().map(|part| split_syllable_phones(part)));
+        return;
+    }
+
+    let found = word_syllables(&spelled);
+    let syllables: Vec<(Syllable, Option<u8>)> = if found.len() == parts.len() {
+        found
+            .into_iter()
+            .map(|(onset, nucleus, coda, _)| (onset, nucleus, coda))
+            .zip(parts)
+            .map(|(syllable, part)| (syllable, written_stress(part)))
+            .collect()
+    } else if parts.len() == 1 {
+        let mut rest = found.into_iter();
+        let Some((onset, nucleus, mut coda, _)) = rest.next() else {
+            out.push(split_syllable_phones(parts[0]));
+            return;
+        };
+        for (next_onset, next_nucleus, next_coda, _) in rest {
+            coda.extend(next_onset);
+            coda.push(next_nucleus);
+            coda.extend(next_coda);
+        }
+        vec![((onset, nucleus, coda), written_stress(parts[0]))]
+    } else {
+        out.extend(parts.iter().map(|part| split_syllable_phones(part)));
+        return;
+    };
+
+    for ((onset, mut nucleus, coda), written) in syllables {
+        if let Some(digit) = written
+            && stress(&nucleus).is_some()
+        {
+            nucleus.pop();
+            nucleus.push(char::from(b'0' + digit));
+        }
+        out.push((onset, nucleus, coda));
+    }
+}
+
+fn written_stress(part: &str) -> Option<u8> {
+    part.chars()
+        .rev()
+        .find_map(|c| matches!(c, '0'..='2').then(|| c as u8 - b'0'))
+}
+
 /// Aligns a `.mz` `lyrics "..."` string with melodic `ScoreEvent::Voicing` spans.
 ///
 /// - Each syllable token maps to the next voicing event.
@@ -272,6 +360,8 @@ pub fn align_lyrics_to_events(
     let mut ev_idx = 0usize;
     let mut bar_idx: i64 = 0;
     let has_barlines = lyrics.contains('|');
+    let phones = lyric_phones(lyrics);
+    let mut written_idx = 0usize;
 
     for raw_tok in lyrics.split_whitespace() {
         let bar_end = ScoreTick(section_start.0 + (bar_idx + 1) * bar_ticks.0);
@@ -302,10 +392,11 @@ pub fn align_lyrics_to_events(
         let sub_syllables: Vec<&str> = raw_tok.split('-').filter(|s| !s.is_empty()).collect();
         let sub_len = sub_syllables.len();
         for (si, syl_text) in sub_syllables.into_iter().enumerate() {
+            let index = written_idx + si;
             if ev_idx >= spans.len() || (has_barlines && spans[ev_idx].start >= bar_end) {
                 break;
             }
-            let (onset, nucleus, coda) = split_syllable_phones(syl_text);
+            let (onset, nucleus, coda) = phones[index].clone();
             let display_text = if si + 1 < sub_len || trailing_hyphen {
                 format!("{syl_text}-")
             } else {
@@ -320,6 +411,7 @@ pub fn align_lyrics_to_events(
             });
             ev_idx += 1;
         }
+        written_idx += sub_len;
     }
 
     out
@@ -433,7 +525,36 @@ mod tests {
             ScoreTick(0),
         );
         assert_eq!(tagged.len(), 2);
-        assert_eq!(tagged[0].nucleus_vowel, "AE0");
+        assert_eq!(tagged[0].nucleus_vowel, "AH0");
         assert_eq!(tagged[1].nucleus_vowel, "AW1");
+    }
+
+    #[test]
+    fn lyric_phones_come_from_whole_words() {
+        let sung = |text: &str| {
+            lyric_phones(text)
+                .into_iter()
+                .map(|(onset, nucleus, coda)| {
+                    onset
+                        .into_iter()
+                        .chain([nucleus])
+                        .chain(coda)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+        };
+        // Common words whose spelling is no guide to their sound.
+        assert_eq!(sung("the me of"), ["DH AH0", "M IY1", "AH1 V"]);
+        // One word, whether hyphenated inside a token or across tokens.
+        assert_eq!(sung("sen-tence"), sung("sen- tence"));
+        assert_eq!(sung("sen-tence"), ["S EH1 N", "T AH0 N S"]);
+        // A one-note word keeps all of its phones.
+        assert_eq!(sung("fire"), ["F AY1 ER0"]);
+        // Melisma marks and barlines are not words.
+        assert_eq!(sung("me ~ | me"), ["M IY1", "M IY1"]);
+        // Unknown words and explicit ARPAbet vowels still resolve.
+        assert_eq!(sung("zzyzx").len(), 1);
+        assert_eq!(sung("AH0 AW1"), ["AH0", "AW1"]);
     }
 }
