@@ -198,21 +198,24 @@ fn vocal_mode_label(mode: VocalMode) -> &'static str {
 /// Extract vocal track metadata, breath-delimited phrases, inline syllable labels, and
 /// cache status from a compiled workspace & session topology.
 pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVocals {
-    let backend = VocalBackend::from_env();
-    let (has_external_backend, backend_label) = match &backend {
+    let resolution = VocalBackend::resolve_for_piece(Some(&ws.root_dir));
+    let (has_external_backend, backend_label) = match &resolution.backend {
         VocalBackend::Builtin => (false, "Builtin formant".to_owned()),
-        VocalBackend::Command { program, .. } => {
-            let name = program
-                .file_name()
-                .and_then(|s| s.to_str())
+        VocalBackend::Command { program, args, .. } => {
+            let script_name = args
+                .iter()
+                .filter_map(|a| a.to_str())
+                .find(|s| s.ends_with(".py") || s.ends_with(".sh"))
+                .and_then(|s| std::path::Path::new(s).file_name())
+                .and_then(|s| s.to_str());
+            let name = script_name
+                .or_else(|| program.file_name().and_then(|s| s.to_str()))
                 .unwrap_or("external")
                 .to_owned();
             (true, name)
         }
     };
-    let cache = has_external_backend
-        .then(|| VocalCache::open_default(2 * 1024 * 1024 * 1024).ok())
-        .flatten();
+    let cache = VocalCache::open_default_configured().ok();
 
     let dev_by_id: BTreeMap<NodeId, _> = topo.devices.iter().map(|d| (d.node_id, d)).collect();
     let mut tracks = Vec::new();
@@ -310,9 +313,11 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 .any(|m| !m.express.is_empty() || m.bend_semitones.is_some())
         });
 
-        // 3. Build breath-delimited phrases (external backends use vocal_runner's plan)
+        // 3. Build breath-delimited phrases (uses vocal_runner's canonical phrase plan so
+        //    cache status always reflects the shared VocalCache — even offline when cached
+        //    external phrases are present on disk).
         let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
-        if is_vocal_device && has_external_backend {
+        if is_vocal_device {
             if let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
                 && let Ok(reqs) = build_vocal_synth_requests_for_track(
                     ws,
@@ -341,9 +346,10 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             let sung_text = sung(&raw_text);
-                            let cached = cache
+                            let hit = cache
                                 .as_ref()
                                 .is_some_and(|c| c.has_phrase_hit(&ph.request));
+                            let cached = if has_external_backend { hit } else { true };
                             phrases.push(DeskVocalPhrase {
                                 start_tick,
                                 end_tick,
@@ -496,5 +502,174 @@ track vocal = lead_vox -> vocal.synth() -> master
         let extracted = extract_vocals(&ws, &ws.topology);
         assert_eq!(extracted.tracks.len(), 1);
         assert_eq!(extracted.tracks[0].voice, "alto_warm, tenor_bright");
+    }
+
+    const SHARED_CACHE_CHILD_ENV: &str = "MZ_DESK_TEST_SHARED_VOCAL_DIR";
+
+    #[test]
+    fn desk_shares_piece_local_vocals_json_and_cache_with_cli_child() {
+        let Ok(root) = std::env::var(SHARED_CACHE_CHILD_ENV) else {
+            return;
+        };
+        let piece_dir = std::path::PathBuf::from(root);
+        let ws = muz_score::compile_target(&piece_dir.join("piece.mz")).unwrap();
+
+        // 1. Before synthesis: desk discovers piece-local backend and sees uncached phrases.
+        let before = extract_vocals(&ws, &ws.topology);
+        assert!(before.has_external_backend);
+        assert_eq!(before.backend_label, "worker.sh");
+        assert!(before.total_phrases() >= 1);
+        assert_eq!(before.missing_phrases(), before.total_phrases());
+
+        // 2. Simulate CLI (`mz vocals` / `mz render`) building canonical requests & synthesizing.
+        let part = ws.parts.get("lead_vox").unwrap();
+        let dev = ws
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.spec.category == DeviceCategory::VocalSynth);
+        let performed =
+            lower_part_performed(part, ws.part_performance.get("lead_vox"), &ws.topology.spine)
+                .unwrap();
+        let (reqs, _) = muz_workspace::build_vocal_synth_requests_canonical(
+            &ws,
+            "lead_vox",
+            dev,
+            &performed.tones,
+            &ws.topology,
+        )
+        .unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].cfg, Some(3.9));
+        assert_eq!(reqs[0].seed, Some(77));
+        assert!(
+            reqs[0]
+                .prompt_wav
+                .as_deref()
+                .is_some_and(|p| p.ends_with("prompts/custom.wav"))
+        );
+
+        let (out, _) = muz_plugins::synthesize_vocals_resolved_for_piece(
+            &reqs[0],
+            Some(&ws.root_dir),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.source, muz_plugins::VocalSource::ExternalBackend);
+
+        // 3. Now desk inspects the exact same piece with NO env overrides: 100% cache hit!
+        let after = extract_vocals(&ws, &ws.topology);
+        assert!(after.has_external_backend);
+        assert_eq!(after.missing_phrases(), 0);
+        assert_eq!(after.tracks[0].cached_count(), after.total_phrases());
+
+        // 4. Live desk preview loader returns cached external audio without spawning the worker.
+        let preview = muz_plugins::synthesize_vocals_cached_or_preview(&reqs[0], None).unwrap();
+        assert_eq!(preview.source, muz_plugins::VocalSource::ExternalBackend);
+        assert!(preview.cache_hit);
+    }
+
+    #[test]
+    fn desk_shares_piece_local_vocals_json_and_cache_with_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let piece_dir = dir.path().join("piece");
+        let cache_dir = dir.path().join("shared_cache");
+        let xdg_cfg = dir.path().join("empty_xdg");
+        std::fs::create_dir_all(piece_dir.join("prompts")).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+
+        // Write a tiny valid 48 kHz mono float WAV for the mock worker to copy.
+        let sample_wav = piece_dir.join("sample.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut w = hound::WavWriter::create(&sample_wav, spec).unwrap();
+            for i in 0..4_800 {
+                w.write_sample(((i as f32) * 0.05).sin() * 0.25).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        std::fs::write(piece_dir.join("prompts/custom.wav"), b"prompt").unwrap();
+
+        let worker = piece_dir.join("worker.sh");
+        std::fs::write(
+            &worker,
+            format!(
+                r#"#!/bin/sh
+line=$(cat)
+echo run >> "{calls}"
+printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | cut -d'"' -f4 |
+while read -r out; do cp "{wav}" "$out"; done
+ids=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 | sed 's/.*/"&"/' | paste -sd, -)
+printf '{{"ok":true,"rendered":[%s]}}\n' "$ids"
+"#,
+                calls = piece_dir.join("calls.log").display(),
+                wav = sample_wav.display(),
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            piece_dir.join("vocals.json"),
+            r#"{
+                "backends": {
+                    "soulx": { "command": ["/bin/sh", "./worker.sh"] }
+                },
+                "default_prompt_dir": "./prompts",
+                "voices": {
+                    "piece_lead": {
+                        "prompt_wav": "custom.wav",
+                        "prompt_text": "hello",
+                        "control": "score",
+                        "cfg": 3.9,
+                        "steps": 44,
+                        "seed": 77
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            piece_dir.join("piece.mz"),
+            r#"piece shared_vocal_cache_demo
+meter 4/4
+tempo 120bpm
+key C major
+form verse:1
+harmony verse = | Cmaj7 |
+
+part lead_vox in verse : Vocal(voice = "piece_lead", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+}
+
+track vocal = lead_vox -> vocal.synth() -> master
+"#,
+        )
+        .unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "vocals::tests::desk_shares_piece_local_vocals_json_and_cache_with_cli_child",
+                "--nocapture",
+            ])
+            .env(SHARED_CACHE_CHILD_ENV, &piece_dir)
+            .env("MZ_VOCAL_CACHE_DIR", &cache_dir)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env_remove("MZ_VOCAL_BACKEND")
+            .env_remove("MZ_VOCAL_CONFIG")
+            .status()
+            .unwrap();
+        assert!(status.success(), "shared cache child test failed");
+        let calls = std::fs::read_to_string(piece_dir.join("calls.log")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "worker must only run once: {calls}");
     }
 }

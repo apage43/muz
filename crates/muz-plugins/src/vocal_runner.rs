@@ -18,7 +18,7 @@
 
 mod phrases;
 
-use crate::lru::{DiskLru, default_cache_dir};
+use crate::lru::DiskLru;
 use crate::vocal_formant;
 use muz_proto::{VocalSynthRequest, VocalSynthResponse};
 pub use phrases::{
@@ -39,9 +39,19 @@ use std::time::{Duration, Instant};
 
 /// Environment variable naming the backend command.
 pub const VOCAL_BACKEND_ENV: &str = "MZ_VOCAL_BACKEND";
-/// Optional environment variable overriding the voice prompt config file (`voices.json`).
+/// Optional environment variable overriding the voice prompt config file (`vocals.json` / `voices.json`).
 pub const VOCAL_CONFIG_ENV: &str = "MZ_VOCAL_CONFIG";
-pub const DEFAULT_VOCAL_CACHE_BYTES: u64 = 2 << 30;
+/// Optional environment variable overriding the shared vocal cache directory.
+pub const VOCAL_CACHE_DIR_ENV: &str = "MZ_VOCAL_CACHE_DIR";
+/// Optional environment variable overriding the shared vocal cache size budget in bytes.
+pub const VOCAL_CACHE_MAX_BYTES_ENV: &str = "MZ_VOCAL_CACHE_MAX_BYTES";
+/// Environment variable passed to external vocal workers naming the active piece root directory.
+pub const VOCAL_PIECE_ROOT_ENV: &str = "MZ_PIECE_ROOT";
+/// Default external vocal phrase cache budget (8 GiB).
+pub const DEFAULT_VOCAL_CACHE_BYTES: u64 = 8 << 30;
+/// Cap for the isolated built-in formant cache subdir so formant previews never evict external phrases.
+const DEFAULT_BUILTIN_CACHE_BYTES: u64 = 256 << 20;
+const BUILTIN_CACHE_SUBDIR: &str = "builtin";
 pub const DEFAULT_BACKEND_TIMEOUT: Duration = Duration::from_secs(900);
 /// Longest render accepted, in seconds.
 const MAX_SECONDS: u64 = 3600;
@@ -224,11 +234,7 @@ struct VocalsConfigFile {
     #[serde(default)]
     default_backend: Option<String>,
     #[serde(default)]
-    default_prompt_dir: Option<String>,
-    #[serde(default)]
     backends: BTreeMap<String, VocalBackendConfigEntry>,
-    #[serde(default)]
-    voices: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,7 +278,45 @@ fn expand_tilde_os(raw: &OsStr, home: Option<&Path>) -> OsString {
     }
 }
 
-fn backend_from_command_spec(spec: &CommandSpec, home: Option<&Path>) -> Option<VocalBackend> {
+fn normalize_lexical_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn resolve_command_arg(raw: &str, cfg_dir: &Path, home: Option<&Path>) -> OsString {
+    if raw == "~" || raw.starts_with("~/") {
+        return normalize_lexical_path(expand_tilde_str(raw, home)).into_os_string();
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return normalize_lexical_path(path.to_path_buf()).into_os_string();
+    }
+    if raw.starts_with("./") || raw.starts_with("../") || raw.contains('/') {
+        return normalize_lexical_path(cfg_dir.join(path)).into_os_string();
+    }
+    if !raw.starts_with('-') && cfg_dir.join(path).is_file() {
+        return normalize_lexical_path(cfg_dir.join(path)).into_os_string();
+    }
+    OsString::from(raw)
+}
+
+fn backend_from_command_spec(
+    spec: &CommandSpec,
+    cfg_dir: &Path,
+    home: Option<&Path>,
+) -> Option<VocalBackend> {
     match spec {
         CommandSpec::List(parts) => {
             let mut iter = parts.iter().filter(|s| !s.trim().is_empty());
@@ -280,9 +324,9 @@ fn backend_from_command_spec(spec: &CommandSpec, home: Option<&Path>) -> Option<
             if first.trim().eq_ignore_ascii_case("builtin") {
                 return Some(VocalBackend::Builtin);
             }
-            let program = expand_tilde_str(first, home);
+            let program = PathBuf::from(resolve_command_arg(first, cfg_dir, home));
             let args = iter
-                .map(|a| expand_tilde_str(a, home).into_os_string())
+                .map(|a| resolve_command_arg(a, cfg_dir, home))
                 .collect();
             Some(VocalBackend::Command {
                 program,
@@ -295,9 +339,89 @@ fn backend_from_command_spec(spec: &CommandSpec, home: Option<&Path>) -> Option<
             if trimmed.is_empty() {
                 return None;
             }
-            Some(VocalBackend::parse_with_home(OsStr::new(trimmed), home))
+            if trimmed.eq_ignore_ascii_case("builtin") {
+                return Some(VocalBackend::Builtin);
+            }
+            let expanded = resolve_command_arg(trimmed, cfg_dir, home);
+            if Path::new(&expanded).is_file() {
+                return Some(VocalBackend::Command {
+                    program: PathBuf::from(expanded),
+                    args: Vec::new(),
+                    timeout: DEFAULT_BACKEND_TIMEOUT,
+                });
+            }
+            let mut words = trimmed.split_whitespace();
+            let first = words.next()?;
+            Some(VocalBackend::Command {
+                program: PathBuf::from(resolve_command_arg(first, cfg_dir, home)),
+                args: words
+                    .map(|w| resolve_command_arg(w, cfg_dir, home))
+                    .collect(),
+                timeout: DEFAULT_BACKEND_TIMEOUT,
+            })
         }
     }
+}
+
+/// Returns the shared vocal cache directory (`$MZ_VOCAL_CACHE_DIR`, else
+/// `$XDG_CACHE_HOME/mz/vocals`, else `$HOME/.cache/mz/vocals`).
+pub fn default_vocal_cache_dir() -> Option<PathBuf> {
+    default_vocal_cache_dir_with(|name| std::env::var_os(name))
+}
+
+/// Deterministic variant of [`default_vocal_cache_dir`] reading env vars via `var`.
+pub fn default_vocal_cache_dir_with(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = var("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    if let Some(raw) = var(VOCAL_CACHE_DIR_ENV)
+        && let Some(trimmed) = raw.to_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let expanded = expand_tilde_str(trimmed, home.as_deref());
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            std::path::absolute(&expanded).unwrap_or(expanded)
+        };
+        return Some(resolved);
+    }
+    let absolute = |name| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute("XDG_CACHE_HOME")
+        .or_else(|| home.map(|h| h.join(".cache")))
+        .map(|base| base.join("mz").join("vocals"))
+}
+
+/// Returns the configured external vocal cache budget in bytes (`$MZ_VOCAL_CACHE_MAX_BYTES`,
+/// falling back to [`DEFAULT_VOCAL_CACHE_BYTES`]).
+pub fn default_vocal_cache_max_bytes() -> u64 {
+    std::env::var(VOCAL_CACHE_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(DEFAULT_VOCAL_CACHE_BYTES)
+}
+
+/// Discovers a piece-local vocal config file (`<piece_root>/vocals.json` or
+/// `<piece_root>/voices.json`), if present.
+pub fn discover_piece_vocal_config(piece_root: &Path) -> Option<PathBuf> {
+    for name in ["vocals.json", "voices.json"] {
+        let cand = piece_root.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Voice prompt and synthesis defaults resolved from `vocals.json` / `voices.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedVoiceConfig {
+    pub prompt_wav: String,
+    pub prompt_text: Option<String>,
+    pub control_mode: Option<String>,
+    pub cfg: Option<f32>,
+    pub steps: Option<u32>,
+    pub seed: Option<u64>,
+    pub phrase_gap_s: Option<f64>,
+    pub config_path: PathBuf,
 }
 
 fn voice_prompt_base_dirs(
@@ -309,21 +433,22 @@ fn voice_prompt_base_dirs(
     if let Some(raw) = default_prompt_dir.map(str::trim).filter(|s| !s.is_empty()) {
         let expanded = expand_tilde_str(raw, home);
         let dir = if expanded.is_absolute() {
-            expanded
+            normalize_lexical_path(expanded)
         } else {
-            cfg_dir.join(expanded)
+            normalize_lexical_path(cfg_dir.join(expanded))
         };
         dirs.push(dir);
     }
-    dirs.push(cfg_dir.to_path_buf());
+    dirs.push(normalize_lexical_path(cfg_dir.to_path_buf()));
     dirs
 }
 
-fn parse_voice_prompt_entry(
+fn parse_voice_config_entry(
     entry: &serde_json::Value,
     base_dirs: &[PathBuf],
     home: Option<&Path>,
-) -> Option<(String, Option<String>)> {
+    config_path: &Path,
+) -> Option<ResolvedVoiceConfig> {
     let resolve_path = |raw: &str| -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -331,29 +456,34 @@ fn parse_voice_prompt_entry(
         }
         let expanded = expand_tilde_str(trimmed, home);
         let full = if expanded.is_absolute() {
-            expanded
+            normalize_lexical_path(expanded)
         } else {
             base_dirs
                 .iter()
-                .map(|base| base.join(&expanded))
+                .map(|base| normalize_lexical_path(base.join(&expanded)))
                 .find(|cand| cand.is_file())
                 .unwrap_or_else(|| {
-                    base_dirs
-                        .first()
-                        .map_or(expanded.clone(), |base| base.join(&expanded))
+                    base_dirs.first().map_or_else(
+                        || normalize_lexical_path(expanded.clone()),
+                        |base| normalize_lexical_path(base.join(&expanded)),
+                    )
                 })
         };
         Some(full.to_string_lossy().into_owned())
     };
     match entry {
-        serde_json::Value::String(s) => resolve_path(s).map(|p| (p, None)),
+        serde_json::Value::String(s) => resolve_path(s).map(|prompt_wav| ResolvedVoiceConfig {
+            prompt_wav,
+            config_path: config_path.to_path_buf(),
+            ..Default::default()
+        }),
         serde_json::Value::Object(map) => {
             let raw_wav = map
                 .get("prompt_wav")
                 .or_else(|| map.get("prompt"))
                 .and_then(|v| v.as_str())?;
-            let wav = resolve_path(raw_wav)?;
-            let text = ["prompt_text", "text"]
+            let prompt_wav = resolve_path(raw_wav)?;
+            let prompt_text = ["prompt_text", "text"]
                 .into_iter()
                 .find_map(|key| {
                     map.get(key)
@@ -362,16 +492,139 @@ fn parse_voice_prompt_entry(
                         .filter(|s| !s.is_empty())
                 })
                 .map(str::to_owned);
-            Some((wav, text))
+            let control_mode = ["control", "control_mode"]
+                .into_iter()
+                .find_map(|key| {
+                    map.get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned);
+            let cfg = map
+                .get("cfg")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite());
+            let steps = map
+                .get("steps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok());
+            let seed = map.get("seed").and_then(|v| v.as_u64());
+            let phrase_gap_s = map
+                .get("phrase_gap_s")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            Some(ResolvedVoiceConfig {
+                prompt_wav,
+                prompt_text,
+                control_mode,
+                cfg,
+                steps,
+                seed,
+                phrase_gap_s,
+                config_path: config_path.to_path_buf(),
+            })
         }
         _ => None,
     }
 }
 
-/// Resolves a voice prompt `(prompt_wav, prompt_text)` from
-/// `$XDG_CONFIG_HOME/mz/vocals.json` (fallback `~/.config/mz/vocals.json`) or
-/// `$MZ_VOCAL_CONFIG` / `voices.json`. Returns `None` when not configured so the
-/// external backend worker can apply its own lookup.
+fn candidate_voice_config_paths(
+    piece_root: Option<&Path>,
+    var: &impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    let home = var("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let cfg_dir = xdg_mz_config_dir(var);
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(5);
+    let mut push_unique = |cand: PathBuf| {
+        if !paths.contains(&cand) {
+            paths.push(cand);
+        }
+    };
+
+    // 1. Explicit `$MZ_VOCAL_CONFIG`
+    if let Some(env_cfg) = var(VOCAL_CONFIG_ENV)
+        && env_cfg.to_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        push_unique(PathBuf::from(expand_tilde_os(&env_cfg, home.as_deref())));
+    }
+    // 2. Piece-local `vocals.json` / `voices.json`
+    if let Some(root) = piece_root {
+        push_unique(root.join("vocals.json"));
+        push_unique(root.join("voices.json"));
+    }
+    // 3. User global `$XDG_CONFIG_HOME/mz/{vocals,voices}.json`
+    if let Some(dir) = &cfg_dir {
+        push_unique(dir.join("vocals.json"));
+        push_unique(dir.join("voices.json"));
+    }
+    paths
+}
+
+/// Resolves a voice profile (prompt path, prompt text, and optional synthesis defaults)
+/// using canonical precedence:
+/// `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json` -> `<piece_root>/voices.json`
+/// -> `$XDG_CONFIG_HOME/mz/vocals.json` -> `$XDG_CONFIG_HOME/mz/voices.json`.
+pub fn resolve_voice_config_for_piece(
+    voice_id: &str,
+    piece_root: Option<&Path>,
+) -> Option<ResolvedVoiceConfig> {
+    resolve_voice_config_for_piece_with(voice_id, piece_root, |name| std::env::var_os(name))
+}
+
+/// Deterministic variant of [`resolve_voice_config_for_piece`] reading env vars via `var`.
+pub fn resolve_voice_config_for_piece_with(
+    voice_id: &str,
+    piece_root: Option<&Path>,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Option<ResolvedVoiceConfig> {
+    const RESERVED_KEYS: &[&str] = &["backends", "default_backend", "default_prompt_dir", "voices"];
+
+    let voice_id = voice_id.trim();
+    if voice_id.is_empty() {
+        return None;
+    }
+    let home = var("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    for path in candidate_voice_config_paths(piece_root, &var) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let default_prompt_dir = obj.get("default_prompt_dir").and_then(|v| v.as_str());
+        let base_dirs = voice_prompt_base_dirs(default_prompt_dir, base_dir, home.as_deref());
+        let entry = obj
+            .get("voices")
+            .and_then(|v| v.get(voice_id))
+            .or_else(|| (!RESERVED_KEYS.contains(&voice_id)).then(|| obj.get(voice_id))?);
+        if let Some(entry) = entry
+            && let Some(resolved) =
+                parse_voice_config_entry(entry, &base_dirs, home.as_deref(), &path)
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Resolves a voice prompt `(prompt_wav, prompt_text)` for `voice_id`, honoring
+/// piece-local `<piece_root>/{vocals,voices}.json` before user global config.
+pub fn resolve_voice_prompt_for_piece(
+    voice_id: &str,
+    piece_root: Option<&Path>,
+) -> Option<(String, Option<String>)> {
+    resolve_voice_config_for_piece(voice_id, piece_root).map(|c| (c.prompt_wav, c.prompt_text))
+}
+
+/// Resolves a voice prompt `(prompt_wav, prompt_text)` from `$MZ_VOCAL_CONFIG` or
+/// `$XDG_CONFIG_HOME/mz/{vocals,voices}.json` (fallback `~/.config/mz/`). Returns
+/// `None` when not configured so the external backend worker can apply its own lookup.
 pub fn resolve_voice_prompt(voice_id: &str) -> Option<(String, Option<String>)> {
     resolve_voice_prompt_with(voice_id, |name| std::env::var_os(name))
 }
@@ -381,54 +634,65 @@ pub fn resolve_voice_prompt_with(
     voice_id: &str,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Option<(String, Option<String>)> {
-    const RESERVED_KEYS: &[&str] = &["backends", "default_backend", "default_prompt_dir", "voices"];
+    resolve_voice_config_for_piece_with(voice_id, None, var).map(|c| (c.prompt_wav, c.prompt_text))
+}
 
-    let voice_id = voice_id.trim();
-    if voice_id.is_empty() {
-        return None;
-    }
-    let home = var("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    let cfg_dir = xdg_mz_config_dir(&var);
-
-    // 1. Check `vocals.json` (`"voices": { "<voice_id>": ... }`)
-    if let Some(dir) = &cfg_dir {
-        let vocals_path = dir.join("vocals.json");
-        if let Ok(text) = std::fs::read_to_string(&vocals_path)
-            && let Ok(cfg) = serde_json::from_str::<VocalsConfigFile>(&text)
-            && let Some(entry) = cfg.voices.get(voice_id)
-        {
-            let base_dirs =
-                voice_prompt_base_dirs(cfg.default_prompt_dir.as_deref(), dir, home.as_deref());
-            if let Some(resolved) = parse_voice_prompt_entry(entry, &base_dirs, home.as_deref()) {
-                return Some(resolved);
-            }
-        }
-    }
-
-    // 2. Check `$MZ_VOCAL_CONFIG` or `voices.json` (`{ "<voice_id>": ... }` or `"voices": {...}`)
-    let voices_path = var(VOCAL_CONFIG_ENV)
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(expand_tilde_os(&v, home.as_deref())))
-        .or_else(|| cfg_dir.as_ref().map(|d| d.join("voices.json")));
-    if let Some(path) = voices_path
-        && let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(obj) = val.as_object()
+fn resolve_backend_from_config_file(
+    path: &Path,
+    home: Option<&Path>,
+) -> Option<VocalBackendResolution> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let cfg = serde_json::from_str::<VocalsConfigFile>(&text).ok()?;
+    let cfg_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(default_name) = cfg
+        .default_backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let default_prompt_dir = obj.get("default_prompt_dir").and_then(|v| v.as_str());
-        let base_dirs = voice_prompt_base_dirs(default_prompt_dir, base_dir, home.as_deref());
-        let entry = obj
-            .get("voices")
-            .and_then(|v| v.get(voice_id))
-            .or_else(|| (!RESERVED_KEYS.contains(&voice_id)).then(|| obj.get(voice_id))?);
-        if let Some(entry) = entry
-            && let Some(resolved) = parse_voice_prompt_entry(entry, &base_dirs, home.as_deref())
+        if default_name.eq_ignore_ascii_case("builtin") {
+            return Some(VocalBackendResolution {
+                backend: VocalBackend::Builtin,
+                origin: VocalBackendOrigin::ConfigFile {
+                    path: path.to_path_buf(),
+                    backend_name: default_name.to_owned(),
+                },
+            });
+        }
+        if let Some(entry) = cfg.backends.get(default_name)
+            && let Some(backend) = backend_from_command_spec(&entry.command, cfg_dir, home)
         {
-            return Some(resolved);
+            return Some(VocalBackendResolution {
+                backend,
+                origin: VocalBackendOrigin::ConfigFile {
+                    path: path.to_path_buf(),
+                    backend_name: default_name.to_owned(),
+                },
+            });
         }
     }
-
+    if let Some(entry) = cfg.backends.get("soulx")
+        && let Some(backend) = backend_from_command_spec(&entry.command, cfg_dir, home)
+    {
+        return Some(VocalBackendResolution {
+            backend,
+            origin: VocalBackendOrigin::ConfigFile {
+                path: path.to_path_buf(),
+                backend_name: "soulx".to_owned(),
+            },
+        });
+    }
+    for (name, entry) in &cfg.backends {
+        if let Some(backend) = backend_from_command_spec(&entry.command, cfg_dir, home) {
+            return Some(VocalBackendResolution {
+                backend,
+                origin: VocalBackendOrigin::ConfigFile {
+                    path: path.to_path_buf(),
+                    backend_name: name.clone(),
+                },
+            });
+        }
+    }
     None
 }
 
@@ -443,11 +707,26 @@ impl VocalBackend {
 
     /// Resolves the active vocal backend together with its configuration source.
     pub fn resolve_from_env() -> VocalBackendResolution {
-        Self::resolve_from_env_with(|name| std::env::var_os(name))
+        Self::resolve_for_piece(None)
+    }
+
+    /// Resolves the active vocal backend for a piece directory, honoring:
+    /// `$MZ_VOCAL_BACKEND` -> `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json`
+    /// -> `$XDG_CONFIG_HOME/mz/vocals.json` -> built-in formant fallback.
+    pub fn resolve_for_piece(piece_root: Option<&Path>) -> VocalBackendResolution {
+        Self::resolve_for_piece_with(piece_root, |name| std::env::var_os(name))
     }
 
     /// Deterministic variant of [`Self::resolve_from_env`] reading environment variables via `var`.
     pub fn resolve_from_env_with(
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> VocalBackendResolution {
+        Self::resolve_for_piece_with(None, var)
+    }
+
+    /// Deterministic variant of [`Self::resolve_for_piece`] reading environment variables via `var`.
+    pub fn resolve_for_piece_with(
+        piece_root: Option<&Path>,
         var: impl Fn(&str) -> Option<OsString>,
     ) -> VocalBackendResolution {
         let home = var("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
@@ -463,66 +742,35 @@ impl VocalBackend {
             }
         }
 
-        let vocals_path = xdg_mz_config_dir(&var).map(|d| d.join("vocals.json"));
-        if let Some(ref path) = vocals_path
-            && let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(cfg) = serde_json::from_str::<VocalsConfigFile>(&text)
+        let user_vocals_path = xdg_mz_config_dir(&var).map(|d| d.join("vocals.json"));
+        let mut config_candidates: Vec<PathBuf> = Vec::with_capacity(3);
+        let mut push_unique = |cand: PathBuf| {
+            if !config_candidates.contains(&cand) {
+                config_candidates.push(cand);
+            }
+        };
+        if let Some(env_cfg) = var(VOCAL_CONFIG_ENV)
+            && env_cfg.to_str().is_none_or(|s| !s.trim().is_empty())
         {
-            if let Some(default_name) = cfg
-                .default_backend
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if default_name.eq_ignore_ascii_case("builtin") {
-                    return VocalBackendResolution {
-                        backend: Self::Builtin,
-                        origin: VocalBackendOrigin::ConfigFile {
-                            path: path.clone(),
-                            backend_name: default_name.to_owned(),
-                        },
-                    };
-                }
-                if let Some(entry) = cfg.backends.get(default_name)
-                    && let Some(backend) = backend_from_command_spec(&entry.command, home.as_deref())
-                {
-                    return VocalBackendResolution {
-                        backend,
-                        origin: VocalBackendOrigin::ConfigFile {
-                            path: path.clone(),
-                            backend_name: default_name.to_owned(),
-                        },
-                    };
-                }
-            }
-            if let Some(entry) = cfg.backends.get("soulx")
-                && let Some(backend) = backend_from_command_spec(&entry.command, home.as_deref())
-            {
-                return VocalBackendResolution {
-                    backend,
-                    origin: VocalBackendOrigin::ConfigFile {
-                        path: path.clone(),
-                        backend_name: "soulx".to_owned(),
-                    },
-                };
-            }
-            for (name, entry) in &cfg.backends {
-                if let Some(backend) = backend_from_command_spec(&entry.command, home.as_deref()) {
-                    return VocalBackendResolution {
-                        backend,
-                        origin: VocalBackendOrigin::ConfigFile {
-                            path: path.clone(),
-                            backend_name: name.clone(),
-                        },
-                    };
-                }
+            push_unique(PathBuf::from(expand_tilde_os(&env_cfg, home.as_deref())));
+        }
+        if let Some(root) = piece_root {
+            push_unique(root.join("vocals.json"));
+        }
+        if let Some(ref user_path) = user_vocals_path {
+            push_unique(user_path.clone());
+        }
+
+        for path in &config_candidates {
+            if let Some(resolved) = resolve_backend_from_config_file(path, home.as_deref()) {
+                return resolved;
             }
         }
 
         VocalBackendResolution {
             backend: Self::Builtin,
             origin: VocalBackendOrigin::UnconfiguredFallback {
-                checked_config: vocals_path,
+                checked_config: user_vocals_path,
             },
         }
     }
@@ -629,10 +877,17 @@ impl VocalCache {
         })
     }
 
-    /// Opens `$XDG_CACHE_HOME/mz/vocals`.
+    /// Opens the shared vocal cache (`$MZ_VOCAL_CACHE_DIR` or `$XDG_CACHE_HOME/mz/vocals`)
+    /// with the given byte budget.
     pub fn open_default(max_bytes: u64) -> Result<Self, VocalError> {
-        let root = default_cache_dir("vocals").ok_or(VocalError::NoCacheDir)?;
+        let root = default_vocal_cache_dir().ok_or(VocalError::NoCacheDir)?;
         Ok(Self::new(root, max_bytes)?)
+    }
+
+    /// Opens the shared vocal cache with the canonical budget (`$MZ_VOCAL_CACHE_MAX_BYTES`
+    /// or [`DEFAULT_VOCAL_CACHE_BYTES`]).
+    pub fn open_default_configured() -> Result<Self, VocalError> {
+        Self::open_default(default_vocal_cache_max_bytes())
     }
 
     pub fn root(&self) -> &Path {
@@ -643,19 +898,43 @@ impl VocalCache {
         self.lru.max_bytes()
     }
 
+    fn builtin_root(&self) -> PathBuf {
+        self.lru.root().join(BUILTIN_CACHE_SUBDIR)
+    }
+
+    fn builtin_max_bytes(&self) -> u64 {
+        self.lru.max_bytes().min(DEFAULT_BUILTIN_CACHE_BYTES)
+    }
+
+    fn open_builtin_lru(&self, create: bool) -> io::Result<Option<DiskLru>> {
+        let dir = self.builtin_root();
+        if !create && !dir.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(DiskLru::open(dir, self.builtin_max_bytes(), EXTENSION)?))
+    }
+
     pub fn total_bytes(&self) -> io::Result<u64> {
-        self.lru.total_bytes()
+        let ext = self.lru.total_bytes()?;
+        let builtin = match self.open_builtin_lru(false)? {
+            Some(b) => b.total_bytes()?,
+            None => 0,
+        };
+        Ok(ext.saturating_add(builtin))
     }
 
     fn key(request: &VocalSynthRequest) -> String {
         content_digest("mz-vocal-2", request)
     }
 
-    /// A cached built-in render of the whole track by the current voice.
+    /// A cached built-in render of the whole track by the current voice,
+    /// isolated under `<cache_root>/builtin/` so formant previews never evict
+    /// external GPU phrase renders.
     fn lookup_builtin(&self, request: &VocalSynthRequest) -> Option<VocalRenderOutput> {
         let key = Self::key(request);
+        let builtin_lru = self.open_builtin_lru(false).ok()??;
         // An unreadable entry is only a miss.
-        let entry = self.lru.get(&key).ok()??;
+        let entry = builtin_lru.get(&key).ok()??;
         if entry.tag != vocal_formant::VERSION {
             return None;
         }
@@ -675,10 +954,25 @@ impl VocalCache {
                 })
             }
             Err(_) => {
-                let _ = self.lru.remove(&key);
+                let _ = builtin_lru.remove(&key);
                 None
             }
         }
+    }
+
+    /// Stores a built-in formant render in the isolated `builtin/` subdir.
+    fn store_builtin(
+        &self,
+        key: &str,
+        sample_rate: u32,
+        (left, right): (&[f32], &[f32]),
+        tag: &str,
+    ) -> Result<Option<PathBuf>, VocalError> {
+        let wav = encode_wav(sample_rate, left, right)?;
+        let Some(builtin_lru) = self.open_builtin_lru(true).ok().flatten() else {
+            return Ok(None);
+        };
+        Ok(builtin_lru.put(key, &wav, tag).ok().flatten())
     }
 
     /// A cached external render of one phrase.
@@ -893,20 +1187,23 @@ fn keep_tail(mut source: impl Read) -> String {
 fn call_backend(
     program: &Path,
     args: &[OsString],
+    extra_env: &[(OsString, OsString)],
     timeout: Duration,
     mut line: Vec<u8>,
 ) -> Result<(WorkerResponse, Reaper), VocalError> {
     line.push(b'\n');
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| VocalError::Spawn {
-            program: program.into(),
-            source,
-        })?;
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|source| VocalError::Spawn {
+        program: program.into(),
+        source,
+    })?;
     let deadline = Instant::now() + timeout;
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let mut child = Reaper(child);
@@ -975,7 +1272,32 @@ struct Job<'a> {
 struct Backend<'a> {
     program: &'a Path,
     args: &'a [OsString],
+    extra_env: Vec<(OsString, OsString)>,
     timeout: Duration,
+}
+
+fn worker_env_for_piece(cache: &VocalCache, piece_root: Option<&Path>) -> Vec<(OsString, OsString)> {
+    let mut env = vec![(
+        OsString::from(VOCAL_CACHE_DIR_ENV),
+        cache.root().as_os_str().to_os_string(),
+    )];
+    if let Some(root) = piece_root {
+        env.push((
+            OsString::from(VOCAL_PIECE_ROOT_ENV),
+            root.as_os_str().to_os_string(),
+        ));
+        let env_config_set = std::env::var_os(VOCAL_CONFIG_ENV)
+            .is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
+        if !env_config_set
+            && let Some(piece_cfg) = discover_piece_vocal_config(root)
+        {
+            env.push((
+                OsString::from(VOCAL_CONFIG_ENV),
+                piece_cfg.into_os_string(),
+            ));
+        }
+    }
+    env
 }
 
 fn load_phrase(
@@ -1024,7 +1346,13 @@ fn run_jobs(
         let timeout = command
             .timeout
             .saturating_add((command.timeout / EXTRA_PHRASE_DIVISOR).saturating_mul(extra));
-        let (reply, mut child) = call_backend(command.program, command.args, timeout, line)?;
+        let (reply, mut child) = call_backend(
+            command.program,
+            command.args,
+            &command.extra_env,
+            timeout,
+            line,
+        )?;
         let WorkerResponse { response, rendered } = reply;
         let before = jobs.len();
         let result = if !response.ok {
@@ -1116,6 +1444,18 @@ pub fn synthesize_vocals_with(
     backend: &VocalBackend,
     fresh: bool,
 ) -> Result<VocalRenderOutput, VocalError> {
+    synthesize_vocals_with_piece(request, cache, backend, None, fresh)
+}
+
+/// Like [`synthesize_vocals_with`], also forwarding `piece_root` (and its piece-local
+/// `vocals.json` when `$MZ_VOCAL_CONFIG` is unset) to the spawned external worker.
+pub fn synthesize_vocals_with_piece(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+    backend: &VocalBackend,
+    piece_root: Option<&Path>,
+    fresh: bool,
+) -> Result<VocalRenderOutput, VocalError> {
     validate(request)?;
     let frames = request.total_frames as usize;
     let phrases = phrases::plan(request);
@@ -1161,6 +1501,7 @@ pub fn synthesize_vocals_with(
             let command = Backend {
                 program,
                 args,
+                extra_env: worker_env_for_piece(cache, piece_root),
                 timeout: *timeout,
             };
             run_jobs(&command, cache, jobs, &mut audio)?;
@@ -1186,7 +1527,7 @@ pub fn synthesize_vocals_with(
         return Ok(hit);
     }
     let mono = vocal_formant::render(request);
-    let audio_path = cache.store(
+    let audio_path = cache.store_builtin(
         &VocalCache::key(request),
         request.sample_rate,
         (&mono, &mono),
@@ -1203,22 +1544,124 @@ pub fn synthesize_vocals_with(
     })
 }
 
+/// Non-blocking cache-first vocal assembly for live interactive playback (such as `mz desk`).
+///
+/// Never spawns an external synthesis backend and never writes to the external phrase LRU:
+/// - When every phrase is cached, returns the assembled external audio (`cache_hit: true`).
+/// - When some phrases are cached and others are missing, uses the cached external audio for
+///   hits and fills only the missing phrases with fast in-memory built-in formant synthesis.
+/// - When no phrases are cached, renders the built-in formant preview (memoized only in the
+///   isolated `builtin/` subdir).
+pub fn synthesize_vocals_cached_or_preview(
+    request: &VocalSynthRequest,
+    cache_dir: Option<&Path>,
+) -> Result<VocalRenderOutput, VocalError> {
+    let cache = match cache_dir {
+        Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
+        None => VocalCache::open_default_configured()?,
+    };
+    synthesize_vocals_cached_or_preview_with(request, &cache)
+}
+
+/// Like [`synthesize_vocals_cached_or_preview`] using an explicit [`VocalCache`].
+pub fn synthesize_vocals_cached_or_preview_with(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+) -> Result<VocalRenderOutput, VocalError> {
+    validate(request)?;
+    let frames = request.total_frames as usize;
+    let phrases = phrases::plan(request);
+    let mut audio = BTreeMap::new();
+    for phrase in &phrases {
+        if let Some(hit) = cache.lookup_phrase(&phrase.request) {
+            audio.insert(phrase.request.request_digest.clone(), hit);
+        }
+    }
+    let renders: Vec<_> = phrases
+        .iter()
+        .map(|p| VocalPhraseRender {
+            start_frame: p.start_frame,
+            digest: p.request.request_digest.clone(),
+            cache_hit: audio.contains_key(&p.request.request_digest),
+        })
+        .collect();
+    let any_cached = renders.iter().any(|r| r.cache_hit);
+    let all_cached = !renders.is_empty() && renders.iter().all(|r| r.cache_hit);
+
+    if any_cached {
+        if !all_cached {
+            for phrase in &phrases {
+                let digest = &phrase.request.request_digest;
+                if !audio.contains_key(digest) {
+                    let mono = vocal_formant::render(&phrase.request);
+                    audio.insert(digest.clone(), (mono.clone(), mono));
+                }
+            }
+        }
+        let (left, right) = assemble(frames, &phrases, &audio);
+        return Ok(VocalRenderOutput {
+            sample_rate: request.sample_rate,
+            left,
+            right,
+            source: VocalSource::ExternalBackend,
+            cache_hit: all_cached,
+            audio_path: None,
+            phrases: renders,
+        });
+    }
+
+    if let Some(hit) = cache.lookup_builtin(request) {
+        return Ok(hit);
+    }
+    let mono = vocal_formant::render(request);
+    let audio_path = cache.store_builtin(
+        &VocalCache::key(request),
+        request.sample_rate,
+        (&mono, &mono),
+        vocal_formant::VERSION,
+    )?;
+    Ok(VocalRenderOutput {
+        sample_rate: request.sample_rate,
+        left: mono.clone(),
+        right: mono,
+        source: VocalSource::BuiltinFormant,
+        cache_hit: false,
+        audio_path,
+        phrases: Vec::new(),
+    })
+}
+
+/// Renders `request` with the backend selected for `piece_root` (`$MZ_VOCAL_BACKEND` ->
+/// `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json` -> `$XDG_CONFIG_HOME/mz/vocals.json`),
+/// cached under `cache_dir` (default `$MZ_VOCAL_CACHE_DIR` or `$XDG_CACHE_HOME/mz/vocals`),
+/// returning both the rendered audio and backend resolution metadata.
+pub fn synthesize_vocals_resolved_for_piece(
+    request: &VocalSynthRequest,
+    piece_root: Option<&Path>,
+    cache_dir: Option<&Path>,
+    fresh: bool,
+) -> Result<(VocalRenderOutput, VocalBackendResolution), VocalError> {
+    let cache = match cache_dir {
+        Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
+        None => VocalCache::open_default_configured()?,
+    };
+    let resolution = VocalBackend::resolve_for_piece(piece_root);
+    let output =
+        synthesize_vocals_with_piece(request, &cache, &resolution.backend, piece_root, fresh)?;
+    Ok((output, resolution))
+}
+
 /// Renders `request` with the backend selected by `$MZ_VOCAL_BACKEND` or
 /// `$XDG_CONFIG_HOME/mz/vocals.json`, cached under `cache_dir` (default
-/// `$XDG_CACHE_HOME/mz/vocals`), returning both the rendered audio and backend
-/// resolution metadata so callers can warn on built-in formant fallback.
+/// `$MZ_VOCAL_CACHE_DIR` or `$XDG_CACHE_HOME/mz/vocals`), returning both the
+/// rendered audio and backend resolution metadata so callers can warn on built-in
+/// formant fallback.
 pub fn synthesize_vocals_resolved(
     request: &VocalSynthRequest,
     cache_dir: Option<&Path>,
     fresh: bool,
 ) -> Result<(VocalRenderOutput, VocalBackendResolution), VocalError> {
-    let cache = match cache_dir {
-        Some(root) => VocalCache::new(root, DEFAULT_VOCAL_CACHE_BYTES)?,
-        None => VocalCache::open_default(DEFAULT_VOCAL_CACHE_BYTES)?,
-    };
-    let resolution = VocalBackend::resolve_from_env();
-    let output = synthesize_vocals_with(request, &cache, &resolution.backend, fresh)?;
-    Ok((output, resolution))
+    synthesize_vocals_resolved_for_piece(request, None, cache_dir, fresh)
 }
 
 /// Renders `request` with the built-in formant synthesizer (for explicit
@@ -1229,15 +1672,15 @@ pub fn synthesize_vocals_builtin(
     fresh: bool,
 ) -> Result<VocalRenderOutput, VocalError> {
     let cache = match cache_dir {
-        Some(root) => VocalCache::new(root, DEFAULT_VOCAL_CACHE_BYTES)?,
-        None => VocalCache::open_default(DEFAULT_VOCAL_CACHE_BYTES)?,
+        Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
+        None => VocalCache::open_default_configured()?,
     };
     synthesize_vocals_with(request, &cache, &VocalBackend::Builtin, fresh)
 }
 
 /// Renders `request` with the backend selected by `$MZ_VOCAL_BACKEND` or
 /// `$XDG_CONFIG_HOME/mz/vocals.json`, cached under `cache_dir` (default
-/// `$XDG_CACHE_HOME/mz/vocals`).
+/// `$MZ_VOCAL_CACHE_DIR` or `$XDG_CACHE_HOME/mz/vocals`).
 pub fn synthesize_vocals(
     request: &VocalSynthRequest,
     cache_dir: Option<&Path>,

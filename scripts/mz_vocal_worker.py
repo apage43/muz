@@ -390,10 +390,17 @@ def midi_hz(midi: Any) -> np.ndarray:
 def _candidate_config_paths() -> List[Path]:
     paths: List[Path] = []
     env_cfg = os.environ.get("MZ_VOCAL_CONFIG")
-    if env_cfg:
-        paths.append(Path(env_cfg).expanduser())
+    if env_cfg and env_cfg.strip():
+        paths.append(Path(env_cfg.strip()).expanduser())
+    piece_root = os.environ.get("MZ_PIECE_ROOT")
+    if piece_root and piece_root.strip():
+        root = Path(piece_root.strip()).expanduser()
+        for name in ("vocals.json", "voices.json"):
+            cand = root / name
+            if cand not in paths:
+                paths.append(cand)
     cfg_dir = _xdg_config_dir() / "mz"
-    for name in ("voices.json", "vocals.json"):
+    for name in ("vocals.json", "voices.json"):
         cand = cfg_dir / name
         if cand not in paths:
             paths.append(cand)

@@ -44,6 +44,32 @@ impl VocalAudioBuffer {
         Self::new(render.sample_rate, render.left, render.right)
     }
 
+    /// Wraps `render`, resampling smoothly to `target_sample_rate` when the playback
+    /// hardware runs at a different rate than the canonical cached vocal sample rate.
+    pub fn from_render_resampled(
+        render: VocalRenderOutput,
+        target_sample_rate: u32,
+    ) -> Result<Self, VocalError> {
+        if target_sample_rate == 0 {
+            return Err(VocalError::InvalidRequest);
+        }
+        if render.sample_rate == target_sample_rate {
+            return Self::from_render(render);
+        }
+        if render.left.len() != render.right.len() {
+            return Err(VocalError::ChannelLengthMismatch {
+                left: render.left.len(),
+                right: render.right.len(),
+            });
+        }
+        if render.sample_rate == 0 {
+            return Err(VocalError::InvalidRequest);
+        }
+        let left = resample_channel(&render.left, render.sample_rate, target_sample_rate);
+        let right = resample_channel(&render.right, render.sample_rate, target_sample_rate);
+        Self::new(target_sample_rate, left, right)
+    }
+
     /// Loads a PCM or float WAV already at `sample_rate`; mono is duplicated.
     pub fn load_wav(path: &Path, sample_rate: u32) -> Result<Self, VocalError> {
         let file = std::fs::File::open(path)?;
@@ -90,6 +116,36 @@ impl VocalAudioBuffer {
                 (hash ^ u64::from(sample.to_bits())).wrapping_mul(0x100_0000_01b3)
             })
     }
+}
+
+fn resample_channel(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if src.is_empty() || src_rate == dst_rate {
+        return src.to_vec();
+    }
+    let out_len = ((src.len() as f64) * f64::from(dst_rate) / f64::from(src_rate)).round() as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let step = f64::from(src_rate) / f64::from(dst_rate);
+    let last = src.len() - 1;
+    let at = |i: isize| src[i.clamp(0, last as isize) as usize];
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * step;
+        let idx = pos.floor() as isize;
+        let t = (pos - idx as f64) as f32;
+        // Catmull-Rom cubic interpolation for clean pitch/timing preservation.
+        let y0 = at(idx - 1);
+        let y1 = at(idx);
+        let y2 = at(idx + 1);
+        let y3 = at(idx + 2);
+        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let a2 = -0.5 * y0 + 0.5 * y2;
+        let a3 = y1;
+        out.push(((a0 * t + a1) * t + a2) * t + a3);
+    }
+    out
 }
 
 fn copy_from(source: &[f32], position: i64, out: &mut [f32]) {

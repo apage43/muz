@@ -1127,3 +1127,212 @@ fn public_entry_point_loads_vocals_json_when_env_unset() {
         "BuiltinFormant"
     );
 }
+
+#[test]
+fn piece_local_vocals_json_precedence_and_relative_backend_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let home = dir.path().join("home");
+    let piece = dir.path().join("my_piece");
+    let mz_cfg = xdg.join("mz");
+    fs::create_dir_all(&mz_cfg).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(piece.join("prompts")).unwrap();
+    fs::write(piece.join("custom_worker.py"), "# worker").unwrap();
+    fs::write(piece.join("prompts/lead.wav"), b"wav").unwrap();
+    fs::write(mz_cfg.join("global_lead.wav"), b"wav").unwrap();
+
+    // Global config defines a default backend and a global voice with the same name.
+    fs::write(
+        mz_cfg.join("vocals.json"),
+        r#"{
+            "backends": {
+                "soulx": { "command": ["~/global_venv/bin/python", "~/global_worker.py"] }
+            },
+            "voices": {
+                "shared_voice": { "prompt_wav": "global_lead.wav", "prompt_text": "global", "cfg": 2.5 },
+                "global_only": { "prompt_wav": "global_lead.wav", "prompt_text": "only" }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // Piece-local vocals.json overrides both backend (with relative ./custom_worker.py) and voice.
+    fs::write(
+        piece.join("vocals.json"),
+        r#"{
+            "backends": {
+                "soulx": { "command": ["~/venv/bin/python", "./custom_worker.py", "--mode", "score"] }
+            },
+            "default_prompt_dir": "./prompts",
+            "voices": {
+                "shared_voice": {
+                    "prompt_wav": "lead.wav",
+                    "prompt_text": "piece",
+                    "control": "score",
+                    "cfg": 4.2,
+                    "steps": 48,
+                    "seed": 109,
+                    "phrase_gap_s": 0.65
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let env_lookup = |k: &str| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    };
+
+    // 1. Piece-local backend wins over global and resolves `./custom_worker.py` against piece dir.
+    let res = VocalBackend::resolve_for_piece_with(Some(&piece), env_lookup);
+    assert_eq!(
+        res.origin,
+        VocalBackendOrigin::ConfigFile {
+            path: piece.join("vocals.json"),
+            backend_name: "soulx".to_owned(),
+        }
+    );
+    match &res.backend {
+        VocalBackend::Command { program, args, .. } => {
+            assert_eq!(program, &home.join("venv/bin/python"));
+            assert_eq!(
+                args,
+                &vec![
+                    piece.join("custom_worker.py").into_os_string(),
+                    OsString::from("--mode"),
+                    OsString::from("score"),
+                ]
+            );
+        }
+        other => panic!("expected piece-local Command backend, got {other:?}"),
+    }
+
+    // 2. Piece-local voice profile wins over global and extracts control/cfg/steps/seed/phrase_gap_s.
+    let resolved = resolve_voice_config_for_piece_with("shared_voice", Some(&piece), env_lookup)
+        .expect("piece-local voice resolves");
+    assert_eq!(
+        resolved.prompt_wav,
+        piece.join("prompts/lead.wav").to_string_lossy()
+    );
+    assert_eq!(resolved.prompt_text.as_deref(), Some("piece"));
+    assert_eq!(resolved.control_mode.as_deref(), Some("score"));
+    assert_eq!(resolved.cfg, Some(4.2));
+    assert_eq!(resolved.steps, Some(48));
+    assert_eq!(resolved.seed, Some(109));
+    assert_eq!(resolved.phrase_gap_s, Some(0.65));
+
+    // 3. Unknown voice in piece-local config falls through cleanly to global vocals.json.
+    let fallback = resolve_voice_config_for_piece_with("global_only", Some(&piece), env_lookup)
+        .expect("global fallback voice resolves");
+    assert_eq!(fallback.prompt_text.as_deref(), Some("only"));
+
+    // 4. Piece-local vocals.json with voices only (no backends) falls through to global backend.
+    fs::write(
+        piece.join("vocals.json"),
+        r#"{ "default_prompt_dir": "./prompts", "voices": { "shared_voice": { "prompt_wav": "lead.wav" } } }"#,
+    )
+    .unwrap();
+    let res_global = VocalBackend::resolve_for_piece_with(Some(&piece), env_lookup);
+    assert_eq!(
+        res_global.origin,
+        VocalBackendOrigin::ConfigFile {
+            path: mz_cfg.join("vocals.json"),
+            backend_name: "soulx".to_owned(),
+        }
+    );
+
+    // 5. Explicit MZ_VOCAL_CACHE_DIR overrides XDG_CACHE_HOME.
+    let cache_dir = default_vocal_cache_dir_with(|k| match k {
+        VOCAL_CACHE_DIR_ENV => Some(OsString::from("~/shared-vocals")),
+        "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    });
+    assert_eq!(cache_dir, Some(home.join("shared-vocals")));
+}
+
+#[test]
+fn builtin_cache_is_isolated_from_external_phrases_and_preview_is_non_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    // Small budget: external phrase is ~800 KB, builtin renders are ~1.9 MB each.
+    let cache = VocalCache::new(dir.path().join("cache"), 2_000_000).unwrap();
+    let backend = mock_backend(dir.path(), BATCHED);
+
+    // 1. Render and cache two external phrases.
+    let first = synthesize_vocals_with(&song(), &cache, &backend, false).unwrap();
+    assert_eq!(first.source, VocalSource::ExternalBackend);
+    assert_eq!(calls(dir.path()), 1);
+
+    // 2. Render several built-in formant previews — must live in `builtin/` and NEVER evict external phrases!
+    for i in 0..4 {
+        let mut r = request(&format!("formant_{i}"), vec![note(0.1, 0.5, 60.0, &["AA"])]);
+        r.total_frames = u64::from(RATE) * 4;
+        let out = synthesize_vocals_with(&r, &cache, &VocalBackend::Builtin, false).unwrap();
+        assert_eq!(out.source, VocalSource::BuiltinFormant);
+        assert!(out.audio_path.unwrap().starts_with(cache.root().join("builtin")));
+    }
+
+    // 3. Cached-or-preview returns 100% external hit without invoking the backend.
+    let preview_hit = synthesize_vocals_cached_or_preview_with(&song(), &cache).unwrap();
+    assert_eq!(preview_hit.source, VocalSource::ExternalBackend);
+    assert!(preview_hit.cache_hit);
+    assert_eq!(calls(dir.path()), 1);
+
+    // 4. Editing one phrase yields a partial hit: phrase 0 keeps external audio, phrase 1 gets
+    //    in-memory formant preview, and the external backend is NEVER spawned.
+    let mut edited = song();
+    edited.notes[0].lyric = "edited".into();
+    let partial = synthesize_vocals_cached_or_preview_with(&edited, &cache).unwrap();
+    assert_eq!(partial.source, VocalSource::ExternalBackend);
+    assert!(!partial.cache_hit);
+    assert_eq!(
+        partial.phrases.iter().map(|p| p.cache_hit).collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    assert_eq!(calls(dir.path()), 1);
+    placed_at(&partial.left, 9_600);
+}
+
+#[test]
+fn external_worker_receives_piece_local_config_and_cache_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = dir.path().join("piece_dir");
+    fs::create_dir_all(&piece).unwrap();
+    let piece_cfg = piece.join("vocals.json");
+    fs::write(&piece_cfg, r#"{"voices":{}}"#).unwrap();
+
+    let cache = VocalCache::new(dir.path().join("shared_cache"), 16 << 20).unwrap();
+    let env_dump = dir.path().join("worker_env.txt");
+    let script_body = format!(
+        r#"read -r line
+printf 'CACHE=%s\nCONFIG=%s\nROOT=%s\n' "$MZ_VOCAL_CACHE_DIR" "$MZ_VOCAL_CONFIG" "$MZ_PIECE_ROOT" > "{}"
+out=$(printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | head -n1 | cut -d'"' -f4)
+cp voice.wav "$out"
+id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | head -n1 | cut -d'"' -f4)
+printf '{{"ok":true,"rendered":["%s"]}}\n' "$id""#,
+        env_dump.display()
+    );
+    let backend = mock_backend(dir.path(), &script_body);
+    let out = synthesize_vocals_with_piece(&phrase(), &cache, &backend, Some(&piece), false)
+        .unwrap();
+    assert_eq!(out.source, VocalSource::ExternalBackend);
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(
+        dumped.contains(&format!("CACHE={}", cache.root().display())),
+        "dumped env: {dumped}"
+    );
+    assert!(
+        dumped.contains(&format!("ROOT={}", piece.display())),
+        "dumped env: {dumped}"
+    );
+    // When parent env doesn't override MZ_VOCAL_CONFIG, piece-local vocals.json is forwarded.
+    if std::env::var_os(VOCAL_CONFIG_ENV).is_none() {
+        assert!(
+            dumped.contains(&format!("CONFIG={}", piece_cfg.display())),
+            "dumped env: {dumped}"
+        );
+    }
+}

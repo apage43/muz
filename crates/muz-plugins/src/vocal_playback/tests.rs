@@ -186,3 +186,39 @@ fn synthesized_vocals_stream_bit_exactly() {
     assert_eq!(streamed, expected);
     assert!(streamed.iter().any(|&s| s.abs() > 0.05));
 }
+
+#[test]
+fn resampled_buffer_matches_target_rate_and_duration() {
+    let n = 48_000;
+    let left: Vec<f32> = (0..n)
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.5)
+        .collect();
+    let render = crate::vocal_runner::VocalRenderOutput {
+        sample_rate: 48_000,
+        left: left.clone(),
+        right: left,
+        source: crate::vocal_runner::VocalSource::ExternalBackend,
+        cache_hit: true,
+        audio_path: None,
+        phrases: Vec::new(),
+    };
+    let resampled = VocalAudioBuffer::from_render_resampled(render, 44_100).unwrap();
+    assert_eq!(resampled.sample_rate(), 44_100);
+    assert_eq!(resampled.frames(), 44_100);
+    assert!(
+        resampled
+            .left()
+            .iter()
+            .all(|s| s.is_finite() && s.abs() <= 0.55)
+    );
+    let mid_rms = (resampled.left()[10_000..30_000]
+        .iter()
+        .map(|s| s * s)
+        .sum::<f32>()
+        / 20_000.0)
+        .sqrt();
+    assert!(
+        (mid_rms - 0.5 / 2.0_f32.sqrt()).abs() < 0.02,
+        "mid_rms={mid_rms}"
+    );
+}

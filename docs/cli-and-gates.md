@@ -36,11 +36,15 @@ Section renders (`mz render --section chorus#2`) avoid re-rendering from bar 1 w
 
 ---
 
-### Vocal Synthesis Phrases & Cache
+### Vocal Synthesis Phrases, Config & Cache
 
-An external vocal backend renders a track one phrase at a time. A phrase ends at a rest of at least `phrase_gap_s` (default 0.5 s). A phrase that would sing for more than 22 s is divided at its longest rest (of 50 ms or more) among those leaving the first part within the limit; equal rests resolve to the latest, and with no such rest the cut falls at the latest note that fits. Slurs and hyphenated words are never divided.
+An external vocal backend renders a track one phrase at a time at a canonical 48 kHz sample rate. A phrase ends at a rest of at least `phrase_gap_s` (default 0.5 s). A phrase that would sing for more than 22 s is divided at its longest rest (of 50 ms or more) among those leaving the first part within the limit; equal rests resolve to the latest, and with no such rest the cut falls at the latest note that fits. Slurs and hyphenated words are never divided.
 
-External audio is cached per phrase only, and every command assembles tracks from those entries, so what `mz vocals --fresh` synthesizes with an external backend is what the next `mz render` plays. Built-in formant renders are cached per track. Without a backend, external phrases that cover a whole track are preferred over the formant voice, also after `mz vocals --fresh` has written a formant WAV.
+Both `mz` CLI commands (`mz vocals`, `mz render`, `mz stems`) and `mz desk` share one request builder, one configuration resolution order, and one phrase cache:
+
+- **Backend resolution:** `$MZ_VOCAL_BACKEND` -> `$MZ_VOCAL_CONFIG` (if it declares `default_backend` or `backends`) -> `<piece_root>/vocals.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` (`~/.config/mz/vocals.json`) -> built-in formant fallback. Relative command paths in a `vocals.json` file resolve against the directory containing that file.
+- **Voice profile resolution:** `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json` -> `<piece_root>/voices.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` -> `$XDG_CONFIG_HOME/mz/voices.json`. Voice defaults (`prompt_wav`, `prompt_text`, `control`, `cfg`, `steps`, `seed`, `phrase_gap_s`) populate the synthesis request whenever not explicitly overridden in `.mz`, and `<piece_root>/vocals.json` is forwarded as `MZ_VOCAL_CONFIG` to the spawned worker when `$MZ_VOCAL_CONFIG` is unset.
+- **Shared phrase cache:** External audio is cached per phrase under `$MZ_VOCAL_CACHE_DIR` (default `$XDG_CACHE_HOME/mz/vocals`, default budget 8 GiB, overridable via `$MZ_VOCAL_CACHE_MAX_BYTES`), and every command assembles tracks from those entries (resampling in memory if live audio hardware runs at another sample rate). Built-in formant previews live in an isolated `builtin/` subdirectory (256 MiB cap) so formant fallbacks never evict external vocal renders. Without a backend, cached external phrases are preferred over the formant voice; `mz desk` loads cached external phrases immediately without blocking on GPU synthesis and offers an on-demand synthesize button for any uncached phrases.
 
 ---
 
@@ -84,6 +88,6 @@ External audio is cached per phrase only, and every command assembles tracks fro
 | Purpose | Path |
 | --- | --- |
 | Installed sample packs (SFZ & multi-samples) | `$XDG_DATA_HOME/mz/packs/` (`~/.local/share/mz/packs/`) |
-| User configuration, `plugins.json`, & `voices.json` | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) |
-| Bounded LRU WavPack stem & vocal caches | `$XDG_CACHE_HOME/mz/{stems,vocals}/` (`~/.cache/mz/`) |
+| User configuration, `plugins.json`, `vocals.json`, & `voices.json` | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) |
+| Bounded LRU WavPack stem & vocal caches (`$MZ_VOCAL_CACHE_DIR` overrides vocals) | `$XDG_CACHE_HOME/mz/{stems,vocals}/` (`~/.cache/mz/`) |
 | Daemon IPC socket & telemetry shared memory | `$XDG_RUNTIME_DIR/mz/` |
