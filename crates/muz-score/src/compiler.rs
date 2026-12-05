@@ -11,7 +11,7 @@ use crate::eval::{
     PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
-use crate::memo::CompileMemo;
+use crate::memo::{BodyMemo, BodySite, CompileMemo};
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
@@ -892,6 +892,28 @@ struct OverrideStep {
     place: String,
 }
 
+/// Whether a later step of part `name` (a declaration's body and pattern expression, or
+/// an override's body) reads what the part holds so far, directly or through the
+/// `let`s and `fn`s it calls.
+fn reads_part_so_far(
+    name: &str,
+    mod_key: &str,
+    body: &PartBody,
+    pattern_expr: Option<&Expr>,
+    scopes: &Scopes,
+    dep_graph: &DepGraph,
+) -> bool {
+    let mut free = FreeVars::default();
+    free.part_body(body);
+    for e in pattern_expr.into_iter().chain(&body.lyrics_expr) {
+        free.expr(e);
+    }
+    dep_graph
+        .needs_of(scopes, mod_key, &free)
+        .parts
+        .contains(name)
+}
+
 /// Exposes a part as a first-class pattern value to every module of the piece.
 fn publish_part(
     name: &str,
@@ -996,6 +1018,7 @@ fn lower_part_decl(
     spine: &FormSpine,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
+    bodies: &mut BodyMemo,
 ) {
     let vm = part_kind_to_voice_mode(&p.kind);
     let level = section_level(p.section.as_ref());
@@ -1212,21 +1235,35 @@ fn lower_part_decl(
             .or(covered.first().map(|s| s.meter))
             .unwrap_or(Meter { beats: 4, unit: 4 });
         let mut written = span.start;
-        let lowered = lower_part_body(
-            &p.name.name,
-            &p.body,
-            lyrics.as_ref(),
-            span.start,
-            if open_end { OPEN_END } else { span.end },
-            local_meter,
-            spine,
-            mod_key,
-            eval,
-            &scope,
-            &place,
-            diagnostics,
-            &mut written,
-        );
+        let end = if open_end { OPEN_END } else { span.end };
+        let site = BodySite {
+            file: mod_key,
+            part: &p.name.name,
+            body: &p.body,
+            lyrics: lyrics.as_ref().map(|(text, _)| text.as_str()),
+            start: span.start,
+            end,
+            meter: local_meter,
+            scope: &scope,
+            place: &place,
+        };
+        let lowered = bodies.lower(site, eval, diagnostics, &mut written, |eval, diags, w| {
+            lower_part_body(
+                &p.name.name,
+                &p.body,
+                lyrics.as_ref(),
+                span.start,
+                end,
+                local_meter,
+                spine,
+                mod_key,
+                eval,
+                &scope,
+                &place,
+                diags,
+                w,
+            )
+        });
         state.written_end = state.written_end.max(written);
         for sec in covered {
             record_section_voice_mode(
@@ -1286,6 +1323,7 @@ fn apply_override(
     spine: &FormSpine,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
+    bodies: &mut BodyMemo,
 ) {
     let sec = &step.section;
     let (win_start, win_end) = (step.window.start, step.window.end);
@@ -1317,21 +1355,34 @@ fn apply_override(
     for d in clause_errors {
         push_unique(diagnostics, d);
     }
-    let lowered = lower_part_body(
-        &ov.part.name,
-        &ov.body,
-        lyrics.as_ref(),
-        win_start,
-        win_end,
-        local_meter,
-        spine,
-        mod_key,
-        eval,
-        &scope,
-        &step.place,
-        diagnostics,
-        &mut written,
-    );
+    let site = BodySite {
+        file: mod_key,
+        part: &ov.part.name,
+        body: &ov.body,
+        lyrics: lyrics.as_ref().map(|(text, _)| text.as_str()),
+        start: win_start,
+        end: win_end,
+        meter: local_meter,
+        scope: &scope,
+        place: &step.place,
+    };
+    let lowered = bodies.lower(site, eval, diagnostics, &mut written, |eval, diags, w| {
+        lower_part_body(
+            &ov.part.name,
+            &ov.body,
+            lyrics.as_ref(),
+            win_start,
+            win_end,
+            local_meter,
+            spine,
+            mod_key,
+            eval,
+            &scope,
+            &step.place,
+            diags,
+            w,
+        )
+    });
     let ov_opts = lowered.vocal_opts;
     if !ov_opts.is_empty() {
         let enclosing = state
@@ -1422,6 +1473,7 @@ fn compile_pass(
     let CompileMemo {
         query_db,
         patches: patch_memo,
+        bodies: body_memo,
     } = memo;
     let mut diagnostics = Vec::new();
     let mut analyses: Vec<(PathBuf, &ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
@@ -1448,6 +1500,7 @@ fn compile_pass(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    body_memo.start_pass(&analyses);
 
     // Pre-scan top-level piece declarations (pure AST scan, no evaluation yet) so
     // `FormSpine` (`section()`, `sections()`, `at()`, `harmony()`) and piece tempo
@@ -2180,6 +2233,7 @@ fn compile_pass(
         ringing: BTreeMap::new(),
         written_end: ScoreTick::ZERO,
     };
+    body_memo.set_env(&spine, &eval);
     let mut pending_parts: Vec<String> = part_order.clone();
     let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
     let mut done_lets: BTreeSet<NodeKey> = BTreeSet::new();
@@ -2226,10 +2280,27 @@ fn compile_pass(
             progressed = true;
             let no_levels = BTreeMap::new();
             let levels = part_levels.get(&name).unwrap_or(&no_levels);
+            // Publishing copies the part's whole pattern, so a step whose value nothing can
+            // observe is not published: one homed in a project module (the next publication
+            // overwrites every env it wrote) that no later step of this part reads.
+            let is_project = |m: &str| scopes.modules.get(m).is_some_and(|s| s.is_project);
+            let mut unpublished: Option<&str> = None;
             let mut ordinal = 0;
             for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
                 if p.name.name != name {
                     continue;
+                }
+                if let Some(home) = unpublished
+                    && reads_part_so_far(
+                        &name,
+                        mod_key,
+                        &p.body,
+                        p.pattern_expr.as_ref(),
+                        &scopes,
+                        &dep_graph,
+                    )
+                {
+                    publish_part(&name, home, &state, &scopes, &mut eval);
                 }
                 lower_part_decl(
                     &mut state,
@@ -2242,12 +2313,21 @@ fn compile_pass(
                     &spine,
                     &mut eval,
                     &mut diagnostics,
+                    body_memo,
                 );
-                publish_part(&name, mod_key, &state, &scopes, &mut eval);
+                unpublished = is_project(mod_key).then_some(mod_key.as_str());
+                if unpublished.is_none() {
+                    publish_part(&name, mod_key, &state, &scopes, &mut eval);
+                }
                 ordinal += 1;
             }
             for step in override_steps.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
                 let (mod_key, ov) = &override_decls[step.decl];
+                if let Some(home) = unpublished
+                    && reads_part_so_far(&name, mod_key, &ov.body, None, &scopes, &dep_graph)
+                {
+                    publish_part(&name, home, &state, &scopes, &mut eval);
+                }
                 let ordinal = override_decls[..step.decl]
                     .iter()
                     .filter(|(_, o)| o.part.name == name)
@@ -2262,8 +2342,15 @@ fn compile_pass(
                     &spine,
                     &mut eval,
                     &mut diagnostics,
+                    body_memo,
                 );
-                publish_part(&name, mod_key, &state, &scopes, &mut eval);
+                unpublished = is_project(mod_key).then_some(mod_key.as_str());
+                if unpublished.is_none() {
+                    publish_part(&name, mod_key, &state, &scopes, &mut eval);
+                }
+            }
+            if let Some(home) = unpublished {
+                publish_part(&name, home, &state, &scopes, &mut eval);
             }
             lowered_parts.insert(name);
         }
@@ -3360,12 +3447,13 @@ fn resolve_part_lyrics(
 }
 
 /// What lowering one part body into one place produced.
-struct BodyLowering {
+#[derive(Clone, Debug)]
+pub(crate) struct BodyLowering {
     events: Vec<ScoreEvent>,
     syllables: Vec<crate::SyllableSpan>,
     perf: PartPerformanceData,
     /// The placed notes, published as the part's pattern value.
-    pattern: PatternVal,
+    pub(crate) pattern: PatternVal,
     vocal_opts: VocalSynthOptions,
     /// Voicings that ring on past their written length.
     ringing: Vec<DefId>,

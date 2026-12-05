@@ -24,7 +24,7 @@ pub use lens::{
     recompile_with_sources, render_score_override, verify_param_written,
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
-pub use memo::{CompileSession, RecompileReport, RecomputedPatch};
+pub use memo::{CompileSession, RecompileReport, RecomputedBody, RecomputedPatch};
 pub use perf_meta::{
     CheckAssertionResult, ExpressCurve, ModifierError, ModifierScope, PartPerformanceData,
     PerformModifier, ScoreGesture, TonePerformanceMeta, articulation_effect, expression_lane_slot,
