@@ -730,6 +730,13 @@ pub trait PluginController {
     fn render_mode(&self) -> Option<RenderMode> {
         None
     }
+    /// Raised by the plugin when it must be deactivated and activated again
+    /// (CLAP `request_restart`, `latency.changed` or a parameter info rescan;
+    /// VST3 `restartComponent` for latency, I/O or reload); cleared by
+    /// `activate`. `None` when the plugin cannot ask.
+    fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 // ============================================================================
@@ -749,6 +756,8 @@ struct HostedSlot {
     ui_edits: Vec<ParamEvent>,
     active: bool,
     settings: Settings,
+    /// Arguments of the latest activation, reused by `reactivate`.
+    last_activation: Option<(ActivationConfig, NodeId, u64)>,
 }
 
 /// Resolved `PluginDeviceOptions` kept for each activation.
@@ -977,6 +986,7 @@ impl MainThreadHost {
                 ui_edits: Vec::new(),
                 active: false,
                 settings: Settings::default(),
+                last_activation: None,
             },
         );
         Ok(handle)
@@ -1020,6 +1030,7 @@ impl MainThreadHost {
             return Err(HostError::AlreadyActive);
         }
         let activation = slot.controller.activate(config)?;
+        slot.last_activation = Some((config, node_id, input_digest));
         let (to_audio, params_in) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         let (params_out, from_audio) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         slot.to_audio = Some(to_audio);
@@ -1036,6 +1047,7 @@ impl MainThreadHost {
             (params_in, params_out),
         );
         kernel.translator.set_current(&current);
+        kernel.restart = slot.controller.restart_signal();
         kernel.set_bend_range(slot.settings.bend_range);
         kernel.set_keyswitch_mode(slot.settings.keyswitch_mode);
         kernel.set_legato_notes(slot.settings.legato_notes);
@@ -1048,6 +1060,44 @@ impl MainThreadHost {
             }
         }
         Ok(kernel)
+    }
+
+    /// Active plugins that asked to be restarted since their latest
+    /// activation, most often because their latency changed. For each, the
+    /// graph owner drops the plugin's kernel, calls [`Self::reactivate`] and
+    /// recompensates the graph with the new kernel's `latency_frames`. The
+    /// same request is visible lock-free on the kernel as
+    /// [`HostedPluginKernel::restart_requested`].
+    pub fn pending_restarts(&mut self) -> Result<Vec<PluginHandle>, HostError> {
+        self.guard.check()?;
+        Ok(self
+            .plugins
+            .iter()
+            .filter(|(_, slot)| {
+                slot.active
+                    && slot
+                        .controller
+                        .restart_signal()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+            })
+            .map(|(&handle, _)| handle)
+            .collect())
+    }
+
+    /// Deactivates the plugin and activates it again with the arguments of
+    /// its latest activation, returning the new kernel, whose
+    /// `latency_frames` is read afresh. The previous kernel must have been
+    /// dropped first ([`HostError::KernelAttached`] otherwise), so the plugin
+    /// is never reconfigured while it processes. Kernel settings applied after
+    /// `activate` (initial parameters, meter map, input digest) must be applied
+    /// again.
+    pub fn reactivate(&mut self, handle: PluginHandle) -> Result<HostedPluginKernel, HostError> {
+        let slot = self.slot(handle)?;
+        let (config, node_id, input_digest) = slot.last_activation.ok_or(HostError::NotActive)?;
+        if slot.active {
+            self.deactivate(handle)?;
+        }
+        self.activate_in_mode(handle, config, node_id, input_digest)
     }
 
     pub fn deactivate(&mut self, handle: PluginHandle) -> Result<(), HostError> {
@@ -2028,6 +2078,8 @@ pub struct HostedPluginKernel {
     initial: Box<[(ParamIdx, f64)]>,
     apply_initial: bool,
     meters: Box<[MeterSpan]>,
+    /// The controller's restart request flag.
+    restart: Option<Arc<AtomicBool>>,
 }
 
 impl HostedPluginKernel {
@@ -2055,6 +2107,7 @@ impl HostedPluginKernel {
             initial: Box::default(),
             apply_initial: false,
             meters: Box::default(),
+            restart: None,
         }
     }
 
@@ -2157,6 +2210,17 @@ impl HostedPluginKernel {
     /// then renders silence until the plugin is reactivated.
     pub fn sample_rate_matches(&self) -> bool {
         self.rate_matches
+    }
+
+    /// Whether the plugin asked to be restarted (for example because its
+    /// latency changed) since this kernel's activation. A lock-free load, safe
+    /// on the audio thread. The plugin keeps processing with its old
+    /// configuration until the graph owner drops this kernel and calls
+    /// [`MainThreadHost::reactivate`].
+    pub fn restart_requested(&self) -> bool {
+        self.restart
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 

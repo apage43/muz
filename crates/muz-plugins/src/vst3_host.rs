@@ -317,8 +317,16 @@ impl IHostApplicationTrait for HostApplication {
 #[derive(Default)]
 struct ComponentHandler {
     edits: Mutex<Vec<(u32, f64)>>,
-    restart_requested: AtomicBool,
+    restart_requested: Arc<AtomicBool>,
 }
+
+/// `restartComponent` flags that need the component deactivated and activated
+/// again: new latency, a new bus layout, a reload, or parameter ids that no
+/// longer match the host's slots. Value and title refreshes do not.
+const RESTART_FLAGS: int32 = RestartFlags_::kReloadComponent
+    | RestartFlags_::kIoChanged
+    | RestartFlags_::kLatencyChanged
+    | RestartFlags_::kParamIDMappingChanged;
 
 impl Class for ComponentHandler {
     type Interfaces = (IComponentHandler,);
@@ -341,8 +349,10 @@ impl IComponentHandlerTrait for ComponentHandler {
         kResultOk
     }
 
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
-        self.restart_requested.store(true, Ordering::Release);
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        if flags & RESTART_FLAGS != 0 {
+            self.restart_requested.store(true, Ordering::Release);
+        }
         kResultOk
     }
 }
@@ -1264,6 +1274,10 @@ impl PluginController for Vst3Controller {
 
     fn processor_attached(&self) -> bool {
         self.attached.load(Ordering::Acquire)
+    }
+
+    fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.instance.objects.handler.restart_requested.clone())
     }
 
     fn deactivate(&mut self) -> Result<(), HostError> {

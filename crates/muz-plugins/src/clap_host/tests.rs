@@ -17,6 +17,8 @@ thread_local! {
     static RENDER: Cell<Option<bool>> = const { Cell::new(None) };
     /// Non-zero exposes one note input port with these dialects.
     static DIALECTS: Cell<u32> = const { Cell::new(0) };
+    /// What the plugin reports through `clap.latency`.
+    static LATENCY_FRAMES: Cell<u32> = const { Cell::new(64) };
 }
 
 fn log(line: impl FnOnce() -> String) {
@@ -231,7 +233,7 @@ static AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports {
 };
 
 unsafe extern "C" fn latency(_: *const clap_plugin) -> u32 {
-    64
+    LATENCY_FRAMES.get()
 }
 static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency) };
 
@@ -1096,3 +1098,6 @@ fn sleeping_effect_wakes_on_signal_transport_and_host_request() {
     host.unload(handle).unwrap();
     take_log();
 }
+
+#[allow(non_snake_case)]
+mod P_plugins_restart;
