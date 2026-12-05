@@ -4,6 +4,9 @@
 //! track Freeze, background Render & Play, piece-first Source tree, and honest
 //! A/B/X + `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
+use crate::audition::{
+    AuditionGraph, AuditionKey, ChangeEvaluation, LiveAudition, evaluate_changes,
+};
 use crate::clock::LiveBindings;
 use crate::collab::{CollabScanner, CollabSnapshot, CollabStoreError, load_collab_snapshot};
 use crate::engine::{
@@ -472,6 +475,10 @@ pub enum BgCompletion {
     },
     VocalsSynthesized {
         result: Result<usize, String>,
+    },
+    AuditionEvaluated {
+        key: AuditionKey,
+        result: Result<Box<ChangeEvaluation>, String>,
     },
 }
 
@@ -1112,6 +1119,11 @@ pub struct DeskState {
     pub viewport: (f32, f32),
     pub silent: bool,
     pub revision: u64,
+    /// Bumped whenever the source workspace is replaced, so audition evaluations of an older
+    /// source are recognised as stale.
+    pub source_generation: u64,
+    /// Live audition of the pending records (see [`crate::audition`]).
+    pub audition: LiveAudition,
     pub lease_epoch: u64,
     pub lease_status: String,
     pub playing: bool,
@@ -1533,6 +1545,8 @@ impl DeskState {
             workspace: ws,
             topology: topo,
             revision: if project_root.is_some() { 0 } else { 1 },
+            source_generation: 0,
+            audition: LiveAudition::default(),
             project_root,
             compile_target_path,
             primary_library_root: None,
@@ -1680,7 +1694,7 @@ impl DeskState {
                 Ok(handle) => {
                     handle.send(EngineCmd::SetLooping(self.looping));
                     handle.send(EngineCmd::SetLoop(self.loop_span));
-                    let mix = compute_live_mix_state(&self.topology, &self.strips);
+                    let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
                     handle.send(EngineCmd::SetAllMix {
                         overrides: mix.overrides,
                         muted_edges: mix.muted_edges,
@@ -2105,6 +2119,9 @@ impl DeskState {
                         }
                     }
                 }
+                BgCompletion::AuditionEvaluated { key, result } => {
+                    self.install_audition(key, result);
+                }
                 BgCompletion::VocalsSynthesized { result } => {
                     self.synthesizing_vocals = false;
                     match result {
@@ -2222,6 +2239,11 @@ impl DeskState {
 
         self.workspace = ws.clone();
         self.topology = topo;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        // The engine is sent this source below; pending records are evaluated against it
+        // again by `sync_audition` at the end.
+        self.audition.playing = AuditionGraph::Source;
+        self.audition.loading = None;
         self.strips = new_strips;
         self.drum_tracks = new_drum_tracks;
         self.vocals = new_vocals;
@@ -2346,7 +2368,7 @@ impl DeskState {
             if reset_playhead {
                 eng.send(EngineCmd::SeekTick(prev_tick));
             }
-            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
             eng.send(EngineCmd::SetAllMix {
                 overrides: mix.overrides,
                 muted_edges: mix.muted_edges,
@@ -2356,6 +2378,7 @@ impl DeskState {
 
         self.set_status(status);
         self.sync_live_bindings();
+        self.sync_audition();
     }
 
     pub fn apply_pending_workspace(&mut self) {
@@ -3522,7 +3545,7 @@ impl DeskState {
 
     pub fn push_live_mix(&self) {
         if let Some(eng) = &self.engine {
-            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
             eng.send(EngineCmd::SetAllMix {
                 overrides: mix.overrides,
                 muted_edges: mix.muted_edges,
@@ -4479,19 +4502,20 @@ impl DeskState {
                 let res = (|| -> Result<Vec<BounceClip>, String> {
                     let clip_a = render_workspace_span_clip("Current source", &ws_a, span, sr)
                         .map_err(|e| format!("Failed rendering A: {e}"))?;
-                    let mut ws_b = ws_a.clone();
-                    for rec in &changes {
-                        apply_change_to_workspace(&mut ws_b, rec)
-                            .map_err(|e| format!("Failed applying edit for B: {e:?}"))?;
-                    }
-                    let recompiled = compile_mutated_workspace(
-                        &ws_b,
+                    // The same evaluation live audition plays and apply writes.
+                    let eval = evaluate_changes(
+                        &ws_a,
+                        &changes,
                         project_root.as_deref(),
                         compile_target.as_deref(),
                     )
                     .map_err(|e| format!("Failed compiling staged B: {e}"))?;
-                    let clip_b = render_workspace_span_clip("Pending edits", &recompiled, span, sr)
-                        .map_err(|e| format!("Failed rendering B: {e}"))?;
+                    if let Some((ulid, why)) = eval.failures.first() {
+                        return Err(format!("Failed applying edit {ulid} for B: {why}"));
+                    }
+                    let clip_b =
+                        render_workspace_span_clip("Pending edits", &eval.workspace, span, sr)
+                            .map_err(|e| format!("Failed rendering B: {e}"))?;
                     Ok(vec![clip_a, clip_b])
                 })();
                 let _ = tx.send(BgCompletion::AbxReady {
@@ -5689,6 +5713,15 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
         structural_change = true;
     }
 
+    // 0b. Keep the engine playing the pending records' evaluation (see `crate::audition`)
+    s.sync_audition();
+    if s.poll_audition_load() {
+        structural_change = true;
+    }
+    if s.audition.is_settling() {
+        tx.wake_after(Duration::from_millis(40));
+    }
+
     // 1. Drain background worker completions (PieceCompiled, EngineLoadReady, Freeze, Render & Play, Measure CPU, A/B/X, Vocals)
     if s.poll_background_jobs() {
         structural_change = true;
@@ -5895,7 +5928,7 @@ pub fn pick_default_source_path(
 
 /// Compile a mutated `CompiledWorkspace` cleanly using the piece's own entry file
 /// (writing multi-file workspaces into an isolated temp directory when needed).
-fn compile_mutated_workspace(
+pub(crate) fn compile_mutated_workspace(
     ws: &CompiledWorkspace,
     project_root: Option<&Path>,
     compile_target: Option<&Path>,
@@ -5923,25 +5956,34 @@ fn compile_mutated_workspace(
     let _guard = TmpCleanup(tmp_dir.clone());
     let mut target_in_tmp = None;
     for (p, content) in &ws.sources {
-        let rel = if let Some(root) = project_root
-            && let Ok(r) = p.strip_prefix(root)
-        {
-            r.to_path_buf()
-        } else {
-            p.file_name()
+        let rel = match project_root {
+            Some(root) => match p.strip_prefix(root) {
+                Ok(r) => r.to_path_buf(),
+                // Library modules outside the project (`std/`, packs) resolve through the
+                // import search path from anywhere; a copy at the temp root would instead
+                // become a stray piece file of a folder compile.
+                Err(_) => continue,
+            },
+            None => p
+                .file_name()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("piece.mz"))
+                .unwrap_or_else(|| PathBuf::from("piece.mz")),
         };
         let dest = tmp_dir.join(&rel);
         if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        let _ = std::fs::write(&dest, content);
+        std::fs::write(&dest, content).map_err(|e| format!("{}: {e}", dest.display()))?;
         if p == &entry {
             target_in_tmp = Some(dest);
         }
     }
-    let compile_p = target_in_tmp.unwrap_or(tmp_dir);
+    // A folder project compiles as a folder (every piece file in it), not as its entry file.
+    let folder_target = match (project_root, compile_target) {
+        (Some(root), Some(t)) if t.is_dir() => t.strip_prefix(root).ok().map(|r| tmp_dir.join(r)),
+        _ => None,
+    };
+    let compile_p = folder_target.or(target_in_tmp).unwrap_or(tmp_dir.clone());
     muz_score::compile_target(&compile_p).map_err(|d| format!("{d:?}"))
 }
 
@@ -5956,7 +5998,7 @@ fn is_bus_fader_stage(bus: &BusBinding, dev: &DeviceInstanceSpec) -> bool {
     dev.node_id == bus.node_id || dev.path == bus.bus_id
 }
 
-fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
+pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
     let mut strips = Vec::new();
 
     for (ti, tr) in topo.tracks.iter().enumerate() {

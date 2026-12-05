@@ -5,6 +5,7 @@
 //! vertical Source viewer, honest A/B/X Review rail, `muz-kb` playable Keys strip,
 //! and deterministic headless `--check-render` / `--check-engine`.
 
+pub mod audition;
 pub mod clock;
 pub mod collab;
 pub mod collab_view;

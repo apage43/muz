@@ -110,7 +110,9 @@ fn rtprio_soft_limit() -> Option<u64> {
     {
         return None;
     }
-    Some(lim.rlim_cur as u64)
+    #[allow(clippy::unnecessary_cast)] // `rlim_t` is not `u64` on every target
+    let limit = lim.rlim_cur as u64;
+    Some(limit)
 }
 
 /// The calling thread's scheduling policy, without the reset-on-fork flag.

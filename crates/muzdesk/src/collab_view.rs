@@ -737,6 +737,9 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
 
     for (ci, ch) in s.changes.iter().enumerate() {
         let (lbg, lfg, llbl) = theme::lens_colors(ch.lens_grade);
+        let audition_failure = s
+            .audition_failure(&ch.record.ulid)
+            .map(|why| body_text(format!("Not heard as staged: {why}"), theme::bad()));
         c = c.child(
             col()
                 .key(format!("chg-{ci}"))
@@ -761,6 +764,7 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                 .help_when_truncated(&ch.record.summary),
                         ),
                 )
+                .children(audition_failure)
                 .child(
                     row()
                         .w_full()
