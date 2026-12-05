@@ -517,7 +517,7 @@ fn desk_headless_cas_records_apply_to_the_example_piece() -> Result<()> {
     let text = fs::read_to_string(&piece)?;
     assert!(
         text.contains(
-            "override chorus#1 / gtr_rhythm [bars 1..2] {\n  score {\n    | e4:h@vel(85%) r:h |"
+            "override chorus#1 / gtr_rhythm [bars 1..2, incoming = clip] {\n  score {\n    | e4:h@vel(85%) r:h |"
         ),
         "{text}"
     );

@@ -684,6 +684,33 @@ fn build_events(pl: &Placement, out: &mut Placed) {
     }
 }
 
+/// Cuts every voicing that starts before `start` and is still held at it so it
+/// ends at `start` (`override ... [incoming = clip]`). Its sounding part never
+/// grows: the gate is lowered when it would reach past `start`.
+pub(crate) fn clip_incoming(events: &mut [ScoreEvent], start: ScoreTick) {
+    for ev in events {
+        let ScoreEvent::Voicing { at, dur, gate, .. } = ev;
+        if *at < start && at.0 + dur.0 > start.0 {
+            let clipped = start.0 - at.0;
+            let sounding = (f64::from(*gate) * dur.0 as f64).min(clipped as f64);
+            *gate = (sounding / clipped as f64) as f32;
+            *dur = ScoreTick(clipped);
+        }
+    }
+}
+
+/// [`clip_incoming`] for the notes of a pattern value.
+pub(crate) fn clip_incoming_notes(notes: &mut [PatternNote], start: ScoreTick) {
+    for n in notes {
+        if n.at_ticks < start.0 && n.at_ticks + n.dur_ticks > start.0 {
+            let clipped = start.0 - n.at_ticks;
+            let sounding = (f64::from(n.gate) * n.dur_ticks as f64).min(clipped as f64);
+            n.gate = (sounding / clipped as f64) as f32;
+            n.dur_ticks = clipped;
+        }
+    }
+}
+
 /// Lets ringing voicings of one part sound on: each continues into a tone of
 /// the same pitch that starts where it ends (a tie across places), or else
 /// sounds until the part's next onset, or until `ring_end` when nothing

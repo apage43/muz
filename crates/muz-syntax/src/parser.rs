@@ -2243,13 +2243,29 @@ impl<'a> Parser<'a> {
             return None;
         }
         let open = self.bump_normal()?;
+        let (start_tok, end_tok) = self.parse_bar_range_tokens()?;
+        let close = self.expect_normal(SyntaxKind::RBracket, "`]`")?;
+        self.bar_range(&open, &start_tok, &end_tok, &close)
+    }
+
+    /// `bars a..b` (or `a..b`) inside a bracket.
+    fn parse_bar_range_tokens(&mut self) -> Option<(SyntaxToken, SyntaxToken)> {
         self.eat_normal(SyntaxKind::KwBars);
         let start_tok = self.expect_normal(SyntaxKind::IntLit, "start bar number")?;
         self.expect_normal(SyntaxKind::DotDot, "`..`")?;
         let end_tok = self.expect_normal(SyntaxKind::IntLit, "end bar number")?;
-        let close = self.expect_normal(SyntaxKind::RBracket, "`]`")?;
-        let start_bar = self.parse_count(&start_tok, "start bar number")?;
-        let end_bar = self.parse_count(&end_tok, "end bar number")?;
+        Some((start_tok, end_tok))
+    }
+
+    fn bar_range(
+        &mut self,
+        open: &SyntaxToken,
+        start_tok: &SyntaxToken,
+        end_tok: &SyntaxToken,
+        close: &SyntaxToken,
+    ) -> Option<BarRange> {
+        let start_bar = self.parse_count(start_tok, "start bar number")?;
+        let end_bar = self.parse_count(end_tok, "end bar number")?;
         Some(BarRange {
             start_bar,
             end_bar,
@@ -2267,16 +2283,90 @@ impl<'a> Parser<'a> {
         let section = self.parse_section_ref()?;
         self.expect_normal(SyntaxKind::Slash, "`/`")?;
         let part = self.expect_binding_name("part name")?;
-        let bars = self.parse_bar_range_brackets();
+        let (bars, incoming) = self.parse_override_brackets();
         let body = self.parse_part_body()?;
         let span = self.finish_node();
         Some(OverrideDecl {
             section,
             part,
             bars,
+            incoming,
             body,
             span,
         })
+    }
+
+    /// The bracket after an override's target: `[bars a..b]`, `[bars a..b, incoming = clip]`
+    /// or `[incoming = clip]`.
+    fn parse_override_brackets(&mut self) -> (Option<BarRange>, IncomingSustains) {
+        let none = (None, IncomingSustains::Ring);
+        if self.peek_normal_kind() != Some(SyntaxKind::LBracket) {
+            return none;
+        }
+        let Some(open) = self.bump_normal() else {
+            return none;
+        };
+        let attribute_first = self
+            .peek_normal()
+            .is_some_and(|(kind, text, _, _)| kind == SyntaxKind::Ident && text == "incoming");
+        let range = if attribute_first {
+            None
+        } else {
+            match self.parse_bar_range_tokens() {
+                Some(tokens) => Some(tokens),
+                None => return none,
+            }
+        };
+        let incoming = if range.is_none() || self.eat_normal(SyntaxKind::Comma).is_some() {
+            self.parse_incoming_attribute()
+        } else {
+            IncomingSustains::Ring
+        };
+        let Some(close) = self.expect_normal(SyntaxKind::RBracket, "`]`") else {
+            return (None, incoming);
+        };
+        let bars = range.and_then(|(start, end)| self.bar_range(&open, &start, &end, &close));
+        (bars, incoming)
+    }
+
+    /// `incoming = ring` or `incoming = clip` inside an override's bracket.
+    fn parse_incoming_attribute(&mut self) -> IncomingSustains {
+        const EXPECTED: &str = "expected `incoming = ring` or `incoming = clip`";
+        let Some(name) = self.expect_ident_or_kw("override attribute") else {
+            return IncomingSustains::Ring;
+        };
+        if name.name != "incoming" {
+            self.error(
+                "E0144",
+                name.span,
+                format!("unknown override attribute `{}`; {EXPECTED}", name.name),
+            );
+            // Its value goes with it, so the bracket closes without a second error.
+            if self.eat_normal(SyntaxKind::Eq).is_some()
+                && self.peek_normal_kind() != Some(SyntaxKind::RBracket)
+            {
+                self.bump_normal();
+            }
+            return IncomingSustains::Ring;
+        }
+        if self.expect_normal(SyntaxKind::Eq, "`=`").is_none() {
+            return IncomingSustains::Ring;
+        }
+        let Some(value) = self.expect_ident_or_kw("incoming policy") else {
+            return IncomingSustains::Ring;
+        };
+        match value.name.as_str() {
+            "ring" => IncomingSustains::Ring,
+            "clip" => IncomingSustains::Clip,
+            other => {
+                self.error(
+                    "E0144",
+                    value.span,
+                    format!("unknown incoming policy `{other}`; {EXPECTED}"),
+                );
+                IncomingSustains::Ring
+            }
+        }
     }
 
     fn parse_part_body(&mut self) -> Option<PartBody> {

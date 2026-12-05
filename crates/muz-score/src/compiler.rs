@@ -872,6 +872,9 @@ struct PartLowering {
     ringing: BTreeMap<String, BTreeSet<DefId>>,
     /// Where the written music ends; sizes a piece without `form`.
     written_end: ScoreTick,
+    /// Per part, starts of `incoming = clip` overrides: notes held into them
+    /// stop there.
+    clips: BTreeMap<String, BTreeSet<ScoreTick>>,
 }
 
 /// One override applied to one section occurrence.
@@ -1332,6 +1335,19 @@ fn apply_override(
     entry.events.retain(|ev| match ev {
         ScoreEvent::Voicing { at, .. } => *at < win_start || *at >= win_end,
     });
+    // Notes struck before the window ring on into it unless the override
+    // says `incoming = clip`.
+    if ov.incoming == IncomingSustains::Clip {
+        score_lower::clip_incoming(&mut entry.events, win_start);
+        if let Some(pattern) = state.part_patterns.get_mut(&ov.part.name) {
+            score_lower::clip_incoming_notes(&mut pattern.notes, win_start);
+        }
+        state
+            .clips
+            .entry(ov.part.name.clone())
+            .or_default()
+            .insert(win_start);
+    }
     let local_meter = spine
         .meter_at(&ov.part.name, win_start)
         .unwrap_or(sec.meter);
@@ -2209,6 +2225,7 @@ fn compile_pass(
         part_section_voice_modes: BTreeMap::new(),
         ringing: BTreeMap::new(),
         written_end: ScoreTick::ZERO,
+        clips: BTreeMap::new(),
     };
     let mut pending_parts: Vec<String> = part_order.clone();
     let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
@@ -2325,6 +2342,7 @@ fn compile_pass(
         part_section_voice_modes,
         written_end,
         ringing,
+        clips,
         ..
     } = state;
     for part in parts.values_mut() {
@@ -2341,6 +2359,12 @@ fn compile_pass(
             if let Some(rings) = ringing.get(&part.part_id) {
                 score_lower::let_ring(&mut part.events, rings, ring_end);
             }
+        }
+    }
+    // A note rung on into an `incoming = clip` override still stops at its start.
+    for part in parts.values_mut() {
+        for &start in clips.get(&part.part_id).into_iter().flatten() {
+            score_lower::clip_incoming(&mut part.events, start);
         }
     }
 

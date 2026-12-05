@@ -323,8 +323,22 @@ pub struct OverrideDecl {
     pub section: SectionRef,
     pub part: Ident,
     pub bars: Option<BarRange>,
+    /// `[..., incoming = clip]`; `Ring` when not written.
+    #[serde(default)]
+    pub incoming: IncomingSustains,
     pub body: PartBody,
     pub span: ByteSpan,
+}
+
+/// What an `override` does with the part's notes that start before its window
+/// and are still sounding at its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IncomingSustains {
+    /// `incoming = ring` (the default): they sound on, as in the full piece.
+    #[default]
+    Ring,
+    /// `incoming = clip`: they stop at the start of the window.
+    Clip,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1341,6 +1341,11 @@ pub fn override_window(
 /// they change (the score's running velocity starts at 80%). Degree-space notes are written as
 /// degree tokens with their octave (`^3_5`) when the compiler reads that token back to the same
 /// pitch, and as scientific pitches otherwise. Anything one score line cannot express is an error.
+///
+/// The boundary policy is written on the override: `ClipIncomingSustainsAtStart` as
+/// `incoming = clip`, so notes held into the window stop at its start when compiled.
+/// `ForbidCrossingSustains` is enforced when the edit is made (nothing may cross), and the
+/// override keeps the language default (`incoming = ring`).
 pub fn render_score_override(
     op: &ScoreOverrideOp,
     spine: &FormSpine,
@@ -1361,8 +1366,12 @@ pub fn render_score_override(
         body.push_str(&bar.join(" "));
         body.push_str(" |\n");
     }
+    let policy = match op.boundary_policy {
+        BoundaryPolicy::ClipIncomingSustainsAtStart => ", incoming = clip",
+        BoundaryPolicy::ForbidCrossingSustains => "",
+    };
     Ok(format!(
-        "override {} / {} [bars {}..{}] {{\n  score {{\n{body}  }}\n}}\n",
+        "override {} / {} [bars {}..{}{policy}] {{\n  score {{\n{body}  }}\n}}\n",
         w.section_id, op.part_id, w.start_bar, w.end_bar
     ))
 }

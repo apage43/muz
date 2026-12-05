@@ -216,7 +216,7 @@ fn score_edits_check_origin_hashes_in_the_compile_the_record_names() -> Result<(
             .map_err(|e| anyhow::anyhow!("{target}: {e:#}"))?;
         let lead = fs::read_to_string(root.join("lead.mz"))?;
         assert!(
-            lead.contains("override verse#1 / melody [bars 1..2]"),
+            lead.contains("override verse#1 / melody [bars 1..2, incoming = clip]"),
             "{lead}"
         );
     }

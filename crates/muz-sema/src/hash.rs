@@ -303,6 +303,7 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             } else {
                 h.u8(0);
             }
+            h.u8(d.incoming as u8);
             hash_part_body(&d.body, h);
         }
         Item::Track(d) => {

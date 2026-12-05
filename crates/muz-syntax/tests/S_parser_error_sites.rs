@@ -45,6 +45,11 @@ const CASES: &[(&str, &str, &str)] = &[
     ("E0141", "t.mz", "let a = 1\n  * 2\n"),
     ("E0142", "t.mz", "fn f(a, b) { a b }\n"),
     ("E0143", "t.mz", "let s = score { | b#9:q | }\n"),
+    (
+        "E0144",
+        "t.mz",
+        "override a / p [bars 1..2, incoming = cut] { score { | c4:w | } }\n",
+    ),
 ];
 
 #[test]
