@@ -46,6 +46,8 @@ pub struct CollaborationStore {
     desk: PathBuf,
 }
 
+mod desk_changes;
+
 fn directory(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
         Err(e)

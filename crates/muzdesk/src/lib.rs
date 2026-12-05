@@ -6,6 +6,7 @@
 //! and deterministic headless `--check-render` / `--check-engine`.
 
 pub mod clock;
+pub mod collab;
 pub mod collab_view;
 pub mod engine;
 pub mod headless;
@@ -81,23 +82,71 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
 }
 
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod D_desk_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use muz_proto::{NoteRecord, RequestCandidate, RequestRecord, SketchCoordinateSpace};
     use muz_types::{CANONICAL_PPQ, ScoreTick, TickSpan};
     use rune::runtime::{Env, Runtime};
 
-    fn read_png_dimensions_and_variance(path: &Path) -> (u32, u32, usize) {
-        let file = std::fs::File::open(path).expect("open rendered PNG");
-        let decoder = png::Decoder::new(std::io::BufReader::new(file));
-        let mut reader = decoder.read_info().expect("decode PNG header");
-        let mut buf = vec![0u8; reader.output_buffer_size().expect("png output buffer size")];
-        let info = reader.next_frame(&mut buf).expect("decode PNG frame");
-        let mut distinct = std::collections::HashSet::new();
-        for chunk in buf[..info.buffer_size()].chunks_exact(4).step_by(37) {
-            distinct.insert([chunk[0], chunk[1], chunk[2]]);
+    /// A decoded check-render image and the measurements the render test asserts on.
+    struct RenderedPng {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    }
+
+    impl RenderedPng {
+        fn read(path: &Path) -> Self {
+            let file = std::fs::File::open(path).expect("open rendered PNG");
+            let decoder = png::Decoder::new(std::io::BufReader::new(file));
+            let mut reader = decoder.read_info().expect("decode PNG header");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("png output buffer size")];
+            let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            buf.truncate(info.buffer_size());
+            Self {
+                width: info.width,
+                height: info.height,
+                rgba: buf,
+            }
         }
-        (info.width, info.height, distinct.len())
+
+        fn pixels(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+            self.rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]])
+        }
+
+        fn pixel_count(&self) -> usize {
+            self.rgba.len() / 4
+        }
+
+        /// Share of the frame taken by its single most common colour.
+        fn dominant_colour_share(&self) -> f64 {
+            let mut counts = std::collections::HashMap::<[u8; 4], usize>::new();
+            for px in self.pixels() {
+                *counts.entry(px).or_default() += 1;
+            }
+            counts.values().copied().max().unwrap_or(0) as f64 / self.pixel_count() as f64
+        }
+
+        /// Share of pixels bright enough to be text or meter ink on the dark theme.
+        fn bright_share(&self) -> f64 {
+            let bright = self
+                .pixels()
+                .filter(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 3 * 150)
+                .count();
+            bright as f64 / self.pixel_count() as f64
+        }
+
+        /// Share of pixels that differ from `other` (same size).
+        fn differing_share(&self, other: &Self) -> f64 {
+            assert_eq!((self.width, self.height), (other.width, other.height));
+            let differing = self.pixels().zip(other.pixels()).filter(|(a, b)| a != b).count();
+            differing as f64 / self.pixel_count() as f64
+        }
     }
 
     /// Build a realistic 25-track, 12-bus synthetic piece fixture on disk with:
@@ -472,7 +521,8 @@ part lead_part in chorus : Poly {
             "Previous dirty draft must remain saved in sketch_drafts"
         );
 
-        // 4. Safe mixing: multiple edits to the same control leave 1 record & 1 file on disk!
+        // 4. Safe mixing: repeated edits to the same control leave 1 pending record holding
+        //    the last value (earlier records are superseded in the store, not overwritten).
         let p_strip = st
             .strips
             .iter()
@@ -481,15 +531,19 @@ part lead_part in chorus : Poly {
         st.set_strip_param_norm(p_strip, 0, 0.40, true);
         st.set_strip_param_norm(p_strip, 0, 0.70, true);
         st.set_strip_param_norm(p_strip, 0, 0.85, true);
-        let changes_dir = tmp.path().join(".muzdesk/changes");
-        let file_count = std::fs::read_dir(&changes_dir)
+        let last_value = st.strips[p_strip].params[0].value;
+        let pending = muz_workspace::CollaborationStore::open(tmp.path())
             .unwrap()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
-            .count();
-        assert_eq!(file_count, 1, "3 drags on same control must persist 1 file, not 3");
+            .list_pending_changes()
+            .unwrap();
+        assert_eq!(pending.len(), 1, "3 drags on same control must leave 1 pending record");
         st.reload_collaboration_from_disk(tmp.path());
         assert_eq!(st.changes.len(), 1, "rescan must keep 1 change card");
+        assert_eq!(st.changes[0].record, pending[0]);
+        match &pending[0].mutations[..] {
+            [muz_proto::ChangeMutation::Param(op)] => assert_eq!(op.to_value, last_value),
+            other => panic!("expected one param mutation, got {other:?}"),
+        }
 
         // 5. Viewport & panel containment checks at BOTH 1680x980 and 1280x800 across all scenes!
         for &(w, h) in &[(1680u32, 980u32), (1280u32, 800u32)] {
@@ -593,37 +647,94 @@ part lead_part in chorus : Poly {
     fn headless_check_render_produces_valid_1680x980_and_1280x800_pngs_across_scenes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = DeskState::demo_session(true);
-
-        for (w, h, scene_name) in [
-            (1680u32, 980u32, "default"),
-            (1280u32, 800u32, "default"),
-            (1680u32, 980u32, "playing-meters"),
-            (1680u32, 980u32, "mix-view"),
-            (1680u32, 980u32, "signal-flow"),
-            (1680u32, 980u32, "signal-flow-graph"),
-            (1680u32, 980u32, "sketch-keys"),
-            (1680u32, 980u32, "review-abx"),
-            (1680u32, 980u32, "source-view"),
-            (1680u32, 980u32, "switcher"),
-        ] {
-            let out = tmp.path().join(format!("{scene_name}_{w}x{h}.png"));
+        let render = |scene_name: &str, w: u32, h: u32, tag: &str| -> RenderedPng {
+            let out = tmp.path().join(format!("{scene_name}_{w}x{h}{tag}.png"));
             let opts = DeskLaunchOptions::check_render(out.to_string_lossy(), w, h)
                 .with_scene(scene_name);
             let report = render_check_png(&state, &opts).expect("headless render succeeds");
-            assert_eq!(report.width, w);
-            assert_eq!(report.height, h);
+            assert_eq!(report.backend, RenderBackend::WgpuRune);
+            assert_eq!((report.width, report.height), (w, h));
+            assert_eq!(report.scene, scene_name);
+            assert_eq!(report.out_path, out);
             assert!(
                 report.instance_count > 100,
                 "rich Rune UI instance tree rendered for {scene_name}"
             );
+            let png = RenderedPng::read(&out);
+            assert_eq!((png.width, png.height), (w, h));
+            png
+        };
 
-            let (pw, ph, colors) = read_png_dimensions_and_variance(&out);
-            assert_eq!((pw, ph), (w, h));
+        let default_scene = render("default", 1680, 980, "");
+        let mut frames = vec![("default", default_scene)];
+        for scene_name in [
+            "playing-meters",
+            "mix-view",
+            "signal-flow",
+            "signal-flow-graph",
+            "sketch-keys",
+            "review-abx",
+            "source-view",
+            "switcher",
+        ] {
+            frames.push((scene_name, render(scene_name, 1680, 980, "")));
+        }
+        frames.push(("default", render("default", 1280, 800, "")));
+
+        for (scene_name, png) in &frames {
+            // The frame is really painted: fully opaque, no single colour owns it, and it
+            // carries light ink (labels, meters, notes) on the dark surfaces.
             assert!(
-                colors >= 20,
-                "rendered PNG {scene_name} at {w}x{h} should contain rich studio UI detail (saw {colors} colors)"
+                png.pixels().all(|p| p[3] == 255),
+                "{scene_name}: every pixel is opaque"
+            );
+            let dominant = png.dominant_colour_share();
+            assert!(
+                dominant < 0.85,
+                "{scene_name}: one colour covers {:.0}% of the frame",
+                dominant * 100.0
+            );
+            let bright = png.bright_share();
+            assert!(
+                bright > 0.001,
+                "{scene_name}: only {:.3}% of the frame is light ink",
+                bright * 100.0
             );
         }
+
+        // The requested scene is what was drawn: each differs visibly from the default
+        // scene and from every other scene at the same size.
+        let full_size: Vec<&(&str, RenderedPng)> =
+            frames.iter().filter(|(_, png)| png.width == 1680).collect();
+        for (i, (name_a, a)) in full_size.iter().enumerate() {
+            for (name_b, b) in &full_size[i + 1..] {
+                let differing = a.differing_share(b);
+                assert!(
+                    differing > 0.002,
+                    "scenes {name_a} and {name_b} differ in only {:.3}% of pixels",
+                    differing * 100.0
+                );
+            }
+        }
+
+        // Same state, same scene, same picture (the blind A/B/X scene included).
+        for scene_name in ["default", "review-abx"] {
+            let again = render(scene_name, 1680, 980, "_again");
+            let first = &frames.iter().find(|(n, p)| *n == scene_name && p.width == 1680).unwrap().1;
+            assert_eq!(
+                first.differing_share(&again),
+                0.0,
+                "{scene_name} renders identically twice"
+            );
+        }
+
+        // An unknown scene is an error, not the default picture.
+        let out = tmp.path().join("unknown.png");
+        let opts = DeskLaunchOptions::check_render(out.to_string_lossy(), 640, 400)
+            .with_scene("no-such-scene");
+        assert!(render_check_png(&state, &opts).is_err());
+        assert!(!out.exists());
+
         assert_eq!(count_dev_snd_fds(), 0);
     }
 
@@ -640,7 +751,8 @@ part lead_part in chorus : Poly {
         assert_eq!(state.abx.active, AbxSide::X);
         assert_eq!(state.abx.status_text(), "Blind X");
         state.toggle_abx_reveal();
-        assert_eq!(state.abx.status_text(), "X = B");
+        let x_was = if state.abx.hidden_x_is_b { "X = B" } else { "X = A" };
+        assert_eq!(state.abx.status_text(), x_was);
 
         state.switch_sketch_space(SketchCoordinateSpace::ScaleDegree);
         assert_eq!(state.sketch.space, SketchCoordinateSpace::ScaleDegree);

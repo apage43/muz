@@ -4,7 +4,8 @@
 //! track Freeze, background Render & Play, piece-first Source tree, and honest
 //! A/B/X + `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
-use crate::clock::{Every, LiveBindings};
+use crate::clock::LiveBindings;
+use crate::collab::{CollabScanner, CollabSnapshot, CollabStoreError, load_collab_snapshot};
 use crate::engine::{
     DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_concrete_target,
     compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
@@ -125,10 +126,48 @@ impl AbxSide {
     }
 }
 
+/// Source of the hidden X assignment. Its state is never displayed, logged or serialised.
+#[derive(Clone)]
+struct TrialRng(u64);
+
+impl std::fmt::Debug for TrialRng {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrialRng(..)")
+    }
+}
+
+impl TrialRng {
+    /// Seed from process entropy (the standard library's per-process random hasher keys),
+    /// the wall clock and a per-process counter, so no two sessions share a sequence.
+    fn from_entropy() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        hasher.write_u64(DRAWS.fetch_add(1, Ordering::Relaxed));
+        Self(hasher.finish())
+    }
+
+    /// SplitMix64 step; the top bit decides one trial.
+    fn next_bool(&mut self) -> bool {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) >> 63 == 1
+    }
+}
+
 /// Blind A/B/X listening comparator state (honest LUFS & missing-file handling).
 #[derive(Clone, Debug)]
 pub struct AbxState {
     pub active: AbxSide,
+    /// Which clip X plays in the current trial. Redrawn by [`AbxState::begin_trial`];
+    /// the UI may show it only while `revealed`.
     pub hidden_x_is_b: bool,
     pub revealed: bool,
     pub compare_active: bool,
@@ -141,13 +180,25 @@ pub struct AbxState {
     pub lufs_b: Option<f32>,
     pub disabled_reason: Option<String>,
     pub active_request_ulid: Option<String>,
+    trial_rng: TrialRng,
 }
 
 impl Default for AbxState {
     fn default() -> Self {
+        Self::with_rng(TrialRng::from_entropy())
+    }
+}
+
+impl AbxState {
+    /// Comparator whose trial sequence is fixed by `seed` (headless scenes and tests).
+    pub fn with_trial_seed(seed: u64) -> Self {
+        Self::with_rng(TrialRng(seed))
+    }
+
+    fn with_rng(mut trial_rng: TrialRng) -> Self {
         Self {
             active: AbxSide::A,
-            hidden_x_is_b: true,
+            hidden_x_is_b: trial_rng.next_bool(),
             revealed: false,
             compare_active: false,
             clips_loaded: false,
@@ -158,11 +209,24 @@ impl Default for AbxState {
             lufs_b: None,
             disabled_reason: None,
             active_request_ulid: None,
+            trial_rng,
         }
     }
-}
 
-impl AbxState {
+    /// Restart the trial sequence from `seed` (headless scenes need a repeatable picture).
+    pub fn reseed_trials(&mut self, seed: u64) {
+        self.trial_rng = TrialRng(seed);
+        self.begin_trial();
+    }
+
+    /// Start a new blind trial: redraw which clip X plays and hide it again.
+    /// Returns the new assignment so the caller can hand it to the engine.
+    pub fn begin_trial(&mut self) -> bool {
+        self.hidden_x_is_b = self.trial_rng.next_bool();
+        self.revealed = false;
+        self.hidden_x_is_b
+    }
+
     pub fn effective_is_b(&self) -> bool {
         match self.active {
             AbxSide::A => false,
@@ -171,7 +235,12 @@ impl AbxState {
         }
     }
 
+    /// Loudness of the clip being heard. `None` while listening to an unrevealed X, whose
+    /// loudness would give its identity away.
     pub fn active_lufs(&self) -> Option<f32> {
+        if self.active == AbxSide::X && !self.revealed {
+            return None;
+        }
         if self.effective_is_b() {
             self.lufs_b
         } else {
@@ -571,6 +640,18 @@ pub struct ChangeCard {
     pub needs_generalize: bool,
 }
 
+impl ChangeCard {
+    pub fn from_record(record: ChangeRecord) -> Self {
+        let lens_grade = classify_change_lens(&record);
+        Self {
+            target_file: format!(".muzdesk/changes/{}.toml", record.ulid),
+            needs_generalize: lens_grade == LensKind::Opaque,
+            record,
+            lens_grade,
+        }
+    }
+}
+
 /// Live interactive parameter readout bound to a real `DeviceInstanceSpec` node & `ParamSpec`.
 #[derive(Clone, Debug)]
 pub struct StripParamReadout {
@@ -964,6 +1045,12 @@ impl ArrangementCamera {
     }
 }
 
+/// Base digest of records staged without a project folder (embedded demo session).
+pub const EMBEDDED_TREE_DIGEST: &str = "sha256:embedded";
+
+/// How often the background scanner re-reads `.muzdesk/` when no watcher event asks sooner.
+pub const COLLAB_RESCAN_INTERVAL: Duration = Duration::from_millis(1000);
+
 /// Wrapper around `Option<Waker>` implementing `Debug`.
 #[derive(Clone, Default)]
 pub struct DeskWaker(pub Option<Waker>);
@@ -1126,13 +1213,16 @@ pub struct DeskState {
     pub live: LiveBindings,
     pub engine: Option<EngineHandle>,
     pub watcher: Option<WorkspaceWatcher>,
+    /// Background `.muzdesk/` scanner (store open, lock and directory scans stay off the UI thread).
+    pub collab_scanner: Option<CollabScanner>,
+    /// Last store read failure already reported, so a failing rescan raises one banner, not one per second.
+    pub collab_store_error: Option<CollabStoreError>,
     pub waker: DeskWaker,
     pub last_status: String,
     pub error_banner: Option<String>,
     pub last_telemetry_seq: u64,
     pub last_chord_sync: String,
     pub last_section_sync: String,
-    pub collab_poll: Every<1000>,
 }
 
 impl DeskState {
@@ -1390,13 +1480,13 @@ impl DeskState {
         let st = Self {
             workspace: ws,
             topology: topo,
+            revision: if project_root.is_some() { 0 } else { 1 },
             project_root,
             compile_target_path,
             primary_library_root: None,
             telemetry,
             viewport: (1680.0, 980.0),
             silent,
-            revision: 1,
             lease_epoch: 1,
             lease_status: "local".into(),
             playing: false,
@@ -1501,13 +1591,14 @@ impl DeskState {
             live,
             engine: None,
             watcher: None,
+            collab_scanner: None,
+            collab_store_error: None,
             waker: DeskWaker(None),
             last_status: theme::sanitize_status_text(&status),
             error_banner: None,
             last_telemetry_seq: 0,
             last_chord_sync: last_chord,
             last_section_sync: last_section,
-            collab_poll: Every::default(),
         };
         st.sync_live_bindings();
         st
@@ -1551,6 +1642,7 @@ impl DeskState {
 
     pub fn restart_watcher(&mut self, waker: Option<Waker>) {
         self.watcher = None;
+        self.collab_scanner = None;
         if let Some(root) = &self.project_root
             && root.is_dir()
         {
@@ -1562,9 +1654,13 @@ impl DeskState {
                 root.clone(),
                 target,
                 self.workspace.loaded_files.clone(),
-                waker,
+                waker.clone(),
             ) {
                 self.watcher = Some(w);
+            }
+            match CollabScanner::start(root.clone(), COLLAB_RESCAN_INTERVAL, waker) {
+                Ok(scanner) => self.collab_scanner = Some(scanner),
+                Err(e) => self.set_error(format!("Collaboration rescan unavailable: {e}")),
             }
         }
     }
@@ -1575,6 +1671,7 @@ impl DeskState {
             eng.shutdown();
         }
         self.watcher = None;
+        self.collab_scanner = None;
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -1591,107 +1688,109 @@ impl DeskState {
         self.error_banner = None;
     }
 
-    /// Reload `.muzdesk/{notes,requests,answers,changes}` from disk.
+    /// Reload `.muzdesk/{notes,requests,answers,changes}` from disk on the calling thread.
     /// Returns `true` when any collaboration record, revision, or ABX label changed.
+    ///
+    /// The periodic rescan does not use this: it runs on [`CollabScanner`] and is ingested
+    /// by [`Self::apply_collab_snapshot`]. This is for load time and for right after an
+    /// action of ours changed the store.
     pub fn reload_collaboration_from_disk(&mut self, repo_root: &Path) -> bool {
-        let desk_dir = repo_root.join(".muzdesk");
-        if !desk_dir.is_dir() {
-            return false;
+        match load_collab_snapshot(repo_root) {
+            Some(snap) => self.apply_collab_snapshot(snap),
+            None => false,
         }
+    }
+
+    /// Ingest one read of `.muzdesk/`. The store's revision and its pending change list
+    /// replace ours, so applied and superseded records never come back as cards.
+    /// Returns `true` when anything visible changed.
+    pub fn apply_collab_snapshot(&mut self, snap: CollabSnapshot) -> bool {
         let mut changed = false;
-        if let Ok(store) = CollaborationStore::open(repo_root)
-            && let Ok(rev) = store.revision()
-        {
-            if self.revision != rev {
-                self.revision = rev;
-                changed = true;
-            }
-            let lease_status = format!("Revision {rev}");
-            if self.lease_status != lease_status {
-                self.lease_status = lease_status;
-                changed = true;
-            }
-        }
-        if let Ok(mut loaded_notes) = load_toml_dir::<NoteRecord>(&desk_dir.join("notes")) {
-            // Newest first (ULIDs are lexicographically chronological)
-            loaded_notes.sort_by(|a, b| b.ulid.cmp(&a.ulid));
-            if self.notes != loaded_notes {
-                self.notes = loaded_notes;
-                changed = true;
-            }
-        }
-        if let Ok(mut loaded_reqs) = load_toml_dir::<RequestRecord>(&desk_dir.join("requests")) {
-            // Oldest first
-            loaded_reqs.sort_by(|a, b| a.ulid.cmp(&b.ulid));
-            if let Some(req) = loaded_reqs
-                .get(self.expanded_request_idx)
-                .or_else(|| loaded_reqs.first())
-            {
-                if let Some(a) = req.candidates.first()
-                    && self.abx.label_a != a.label
-                {
-                    self.abx.label_a = a.label.clone();
+        match snap.store {
+            Ok(view) => {
+                self.collab_store_error = None;
+                if self.revision != view.revision {
+                    self.revision = view.revision;
                     changed = true;
                 }
-                if let Some(b) = req.candidates.get(1)
-                    && self.abx.label_b != b.label
-                {
-                    self.abx.label_b = b.label.clone();
+                let lease_status = format!("Revision {}", view.revision);
+                if self.lease_status != lease_status {
+                    self.lease_status = lease_status;
+                    changed = true;
+                }
+                let new_changes: Vec<ChangeCard> = view
+                    .pending_changes
+                    .into_iter()
+                    .map(ChangeCard::from_record)
+                    .collect();
+                if self.changes != new_changes {
+                    self.changes = new_changes;
                     changed = true;
                 }
             }
-            if self.requests != loaded_reqs {
-                self.requests = loaded_reqs;
-                changed = true;
+            Err(err) => {
+                if self.collab_store_error.as_ref() != Some(&err) {
+                    self.set_error(format!(
+                        "Collaboration store unreadable ({:?}): {}",
+                        err.stage, err.detail
+                    ));
+                    self.collab_store_error = Some(err);
+                    changed = true;
+                }
             }
         }
-        if let Ok(loaded_ans) = load_toml_dir::<AnswerRecord>(&desk_dir.join("answers"))
-            && self.answers != loaded_ans
-        {
-            self.answers = loaded_ans;
+        if self.notes != snap.notes {
+            self.notes = snap.notes;
             changed = true;
         }
-        if let Ok(loaded_changes) = load_toml_dir::<ChangeRecord>(&desk_dir.join("changes")) {
-            // Deduplicate by (node_path, param_id) keeping newest ULID if any stale duplicates exist on disk
-            let mut deduped: Vec<ChangeRecord> = Vec::new();
-            for rec in loaded_changes {
-                if rec.mutations.len() == 1
-                    && let ChangeMutation::Param(p) = &rec.mutations[0]
-                {
-                    if let Some(pos) = deduped.iter().position(|existing| {
-                        existing.mutations.len() == 1
-                            && matches!(
-                                &existing.mutations[0],
-                                ChangeMutation::Param(ep)
-                                    if ep.node_path == p.node_path && ep.param_id == p.param_id
-                            )
-                    }) {
-                        if rec.ulid >= deduped[pos].ulid {
-                            deduped[pos] = rec;
-                        }
-                        continue;
-                    }
-                }
-                deduped.push(rec);
+        if let Some(req) = snap
+            .requests
+            .get(self.expanded_request_idx)
+            .or_else(|| snap.requests.first())
+        {
+            if let Some(a) = req.candidates.first()
+                && self.abx.label_a != a.label
+            {
+                self.abx.label_a = a.label.clone();
+                changed = true;
             }
-            let new_changes: Vec<ChangeCard> = deduped
-                .into_iter()
-                .map(|record| {
-                    let lens_grade = classify_change_lens(&record);
-                    ChangeCard {
-                        target_file: format!(".muzdesk/changes/{}.toml", record.ulid),
-                        needs_generalize: lens_grade == LensKind::Opaque,
-                        record,
-                        lens_grade,
-                    }
-                })
-                .collect();
-            if self.changes != new_changes {
-                self.changes = new_changes;
+            if let Some(b) = req.candidates.get(1)
+                && self.abx.label_b != b.label
+            {
+                self.abx.label_b = b.label.clone();
                 changed = true;
             }
         }
+        if self.requests != snap.requests {
+            self.requests = snap.requests;
+            changed = true;
+        }
+        if self.answers != snap.answers {
+            self.answers = snap.answers;
+            changed = true;
+        }
         changed
+    }
+
+    /// Ingest the newest snapshot the background scanner has read, if one arrived.
+    /// Touches no files. Returns `true` when anything visible changed.
+    pub fn ingest_collab_scans(&mut self) -> bool {
+        match self
+            .collab_scanner
+            .as_ref()
+            .and_then(CollabScanner::take_latest)
+        {
+            Some(snap) => self.apply_collab_snapshot(snap),
+            None => false,
+        }
+    }
+
+    /// Tell the background scanner that we just changed the store ourselves, so a scan
+    /// that started earlier cannot overwrite what we now hold.
+    fn note_collab_mutation(&self) {
+        if let Some(scanner) = &self.collab_scanner {
+            scanner.note_local_mutation();
+        }
     }
 
     /// Returns `true` while switching/opening a piece is still compiling `.mz` or
@@ -1796,13 +1895,18 @@ impl DeskState {
         self.project_root = root.clone();
         self.compile_target_path = Some(path.to_path_buf());
         self.apply_workspace_hot(ws, switching_piece, switching_piece, status);
-        if let Some(dir) = &root {
-            self.reload_collaboration_from_disk(dir);
-        } else if switching_piece {
+        if switching_piece {
+            // Nothing of the previous piece's collaboration state carries over; a project
+            // that has no store yet is at the store's revision 0.
             self.notes.clear();
             self.requests.clear();
             self.answers.clear();
             self.changes.clear();
+            self.collab_store_error = None;
+            self.revision = if root.is_some() { 0 } else { 1 };
+        }
+        if let Some(dir) = &root {
+            self.reload_collaboration_from_disk(dir);
         }
         if self.engine.is_none() {
             self.start_runtime(self.waker.0.clone(), false);
@@ -2183,7 +2287,6 @@ impl DeskState {
 
     pub fn apply_pending_workspace(&mut self) {
         if let Some(ws) = self.pending_workspace.take() {
-            self.revision = self.revision.saturating_add(1);
             self.apply_workspace_hot(
                 ws,
                 false,
@@ -3473,8 +3576,13 @@ impl DeskState {
         }
     }
 
-    /// Coalesce a parameter/fader/pan override into EXACTLY ONE record per `(node_path, param_id)`,
-    /// reusing its ULID on disk so rescans NEVER multiply `.muzdesk/changes/*.toml` files!
+    /// Stage a parameter, fader or pan move. A control has at most one pending record:
+    /// a repeated move stages a new record and supersedes the previous one through the
+    /// store (record files are never rewritten or removed), and moving back to the source
+    /// value withdraws the pending record.
+    ///
+    /// Track and bus strips stage `gain_db` / `pan` on the track or bus id; device knobs
+    /// stage the `DeviceSpec` parameter id on the device's node path.
     pub fn stage_or_coalesce_param_override(
         &mut self,
         node_path: String,
@@ -3492,70 +3600,89 @@ impl DeskState {
                 )
         });
 
-        // If reset back to source value, remove staged record instead of leaving a no-op change
+        // Back at the source value: withdraw the pending record instead of staging a no-op.
         if (to_value - from_value).abs() < 1e-3 {
             if let Some(idx) = existing_idx {
-                let old = self.changes.remove(idx);
-                self.remove_staged_change_file(&old.record.ulid);
+                let ulid = self.changes[idx].record.ulid.clone();
+                if let Err(e) = self.withdraw_change_in_store(&ulid) {
+                    self.report_store_failure("Discard edit failed", &e);
+                    return;
+                }
+                self.changes.remove(idx);
             }
             self.set_status(format!("{node_path} {param_id} reset to source"));
             return;
         }
 
         let summary = format!("{node_path} · {param_id} → {formatted_to}");
-        let op = ParamOverrideOp {
-            node_path: node_path.clone(),
-            param,
-            param_id: param_id.clone(),
-            from_value,
-            to_value,
-        };
-
-        let digest = self
-            .project_root
-            .as_deref()
-            .and_then(|r| compute_mz_tree_digest(r).ok())
-            .unwrap_or_else(|| "sha256:embedded".into());
-
-        // Reuse the existing ULID so overwriting on disk leaves 1 file, NEVER N files!
-        let ulid = existing_idx
-            .map(|idx| self.changes[idx].record.ulid.clone())
-            .unwrap_or_else(generate_ulid);
-
         let record = ChangeRecord {
-            ulid: ulid.clone(),
+            ulid: generate_ulid(),
             base_revision: self.revision,
-            base_tree_digest: digest,
+            base_tree_digest: EMBEDDED_TREE_DIGEST.into(),
             summary: summary.clone(),
-            mutations: vec![ChangeMutation::Param(op)],
+            mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+                node_path,
+                param,
+                param_id,
+                from_value,
+                to_value,
+            })],
         };
-
-        if let Some(root) = &self.project_root
-            && let Ok(store) = CollaborationStore::open(root)
-        {
-            let _ = store.stage_change(&record);
-        }
-
-        let card = ChangeCard {
-            lens_grade: LensKind::Iso,
-            target_file: format!(".muzdesk/changes/{ulid}.toml"),
-            needs_generalize: false,
-            record,
+        let replaces = existing_idx.map(|idx| self.changes[idx].record.ulid.clone());
+        let record = match self.stage_record(replaces.as_deref(), record) {
+            Ok(record) => record,
+            Err(e) => {
+                self.report_store_failure("Save edit failed", &e);
+                return;
+            }
         };
-
-        if let Some(idx) = existing_idx {
-            self.changes[idx] = card;
-        } else {
-            self.changes.push(card);
+        let card = ChangeCard::from_record(record);
+        match existing_idx {
+            Some(idx) => self.changes[idx] = card,
+            None => self.changes.push(card),
         }
         self.set_status(format!("Staged edit: {summary}"));
     }
 
-    fn remove_staged_change_file(&self, ulid: &str) {
-        if let Some(root) = &self.project_root {
-            let p = root.join(".muzdesk/changes").join(format!("{ulid}.toml"));
-            let _ = std::fs::remove_file(p);
+    /// Persist `record` through the project's store, based on the store's revision and the
+    /// current tree digest, superseding the pending record `replaces` when given. Without
+    /// a project folder the record stays in memory on the session's own revision.
+    fn stage_record(
+        &mut self,
+        replaces: Option<&str>,
+        mut record: ChangeRecord,
+    ) -> anyhow::Result<ChangeRecord> {
+        let Some(root) = self.project_root.clone() else {
+            return Ok(record);
+        };
+        let store = CollaborationStore::open(&root)?;
+        record.base_revision = store.revision()?;
+        record.base_tree_digest = compute_mz_tree_digest(&root)?;
+        match replaces {
+            Some(old) => store.replace_staged_change(old, &record)?,
+            None => store.stage_change(&record)?,
         }
+        self.revision = record.base_revision;
+        self.note_collab_mutation();
+        Ok(record)
+    }
+
+    /// Withdraw a pending record through the store (its file stays; it is marked superseded).
+    fn withdraw_change_in_store(&mut self, ulid: &str) -> anyhow::Result<()> {
+        if let Some(root) = self.project_root.clone() {
+            CollaborationStore::open(&root)?.withdraw_staged_change(ulid)?;
+            self.note_collab_mutation();
+        }
+        Ok(())
+    }
+
+    /// A store operation failed: re-read the store so the cards show what is really
+    /// pending rather than what we assumed, then say what failed.
+    fn report_store_failure(&mut self, what: &str, err: &anyhow::Error) {
+        if let Some(root) = self.project_root.clone() {
+            self.reload_collaboration_from_disk(&root);
+        }
+        self.set_error(format!("{what}: {err}"));
     }
 
     pub fn unsaved_mix_change_count(&self) -> usize {
@@ -3569,37 +3696,68 @@ impl DeskState {
         let mut idx = self.changes.len();
         while idx > 0 {
             idx -= 1;
-            if self.changes[idx].lens_grade == LensKind::Iso {
+            if self
+                .changes
+                .get(idx)
+                .is_some_and(|c| c.lens_grade == LensKind::Iso)
+            {
                 self.revert_change_card(idx);
             }
         }
-        self.set_status("Discarded unsaved mix edits");
+        if self.unsaved_mix_change_count() == 0 {
+            self.set_status("Discarded unsaved mix edits");
+        }
     }
 
+    /// Apply every pending mix edit. Each apply moves the tree digest and the revision, so
+    /// the store rebases the remaining records between applies (see
+    /// [`Self::apply_change_card`]). A record that cannot be applied stays pending and is
+    /// reported; the others still apply.
     pub fn apply_all_mix_changes(&mut self) {
+        if self.unsaved_mix_change_count() == 0 {
+            return;
+        }
+        // Records staged before the source last changed are rebased first, once.
+        if let Err(e) = self.rebase_pending_changes() {
+            self.set_error(format!("Update failed: {e}"));
+            return;
+        }
         let mut applied = 0usize;
-        while let Some(idx) = self
-            .changes
-            .iter()
-            .position(|c| c.lens_grade == LensKind::Iso)
-        {
-            if self.apply_change_card(idx).is_ok() {
-                applied += 1;
-            } else {
-                break;
+        let mut failed: Vec<(String, String)> = Vec::new();
+        while let Some(idx) = self.changes.iter().position(|c| {
+            c.lens_grade == LensKind::Iso && !failed.iter().any(|(ulid, _)| *ulid == c.record.ulid)
+        }) {
+            let ulid = self.changes[idx].record.ulid.clone();
+            match self.apply_change_card(idx) {
+                Ok(_) => applied += 1,
+                Err(e) => failed.push((ulid, e)),
             }
         }
-        if applied > 0 {
+        if let Some((_, first)) = failed.first() {
+            self.set_error(format!(
+                "Applied {applied} mix edit(s); {} failed: {first}",
+                failed.len()
+            ));
+        } else if applied > 0 {
             self.set_status(format!("Applied {applied} mix edit(s) to source"));
         }
     }
 
+    /// Rebase every pending record onto the current tree and revision through the store,
+    /// then re-read the store. Returns `(rebased, conflicts)` counts.
+    fn rebase_pending_changes(&mut self) -> anyhow::Result<(usize, usize)> {
+        let Some(root) = self.project_root.clone() else {
+            return Ok((0, 0));
+        };
+        let store = CollaborationStore::open(&root)?;
+        let digest = compute_mz_tree_digest(&root)?;
+        let (rebased, conflicts) = store.rebase_changes(&digest)?;
+        self.note_collab_mutation();
+        self.reload_collaboration_from_disk(&root);
+        Ok((rebased.len(), conflicts.len()))
+    }
+
     pub fn stage_sketch_override(&mut self) -> Result<String, String> {
-        let digest = self
-            .project_root
-            .as_deref()
-            .and_then(|r| compute_mz_tree_digest(r).ok())
-            .unwrap_or_else(|| "sha256:embedded".into());
         let ulid = generate_ulid();
         let summary = format!(
             "{} · bars {} ({} notes)",
@@ -3609,19 +3767,18 @@ impl DeskState {
         );
         let record = self
             .sketch
-            .to_change_record(&ulid, self.revision, digest, summary.clone())
+            .to_change_record(&ulid, self.revision, EMBEDDED_TREE_DIGEST, summary.clone())
             .map_err(|e| {
                 self.set_error(format!("Cannot stage sketch: {e}"));
                 e.to_string()
             })?;
-
-        if let Some(root) = &self.project_root
-            && let Ok(store) = CollaborationStore::open(root)
-            && let Err(e) = store.stage_change(&record)
-        {
-            self.set_error(format!("Save edit failed: {e}"));
-            return Err(e.to_string());
-        }
+        let record = match self.stage_record(None, record) {
+            Ok(record) => record,
+            Err(e) => {
+                self.report_store_failure("Save edit failed", &e);
+                return Err(e.to_string());
+            }
+        };
 
         self.changes.push(ChangeCard {
             lens_grade: LensKind::Proj,
@@ -3646,37 +3803,56 @@ impl DeskState {
             return Err("change card not found".into());
         };
 
-        if let Some(root) = self.project_root.clone()
-            && let Ok(store) = CollaborationStore::open(&root)
-        {
-            match store.apply_staged_change(&card.record.ulid, 1, None) {
-                Ok(new_rev) => {
-                    self.revision = new_rev;
-                    self.changes.remove(card_idx);
-                    let target = self
-                        .compile_target_path
-                        .clone()
-                        .unwrap_or_else(|| root.clone());
-                    if let Ok(ws) = muz_score::compile_target(&target) {
-                        self.apply_workspace_hot(
-                            ws,
-                            false,
-                            false,
-                            format!("Applied {} (Revision {new_rev})", card.record.summary),
-                        );
-                    } else {
-                        self.set_status(format!(
-                            "Applied {} (Revision {new_rev})",
-                            card.record.summary
-                        ));
-                    }
-                    return Ok(new_rev);
+        if let Some(root) = self.project_root.clone() {
+            let store = match CollaborationStore::open(&root) {
+                Ok(store) => store,
+                Err(e) => {
+                    self.set_error(format!("Could not open collaboration store: {e}"));
+                    return Err(e.to_string());
                 }
+            };
+            let new_rev = match store.apply_staged_change(&card.record.ulid, 1, None) {
+                Ok(new_rev) => new_rev,
                 Err(e) => {
                     self.set_error(format!("Apply to source failed: {e}"));
                     return Err(e.to_string());
                 }
+            };
+            self.revision = new_rev;
+            self.changes.retain(|c| c.record.ulid != card.record.ulid);
+            self.note_collab_mutation();
+            // The apply moved the tree digest and the revision, which every other pending
+            // record was based on: rebase them now so the next apply is not refused as stale.
+            let rebase = compute_mz_tree_digest(&root)
+                .map_err(anyhow::Error::from)
+                .and_then(|digest| store.rebase_changes(&digest));
+            self.note_collab_mutation();
+            self.reload_collaboration_from_disk(&root);
+
+            let mut status = format!("Applied {} (Revision {new_rev})", card.record.summary);
+            if let Ok((_, conflicts)) = &rebase
+                && !conflicts.is_empty()
+            {
+                status.push_str(&format!(" · {} conflict(s)", conflicts.len()));
             }
+            let target = self
+                .compile_target_path
+                .clone()
+                .unwrap_or_else(|| root.clone());
+            match muz_score::compile_target(&target) {
+                Ok(ws) => self.apply_workspace_hot(ws, false, false, status),
+                Err(diags) => {
+                    let first = diags
+                        .first()
+                        .map(|d| d.message.clone())
+                        .unwrap_or_else(|| "recompile failed".into());
+                    self.set_error(format!("{status}, but the source no longer compiles: {first}"));
+                }
+            }
+            if let Err(e) = rebase {
+                self.set_error(format!("Update of remaining edits failed: {e}"));
+            }
+            return Ok(new_rev);
         }
 
         // In-memory embedded fallback: compile the piece entry file, NOT `sources.iter().next()`!
@@ -3710,25 +3886,13 @@ impl DeskState {
     }
 
     pub fn rebase_all_changes(&mut self) {
-        let Some(root) = self.project_root.clone() else {
+        if self.project_root.is_none() {
             self.set_status("No project folder open for updating edits");
             return;
-        };
-        let Ok(store) = CollaborationStore::open(&root) else {
-            self.set_error("Could not open collaboration store");
-            return;
-        };
-        let Ok(digest) = compute_mz_tree_digest(&root) else {
-            return;
-        };
-        match store.rebase_changes(&digest) {
+        }
+        match self.rebase_pending_changes() {
             Ok((rebased, conflicts)) => {
-                self.reload_collaboration_from_disk(&root);
-                self.set_status(format!(
-                    "Updated {} edit(s), {} conflict(s)",
-                    rebased.len(),
-                    conflicts.len()
-                ));
+                self.set_status(format!("Updated {rebased} edit(s), {conflicts} conflict(s)"));
             }
             Err(e) => {
                 self.set_error(format!("Update failed: {e}"));
@@ -3740,8 +3904,12 @@ impl DeskState {
         if card_idx >= self.changes.len() {
             return;
         }
+        let ulid = self.changes[card_idx].record.ulid.clone();
+        if let Err(e) = self.withdraw_change_in_store(&ulid) {
+            self.report_store_failure("Discard edit failed", &e);
+            return;
+        }
         let card = self.changes.remove(card_idx);
-        self.remove_staged_change_file(&card.record.ulid);
         let mut mix_changed = false;
         for m in &card.record.mutations {
             if let ChangeMutation::Param(op) = m {
@@ -4009,10 +4177,13 @@ impl DeskState {
             body,
             attached_changes: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
         };
-        if let Some(root) = &self.project_root
-            && let Ok(store) = CollaborationStore::open(root)
-        {
-            let _ = store.write_note(&record);
+        if let Some(root) = self.project_root.clone() {
+            if let Err(e) = CollaborationStore::open(&root).and_then(|store| store.write_note(&record))
+            {
+                self.report_store_failure("Save note failed", &e);
+                return;
+            }
+            self.note_collab_mutation();
         }
         self.notes.insert(0, record);
         self.note_draft = TextEdit::new("");
@@ -4069,10 +4240,14 @@ impl DeskState {
             chosen_candidate_id: Some(candidate_id.to_owned()),
             comment,
         };
-        if let Some(root) = &self.project_root
-            && let Ok(store) = CollaborationStore::open(root)
-        {
-            let _ = store.write_answer(&answer);
+        if let Some(root) = self.project_root.clone() {
+            if let Err(e) =
+                CollaborationStore::open(&root).and_then(|store| store.write_answer(&answer))
+            {
+                self.report_store_failure("Send answer failed", &e);
+                return;
+            }
+            self.note_collab_mutation();
         }
         self.answers.push(answer);
         self.answer_comment = TextEdit::new("");
@@ -4243,11 +4418,13 @@ impl DeskState {
         if let Some(ulid) = self.abx.active_request_ulid.clone() {
             self.auditioned_requests.insert(ulid);
         }
+        let hidden_x_is_b = self.abx.begin_trial();
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::LoadAbxClips {
                 clips,
                 offset_secs,
                 enabled: self.abx.compare_active,
+                hidden_x_is_b,
             });
             eng.send(EngineCmd::SwitchAbx(self.abx.active));
         }
@@ -4302,8 +4479,16 @@ impl DeskState {
         self.set_status("Returned to live playback");
     }
 
+    /// Reveal which clip X was; hiding it again starts the next trial with a fresh draw.
     pub fn toggle_abx_reveal(&mut self) {
-        self.abx.revealed = !self.abx.revealed;
+        if !self.abx.revealed {
+            self.abx.revealed = true;
+            return;
+        }
+        let hidden_x_is_b = self.abx.begin_trial();
+        if let Some(eng) = &self.engine {
+            eng.send(EngineCmd::SetAbxHiddenX(hidden_x_is_b));
+        }
     }
 
     // ---- Live Keyboard & Sketch Audition ----
@@ -5278,7 +5463,7 @@ pub fn setup(s: &mut DeskState, waker: Waker) {
 
 /// Rune `AppSpec::poll` hook: polls file watcher, background Freeze/Render/ABX jobs,
 /// `.muzdesk/` rescan, and 60fps audio telemetry.
-pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
+pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     let mut structural_change = false;
 
     // 1. Drain background worker completions (PieceCompiled, EngineLoadReady, Freeze, Render & Play, Measure CPU, A/B/X, Vocals)
@@ -5317,7 +5502,6 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
         match ev {
             WatchEvent::Compiled(ws) => {
                 if s.auto_follow {
-                    s.revision = s.revision.saturating_add(1);
                     s.apply_workspace_hot(
                         *ws,
                         false,
@@ -5335,20 +5519,16 @@ pub fn poll(s: &mut DeskState, t_sec: f64, tx: &mut Tx) -> bool {
                 structural_change = true;
             }
             WatchEvent::CollabChanged => {
-                if let Some(root) = s.project_root.clone()
-                    && s.reload_collaboration_from_disk(&root)
-                {
-                    structural_change = true;
+                if let Some(scanner) = &s.collab_scanner {
+                    scanner.request();
                 }
             }
         }
     }
 
-    // 3. Periodic 1s `.muzdesk/` rescan
-    if s.collab_poll.due(t_sec)
-        && let Some(root) = s.project_root.clone()
-        && s.reload_collaboration_from_disk(&root)
-    {
+    // 3. Ingest the newest `.muzdesk/` snapshot read by the background scanner (it rescans
+    //    every second and on watcher events; nothing here touches the disk).
+    if s.ingest_collab_scans() {
         structural_change = true;
     }
 
@@ -5639,6 +5819,12 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
         let mut params = Vec::new();
         let mut dev_label = String::new();
         for (di, &nid) in chain_nodes.iter().enumerate() {
+            // With inserts, the bus node is the unity summing input `<bus>.in` in front of
+            // them. It is not written in the source, so it offers no knobs: an edit staged
+            // on it could never be applied. The bus fader and pan are the strip's own.
+            if nid == bus.node_id && !bus.insert_nodes.is_empty() {
+                continue;
+            }
             if let Some(dev) = topo.devices.iter().find(|d| d.node_id == nid) {
                 if dev_label.is_empty() && nid != bus.node_id {
                     dev_label = dev.spec.type_id.clone();
@@ -6992,25 +7178,6 @@ fn build_sketch_exact_span(
     span: TickSpan,
 ) -> SketchBuildResult {
     build_sketch_for_track(ws, topo, track_idx, Some(span), span.start, 2)
-}
-
-fn load_toml_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> anyhow::Result<Vec<T>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-        .collect();
-    entries.sort();
-    let mut out = Vec::new();
-    for path in entries {
-        let raw = std::fs::read_to_string(&path)?;
-        if let Ok(rec) = toml::from_str::<T>(&raw) {
-            out.push(rec);
-        }
-    }
-    Ok(out)
 }
 
 fn classify_change_lens(rec: &ChangeRecord) -> LensKind {

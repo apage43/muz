@@ -6,7 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ab_glyph = { workspace = true }
 anyhow = { workspace = true }
 bytemuck = { workspace = true }
 cpal = { workspace = true }
