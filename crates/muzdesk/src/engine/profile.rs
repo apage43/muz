@@ -34,6 +34,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 DEFAULT_SAMPLE_RATE,
                 loader_vocal,
                 loader_stop,
+                None,
             );
         })?;
     let _ = loader_tx.send(LoaderMsg::Prepare {

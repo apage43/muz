@@ -18,6 +18,7 @@ muz-kernels = { workspace = true }
 muz-perform = { workspace = true }
 muz-plugins = { workspace = true }
 muz-proto = { workspace = true }
+muz-render = { workspace = true }
 muz-rt = { workspace = true }
 muz-score = { workspace = true }
 muz-sema = { workspace = true }
@@ -39,4 +40,5 @@ wgpu = { workspace = true }
 tooling = ["rune/tooling"]
 
 [dev-dependencies]
+muz-render = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
