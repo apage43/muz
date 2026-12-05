@@ -422,6 +422,26 @@ fn runtime_dir_owned_by_root_is_accepted() -> Result<()> {
     Ok(())
 }
 
+/// The desk calls `TelemetryShmWriter::create` once at start-up. If that lands while the
+/// daemon holds the region for its idle publish, the desk must still become the writer.
+#[test]
+fn engine_starting_during_a_brief_hold_still_becomes_the_writer() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("run/telemetry.shm");
+    let brief = TelemetryShmWriter::try_acquire(&path)?.expect("free region");
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        drop(brief);
+    });
+    let engine = TelemetryShmWriter::create(&path);
+    holder.join().unwrap();
+    assert!(engine.is_ok(), "{:?}", engine.err());
+    // An engine that keeps the region is still exclusive.
+    let second = TelemetryShmWriter::create(&path).err().map(|e| e.kind());
+    assert_eq!(second, Some(std::io::ErrorKind::WouldBlock));
+    Ok(())
+}
+
 fn exit_pool() -> SupervisedWorkerPool {
     SupervisedWorkerPool::new(
         "/bin/sh",

@@ -28,6 +28,10 @@ const SEQ: usize = std::mem::offset_of!(ShmTelemetrySnapshot, sequence) / 8;
 // The wire struct consists entirely of initialized integers and IEEE floats, without padding.
 const _: () = assert!(SIZE == 576 && SEQ == 1);
 
+/// How long a would-be writer waits for a region that is only briefly held: the daemon's idle
+/// publish, or a lock that lingers while a concurrently forked child has not yet exec'd.
+const BRIEF_HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Path of the telemetry region inside `runtime_dir` (default `$XDG_RUNTIME_DIR/mz`).
 pub fn telemetry_shm_path(runtime_dir: Option<&Path>) -> PathBuf {
     runtime_dir
@@ -173,10 +177,21 @@ impl TelemetryShmWriter {
         Ok(Some(Self { map, last }))
     }
     /// Like [`Self::try_acquire`] but reports an owned region as `ErrorKind::WouldBlock`, and
-    /// publishes a default frame so readers see a valid region at once.
+    /// publishes a default frame so readers see a valid region at once. A region held only
+    /// for an instant (the daemon publishing an idle frame) is waited for briefly, so an engine
+    /// starting at that moment still becomes the writer; only a region another engine keeps
+    /// is `WouldBlock`.
     pub fn create(path: &Path) -> io::Result<Self> {
-        let mut writer =
-            Self::try_acquire(path)?.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let give_up = std::time::Instant::now() + BRIEF_HOLD;
+        let mut writer = loop {
+            if let Some(writer) = Self::try_acquire(path)? {
+                break writer;
+            }
+            if std::time::Instant::now() >= give_up {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
         writer.publish(&ShmTelemetrySnapshot::default());
         Ok(writer)
     }
@@ -236,7 +251,7 @@ pub fn idle_frame(frame: ShmTelemetrySnapshot) -> ShmTelemetrySnapshot {
 /// for an instant after its owner closed the file (a child forked concurrently still holds
 /// the description until it execs), so a busy region is retried for a few milliseconds.
 pub fn publish_idle_if_unowned(path: &Path) -> io::Result<bool> {
-    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(20);
+    let give_up = std::time::Instant::now() + BRIEF_HOLD;
     loop {
         if let Some(mut writer) = TelemetryShmWriter::try_acquire(path)? {
             writer.publish_idle();
