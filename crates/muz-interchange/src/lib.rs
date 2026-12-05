@@ -111,7 +111,7 @@ pub enum InterchangeError {
     StrictFidelityRejected(FidelityReport),
     Perform {
         part_id: String,
-        reason: &'static str,
+        reason: muz_perform::PerformError,
     },
     InvalidStem {
         track_id: String,
