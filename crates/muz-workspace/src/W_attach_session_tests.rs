@@ -281,6 +281,7 @@ fn W_attach_watched_daemon_render_can_be_cancelled() {
         None,
         VocalPolicy::default(),
         &RenderRequest::full(),
+        muz_render::DEFAULT_SAMPLE_RATE,
         &|progress| {
             assert_eq!(progress, None, "this worker publishes nothing");
             watched.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3

@@ -9,6 +9,10 @@ use crate::audition::{
 };
 use crate::clock::LiveBindings;
 use crate::collab::{CollabScanner, CollabSnapshot, CollabStoreError, load_collab_snapshot};
+use crate::daemon_link::{
+    DaemonLink, DaemonLinkConfig, SharedCompileSession, TelemetryRegion, daemon_render,
+    new_compile_session, unattached_text,
+};
 use crate::desk_worker::{
     ControlKey, DeskCommand, DeskMessage, DeskReply, DeskWorker, DeskWorkerCore, RefreshCause,
     SourceStamp, SourceValues,
@@ -17,7 +21,8 @@ use crate::engine::{
     DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_concrete_target,
     compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
     first_sounding_tick, measure_piece_cpu_offline, render_piece_bounce_offline,
-    render_track_stem_offline, render_workspace_span_clip, synthesize_workspace_vocals_offline,
+    render_track_stem_offline, render_workspace_span_clip, span_clip_request,
+    synthesize_workspace_vocals_offline,
 };
 use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
 use crate::midi_input::{MidiInputEvent, MidiInputLink};
@@ -63,6 +68,9 @@ pub struct DeskLaunchOptions {
     /// Hardware MIDI input for the keyboard path. Off unless set; refused in silent,
     /// check-render and check-engine runs.
     pub midi_input: Option<MidiInputOptions>,
+    /// An interactive desk attaches to the project's `mz-daemon`, starting one when none
+    /// runs; `false` (`--no-daemon`) keeps plugin renders in the desk process.
+    pub daemon: bool,
 }
 
 impl Default for DeskLaunchOptions {
@@ -76,6 +84,7 @@ impl Default for DeskLaunchOptions {
             viewport: (1680, 980),
             scale: 1.0,
             midi_input: None,
+            daemon: true,
         }
     }
 }
@@ -91,6 +100,7 @@ impl DeskLaunchOptions {
             viewport: (width, height),
             scale: 1.0,
             midi_input: None,
+            daemon: true,
         }
     }
 
@@ -104,6 +114,7 @@ impl DeskLaunchOptions {
             viewport: (1680, 980),
             scale: 1.0,
             midi_input: None,
+            daemon: true,
         }
     }
 
@@ -556,6 +567,12 @@ pub enum BgCompletion {
     AuditionEvaluated {
         key: AuditionKey,
         result: Result<Box<ChangeEvaluation>, String>,
+    },
+    /// The desk's attach attempt `seq` to the daemon of `root` ended.
+    DaemonAttached {
+        seq: u64,
+        root: PathBuf,
+        result: Result<DaemonLink, String>,
     },
 }
 
@@ -1316,6 +1333,17 @@ pub struct DeskState {
     pub midi_ignored: u64,
     /// Scheduling the engine's audio producer thread obtained, as last read from the engine.
     pub audio_scheduling: RealtimeScheduling,
+    /// How the desk finds or starts `mz-daemon` (see [`crate::daemon_link`]); `None` never
+    /// looks for one (headless tests and checks).
+    pub daemon_config: Option<DaemonLinkConfig>,
+    /// The daemon serving the open project, once attached.
+    pub daemon: Option<DaemonLink>,
+    /// Bumped per attach attempt; a late answer for an older attempt is ignored.
+    daemon_attach_seq: u64,
+    /// The open piece's compile session, shared by the watcher and the desk worker.
+    pub compile_session: SharedCompileSession,
+    /// How the engine uses the shared telemetry region, as last read from the engine.
+    pub telemetry_region: TelemetryRegion,
     /// Tracks whose compiled score notes are silenced while keeping their instrument, FX,
     /// sends, and live auditioning active (live play-through / noodling over the band).
     pub score_muted_tracks: BTreeSet<String>,
@@ -1739,6 +1767,11 @@ impl DeskState {
             midi_router: MidiInputRouter::default(),
             midi_ignored: 0,
             audio_scheduling: RealtimeScheduling::NotRequested,
+            daemon_config: None,
+            daemon: None,
+            daemon_attach_seq: 0,
+            compile_session: new_compile_session(),
+            telemetry_region: TelemetryRegion::Off,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
             score_muted_tracks: BTreeSet::new(),
@@ -1840,6 +1873,10 @@ impl DeskState {
     pub fn restart_watcher(&mut self, waker: Option<Waker>) {
         self.watcher = None;
         self.collab_scanner = None;
+        // A new piece (or a restart) starts a new compile session for the watcher and the
+        // desk worker to share.
+        self.compile_session = new_compile_session();
+        self.start_daemon_attach();
         if let Some(root) = &self.project_root
             && root.is_dir()
         {
@@ -1847,11 +1884,12 @@ impl DeskState {
                 .compile_target_path
                 .clone()
                 .unwrap_or_else(|| root.clone());
-            if let Ok(w) = WorkspaceWatcher::start_with_tracked_files(
+            if let Ok(w) = WorkspaceWatcher::start_with_session(
                 root.clone(),
                 target,
                 self.workspace.loaded_files.clone(),
                 waker.clone(),
+                self.compile_session.clone(),
             ) {
                 self.watcher = Some(w);
             }
@@ -1875,7 +1913,9 @@ impl DeskState {
                 files: self.workspace.sources.clone(),
                 values: source_values_of(&self.strips),
             }),
-        );
+        )
+        .with_daemon(self.daemon.clone(), self.daemon_config.clone())
+        .with_compile_session(self.compile_session.clone());
         self.desk_jobs_in_flight = 0;
         self.desk_progress = None;
         if !threaded {
@@ -1892,7 +1932,9 @@ impl DeskState {
                     self.compile_target_path.clone(),
                     self.collab_scanner.clone(),
                     None,
-                );
+                )
+                .with_daemon(self.daemon.clone(), self.daemon_config.clone())
+                .with_compile_session(self.compile_session.clone());
                 self.desk_worker = DeskWorker::inline(core);
                 self.set_error(format!(
                     "Could not start the desk worker, applying on the UI thread: {e}"
@@ -2491,6 +2533,11 @@ impl DeskState {
             changed = true;
             match done {
                 BgCompletion::Desk(msg) => self.ingest_desk_message(msg),
+                BgCompletion::DaemonAttached { seq, root, result } => {
+                    if seq == self.daemon_attach_seq {
+                        self.finish_daemon_attach(root, result);
+                    }
+                }
                 BgCompletion::PieceCompiled {
                     seq,
                     path,
@@ -4524,10 +4571,22 @@ impl DeskState {
         let tx = self.bg_jobs.sender();
         let waker = self.waker.0.clone();
         let tid = track_id.clone();
+        let daemon = self.daemon.clone();
         let _ = std::thread::Builder::new()
             .name(format!("mz-freeze-{tid}"))
             .spawn(move || {
-                let res = render_track_stem_offline(&ws, &tid, sr, &cancel, &progress)
+                // The saved piece renders in a daemon worker: a crashing plugin ends it, not
+                // the desk.
+                let request = muz_render::RenderRequest::full()
+                    .stems(muz_render::Selection::Only([tid.clone()].into()));
+                let res =
+                    match daemon_render(daemon.as_ref(), &ws, &request, sr, &cancel, &progress) {
+                        Some(rendered) => rendered.map(|mut output| {
+                            progress.store(100, Ordering::Relaxed);
+                            Arc::new(output.stems.remove(&tid).unwrap_or_default())
+                        }),
+                        None => render_track_stem_offline(&ws, &tid, sr, &cancel, &progress),
+                    }
                     .map_err(|e| e.to_string());
                 let _ = tx.send(BgCompletion::FreezeDone {
                     track_id: tid,
@@ -4583,17 +4642,22 @@ impl DeskState {
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
         let tx = self.bg_jobs.sender();
         let waker = self.waker.0.clone();
+        let daemon = self.daemon.clone();
         let _ = std::thread::Builder::new()
             .name("mz-render-play".into())
             .spawn(move || {
-                let res = render_piece_bounce_offline(
-                    format!("Rendered copy (Revision {rev})"),
-                    &ws,
-                    sr,
-                    &cancel,
-                    &progress,
-                )
-                .map_err(|e| e.to_string());
+                let label = format!("Rendered copy (Revision {rev})");
+                let request = muz_render::RenderRequest::full();
+                let res =
+                    match daemon_render(daemon.as_ref(), &ws, &request, sr, &cancel, &progress) {
+                        Some(rendered) => rendered.map(|output| {
+                            progress.store(100, Ordering::Relaxed);
+                            let (l, r) = output.master;
+                            BounceClip::from_planar(label, &l, &r, sr)
+                        }),
+                        None => render_piece_bounce_offline(label, &ws, sr, &cancel, &progress),
+                    }
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(BgCompletion::RenderPlayDone {
                     revision: rev,
                     result: res,
@@ -4858,6 +4922,7 @@ impl DeskState {
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
         let tx = self.bg_jobs.sender();
         let waker = self.waker.0.clone();
+        let daemon = self.daemon.clone();
 
         self.abx.rendering = true;
         self.abx.disabled_reason = None;
@@ -4873,8 +4938,26 @@ impl DeskState {
             .name("mz-abx-render".into())
             .spawn(move || {
                 let res = (|| -> Result<Vec<BounceClip>, String> {
-                    let clip_a = render_workspace_span_clip("Current source", &ws_a, span, sr)
-                        .map_err(|e| format!("Failed rendering A: {e}"))?;
+                    // The saved source renders in a daemon worker; the pending edits exist only
+                    // in the desk, so B renders here.
+                    let request =
+                        span_clip_request(&ensure_renderable_topology(&ws_a).spine, span, sr);
+                    let unused = (AtomicBool::new(false), AtomicU8::new(0));
+                    let clip_a = match daemon_render(
+                        daemon.as_ref(),
+                        &ws_a,
+                        &request,
+                        sr,
+                        &unused.0,
+                        &unused.1,
+                    ) {
+                        Some(rendered) => rendered.map(|output| {
+                            let (l, r) = output.master;
+                            BounceClip::from_planar("Current source", &l, &r, sr)
+                        }),
+                        None => render_workspace_span_clip("Current source", &ws_a, span, sr),
+                    }
+                    .map_err(|e| format!("Failed rendering A: {e}"))?;
                     // The same evaluation live audition plays and apply writes.
                     let eval = evaluate_changes(
                         &ws_a,
@@ -5203,6 +5286,98 @@ impl DeskState {
 
     /// Record the audio producer's scheduling; a refusal of real-time priority is reported
     /// once in the status line. Returns `true` when it changed.
+    /// Takes in how the engine uses the shared telemetry region; a region the desk cannot
+    /// create, or another engine owns, is reported in the status line once per change.
+    pub fn note_telemetry_region(&mut self, region: TelemetryRegion) -> bool {
+        if region == self.telemetry_region {
+            return false;
+        }
+        if let Some(text) = region.status_text() {
+            self.set_status(text);
+        }
+        self.telemetry_region = region;
+        true
+    }
+
+    /// Attaches to the daemon of the open project on a background thread, starting one when
+    /// none runs (see [`crate::daemon_link`]). Nothing happens without a `daemon_config`, with
+    /// attaching turned off, without a project folder, or when the daemon already serves it.
+    pub fn start_daemon_attach(&mut self) {
+        let Some(config) = self.daemon_config.clone().filter(|c| c.attach) else {
+            return;
+        };
+        let Some(root) = self.project_root.clone().filter(|r| r.is_dir()) else {
+            self.daemon = None;
+            return;
+        };
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if self.daemon.as_ref().is_some_and(|d| d.root() == canonical) {
+            return;
+        }
+        self.daemon = None;
+        self.daemon_attach_seq += 1;
+        let seq = self.daemon_attach_seq;
+        let tx = self.bg_jobs.sender();
+        let waker = self.waker.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("mz-desk-daemon-attach".into())
+            .spawn(move || {
+                let result = DaemonLink::attach(&root, &config).map_err(|e| unattached_text(&e));
+                let _ = tx.send(BgCompletion::DaemonAttached { seq, root, result });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+    }
+
+    /// Uses `config` from now on and, when it attaches, attaches on the calling thread
+    /// (headless checks and tests; a running desk attaches in [`Self::start_daemon_attach`]).
+    pub fn attach_daemon_now(&mut self, config: DaemonLinkConfig) -> Result<(), String> {
+        self.daemon_config = Some(config.clone());
+        self.daemon = None;
+        self.daemon_attach_seq += 1;
+        if !config.attach {
+            self.use_daemon_in_worker();
+            return Ok(());
+        }
+        let Some(root) = self.project_root.clone() else {
+            return Err("no project folder is open".into());
+        };
+        let result = DaemonLink::attach(&root, &config).map_err(|e| unattached_text(&e));
+        let ok = result.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.finish_daemon_attach(root, result);
+        ok
+    }
+
+    fn finish_daemon_attach(&mut self, root: PathBuf, result: Result<DaemonLink, String>) {
+        if self.project_root.as_deref() != Some(root.as_path()) {
+            return;
+        }
+        match result {
+            Ok(link) => {
+                self.set_status(link.status_text());
+                self.daemon = Some(link);
+            }
+            Err(text) => {
+                self.daemon = None;
+                self.set_status(text);
+            }
+        }
+        self.use_daemon_in_worker();
+    }
+
+    fn use_daemon_in_worker(&mut self) {
+        // Applies go through the daemon from now on (or keep refusing to bypass it), after
+        // the commands the worker already holds.
+        self.send_desk_command(
+            DeskCommand::UseDaemon {
+                link: self.daemon.clone(),
+                config: self.daemon_config.clone(),
+            },
+            None,
+        );
+    }
+
     pub fn note_audio_scheduling(&mut self, sched: RealtimeScheduling) -> bool {
         if sched == self.audio_scheduling {
             return false;
@@ -6175,6 +6350,9 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             structural_change = true;
         }
         if s.note_audio_scheduling(eng.realtime_scheduling()) {
+            structural_change = true;
+        }
+        if s.note_telemetry_region(eng.telemetry_region()) {
             structural_change = true;
         }
         let seq = eng.telemetry_seq();

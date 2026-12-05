@@ -42,3 +42,7 @@ tooling = ["rune/tooling"]
 [dev-dependencies]
 muz-render = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+
+[[test]]
+name = "W_attach_desk"
+harness = false

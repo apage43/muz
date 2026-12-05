@@ -2,8 +2,8 @@
 //! `.muzdesk/{notes,requests,answers,changes}` for auto-follow hot-reload or
 //! `● rev ready · Switch` badge updates.
 
+use crate::daemon_link::{SharedCompileSession, compile_with, new_compile_session};
 use crate::state::PreparedSource;
-use muz_score::CompileSession;
 #[cfg(test)]
 use muz_score::compile_target;
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
@@ -122,8 +122,9 @@ struct WatchLoop {
     pending_collab: Option<Instant>,
     out_tx: mpsc::Sender<WatchEvent>,
     waker: Option<Waker>,
-    /// Recompiles reuse what an edit did not touch (DESIGN 29).
-    session: CompileSession,
+    /// Recompiles reuse what an edit did not touch (DESIGN 29). Shared with the desk worker
+    /// of the same piece.
+    session: SharedCompileSession,
 }
 
 impl WatchLoop {
@@ -171,7 +172,7 @@ impl WatchLoop {
             return;
         }
         self.last_mz_fingerprint = current_fp;
-        match self.session.compile_target(&self.compile_path) {
+        match compile_with(&self.session, &self.compile_path) {
             Ok(ws) => {
                 let mut added_tracked = false;
                 for f in &ws.loaded_files {
@@ -243,6 +244,23 @@ impl WorkspaceWatcher {
         initial_files: Vec<PathBuf>,
         waker: Option<Waker>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_session(
+            watch_dir,
+            compile_path,
+            initial_files,
+            waker,
+            new_compile_session(),
+        )
+    }
+
+    /// [`Self::start_with_tracked_files`], recompiling through `session`.
+    pub fn start_with_session(
+        watch_dir: PathBuf,
+        compile_path: PathBuf,
+        initial_files: Vec<PathBuf>,
+        waker: Option<Waker>,
+        session: SharedCompileSession,
+    ) -> anyhow::Result<Self> {
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
         let (out_tx, out_rx) = mpsc::channel::<WatchEvent>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -291,7 +309,7 @@ impl WorkspaceWatcher {
             pending_collab: None,
             out_tx,
             waker,
-            session: CompileSession::new(),
+            session,
         };
         let thread = std::thread::Builder::new()
             .name("mz-desk-watcher".into())

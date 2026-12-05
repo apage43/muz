@@ -9,6 +9,7 @@
 mod profile;
 pub use profile::{DeskBlockProfile, profile_workspace};
 
+use crate::daemon_link::{ShmPublisher, TelemetryRegion};
 use crate::player::{BounceClip, BouncePlayer};
 use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use crate::state::AbxSide;
@@ -32,8 +33,7 @@ use muz_types::{
     TransportSlice,
 };
 use muz_workspace::{
-    CANONICAL_VOCAL_SAMPLE_RATE, TelemetryShmWriter, build_vocal_synth_requests,
-    vocal_piece_frames, xdg_runtime_dir,
+    CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, telemetry_shm_path, vocal_piece_frames,
 };
 #[cfg(test)]
 use muz_workspace::{DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS};
@@ -422,6 +422,22 @@ pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
     tick
 }
 
+/// The exact render of `span` (at least half a second, at most 30 s) that an A/B clip plays.
+pub fn span_clip_request(spine: &FormSpine, span: TickSpan, sample_rate: u32) -> RenderRequest {
+    let start_sec = spine.ticks_to_seconds(span.start).0;
+    let end_sec = spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
+    let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
+    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as u64)
+        .clamp(256, u64::from(sample_rate) * 30);
+    RenderRequest {
+        scope: RenderScope::Span {
+            frames: start_frame..start_frame + frames,
+            mode: SectionMode::Exact,
+        },
+        ..RenderRequest::full()
+    }
+}
+
 /// Render a `TickSpan` of a `CompiledWorkspace` offline into a `BounceClip` (for
 /// live-vs-staged A/B/X). The span is rendered exactly: notes struck before it that
 /// sound into it are heard, as in the full render.
@@ -432,19 +448,7 @@ pub fn render_workspace_span_clip(
     sample_rate: u32,
 ) -> Result<BounceClip> {
     let mut prepared = prepare_offline(ws, sample_rate)?;
-    let spine = &prepared.topology.spine;
-    let start_sec = spine.ticks_to_seconds(span.start).0;
-    let end_sec = spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
-    let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
-    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as u64)
-        .clamp(256, u64::from(sample_rate) * 30);
-    let request = RenderRequest {
-        scope: RenderScope::Span {
-            frames: start_frame..start_frame + frames,
-            mode: SectionMode::Exact,
-        },
-        ..RenderRequest::full()
-    };
+    let request = span_clip_request(&prepared.topology.spine, span, sample_rate);
     let output = prepared.render(&request).map_err(render_error)?;
     report_warnings(&output.warnings);
     let (l, r) = output.master;
@@ -709,6 +713,8 @@ pub struct SharedTelemetry {
     sink_callback_frames: AtomicU32,
     /// Scheduling the `mz-desk-engine` producer thread obtained when it started.
     realtime: Mutex<RealtimeScheduling>,
+    /// How the engine uses the shared telemetry region (written by its [`ShmPublisher`]).
+    region: Arc<Mutex<TelemetryRegion>>,
 }
 
 impl SharedTelemetry {
@@ -726,6 +732,7 @@ impl SharedTelemetry {
             output_label: Mutex::new(output_label),
             sink_callback_frames: AtomicU32::new(0),
             realtime: Mutex::new(RealtimeScheduling::NotRequested),
+            region: Arc::new(Mutex::new(TelemetryRegion::Off)),
         }
     }
 
@@ -1209,6 +1216,16 @@ impl EngineHandle {
         self.inner.telemetry.take_error()
     }
 
+    /// How this engine uses the shared telemetry region.
+    pub fn telemetry_region(&self) -> TelemetryRegion {
+        self.inner
+            .telemetry
+            .region
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn underrun_count(&self) -> u64 {
         self.inner.cursors.underrun_count()
     }
@@ -1573,7 +1590,7 @@ struct EngineWorker {
     producer: rtrb::Producer<[f32; 2]>,
     cursors: Arc<PcmRingCursors>,
     telemetry: Arc<SharedTelemetry>,
-    shm_writer: Option<TelemetryShmWriter>,
+    shm: Option<ShmPublisher>,
     waker: Option<Waker>,
     out_l: [f32; ENGINE_BLOCK_FRAMES],
     out_r: [f32; ENGINE_BLOCK_FRAMES],
@@ -1600,12 +1617,10 @@ impl EngineWorker {
         vocal_playing_flag: Arc<AtomicBool>,
         loader_tx: mpsc::Sender<LoaderMsg>,
     ) -> Self {
-        let shm_writer = if enable_shm {
-            let path = xdg_runtime_dir().join("telemetry.shm");
-            TelemetryShmWriter::create(&path).ok()
-        } else {
-            None
-        };
+        // The region is shared with other tools; a desk that cannot create or own it says so
+        // in its status line and keeps its own meters.
+        let shm = enable_shm
+            .then(|| ShmPublisher::new(telemetry_shm_path(None), telemetry.region.clone()));
         Self {
             topo: SessionTopology::default(),
             executor: None,
@@ -1645,7 +1660,7 @@ impl EngineWorker {
             producer,
             cursors,
             telemetry,
-            shm_writer,
+            shm,
             waker,
             out_l: [0.0; ENGINE_BLOCK_FRAMES],
             out_r: [0.0; ENGINE_BLOCK_FRAMES],
@@ -2803,8 +2818,8 @@ impl EngineWorker {
             || self.audition_tail_frames > 0
             || self.noodle_replay.is_some();
         self.telemetry.publish(snap, auditioning);
-        if let Some(writer) = &mut self.shm_writer {
-            writer.publish(&snap);
+        if let Some(shm) = &mut self.shm {
+            shm.publish(&snap);
         }
         if let Some(waker) = &self.waker {
             waker();

@@ -9,6 +9,7 @@ pub mod audition;
 pub mod clock;
 pub mod collab;
 pub mod collab_view;
+pub mod daemon_link;
 pub mod desk_worker;
 pub mod engine;
 pub mod headless;
@@ -68,6 +69,13 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
     let mut state =
         DeskState::load_shell_for_interactive(opts.project_path.as_deref().map(Path::new), silent);
     state.midi_input_request = opts.midi_input.clone();
+    // Attaching happens when the runtime starts (`state::setup`), off the UI thread.
+    let daemon = daemon_link::DaemonLinkConfig::for_desk();
+    state.daemon_config = Some(if opts.daemon {
+        daemon
+    } else {
+        daemon.detached()
+    });
     let (w, h) = opts.viewport;
     let init_state = state;
     let spec = rune::AppSpec::<DeskState> {

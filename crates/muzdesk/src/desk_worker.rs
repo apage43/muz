@@ -21,11 +21,16 @@
 //! onto its own thread.
 
 use crate::collab::{CollabScanner, CollabSnapshot, load_collab_snapshot};
+use crate::daemon_link::{
+    DaemonLink, DaemonLinkConfig, SharedCompileSession, compile_with, new_compile_session,
+    refuse_lease_bypass,
+};
 use crate::state::{BgCompletion, PreparedSource, compile_mutated_workspace};
 use muz_proto::{AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord};
 use muz_score::{CompiledWorkspace, apply_change_to_workspace};
+use muz_workspace::client::Fenced;
 use muz_workspace::store::ChangeStatus;
-use muz_workspace::{CollaborationStore, compute_mz_tree_digest};
+use muz_workspace::{CollaborationStore, Session, compute_mz_tree_digest};
 use rune::Waker;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -98,6 +103,11 @@ pub enum DeskCommand {
     WriteNote { record: Box<NoteRecord> },
     /// Save an answer to a listening request through the store.
     WriteAnswer { answer: Box<AnswerRecord> },
+    /// Apply through `link` from now on (see [`DeskWorkerCore::with_daemon`]).
+    UseDaemon {
+        link: Option<DaemonLink>,
+        config: Option<DaemonLinkConfig>,
+    },
 }
 
 /// Result of one apply command.
@@ -183,6 +193,13 @@ pub struct DeskWorkerCore {
     /// worker), so the next apply builds on it even when the desk sent its command before the
     /// previous result reached it.
     memory: Option<CompiledWorkspace>,
+    /// The daemon serving the project: applies go through it, under its edit lease.
+    daemon: Option<DaemonLink>,
+    /// Where a daemon would listen; without `daemon`, an apply is refused while one serves the
+    /// project. `None`: no daemon is looked for (headless tests).
+    daemon_config: Option<DaemonLinkConfig>,
+    /// The piece's compile session, shared with the desk's watcher.
+    compiles: SharedCompileSession,
 }
 
 impl DeskWorkerCore {
@@ -198,7 +215,33 @@ impl DeskWorkerCore {
             scanner,
             source,
             memory: None,
+            daemon: None,
+            daemon_config: None,
+            compiles: new_compile_session(),
         }
+    }
+
+    /// Applies through `daemon` when there is one; `config` says where to look for a daemon
+    /// whose lease an in-process apply would bypass.
+    pub fn with_daemon(
+        mut self,
+        daemon: Option<DaemonLink>,
+        config: Option<DaemonLinkConfig>,
+    ) -> Self {
+        self.daemon = daemon;
+        self.daemon_config = config;
+        self
+    }
+
+    /// Recompiles through `session` (shared with the watcher of the same piece).
+    pub fn with_compile_session(mut self, session: SharedCompileSession) -> Self {
+        self.compiles = session;
+        self
+    }
+
+    /// The compile session this worker recompiles through.
+    pub fn compile_session(&self) -> &SharedCompileSession {
+        &self.compiles
     }
 
     /// Run one command. `progress` receives status lines while it runs.
@@ -210,6 +253,11 @@ impl DeskWorkerCore {
         match cmd {
             DeskCommand::SourceShown(stamp) => {
                 self.source = Some(*stamp);
+                Vec::new()
+            }
+            DeskCommand::UseDaemon { link, config } => {
+                self.daemon = link;
+                self.daemon_config = config;
                 Vec::new()
             }
             DeskCommand::StageParam { record, held } => self.stage_param(*record, held, progress),
@@ -319,7 +367,7 @@ impl DeskWorkerCore {
             .clone()
             .or_else(|| self.project_root.clone())
             .ok_or_else(|| "the desk has no source file to compile".to_owned())?;
-        let ws = muz_score::compile_target(&target).map_err(|diags| {
+        let ws = compile_with(&self.compiles, &target).map_err(|diags| {
             diags
                 .first()
                 .map(|d| d.message.clone())
@@ -511,14 +559,30 @@ impl DeskWorkerCore {
                 return out;
             }
         };
-        let rebase = |store: &CollaborationStore| {
-            compute_mz_tree_digest(&root)
-                .map_err(anyhow::Error::from)
-                .and_then(|digest| store.rebase_changes(&digest))
+        // Through the daemon, the whole batch runs under its edit lease, so `mz apply` is
+        // refused (naming this desk) until the desk's applies and rebases are done.
+        let mut session = match self.daemon_session(&root) {
+            Ok(session) => session,
+            Err(e) => {
+                out.error = Some(e);
+                out.snapshot = self.snapshot();
+                return out;
+            }
+        };
+        let rebase = |store: &CollaborationStore, session: &mut Option<Session>| {
+            let digest = compute_mz_tree_digest(&root)?;
+            match session {
+                Some(session) => match session.rebase_changes(&digest) {
+                    Ok(Fenced::Applied(rebased)) => Ok(rebased),
+                    Ok(Fenced::DuplicateIgnored) => Ok((Vec::new(), Vec::new())),
+                    Err(e) => Err(anyhow::Error::from(e)),
+                },
+                None => store.rebase_changes(&digest),
+            }
         };
         if rebase_first {
             progress("Updating pending edits…".into());
-            let result = rebase(&store);
+            let result = rebase(&store, &mut session);
             self.note_mutation();
             if let Err(e) = result {
                 out.error = Some(format!("Update failed: {e}"));
@@ -542,14 +606,18 @@ impl DeskWorkerCore {
                 .ok()
                 .and_then(|id| store.load_change(id).ok())
                 .map_or(summary, |r| r.summary);
-            match current.and_then(|id| store.apply_staged_change(&id, 1, None)) {
+            let applied = current.and_then(|id| match &mut session {
+                Some(session) => session.apply_change(&id).map_err(anyhow::Error::from),
+                None => store.apply_staged_change(&id, 1, None),
+            });
+            match applied {
                 Ok(revision) => {
                     self.note_mutation();
                     out.applied.push((ulid, summary, revision));
                     // The apply moved the tree digest and the revision, which every other
                     // pending record was based on: rebase them so the next apply is not
                     // refused as stale.
-                    match rebase(&store) {
+                    match rebase(&store, &mut session) {
                         Ok((_, conflicts)) => out.conflicts += conflicts.len(),
                         Err(e) => out.rebase_error = Some(e.to_string()),
                     }
@@ -558,12 +626,39 @@ impl DeskWorkerCore {
                 Err(e) => out.failed.push((ulid, e.to_string())),
             }
         }
+        if let Some(mut session) = session
+            && let Err(e) = session.release_edit_lease()
+        {
+            out.rebase_error
+                .get_or_insert(format!("releasing the edit lease: {e}"));
+        }
         if !out.applied.is_empty() {
             progress("Compiling the updated source…".into());
             out.source = Some(self.compile_source());
         }
         out.snapshot = self.snapshot();
         out
+    }
+
+    /// The daemon session an apply runs through, holding the edit lease; `None` to apply
+    /// in-process. `Err` is why the apply cannot run: the daemon is unreachable or refuses
+    /// the lease (naming its holder), or a daemon serves the project this desk is not
+    /// attached to.
+    fn daemon_session(&self, root: &Path) -> Result<Option<Session>, String> {
+        let Some(link) = &self.daemon else {
+            if let Some(config) = &self.daemon_config {
+                refuse_lease_bypass(config, root)
+                    .map_err(|e| format!("Apply refused: error[{}]: {e}", e.code()))?;
+            }
+            return Ok(None);
+        };
+        let mut session = link
+            .session()
+            .map_err(|e| format!("Could not reach mz-daemon: {e}"))?;
+        session
+            .acquire_edit_lease()
+            .map_err(|e| format!("Apply refused: {e}"))?;
+        Ok(Some(session))
     }
 
     fn apply_in_memory(

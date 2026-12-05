@@ -591,6 +591,7 @@ pub fn render_job(
         stem_cache,
         capture_dir: capture_dir.to_string_lossy().into_owned(),
         context,
+        sample_rate: muz_render::DEFAULT_SAMPLE_RATE,
     }
 }
 
@@ -847,7 +848,15 @@ pub fn render(
     vocals: VocalPolicy,
     request: &RenderRequest,
 ) -> Result<DaemonRender, DaemonRenderError> {
-    render_watched(session, ws, tail_s, vocals, request, &|_| true)
+    render_watched(
+        session,
+        ws,
+        tail_s,
+        vocals,
+        request,
+        muz_render::DEFAULT_SAMPLE_RATE,
+        &|_| true,
+    )
 }
 
 /// The file in a render job's capture directory where the worker publishes its progress.
@@ -909,6 +918,7 @@ pub fn render_watched(
     tail_s: Option<f64>,
     vocals: VocalPolicy,
     request: &RenderRequest,
+    sample_rate: u32,
     watch: &(dyn Fn(Option<DaemonRenderProgress>) -> bool + Sync),
 ) -> Result<DaemonRender, DaemonRenderError> {
     let captures = CaptureDir::create().map_err(|error| AttachError::Capture {
@@ -916,7 +926,10 @@ pub fn render_watched(
         error,
     })?;
     let context = current_job_context().map_err(AttachError::WorkingDirectory)?;
-    let job = render_job(ws, tail_s, vocals, request, captures.path(), context);
+    let job = RenderJob {
+        sample_rate,
+        ..render_job(ws, tail_s, vocals, request, captures.path(), context)
+    };
     let path = job.path.clone();
     let interrupt = session.interrupter().map_err(AttachError::Client)?;
     let cancelled = std::sync::atomic::AtomicBool::new(false);

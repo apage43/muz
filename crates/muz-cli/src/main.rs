@@ -181,6 +181,9 @@ enum Command {
         /// whose name contains SOURCE
         #[arg(long, value_name = "SOURCE", num_args = 0..=1, default_missing_value = "")]
         midi_in: Option<String>,
+        /// Keep plugin renders in the desk process instead of the project's `mz-daemon`
+        #[arg(long)]
+        no_daemon: bool,
     },
     /// Inspect or record `.muzdesk/notes/` entries
     Note {
@@ -397,6 +400,7 @@ fn main() -> Result<()> {
             size,
             silent,
             midi_in,
+            no_daemon,
         } => {
             let (w, h) = parse_viewport_size(&size)?;
             let opts = DeskLaunchOptions {
@@ -412,6 +416,7 @@ fn main() -> Result<()> {
                 midi_input: midi_in
                     .as_deref()
                     .map(muzdesk::MidiInputOptions::from_source_spec),
+                daemon: !no_daemon,
             };
             if check_engine
                 && matches!(

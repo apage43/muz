@@ -503,6 +503,13 @@ pub struct RenderJob {
     /// Absolute directory the worker writes the captured audio into.
     pub capture_dir: String,
     pub context: JobContext,
+    /// Sample rate of the render (the desk renders at its output device's rate).
+    #[serde(default = "default_job_sample_rate")]
+    pub sample_rate: u32,
+}
+
+fn default_job_sample_rate() -> u32 {
+    48_000
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

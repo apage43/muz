@@ -209,7 +209,7 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
         topology.spine.tail_s = Some(tail);
     }
     let options = PrepareOptions {
-        sample_rate: DEFAULT_SAMPLE_RATE,
+        sample_rate: job.sample_rate,
         offline: true,
         vocals: crate::attach::vocal_policy(job),
         audition: false,
@@ -224,7 +224,7 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
         .iter()
         .map(crate::attach::job_warning)
         .collect();
-    let progress = ProgressRegion::open(Path::new(&job.capture_dir));
+    let progress = ProgressRegion::open(Path::new(&job.capture_dir), job.sample_rate);
     let rendered = prepared.render_monitored(&crate::attach::render_request(job), &|p| {
         progress.publish(p);
         true
@@ -243,19 +243,23 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
 /// The render job's progress region in its capture directory
 /// ([`crate::attach::RENDER_PROGRESS_FILE`]). Progress is advisory: a region that cannot be
 /// created leaves the render running without it.
-struct ProgressRegion(Option<std::sync::Mutex<(crate::TelemetryShmWriter, std::time::Instant)>>);
+struct ProgressRegion(
+    Option<std::sync::Mutex<(crate::TelemetryShmWriter, std::time::Instant)>>,
+    u32,
+);
 impl ProgressRegion {
     /// How often the region is written at most.
     const EVERY: std::time::Duration = std::time::Duration::from_millis(10);
-    fn open(capture_dir: &Path) -> Self {
+    fn open(capture_dir: &Path, sample_rate: u32) -> Self {
         let path = capture_dir.join(crate::attach::RENDER_PROGRESS_FILE);
-        Self(match crate::TelemetryShmWriter::try_acquire(&path) {
+        let region = match crate::TelemetryShmWriter::try_acquire(&path) {
             Ok(Some(writer)) => Some(std::sync::Mutex::new((
                 writer,
                 std::time::Instant::now() - Self::EVERY,
             ))),
             Ok(None) | Err(_) => None,
-        })
+        };
+        Self(region, sample_rate)
     }
     fn publish(&self, progress: muz_render::RenderProgress) {
         let Some(region) = &self.0 else {
@@ -270,7 +274,7 @@ impl ProgressRegion {
         region.1 = std::time::Instant::now();
         region.0.publish(&muz_proto::ShmTelemetrySnapshot {
             playing: 1,
-            sample_rate: DEFAULT_SAMPLE_RATE,
+            sample_rate: self.1,
             current_frame: progress.frame,
             current_tick: progress.last_frame as i64,
             ..Default::default()
