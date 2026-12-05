@@ -1,57 +1,25 @@
-//! Change-record lifecycle operations the desk needs on top of stage/apply/rebase:
-//! replacing a pending record with a newer one, withdrawing a pending record, and
-//! listing what is still pending. Record files stay immutable; only `state.toml` moves.
+//! Change-record helpers the desk uses on top of stage/replace/discard/apply:
+//! withdrawing a pending record idempotently, listing what is still pending, and
+//! previewing what a list of records would write without writing it.
 
 use super::*;
 
 impl CollaborationStore {
-    /// Records that are neither applied nor superseded, oldest first.
+    /// Records that are neither applied, superseded nor discarded, oldest first (the same
+    /// list as [`Self::list_changes`], kept for the desk's callers).
     pub fn list_pending_changes(&self) -> Result<Vec<ChangeRecord>> {
-        let _lock = self.lock()?;
-        let state = self.state()?;
-        Ok(self
-            .list::<ChangeRecord>("changes")?
-            .into_iter()
-            .filter(|c| !state.applied.contains(&c.ulid) && !state.superseded.contains_key(&c.ulid))
-            .collect())
+        self.list_changes()
     }
 
-    /// Stages `replacement` and marks the pending record `old_id` superseded by it in one
-    /// journaled commit. Fails with `store.applied` or `store.superseded` when `old_id` is
-    /// no longer pending, and with `store.collision` when `replacement.ulid` already exists
-    /// with different contents.
-    pub fn replace_staged_change(&self, old_id: &str, replacement: &ChangeRecord) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut state = self.state()?;
-        let _: ChangeRecord = read(&self.record_path("changes", old_id)?)?;
-        ensure!(valid(&replacement.ulid), "store.ulid");
-        ensure!(replacement.ulid != old_id, "store.collision");
-        ensure!(!state.applied.contains(old_id), "store.applied");
-        ensure!(!state.superseded.contains_key(old_id), "store.superseded");
-        state
-            .superseded
-            .insert(old_id.to_owned(), replacement.ulid.clone());
-        let updates = vec![Update {
-            path: Path::new(".muzdesk/changes").join(format!("{}.toml", replacement.ulid)),
-            contents: toml::to_string(replacement)?,
-        }];
-        self.commit(&state, updates, &digest(&tree(&self.root)?))
-    }
-
-    /// Marks the pending record `id` superseded with no replacement (an empty replacement
-    /// id), so it can no longer be applied or rebased and is not listed as pending.
-    /// Withdrawing an already superseded record is a no-op; an applied record fails with
-    /// `store.applied`.
+    /// Withdraws the pending record `id` without applying it, through
+    /// [`Self::discard_staged_change`]. Withdrawing a record that is already superseded or
+    /// discarded is a no-op; an applied record fails with `store.not_staged`.
     pub fn withdraw_staged_change(&self, id: &str) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut state = self.state()?;
-        let _: ChangeRecord = read(&self.record_path("changes", id)?)?;
-        ensure!(!state.applied.contains(id), "store.applied");
-        if state.superseded.contains_key(id) {
-            return Ok(());
+        match self.change_status(id)? {
+            ChangeStatus::Superseded { .. } | ChangeStatus::Discarded => Ok(()),
+            ChangeStatus::Applied => Err(StoreError::NotStaged { id: id.to_owned() }.into()),
+            ChangeStatus::Staged => self.discard_staged_change(id),
         }
-        state.superseded.insert(id.to_owned(), String::new());
-        self.commit(&state, Vec::new(), &digest(&tree(&self.root)?))
     }
 
     /// The source files `changes` would produce, applied in order to an in-memory copy of
@@ -61,31 +29,30 @@ impl CollaborationStore {
     /// records still apply. Base revision and digest are not checked: a preview always
     /// runs against the tree as it is now.
     pub fn preview_changes(&self, changes: &[ChangeRecord]) -> Result<ChangePreview> {
-        let mut files = {
+        let files = {
             let _lock = self.lock()?;
             tree(&self.root)?
         };
-        let mut changed = BTreeSet::new();
+        // Edits so far, resolved on top of the tree as it is on disk so every record compiles
+        // against the sources the earlier records produced.
+        let mut edits: BTreeMap<PathBuf, String> = BTreeMap::new();
         let mut failures = Vec::new();
         for change in changes {
-            match self.resolve(&files, change) {
+            match self.resolve_over(&files, change, edits.clone()) {
                 Ok(updates) => {
-                    for Update { path, contents } in updates {
-                        if let Some(entry) = files.iter_mut().find(|(p, _)| *p == path) {
-                            entry.1 = contents.into_bytes();
-                        }
-                        changed.insert(path);
-                    }
+                    edits = updates
+                        .into_iter()
+                        .filter(|u| !u.remove)
+                        .map(|u| (u.path, u.contents))
+                        .collect();
                 }
                 Err(e) => failures.push((change.ulid.clone(), e.to_string())),
             }
         }
-        let files = files
-            .into_iter()
-            .filter(|(p, _)| changed.contains(p))
-            .map(|(p, data)| Ok((p, String::from_utf8(data)?)))
-            .collect::<Result<_>>()?;
-        Ok(ChangePreview { files, failures })
+        Ok(ChangePreview {
+            files: edits.into_iter().collect(),
+            failures,
+        })
     }
 }
 
@@ -118,7 +85,15 @@ mod D_desk_store_tests {
                 from_value: 0.25,
                 to_value,
             })],
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
         }
+    }
+
+    fn code(err: anyhow::Error) -> &'static str {
+        err.downcast_ref::<StoreError>()
+            .unwrap_or_else(|| panic!("not a StoreError: {err:#}"))
+            .code()
     }
 
     #[test]
@@ -133,21 +108,19 @@ mod D_desk_store_tests {
         store.replace_staged_change(&first.ulid, &second)?;
 
         assert_eq!(store.list_pending_changes()?, [second.clone()]);
-        assert_eq!(store.list_changes()?.len(), 2, "record files are immutable");
+        assert_eq!(store.change_history()?.len(), 2, "record files are kept");
         assert_eq!(store.load_change(&first.ulid)?, first);
         assert_eq!(
-            store
-                .apply_staged_change(&first.ulid, 1, None)
-                .unwrap_err()
-                .to_string(),
+            code(store.apply_staged_change(&first.ulid, 1, None).unwrap_err()),
             "store.superseded"
         );
         // A superseded record cannot be replaced a second time.
         assert_eq!(
-            store
-                .replace_staged_change(&first.ulid, &record(root, 0.9))
-                .unwrap_err()
-                .to_string(),
+            code(
+                store
+                    .replace_staged_change(&first.ulid, &record(root, 0.9))
+                    .unwrap_err()
+            ),
             "store.superseded"
         );
         assert_eq!(store.apply_staged_change(&second.ulid, 1, None)?, 1);
@@ -170,24 +143,18 @@ mod D_desk_store_tests {
         store.withdraw_staged_change(&dropped.ulid)?;
         assert_eq!(store.list_pending_changes()?, [kept.clone()]);
         assert!(
-            root.join(".muzdesk/changes")
+            root.join(".muzdesk/changes/discarded")
                 .join(format!("{}.toml", dropped.ulid))
                 .is_file()
         );
         assert_eq!(
-            store
-                .apply_staged_change(&dropped.ulid, 1, None)
-                .unwrap_err()
-                .to_string(),
-            "store.superseded"
+            code(store.apply_staged_change(&dropped.ulid, 1, None).unwrap_err()),
+            "store.discarded"
         );
         assert_eq!(store.apply_staged_change(&kept.ulid, 1, None)?, 1);
         assert_eq!(
-            store
-                .withdraw_staged_change(&kept.ulid)
-                .unwrap_err()
-                .to_string(),
-            "store.applied"
+            code(store.withdraw_staged_change(&kept.ulid).unwrap_err()),
+            "store.not_staged"
         );
         assert_eq!(
             store.revision()?,
@@ -222,8 +189,12 @@ mod D_desk_store_tests {
             from_value: 0.1,
             to_value: 0.3,
         })];
-        // A later record on the same anchor sees the earlier record's edit.
-        let second = record(root, 0.75);
+        // A later record on the same anchor sees the earlier record's edit (its source value
+        // is what the first record wrote).
+        let mut second = record(root, 0.75);
+        if let ChangeMutation::Param(p) = &mut second.mutations[0] {
+            p.from_value = 0.5;
+        }
 
         let preview = store.preview_changes(&[
             first.clone(),
@@ -238,9 +209,12 @@ mod D_desk_store_tests {
                 (PathBuf::from("parts/b.mz"), "let other = 30%\n".to_owned()),
             ]
         );
-        assert_eq!(
-            preview.failures,
-            vec![(missing.ulid.clone(), "store.missing_anchor".to_owned())]
+        assert_eq!(preview.failures.len(), 1, "{:?}", preview.failures);
+        assert_eq!(preview.failures[0].0, missing.ulid);
+        assert!(
+            preview.failures[0].1.starts_with("store.missing_anchor"),
+            "{:?}",
+            preview.failures
         );
         assert_eq!(fs::read_to_string(root.join("a.mz"))?, "let level = 25%\n");
         assert_eq!(

@@ -277,7 +277,7 @@ fn written_values_compile_to_exactly_the_requested_value() {
     let comp_attack = compiled_param(&src, "lead_trk.comp", "attack_ms");
     for (path, id, from, to) in [
         ("lead_trk.instrument", "cutoff_hz", 1800.0, 2512.3456_f32),
-        ("lead_trk.instrument", "cutoff_hz", 1800.0, 0.00012),
+        ("lead_trk.instrument", "cutoff_hz", 1800.0, 20.000_123),
         ("lead_trk.instrument", "cutoff_hz", 1800.0, 19_999.998),
         ("lead_trk.comp", "attack_ms", comp_attack, 0.37),
     ] {

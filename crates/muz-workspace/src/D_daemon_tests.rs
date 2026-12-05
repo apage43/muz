@@ -39,6 +39,8 @@ fn change(root: &Path, revision: u64) -> Result<ChangeRecord> {
         base_tree_digest: compute_mz_tree_digest(root)?,
         summary: String::new(),
         mutations: vec![],
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
     })
 }
 fn stage(client_id: u64, lease_epoch: u64, op_id: u64, change: &ChangeRecord) -> DaemonRequest {

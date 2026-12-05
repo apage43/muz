@@ -3719,6 +3719,17 @@ impl DeskState {
         let summary = format!("{node_path} · {param_id} → {formatted_to}");
         let held = existing_idx.map(|idx| self.changes[idx].record.ulid.clone());
         let replaces = self.pending_record_for_control(&node_path, &param_id, held.as_deref());
+        // A move on a bus strip edits that bus on purpose, so it acknowledges that the bus is
+        // shared by every track feeding it.
+        let root_id = node_path.split('.').next().unwrap_or_default();
+        let acknowledged_shared_buses = self
+            .workspace
+            .topology
+            .buses
+            .iter()
+            .any(|b| b.bus_id == root_id)
+            .then(|| vec![root_id.to_owned()])
+            .unwrap_or_default();
         let record = ChangeRecord {
             ulid: generate_ulid(),
             base_revision: self.revision,
@@ -3732,7 +3743,7 @@ impl DeskState {
                 to_value,
             })],
             target_file: None,
-            acknowledged_shared_buses: Vec::new(),
+            acknowledged_shared_buses,
         };
         let staged = replaces.and_then(|old| self.stage_record(old.as_deref(), record));
         let record = match staged {
@@ -3797,6 +3808,9 @@ impl DeskState {
         let store = CollaborationStore::open(&root)?;
         record.base_revision = store.revision()?;
         record.base_tree_digest = compute_mz_tree_digest(&root)?;
+        if record.target_file.is_none() {
+            record.target_file = self.store_target_file(&root);
+        }
         match replaces {
             Some(old) => store.replace_staged_change(old, &record)?,
             None => store.stage_change(&record)?,
@@ -3806,7 +3820,19 @@ impl DeskState {
         Ok(record)
     }
 
-    /// Withdraw a pending record through the store (its file stays; it is marked superseded).
+    /// The compile entry the desk's workspace came from, relative to the project root, as a
+    /// change record's `target_file` (`.` for the root directory). `None` when the desk has
+    /// no compile target or it lies outside the root.
+    fn store_target_file(&self, root: &std::path::Path) -> Option<String> {
+        let target = self.compile_target_path.as_deref()?;
+        let rel = target.strip_prefix(root).ok()?;
+        if rel.as_os_str().is_empty() {
+            return Some(".".into());
+        }
+        rel.to_str().map(str::to_owned)
+    }
+
+    /// Withdraw a pending record through the store (its file is kept under `discarded/`).
     fn withdraw_change_in_store(&mut self, ulid: &str) -> anyhow::Result<()> {
         if let Some(root) = self.project_root.clone() {
             CollaborationStore::open(&root)?.withdraw_staged_change(ulid)?;

@@ -1484,9 +1484,10 @@ fn render_bars(
 
 const CHORD_DEGREE_NUMBERS: [i16; 5] = [1, 3, 5, 7, 9];
 
-/// The MIDI pitch a degree token `[acc]^degree_octave` lowers to at `tick`, mirroring the
-/// compiler (compiler.rs `lower_pitch_atom` and `resolve_pitch`). Kept in step by the
-/// round-trip tests in this crate.
+/// The MIDI pitch a degree token `[acc]^degree_octave` lowers to at `tick`: the compiler's
+/// own placement rule ([`crate::score_lower::degree_midi`] over the chord active for `part`
+/// and the key of the section). `None` where no chord is active (the compiler refuses such a
+/// degree) or the degree does not fit the token range.
 fn compiler_degree_midi(
     degree: i16,
     accidental: i8,
@@ -1495,25 +1496,9 @@ fn compiler_degree_midi(
     tick: ScoreTick,
     spine: &FormSpine,
 ) -> Option<i32> {
-    if accidental == 0
-        && let Some(idx) = CHORD_DEGREE_NUMBERS.iter().position(|d| *d == degree)
-        && let Some(chord) = spine.chord_at(part, tick)
-    {
-        let pcs = chord.pitch_classes();
-        if pcs.is_empty() {
-            return None;
-        }
-        let i = idx % pcs.len();
-        let shift = (idx / pcs.len()) as i32;
-        return Some((octave as i32 + 1 + shift) * 12 + pcs[i] as i32);
-    }
-    if let Some(key) = spine.key {
-        return Some(key.degree_to_midi(degree - 1, accidental, octave) as i32);
-    }
-    const MAJ: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
-    let z = (degree as i32 - 1).rem_euclid(7) as usize;
-    let shift = (degree as i32 - 1).div_euclid(7);
-    Some((octave as i32 + 1 + shift) * 12 + MAJ[z] + accidental as i32)
+    let degree = i8::try_from(degree).ok()?;
+    let chord = spine.chord_at(part, tick)?;
+    Some(crate::score_lower::degree_midi(chord, spine.key_at(tick), degree, accidental, octave) as i32)
 }
 
 /// Resolve a sketch atom to `(midi, token)`; `token` is a degree token only when it lowers back
@@ -1563,16 +1548,17 @@ fn pitch_token(
         if !(1..=99).contains(&deg) || !(-1..=1).contains(&acc) {
             return None;
         }
-        (compiler_degree_midi(deg, acc, note.octave, part, note.at, spine) == Some(midi)).then(
-            || {
-                let acc = match acc {
-                    1 => "#",
-                    -1 => "b",
-                    _ => "",
-                };
-                format!("{acc}^{deg}_{}", note.octave)
-            },
-        )
+        // The written octave of a degree is the chord root's octave, so a tone above the root
+        // may need the octave below the sketch's.
+        let octave = [note.octave, note.octave - 1].into_iter().find(|oct| {
+            compiler_degree_midi(deg, acc, *oct, part, note.at, spine) == Some(midi)
+        })?;
+        let acc = match acc {
+            1 => "#",
+            -1 => "b",
+            _ => "",
+        };
+        Some(format!("{acc}^{deg}_{octave}"))
     });
     Ok((
         midi,

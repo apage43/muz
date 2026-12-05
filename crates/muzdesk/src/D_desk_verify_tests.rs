@@ -145,7 +145,19 @@ fn D_desk_moving_a_control_whose_card_went_stale_stages_the_move() {
     assert_eq!(st.changes.len(), 1);
     assert_eq!(st.changes[0].record, on_disk[0]);
 
+    // The desk staged that move from the source value it last compiled, which the apply
+    // elsewhere changed: the store refuses to apply it rather than overwrite that apply.
+    let err = CollaborationStore::open(tmp.path())
+        .unwrap()
+        .apply_staged_change(&on_disk[0].ulid, 0, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("staged from"), "{err:#}");
+
     // Rebased elsewhere (superseded by a new id); the desk still holds the old id.
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut st, _) = open(tmp.path());
+    let (si, pi) = knob(&st, "band.comp", "ratio");
+    st.set_strip_param_norm(si, pi, 0.8, true);
     let held = st.changes[0].record.clone();
     std::fs::write(
         tmp.path().join("piece.mz"),
@@ -261,6 +273,8 @@ fn D_desk_scanner_rereads_promptly_after_a_scan_that_raced_a_local_mutation() {
             from_value: 0.0,
             to_value: 1.0,
         })],
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
     };
     store.stage_change(&record).unwrap();
     scanner.request();

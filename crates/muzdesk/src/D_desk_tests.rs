@@ -88,12 +88,18 @@ fn pending(dir: &Path) -> Vec<ChangeRecord> {
         .unwrap()
 }
 
+/// Change record files in every lifecycle directory (staged, applied, superseded, discarded).
 fn change_file_count(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join(".muzdesk/changes"))
-        .unwrap()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
-        .count()
+    ["changes", "changes/applied", "changes/superseded", "changes/discarded"]
+        .iter()
+        .map(|sub| {
+            std::fs::read_dir(dir.join(".muzdesk").join(sub))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
+                .count()
+        })
+        .sum()
 }
 
 // ---------------------------------------------------------------- A1: staged ids
@@ -199,6 +205,8 @@ fn D_desk_repeated_moves_supersede_and_the_last_value_is_what_applies() {
     let on_disk = pending(tmp.path());
     assert_eq!(on_disk.len(), 1);
     assert_eq!(only_param(&on_disk[0]).to_value, last);
+    // Staged against the file the desk compiled.
+    assert_eq!(on_disk[0].target_file.as_deref(), Some("piece.mz"));
     assert_eq!(
         change_file_count(tmp.path()),
         3,
@@ -360,7 +368,7 @@ fn D_desk_discard_and_reset_withdraw_through_the_store_and_delete_no_record() {
     for ulid in [&discarded, &reset] {
         assert!(
             tmp.path()
-                .join(".muzdesk/changes")
+                .join(".muzdesk/changes/discarded")
                 .join(format!("{ulid}.toml"))
                 .is_file(),
             "withdrawn record files stay on disk"
@@ -381,13 +389,13 @@ fn D_desk_discard_and_reset_withdraw_through_the_store_and_delete_no_record() {
     assert!(
         st.error_banner
             .as_deref()
-            .is_some_and(|b| b.contains("store.applied")),
+            .is_some_and(|b| b.contains("store.not_staged")),
         "{:?}",
         st.error_banner
     );
     assert!(
         tmp.path()
-            .join(".muzdesk/changes")
+            .join(".muzdesk/changes/applied")
             .join(format!("{}.toml", applied.record.ulid))
             .is_file()
     );
@@ -512,6 +520,9 @@ fn D_desk_poll_ingests_background_scans_without_reading_the_disk_itself() {
             from_value: 3.0,
             to_value: 5.0,
         })],
+        target_file: None,
+        // `band` is fed by both tracks.
+        acknowledged_shared_buses: vec!["band".into()],
     };
     store.stage_change(&record).unwrap();
     let note = write_note(tmp.path(), "from elsewhere");

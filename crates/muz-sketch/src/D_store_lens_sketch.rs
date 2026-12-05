@@ -7,6 +7,7 @@ fn spine() -> FormSpine {
     let bar = Meter { beats: 4, unit: 4 }.bar_ticks().0;
     FormSpine {
         key: None,
+        section_keys: Default::default(),
         sections: vec![SectionSpine {
             id: "verse#1".into(),
             span: TickSpan {

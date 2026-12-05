@@ -459,6 +459,16 @@ impl CollaborationStore {
                 let _ = fs::remove_file(entry.path());
             }
         }
+        // Writability probes `prepare` left in record directories.
+        for dir in CHANGE_DIRS {
+            if let Ok(entries) = fs::read_dir(self.desk.join(dir)) {
+                for entry in entries.flatten() {
+                    if entry.file_name().as_encoded_bytes().starts_with(b".tmp-") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
         let journal = self.desk.join("pending.json");
         match fs::read(&journal) {
             Ok(bytes) => {
@@ -493,6 +503,17 @@ impl CollaborationStore {
     fn prepare(&self, updates: &[Update]) -> Result<Vec<Prepared>> {
         let mut prepared = Vec::with_capacity(updates.len());
         let tmp_dir = self.desk.join("tmp");
+        // A record directory that cannot be written would fail the publish after the commit
+        // point, leaving a journal that a later lock holder completes. Probe each one first so
+        // the failure is reported before anything is committed.
+        let record_dirs: BTreeSet<PathBuf> = updates
+            .iter()
+            .filter(|u| is_record_path(&u.path))
+            .filter_map(|u| u.path.parent().map(|p| self.root.join(p)))
+            .collect();
+        for dir in &record_dirs {
+            drop(Temp::write(dir, b"")?);
+        }
         for update in updates {
             let rel = &update.path;
             ensure!(
@@ -962,6 +983,18 @@ impl CollaborationStore {
     }
 
     fn resolve(&self, files: &[(PathBuf, Vec<u8>)], change: &ChangeRecord) -> Result<Vec<Update>> {
+        self.resolve_over(files, change, BTreeMap::new())
+    }
+
+    /// [`Self::resolve`] on top of `edits`, source texts (relative path to text) that earlier
+    /// records already produced from `files` without writing them. The returned updates carry
+    /// `edits` as well as this record's own edits.
+    fn resolve_over(
+        &self,
+        files: &[(PathBuf, Vec<u8>)],
+        change: &ChangeRecord,
+        mut edits: BTreeMap<PathBuf, String>,
+    ) -> Result<Vec<Update>> {
         let target = self.check_target_file(change)?;
         if let Some(rel) = &target
             && rel.extension().is_some_and(|e| e == "mz")
@@ -996,7 +1029,6 @@ impl CollaborationStore {
         };
         let original: BTreeMap<&PathBuf, &[u8]> =
             files.iter().map(|(p, d)| (p, d.as_slice())).collect();
-        let mut edits: BTreeMap<PathBuf, String> = BTreeMap::new();
         // (mutation, file, compile entry) of each parameter edit, read back after all edits.
         let mut written: Vec<(&ParamOverrideOp, PathBuf, PathBuf)> = Vec::new();
         for mutation in &change.mutations {

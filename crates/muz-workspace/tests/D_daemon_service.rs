@@ -194,6 +194,8 @@ impl Fixture {
                 from_value: 0.25,
                 to_value: 0.5,
             })],
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
         })
     }
     fn source(&self) -> Result<String> {
@@ -457,11 +459,14 @@ fn retry_after_lost_response_applies_once() -> Result<()> {
     assert_eq!(session.stage_change(&change)?, Fenced::DuplicateIgnored);
     assert_eq!(session.apply_change(&change.ulid)?, 1);
     assert_eq!(f.source()?, "let a = 50%\n");
+    let store = muz_workspace::CollaborationStore::open(&f.root)?;
+    assert_eq!(store.revision()?, 1);
+    // Applied records leave the staged list; the one record is in the history once.
+    assert!(session.collaboration_records()?.changes.is_empty());
     assert_eq!(
-        muz_workspace::CollaborationStore::open(&f.root)?.revision()?,
-        1
+        store.change_history()?,
+        [(muz_workspace::store::ChangeStatus::Applied, change)]
     );
-    assert_eq!(session.collaboration_records()?.changes, [change]);
     Ok(())
 }
 

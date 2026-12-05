@@ -347,7 +347,8 @@ fn velocities_are_written_where_they_change() {
 
 #[test]
 fn scale_degree_overrides_keep_their_octave() {
-    // Bar 3 sits on G: scale degrees 2 (d) and 6 (a) are not chord-tone numbers.
+    // Bar 3 sits on G: `^n` counts from the chord root, so scale degrees 2 (d) and 6 (a) of
+    // the key are written as pitches, at the octave the sketch gave.
     let o = op(
         (2, 3),
         SketchCoordinateSpace::ScaleDegree,
@@ -357,7 +358,7 @@ fn scale_degree_overrides_keep_their_octave() {
         ],
     );
     let text = render_score_override(&o, &ws(SONG).topology.spine).unwrap();
-    assert!(text.contains("| ^2_3:h ^6_5:h |"), "{text}");
+    assert!(text.contains("| d3:h a5:h |"), "{text}");
     let (_, got) = applied_notes(SONG, &o);
     assert_eq!(
         got,
@@ -367,7 +368,7 @@ fn scale_degree_overrides_keep_their_octave() {
 
 #[test]
 fn scale_degrees_the_compiler_would_read_as_chord_tones_are_written_as_pitches() {
-    // Scale degree 3 (e) over G: `^3` would mean the chord's third (b), so write e3/e6.
+    // Scale degree 3 (e) over G: `^3` would mean the chord's third (b), so write e3 and eb6.
     let mut flat = note(2 * BAR + 2 * Q, 2 * Q, 2, 6);
     flat.accidental_semitones = -1;
     let o = op(
@@ -376,7 +377,7 @@ fn scale_degrees_the_compiler_would_read_as_chord_tones_are_written_as_pitches()
         vec![note(2 * BAR, 2 * Q, 2, 3), flat],
     );
     let (text, got) = applied_notes(SONG, &o);
-    assert!(text.contains("| e3:h b^3_6:h |"), "{text}");
+    assert!(text.contains("| e3:h eb6:h |"), "{text}");
     assert_eq!(
         got,
         vec![(2 * BAR, 2 * Q, 52), (2 * BAR + 2 * Q, 2 * Q, 87)]
@@ -386,7 +387,7 @@ fn scale_degrees_the_compiler_would_read_as_chord_tones_are_written_as_pitches()
 #[test]
 fn chord_degree_overrides_resolve_against_the_active_chord() {
     // Bar 2 sits on F: chord tones f a c, written as ^1 ^3 ^5 with explicit octaves (the
-    // octave names the octave of the pitch class, so ^5_5 over F is c5).
+    // octave is the root's octave and higher steps stack above it, so c5 is ^5_4 over F).
     let o = op(
         (1, 2),
         SketchCoordinateSpace::ChordDegree,
@@ -397,7 +398,7 @@ fn chord_degree_overrides_resolve_against_the_active_chord() {
         ],
     );
     let (text, got) = applied_notes(SONG, &o);
-    assert!(text.contains("| ^1_3:q ^3_4:q ^5_5:h |"), "{text}");
+    assert!(text.contains("| ^1_3:q ^3_4:q ^5_4:h |"), "{text}");
     assert_eq!(
         got,
         vec![(BAR, Q, 53), (BAR + Q, Q, 69), (BAR + 2 * Q, 2 * Q, 72)]
