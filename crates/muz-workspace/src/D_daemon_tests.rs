@@ -407,6 +407,21 @@ fn telemetry_has_one_writer_and_readers_see_liveness() -> Result<()> {
     Ok(())
 }
 
+/// A socket given explicitly in a system directory (`/tmp/x.sock`) is valid: only a directory
+/// owned by another ordinary user (a squatted `$XDG_RUNTIME_DIR/mz` or `/tmp/mz-<uid>`) is
+/// refused.
+#[test]
+fn runtime_dir_owned_by_root_is_accepted() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in ["/", "/tmp"] {
+        let dir = Path::new(dir);
+        if fs::metadata(dir).is_ok_and(|m| m.uid() == 0) {
+            crate::shm::ensure_runtime_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+
 fn exit_pool() -> SupervisedWorkerPool {
     SupervisedWorkerPool::new(
         "/bin/sh",

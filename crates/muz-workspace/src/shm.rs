@@ -37,7 +37,8 @@ pub fn telemetry_shm_path(runtime_dir: Option<&Path>) -> PathBuf {
 }
 
 /// Creates the private runtime directory (mode 0700) that holds the socket and the region,
-/// and refuses one that exists but belongs to another user.
+/// and refuses one that exists but belongs to another ordinary user (someone squatting on the
+/// path). A root-owned directory such as `/tmp`, named explicitly for a socket, is accepted.
 pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
@@ -47,7 +48,8 @@ pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
         .recursive(true)
         .create(dir)?;
     // SAFETY: plain syscall without arguments.
-    if fs::metadata(dir)?.uid() != unsafe { libc::geteuid() } {
+    let owner = fs::metadata(dir)?.uid();
+    if owner != unsafe { libc::geteuid() } && owner != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} belongs to another user", dir.display()),
