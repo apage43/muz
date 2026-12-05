@@ -23,7 +23,7 @@ hosted CI.
 from __future__ import annotations
 
 import argparse
-import os
+import json
 import plistlib
 import shutil
 import subprocess
@@ -68,8 +68,15 @@ def workspace_version() -> str:
 
 
 def target_dir() -> Path:
-    configured = os.environ.get("CARGO_TARGET_DIR")
-    return Path(configured) if configured else REPO / "target"
+    """Cargo's target directory as Cargo resolves it: CARGO_TARGET_DIR
+    (relative to the workspace), `build.target-dir` in a config file, or
+    `target/`."""
+    command = ["cargo", "metadata", "--format-version", "1", "--no-deps"]
+    result = subprocess.run(command, cwd=REPO, capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = result.stderr.strip()
+        raise PackageError(f"{' '.join(command)} exited with {result.returncode}: {detail}")
+    return Path(json.loads(result.stdout)["target_directory"])
 
 
 def build(profile: str) -> None:

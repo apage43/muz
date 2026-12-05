@@ -91,6 +91,41 @@ fn bundle_layout_matches_what_clap_hosts_scan_for() {
     package(&dir.path().join("macos"), "macos");
 }
 
+/// Without `--cdylib` and `--out` the script finds the build where Cargo
+/// put it: a relative CARGO_TARGET_DIR is relative to the workspace, as for
+/// Cargo, whatever directory the script runs from.
+#[test]
+fn the_default_cdylib_is_found_in_cargos_target_directory() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let relative = Path::new("target/tmp/W_clap_bundle_target");
+    let target = workspace.join(relative);
+    let _ = std::fs::remove_dir_all(&target);
+    let release = target.join("release");
+    std::fs::create_dir_all(&release).unwrap();
+    let name = format!("{DLL_PREFIX}muz_clap{DLL_SUFFIX}");
+    std::fs::copy(cdylib(), release.join(&name)).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let script = workspace.join("scripts/package_muz2_clap.py");
+    let output = Command::new("python3")
+        .arg(&script)
+        .args(["--no-build", "--platform", host_platform()])
+        .current_dir(elsewhere.path())
+        .env("CARGO_TARGET_DIR", relative)
+        .output()
+        .expect("python3 runs the packaging script");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    assert_eq!(
+        printed.canonicalize().unwrap(),
+        release.join("bundle/Muz2.clap").canonicalize().unwrap()
+    );
+    std::fs::remove_dir_all(&target).unwrap();
+}
+
 #[test]
 fn packaged_plugin_loads_and_lists_both_plugins() {
     let dir = tempfile::tempdir().unwrap();
