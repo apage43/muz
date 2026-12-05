@@ -160,9 +160,10 @@ pub fn lower_part_performed(
 
 /// Performs every part of `ws` and reports, per part, what [`lower_part_performed`] refused
 /// (errors) or changed without being asked (warnings). For `mz check`, which otherwise
-/// sees only the written score. The message names the part. An error raised in a `with`
-/// clause carries the clause's file and the span of the modifier's `with` item; warnings,
-/// and errors with no source position, point at the target file with an empty span.
+/// sees only the written score. The message names the part. An error or warning raised in
+/// a `with` clause carries the clause's file and the span of the modifier's `with` item; a
+/// warning about one note otherwise points at the part name of the declaration that wrote
+/// it. Anything with no source position points at the target file with an empty span.
 pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_types::Diagnostic> {
     use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
     let target = ws.target_path.display().to_string();
@@ -181,7 +182,9 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
         let perf = ws.part_performance.get(part_id);
         match lower_part_performed(part, perf, &ws.topology.spine) {
             Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
-                let at = (target.clone(), ByteSpan::default());
+                let at = perf
+                    .and_then(|p| warning_source(w, p))
+                    .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
                 diagnostic(
                     w.code(),
                     DiagnosticSeverity::Warning,
@@ -213,6 +216,32 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
         }
     }
     out
+}
+
+/// Where a performance warning points: the `with` item of the modifier that raised it, or
+/// the declaration that wrote the note it is about.
+fn warning_source(
+    warning: &PerformWarning,
+    perf: &muz_score::PartPerformanceData,
+) -> Option<(String, muz_types::ByteSpan)> {
+    match warning {
+        PerformWarning::InClause {
+            scope,
+            modifier: Some(m),
+            ..
+        } => perf
+            .scopes
+            .get(*scope)
+            .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
+        PerformWarning::InClause { warning, .. } => warning_source(warning, perf),
+        PerformWarning::ClampedAtStart { tone_id, .. } => {
+            perf.source_of(*tone_id).map(|s| (s.file.clone(), s.span))
+        }
+        PerformWarning::VoiceStolen { tone_id, by, .. } => perf
+            .source_of(*tone_id)
+            .or_else(|| perf.source_of(*by))
+            .map(|s| (s.file.clone(), s.span)),
+    }
 }
 
 /// Voice slots a part may use at once unless a caller says otherwise: the number of

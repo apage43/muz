@@ -1082,6 +1082,7 @@ fn lower_part_decl(
                         mod_key,
                         item_spans.clone(),
                     );
+                    perf_entry.push_source(mod_key, p.name.span, &events);
                     entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
@@ -1217,6 +1218,7 @@ fn lower_part_decl(
             mod_key,
             clause_spans.clone(),
         );
+        perf_entry.push_source(mod_key, p.name.span, &events);
         entry.events.extend(events);
         entry.syllables.extend(
             lowered
@@ -1348,6 +1350,7 @@ fn apply_override(
         mod_key,
         clause.spans,
     );
+    perf_entry.push_source(mod_key, ov.part.span, &lowered.events);
     entry.events.extend(lowered.events);
     perf_entry.tone_meta.extend(lowered.perf.tone_meta);
     perf_entry.gestures.extend(lowered.perf.gestures);
@@ -5460,6 +5463,7 @@ fn split_kit_part_by_pads(
                     scopes: perf.scopes.clone(),
                     tone_meta,
                     gestures: perf.gestures.clone(),
+                    sources: perf.sources.clone(),
                 },
             );
         }

@@ -2368,6 +2368,7 @@ dependencies = [
  "muz-score",
  "muz-types",
  "serde",
+ "tempfile",
 ]
 
 [[package]]

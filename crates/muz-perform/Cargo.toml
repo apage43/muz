@@ -9,3 +9,6 @@ publish.workspace = true
 muz-score = { workspace = true }
 muz-types = { workspace = true }
 serde = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

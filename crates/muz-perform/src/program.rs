@@ -585,6 +585,13 @@ pub enum PerformWarning {
         by: DefId,
         at_s: f64,
     },
+    /// `warning` was raised while performing the part's `with` clause `scope` (an index
+    /// into [`PartPerformanceData::scopes`]), by its modifier `modifier` when that is known.
+    InClause {
+        scope: usize,
+        modifier: Option<usize>,
+        warning: Box<PerformWarning>,
+    },
 }
 
 impl PerformWarning {
@@ -592,6 +599,15 @@ impl PerformWarning {
         match self {
             Self::ClampedAtStart { .. } => "W0358",
             Self::VoiceStolen { .. } => "W0359",
+            Self::InClause { warning, .. } => warning.code(),
+        }
+    }
+
+    /// The warning itself, without the clause it was raised in.
+    pub fn cause(&self) -> &PerformWarning {
+        match self {
+            Self::InClause { warning, .. } => warning.cause(),
+            other => other,
         }
     }
 }
@@ -611,6 +627,7 @@ impl std::fmt::Display for PerformWarning {
                 "more than {} notes sound at once; a held note is cut off at {at_s:.3} s",
                 crate::DEFAULT_MAX_VOICES
             ),
+            Self::InClause { warning, .. } => warning.fmt(f),
         }
     }
 }
@@ -1099,19 +1116,22 @@ impl PerformProgram {
         clock: &PartClock,
         outcome: &mut PerformanceOutcome,
     ) -> Result<(), PerformError> {
-        self.execute_located(tones, clock, outcome)
+        self.execute_located(tones, clock, outcome, None)
             .map_err(|(_, e)| e)
     }
 
     /// [`Self::execute`], also returning the modifier (from `origins`) whose op failed.
+    /// Warnings raised while performing clause `scope` are wrapped in
+    /// [`PerformWarning::InClause`] with the modifier that raised them.
     fn execute_located(
         &self,
         tones: &mut Vec<PerformedTone>,
         clock: &PartClock,
         outcome: &mut PerformanceOutcome,
+        scope: Option<usize>,
     ) -> Result<(), (Option<usize>, PerformError)> {
         let mut table = ToneTable::from_tones(tones);
-        self.run_located(&mut table, clock, outcome)?;
+        self.run_located(&mut table, clock, outcome, scope)?;
         *tones = table.into_tones(tones);
         Ok(())
     }
@@ -1124,7 +1144,8 @@ impl PerformProgram {
         clock: &PartClock,
         outcome: &mut PerformanceOutcome,
     ) -> Result<(), PerformError> {
-        self.run_located(table, clock, outcome).map_err(|(_, e)| e)
+        self.run_located(table, clock, outcome, None)
+            .map_err(|(_, e)| e)
     }
 
     fn run_located(
@@ -1132,6 +1153,7 @@ impl PerformProgram {
         table: &mut ToneTable,
         clock: &PartClock,
         outcome: &mut PerformanceOutcome,
+        scope: Option<usize>,
     ) -> Result<(), (Option<usize>, PerformError)> {
         self.verify().map_err(|e| (None, e))?;
         let mut run = Run {
@@ -1140,10 +1162,25 @@ impl PerformProgram {
         };
         for (index, op) in self.ops.iter().enumerate() {
             let origin = self.origins.get(index).copied();
+            let warned = outcome.warnings.len();
+            let tag = |outcome: &mut PerformanceOutcome| {
+                if let Some(scope) = scope {
+                    let raised: Vec<_> = outcome.warnings.drain(warned..).collect();
+                    outcome.warnings.extend(raised.into_iter().map(|warning| {
+                        PerformWarning::InClause {
+                            scope,
+                            modifier: origin,
+                            warning: Box::new(warning),
+                        }
+                    }));
+                }
+            };
             match op {
-                PerformOp::Kernel(kernel) => self
-                    .run_kernel(kernel, table, clock, &mut run, outcome)
-                    .map_err(|e| (origin, e))?,
+                PerformOp::Kernel(kernel) => {
+                    let ran = self.run_kernel(kernel, table, clock, &mut run, outcome);
+                    tag(outcome);
+                    ran.map_err(|e| (origin, e))?
+                }
                 PerformOp::Sort { key } => {
                     let keys: Vec<f64> = match key {
                         Column::Onset => table.onset.clone(),
@@ -1376,13 +1413,14 @@ pub fn apply_part_performance(
     let mut outcome = PerformanceOutcome::default();
     let mut perform = |tones: &mut Vec<PerformedTone>,
                        modifiers: &[PerformModifier],
-                       ordinal_base: u64|
+                       ordinal_base: u64,
+                       scope: Option<usize>|
      -> Result<(), (Option<usize>, PerformError)> {
         let program = lower_modifiers_located(modifiers, ordinal_base)?;
         if program.ops.is_empty() {
             return Ok(());
         }
-        program.execute_located(tones, &clock, &mut outcome)
+        program.execute_located(tones, &clock, &mut outcome, scope)
     };
 
     let mut pending = std::mem::take(tones);
@@ -1391,7 +1429,7 @@ pub fn apply_part_performance(
             .into_iter()
             .partition(|t| scope.tones.contains(&t.tone_id));
         pending = rest;
-        perform(&mut scoped, &scope.modifiers, 0).map_err(|(modifier, error)| {
+        perform(&mut scoped, &scope.modifiers, 0, Some(index)).map_err(|(modifier, error)| {
             PerformError::InClause {
                 scope: index,
                 modifier,
@@ -1401,7 +1439,7 @@ pub fn apply_part_performance(
         tones.append(&mut scoped);
     }
     tones.append(&mut pending);
-    perform(tones, &perf.modifiers, PART_WIDE_ORDINAL).map_err(|(_, e)| e)?;
+    perform(tones, &perf.modifiers, PART_WIDE_ORDINAL, None).map_err(|(_, e)| e)?;
 
     let extra_gestures = &mut outcome.extra_gestures;
 

@@ -353,6 +353,19 @@ pub struct ModifierScope {
     pub item_spans: Vec<ByteSpan>,
 }
 
+/// Where some of a part's notes are written: one part declaration or override, in one
+/// place of the form. Lets the performance layer point a diagnostic about a note at the
+/// source that wrote it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NoteSource {
+    /// The module the declaration is written in.
+    pub file: String,
+    /// Source span of the declaration's part name.
+    pub span: ByteSpan,
+    /// The tones it produced there.
+    pub tones: BTreeSet<DefId>,
+}
+
 /// Per-tone articulation, expression, CC, pitch-bend, and keyswitch metadata keyed by `DefId`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TonePerformanceMeta {
@@ -385,9 +398,41 @@ pub struct PartPerformanceData {
     pub scopes: Vec<ModifierScope>,
     pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,
     pub gestures: Vec<ScoreGesture>,
+    /// Where each written note comes from, for diagnostics about single notes.
+    #[serde(default)]
+    pub sources: Vec<NoteSource>,
+}
+
+fn event_tones(events: &[crate::ScoreEvent]) -> BTreeSet<DefId> {
+    events
+        .iter()
+        .flat_map(|ev| match ev {
+            crate::ScoreEvent::Voicing { tones, .. } => tones.iter().map(|t| t.id),
+        })
+        .collect()
 }
 
 impl PartPerformanceData {
+    /// Records that the tones of `events` are written by the declaration whose part name
+    /// is at `span` in `file`. Nothing is recorded for no tones.
+    pub fn push_source(&mut self, file: &str, span: ByteSpan, events: &[crate::ScoreEvent]) {
+        let tones = event_tones(events);
+        if tones.is_empty() {
+            return;
+        }
+        self.sources.push(NoteSource {
+            file: file.to_owned(),
+            span,
+            tones,
+        });
+    }
+
+    /// The source that wrote `tone`, if it is a written note. A later source wins, as an
+    /// override replaces earlier notes.
+    pub fn source_of(&self, tone: DefId) -> Option<&NoteSource> {
+        self.sources.iter().rev().find(|s| s.tones.contains(&tone))
+    }
+
     /// Binds one `with` clause to the tones of `events`, the notes its declaration produced
     /// across `span`. `file` and `item_spans` locate each modifier's source (see
     /// [`ModifierScope::item_spans`]). A clause with no modifiers records nothing.
@@ -402,12 +447,7 @@ impl PartPerformanceData {
         if modifiers.is_empty() {
             return;
         }
-        let tones = events
-            .iter()
-            .flat_map(|ev| match ev {
-                crate::ScoreEvent::Voicing { tones, .. } => tones.iter().map(|t| t.id),
-            })
-            .collect();
+        let tones = event_tones(events);
         self.scopes.push(ModifierScope {
             span,
             tones,

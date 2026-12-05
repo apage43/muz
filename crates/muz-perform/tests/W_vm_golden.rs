@@ -577,7 +577,7 @@ fn write_outcome<E: std::fmt::Debug>(
             write_tones(out, tones);
             write_gestures(out, &outcome.extra_gestures);
             for w in &outcome.warnings {
-                writeln!(out, "  warning {w:?}").unwrap();
+                writeln!(out, "  warning {:?}", w.cause()).unwrap();
             }
         }
         Err(e) => writeln!(out, "  error {e:?}").unwrap(),
