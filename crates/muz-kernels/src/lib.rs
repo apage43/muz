@@ -118,11 +118,13 @@ impl AudioKernel for GainKernel {
 
 #[macro_use]
 mod state;
+mod asset_files;
 mod fx;
 mod processor;
 mod registry;
 mod synth;
 pub use fx::{AmpCrunchKernel, CompressorKernel, FilterMode, StereoBusKernel, SvfFilterKernel};
+pub use asset_files::device_asset_files;
 pub use registry::{KernelError, builtin_device_specs, instantiate_kernel, write_wav_stereo};
 pub use synth::{DrumSynthKernel, StudioSynthKernel};
 

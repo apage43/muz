@@ -1,0 +1,329 @@
+//! Typed render errors and warnings. Codes come from the muz-render range
+//! (E0520-E0539, W0360-W0369); message text is built here and nowhere else.
+
+use muz_graph::{CheckpointIssue, CheckpointIssueKind, GraphError, GraphOutput};
+use muz_kernels::KernelError;
+use muz_perform::PerformError;
+use muz_plugins::vocal_runner::{VocalError, VocalFallbackReason};
+use muz_types::NodeId;
+use std::path::PathBuf;
+
+/// Why a render could not be produced.
+#[derive(Debug)]
+pub enum RenderError {
+    /// A part's score could not be performed.
+    Perform { part: String, error: PerformError },
+    /// A device could not be built (unknown type, missing or unreadable asset).
+    Device(KernelError),
+    /// Vocal requests could not be built for a part.
+    VocalRequest { part: String, message: String },
+    /// The vocal backend failed for a part and no fallback was allowed.
+    Vocal { part: String, error: VocalError },
+    /// The topology does not form a renderable graph.
+    Graph(GraphError),
+    /// The render produced a NaN or infinite sample.
+    NonFinite {
+        /// `master`, a track id, or the path of a captured node.
+        output: String,
+        /// Timeline frame of the first non-finite sample on `output`.
+        frame: u64,
+        channel: u8,
+        /// Path of the earliest device seen producing non-finite output.
+        source: Option<String>,
+    },
+    /// The executor failed for another reason (a kernel panicked, a worker
+    /// was lost, an invalid range).
+    Render(GraphError),
+    UnknownSection {
+        query: String,
+        available: Vec<String>,
+    },
+    AmbiguousSection {
+        query: String,
+        candidates: Vec<String>,
+    },
+    /// A requested stem or bus is not in the piece.
+    UnknownCapture {
+        kind: &'static str,
+        name: String,
+        available: Vec<String>,
+    },
+    /// A device kept changing its latency while the render was restarted.
+    LatencyUnsettled { node: String, attempts: u32 },
+    /// A hosted plugin asked to be restarted and could not be reactivated.
+    PluginRestart { node: String, message: String },
+}
+
+impl RenderError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Perform { .. } => "E0520",
+            Self::Device(_) => "E0521",
+            Self::VocalRequest { .. } | Self::Vocal { .. } => "E0522",
+            Self::Graph(_) => "E0523",
+            Self::NonFinite { .. } => "E0524",
+            Self::Render(_) => "E0525",
+            Self::UnknownSection { .. } => "E0526",
+            Self::AmbiguousSection { .. } => "E0527",
+            Self::UnknownCapture { .. } => "E0528",
+            Self::LatencyUnsettled { .. } => "E0529",
+            Self::PluginRestart { .. } => "E0530",
+        }
+    }
+
+    /// True when the failure is an external file that does not exist on this
+    /// machine (an uninstalled sample pack), which `mz check` reports as a
+    /// warning.
+    pub fn is_missing_external_asset(&self) -> bool {
+        matches!(self, Self::Device(e) if e.is_missing_external_asset())
+    }
+}
+
+fn list(items: &[String]) -> String {
+    if items.is_empty() {
+        "(none)".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Perform { part, error } => write!(f, "performing part `{part}` failed: {error}"),
+            Self::Device(error) => write!(f, "{error}"),
+            Self::VocalRequest { part, message } => {
+                write!(f, "vocal requests for `{part}` failed: {message}")
+            }
+            Self::Vocal { part, error } => {
+                write!(f, "vocal synthesis failed for `{part}`: {error}")
+            }
+            Self::Graph(error) => write!(f, "graph compilation failed: {error:?}"),
+            Self::NonFinite {
+                output,
+                frame,
+                channel,
+                source,
+            } => {
+                write!(
+                    f,
+                    "non-finite sample on `{output}` at frame {frame} (channel {channel})"
+                )?;
+                match source {
+                    Some(node) => write!(f, ", first seen at `{node}`"),
+                    None => Ok(()),
+                }
+            }
+            Self::Render(error) => write!(f, "render failed: {error:?}"),
+            Self::UnknownSection { query, available } => write!(
+                f,
+                "unknown section `{query}`; available sections: {}",
+                list(available)
+            ),
+            Self::AmbiguousSection { query, candidates } => write!(
+                f,
+                "section `{query}` is ambiguous; specify one of: {}",
+                candidates.join(", ")
+            ),
+            Self::UnknownCapture {
+                kind,
+                name,
+                available,
+            } => write!(f, "unknown {kind} `{name}`; available: {}", list(available)),
+            Self::LatencyUnsettled { node, attempts } => write!(
+                f,
+                "latency of `{node}` was still changing after {attempts} restarts of the render"
+            ),
+            Self::PluginRestart { node, message } => {
+                write!(f, "restarting plugin `{node}` failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+impl From<KernelError> for RenderError {
+    fn from(error: KernelError) -> Self {
+        Self::Device(error)
+    }
+}
+
+/// What stands in for an external plugin that could not be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginSubstitute {
+    /// The built-in synth plays the part.
+    BuiltinSynth,
+    /// Audio passes through at unity gain.
+    Passthrough,
+}
+
+/// Something about the render the caller should report.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderWarning {
+    /// An external plugin could not be loaded; `substitute` renders instead.
+    PluginUnavailable {
+        node: String,
+        reference: String,
+        message: String,
+        substitute: PluginSubstitute,
+    },
+    /// An external plugin loaded but could not be activated.
+    PluginActivation {
+        node: String,
+        reference: String,
+        message: String,
+        substitute: PluginSubstitute,
+    },
+    /// An automation target on an external plugin could not be resolved.
+    PluginAutomation { message: String },
+    /// A part with lyrics was sung by the built-in formant voice.
+    VocalBuiltin {
+        part: String,
+        reason: VocalFallbackReason,
+    },
+    /// The external vocal backend failed and the built-in voice stood in, as
+    /// the caller allowed.
+    VocalBackendFailed { part: String, message: String },
+    /// The piece has no tracks: each listed part plays on `synth.studio`.
+    AutoInstrumented { parts: Vec<String> },
+    /// The checkpoint store could not be opened; the section was rendered
+    /// from the start.
+    CheckpointStoreUnavailable {
+        dir: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    /// A checkpoint problem that did not change the audio.
+    Checkpoint(CheckpointIssue),
+}
+
+impl RenderWarning {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PluginUnavailable { .. } => "W0360",
+            Self::PluginActivation { .. } => "W0361",
+            Self::PluginAutomation { .. } => "W0362",
+            Self::VocalBuiltin { .. } => "W0363",
+            Self::VocalBackendFailed { .. } => "W0364",
+            Self::AutoInstrumented { .. } => "W0365",
+            Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint(_) => "W0366",
+        }
+    }
+}
+
+fn substitute(s: PluginSubstitute) -> &'static str {
+    match s {
+        PluginSubstitute::BuiltinSynth => "the built-in synth",
+        PluginSubstitute::Passthrough => "unity passthrough",
+    }
+}
+
+impl std::fmt::Display for RenderWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PluginUnavailable {
+                node,
+                reference,
+                message,
+                substitute: s,
+            } => write!(
+                f,
+                "external plugin `{reference}` on `{node}` is unavailable ({message}); rendering {} instead",
+                substitute(*s)
+            ),
+            Self::PluginActivation {
+                node,
+                reference,
+                message,
+                substitute: s,
+            } => write!(
+                f,
+                "external plugin `{reference}` on `{node}` failed to activate ({message}); rendering {} instead",
+                substitute(*s)
+            ),
+            Self::PluginAutomation { message } => write!(f, "{message}"),
+            Self::VocalBuiltin { part, reason } => match reason {
+                VocalFallbackReason::UnconfiguredBackend { checked_config } => {
+                    let checked = checked_config
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "~/.config/mz/vocals.json".to_owned());
+                    write!(
+                        f,
+                        "part `{part}` was sung by the built-in formant synth because no external vocal backend is configured (checked `{checked}`); lyrics will not be intelligible. Set $MZ_VOCAL_BACKEND or configure ~/.config/mz/vocals.json (MZ_VOCAL_BACKEND=builtin selects the built-in voice explicitly)"
+                    )
+                }
+                VocalFallbackReason::ExplicitBuiltin => write!(
+                    f,
+                    "part `{part}` was sung by the built-in formant synth (explicit builtin backend)"
+                ),
+            },
+            Self::VocalBackendFailed { part, message } => write!(
+                f,
+                "external vocal backend failed for `{part}` ({message}); the built-in formant synth sang it instead"
+            ),
+            Self::AutoInstrumented { parts } => write!(
+                f,
+                "the piece declares no tracks; {} play on `synth.studio`",
+                parts
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::CheckpointStoreUnavailable { dir, kind } => write!(
+                f,
+                "checkpoint store `{}` is unavailable ({kind}); the section was rendered from the start",
+                dir.display()
+            ),
+            Self::Checkpoint(issue) => {
+                let path = issue.path.display();
+                match &issue.kind {
+                    CheckpointIssueKind::Io(kind) => {
+                        write!(f, "checkpoint `{path}` could not be used ({kind})")
+                    }
+                    CheckpointIssueKind::Corrupt => {
+                        write!(f, "checkpoint `{path}` was damaged and has been removed")
+                    }
+                    CheckpointIssueKind::Mismatch => write!(
+                        f,
+                        "checkpoint `{path}` did not fit this graph and has been removed"
+                    ),
+                    CheckpointIssueKind::Snapshot { node, error } => write!(
+                        f,
+                        "node {} could not checkpoint its state ({error:?}); rendered from the start",
+                        node.0
+                    ),
+                    CheckpointIssueKind::NotCheckpointable { node } => write!(
+                        f,
+                        "node {} cannot be checkpointed exactly (an external plugin); rendered from the start",
+                        node.0
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Maps an executor failure during rendering to a [`RenderError`], naming
+/// devices by path.
+pub(crate) fn render_failure(error: GraphError, path_of: impl Fn(NodeId) -> String) -> RenderError {
+    match error {
+        GraphError::NonFiniteOutput {
+            output,
+            frame,
+            channel,
+            source,
+        } => RenderError::NonFinite {
+            output: match output {
+                GraphOutput::Master => "master".to_owned(),
+                GraphOutput::Stem(track) => track,
+                GraphOutput::Node(node) => path_of(node),
+            },
+            frame,
+            channel,
+            source: source.map(path_of),
+        },
+        other => RenderError::Render(other),
+    }
+}

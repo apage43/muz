@@ -9,6 +9,7 @@ members = [
     "crates/muz-score",
     "crates/muz-perform",
     "crates/muz-graph",
+    "crates/muz-render",
     "crates/muz-kernels",
     "crates/muz-plugins",
     "crates/muz-gates",
@@ -36,6 +37,7 @@ muz-sema = { path = "crates/muz-sema" }
 muz-score = { path = "crates/muz-score" }
 muz-perform = { path = "crates/muz-perform" }
 muz-graph = { path = "crates/muz-graph" }
+muz-render = { path = "crates/muz-render" }
 muz-kernels = { path = "crates/muz-kernels" }
 muz-plugins = { path = "crates/muz-plugins" }
 muz-gates = { path = "crates/muz-gates" }

@@ -1,0 +1,482 @@
+//! Render requests: the full piece, an exact section, or a section preview.
+
+use crate::error::render_failure;
+use crate::{
+    PreparedRender, RenderError, RenderWarning, bus_output_node, piece_tail_policy,
+    resolve_section, song_end_frame, total_piece_frames,
+};
+use muz_graph::{
+    CheckpointStore, GraphError, RangeRender, RangeRequest, RangeStart, StereoBuffer, TailPolicy,
+};
+use muz_plugins::stem_cache::DEFAULT_STEM_CACHE_BYTES;
+use muz_plugins::{StemCache, StemKey};
+use muz_types::NodeId;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// How far before a previewed section rendering starts, in seconds.
+pub const PREVIEW_PRE_ROLL_SECONDS: f64 = 1.0;
+/// Renders restarted for latency changes before giving up.
+const MAX_ATTEMPTS: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderScope {
+    /// The whole form and the piece's tail.
+    Full,
+    /// One section: `id` is an exact section id (`chorus#2`) or a name that
+    /// occurs once (`bridge`). The section that ends the form takes the
+    /// piece's tail.
+    Section { id: String, mode: SectionMode },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionMode {
+    /// Sample-identical to the same frames of the full render: state comes
+    /// from a checkpoint or from rendering the prefix.
+    Exact,
+    /// Approximate audition: a cold start [`PREVIEW_PRE_ROLL_SECONDS`]
+    /// before the section. Notes sounding there are struck again and
+    /// anything ringing from earlier is missing.
+    Preview,
+}
+
+/// Which tracks or buses to return.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Selection {
+    #[default]
+    None,
+    All,
+    /// These ids; an id the piece does not declare is an error.
+    Only(BTreeSet<String>),
+}
+
+/// Where exact section renders keep their checkpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Checkpoints {
+    /// `$XDG_CACHE_HOME/mz/checkpoints` with the default budget.
+    #[default]
+    Default,
+    Dir(PathBuf),
+    /// Always render the prefix from the start.
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderRequest {
+    pub scope: RenderScope,
+    /// Track stems to return, keyed by track id.
+    pub stems: Selection,
+    /// Bus outputs to return, keyed by bus id.
+    pub buses: Selection,
+    /// Outputs of these nodes to return.
+    pub nodes: Vec<NodeId>,
+    pub checkpoints: Checkpoints,
+    /// Re-render external plugins instead of reading their cached stems.
+    pub fresh_stem_cache: bool,
+}
+
+impl RenderRequest {
+    pub fn full() -> Self {
+        Self {
+            scope: RenderScope::Full,
+            stems: Selection::None,
+            buses: Selection::None,
+            nodes: Vec::new(),
+            checkpoints: Checkpoints::Default,
+            fresh_stem_cache: false,
+        }
+    }
+    pub fn section(id: impl Into<String>, mode: SectionMode) -> Self {
+        Self {
+            scope: RenderScope::Section {
+                id: id.into(),
+                mode,
+            },
+            ..Self::full()
+        }
+    }
+    pub fn stems(mut self, stems: Selection) -> Self {
+        self.stems = stems;
+        self
+    }
+    pub fn buses(mut self, buses: Selection) -> Self {
+        self.buses = buses;
+        self
+    }
+    pub fn nodes(mut self, nodes: Vec<NodeId>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+    pub fn checkpoints(mut self, checkpoints: Checkpoints) -> Self {
+        self.checkpoints = checkpoints;
+        self
+    }
+    pub fn fresh_stem_cache(mut self, fresh: bool) -> Self {
+        self.fresh_stem_cache = fresh;
+        self
+    }
+}
+
+/// Whether a render is a slice of the full render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exactness {
+    /// Sample-identical to the same frames of the full render. State was
+    /// restored from the checkpoint at `from_checkpoint`, or rendered from
+    /// the start when `None`.
+    Exact { from_checkpoint: Option<u64> },
+    /// Approximate: rendering started cold at `from_frame`; notes sounding
+    /// there were struck again and earlier tails are missing.
+    Preview { from_frame: u64 },
+}
+
+#[derive(Debug)]
+pub struct RenderOutput {
+    /// The resolved section id, for a section render.
+    pub section: Option<String>,
+    pub master: StereoBuffer,
+    pub stems: BTreeMap<String, StereoBuffer>,
+    pub buses: BTreeMap<String, StereoBuffer>,
+    pub nodes: BTreeMap<NodeId, StereoBuffer>,
+    /// Timeline frame of the first output frame.
+    pub start_frame: u64,
+    /// Timeline frame where the range ends and the tail (if any) begins.
+    pub end_frame: u64,
+    pub tail_frames: u64,
+    pub exactness: Exactness,
+    pub checkpoints_written: usize,
+    /// Problems that did not change the audio (prepare warnings excluded;
+    /// see [`PreparedRender::warnings`]).
+    pub warnings: Vec<RenderWarning>,
+}
+
+fn select(
+    selection: &Selection,
+    kind: &'static str,
+    available: Vec<String>,
+) -> Result<Vec<String>, RenderError> {
+    match selection {
+        Selection::None => Ok(Vec::new()),
+        Selection::All => Ok(available),
+        Selection::Only(ids) => {
+            for id in ids {
+                if !available.contains(id) {
+                    return Err(RenderError::UnknownCapture {
+                        kind,
+                        name: id.clone(),
+                        available,
+                    });
+                }
+            }
+            Ok(ids.iter().cloned().collect())
+        }
+    }
+}
+
+impl PreparedRender {
+    /// Renders `request`. The executor is reset first, so one prepared
+    /// render can serve several requests.
+    pub fn render(&mut self, request: &RenderRequest) -> Result<RenderOutput, RenderError> {
+        let rate = self.sample_rate;
+        let mut warnings = Vec::new();
+        let tracks = select(
+            &request.stems,
+            "track",
+            self.topology
+                .tracks
+                .iter()
+                .map(|t| t.track_id.clone())
+                .collect(),
+        )?;
+        let bus_ids = select(
+            &request.buses,
+            "bus",
+            self.topology
+                .buses
+                .iter()
+                .map(|b| b.bus_id.clone())
+                .collect(),
+        )?;
+        let bus_nodes: Vec<(String, NodeId)> = bus_ids
+            .into_iter()
+            .filter_map(|id| {
+                let bus = self.topology.buses.iter().find(|b| b.bus_id == id)?;
+                Some((id, bus_output_node(bus)))
+            })
+            .collect();
+
+        let (section, range, tail, mode) = match &request.scope {
+            RenderScope::Full => (
+                None,
+                0..song_end_frame(&self.topology, rate),
+                self.full_tail(),
+                SectionMode::Exact,
+            ),
+            RenderScope::Section { id, mode } => {
+                let id = resolve_section(&self.topology.spine, id)?.to_owned();
+                let plan = self
+                    .executor
+                    .graph()
+                    .plan_section_render(&self.topology.spine, &id, rate, true)
+                    .map_err(RenderError::Render)?;
+                let tail = if plan.ends_form {
+                    self.full_tail()
+                } else {
+                    TailPolicy::None
+                };
+                (Some(id), plan.start_frame..plan.end_frame, tail, *mode)
+            }
+        };
+
+        // External plugins render once into the stem cache; later renders
+        // play the cached stem.
+        let full_frames = total_piece_frames(&self.topology, rate);
+        let (stem_cache, mut missed) =
+            self.freeze_cached_stems(request.fresh_stem_cache, full_frames);
+        if !missed.is_empty() && section.is_some() {
+            let mut captured: BTreeMap<NodeId, StereoBuffer> = missed
+                .iter()
+                .map(|(id, _)| (*id, Default::default()))
+                .collect();
+            self.run(
+                0..full_frames,
+                TailPolicy::None,
+                SectionMode::Exact,
+                None,
+                None,
+                Some(&mut captured),
+            )?;
+            for (node, key) in std::mem::take(&mut missed) {
+                if let Some((mut l, mut r)) = captured.remove(&node) {
+                    l.resize(key.frames, 0.0);
+                    r.resize(key.frames, 0.0);
+                    if let Some(cache) = &stem_cache {
+                        let _ = cache.put(&key, &(l.clone(), r.clone()));
+                    }
+                    self.executor.set_frozen_stem(node, Arc::new((l, r)));
+                }
+            }
+        }
+
+        let mut uses: BTreeMap<NodeId, usize> = BTreeMap::new();
+        for node in bus_nodes
+            .iter()
+            .map(|(_, n)| *n)
+            .chain(missed.iter().map(|(n, _)| *n))
+            .chain(request.nodes.iter().copied())
+        {
+            *uses.entry(node).or_default() += 1;
+        }
+        let mut captures: BTreeMap<NodeId, StereoBuffer> =
+            uses.keys().map(|&n| (n, Default::default())).collect();
+        let mut stems = BTreeMap::new();
+
+        let store = match (&section, mode, &request.checkpoints) {
+            (Some(_), SectionMode::Exact, Checkpoints::Default) => {
+                match CheckpointStore::default_dir() {
+                    Some(dir) => open_store(dir, &mut warnings),
+                    None => {
+                        warnings.push(RenderWarning::CheckpointStoreUnavailable {
+                            dir: PathBuf::from("$XDG_CACHE_HOME/mz/checkpoints"),
+                            kind: std::io::ErrorKind::NotFound,
+                        });
+                        None
+                    }
+                }
+            }
+            (Some(_), SectionMode::Exact, Checkpoints::Dir(dir)) => {
+                open_store(dir.clone(), &mut warnings)
+            }
+            _ => None,
+        };
+        let rendered = self.run(
+            range.clone(),
+            tail,
+            mode,
+            store.as_ref(),
+            (!tracks.is_empty()).then_some(&mut stems),
+            (!captures.is_empty()).then_some(&mut captures),
+        )?;
+
+        for (node, key) in &missed {
+            if let (Some(cache), Some((l, r))) = (&stem_cache, captures.get(node)) {
+                let mut l = l.clone();
+                let mut r = r.clone();
+                l.resize(key.frames, 0.0);
+                r.resize(key.frames, 0.0);
+                let _ = cache.put(key, &(l, r));
+            }
+        }
+        let mut take = |node: NodeId, captures: &mut BTreeMap<NodeId, StereoBuffer>| {
+            let left = uses.get_mut(&node).map(|n| {
+                *n -= 1;
+                *n
+            });
+            match left {
+                Some(0) => captures.remove(&node),
+                _ => captures.get(&node).cloned(),
+            }
+        };
+        for (node, _) in &missed {
+            take(*node, &mut captures);
+        }
+        let mut buses = BTreeMap::new();
+        for (id, node) in &bus_nodes {
+            if let Some(buffer) = take(*node, &mut captures) {
+                buses.insert(id.clone(), buffer);
+            }
+        }
+        let mut nodes = BTreeMap::new();
+        for &node in &request.nodes {
+            if let Some(buffer) = take(node, &mut captures) {
+                nodes.insert(node, buffer);
+            }
+        }
+        stems.retain(|id, _| tracks.contains(id));
+
+        warnings.extend(
+            rendered
+                .issues
+                .iter()
+                .cloned()
+                .map(RenderWarning::Checkpoint),
+        );
+        Ok(RenderOutput {
+            section,
+            master: rendered.master,
+            stems,
+            buses,
+            nodes,
+            start_frame: range.start,
+            end_frame: range.end,
+            tail_frames: rendered.tail_frames,
+            exactness: match rendered.start {
+                RangeStart::Checkpoint { frame } => Exactness::Exact {
+                    from_checkpoint: Some(frame),
+                },
+                RangeStart::Beginning => Exactness::Exact {
+                    from_checkpoint: None,
+                },
+                RangeStart::Preview { from_frame } => Exactness::Preview { from_frame },
+            },
+            checkpoints_written: rendered.checkpoints_written,
+            warnings,
+        })
+    }
+
+    fn full_tail(&self) -> TailPolicy {
+        let tail = piece_tail_policy(&self.topology, &self.schedule, self.sample_rate);
+        // A piece shorter than one block still renders one block.
+        let end = song_end_frame(&self.topology, self.sample_rate);
+        match tail {
+            TailPolicy::Fixed { frames } => TailPolicy::Fixed {
+                frames: frames.max(256u64.saturating_sub(end)),
+            },
+            other => other,
+        }
+    }
+
+    /// Freezes every external plugin node whose stem is cached; returns the
+    /// cache and the nodes still to render with their keys.
+    fn freeze_cached_stems(
+        &mut self,
+        fresh: bool,
+        full_frames: u64,
+    ) -> (Option<StemCache>, Vec<(NodeId, StemKey)>) {
+        let opaque = self.executor.graph().opaque_stem_nodes();
+        if opaque.is_empty() {
+            return (None, Vec::new());
+        }
+        let cache = StemCache::open_default(DEFAULT_STEM_CACHE_BYTES).ok();
+        let mut missed = Vec::new();
+        for (node, input_digest) in opaque {
+            let key = StemKey {
+                plugin_bundle_id: self
+                    .plugin_labels
+                    .get(&node)
+                    .cloned()
+                    .unwrap_or_else(|| format!("node-{}", node.0)),
+                input_digest,
+                sample_rate: self.sample_rate,
+                frames: full_frames as usize,
+            };
+            if !fresh
+                && let Some(cache) = &cache
+                && let Ok(Some(stem)) = cache.get(&key)
+            {
+                self.executor.set_frozen_stem(node, Arc::new(stem));
+            } else {
+                missed.push((node, key));
+            }
+        }
+        // A node shielded behind a downstream frozen stem is not processed,
+        // so its (silent) output must not be cached.
+        missed.retain(|(id, _)| self.executor.is_slot_needed(*id));
+        (cache, missed)
+    }
+
+    /// Renders `range` and its tail, restarting the render when a device's
+    /// latency changes or a hosted plugin asks to be restarted mid-render.
+    fn run(
+        &mut self,
+        range: Range<u64>,
+        tail: TailPolicy,
+        mode: SectionMode,
+        store: Option<&CheckpointStore>,
+        mut stems: Option<&mut BTreeMap<String, StereoBuffer>>,
+        mut nodes: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
+    ) -> Result<RangeRender, RenderError> {
+        let rate = self.sample_rate;
+        let pre_roll = (PREVIEW_PRE_ROLL_SECONDS * f64::from(rate)).round() as u64;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut request = RangeRequest::new(range.clone()).tail(tail);
+            if let Some(stems) = stems.as_deref_mut() {
+                stems.clear();
+                request = request.stems(stems);
+            }
+            if let Some(nodes) = nodes.as_deref_mut() {
+                nodes.values_mut().for_each(|b| *b = Default::default());
+                request = request.node_captures(nodes);
+            }
+            let result = match mode {
+                SectionMode::Exact => {
+                    self.executor
+                        .render_exact(&self.schedule, rate, request, store)
+                }
+                SectionMode::Preview => {
+                    self.executor
+                        .render_preview(&self.schedule, rate, request, pre_roll)
+                }
+            };
+            let restarted = self.restart_pending_plugins()?;
+            let changed = match result {
+                Ok(render) if restarted.is_empty() => return Ok(render),
+                Ok(_) => restarted[0],
+                Err(GraphError::LatencyChanged(change)) => change.node,
+                Err(error) => return Err(render_failure(error, |n| self.node_path(n))),
+            };
+            if attempt >= MAX_ATTEMPTS {
+                return Err(RenderError::LatencyUnsettled {
+                    node: self.node_path(changed),
+                    attempts: attempt,
+                });
+            }
+        }
+    }
+}
+
+fn open_store(dir: PathBuf, warnings: &mut Vec<RenderWarning>) -> Option<CheckpointStore> {
+    match CheckpointStore::open(&dir, CheckpointStore::DEFAULT_MAX_BYTES) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            warnings.push(RenderWarning::CheckpointStoreUnavailable {
+                dir,
+                kind: error.kind(),
+            });
+            None
+        }
+    }
+}
