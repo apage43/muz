@@ -331,8 +331,15 @@ pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
                 force,
                 v_hr,
                 z_eff,
-                ..
-            } => slot(state_slot, 1) && regs(&[v_h, v_bow, force, v_hr, z_eff]),
+                mu_s,
+                mu_d,
+                v0,
+                noise,
+            } => {
+                slot(state_slot, 1)
+                    && regs(&[v_h, v_bow, force, v_hr, z_eff])
+                    && [mu_s, mu_d, v0, noise].iter().all(|x| x.is_finite())
+            }
             &Resonator {
                 state_slot,
                 input,

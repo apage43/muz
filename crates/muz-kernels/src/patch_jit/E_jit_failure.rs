@@ -29,7 +29,9 @@ fn a_refused_program_is_an_error_naming_the_stage() {
     }
     // Nothing else is wrong with the program, and a caller that wants it
     // interpreted asks for that by name.
-    let compiled = PatchJitKernel::new(NodeId(1), 48_000, program()).ok().unwrap();
+    let compiled = PatchJitKernel::new(NodeId(1), 48_000, program())
+        .ok()
+        .unwrap();
     assert_eq!(
         compiled.jit_report(),
         JitReport {

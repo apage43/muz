@@ -385,6 +385,7 @@ fn uses_node(op: &PatchOp) -> bool {
         Osc { .. }
             | OscTriangle { .. }
             | Resonator { .. }
+            | BowJunction { .. }
             | FilterNotch { .. }
             | Mseg { .. }
             | Slew { .. }
@@ -651,7 +652,12 @@ impl Gen<'_> {
         (y, [next1, next2])
     }
 
-    fn adsr(&mut self, slot: u16, [attack, decay, sustain, release]: [f32; 4], one_shot: bool) -> Value {
+    fn adsr(
+        &mut self,
+        slot: u16,
+        [attack, decay, sustain, release]: [f32; 4],
+        one_shot: bool,
+    ) -> Value {
         let attack = attack.clamp(0., 30.);
         let decay = decay.clamp(0.0001, 60.);
         let sustain = sustain.clamp(0., 1.);
@@ -861,10 +867,182 @@ impl Gen<'_> {
             self.store_node(i, k, x);
         }
         let x = self.b.use_var(position);
-        self.b
-            .ins()
-            .store(self.mem, x, self.nodes, position_offset);
+        self.b.ins().store(self.mem, x, self.nodes, position_offset);
         self.b.use_var(value)
+    }
+
+    fn k64(&mut self, x: f64) -> Value {
+        self.b.ins().f64const(x)
+    }
+
+    // `bow` in the interpreter. The friction constants are resolved here exactly
+    // as the interpreter resolves them on every sample.
+    fn bow(
+        &mut self,
+        i: usize,
+        relative: Value,
+        force: Value,
+        impedance: Value,
+        [mu_s, mu_d, v0, noise]: [f32; 4],
+    ) -> Value {
+        let mu_d = f64::from(mu_d).clamp(1e-4, 10.);
+        let mu_s = f64::from(mu_s).clamp(mu_d + 1e-4, 20.);
+        let v0 = f64::from(v0).clamp(1e-4, 100.);
+        let depth = noise.clamp(0., 0.5);
+        let out = self.b.declare_var(F32);
+        let (idle, bowed, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let relative = self.b.ins().fpromote(F64, relative);
+        let force = self.b.ins().fpromote(F64, force);
+        let impedance = self.b.ins().fpromote(F64, impedance);
+        let floor = self.k64(1e-7);
+        let resting = self.b.ins().fcmp(FloatCC::LessThanOrEqual, force, floor);
+        self.b.ins().brif(resting, idle, NO_ARGS, bowed, NO_ARGS);
+
+        self.b.switch_to_block(idle);
+        let zero = self.k(0.);
+        self.store_node(i, 0, zero);
+        let slip = self.b.ins().fdemote(F32, relative);
+        self.store_node(i, 1, slip);
+        self.b.def_var(out, zero);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(bowed);
+        let z = {
+            let (lo, hi) = (self.k64(1e-4), self.k64(1e4));
+            self.clamp(impedance, lo, hi)
+        };
+        let two = self.k64(2.);
+        let two_z = self.mul(two, z);
+        // A linear congruential generator in the bits of the third slot.
+        let offset = self.node_offset(i, 2);
+        let bits = self.b.ins().load(I32, self.mem, self.nodes, offset);
+        let bits = self.b.ins().imul_imm_u(bits, 1_664_525_i64);
+        let bits = self.b.ins().iadd_imm_u(bits, 1_013_904_223_i64);
+        self.b.ins().store(self.mem, bits, self.nodes, offset);
+        let white = self.b.ins().fcvt_from_sint(F32, bits);
+        let scale = self.k(2_147_483_648.);
+        let white = self.div(white, scale);
+        let smooth = |g: &mut Self, k: usize, x: Value, hz: f32| {
+            let y = g.load_node(i, k);
+            let d = g.sub(x, y);
+            let c = g.k(-TAU * hz);
+            let c = g.div(c, g.rate);
+            let c = g.call(Math::ExpM1, c);
+            let c = g.neg(c);
+            let d = g.mul(d, c);
+            let y = g.add(y, d);
+            g.store_node(i, k, y);
+            y
+        };
+        let low = smooth(self, 3, white, 6000.);
+        let high = smooth(self, 4, low, 1000.);
+        let x = self.neg(two_z);
+        let required = self.mul(x, relative);
+        let k = self.k64(mu_s);
+        let limit = self.mul(k, force);
+        let speed = self.b.ins().fabs(relative);
+        let k = self.k64(mu_d);
+        let x = self.mul(force, k);
+        let x = self.div(x, two_z);
+        let a = self.sub(speed, x);
+        let k = self.k64(mu_s - mu_d);
+        let x = self.mul(force, k);
+        let b = self.div(x, two_z);
+        let k = self.k64(v0);
+        let p = self.sub(k, a);
+        let x = self.sub(b, a);
+        let q = self.mul(k, x);
+        let x = self.mul(p, p);
+        let four = self.k64(4.);
+        let y = self.mul(four, q);
+        let disc = self.sub(x, y);
+        let magnitude = self.b.ins().fabs(required);
+        let within = self
+            .b
+            .ins()
+            .fcmp(FloatCC::LessThanOrEqual, magnitude, limit);
+        let stuck = self.load_node(i, 0);
+        let zero = self.k(0.);
+        let held = self.b.ins().fcmp(FloatCC::NotEqual, stuck, zero);
+        let slip = self.load_node(i, 1);
+        let slip = self.b.ins().fpromote(F64, slip);
+        let x = self.mul(slip, relative);
+        let zero = self.k64(0.);
+        let reversed = self.lt(x, zero);
+        let x = self.b.ins().bor(held, reversed);
+        let mut sticks = self.b.ins().band(within, x);
+        let x = self.lt(disc, zero);
+        sticks = self.b.ins().bor(sticks, x);
+        let x = self.ge(q, zero);
+        let y = self.ge(p, zero);
+        let x = self.b.ins().band(x, y);
+        sticks = self.b.ins().bor(sticks, x);
+        let (stick, slide) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(sticks, stick, NO_ARGS, slide, NO_ARGS);
+
+        self.b.switch_to_block(stick);
+        let one = self.k(1.);
+        self.store_node(i, 0, one);
+        let zero = self.k(0.);
+        self.store_node(i, 1, zero);
+        let lo = self.neg(limit);
+        let y = self.clamp(required, lo, limit);
+        let y = self.b.ins().fdemote(F32, y);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(slide);
+        let root = self.b.ins().sqrt(disc);
+        let k = self.k64(-2.);
+        let x = self.mul(k, q);
+        let y = self.add(p, root);
+        let near = self.div(x, y);
+        let x = self.neg(p);
+        let x = self.add(x, root);
+        let k = self.k64(0.5);
+        let far = self.mul(k, x);
+        let zero = self.k64(0.);
+        let rising = self.gt(p, zero);
+        let root = self.sel(rising, near, far);
+        // `f64::max` with zero: a NaN root resolves to zero.
+        let positive = self.gt(root, zero);
+        let root = self.sel(positive, root, zero);
+        let k = self.k64(v0);
+        let x = self.add(k, root);
+        let k = self.k64((mu_s - mu_d) * v0);
+        let x = self.div(k, x);
+        let k = self.k64(mu_d);
+        let mu = self.add(k, x);
+        let x = self.sub(low, high);
+        let x = self.scale(depth * 2., x);
+        let x = self.clamp_k(x, -0.9, 0.9);
+        let jitter = self.b.ins().fpromote(F64, x);
+        let one = self.k64(1.);
+        let x = self.mul(force, mu);
+        let y = self.add(one, jitter);
+        let push = self.mul(x, y);
+        // `f64::min` against a finite bound.
+        let less = self.lt(push, magnitude);
+        let push = self.sel(less, push, magnitude);
+        let sign = self.b.ins().fcopysign(one, relative);
+        let sign = self.neg(sign);
+        let f = self.mul(sign, push);
+        let x = self.div(f, two_z);
+        let x = self.add(relative, x);
+        let slip = self.b.ins().fdemote(F32, x);
+        self.store_node(i, 1, slip);
+        let zero = self.k(0.);
+        self.store_node(i, 0, zero);
+        let y = self.b.ins().fdemote(F32, f);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(done);
+        self.b.use_var(out)
     }
 
     fn noise(&mut self, slot: u16) -> Value {
@@ -911,11 +1089,10 @@ impl Gen<'_> {
         let at = |j: u16| r[usize::from(j)];
         Some(match *op {
             Const(x) => self.k(x),
-            Param(idx) => {
-                self.b
-                    .ins()
-                    .load(F32, self.mem, self.params, i32::from(idx.0) * 4)
-            }
+            Param(idx) => self
+                .b
+                .ins()
+                .load(F32, self.mem, self.params, i32::from(idx.0) * 4),
             NoteFreq => self.freq,
             NoteVelocity => self.velocity,
             NoteGate => self.gate,
@@ -930,12 +1107,10 @@ impl Gen<'_> {
             SampleRate => self.rate,
             KeysHeld { .. } => self.load_node(i, 0),
             NoteExpr { slot } => {
-                let x = self.b.ins().load(
-                    F32,
-                    self.mem,
-                    self.expression,
-                    i32::from(slot) * 4,
-                );
+                let x = self
+                    .b
+                    .ins()
+                    .load(F32, self.mem, self.expression, i32::from(slot) * 4);
                 let magnitude = self.b.ins().fabs(x);
                 let inf = self.k(f32::INFINITY);
                 let set = self.lt(magnitude, inf);
@@ -1289,10 +1464,28 @@ impl Gen<'_> {
                     self.k(0.)
                 }
             }
+            BowJunction {
+                v_h,
+                v_bow,
+                force,
+                v_hr,
+                z_eff,
+                mu_s,
+                mu_d,
+                v0,
+                noise,
+                ..
+            } => {
+                let x = self.add(at(v_h), at(v_hr));
+                let x = self.sub(x, at(v_bow));
+                let relative = self.finite(x);
+                let force = self.finite(at(force));
+                let impedance = self.finite(at(z_eff));
+                self.bow(i, relative, force, impedance, [mu_s, mu_d, v0, noise])
+            }
             WaveguideString { .. }
             | Wavetable { .. }
             | Shape { .. }
-            | BowJunction { .. }
             | DelayRead { .. }
             | ZoneReader { .. } => return None,
         })

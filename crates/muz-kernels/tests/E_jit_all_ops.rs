@@ -86,7 +86,6 @@ fn interpreted(op: &PatchOp) -> bool {
         WaveguideString { .. }
             | Wavetable { .. }
             | Shape { .. }
-            | BowJunction { .. }
             | DelayRead { .. }
             | ZoneReader { .. }
     )
@@ -286,7 +285,9 @@ fn cases(dir: &Path) -> Vec<Case> {
         }),
     ];
     for slot in 0..=8 {
-        all.push(voice(&format!("note_expr_{slot}"), |b| b.op(NoteExpr { slot })));
+        all.push(voice(&format!("note_expr_{slot}"), |b| {
+            b.op(NoteExpr { slot })
+        }));
     }
 
     // Envelopes, each multiplied into a tone so that the voice mix moves too.
@@ -333,7 +334,13 @@ fn cases(dir: &Path) -> Vec<Case> {
         ("mseg_one_shot", attack.clone(), release.clone(), 0.3, true),
         ("mseg_empty", vec![], vec![], 0.45, false),
         ("mseg_no_release", attack.clone(), vec![], -0.2, false),
-        ("mseg_long", vec![(0.5, 1., 1.)], vec![(0.5, 0., 2.)], 0.6, false),
+        (
+            "mseg_long",
+            vec![(0.5, 1., 1.)],
+            vec![(0.5, 0., 2.)],
+            0.6,
+            false,
+        ),
         ("mseg_odd", odd.clone(), odd, 0.1, false),
     ];
     for (name, attack, release, sustain, one_shot) in msegs {
@@ -558,6 +565,52 @@ fn cases(dir: &Path) -> Vec<Case> {
             mu_d: 0.3,
             v0: 0.1,
             noise: 0.2,
+        });
+        b.scaled(f, 0.5)
+    }));
+    // Bowing at playing levels, where the junction alternates between sticking
+    // and slipping and the friction noise matters.
+    // A wide `v0` also reaches the slipping root taken when `p > 0`.
+    for v0 in [0.02, 0.5] {
+        all.push(fx(&format!("bow_slip_{v0}"), |b, x, y| {
+            let state_slot = b.slot(1);
+            let v_h = b.scaled(x, 0.4);
+            let v_bow = b.affine(y, 0.1, 0.2);
+            let force = b.affine(y, 0.35, 0.3);
+            let v_hr = b.scaled(x, -0.15);
+            let z_eff = b.affine(x, 0.2, 0.8);
+            let f = b.op(BowJunction {
+                state_slot,
+                v_h,
+                v_bow,
+                force,
+                v_hr,
+                z_eff,
+                mu_s: 1.2,
+                mu_d: 0.35,
+                v0,
+                noise: 0.4,
+            });
+            b.scaled(f, 0.5)
+        }));
+    }
+    // Friction constants out of range on every side.
+    all.push(fx("bow_clamped", |b, x, y| {
+        let state_slot = b.slot(1);
+        let v_bow = b.k(0.05);
+        let force = b.op(Abs(y));
+        let z_eff = b.scaled(y, 1e5);
+        let f = b.op(BowJunction {
+            state_slot,
+            v_h: x,
+            v_bow,
+            force,
+            v_hr: x,
+            z_eff,
+            mu_s: -3.,
+            mu_d: 40.,
+            v0: 1e6,
+            noise: 9.,
         });
         b.scaled(f, 0.5)
     }));
@@ -795,10 +848,10 @@ fn sample(signal: Signal, frame: usize, channel: usize) -> f32 {
     ];
     let h = mix(frame as u32 * 2 + channel as u32);
     let pick = mix(h);
-    if signal == Signal::Hostile && pick % 13 == 0 {
+    if signal == Signal::Hostile && pick.is_multiple_of(13) {
         return wild[(pick / 13) as usize % wild.len()];
     }
-    if pick % 17 == 0 {
+    if pick.is_multiple_of(17) {
         return EXACT[(pick / 17) as usize % EXACT.len()];
     }
     match signal {
@@ -864,7 +917,7 @@ impl Pair {
         }
         self.frame += n;
         self.blocks += 1;
-        if state && self.blocks % self.stride == 0 {
+        if state && self.blocks.is_multiple_of(self.stride) {
             self.same_state(signal);
         }
     }
@@ -976,7 +1029,12 @@ fn ramp(param: u16, target: f32, duration_frames: u32) -> GestureKind {
 // An effect has one voice whose gate is always open, so its inputs do the work.
 fn drive_effect(case: &Case) {
     let mut pair = Pair::new(case);
-    pair.run(1, Signal::Tame, &[at(0, set(0, 0.6)), at(0, set(1, -0.3))], true);
+    pair.run(
+        1,
+        Signal::Tame,
+        &[at(0, set(0, 0.6)), at(0, set(1, -0.3))],
+        true,
+    );
     for _ in 0..239 {
         pair.run(1, Signal::Tame, &[], true);
     }
@@ -1129,5 +1187,42 @@ fn only_table_sample_and_delay_operations_call_the_interpreter() {
                 .map(variant),
         );
     }
-    assert_eq!(native.len(), VARIANTS - 6, "native variants: {native:?}");
+    assert_eq!(native.len(), VARIANTS - 5, "native variants: {native:?}");
+}
+
+// Friction constants are resolved with `clamp`, which a NaN bound would turn
+// into a panic on the audio thread. Such a program is refused up front.
+#[test]
+fn non_finite_bow_friction_is_an_invalid_program() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for which in 0..4 {
+            let case = fx("bow_bad", |b, x, y| {
+                let state_slot = b.slot(1);
+                let v_bow = b.k(0.2);
+                let mut friction = [0.8, 0.35, 0.02, 0.1];
+                friction[which] = bad;
+                let [mu_s, mu_d, v0, noise] = friction;
+                b.op(PatchOp::BowJunction {
+                    state_slot,
+                    v_h: x,
+                    v_bow,
+                    force: y,
+                    v_hr: x,
+                    z_eff: y,
+                    mu_s,
+                    mu_d,
+                    v0,
+                    noise,
+                })
+            });
+            assert_eq!(
+                VoicePatchKernel::new(ID, RATE, case.program.clone()).err(),
+                Some(muz_kernels::PatchError::InvalidProgram)
+            );
+            assert_eq!(
+                PatchJitKernel::new(ID, RATE, case.program).err(),
+                Some(muz_kernels::PatchError::InvalidProgram)
+            );
+        }
+    }
 }
