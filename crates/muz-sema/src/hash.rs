@@ -1,12 +1,25 @@
-//! Span-stripped `SemanticHash` and stable structural `DefId` calculation.
+//! Span-stripped `SemanticHash`, layout fingerprints and stable structural `DefId`s.
 //!
-//! Byte spans are intentionally excluded from every hash computation so editing
-//! comments, blank lines, or indentation above a declaration never changes its
-//! `DefId` or `SemanticHash`.
+//! The semantic hash of a declaration is computed from its serialized syntax tree with
+//! every `ByteSpan` left out, so it covers every field of the tree, including fields
+//! added later, without a hand-written list. Editing comments, blank lines or indentation
+//! above a declaration never changes its `DefId` or `SemanticHash`.
+//!
+//! The same walk yields two more things the query database needs:
+//! - the identifiers the declaration reads (`ExprKind::Ident` roots), so a memoised result
+//!   is keyed only on the environment entries it can look up;
+//! - a layout fingerprint: the declaration's spans relative to its own start. Two copies
+//!   with equal semantic hash and equal layout differ only by where they start, so any
+//!   diagnostic span inside one maps exactly onto the other.
 
 use muz_syntax::*;
 use muz_types::{DefId, SemanticHash};
+use serde::Serialize;
+use serde::ser::{self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant};
+use serde::ser::{SerializeTuple, SerializeTupleStruct, SerializeTupleVariant};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hasher};
 
 struct SemanticHasher {
     h: Sha256,
@@ -25,20 +38,12 @@ impl SemanticHasher {
         self.h.update(s.as_bytes());
     }
 
-    fn u8(&mut self, v: u8) {
-        self.h.update([v]);
-    }
-
     fn u32(&mut self, v: u32) {
         self.h.update(v.to_le_bytes());
     }
 
     fn i64(&mut self, v: i64) {
         self.h.update(v.to_le_bytes());
-    }
-
-    fn f64(&mut self, v: f64) {
-        self.h.update(v.to_bits().to_le_bytes());
     }
 
     fn finish_u64(self) -> u64 {
@@ -131,9 +136,7 @@ pub fn item_identity(item: &Item) -> (&'static str, String) {
 
 /// Computes a strictly span-stripped `SemanticHash` for a single AST `Item`.
 pub fn hash_item(item: &Item) -> SemanticHash {
-    let mut h = SemanticHasher::new("item");
-    hash_item_into(item, &mut h);
-    SemanticHash(h.finish_u64())
+    semantic_hash_of("item", item)
 }
 
 /// Combines per-item `SemanticHash`es into a module-level `SemanticHash`.
@@ -146,776 +149,405 @@ pub fn combine_hashes(hashes: &[SemanticHash]) -> SemanticHash {
     SemanticHash(h.finish_u64())
 }
 
-fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
-    match item {
-        Item::Piece(d) => {
-            h.u8(1);
-            h.str(&d.name.name);
-        }
-        Item::Use(d) => {
-            h.u8(2);
-            h.str(&d.path);
-            if let Some(a) = &d.alias {
-                h.u8(1);
-                h.str(&a.name);
-            } else {
-                h.u8(0);
-            }
-        }
-        Item::Asset(d) => {
-            h.u8(3);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            h.str(&d.path);
-        }
-        Item::Let(d) => {
-            h.u8(4);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            hash_opt_type(&d.ty, h);
-            hash_expr(&d.value, h);
-        }
-        Item::Fn(d) => {
-            h.u8(5);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            hash_params(&d.params, h);
-            hash_opt_type(&d.return_ty, h);
-            h.u32(d.body.len() as u32);
-            for s in &d.body {
-                hash_stmt(s, h);
-            }
-            if let Some(t) = &d.tail {
-                h.u8(1);
-                hash_expr(t, h);
-            } else {
-                h.u8(0);
-            }
-        }
-        Item::Pickup(d) => {
-            h.u8(18);
-            hash_expr(&d.duration, h);
-        }
-        Item::Tail(d) => {
-            h.u8(20);
-            hash_expr(&d.duration, h);
-        }
-        Item::Meter(d) => {
-            h.u8(6);
-            h.u8(d.default.beats);
-            h.u8(d.default.unit);
-            h.u32(d.overrides.len() as u32);
-            for ov in &d.overrides {
-                hash_section_ref(&ov.section, h);
-                if let Some(b) = ov.at_bar {
-                    h.u8(1);
-                    h.u32(b);
-                } else {
-                    h.u8(0);
-                }
-                if let Some(e) = &ov.at_offset {
-                    h.u8(1);
-                    hash_expr(e, h);
-                } else {
-                    h.u8(0);
-                }
-                h.u8(ov.meter.beats);
-                h.u8(ov.meter.unit);
-            }
-        }
-        Item::Tempo(d) => {
-            h.u8(7);
-            hash_tempo_spec(&d.default, h);
-            h.u32(d.overrides.len() as u32);
-            for ov in &d.overrides {
-                hash_section_ref(&ov.section, h);
-                hash_tempo_spec(&ov.tempo, h);
-            }
-        }
-        Item::Key(d) => {
-            h.u8(8);
-            h.u8(d.root.semitone());
-            h.u8(d.mode as u8);
-            h.u32(d.overrides.len() as u32);
-            for ov in &d.overrides {
-                hash_section_ref(&ov.section, h);
-                h.u8(ov.root.semitone());
-                h.u8(ov.mode as u8);
-            }
-        }
-        Item::Form(d) => {
-            h.u8(9);
-            h.u32(d.entries.len() as u32);
-            for e in &d.entries {
-                h.str(&e.section.name);
-                h.u32(e.bars);
-            }
-        }
-        Item::Harmony(d) => {
-            h.u8(10);
-            hash_section_ref(&d.section, h);
-            hash_harmony_bars(&d.bars, d.repeat, h);
-        }
-        Item::Patch(d) => {
-            h.u8(11);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            hash_params(&d.params, h);
-            h.u8(d.kind as u8);
-            h.u32(d.stmts.len() as u32);
-            for s in &d.stmts {
-                hash_stmt(s, h);
-            }
-            if let Some(e) = &d.out_expr {
-                h.u8(1);
-                hash_expr(e, h);
-            } else {
-                h.u8(0);
-            }
-        }
-        Item::Part(d) => {
-            h.u8(12);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            if let Some(s) = &d.section {
-                h.u8(1);
-                hash_section_ref(s, h);
-            } else {
-                h.u8(0);
-            }
-            hash_part_kind(&d.kind, h);
-            hash_part_body(&d.body, h);
-            if let Some(pe) = &d.pattern_expr {
-                h.u8(1);
-                hash_expr(pe, h);
-            } else {
-                h.u8(0);
-            }
-        }
-        Item::Override(d) => {
-            h.u8(13);
-            hash_section_ref(&d.section, h);
-            h.str(&d.part.name);
-            if let Some(b) = &d.bars {
-                h.u8(1);
-                h.u32(b.start_bar);
-                h.u32(b.end_bar);
-            } else {
-                h.u8(0);
-            }
-            hash_part_body(&d.body, h);
-        }
-        Item::Track(d) => {
-            h.u8(14);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            if let Some(p) = &d.part {
-                h.u8(1);
-                h.str(&p.name);
-            } else {
-                h.u8(0);
-            }
-            hash_expr(&d.device, h);
-            h.u32(d.inserts.len() as u32);
-            for ins in &d.inserts {
-                hash_expr(ins, h);
-            }
-            h.str(&d.output_bus.name);
-            if let Some(g) = &d.gain_db {
-                h.u8(1);
-                hash_expr(g, h);
-            } else {
-                h.u8(0);
-            }
-            if let Some(p) = &d.pan {
-                h.u8(1);
-                hash_expr(p, h);
-            } else {
-                h.u8(0);
-            }
-            if let Some(s) = &d.sends {
-                h.u8(1);
-                hash_expr(s, h);
-            } else {
-                h.u8(0);
-            }
-        }
-        Item::Bus(d) => {
-            h.u8(15);
-            h.u8(d.is_pub as u8);
-            h.str(&d.name.name);
-            h.u32(d.inserts.len() as u32);
-            for ins in &d.inserts {
-                hash_expr(ins, h);
-            }
-            if let Some(ob) = &d.output_bus {
-                h.u8(1);
-                h.str(&ob.name);
-            } else {
-                h.u8(0);
-            }
-            if let Some(g) = &d.gain_db {
-                h.u8(1);
-                hash_expr(g, h);
-            } else {
-                h.u8(0);
-            }
-            if let Some(p) = &d.pan {
-                h.u8(1);
-                hash_expr(p, h);
-            } else {
-                h.u8(0);
-            }
-            if let Some(s) = &d.sends {
-                h.u8(1);
-                hash_expr(s, h);
-            } else {
-                h.u8(0);
-            }
-        }
-        Item::Automate(d) => {
-            h.u8(16);
-            h.u32(d.target_path.len() as u32);
-            for p in &d.target_path {
-                h.str(&p.name);
-            }
-            if let Some(sec) = &d.section {
-                h.u8(1);
-                hash_section_ref(sec, h);
-            } else {
-                h.u8(0);
-            }
-            if let Some(b) = &d.bars {
-                h.u8(1);
-                h.u32(b.start_bar);
-                h.u32(b.end_bar);
-            } else {
-                h.u8(0);
-            }
-            match &d.body {
-                AutomateBody::Ramp { from, to, shape } => {
-                    h.u8(1);
-                    hash_expr(from, h);
-                    hash_expr(to, h);
-                    h.u8(*shape as u8);
-                }
-                AutomateBody::Curve(c) => {
-                    h.u8(2);
-                    hash_expr(c, h);
-                }
-            }
-        }
-        Item::Mute(d) => {
-            h.u8(18);
-            h.u32(d.targets.len() as u32);
-            for path in &d.targets {
-                h.u32(path.len() as u32);
-                for seg in path {
-                    h.str(&seg.name);
-                }
-            }
-            hash_expr(&d.window, h);
-        }
-        Item::Check(d) => {
-            h.u8(17);
-            match &d.kind {
-                CheckKind::Rules { target, rules } => {
-                    h.u8(1);
-                    h.str(&target.name);
-                    h.u32(rules.len() as u32);
-                    for r in rules {
-                        h.str(&r.name.name);
-                        h.u32(r.args.len() as u32);
-                        for a in &r.args {
-                            if let Some(n) = &a.name {
-                                h.u8(1);
-                                h.str(&n.name);
-                            } else {
-                                h.u8(0);
-                            }
-                            hash_expr(&a.value, h);
-                        }
-                    }
-                }
-                CheckKind::Assert { expr, message } => {
-                    h.u8(2);
-                    hash_expr(expr, h);
-                    if let Some(m) = message {
-                        h.u8(1);
-                        h.str(m);
-                    } else {
-                        h.u8(0);
-                    }
-                }
-            }
-        }
-    }
+/// What one walk over a declaration yields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprint {
+    /// Span-free hash of every field.
+    pub semantic_hash: SemanticHash,
+    /// Every name read through `ExprKind::Ident`, the roots of dotted paths included.
+    /// A superset of what evaluation can look up by name: parameters and locals that
+    /// shadow a global are listed too.
+    pub reads: BTreeSet<String>,
+    /// Hash of every span relative to the anchor passed in (normally the declaration's
+    /// own start).
+    pub layout: u64,
 }
 
-fn hash_opt_type(ty: &Option<TypeRef>, h: &mut SemanticHasher) {
-    if let Some(t) = ty {
-        h.u8(1);
-        h.str(&t.name);
-    } else {
-        h.u8(0);
-    }
+/// Fingerprints a top-level item, its spans taken relative to its own start.
+pub fn item_fingerprint(item: &Item) -> Fingerprint {
+    fingerprint_of("item", item, item.span().start)
 }
 
-fn hash_params(params: &[ParamDecl], h: &mut SemanticHasher) {
-    h.u32(params.len() as u32);
-    for p in params {
-        h.str(&p.name.name);
-        hash_opt_type(&p.ty, h);
-        if let Some(def) = &p.default {
-            h.u8(1);
-            hash_expr(def, h);
+/// Span-free semantic hash of any syntax value (or any serializable value).
+pub fn semantic_hash_of<T: Serialize + ?Sized>(tag: &str, value: &T) -> SemanticHash {
+    let mut w = Walker::new(tag, 0, false);
+    // The walker has no failure path of its own.
+    value
+        .serialize(&mut w)
+        .expect("semantic hashing cannot fail");
+    w.finish().semantic_hash
+}
+
+/// Semantic hash, identifiers read and layout fingerprint (spans relative to `anchor`).
+pub fn fingerprint_of<T: Serialize + ?Sized>(tag: &str, value: &T, anchor: u32) -> Fingerprint {
+    let mut w = Walker::new(tag, anchor, true);
+    value
+        .serialize(&mut w)
+        .expect("semantic hashing cannot fail");
+    w.finish()
+}
+
+/// A `serde::Serializer` that hashes instead of encoding.
+///
+/// Every value is framed by a type tag and every compound by an end marker, so distinct
+/// trees cannot produce one byte stream. Values inside a `ByteSpan` struct go to the
+/// layout hasher instead of the semantic one.
+struct Walker {
+    sem: Sha256,
+    layout: DefaultHasher,
+    anchor: i64,
+    collect: bool,
+    reads: BTreeSet<String>,
+    /// Inside a `ByteSpan`.
+    in_span: bool,
+    /// The next string is the payload of `ExprKind::Ident`.
+    ident_next: bool,
+}
+
+const END: u8 = 0xFE;
+
+impl Walker {
+    fn new(tag: &str, anchor: u32, collect: bool) -> Self {
+        let mut sem = Sha256::new();
+        sem.update(tag.as_bytes());
+        sem.update([0]);
+        Self {
+            sem,
+            layout: DefaultHasher::new(),
+            anchor: i64::from(anchor),
+            collect,
+            reads: BTreeSet::new(),
+            in_span: false,
+            ident_next: false,
+        }
+    }
+
+    fn finish(self) -> Fingerprint {
+        let digest = self.sem.finalize();
+        Fingerprint {
+            semantic_hash: SemanticHash(u64::from_le_bytes(digest[..8].try_into().unwrap())),
+            reads: self.reads,
+            layout: self.layout.finish(),
+        }
+    }
+
+    fn tag(&mut self, t: u8) {
+        self.sem.update([t]);
+    }
+
+    fn name(&mut self, s: &str) {
+        self.sem.update((s.len() as u32).to_le_bytes());
+        self.sem.update(s.as_bytes());
+    }
+
+    fn int(&mut self, t: u8, v: i128) {
+        if self.in_span {
+            // Span offsets: only their position relative to the anchor matters.
+            self.layout.write_i128(v - i128::from(self.anchor));
         } else {
-            h.u8(0);
+            self.tag(t);
+            self.sem.update(v.to_le_bytes());
         }
     }
 }
 
-fn hash_section_ref(s: &SectionRef, h: &mut SemanticHasher) {
-    h.str(&s.name);
-    if let Some(k) = s.occurrence {
-        h.u8(1);
-        h.u32(k);
-    } else {
-        h.u8(0);
+#[derive(Debug)]
+struct HashError(String);
+
+impl std::fmt::Display for HashError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
-fn hash_tempo_spec(t: &TempoSpec, h: &mut SemanticHasher) {
-    match t {
-        TempoSpec::Constant(bpm) => {
-            h.u8(1);
-            h.f64(*bpm);
-        }
-        TempoSpec::Ramp { start_bpm, end_bpm } => {
-            h.u8(2);
-            h.f64(*start_bpm);
-            h.f64(*end_bpm);
-        }
-        TempoSpec::Curve(e) => {
-            h.u8(3);
-            hash_expr(e, h);
-        }
+impl std::error::Error for HashError {}
+
+impl ser::Error for HashError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
     }
 }
 
-fn hash_harmony_bars(bars: &[HarmonyBar], repeat: u32, h: &mut SemanticHasher) {
-    h.u32(repeat);
-    h.u32(bars.len() as u32);
-    for b in bars {
-        h.u32(b.atoms.len() as u32);
-        for a in &b.atoms {
-            match a {
-                HarmonyAtom::Chord(spec, _) => {
-                    h.u8(1);
-                    h.str(&spec.symbol);
-                    h.u8(spec.root.semitone());
-                    h.u8(spec.bass.semitone());
-                    h.u32(spec.intervals_semitones.len() as u32);
-                    for &iv in &spec.intervals_semitones {
-                        h.u8(iv);
-                    }
-                }
-                HarmonyAtom::Interpolation(e) => {
-                    h.u8(2);
-                    hash_expr(e, h);
-                }
-                HarmonyAtom::RepeatPrev(_) => h.u8(3),
-                HarmonyAtom::NoChord(_) => h.u8(4),
-            }
+type R = Result<(), HashError>;
+
+impl ser::Serializer for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, v: bool) -> R {
+        self.int(1, i128::from(v));
+        Ok(())
+    }
+    fn serialize_i8(self, v: i8) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_i16(self, v: i16) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_i32(self, v: i32) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_i64(self, v: i64) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_i128(self, v: i128) -> R {
+        self.int(2, v);
+        Ok(())
+    }
+    fn serialize_u8(self, v: u8) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_u16(self, v: u16) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_u32(self, v: u32) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_u64(self, v: u64) -> R {
+        self.int(2, i128::from(v));
+        Ok(())
+    }
+    fn serialize_u128(self, v: u128) -> R {
+        self.tag(3);
+        self.sem.update(v.to_le_bytes());
+        Ok(())
+    }
+    fn serialize_f32(self, v: f32) -> R {
+        self.tag(4);
+        self.sem.update(v.to_bits().to_le_bytes());
+        Ok(())
+    }
+    fn serialize_f64(self, v: f64) -> R {
+        self.tag(5);
+        self.sem.update(v.to_bits().to_le_bytes());
+        Ok(())
+    }
+    fn serialize_char(self, v: char) -> R {
+        self.tag(6);
+        self.sem.update(u32::from(v).to_le_bytes());
+        Ok(())
+    }
+    fn serialize_str(self, v: &str) -> R {
+        if std::mem::take(&mut self.ident_next) && self.collect {
+            self.reads.insert(v.to_owned());
         }
+        self.tag(7);
+        self.name(v);
+        Ok(())
+    }
+    fn serialize_bytes(self, v: &[u8]) -> R {
+        self.tag(8);
+        self.sem.update((v.len() as u64).to_le_bytes());
+        self.sem.update(v);
+        Ok(())
+    }
+    fn serialize_none(self) -> R {
+        self.tag(9);
+        Ok(())
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> R {
+        self.tag(10);
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> R {
+        self.tag(11);
+        Ok(())
+    }
+    fn serialize_unit_struct(self, name: &'static str) -> R {
+        self.tag(12);
+        self.name(name);
+        Ok(())
+    }
+    fn serialize_unit_variant(self, name: &'static str, index: u32, _variant: &'static str) -> R {
+        self.tag(13);
+        self.name(name);
+        self.sem.update(index.to_le_bytes());
+        Ok(())
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, name: &'static str, value: &T) -> R {
+        self.tag(14);
+        self.name(name);
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> R {
+        self.tag(15);
+        self.name(name);
+        self.sem.update(index.to_le_bytes());
+        self.ident_next = name == "ExprKind" && variant == "Ident";
+        let r = value.serialize(&mut *self);
+        self.ident_next = false;
+        r
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self, HashError> {
+        self.tag(16);
+        Ok(self)
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self, HashError> {
+        self.tag(17);
+        Ok(self)
+    }
+    fn serialize_tuple_struct(self, name: &'static str, _len: usize) -> Result<Self, HashError> {
+        self.tag(18);
+        self.name(name);
+        Ok(self)
+    }
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, HashError> {
+        self.tag(19);
+        self.name(name);
+        self.sem.update(index.to_le_bytes());
+        Ok(self)
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self, HashError> {
+        self.tag(20);
+        Ok(self)
+    }
+    fn serialize_struct(self, name: &'static str, _len: usize) -> Result<Self, HashError> {
+        if name == "ByteSpan" {
+            self.in_span = true;
+        } else {
+            self.tag(21);
+            self.name(name);
+        }
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, HashError> {
+        self.tag(22);
+        self.name(name);
+        self.sem.update(index.to_le_bytes());
+        Ok(self)
     }
 }
 
-fn hash_part_kind(k: &PartKind, h: &mut SemanticHasher) {
-    match k {
-        PartKind::Poly => h.u8(1),
-        PartKind::Mono => h.u8(2),
-        PartKind::MonoLegato => h.u8(3),
-        PartKind::PolyLegato => h.u8(4),
-        PartKind::Drums => h.u8(5),
-        PartKind::Vocal { voice, mode } => {
-            h.u8(6);
-            h.str(voice);
-            h.u8(*mode as u8);
-        }
+impl SerializeSeq for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> R {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> R {
+        self.tag(END);
+        Ok(())
     }
 }
 
-fn hash_part_body(body: &PartBody, h: &mut SemanticHasher) {
-    if let Some(m) = body.local_meter {
-        h.u8(1);
-        h.u8(m.beats);
-        h.u8(m.unit);
-    } else {
-        h.u8(0);
+impl SerializeTuple for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> R {
+        value.serialize(&mut **self)
     }
-    if let Some((bars, rep)) = &body.local_harmony {
-        h.u8(1);
-        hash_harmony_bars(bars, *rep, h);
-    } else {
-        h.u8(0);
-    }
-    if let Some(sc) = &body.score {
-        h.u8(1);
-        h.u32(sc.segments.len() as u32);
-        for seg in &sc.segments {
-            h.u32(seg.repeat);
-            h.u32(seg.bars.len() as u32);
-            for bar in &seg.bars {
-                h.u32(bar.items.len() as u32);
-                for it in &bar.items {
-                    hash_score_item(it, h);
-                }
-            }
-        }
-    } else {
-        h.u8(0);
-    }
-    if let Some(dr) = &body.drums {
-        h.u8(1);
-        h.u32(dr.groups.len() as u32);
-        for g in &dr.groups {
-            h.u32(g.repeat);
-            h.u32(g.lanes.len() as u32);
-            for lane in &g.lanes {
-                h.str(&lane.name.name);
-                h.u32(lane.steps.len() as u32);
-                for (st, _) in &lane.steps {
-                    h.u8(*st as u8);
-                }
-            }
-        }
-    } else {
-        h.u8(0);
-    }
-    if let Some((lyr, _)) = &body.lyrics {
-        h.u8(1);
-        h.str(lyr);
-    } else if let Some(expr) = &body.lyrics_expr {
-        h.u8(2);
-        hash_expr(expr, h);
-    } else {
-        h.u8(0);
-    }
-    h.u32(body.modifiers.len() as u32);
-    for m in &body.modifiers {
-        hash_expr(m, h);
+    fn end(self) -> R {
+        self.tag(END);
+        Ok(())
     }
 }
 
-fn hash_score_item(it: &ScoreItem, h: &mut SemanticHasher) {
-    match it {
-        ScoreItem::Note {
-            pitch,
-            duration,
-            annotations,
-            slur_start,
-            slur_end,
-            ..
-        } => {
-            h.u8(1);
-            hash_gliding_pitch(pitch, h);
-            hash_opt_dur(duration, h);
-            hash_annotations(annotations, h);
-            h.u8(*slur_start as u8);
-            h.u8(*slur_end as u8);
-        }
-        ScoreItem::Chord {
-            pitches,
-            duration,
-            annotations,
-            slur_start,
-            slur_end,
-            ..
-        } => {
-            h.u8(2);
-            h.u32(pitches.len() as u32);
-            for p in pitches {
-                hash_gliding_pitch(p, h);
-            }
-            hash_opt_dur(duration, h);
-            hash_annotations(annotations, h);
-            h.u8(*slur_start as u8);
-            h.u8(*slur_end as u8);
-        }
-        ScoreItem::Rest { duration, .. } => {
-            h.u8(3);
-            hash_opt_dur(duration, h);
-        }
-        ScoreItem::Interpolation { expr, .. } => {
-            h.u8(4);
-            hash_expr(expr, h);
-        }
+impl SerializeTupleStruct for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> R {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> R {
+        self.tag(END);
+        Ok(())
     }
 }
 
-fn hash_gliding_pitch(gp: &GlidingPitch, h: &mut SemanticHasher) {
-    hash_pitch_atom(&gp.from, h);
-    if let Some(to) = &gp.to {
-        h.u8(1);
-        hash_pitch_atom(to, h);
-    } else {
-        h.u8(0);
+impl SerializeTupleVariant for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> R {
+        value.serialize(&mut **self)
     }
-    h.u8(gp.tie_next as u8);
-}
-
-fn hash_pitch_atom(p: &PitchAtom, h: &mut SemanticHasher) {
-    match p {
-        PitchAtom::Scientific { midi, .. } => {
-            h.u8(1);
-            h.f64(*midi);
-        }
-        PitchAtom::ChordDegree {
-            degree,
-            accidental,
-            octave,
-            ..
-        } => {
-            h.u8(2);
-            h.u8(*degree as u8);
-            h.u8(*accidental as u8);
-            h.u8(*octave as u8);
-        }
-        PitchAtom::Mute(_) => h.u8(3),
+    fn end(self) -> R {
+        self.tag(END);
+        Ok(())
     }
 }
 
-fn hash_opt_dur(d: &Option<DurationSpec>, h: &mut SemanticHasher) {
-    if let Some(dur) = d {
-        h.u8(1);
-        h.i64(dur.beats_numer);
-        h.i64(dur.beats_denom);
-    } else {
-        h.u8(0);
+impl SerializeMap for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> R {
+        key.serialize(&mut **self)
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> R {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> R {
+        self.tag(END);
+        Ok(())
     }
 }
 
-fn hash_annotations(anns: &[NoteAnnotation], h: &mut SemanticHasher) {
-    h.u32(anns.len() as u32);
-    for a in anns {
-        match a {
-            NoteAnnotation::Dynamic { name, velocity, .. } => {
-                h.u8(1);
-                h.str(name);
-                h.f64(*velocity as f64);
-            }
-            NoteAnnotation::Velocity { expr, .. } => {
-                h.u8(2);
-                hash_expr(expr, h);
-            }
-            NoteAnnotation::Glide { expr, .. } => {
-                h.u8(3);
-                hash_expr(expr, h);
-            }
-            NoteAnnotation::Articulation { name, args, .. } => {
-                h.u8(4);
-                h.str(name);
-                h.u32(args.len() as u32);
-                for arg in args {
-                    if let Some(n) = &arg.name {
-                        h.u8(1);
-                        h.str(&n.name);
-                    } else {
-                        h.u8(0);
-                    }
-                    hash_expr(&arg.value, h);
-                }
-            }
+impl SerializeStruct for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> R {
+        if !self.in_span {
+            self.name(key);
         }
+        value.serialize(&mut **self)
+    }
+    fn skip_field(&mut self, key: &'static str) -> R {
+        if !self.in_span {
+            self.tag(23);
+            self.name(key);
+        }
+        Ok(())
+    }
+    fn end(self) -> R {
+        if self.in_span {
+            self.in_span = false;
+        } else {
+            self.tag(END);
+        }
+        Ok(())
     }
 }
 
-fn hash_stmt(s: &Stmt, h: &mut SemanticHasher) {
-    match s {
-        Stmt::Let(ld) => {
-            h.u8(1);
-            h.str(&ld.name.name);
-            hash_opt_type(&ld.ty, h);
-            hash_expr(&ld.value, h);
-        }
-        Stmt::Node(ns) => {
-            h.u8(2);
-            h.str(&ns.name.name);
-            hash_expr(&ns.value, h);
-        }
-        Stmt::Out(e, _) => {
-            h.u8(3);
-            hash_expr(e, h);
-        }
-        Stmt::Expr(e) => {
-            h.u8(4);
-            hash_expr(e, h);
-        }
-        Stmt::Return(e, _) => {
-            h.u8(5);
-            if let Some(inner) = e {
-                h.u8(1);
-                hash_expr(inner, h);
-            } else {
-                h.u8(0);
-            }
-        }
+impl SerializeStructVariant for &mut Walker {
+    type Ok = ();
+    type Error = HashError;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> R {
+        self.name(key);
+        value.serialize(&mut **self)
     }
-}
-
-fn hash_expr(e: &Expr, h: &mut SemanticHasher) {
-    match &e.kind {
-        ExprKind::Number { value, unit, .. } => {
-            h.u8(1);
-            h.f64(*value);
-            h.u8(*unit as u8);
-        }
-        ExprKind::Bool(b) => {
-            h.u8(2);
-            h.u8(*b as u8);
-        }
-        ExprKind::StringLit(s) => {
-            h.u8(3);
-            h.str(s);
-        }
-        ExprKind::PitchLit { midi, .. } => {
-            h.u8(4);
-            h.f64(*midi);
-        }
-        ExprKind::Ident(id) => {
-            h.u8(5);
-            h.str(id);
-        }
-        ExprKind::Field { base, field } => {
-            h.u8(6);
-            hash_expr(base, h);
-            h.str(&field.name);
-        }
-        ExprKind::Index { base, index } => {
-            h.u8(14);
-            hash_expr(base, h);
-            hash_expr(index, h);
-        }
-        ExprKind::Spread(inner) => {
-            h.u8(15);
-            hash_expr(inner, h);
-        }
-        ExprKind::Record(entries) => {
-            h.u8(16);
-            h.u32(entries.len() as u32);
-            for e in entries {
-                match e {
-                    RecordEntry::Field { key, value, .. } => {
-                        h.u8(1);
-                        h.str(key);
-                        hash_expr(value, h);
-                    }
-                    RecordEntry::Spread { expr, .. } => {
-                        h.u8(2);
-                        hash_expr(expr, h);
-                    }
-                }
-            }
-        }
-        ExprKind::Lambda { params, body } => {
-            h.u8(17);
-            hash_params(params, h);
-            hash_expr(body, h);
-        }
-        ExprKind::Score(sc) => {
-            h.u8(18);
-            h.u32(sc.segments.len() as u32);
-            for seg in &sc.segments {
-                h.u32(seg.repeat);
-                h.u32(seg.bars.len() as u32);
-                for bar in &seg.bars {
-                    h.u32(bar.items.len() as u32);
-                    for it in &bar.items {
-                        hash_score_item(it, h);
-                    }
-                }
-            }
-        }
-        ExprKind::Drums(dr) => {
-            h.u8(19);
-            h.u32(dr.groups.len() as u32);
-            for g in &dr.groups {
-                h.u32(g.repeat);
-                h.u32(g.lanes.len() as u32);
-                for lane in &g.lanes {
-                    h.str(&lane.name.name);
-                    h.u32(lane.steps.len() as u32);
-                    for (st, _) in &lane.steps {
-                        h.u8(*st as u8);
-                    }
-                }
-            }
-        }
-        ExprKind::Unary { op, expr } => {
-            h.u8(7);
-            h.u8(*op as u8);
-            hash_expr(expr, h);
-        }
-        ExprKind::Binary { op, lhs, rhs } => {
-            h.u8(8);
-            h.u8(*op as u8);
-            hash_expr(lhs, h);
-            hash_expr(rhs, h);
-        }
-        ExprKind::Call { callee, args } => {
-            h.u8(9);
-            hash_expr(callee, h);
-            h.u32(args.len() as u32);
-            for a in args {
-                if let Some(n) = &a.name {
-                    h.u8(1);
-                    h.str(&n.name);
-                } else {
-                    h.u8(0);
-                }
-                hash_expr(&a.value, h);
-            }
-        }
-        ExprKind::List(items) => {
-            h.u8(10);
-            h.u32(items.len() as u32);
-            for it in items {
-                hash_expr(it, h);
-            }
-        }
-        ExprKind::PrefixCmp { op, rhs } => {
-            h.u8(11);
-            h.u8(*op as u8);
-            hash_expr(rhs, h);
-        }
-        ExprKind::Block { stmts, tail } => {
-            h.u8(12);
-            h.u32(stmts.len() as u32);
-            for s in stmts {
-                hash_stmt(s, h);
-            }
-            if let Some(t) = tail {
-                h.u8(1);
-                hash_expr(t, h);
-            } else {
-                h.u8(0);
-            }
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            h.u8(13);
-            hash_expr(cond, h);
-            hash_expr(then_branch, h);
-            if let Some(eb) = else_branch {
-                h.u8(1);
-                hash_expr(eb, h);
-            } else {
-                h.u8(0);
-            }
-        }
+    fn end(self) -> R {
+        self.tag(END);
+        Ok(())
     }
 }

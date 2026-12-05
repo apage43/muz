@@ -6,13 +6,16 @@ pub mod patch;
 pub mod query;
 pub mod types;
 
-pub use hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
+pub use hash::{
+    Fingerprint, combine_hashes, fingerprint_of, hash_item, item_fingerprint, item_identity,
+    module_def_id, semantic_hash_of, structural_def_id,
+};
 pub use patch::{
     ArgDim, CompiledPatch, PatchError, PatchErrorKind, PatchExternData, PatchInstance,
     PatchInstanceValue, automated_compile_time_param_error, compile_patch, compile_patch_instance,
     compile_patch_with_extern, expr_dotted_name,
 };
-pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb};
+pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb, QueryLog, RecomputedDecl};
 pub use types::{
     DimType, EffectSet, builtin_device_specs, check_add_sub, check_div, check_mul,
     normalize_unit_value, resolve_builtin_type_id,
