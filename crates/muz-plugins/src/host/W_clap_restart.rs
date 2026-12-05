@@ -186,7 +186,6 @@ fn track(id: &str, instrument: NodeId, inserts: Vec<NodeId>) -> TrackBinding {
         output_bus: "master".into(),
         send_gain_db: 0.0,
         pan: 0.0,
-        mute: false,
         solo: false,
         extra_sends: vec![],
     }

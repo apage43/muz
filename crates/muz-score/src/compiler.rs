@@ -4672,7 +4672,6 @@ fn build_session_topology(
                     output_bus: tr.output_bus.name.clone(),
                     send_gain_db: pad.gain_db,
                     pan: pad.pan,
-                    mute: false,
                     solo: false,
                     extra_sends: pad.sends,
                 });
@@ -4820,7 +4819,6 @@ fn build_session_topology(
             output_bus: tr.output_bus.name.clone(),
             send_gain_db,
             pan,
-            mute: false,
             solo: false,
             extra_sends,
         });

@@ -2346,11 +2346,8 @@ mod W_render_verify_cli_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use muz_render::apply_extra_sends_and_bus_pan;
     use muz_score::{PartScore, PitchSpec, ToneAtom};
-    use muz_types::{
-        AudioEdge, BusBinding, DefId, DeviceExtraSpec, DeviceSpec, GateDecl, ScoreTick, SendRoute,
-    };
+    use muz_types::{DefId, DeviceExtraSpec, DeviceSpec, GateDecl, ScoreTick};
 
     #[test]
     fn native_device_catalogs_match() {
@@ -2734,7 +2731,7 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
     }
 
     #[test]
-    fn cli_vocal_synth_streams_through_inserts_and_handles_extra_sends_and_bus_pan() {
+    fn cli_vocal_synth_streams_through_inserts_sends_and_bus_pan() {
         {
             let dir = tempfile::tempdir().unwrap();
             let vocal_file = dir.path().join("vocal_demo.mz");
@@ -2782,63 +2779,18 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
                 "expected audible synthesized vocal output via VocalPlaybackKernel, got peak={peak}"
             );
 
-            // Verify extra_sends routing & BusBinding::pan hard-left panning
-            let ws = compile_or_report(&vocal_file).unwrap();
-            let mut topo = ensure_renderable_topology(&ws);
-            let aux_id = NodeId(900);
-            let master_id = topo
-                .buses
-                .iter()
-                .find(|b| b.bus_id == "master")
-                .unwrap()
-                .node_id;
-            let bus_spec = builtin_device_specs()
-                .into_iter()
-                .find(|s| s.type_id == "bus.stereo")
-                .unwrap();
-            topo.devices.push(DeviceInstanceSpec {
-                node_id: aux_id,
-                path: "aux_bus".to_owned(),
-                spec: bus_spec,
-                param_values: vec![(ParamIdx(0), 0.0)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            topo.buses.push(BusBinding {
-                bus_id: "aux_bus".to_owned(),
-                node_id: aux_id,
-                insert_nodes: Vec::new(),
-                output_bus: Some("master".to_owned()),
-                gain_db: 0.0,
-                pan: -1.0,
-            });
-            // Route only via extra_sends -> aux_bus (hard left) -> master
-            topo.edges
-                .retain(|e| !(e.to == master_id && !e.is_sidechain));
-            topo.edges.push(AudioEdge {
-                from: aux_id,
-                to: master_id,
-                gain_db: 0.0,
-                is_sidechain: false,
-            });
-            topo.tracks[0].extra_sends.push(SendRoute {
-                bus_id: "aux_bus".to_owned(),
-                gain_db: 0.0,
-                pre_fader: true,
-            });
-
-            apply_extra_sends_and_bus_pan(&mut topo);
-            let edge_count_after_first = topo.edges.len();
-            apply_extra_sends_and_bus_pan(&mut topo);
-            assert_eq!(
-                topo.edges.len(),
-                edge_count_after_first,
-                "extra_sends edge must not be duplicated"
+            // A pre-fader send into a hard-left bus, written in the piece: the
+            // compiled topology carries the send and the bus pan.
+            let routed_file = dir.path().join("vocal_routed.mz");
+            let routed = std::fs::read_to_string(&vocal_file).unwrap().replace(
+                "track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB\n",
+                "track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -120dB, \
+                 sends = { aux_bus: { gain_db: 0dB, pre_fader: true } }\n\
+                 bus aux_bus = [fx.gain()] -> master @ 0dB, pan = -1.0\n",
             );
-
+            std::fs::write(&routed_file, routed).unwrap();
+            let ws = compile_or_report(&routed_file).unwrap();
+            let topo = ensure_renderable_topology(&ws);
             let options = PrepareOptions {
                 vocals: VocalPolicy {
                     fresh: false,
@@ -2853,11 +2805,11 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             let r_peak = r.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
             assert!(
                 l_peak > 0.005,
-                "expected audible left channel via extra_sends + hard-left aux_bus, got {l_peak}"
+                "expected audible left channel via the send into the hard-left aux_bus, got {l_peak}"
             );
             assert!(
                 r_peak < 1e-5,
-                "expected silent right channel for BusBinding::pan = -1.0, got {r_peak}"
+                "expected silent right channel for the bus pan -1.0, got {r_peak}"
             );
         }
     }

@@ -110,7 +110,6 @@ fn track(id: &str, part: Option<&str>, node: Option<u32>) -> TrackBinding {
         output_bus: "master".into(),
         send_gain_db: 0.0,
         pan: 0.0,
-        mute: false,
         solo: false,
         extra_sends: Vec::new(),
     }

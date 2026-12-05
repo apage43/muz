@@ -285,7 +285,7 @@ pub fn synthesize_vocal_part(
 }
 
 impl PreparedRender {
-    /// Performs every unmuted part of `topology` (a topology from
+    /// Performs every part of `topology` (a topology from
     /// [`crate::ensure_renderable_topology`], possibly adjusted by the
     /// caller), builds every kernel and compiles the graph.
     pub fn prepare(
@@ -302,7 +302,7 @@ impl PreparedRender {
         }
 
         let mut performed: BTreeMap<NodeId, PerformedPart> = BTreeMap::new();
-        for tr in topology.tracks.iter().filter(|tr| !tr.mute) {
+        for tr in &topology.tracks {
             if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
                 && let Some(part) = ws.parts.get(part_id)
             {

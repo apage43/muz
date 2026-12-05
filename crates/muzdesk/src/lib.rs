@@ -833,7 +833,6 @@ part lead_part in chorus : Poly {
 
         state.toggle_mute(1);
         assert!(state.strips[1].mute);
-        assert!(state.topology.tracks[1].mute);
     }
 
     #[test]

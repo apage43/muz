@@ -3,15 +3,15 @@
 use crate::RenderError;
 use muz_score::CompiledWorkspace;
 use muz_types::{
-    AudioEdge, BusBinding, DeviceInstanceSpec, FormSpine, NodeId, ParamIdx, SessionTopology,
-    TrackBinding, VoiceMode, builtin_device_spec,
+    AudioEdge, BusBinding, DeviceInstanceSpec, FormSpine, NodeId, SessionTopology, TrackBinding,
+    VoiceMode, builtin_device_spec,
 };
-use std::collections::BTreeMap;
 
 /// The compiled topology made renderable. A piece that declares parts but no
 /// tracks plays every part on `synth.studio` into the master bus (the render
 /// reports this as [`crate::RenderWarning::AutoInstrumented`]); part names
-/// never choose an instrument. Track sends and bus pans are applied.
+/// never choose an instrument. Track sends and bus pans are already in the
+/// compiled topology (send devices and the bus fader's pan).
 pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
     let mut topo = ws.topology.clone();
     if topo.tracks.is_empty() && !ws.parts.is_empty() {
@@ -84,72 +84,12 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 output_bus: "master".to_owned(),
                 send_gain_db: -3.0,
                 pan: 0.0,
-                mute: false,
                 solo: false,
                 extra_sends: Vec::new(),
             });
         }
     }
-    apply_extra_sends_and_bus_pan(&mut topo);
     topo
-}
-
-/// Routes each `TrackBinding::extra_sends` entry not yet present as an edge,
-/// and writes each bus's pan onto its output fader. Idempotent.
-pub fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
-    let bus_nodes: BTreeMap<String, NodeId> = topo
-        .buses
-        .iter()
-        .map(|b| (b.bus_id.clone(), b.node_id))
-        .collect();
-    for tr in &topo.tracks {
-        let Some(from_node) = tr.insert_nodes.last().copied().or(tr.instrument_node) else {
-            continue;
-        };
-        for send in &tr.extra_sends {
-            let Some(&target_bus_node) = bus_nodes.get(&send.bus_id) else {
-                continue;
-            };
-            let send_dev_path = format!("{}.send.{}", tr.track_id, send.bus_id);
-            let already_present = topo
-                .edges
-                .iter()
-                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node)
-                || topo.devices.iter().any(|d| d.path == send_dev_path);
-            if !already_present {
-                let effective_gain_db = if send.pre_fader {
-                    send.gain_db
-                } else {
-                    send.gain_db + tr.send_gain_db
-                };
-                topo.edges.push(AudioEdge {
-                    from: from_node,
-                    to: target_bus_node,
-                    gain_db: effective_gain_db,
-                    is_sidechain: false,
-                });
-            }
-        }
-    }
-    for bus in &topo.buses {
-        let pan_node = bus_output_node(bus);
-        if bus.pan.is_finite()
-            && bus.pan.abs() > 1e-6
-            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == pan_node)
-            && dev.spec.type_id == "bus.stereo"
-        {
-            let clamped = bus.pan.clamp(-1.0, 1.0);
-            if let Some((_, val)) = dev
-                .param_values
-                .iter_mut()
-                .find(|(idx, _)| *idx == ParamIdx(1))
-            {
-                *val = clamped;
-            } else {
-                dev.param_values.push((ParamIdx(1), clamped));
-            }
-        }
-    }
 }
 
 /// The node whose output is the bus's output: its last insert, or the bus

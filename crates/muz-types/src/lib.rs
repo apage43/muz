@@ -1757,7 +1757,6 @@ mod schema {
         pub output_bus: String,
         pub send_gain_db: f32,
         pub pan: f32,
-        pub mute: bool,
         pub solo: bool,
         #[serde(default)]
         pub extra_sends: Vec<SendRoute>,

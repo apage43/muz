@@ -2888,7 +2888,7 @@ mod tests {
     use super::*;
     use muz_kernels::builtin_device_specs;
     use muz_plugins::{VocalAudioBuffer, VocalPlaybackKernel};
-    use muz_types::{AudioEdge, BusBinding, DeviceExtraSpec, SendRoute, VoiceMode};
+    use muz_types::{AudioEdge, BusBinding, DeviceExtraSpec, VoiceMode};
 
     #[test]
     fn desk_engine_wires_vocal_playback_external_plugin_fallback_and_bus_pan() {
@@ -2933,7 +2933,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             "a missing external plugin must fail the bounce"
         );
 
-        // Add hard-right aux bus routed via extra_sends
+        // Add a hard-right aux bus that the track feeds directly
         let aux_id = NodeId(901);
         let master_id = ws
             .topology
@@ -2950,7 +2950,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             node_id: aux_id,
             path: "aux_r".to_owned(),
             spec: bus_spec,
-            param_values: vec![(ParamIdx(0), 0.0)],
+            param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 1.0)],
             voice_mode: VoiceMode::Poly,
             patch: None,
             asset_path: None,
@@ -2974,10 +2974,18 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             gain_db: 0.0,
             is_sidechain: false,
         });
-        ws.topology.tracks[0].extra_sends.push(SendRoute {
-            bus_id: "aux_r".to_owned(),
+        let track = &ws.topology.tracks[0];
+        let track_out = track
+            .insert_nodes
+            .last()
+            .copied()
+            .or(track.instrument_node)
+            .unwrap();
+        ws.topology.edges.push(AudioEdge {
+            from: track_out,
+            to: aux_id,
             gain_db: 0.0,
-            pre_fader: true,
+            is_sidechain: false,
         });
 
         let span = ws.topology.spine.sections[0].span;

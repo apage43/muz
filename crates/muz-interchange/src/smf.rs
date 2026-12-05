@@ -279,7 +279,7 @@ fn report_graph(topology: &SessionTopology, report: &mut FidelityReport) {
             );
         }
         // A muted (or soloed-against) part would sound from the file.
-        if track.mute || track.solo {
+        if track.solo {
             report.dropped("channel.mute_solo_not_midi", &track.track_id);
         }
     }

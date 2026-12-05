@@ -374,7 +374,7 @@ impl<'a> Builder<'a> {
                 devices: chain,
                 volume_db,
                 pan,
-                mute: track.mute,
+                mute: false,
                 solo: track.solo,
                 part_id: track.part_id.clone(),
                 sends: Vec::new(),

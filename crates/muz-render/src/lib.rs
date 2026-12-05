@@ -35,8 +35,7 @@ pub use timeline::{
     explicit_tail_seconds, piece_tail_policy, song_end_frame, total_piece_frames,
 };
 pub use topology::{
-    acoustic_bus_targets, apply_extra_sends_and_bus_pan, bus_output_node,
-    ensure_renderable_topology, resolve_section,
+    acoustic_bus_targets, bus_output_node, ensure_renderable_topology, resolve_section,
 };
 
 #[cfg(test)]

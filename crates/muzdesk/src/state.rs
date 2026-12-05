@@ -3601,9 +3601,6 @@ impl DeskState {
             if let Some(st) = self.strips.get_mut(i) {
                 st.mute = any_unmuted;
             }
-            if let Some(tr) = self.topology.tracks.get_mut(i) {
-                tr.mute = any_unmuted;
-            }
         }
         self.push_live_mix();
         self.set_status(format!(
@@ -4184,11 +4181,6 @@ impl DeskState {
             st.mute = !st.mute;
             let mute = st.mute;
             let id = st.id.clone();
-            if !st.is_bus
-                && let Some(tr) = self.topology.tracks.iter_mut().find(|t| t.track_id == id)
-            {
-                tr.mute = mute;
-            }
             self.push_live_mix();
             self.set_status(format!("{id} {}", if mute { "muted" } else { "unmuted" }));
         }
@@ -6646,7 +6638,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
             default_gain_db: tr.send_gain_db,
             pan: tr.pan,
             default_pan: tr.pan,
-            mute: tr.mute,
+            mute: false,
             solo: tr.solo,
             telemetry_index: Some(ti),
             params,
