@@ -21,7 +21,7 @@ const BLOCK: usize = 256;
 pub type StereoBuffer = (Vec<f32>, Vec<f32>);
 type Block = [[f32; BLOCK]; 2];
 
-/// Real-time per-node mix override applied during [`GraphExecutor::render_block_live`].
+/// Real-time per-node mix override applied during [`GraphExecutor::try_render_block_live`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveMixOverride {
     /// Linear gain multiplier applied on top of the topology's edge gain (`1.0` = unity).
@@ -1353,20 +1353,6 @@ impl GraphExecutor {
         Ok(())
     }
 
-    /// Offline render of timeline frames `start_frame..start_frame + frames`.
-    ///
-    /// Panics if rendering fails; [`Self::try_render`] returns the error.
-    pub fn render(
-        &mut self,
-        spine: &FormSpine,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice) -> Vec<GestureEvent>,
-        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render(spine, sample_rate, start_frame, frames, events, stems))
-    }
     /// See [`Self::try_render_with_events_and_nodes`].
     pub fn try_render(
         &mut self,
@@ -1385,25 +1371,6 @@ impl GraphExecutor {
             |id, t, out| out.extend(events(id, t)),
             stems,
         )
-    }
-    /// Panics if rendering fails; [`Self::try_render_with_events`] returns the error.
-    pub fn render_with_events(
-        &mut self,
-        spine: &impl TransportClock,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
-        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render_with_events(
-            spine,
-            sample_rate,
-            start_frame,
-            frames,
-            events,
-            stems,
-        ))
     }
     /// See [`Self::try_render_with_events_and_nodes`].
     pub fn try_render_with_events(
@@ -1424,30 +1391,6 @@ impl GraphExecutor {
             stems,
             None,
         )
-    }
-
-    /// Panics if rendering fails; [`Self::try_render_with_events_and_nodes`]
-    /// returns the error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_with_events_and_nodes(
-        &mut self,
-        spine: &impl TransportClock,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
-        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-        node_captures: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render_with_events_and_nodes(
-            spine,
-            sample_rate,
-            start_frame,
-            frames,
-            events,
-            stems,
-            node_captures,
-        ))
     }
 
     /// Offline render of timeline frames `start_frame..start_frame + frames`.
@@ -1713,38 +1656,6 @@ impl GraphExecutor {
         }
     }
 
-    /// Panics if a kernel panics or a worker is lost;
-    /// [`Self::try_render_block_live`] returns the error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_block_live(
-        &mut self,
-        spine: &impl TransportClock,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
-        mix_overrides: &BTreeMap<NodeId, LiveMixOverride>,
-        strip_nodes: &[NodeId],
-        out_l: &mut [f32],
-        out_r: &mut [f32],
-        strip_peaks_l: &mut [f32],
-        strip_peaks_r: &mut [f32],
-    ) -> (f32, f32) {
-        expect_rendered(self.try_render_block_live(
-            spine,
-            sample_rate,
-            start_frame,
-            frames,
-            events,
-            mix_overrides,
-            strip_nodes,
-            out_l,
-            out_r,
-            strip_peaks_l,
-            strip_peaks_r,
-        ))
-    }
-
     /// Render a single live block (up to 256 frames per chunk) directly into pre-allocated
     /// stereo output slices, applying real-time mute/solo/gain/pan overrides and computing
     /// per-strip and master peak levels with zero output `Vec` allocations.
@@ -1858,13 +1769,6 @@ pub fn enable_denormal_flush_for_thread() {
 /// Whether the calling thread flushes subnormal floats to zero.
 pub fn denormal_flush_enabled() -> bool {
     denormal::enabled()
-}
-
-fn expect_rendered<T>(result: Result<T, GraphError>) -> T {
-    match result {
-        Ok(value) => value,
-        Err(error) => panic!("graph render failed: {error:?}"),
-    }
 }
 
 /// Appends `n` frames and reports the first non-finite sample among them.

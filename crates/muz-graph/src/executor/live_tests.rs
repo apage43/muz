@@ -167,7 +167,7 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
     let pcm = Arc::new((vec![0.25; 300], vec![0.75; 300]));
     exec.set_frozen_stem(NodeId(1), pcm);
     let frozen_mix = BTreeMap::from([(NodeId(1), LiveMixOverride::from_db_delta(0., 1., true))]);
-    exec.render_block_live(
+    exec.try_render_block_live(
         &spine,
         48_000,
         298,
@@ -179,7 +179,8 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
         &mut out_r,
         &mut peaks_l,
         &mut peaks_r,
-    );
+    )
+    .unwrap();
     assert_eq!(&out_l[..4], &[0.; 4]);
     assert_eq!(&out_r[..4], &[0.75, 0.75, 0., 0.]);
     assert_eq!(peaks_r[0], 0.75);
@@ -188,19 +189,21 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
     // Hard-pan right
     let mut ov = BTreeMap::new();
     ov.insert(NodeId(1), LiveMixOverride::from_db_delta(0.0, 1.0, true));
-    let (ml, mr) = exec.render_block_live(
-        &spine,
-        48_000,
-        0,
-        256,
-        |_, _, _| {},
-        &ov,
-        &[NodeId(1)],
-        &mut out_l,
-        &mut out_r,
-        &mut peaks_l,
-        &mut peaks_r,
-    );
+    let (ml, mr) = exec
+        .try_render_block_live(
+            &spine,
+            48_000,
+            0,
+            256,
+            |_, _, _| {},
+            &ov,
+            &[NodeId(1)],
+            &mut out_l,
+            &mut out_r,
+            &mut peaks_l,
+            &mut peaks_r,
+        )
+        .unwrap();
     assert!(ml < 1e-6);
     assert!((mr - 0.5).abs() < 1e-5);
     assert!(peaks_l[0] < 1e-6);
@@ -211,7 +214,7 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
     let glide = (FADER_RAMP_SECONDS * 48_000.) as u64;
     let mut start = 256;
     while start < 256 + glide {
-        exec.render_block_live(
+        exec.try_render_block_live(
             &spine,
             48_000,
             start,
@@ -223,22 +226,25 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
             &mut out_r,
             &mut peaks_l,
             &mut peaks_r,
-        );
+        )
+        .unwrap();
         start += 256;
     }
-    let (ml2, mr2) = exec.render_block_live(
-        &spine,
-        48_000,
-        start,
-        256,
-        |_, _, _| {},
-        &ov,
-        &[NodeId(1)],
-        &mut out_l,
-        &mut out_r,
-        &mut peaks_l,
-        &mut peaks_r,
-    );
+    let (ml2, mr2) = exec
+        .try_render_block_live(
+            &spine,
+            48_000,
+            start,
+            256,
+            |_, _, _| {},
+            &ov,
+            &[NodeId(1)],
+            &mut out_l,
+            &mut out_r,
+            &mut peaks_l,
+            &mut peaks_r,
+        )
+        .unwrap();
     assert_eq!(ml2, 0.0);
     assert_eq!(mr2, 0.0);
 }

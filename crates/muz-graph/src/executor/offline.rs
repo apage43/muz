@@ -58,17 +58,6 @@ pub(super) fn scheduled_events(
 }
 
 impl GraphExecutor {
-    /// Panics if rendering fails; [`Self::try_render_scheduled`] returns the error.
-    pub fn render_scheduled(
-        &mut self,
-        schedule: &GestureSchedule,
-        rate: u32,
-        start: u64,
-        frames: usize,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render_scheduled(schedule, rate, start, frames))
-    }
-
     /// Offline master render of timeline frames `start..start + frames`
     /// driven directly by a schedule, using the parallel pipeline when the
     /// graph and length suit it. Alignment, continuation and errors are those
