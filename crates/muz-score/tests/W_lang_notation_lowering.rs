@@ -273,6 +273,11 @@ fn a_form_less_piece_counts_only_the_bars_that_play() {
     let ws = ok(&src);
     let end = ws.topology.spine.sections.last().unwrap().span.end;
     assert_eq!(end, ScoreTick(4 * 4 * CANONICAL_PPQ));
+    // A drum lane with barlines counts each of its bars.
+    let src = format!("{HEAD}part d : Drums {{ drums {{ | kick: x . . . | x x x x | * 3 }} }}\n");
+    let ws = ok(&src);
+    let end = ws.topology.spine.sections.last().unwrap().span.end;
+    assert_eq!(end, ScoreTick(6 * 4 * CANONICAL_PPQ));
 }
 
 // ---------------------------------------------------------------------------

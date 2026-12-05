@@ -245,3 +245,37 @@ fn a_fermata_is_an_annotation_with_an_optional_factor() {
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
     assert_eq!(fmt(src), src);
 }
+
+/// The AST of `out` as text with every span removed, so two parses of
+/// differently laid out text can be compared.
+fn without_spans(out: &ParseOutput) -> String {
+    let text = format!("{:?}", out.file.items);
+    let mut cleaned = String::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("ByteSpan {") {
+        cleaned.push_str(&rest[..i]);
+        let j = rest[i..].find('}').expect("closed span");
+        rest = &rest[i + j + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
+#[test]
+fn a_part_using_every_new_mark_formats_to_the_same_notation() {
+    let src = "piece n\nmeter 4/4\nform a:4\npart d : Drums {\n  drums {\n    | kick:  x . . .   | x . x@flam . |\n    | snare: . . X@pp . | . . x  x@vel(70%) | * 2\n  }\n}\npart p {\n  score {\n    | c4:q@p@< d4:g e4:q   f4:h@f |1 g4:w@fermata |2 a4:w@fermata(1.5) | * 2\n  }\n}\n";
+    let before = p(src);
+    assert!(before.diagnostics.is_empty(), "{:?}", before.diagnostics);
+    let formatted = fmt(src);
+    let after = p(&formatted);
+    assert_eq!(without_spans(&before), without_spans(&after), "{formatted}");
+    assert!(
+        formatted.contains("x@flam") && formatted.contains("X@pp"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("|1 g4:w@fermata |2 a4:w@fermata(1.5)"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("c4:q@p@< d4:g"), "{formatted}");
+}
