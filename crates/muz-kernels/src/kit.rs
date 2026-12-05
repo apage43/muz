@@ -1,5 +1,5 @@
 use crate::{
-    PatchError, VoicePatchKernel,
+    PatchError, UnansweredNotes, VoicePatchKernel,
     fx::balance,
     processor::{Ramp, db_gain},
     rack::{aligned, subslice},
@@ -25,6 +25,8 @@ pub struct KitKernel {
     pads: Vec<Pad>,
     initial: [f32; 2],
     params: [Ramp; 2],
+    /// Notes no pad answered; a diagnostic count, not voice state.
+    unanswered: UnansweredNotes,
 }
 
 impl KitKernel {
@@ -101,7 +103,19 @@ impl KitKernel {
             pads,
             initial: [0.; 2],
             params: [Ramp::default(); 2],
+            unanswered: UnansweredNotes::default(),
         })
+    }
+
+    /// Counts unanswered notes into `notes` (a shared handle).
+    pub(crate) fn with_unanswered(mut self, notes: UnansweredNotes) -> Self {
+        self.unanswered = notes;
+        self
+    }
+
+    /// Counts the notes this kernel was sent that no pad answered (shared handle).
+    pub fn unanswered_notes(&self) -> UnansweredNotes {
+        self.unanswered.clone()
     }
 
     pub(crate) fn configure(&mut self, ParamIdx(param): ParamIdx, value: f32) {
@@ -132,6 +146,9 @@ impl KitKernel {
                 ..
             } => {
                 let key = pitch_midi.round() as u8;
+                if !self.pads.iter().any(|pad| pad.key == key) {
+                    self.unanswered.record(key);
+                }
                 let mut groups = [false; 256];
                 for pad in self.pads.iter().filter(|pad| pad.key == key) {
                     if let Some(group) = pad.choke_group {

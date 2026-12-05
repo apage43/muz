@@ -1,5 +1,6 @@
 //! Sample slices are decoded and warped at construction. Timeline zones use project frames.
 use crate::{
+    UnansweredNotes,
     engine::{Engine, Unit},
     mono::{HeldNotes, is_mono, overlap_glide_frames},
     processor::{Ramp, db_gain},
@@ -282,6 +283,8 @@ struct Zones {
     bend: f32,
     frame: u64,
     next: u64,
+    /// Notes no zone answered; a diagnostic count, not voice state.
+    unanswered: UnansweredNotes,
 }
 payload!(Zones, voices, held, sustain, bend, frame, next);
 pub struct SampleZoneKernel(Engine<Zones>);
@@ -289,6 +292,10 @@ impl SampleZoneKernel {
     pub const DEVICE_ID: &'static str = "sampler.zones";
     pub fn configure(&mut self, param: ParamIdx, value: f32) {
         self.0.configure(param, value);
+    }
+    /// Counts the notes this kernel was sent that no zone answered (shared handle).
+    pub fn unanswered_notes(&self) -> UnansweredNotes {
+        self.0.unit.unanswered.clone()
     }
     pub fn new(id: NodeId, rate: u32, zones: Vec<SampleZoneSpec>) -> io::Result<Self> {
         Self::with_pans(id, rate, zones.into_iter().map(|z| (z, 0.)))
@@ -414,6 +421,7 @@ impl SampleZoneKernel {
                 bend: 0.,
                 frame: 0,
                 next: 0,
+                unanswered: UnansweredNotes::default(),
             },
             crate::registry::catalogue_defaults(Self::DEVICE_ID),
         )))
@@ -513,6 +521,7 @@ impl Unit for Zones {
                 });
                 let n = matches.clone().count();
                 if n == 0 {
+                    self.unanswered.record(key);
                     return;
                 }
                 let (idx, z) = matches

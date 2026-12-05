@@ -123,7 +123,10 @@ mod processor;
 mod registry;
 mod synth;
 pub use fx::{AmpCrunchKernel, CompressorKernel, FilterMode, StereoBusKernel, SvfFilterKernel};
-pub use registry::{KernelError, builtin_device_specs, instantiate_kernel, write_wav_stereo};
+pub use registry::{
+    InstantiatedKernel, KernelError, SfzLoadError, builtin_device_specs, instantiate_kernel,
+    instantiate_kernel_with_report, write_wav_stereo,
+};
 pub use synth::{DrumSynthKernel, StudioSynthKernel};
 
 #[cfg(test)]
@@ -147,6 +150,7 @@ mod ir_gen;
 mod kit;
 mod mono;
 mod morph_filter;
+mod notes_report;
 pub mod onsets;
 mod physical;
 mod rack;
@@ -165,8 +169,11 @@ pub use convolution::ConvolutionKernel;
 pub use expression_lanes::{EXPRESSION_LANES, consumed_expression_lanes, patch_expression_lanes};
 pub use ir_gen::generate_procedural_ir;
 pub use kit::KitKernel;
+pub use notes_report::{
+    InstrumentProfile, KeyCoverage, KeyRange, UnansweredNotes, instrument_profile,
+};
 pub use physical::{DelayKernel, ReverbKernel, WaveguideKernel};
 pub use rack::{RackBranch, RackKernel};
 pub use sfz::SfzKernel;
-pub use sfz_parse::{SfzParseError, SfzParseErrorKind};
+pub use sfz_parse::{SfzParseError, SfzParseErrorKind, SfzSampleError};
 pub use wavpack::{read_wavpack_stereo, write_wavpack_stereo};
