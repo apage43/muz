@@ -808,6 +808,10 @@ impl DaemonRenderError {
             Self::Cancelled => DiagCode::E0545,
         }
     }
+    /// The failure as an unplaced diagnostic.
+    pub fn to_diagnostic(&self) -> muz_types::Diagnostic {
+        muz_types::Diagnostic::unplaced(self.code(), self.to_string())
+    }
     /// The `render.non_finite` failed-check row for a check of `section`, like
     /// `RenderError::as_failed_check`.
     pub fn as_failed_check(&self, section: Option<&str>) -> Option<GateMetric> {

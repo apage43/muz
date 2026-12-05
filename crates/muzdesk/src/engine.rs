@@ -317,7 +317,7 @@ pub fn synthesize_workspace_vocals_offline(
 
 /// Reports a render failure with its code, keeping the typed error in the chain.
 fn render_error(error: RenderError) -> anyhow::Error {
-    let message = format!("error[{}]: {error}", error.code());
+    let message = error.to_diagnostic().to_string();
     anyhow::Error::new(error).context(message)
 }
 
@@ -326,7 +326,7 @@ fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
     warnings
         .iter()
         .map(|warning| {
-            eprintln!("warning[{}]: {warning}", warning.code());
+            eprintln!("{}", warning.to_diagnostic());
             warning.to_string()
         })
         .collect()
@@ -1418,7 +1418,7 @@ fn build_revision(
             }
             Err(err) => {
                 let msg = err.to_string();
-                eprintln!("error[{}]: {msg}", err.code());
+                eprintln!("{}", err.to_diagnostic());
                 (
                     topology,
                     None,
@@ -1571,7 +1571,7 @@ fn run_loader_reaper_thread(
                 let result = match sessions.get_mut(&session) {
                     Some(plugins) => plugins.restart(node, old).map_err(|err| {
                         let msg = err.to_string();
-                        eprintln!("error[{}]: {msg}", err.code());
+                        eprintln!("{}", err.to_diagnostic());
                         msg
                     }),
                     None => {

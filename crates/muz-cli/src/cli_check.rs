@@ -312,13 +312,7 @@ fn run_check_render(
                 }
                 Err(error) => match error.as_failed_check(section_id.as_deref()) {
                     Some(metric) => {
-                        eprintln!(
-                            "{}",
-                            render_diagnostics(&[Diagnostic::unplaced(
-                                error.code(),
-                                error.to_string()
-                            )])
-                        );
+                        eprintln!("{}", render_diagnostics(&[error.to_diagnostic()]));
                         metrics.push(metric);
                         None
                     }
@@ -335,13 +329,7 @@ fn run_check_render(
                 Ok(output) => Some(output),
                 Err(error) => match error.as_failed_check(section_id.as_deref()) {
                     Some(metric) => {
-                        eprintln!(
-                            "{}",
-                            render_diagnostics(&[Diagnostic::unplaced(
-                                error.code(),
-                                error.to_string()
-                            )])
-                        );
+                        eprintln!("{}", render_diagnostics(&[error.to_diagnostic()]));
                         metrics.push(metric);
                         None
                     }

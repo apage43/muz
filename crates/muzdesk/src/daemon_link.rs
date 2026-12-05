@@ -218,12 +218,12 @@ pub fn daemon_render(
     Some(match result {
         Ok(rendered) => {
             for warning in &rendered.warnings {
-                eprintln!("warning[{}]: {}", warning.code, warning.message);
+                eprintln!("{}", warning.to_diagnostic());
             }
             Ok(rendered.output)
         }
         Err(DaemonRenderError::Cancelled) => Err(anyhow::anyhow!("render cancelled")),
-        Err(error) => Err(anyhow::anyhow!("error[{}]: {error}", error.code())),
+        Err(error) => Err(anyhow::anyhow!("{}", error.to_diagnostic())),
     })
 }
 
