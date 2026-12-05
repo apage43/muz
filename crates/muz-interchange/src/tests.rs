@@ -439,7 +439,6 @@ fn voicing(id: u64, beat: i64, tones: Vec<ToneAtom>) -> ScoreEvent {
         at: ScoreTick(beat * BEAT),
         dur: ScoreTick(BEAT),
         tones,
-        strum: None,
         gate: 1.,
     }
 }

@@ -229,69 +229,122 @@ fn unresolved(
     m
 }
 
-/// Checks that no two sounding notes in `target` overlap by more than `max_overlap_ticks`.
+/// Checks that no two performed notes of `target` sound at once for longer than the
+/// tolerance of `max_overlap_ticks`, measured in performed seconds: the overlap of two
+/// notes is the time both sound (after every `with` modifier), and the tolerance is the
+/// length of `max_overlap_ticks` at the later note's written position. A note tied from
+/// the one still sounding continues it and does not count.
 ///
-/// Uses `PartScore` gate-adjusted intervals when available (catching both simultaneous chords
-/// and overlapping sequential notes) and falls back to `PerformedTone::tick_span` otherwise.
+/// The metric reports the overlap that most exceeds its tolerance (or the longest within
+/// it), with that tolerance as the threshold, both in seconds; a failure names the later
+/// note.
 pub fn check_monophonic(
     target: &str,
-    part: Option<&PartScore>,
     tones: &[PerformedTone],
+    spine: &FormSpine,
     max_overlap_ticks: u64,
 ) -> GateMetric {
-    let mut intervals: Vec<(i64, i64)> = Vec::new();
-    if let Some(p) = part {
-        for ev in &p.events {
-            let muz_score::ScoreEvent::Voicing {
-                at,
-                dur,
-                tones: ev_tones,
-                gate,
-                ..
-            } = ev;
-            let gated_dur = ((dur.0 as f64) * (*gate as f64)).round().max(1.0) as i64;
-            let start = at.0;
-            let end = start + gated_dur;
-            for _ in ev_tones {
-                intervals.push((start, end));
+    let tolerance_at = |tick: muz_types::ScoreTick| {
+        let end = muz_types::ScoreTick(
+            tick.0
+                .saturating_add(i64::try_from(max_overlap_ticks).unwrap_or(i64::MAX)),
+        );
+        spine.ticks_to_seconds(end).0 - spine.ticks_to_seconds(tick).0
+    };
+    let mut order: Vec<&PerformedTone> = tones.iter().collect();
+    order.sort_by(|a, b| {
+        a.onset
+            .0
+            .total_cmp(&b.onset.0)
+            .then(a.release.0.total_cmp(&b.release.0))
+    });
+    // The note sounding longest so far, and the worst overlap: (excess over the
+    // tolerance, overlap, tolerance, the later note).
+    let mut sounding: Option<&PerformedTone> = None;
+    let mut worst: Option<(f64, f64, f64, &PerformedTone)> = None;
+    for tone in order {
+        let Some(held) = sounding else {
+            sounding = Some(tone);
+            continue;
+        };
+        let continues = tone
+            .tie_from
+            .is_some_and(|tie| tie.prev_tone == held.tone_id);
+        let overlap = held.release.0.min(tone.release.0) - tone.onset.0;
+        if !continues && overlap > 0.0 {
+            let tolerance = tolerance_at(tone.tick_span.start);
+            let excess = overlap - tolerance;
+            if worst.is_none_or(|(worst_excess, ..)| excess > worst_excess) {
+                worst = Some((excess, overlap, tolerance, tone));
             }
         }
-    } else {
-        for t in tones {
-            let start = t.tick_span.start.0;
-            let end = t.tick_span.end.0.max(start);
-            intervals.push((start, end));
+        if tone.release.0 > held.release.0 {
+            sounding = Some(tone);
         }
     }
-    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
-
-    let mut max_overlap: u64 = 0;
-    let mut active_end = i64::MIN;
-    for (start, end) in intervals {
-        if active_end > start {
-            let overlap = (active_end.min(end) - start).max(0) as u64;
-            if overlap > max_overlap {
-                max_overlap = overlap;
-            }
+    let (value, threshold, failed) = match worst {
+        Some((excess, overlap, tolerance, tone)) if excess > OVERLAP_EPSILON_S => {
+            (overlap, tolerance, Some(tone))
         }
-        if end > active_end {
-            active_end = end;
-        }
-    }
-
-    let severity = if max_overlap > max_overlap_ticks {
+        Some((_, overlap, tolerance, _)) => (overlap, tolerance, None),
+        None => (0.0, tolerance_at(muz_types::ScoreTick::ZERO), None),
+    };
+    let severity = if failed.is_some() {
         GateSeverity::Fail
     } else {
         GateSeverity::Pass
     };
-    metric(
-        "monophonic",
-        target,
-        None,
-        max_overlap as f64,
-        Some(max_overlap_ticks as f64),
-        severity,
-    )
+    let mut m = metric("monophonic", target, None, value, Some(threshold), severity);
+    if let Some(tone) = failed {
+        m.detail = Some(GateDetail::Notes(vec![muz_types::GateNote {
+            tick: tone.tick_span.start,
+            pitch_midi: tone.pitch_midi,
+            velocity: tone.velocity,
+        }]));
+    }
+    m
+}
+
+/// Overlaps this much beyond their tolerance are rounding, not two notes at once.
+const OVERLAP_EPSILON_S: f64 = 1e-9;
+
+/// Why the parts of a workspace could not be performed for the score rules. `at` is the
+/// file and span of the `with` item that raised `error`, when that is known.
+#[derive(Debug, thiserror::Error)]
+#[error("part `{part_id}`: {error}")]
+pub struct PartNotPerformed {
+    pub part_id: String,
+    pub error: muz_perform::PerformError,
+    pub at: Option<(String, muz_types::ByteSpan)>,
+}
+
+impl PartNotPerformed {
+    pub fn code(&self) -> &'static str {
+        self.error.code()
+    }
+}
+
+/// Every part of `ws` as it is performed (after its `with` modifiers), with its voice
+/// allocations: what the score rules (`range`, `monophonic`, `prosody`) of
+/// [`evaluate_static_checks`] judge. A part that cannot be performed is an error naming
+/// it; nothing falls back to the written score.
+pub fn performed_parts(
+    ws: &muz_score::CompiledWorkspace,
+    spine: &FormSpine,
+) -> Result<BTreeMap<String, PerformedPart>, PartNotPerformed> {
+    ws.parts
+        .iter()
+        .map(|(part_id, part)| {
+            let perf = ws.part_performance.get(part_id);
+            muz_perform::lower_part_performed(part, perf, spine)
+                .map(|p| (part_id.clone(), (p.tones, p.allocations)))
+                .map_err(|error| PartNotPerformed {
+                    part_id: part_id.clone(),
+                    at: perf.and_then(|p| error.written_at(p)),
+                    error,
+                })
+        })
+        .collect()
 }
 
 /// Everything the score and performance checks read.
@@ -300,6 +353,8 @@ pub struct StaticCheckInput<'a> {
     /// evaluated, and its tracks, buses and devices resolve their targets.
     pub topology: &'a SessionTopology,
     pub parts: &'a BTreeMap<String, PartScore>,
+    /// The parts as performed, after their `with` modifiers ([`performed_parts`]): the
+    /// score rules judge these tones.
     pub performed: &'a BTreeMap<String, PerformedPart>,
     /// `check <expr>` results from compilation.
     pub assertions: &'a [CheckAssertionResult],
@@ -464,8 +519,8 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
                 GateRule::Monophonic { max_overlap_ticks } => {
                     metrics.push(check_monophonic(
                         target,
-                        input.parts.get(part_id),
                         tones,
+                        &topology.spine,
                         *max_overlap_ticks,
                     ));
                 }
@@ -892,7 +947,6 @@ mod tests {
                         velocity: 0.85,
                         tie_from: None,
                     }],
-                    strum: None,
                     gate: 1.0,
                 },
                 ScoreEvent::Voicing {
@@ -908,7 +962,6 @@ mod tests {
                             glide: Seconds(0.05),
                         }),
                     }],
-                    strum: None,
                     gate: 1.0,
                 },
             ],

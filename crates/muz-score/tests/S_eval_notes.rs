@@ -133,13 +133,21 @@ fn a_rebuilt_chord_still_strums() {
          part p in a : Poly = seq([rebuilt, rest(4beats)])\n\
          track t = p -> synth.studio() -> master\n",
     );
-    let voicings: Vec<(usize, bool)> = ws.parts["p"]
+    let voicings: Vec<usize> = ws.parts["p"]
         .events
         .iter()
         .map(|ev| match ev {
-            muz_score::ScoreEvent::Voicing { tones, strum, .. } => (tones.len(), strum.is_some()),
+            muz_score::ScoreEvent::Voicing { tones, .. } => tones.len(),
         })
         .collect();
-    // One three-note voicing that carries the strum, not three single notes.
-    assert_eq!(voicings, vec![(3, true)]);
+    // One three-note voicing, not three single notes, reached by the strum.
+    assert_eq!(voicings, vec![3]);
+    let perf = &ws.part_performance["p"];
+    assert!(
+        perf.scopes
+            .iter()
+            .flat_map(|s| &s.modifiers)
+            .any(|m| matches!(m, muz_score::PerformModifier::Strum { .. })),
+        "{perf:?}"
+    );
 }

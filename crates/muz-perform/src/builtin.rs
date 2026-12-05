@@ -1,6 +1,6 @@
 //! The built-in performance programs, written in the VM's instruction set. Every modifier
-//! the language has lowers to these (see [`crate::lower_modifiers`]), and the voicing
-//! shaping of [`crate::lower_part`] (gate and strum) is [`voicing`].
+//! the language has lowers to these (see [`crate::lower_modifiers`]), and the written
+//! timing of [`crate::lower_part`] (onsets and articulation gates) is [`voicing`].
 //!
 //! Where a built-in computes in `f32` (velocities, scales, pitch-bend depths) the code
 //! rounds each intermediate with [`UnaryOp::Single`], so the result is the same, bit for
@@ -11,7 +11,7 @@ use crate::program::{
 };
 use muz_score::ModifierError;
 use muz_score::perform_fn::{FnBinary, FnNode, FnUnary, NoteField, PerformFn};
-use muz_types::CANONICAL_PPQ;
+use muz_types::{CANONICAL_PPQ, StrumDirection};
 
 /// A register.
 #[derive(Clone, Copy)]
@@ -354,19 +354,61 @@ pub fn rubato(amount_seconds: f64, period_beats: f64) -> PerformOp {
     a.kernel()
 }
 
-/// Scales the sounding length by `factor`.
-pub fn gate_scale(factor: f64) -> PerformOp {
-    let mut a = Asm::new("gate_scale");
+/// `gate(ratio)`: scales every row's sounding length by `ratio` over the default gate
+/// ([`muz_score::score_lower::DEFAULT_GATE`]) that notes are written with, so that a plain
+/// note sounds for `ratio` of its written length and an articulated one keeps its
+/// proportion. It scales whatever length the row has where it is written in the clause.
+pub fn gate(ratio: f64) -> PerformOp {
+    let mut a = Asm::new("gate");
     let onset = a.load(Column::Onset);
     let release = a.load(Column::Release);
     let length = a.bin(BinaryOp::Sub, release, onset);
     let zero = a.konst(0.0);
     let length = a.bin(BinaryOp::Max, length, zero);
-    let factor = a.konst(factor);
-    let length = a.bin(BinaryOp::Mul, length, factor);
+    let ratio = a.konst(ratio);
+    let length = a.bin(BinaryOp::Mul, length, ratio);
+    // The default gate as written: widened from its `f32` it would carry that type's
+    // rounding, and `gate(100%)` would miss the written length by nanoseconds.
+    let written = (f64::from(muz_score::score_lower::DEFAULT_GATE) * 1e6).round() / 1e6;
+    let written = a.konst(written);
+    let length = a.bin(BinaryOp::Div, length, written);
     let release = a.bin(BinaryOp::Add, onset, length);
     a.store(Column::Release, release);
     a.kernel()
+}
+
+/// `strum(direction, step_s)`: within every voicing, the tones from the lowest pitch up
+/// (`down`) or from the highest down (`up`) start `step_s` apart, the first where it
+/// stands. Note-offs stay where they are. The rows end in onset order.
+pub fn strum(direction: StrumDirection, step_s: f64) -> [PerformOp; 3] {
+    let mut a = Asm::new("strum");
+    a.section(INIT);
+    let rank = a.konst(0.0);
+    a.section(ROW);
+    let same = a.reg();
+    a.push(Insn::SameId {
+        dst: same.0,
+        id: IdColumn::Voicing,
+        offset: -1,
+    });
+    let one = a.konst(1.0);
+    let next = a.bin(BinaryOp::Add, rank, one);
+    let zero = a.konst(0.0);
+    a.select_into(rank, same, next, zero);
+    let step = a.konst(step_s);
+    let delay = a.bin(BinaryOp::Mul, rank, step);
+    let onset = a.load(Column::Onset);
+    let onset = a.bin(BinaryOp::Add, onset, delay);
+    a.store(Column::Onset, onset);
+    [
+        PerformOp::Group {
+            id: IdColumn::Voicing,
+            key: Column::Pitch,
+            descending: direction == StrumDirection::Up,
+        },
+        a.kernel(),
+        sort_by_onset(),
+    ]
 }
 
 /// Adds `boost` to the velocity of a tone on a bar line.
@@ -574,20 +616,6 @@ pub fn smooth_velocity(weight: f32) -> PerformOp {
         let moved = a.bin32(BinaryOp::Add, velocity, step);
         a.store(Column::Velocity, moved);
     });
-    a.kernel()
-}
-
-/// Moves each velocity towards the velocity of the row `offset` away (its own, at an
-/// edge) by `weight`.
-pub fn mix_neighbor_velocity(offset: i16, weight: f32) -> PerformOp {
-    let mut a = Asm::new("mix_neighbor_velocity");
-    let other = a.load_at(Column::Velocity, offset);
-    let velocity = a.load(Column::Velocity);
-    let towards = a.bin32(BinaryOp::Sub, other, velocity);
-    let weight = a.konst(weight.into());
-    let step = a.bin32(BinaryOp::Mul, towards, weight);
-    let moved = a.bin32(BinaryOp::Add, velocity, step);
-    a.store(Column::Velocity, moved);
     a.kernel()
 }
 
@@ -830,16 +858,11 @@ pub fn pedal(cc: u8, re_pedal_gap_s: f64, half_pedal: f32) -> PerformOp {
     a.kernel()
 }
 
-/// The voicing shaping [`crate::lower_part`] applies to the written rows: each row's
-/// note-off at `gates[row]` of its written length (rounded to a tick), and its onset
-/// `ranks[row] * steps[row]` seconds after its written start (the strum). The per-row
-/// values are added to `consts`.
-pub fn voicing(gates: &[f64], ranks: &[f64], steps: &[f64], consts: &mut Vec<f64>) -> PerformOp {
-    let (gates, ranks, steps) = (
-        pool(consts, gates),
-        pool(consts, ranks),
-        pool(consts, steps),
-    );
+/// The written timing [`crate::lower_part`] gives the rows: each row's onset at its written
+/// start and its note-off at `gates[row]` of its written length (rounded to a tick). The
+/// per-row gates are added to `consts`.
+pub fn voicing(gates: &[f64], consts: &mut Vec<f64>) -> PerformOp {
+    let gates = pool(consts, gates);
     let mut a = Asm::new("voicing");
     let row = a.load(Column::Row);
     let start = a.load(Column::TickStart);
@@ -852,10 +875,6 @@ pub fn voicing(gates: &[f64], ranks: &[f64], steps: &[f64], consts: &mut Vec<f64
     let release = a.seconds(off);
     a.store(Column::Release, release);
     let onset = a.seconds(start);
-    let rank = a.const_at(ranks, row);
-    let step = a.const_at(steps, row);
-    let strum = a.bin(BinaryOp::Mul, rank, step);
-    let onset = a.bin(BinaryOp::Add, onset, strum);
     a.store(Column::Onset, onset);
     a.kernel()
 }

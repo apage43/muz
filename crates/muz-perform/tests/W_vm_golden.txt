@@ -391,57 +391,57 @@ case Rubato(0.1, 1.5) on untimed
 case Rubato(0.1, 1.5) on empty
 case Rubato(0.1, 1.5) on single
   tone 31 v201 [960000..1920000] on=0.41339745962155616 off=0.8633974596215561 p=62.0 vel=1.0 tie=None
-case GateScale(0.5) on line
+case Gate(0.46) on line
   tone 1 v101 [0..960000] on=0.0 off=0.225 p=60.0 vel=0.8 tie=None
   tone 2 v101 [0..960000] on=0.0 off=0.225 p=64.0 vel=0.7 tie=None
   tone 3 v101 [0..960000] on=0.0 off=0.225 p=67.0 vel=0.75 tie=None
   tone 4 v102 [960000..1440000] on=0.5 off=0.61875 p=62.0 vel=0.6 tie=None
-  ... 20 tones, hash 6415ad1ba55ce09c
+  ... 20 tones, hash c4212f438378ce4d
   tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.18572120973558 p=65.0 vel=0.9 tie=None
   tone 20 v117 [15840000..16800000] on=9.436299427628239 off=9.854979568342273 p=67.0 vel=0.95 tie=None
-case GateScale(0.5) on scrambled
+case Gate(0.46) on scrambled
   tone 31 v201 [960000..1920000] on=0.5 off=0.725 p=62.0 vel=1.0 tie=None
   tone 32 v202 [0..240000] on=0.0 off=0.05 p=60.0 vel=0.0 tie=None
   tone 33 v203 [240000..480000] on=0.004 off=0.10200000000000001 p=61.0 vel=0.3 tie=None
   tone 34 v203 [240000..480000] on=0.004 off=0.10200000000000001 p=65.0 vel=0.31 tie=None
-  ... 11 tones, hash 7eb2a2aa062f5536
+  ... 11 tones, hash 6a690dd1a19f1660
   tone 40 v209 [5280000..5760000] on=2.75 off=2.875 p=71.0 vel=0.62 tie=None
   tone 41 v210 [5760000..7680000] on=3.0 off=3.45 p=72.0 vel=0.63 tie=None
-case GateScale(0.5) on untimed
+case Gate(0.46) on untimed
   tone 51 v1051 [0..0] on=0.1 off=0.30000000000000004 p=75.5 vel=0.7 tie=None
   tone 52 v1052 [0..0] on=0.55 off=0.7250000000000001 p=76.0 vel=0.4 tie=None
   tone 53 v1053 [0..0] on=1.2 off=1.25 p=76.5 vel=0.9 tie=None
   tone 54 v1054 [0..0] on=1.31 off=1.655 p=77.0 vel=0.2 tie=None
   tone 55 v1055 [0..0] on=1.31 off=1.655 p=77.5 vel=0.8 tie=None
-case GateScale(0.5) on empty
-case GateScale(0.5) on single
+case Gate(0.46) on empty
+case Gate(0.46) on single
   tone 31 v201 [960000..1920000] on=0.5 off=0.725 p=62.0 vel=1.0 tie=None
-case GateScale(1.3) on line
-  tone 1 v101 [0..960000] on=0.0 off=0.5850000000000001 p=60.0 vel=0.8 tie=None
-  tone 2 v101 [0..960000] on=0.0 off=0.5850000000000001 p=64.0 vel=0.7 tie=None
-  tone 3 v101 [0..960000] on=0.0 off=0.5850000000000001 p=67.0 vel=0.75 tie=None
+case Gate(1.196) on line
+  tone 1 v101 [0..960000] on=0.0 off=0.585 p=60.0 vel=0.8 tie=None
+  tone 2 v101 [0..960000] on=0.0 off=0.585 p=64.0 vel=0.7 tie=None
+  tone 3 v101 [0..960000] on=0.0 off=0.585 p=67.0 vel=0.75 tie=None
   tone 4 v102 [960000..1440000] on=0.5 off=0.8087500000000001 p=62.0 vel=0.6 tie=None
-  ... 20 tones, hash 064a72d3b6787785
+  ... 20 tones, hash b29482a688da70a2
   tone 19 v116 [13440000..15360000] on=7.498947472165661 off=9.28455918984745 p=65.0 vel=0.9 tie=None
   tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.52486779348473 p=67.0 vel=0.95 tie=None
-case GateScale(1.3) on scrambled
+case Gate(1.196) on scrambled
   tone 31 v201 [960000..1920000] on=0.5 off=1.085 p=62.0 vel=1.0 tie=None
   tone 32 v202 [0..240000] on=0.0 off=0.13 p=60.0 vel=0.0 tie=None
   tone 33 v203 [240000..480000] on=0.004 off=0.25880000000000003 p=61.0 vel=0.3 tie=None
   tone 34 v203 [240000..480000] on=0.004 off=0.25880000000000003 p=65.0 vel=0.31 tie=None
-  ... 11 tones, hash b56c50d494ab5e31
+  ... 11 tones, hash 7705e0c42fa92d84
   tone 40 v209 [5280000..5760000] on=2.75 off=3.075 p=71.0 vel=0.62 tie=None
   tone 41 v210 [5760000..7680000] on=3.0 off=4.17 p=72.0 vel=0.63 tie=None
-case GateScale(1.3) on untimed
+case Gate(1.196) on untimed
   tone 51 v1051 [0..0] on=0.1 off=0.62 p=75.5 vel=0.7 tie=None
   tone 52 v1052 [0..0] on=0.55 off=1.005 p=76.0 vel=0.4 tie=None
   tone 53 v1053 [0..0] on=1.2 off=1.33 p=76.5 vel=0.9 tie=None
   tone 54 v1054 [0..0] on=1.31 off=2.207 p=77.0 vel=0.2 tie=None
   tone 55 v1055 [0..0] on=1.31 off=2.207 p=77.5 vel=0.8 tie=None
-case GateScale(1.3) on empty
-case GateScale(1.3) on single
+case Gate(1.196) on empty
+case Gate(1.196) on single
   tone 31 v201 [960000..1920000] on=0.5 off=1.085 p=62.0 vel=1.0 tie=None
-case GateScale(0.0) on line
+case Gate(0.0) on line
   tone 1 v101 [0..960000] on=0.0 off=0.0 p=60.0 vel=0.8 tie=None
   tone 2 v101 [0..960000] on=0.0 off=0.0 p=64.0 vel=0.7 tie=None
   tone 3 v101 [0..960000] on=0.0 off=0.0 p=67.0 vel=0.75 tie=None
@@ -449,7 +449,7 @@ case GateScale(0.0) on line
   ... 20 tones, hash d9bed6c0b05c9fd0
   tone 19 v116 [13440000..15360000] on=7.498947472165661 off=7.498947472165661 p=65.0 vel=0.9 tie=None
   tone 20 v117 [15840000..16800000] on=9.436299427628239 off=9.436299427628239 p=67.0 vel=0.95 tie=None
-case GateScale(0.0) on scrambled
+case Gate(0.0) on scrambled
   tone 31 v201 [960000..1920000] on=0.5 off=0.5 p=62.0 vel=1.0 tie=None
   tone 32 v202 [0..240000] on=0.0 off=0.0 p=60.0 vel=0.0 tie=None
   tone 33 v203 [240000..480000] on=0.004 off=0.004 p=61.0 vel=0.3 tie=None
@@ -457,15 +457,90 @@ case GateScale(0.0) on scrambled
   ... 11 tones, hash 3c77ab0fe2a7229e
   tone 40 v209 [5280000..5760000] on=2.75 off=2.75 p=71.0 vel=0.62 tie=None
   tone 41 v210 [5760000..7680000] on=3.0 off=3.0 p=72.0 vel=0.63 tie=None
-case GateScale(0.0) on untimed
+case Gate(0.0) on untimed
   tone 51 v1051 [0..0] on=0.1 off=0.1 p=75.5 vel=0.7 tie=None
   tone 52 v1052 [0..0] on=0.55 off=0.55 p=76.0 vel=0.4 tie=None
   tone 53 v1053 [0..0] on=1.2 off=1.2 p=76.5 vel=0.9 tie=None
   tone 54 v1054 [0..0] on=1.31 off=1.31 p=77.0 vel=0.2 tie=None
   tone 55 v1055 [0..0] on=1.31 off=1.31 p=77.5 vel=0.8 tie=None
-case GateScale(0.0) on empty
-case GateScale(0.0) on single
+case Gate(0.0) on empty
+case Gate(0.0) on single
   tone 31 v201 [960000..1920000] on=0.5 off=0.5 p=62.0 vel=1.0 tie=None
+case Strum(Down, 0.004) on line
+  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
+  tone 2 v101 [0..960000] on=0.004 off=0.45 p=64.0 vel=0.7 tie=None
+  tone 3 v101 [0..960000] on=0.008 off=0.45 p=67.0 vel=0.75 tie=None
+  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.6 tie=None
+  ... 20 tones, hash 50d2d947dbf0f7e2
+  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.9 tie=None
+  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.95 tie=None
+case Strum(Down, 0.004) on scrambled
+  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.0 tie=None
+  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.3 tie=None
+  tone 34 v203 [240000..480000] on=0.008 off=0.2 p=65.0 vel=0.31 tie=None
+  tone 37 v206 [640000..960000] on=0.012 off=0.4 p=66.0 vel=0.05 tie=None
+  ... 11 tones, hash d2a96af19d77f8c3
+  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.62 tie=None
+  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.63 tie=None
+case Strum(Down, 0.004) on untimed
+  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.7 tie=None
+  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.4 tie=None
+  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.9 tie=None
+  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.2 tie=None
+  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.8 tie=None
+case Strum(Down, 0.004) on empty
+case Strum(Down, 0.004) on single
+  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
+case Strum(Up, 0.03) on line
+  tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.75 tie=None
+  tone 2 v101 [0..960000] on=0.03 off=0.45 p=64.0 vel=0.7 tie=None
+  tone 1 v101 [0..960000] on=0.06 off=0.45 p=60.0 vel=0.8 tie=None
+  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.6 tie=None
+  ... 20 tones, hash 13b9a8bf748848b8
+  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.9 tie=None
+  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.95 tie=None
+case Strum(Up, 0.03) on scrambled
+  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.0 tie=None
+  tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.31 tie=None
+  tone 37 v206 [640000..960000] on=0.012 off=0.4 p=66.0 vel=0.05 tie=None
+  tone 35 v204 [320000..960000] on=0.02 off=0.02 p=63.0 vel=0.5 tie=None
+  ... 11 tones, hash 1b54c47a40d55ce0
+  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.62 tie=None
+  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.63 tie=None
+case Strum(Up, 0.03) on untimed
+  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.7 tie=None
+  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.4 tie=None
+  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.9 tie=None
+  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.2 tie=None
+  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.8 tie=None
+case Strum(Up, 0.03) on empty
+case Strum(Up, 0.03) on single
+  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
+case Strum(Down, 0.0) on line
+  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
+  tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.7 tie=None
+  tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.75 tie=None
+  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.6 tie=None
+  ... 20 tones, hash a0f925c9c0e74bd2
+  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.9 tie=None
+  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.95 tie=None
+case Strum(Down, 0.0) on scrambled
+  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.0 tie=None
+  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.3 tie=None
+  tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.31 tie=None
+  tone 37 v206 [640000..960000] on=0.012 off=0.4 p=66.0 vel=0.05 tie=None
+  ... 11 tones, hash 625c18e6ba049f47
+  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.62 tie=None
+  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.63 tie=None
+case Strum(Down, 0.0) on untimed
+  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.7 tie=None
+  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.4 tie=None
+  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.9 tie=None
+  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.2 tie=None
+  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.8 tie=None
+case Strum(Down, 0.0) on empty
+case Strum(Down, 0.0) on single
+  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
 case AccentBarStart(0.15) on line
   tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.95000005 tie=None
   tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.85 tie=None
@@ -936,81 +1011,6 @@ case NeighborVelocitySmooth(1.0) on untimed
   tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.19999999 tie=None
 case NeighborVelocitySmooth(1.0) on empty
 case NeighborVelocitySmooth(1.0) on single
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
-case MixNeighbor(-1, 0.5) on line
-  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
-  tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.75 tie=None
-  tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.725 tie=None
-  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.675 tie=None
-  ... 20 tones, hash 229b6492aec1b5ae
-  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.825 tie=None
-  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.92499995 tie=None
-case MixNeighbor(-1, 0.5) on scrambled
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
-  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.5 tie=None
-  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.15 tie=None
-  tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.305 tie=None
-  ... 11 tones, hash 1561879d98c3bbf7
-  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.615 tie=None
-  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.625 tie=None
-case MixNeighbor(-1, 0.5) on untimed
-  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.7 tie=None
-  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.55 tie=None
-  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.65 tie=None
-  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.55 tie=None
-  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.5 tie=None
-case MixNeighbor(-1, 0.5) on empty
-case MixNeighbor(-1, 0.5) on single
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
-case MixNeighbor(3, 1.0) on line
-  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.6 tie=None
-  tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.9 tie=None
-  tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.5 tie=None
-  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.55 tie=None
-  ... 20 tones, hash d8871352eee86888
-  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.9 tie=None
-  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.95 tie=None
-case MixNeighbor(3, 1.0) on scrambled
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=0.31 tie=None
-  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.5 tie=None
-  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.99 tie=None
-  tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.050000012 tie=None
-  ... 11 tones, hash b92c2221d23e82d4
-  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.62 tie=None
-  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.63 tie=None
-case MixNeighbor(3, 1.0) on untimed
-  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.19999999 tie=None
-  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.8 tie=None
-  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.9 tie=None
-  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.2 tie=None
-  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.8 tie=None
-case MixNeighbor(3, 1.0) on empty
-case MixNeighbor(3, 1.0) on single
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
-case MixNeighbor(-8, 0.25) on line
-  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
-  tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.7 tie=None
-  tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.75 tie=None
-  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.6 tie=None
-  ... 20 tones, hash 8d52e601ae8d1fa6
-  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.92499995 tie=None
-  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.8125 tie=None
-case MixNeighbor(-8, 0.25) on scrambled
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
-  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.0 tie=None
-  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.3 tie=None
-  tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.31 tie=None
-  ... 11 tones, hash 78be1d927695dedc
-  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.465 tie=None
-  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.5475 tie=None
-case MixNeighbor(-8, 0.25) on untimed
-  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.7 tie=None
-  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.4 tie=None
-  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.9 tie=None
-  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.2 tie=None
-  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.8 tie=None
-case MixNeighbor(-8, 0.25) on empty
-case MixNeighbor(-8, 0.25) on single
   tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
 case TieToPrevious(0.04, 120000) on line
   tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
@@ -2147,19 +2147,19 @@ case vibrato#21 on single
   gesture 0.9409090909090906 PitchBend { semitones: -0.21213204 }
   gesture 0.95 PitchBend { semitones: 0.0 }
 case strum#22 on line
-  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
-  tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.7 tie=None
   tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.75 tie=None
+  tone 2 v101 [0..960000] on=0.01 off=0.45 p=64.0 vel=0.7 tie=None
+  tone 1 v101 [0..960000] on=0.02 off=0.45 p=60.0 vel=0.8 tie=None
   tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.6 tie=None
-  ... 20 tones, hash 6e89e97989463a66
+  ... 20 tones, hash 8c5c806d484ae3b0
   tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.9 tie=None
   tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.95 tie=None
 case strum#22 on scrambled
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
   tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.0 tie=None
-  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.3 tie=None
   tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.31 tie=None
-  ... 11 tones, hash df7469a12922a8b1
+  tone 37 v206 [640000..960000] on=0.012 off=0.4 p=66.0 vel=0.05 tie=None
+  tone 33 v203 [240000..480000] on=0.014 off=0.2 p=61.0 vel=0.3 tie=None
+  ... 11 tones, hash bc879deb1c703b2a
   tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.62 tie=None
   tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.63 tie=None
 case strum#22 on untimed
@@ -2172,30 +2172,30 @@ case strum#22 on empty
 case strum#22 on single
   tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
 case gate#23 on line
-  tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
-  tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.7 tie=None
-  tone 3 v101 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.75 tie=None
-  tone 4 v102 [960000..1440000] on=0.5 off=0.7375 p=62.0 vel=0.6 tie=None
-  ... 20 tones, hash 6e89e97989463a66
-  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.872494947305498 p=65.0 vel=0.9 tie=None
-  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=10.273659709056309 p=67.0 vel=0.95 tie=None
+  tone 1 v101 [0..960000] on=0.0 off=0.24456521739130435 p=60.0 vel=0.8 tie=None
+  tone 2 v101 [0..960000] on=0.0 off=0.24456521739130435 p=64.0 vel=0.7 tie=None
+  tone 3 v101 [0..960000] on=0.0 off=0.24456521739130435 p=67.0 vel=0.75 tie=None
+  tone 4 v102 [960000..1440000] on=0.5 off=0.6290760869565217 p=62.0 vel=0.6 tie=None
+  ... 20 tones, hash 4fdbe9a8343779e0
+  tone 19 v116 [13440000..15360000] on=7.498947472165661 off=8.245440665176442 p=65.0 vel=0.9 tie=None
+  tone 20 v117 [15840000..16800000] on=9.436299427628239 off=9.891386537100017 p=67.0 vel=0.95 tie=None
 case gate#23 on scrambled
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
-  tone 32 v202 [0..240000] on=0.0 off=0.1 p=60.0 vel=0.0 tie=None
-  tone 33 v203 [240000..480000] on=0.004 off=0.2 p=61.0 vel=0.3 tie=None
-  tone 34 v203 [240000..480000] on=0.004 off=0.2 p=65.0 vel=0.31 tie=None
-  ... 11 tones, hash df7469a12922a8b1
-  tone 40 v209 [5280000..5760000] on=2.75 off=3.0 p=71.0 vel=0.62 tie=None
-  tone 41 v210 [5760000..7680000] on=3.0 off=3.9 p=72.0 vel=0.63 tie=None
+  tone 31 v201 [960000..1920000] on=0.5 off=0.7445652173913043 p=62.0 vel=1.0 tie=None
+  tone 32 v202 [0..240000] on=0.0 off=0.05434782608695652 p=60.0 vel=0.0 tie=None
+  tone 33 v203 [240000..480000] on=0.004 off=0.11052173913043478 p=61.0 vel=0.3 tie=None
+  tone 34 v203 [240000..480000] on=0.004 off=0.11052173913043478 p=65.0 vel=0.31 tie=None
+  ... 11 tones, hash 9f557f3bb07ffea2
+  tone 40 v209 [5280000..5760000] on=2.75 off=2.885869565217391 p=71.0 vel=0.62 tie=None
+  tone 41 v210 [5760000..7680000] on=3.0 off=3.4891304347826084 p=72.0 vel=0.63 tie=None
 case gate#23 on untimed
-  tone 51 v1051 [0..0] on=0.1 off=0.5 p=75.5 vel=0.7 tie=None
-  tone 52 v1052 [0..0] on=0.55 off=0.9 p=76.0 vel=0.4 tie=None
-  tone 53 v1053 [0..0] on=1.2 off=1.3 p=76.5 vel=0.9 tie=None
-  tone 54 v1054 [0..0] on=1.31 off=2.0 p=77.0 vel=0.2 tie=None
-  tone 55 v1055 [0..0] on=1.31 off=2.0 p=77.5 vel=0.8 tie=None
+  tone 51 v1051 [0..0] on=0.1 off=0.3173913043478261 p=75.5 vel=0.7 tie=None
+  tone 52 v1052 [0..0] on=0.55 off=0.7402173913043478 p=76.0 vel=0.4 tie=None
+  tone 53 v1053 [0..0] on=1.2 off=1.2543478260869565 p=76.5 vel=0.9 tie=None
+  tone 54 v1054 [0..0] on=1.31 off=1.685 p=77.0 vel=0.2 tie=None
+  tone 55 v1055 [0..0] on=1.31 off=1.685 p=77.5 vel=0.8 tie=None
 case gate#23 on empty
 case gate#23 on single
-  tone 31 v201 [960000..1920000] on=0.5 off=0.95 p=62.0 vel=1.0 tie=None
+  tone 31 v201 [960000..1920000] on=0.5 off=0.7445652173913043 p=62.0 vel=1.0 tie=None
 case slur_releases on line
   tone 1 v101 [0..960000] on=0.0 off=0.45 p=60.0 vel=0.8 tie=None
   tone 2 v101 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.7 tie=None
@@ -2450,13 +2450,13 @@ case displace_slur_vibrato on single
   gesture 0.9309090909090906 PitchBend { semitones: -0.21213204 }
   gesture 0.94 PitchBend { semitones: 0.0 }
 case everything on line
-  tone 15029347322855830264 v14781002095355839157 [0..960000] on=0.0 off=0.002475 p=60.0 vel=0.13521041 tie=None
-  tone 13885883638245669167 v17000879421308124996 [0..960000] on=0.0 off=0.002475 p=64.0 vel=0.13701525 tie=Some((15029347322855830264, 0.04))
-  tone 15199760359944349944 v17803418470263233728 [0..960000] on=0.0 off=0.002475 p=67.0 vel=0.10037581 tie=Some((13885883638245669167, 0.04))
-  tone 13510856723677370931 v10143391372305866062 [0..960000] on=0.002475 off=0.10247500000000001 p=72.0 vel=0.054084163 tie=Some((15199760359944349944, 0.04))
-  ... 320 tones, hash 0b87060d5cb53cc3
-  tone 17351139533683021966 v13460807480449707271 [15840000..16800000] on=10.12205627976482 off=10.24766032197903 p=67.0 vel=0.21289459 tie=Some((11184477339469772677, 0.04))
-  tone 16876093880413898439 v12900003104231823188 [15840000..16800000] on=10.24766032197903 off=10.34766032197903 p=79.0 vel=0.085157834 tie=Some((17351139533683021966, 0.04))
+  tone 15029347322855830264 v14781002095355839157 [0..960000] on=0.0 off=0.001345108695652174 p=60.0 vel=0.13521041 tie=None
+  tone 13885883638245669167 v17000879421308124996 [0..960000] on=0.0 off=0.001345108695652174 p=64.0 vel=0.13701525 tie=Some((15029347322855830264, 0.04))
+  tone 15199760359944349944 v17803418470263233728 [0..960000] on=0.0 off=0.001345108695652174 p=67.0 vel=0.10037581 tie=Some((13885883638245669167, 0.04))
+  tone 13510856723677370931 v10143391372305866062 [0..960000] on=0.002475 off=0.05682282608695652 p=72.0 vel=0.054084163 tie=Some((15199760359944349944, 0.04))
+  ... 320 tones, hash 915a831158c0ff3b
+  tone 17351139533683021966 v13460807480449707271 [15840000..16800000] on=10.12205627976482 off=10.190319346185586 p=67.0 vel=0.21289459 tie=Some((11184477339469772677, 0.04))
+  tone 16876093880413898439 v12900003104231823188 [15840000..16800000] on=10.24766032197903 off=10.302008148065987 p=79.0 vel=0.085157834 tie=Some((17351139533683021966, 0.04))
   gesture 0.0 ControlChange { cc: 64, value: 0.8 }
   gesture 0.0 ControlChange { cc: 64, value: 0.0 }
   gesture 0.011000000000000001 ControlChange { cc: 64, value: 0.8 }
@@ -2468,13 +2468,13 @@ case everything on line
   warning ClampedAtStart { modifier: "flam", tone_id: DefId(13885883638245669167), lost_s: 0.018999999999999996 }
   warning ClampedAtStart { modifier: "flam", tone_id: DefId(15199760359944349944), lost_s: 0.018999999999999996 }
 case everything on scrambled
-  tone 17154389751587283697 v16131029378790744081 [0..240000] on=0.0 off=0.002475 p=60.0 vel=0.05 tie=None
-  tone 16381695287002707040 v15786189820419856713 [240000..480000] on=0.0 off=0.0061137595876044806 p=61.0 vel=0.08258632 tie=Some((17154389751587283697, 0.04))
-  tone 17111363999689467500 v9495749601932406698 [0..240000] on=0.002475 off=0.10247500000000001 p=72.0 vel=0.05 tie=Some((16381695287002707040, 0.04))
-  tone 9913919047487064008 v15675554491973145682 [0..240000] on=0.0027500000000000003 off=0.00495 p=60.0 vel=0.05 tie=Some((17111363999689467500, 0.04))
-  ... 176 tones, hash 4066c29dca21c852
-  tone 13769974834479957267 v15993563993112959932 [5760000..7680000] on=3.642794279301627 off=3.7777942793016273 p=72.0 vel=0.16175109 tie=Some((14083519023174494351, 0.04))
-  tone 9577673378905645163 v12601300330740019782 [5760000..7680000] on=3.7777942793016273 off=3.8777942793016273 p=84.0 vel=0.06470044 tie=Some((13769974834479957267, 0.04))
+  tone 17154389751587283697 v16131029378790744081 [0..240000] on=0.0 off=0.001345108695652174 p=60.0 vel=0.05 tie=None
+  tone 16381695287002707040 v15786189820419856713 [240000..480000] on=0.0 off=0.003322695428045913 p=61.0 vel=0.08258632 tie=Some((17154389751587283697, 0.04))
+  tone 17111363999689467500 v9495749601932406698 [0..240000] on=0.002475 off=0.05682282608695652 p=72.0 vel=0.05 tie=Some((16381695287002707040, 0.04))
+  tone 9913919047487064008 v15675554491973145682 [0..240000] on=0.0027500000000000003 off=0.003945652173913044 p=60.0 vel=0.05 tie=Some((17111363999689467500, 0.04))
+  ... 176 tones, hash 8b57cbaa0c8fe6b2
+  tone 13769974834479957267 v15993563993112959932 [5760000..7680000] on=3.642794279301627 off=3.7161638445190186 p=72.0 vel=0.16175109 tie=Some((14083519023174494351, 0.04))
+  tone 9577673378905645163 v12601300330740019782 [5760000..7680000] on=3.7777942793016273 off=3.832142105388584 p=84.0 vel=0.06470044 tie=Some((13769974834479957267, 0.04))
   gesture 0.0 ControlChange { cc: 64, value: 0.8 }
   gesture 0.0 ControlChange { cc: 64, value: 0.0 }
   gesture 0.01005525669681287 ControlChange { cc: 64, value: 0.8 }
@@ -2485,13 +2485,13 @@ case everything on scrambled
   warning ClampedAtStart { modifier: "flam", tone_id: DefId(17154389751587283697), lost_s: 0.018999999999999996 }
   warning ClampedAtStart { modifier: "flam", tone_id: DefId(16381695287002707040), lost_s: 0.0028277351662023067 }
 case everything on untimed
-  tone 11189595224769134875 v17188373073223882836 [0..0] on=0.06897675500555486 off=0.07572675500555487 p=75.5 vel=0.08866639 tie=None
-  tone 14567925047441654278 v10855208004942116679 [0..0] on=0.07572675500555487 off=0.17572675500555487 p=87.5 vel=0.05 tie=Some((11189595224769134875, 0.04))
-  tone 10055736063527714556 v12990382674037599561 [0..0] on=0.07647675500555487 off=0.08247675500555486 p=75.5 vel=0.10837003 tie=Some((14567925047441654278, 0.04))
-  tone 18274231120433350251 v17525671682935793330 [0..0] on=0.08247675500555486 off=0.18247675500555488 p=87.5 vel=0.05 tie=Some((10055736063527714556, 0.04))
-  ... 80 tones, hash ba0b47fd8bbed859
-  tone 15250830341350455152 v15526358641953068420 [0..0] on=1.9248024685267402 off=2.0248024685267403 p=89.0 vel=0.053840972 tie=Some((17036071782454717680, 0.04))
-  tone 18188296157563868596 v16943832818747014771 [0..0] on=1.9507276056241727 off=2.050727605624173 p=89.5 vel=0.120000005 tie=Some((15250830341350455152, 0.04))
+  tone 11189595224769134875 v17188373073223882836 [0..0] on=0.06897675500555486 off=0.07264523326642443 p=75.5 vel=0.08866639 tie=None
+  tone 14567925047441654278 v10855208004942116679 [0..0] on=0.07572675500555487 off=0.13007458109251138 p=87.5 vel=0.05 tie=Some((11189595224769134875, 0.04))
+  tone 10055736063527714556 v12990382674037599561 [0..0] on=0.07647675500555487 off=0.07973762457077226 p=75.5 vel=0.10837003 tie=Some((14567925047441654278, 0.04))
+  tone 18274231120433350251 v17525671682935793330 [0..0] on=0.08247675500555486 off=0.1368245810925114 p=87.5 vel=0.05 tie=Some((10055736063527714556, 0.04))
+  ... 80 tones, hash 366115ccfa40eceb
+  tone 15250830341350455152 v15526358641953068420 [0..0] on=1.9248024685267402 off=1.9791502946136967 p=89.0 vel=0.053840972 tie=Some((17036071782454717680, 0.04))
+  tone 18188296157563868596 v16943832818747014771 [0..0] on=1.9507276056241727 off=2.0050754317111292 p=89.5 vel=0.120000005 tie=Some((15250830341350455152, 0.04))
   gesture 0.06897675500555486 ControlChange { cc: 64, value: 0.8 }
   gesture 0.03247675500555486 ControlChange { cc: 64, value: 0.0 }
   gesture 0.08247675500555486 ControlChange { cc: 64, value: 0.8 }
@@ -2501,13 +2501,13 @@ case everything on untimed
   gesture 1.7954776056241726 PitchBend { semitones: 0.0 }
 case everything on empty
 case everything on single
-  tone 17291029795561347669 v9407296254551457069 [960000..1920000] on=0.5409182571612562 off=0.5476682571612562 p=62.0 vel=0.28363502 tie=None
-  tone 12621318359081196753 v13809305333928143913 [960000..1920000] on=0.5476682571612562 off=0.6476682571612562 p=74.0 vel=0.11345401 tie=Some((17291029795561347669, 0.04))
-  tone 13056682609816473151 v15346432441834617235 [960000..1920000] on=0.5484182571612561 off=0.5544182571612561 p=62.0 vel=0.34666502 tie=Some((12621318359081196753, 0.04))
-  tone 16589854332090955642 v13575718301707263400 [960000..1920000] on=0.5544182571612561 off=0.6544182571612561 p=74.0 vel=0.13866602 tie=Some((13056682609816473151, 0.04))
-  ... 16 tones, hash 8a69ad8cac19609d
-  tone 13701505338462932375 v9571548780942074020 [960000..1920000] on=0.9084182571612561 off=0.9759182571612561 p=62.0 vel=0.94545 tie=Some((13497207139360805016, 0.04))
-  tone 10635371010781930525 v17895124967303578516 [960000..1920000] on=0.9759182571612561 off=1.0759182571612562 p=74.0 vel=0.37818 tie=Some((13701505338462932375, 0.04))
+  tone 17291029795561347669 v9407296254551457069 [960000..1920000] on=0.5409182571612562 off=0.5445867354221258 p=62.0 vel=0.28363502 tie=None
+  tone 12621318359081196753 v13809305333928143913 [960000..1920000] on=0.5476682571612562 off=0.6020160832482128 p=74.0 vel=0.11345401 tie=Some((17291029795561347669, 0.04))
+  tone 13056682609816473151 v15346432441834617235 [960000..1920000] on=0.5484182571612561 off=0.5516791267264736 p=62.0 vel=0.34666502 tie=Some((12621318359081196753, 0.04))
+  tone 16589854332090955642 v13575718301707263400 [960000..1920000] on=0.5544182571612561 off=0.6087660832482127 p=74.0 vel=0.13866602 tie=Some((13056682609816473151, 0.04))
+  ... 16 tones, hash d81f457dc1c95fd3
+  tone 13701505338462932375 v9571548780942074020 [960000..1920000] on=0.9084182571612561 off=0.9451030397699518 p=62.0 vel=0.94545 tie=Some((13497207139360805016, 0.04))
+  tone 10635371010781930525 v17895124967303578516 [960000..1920000] on=0.9759182571612561 off=1.0302660832482127 p=74.0 vel=0.37818 tie=Some((13701505338462932375, 0.04))
   gesture 0.5409182571612562 ControlChange { cc: 64, value: 0.8 }
   gesture 0.5044182571612561 ControlChange { cc: 64, value: 0.0 }
   gesture 0.5544182571612561 ControlChange { cc: 64, value: 0.8 }
@@ -2521,14 +2521,14 @@ case voicings on mixed
   tone 10 v1 [0..960000] on=0.0 off=0.45 p=64.0 vel=0.5 tie=None
   tone 12 v1 [0..960000] on=0.0 off=0.45 p=67.0 vel=0.7 tie=None
   tone 20 v2 [960000..1440000] on=0.5 off=0.73 p=52.0 vel=0.5 tie=None
-  ... 22 tones, hash 2fb9548dcccc3d69
-  tone 70 v7 [11040000..11177142] on=5.752 off=5.75 p=62.0 vel=0.5 tie=None
-  tone 71 v7 [11040000..11177142] on=5.754 off=5.75 p=62.0 vel=0.6 tie=None
+  ... 22 tones, hash 15ba86d11218a9a4
+  tone 70 v7 [11040000..11177142] on=5.75 off=5.75 p=62.0 vel=0.5 tie=None
+  tone 71 v7 [11040000..11177142] on=5.75 off=5.75 p=62.0 vel=0.6 tie=None
 case voicings on default
   tone 11 v1 [0..960000] on=0.0 off=0.0 p=60.0 vel=0.6 tie=None
   tone 10 v1 [0..960000] on=0.0 off=0.0 p=64.0 vel=0.5 tie=None
   tone 12 v1 [0..960000] on=0.0 off=0.0 p=67.0 vel=0.7 tie=None
   tone 20 v2 [960000..1440000] on=0.0 off=0.0 p=52.0 vel=0.5 tie=None
-  ... 22 tones, hash d8911c1cb6b3dfe6
-  tone 70 v7 [11040000..11177142] on=0.002 off=0.0 p=62.0 vel=0.5 tie=None
-  tone 71 v7 [11040000..11177142] on=0.004 off=0.0 p=62.0 vel=0.6 tie=None
+  ... 22 tones, hash b9966a6f2db4fc78
+  tone 70 v7 [11040000..11177142] on=0.0 off=0.0 p=62.0 vel=0.5 tie=None
+  tone 71 v7 [11040000..11177142] on=0.0 off=0.0 p=62.0 vel=0.6 tie=None

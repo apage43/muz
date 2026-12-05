@@ -1555,7 +1555,6 @@ mod tests {
                         velocity: 0.8,
                         tie_from: None,
                     }],
-                    strum: None,
                     gate: 1.0,
                 },
                 // Inside bar 2
@@ -1572,7 +1571,6 @@ mod tests {
                         velocity: 0.85,
                         tie_from: None,
                     }],
-                    strum: None,
                     gate: 0.9,
                 },
             ],

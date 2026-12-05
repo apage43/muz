@@ -23,8 +23,8 @@ use muz_types::{
     ByteSpan, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec,
     Diagnostic, DiagnosticSeverity, FormSpine, KitSpec, KitVoiceSource, KitVoiceSpec, Meter,
     NodeId, ParamIdx, ParamSpec, ProceduralIrSpec, RackBranchSpec, RackModSource, RackModSpec,
-    RackModTarget, RackSpec, SampleZoneSpec, ScoreTick, Seconds, SendRoute, SfzProgramOptions,
-    StrumDirection, VoiceMode, WarpMode,
+    RackModTarget, RackSpec, SampleZoneSpec, ScoreTick, SendRoute, SfzProgramOptions, VoiceMode,
+    WarpMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -483,7 +483,6 @@ pub struct PatternNote {
     pub glide_s: f64,
     pub slur: bool,
     pub tie: bool,
-    pub strum: Option<(StrumDirection, Seconds)>,
     pub express: BTreeMap<String, ExpressCurve>,
     pub cc: Vec<(u8, f32)>,
     pub bend: Option<f32>,
@@ -682,7 +681,6 @@ impl PatternNote {
             glide_s: 0.0,
             slur: false,
             tie: false,
-            strum: None,
             express: BTreeMap::new(),
             cc: Vec::new(),
             bend: None,
@@ -1850,6 +1848,7 @@ impl Evaluator {
                 value: beats,
                 min: min as f64 / CANONICAL_PPQ as f64,
                 max: f64::INFINITY,
+                unit: crate::perf_meta::ArgUnit::Beats,
             });
         }
         Ok(ticks)
@@ -3387,6 +3386,7 @@ impl Evaluator {
                             value: end,
                             min: start,
                             max: f64::INFINITY,
+                            unit: crate::perf_meta::ArgUnit::Plain,
                         });
                     }
                     let (start, end) = (
@@ -3878,6 +3878,7 @@ impl Evaluator {
                         value: count as f64,
                         min: 0.0,
                         max: limit as f64,
+                        unit: crate::perf_meta::ArgUnit::Whole,
                     });
                 }
                 let mut out = Vec::new();
@@ -4893,7 +4894,6 @@ impl Evaluator {
                         glide_s: 0.0,
                         slur,
                         tie: false,
-                        strum: None,
                         express,
                         cc: Vec::new(),
                         bend: None,
@@ -4944,7 +4944,6 @@ impl Evaluator {
                         glide_s: 0.0,
                         slur: false,
                         tie: false,
-                        strum: None,
                         express: BTreeMap::new(),
                         cc: Vec::new(),
                         bend: None,
@@ -5102,7 +5101,6 @@ impl Evaluator {
                                 glide_s: 0.0,
                                 slur: false,
                                 tie: false,
-                                strum: None,
                                 express: BTreeMap::new(),
                                 cc: Vec::new(),
                                 bend: None,
@@ -5991,6 +5989,7 @@ impl Evaluator {
                 value: number,
                 min: decimal(min),
                 max: decimal(max),
+                unit: crate::perf_meta::ArgUnit::Plain,
             });
         }
         Ok(Some(number as f32))
@@ -7256,7 +7255,7 @@ impl Evaluator {
                                     *grace,
                                 ),
                                 ScoreItem::Rest { duration, .. } => {
-                                    self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+                                    self.flush_graces(&mut graces, cursor, None, &mut notes);
                                     if let Some(d) = duration {
                                         current_dur = duration_spec_to_ticks(*d);
                                     }
@@ -7265,7 +7264,7 @@ impl Evaluator {
                                     continue;
                                 }
                                 ScoreItem::Interpolation { .. } => {
-                                    self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+                                    self.flush_graces(&mut graces, cursor, None, &mut notes);
                                     (&[][..], &None, &Vec::new(), false, false, false)
                                 }
                             };
@@ -7306,7 +7305,6 @@ impl Evaluator {
                                     &mut graces,
                                     cursor,
                                     Some(current_dur),
-                                    frame,
                                     &mut notes,
                                 );
                                 self.push_gliding_pattern_notes(
@@ -7315,7 +7313,6 @@ impl Evaluator {
                                     current_dur - stolen,
                                     &ann,
                                     in_slur,
-                                    frame,
                                     &mut notes,
                                 );
                                 if ann.hairpin.is_some() {
@@ -7365,14 +7362,13 @@ impl Evaluator {
                                             dur_ticks: current_dur,
                                             pitch: PitchSpec::Midi(m),
                                             velocity: current_vel,
-                                            gate: frame.default_gate,
+                                            gate: DEFAULT_GATE,
                                             vocal: VocalNoteMeta::default(),
                                             tags: Vec::new(),
                                             articulation: String::new(),
                                             glide_s: 0.0,
                                             slur: in_slur,
                                             tie: false,
-                                            strum: frame.strum,
                                             express: BTreeMap::new(),
                                             cc: Vec::new(),
                                             bend: None,
@@ -7419,7 +7415,7 @@ impl Evaluator {
                 }
             }
         }
-        self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+        self.flush_graces(&mut graces, cursor, None, &mut notes);
 
         Ok(PatternVal {
             notes,
@@ -7440,7 +7436,6 @@ impl Evaluator {
         graces: &mut Vec<(&[GlidingPitch], EvalNoteAnn, bool)>,
         at: i64,
         room: Option<i64>,
-        frame: &ScoreFrame,
         notes: &mut Vec<PatternNote>,
     ) -> i64 {
         if graces.is_empty() {
@@ -7453,15 +7448,7 @@ impl Evaluator {
         };
         for (i, (pitches, ann, slur)) in graces.drain(..).enumerate() {
             let first = notes.len();
-            self.push_gliding_pattern_notes(
-                pitches,
-                at + i as i64 * each,
-                each,
-                &ann,
-                slur,
-                frame,
-                notes,
-            );
+            self.push_gliding_pattern_notes(pitches, at + i as i64 * each, each, &ann, slur, notes);
             for n in &mut notes[first..] {
                 n.tags.push(GRACE_TAG.to_owned());
             }
@@ -7601,7 +7588,7 @@ impl Evaluator {
                 start: ScoreTick(start.0 + offset),
                 fallback: self.default_meter,
             };
-            let mut frame = ScoreFrame::placed(grid, DEFAULT_GATE, None);
+            let mut frame = ScoreFrame::placed(grid);
             let prev = std::mem::replace(&mut self.current_module, module.clone());
             let read = self.eval_drums_block_framed(block, locals, &mut frame);
             self.current_module = prev;
@@ -7730,7 +7717,6 @@ impl Evaluator {
                                 glide_s: 0.0,
                                 slur: false,
                                 tie: false,
-                                strum: None,
                                 express: BTreeMap::new(),
                                 cc: Vec::new(),
                                 bend: None,
@@ -8067,7 +8053,6 @@ impl Evaluator {
         dur: i64,
         ann: &EvalNoteAnn,
         in_slur: bool,
-        frame: &ScoreFrame,
         out: &mut Vec<PatternNote>,
     ) {
         let spec = |atom: &PitchAtom| match atom {
@@ -8086,7 +8071,7 @@ impl Evaluator {
             },
         };
         let articulation = ann.articulations.join("+");
-        let gate = (frame.default_gate * ann.gate_scale).clamp(0.05, 1.0);
+        let gate = (DEFAULT_GATE * ann.gate_scale).clamp(0.05, 1.0);
         let note = |pitch: PitchSpec, at: i64, dur: i64, vg: u64| PatternNote {
             at_ticks: at,
             dur_ticks: dur,
@@ -8099,7 +8084,6 @@ impl Evaluator {
             glide_s: ann.glide_s,
             slur: in_slur || ann.slur,
             tie: false,
-            strum: frame.strum,
             express: BTreeMap::new(),
             cc: ann.cc.clone(),
             bend: ann.bend,
@@ -8145,7 +8129,6 @@ impl Evaluator {
             if is_mute {
                 n.velocity *= 0.3;
                 n.gate = 0.15;
-                n.strum = None;
             }
             out.push(n);
         }
@@ -8389,15 +8372,6 @@ fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), Modifie
     match v {
         Value::Modifier(m) => {
             m.check()?;
-            if let PerformModifier::Gate { ratio } = m {
-                for n in &mut p.notes {
-                    n.gate = ratio as f32;
-                }
-            } else if let PerformModifier::Strum { direction, step_s } = m {
-                for n in &mut p.notes {
-                    n.strum = Some((direction, Seconds(step_s)));
-                }
-            }
             p.modifiers.push(m);
             Ok(())
         }

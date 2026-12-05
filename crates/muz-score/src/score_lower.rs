@@ -40,7 +40,7 @@ use crate::perf_meta::{ScoreGesture, TonePerformanceMeta};
 use crate::{PitchSpec, ScoreEvent, ToneAtom};
 use muz_types::{
     Bar, ByteSpan, ChordSpec, DefId, FormSpine, KeyMode, KeySignature, Meter, PitchClass,
-    ScoreTick, Seconds, StrumDirection, TieFrom,
+    ScoreTick, Seconds, TieFrom,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -193,10 +193,6 @@ pub struct ScoreIssue {
 /// The context a `score` or `drums` block is read in.
 pub struct ScoreFrame<'a> {
     pub grid: BarGrid<'a>,
-    /// Gate of a note without articulation (from `with gate(...)` on a part block).
-    pub default_gate: f32,
-    /// Strum of every chord (from `with strum(...)` on a part block).
-    pub strum: Option<(StrumDirection, Seconds)>,
     /// Collect problems in `issues` and go on, instead of failing at the first.
     collect: bool,
     pub issues: Vec<ScoreIssue>,
@@ -209,8 +205,6 @@ impl<'a> ScoreFrame<'a> {
     pub fn value() -> Self {
         Self {
             grid: BarGrid::Default,
-            default_gate: DEFAULT_GATE,
-            strum: None,
             collect: false,
             issues: Vec::new(),
             bars: Vec::new(),
@@ -218,15 +212,9 @@ impl<'a> ScoreFrame<'a> {
     }
 
     /// A part block: problems are collected with their spans.
-    pub fn placed(
-        grid: BarGrid<'a>,
-        default_gate: f32,
-        strum: Option<(StrumDirection, Seconds)>,
-    ) -> Self {
+    pub fn placed(grid: BarGrid<'a>) -> Self {
         Self {
             grid,
-            default_gate,
-            strum,
             collect: true,
             issues: Vec::new(),
             bars: Vec::new(),
@@ -748,7 +736,6 @@ fn build_events(pl: &Placement, out: &mut Placed) {
             at: ScoreTick(at),
             dur,
             tones,
-            strum: first.strum,
             gate: first.gate,
         });
     }

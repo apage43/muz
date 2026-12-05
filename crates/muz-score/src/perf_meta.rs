@@ -105,6 +105,10 @@ pub enum PerformModifier {
     AccentBarStart {
         boost: f32,
     },
+    /// Moves each velocity towards the mean of the notes either side, by `weight`.
+    SmoothVelocity {
+        weight: f32,
+    },
     /// A pure `.mz` function written in `with` position, lowered for the performance layer.
     Function(Box<crate::perform_fn::PerformFn>),
 }
@@ -119,14 +123,91 @@ pub enum ModifierError {
     /// A lowered performance function that breaks the rules the performance layer relies
     /// on (only a hand-built one can).
     InvalidFunction { reason: &'static str },
-    /// The value is not finite or lies outside `min..=max`.
+    /// The value is not finite or lies outside `min..=max` (or, for [`ArgUnit::Whole`], is
+    /// not a whole number).
     OutOfRange {
         modifier: &'static str,
         arg: &'static str,
         value: f64,
         min: f64,
         max: f64,
+        unit: ArgUnit,
     },
+}
+
+/// What a modifier argument measures, so that a message shows a value with its unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgUnit {
+    /// A plain number or a ratio.
+    Plain,
+    /// A whole number.
+    Whole,
+    Seconds,
+    Beats,
+    Hz,
+    Cents,
+    Semitones,
+}
+
+impl ArgUnit {
+    /// `value` in this unit, readably: `-5 ms`, `0.5 beats`, `1e308 s`.
+    pub fn show(self, value: f64) -> String {
+        if !value.is_finite() {
+            return readable_number(value);
+        }
+        match self {
+            Self::Plain | Self::Whole => readable_number(value),
+            Self::Seconds if value != 0.0 && value.abs() < 1.0 => {
+                format!("{} ms", readable_number(value * 1000.0))
+            }
+            Self::Seconds => format!("{} s", readable_number(value)),
+            Self::Beats => format!("{} beats", readable_number(value)),
+            Self::Hz => format!("{} Hz", readable_number(value)),
+            Self::Cents => format!("{} cents", readable_number(value)),
+            Self::Semitones => format!("{} st", readable_number(value)),
+        }
+    }
+
+    /// The range `min..=max` in words, an infinite end left open: `between 0 and 1`, `at
+    /// least 0 s`, `a finite number`.
+    pub fn range(self, min: f64, max: f64) -> String {
+        let span = match (min.is_finite(), max.is_finite()) {
+            (true, true) => format!("between {} and {}", self.show(min), self.show(max)),
+            (true, false) => format!("at least {}", self.show(min)),
+            (false, true) => format!("at most {}", self.show(max)),
+            (false, false) => return "a finite number".to_owned(),
+        };
+        match self {
+            Self::Whole => format!("a whole number {span}"),
+            _ => span,
+        }
+    }
+}
+
+/// A number as a person writes it: whole numbers in full, very large or very small ones
+/// in exponent form with at most seven significant digits (`1e308`), others with at most
+/// six decimals and no trailing zeros.
+pub fn readable_number(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf" } else { "-inf" }.to_owned();
+    }
+    let magnitude = value.abs();
+    if value.fract() == 0.0 && magnitude < 1e15 {
+        return format!("{value:.0}");
+    }
+    if magnitude >= 1e6 || magnitude < 1e-4 {
+        // Seven significant digits: a bound such as one tick in beats reads `1.041667e-6`,
+        // not every digit of its binary value.
+        let written = format!("{value:.6e}");
+        let (mantissa, exponent) = written.split_once('e').unwrap_or((&written, "0"));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
+    }
+    let fixed = format!("{value:.6}");
+    fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 impl ModifierError {
@@ -158,18 +239,13 @@ impl std::fmt::Display for ModifierError {
                 value,
                 min,
                 max,
-            } => {
-                write!(f, "`{modifier}` argument `{arg}` is {value}; ")?;
-                if max.is_finite() && min.is_finite() {
-                    write!(f, "expected {min} to {max}")
-                } else if min.is_finite() {
-                    write!(f, "expected a finite value of at least {min}")
-                } else if max.is_finite() {
-                    write!(f, "expected a finite value of at most {max}")
-                } else {
-                    write!(f, "expected a finite value")
-                }
-            }
+                unit,
+            } => write!(
+                f,
+                "`{modifier}` argument `{arg}` is {}; expected {}",
+                unit.show(*value),
+                unit.range(*min, *max)
+            ),
         }
     }
 }
@@ -198,6 +274,7 @@ impl PerformModifier {
             Self::Vibrato { .. } => "vibrato",
             Self::Slur { .. } => "slur",
             Self::AccentBarStart { .. } => "accent_bar_start",
+            Self::SmoothVelocity { .. } => "smooth_velocity",
             Self::Function(_) => "fn",
         }
     }
@@ -206,8 +283,9 @@ impl PerformModifier {
     /// clamped out of sight. Every constructor and the performance layer call this.
     pub fn check(&self) -> Result<(), ModifierError> {
         let modifier = self.name();
-        let within = |arg: &'static str, value: f64, min: f64, max: f64| {
-            if value.is_finite() && value >= min && value <= max {
+        let within_unit = |arg: &'static str, value: f64, min: f64, max: f64, unit: ArgUnit| {
+            let whole = unit != ArgUnit::Whole || value.fract() == 0.0;
+            if value.is_finite() && value >= min && value <= max && whole {
                 Ok(())
             } else {
                 Err(ModifierError::OutOfRange {
@@ -216,22 +294,26 @@ impl PerformModifier {
                     value,
                     min,
                     max,
+                    unit,
                 })
             }
         };
+        let within = |arg, value, min, max| within_unit(arg, value, min, max, ArgUnit::Plain);
+        let seconds = |arg, value, min, max| within_unit(arg, value, min, max, ArgUnit::Seconds);
+        let beats = |arg, value, min, max| within_unit(arg, value, min, max, ArgUnit::Beats);
         const ANY: f64 = f64::INFINITY;
         match self {
-            Self::Strum { step_s, .. } => within("step", *step_s, 0.0, ANY),
+            Self::Strum { step_s, .. } => seconds("step", *step_s, 0.0, ANY),
             Self::Gate { ratio } => within("ratio", *ratio, 0.01, 2.0),
             Self::Humanize {
                 timing_s, velocity, ..
             } => {
-                within("time", *timing_s, 0.0, ANY)?;
+                seconds("time", *timing_s, 0.0, ANY)?;
                 within("vel", f64::from(*velocity), 0.0, 1.0)
             }
             Self::Swing { ratio, grid_beats } => {
                 within("ratio", *ratio, 0.0, 1.0)?;
-                within("grid", *grid_beats, MIN_GRID_BEATS, ANY)
+                beats("grid", *grid_beats, MIN_GRID_BEATS, ANY)
             }
             Self::Groove {
                 timing_offsets_s,
@@ -239,26 +321,26 @@ impl PerformModifier {
                 grid_beats,
             } => {
                 for off in timing_offsets_s {
-                    within("timing", *off, -ANY, ANY)?;
+                    seconds("timing", *off, -ANY, ANY)?;
                 }
                 for scale in velocity_scales {
                     within("velocities", f64::from(*scale), 0.0, ANY)?;
                 }
-                within("grid", *grid_beats, MIN_GRID_BEATS, ANY)
+                beats("grid", *grid_beats, MIN_GRID_BEATS, ANY)
             }
-            Self::Displace { offset_s } => within("offset", *offset_s, -ANY, ANY),
+            Self::Displace { offset_s } => seconds("offset", *offset_s, -ANY, ANY),
             Self::Rubato {
                 amount_s,
                 period_beats,
             } => {
-                within("amount", *amount_s, -ANY, ANY)?;
-                within("period", *period_beats, MIN_GRID_BEATS, ANY)
+                seconds("amount", *amount_s, -ANY, ANY)?;
+                beats("period", *period_beats, MIN_GRID_BEATS, ANY)
             }
             Self::Flam {
                 grace_offset_s,
                 velocity_scale,
             } => {
-                within("offset", *grace_offset_s, 0.0, ANY)?;
+                seconds("offset", *grace_offset_s, 0.0, ANY)?;
                 within("velocity", f64::from(*velocity_scale), 0.0, ANY)
             }
             Self::Roll {
@@ -266,7 +348,13 @@ impl PerformModifier {
                 start_vel_scale,
                 end_vel_scale,
             } => {
-                within("subdivisions", f64::from(*subdivisions), 2.0, 256.0)?;
+                within_unit(
+                    "subdivisions",
+                    f64::from(*subdivisions),
+                    2.0,
+                    256.0,
+                    ArgUnit::Whole,
+                )?;
                 within("start", f64::from(*start_vel_scale), 0.0, ANY)?;
                 within("end", f64::from(*end_vel_scale), 0.0, ANY)
             }
@@ -282,8 +370,8 @@ impl PerformModifier {
                 re_pedal_gap_s,
                 half_pedal,
             } => {
-                within("cc", f64::from(*cc), 0.0, 127.0)?;
-                within("gap", *re_pedal_gap_s, 0.0, ANY)?;
+                within_unit("cc", f64::from(*cc), 0.0, 127.0, ArgUnit::Whole)?;
+                seconds("gap", *re_pedal_gap_s, 0.0, ANY)?;
                 within("level", f64::from(*half_pedal), 0.0, 1.0)
             }
             Self::Releases {
@@ -291,21 +379,28 @@ impl PerformModifier {
                 velocity_scale,
                 duration_s,
             } => {
-                within("offset", *release_pitch_offset, -ANY, ANY)?;
+                within_unit(
+                    "offset",
+                    *release_pitch_offset,
+                    -ANY,
+                    ANY,
+                    ArgUnit::Semitones,
+                )?;
                 within("velocity", f64::from(*velocity_scale), 0.0, ANY)?;
-                within("dur", *duration_s, 0.001, ANY)
+                seconds("dur", *duration_s, 0.001, ANY)
             }
             Self::Vibrato {
                 rate_hz,
                 depth_cents,
                 delay_s,
             } => {
-                within("rate", *rate_hz, 0.01, ANY)?;
-                within("depth", *depth_cents, 0.0, ANY)?;
-                within("delay", *delay_s, 0.0, ANY)
+                within_unit("rate", *rate_hz, 0.01, ANY, ArgUnit::Hz)?;
+                within_unit("depth", *depth_cents, 0.0, ANY, ArgUnit::Cents)?;
+                seconds("delay", *delay_s, 0.0, ANY)
             }
-            Self::Slur { glide_s } => within("glide", *glide_s, 0.0, ANY),
+            Self::Slur { glide_s } => seconds("glide", *glide_s, 0.0, ANY),
             Self::AccentBarStart { boost } => within("boost", f64::from(*boost), -1.0, 1.0),
+            Self::SmoothVelocity { weight } => within("weight", f64::from(*weight), 0.0, 1.0),
             Self::Function(f) => f
                 .check()
                 .map_err(|reason| ModifierError::InvalidFunction { reason }),

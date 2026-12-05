@@ -105,7 +105,7 @@ fn W_vm_neighbour_reads_see_the_table_as_the_kernel_found_it() {
     tones[0].velocity = 1.0;
     // Within one kernel, a row reads the velocity its neighbour had when the kernel began,
     // not the one the kernel just wrote: nothing cascades along the table.
-    let copy_previous = builtin::mix_neighbor_velocity(-1, 1.0);
+    let copy_previous = mix_neighbor(-1, 1.0);
     let once = PerformProgram::new(vec![copy_previous.clone()], Vec::new());
     let mut performed = tones.clone();
     run(&once, &mut performed).unwrap();
@@ -241,23 +241,24 @@ fn W_vm_every_builtin_verifies() {
         builtin::swing(0.6, CANONICAL_PPQ / 2),
         builtin::displace(0.01),
         builtin::rubato(0.02, 4.0),
-        builtin::gate_scale(0.8),
+        builtin::gate(0.8),
         builtin::accent_bar_start(0.1),
         builtin::groove_timing(&[0.01, 0.0], CANONICAL_PPQ / 4, &mut consts),
         builtin::groove_velocity(&[1.0, 0.9], CANONICAL_PPQ / 4, &mut consts),
         builtin::vibrato(5.0, 20.0, 0.1),
         builtin::smooth_velocity(0.5),
-        builtin::mix_neighbor_velocity(-2, 0.5),
+        mix_neighbor(-2, 0.5),
         builtin::tie_to_previous(0.03, CANONICAL_PPQ / 8),
         builtin::sort_by_onset(),
         builtin::pedal(64, 0.04, 1.0),
-        builtin::voicing(&[0.9], &[0.0], &[0.0], &mut consts),
+        builtin::voicing(&[0.9], &mut consts),
     ];
     let mut groups: Vec<Vec<PerformOp>> = ops.into_iter().map(|op| vec![op]).collect();
     groups.push(builtin::dynamics(0.5, 1.0).into());
     groups.push(builtin::flam(0.02, 0.5, 0).into());
     groups.push(builtin::roll(4, 0.5, 1.0, 1).into());
     groups.push(builtin::releases(12.0, 0.4, 0.1, 2).into());
+    groups.push(builtin::strum(muz_types::StrumDirection::Up, 0.01).into());
     for ops in groups {
         let name = ops.last().unwrap().name();
         let program = PerformProgram::new(ops, consts.clone());
@@ -682,4 +683,52 @@ fn W_vm_slur_ties_adjacent_notes_but_never_across_rests() {
         "slur must not tie across a rest (> 0.125 beats)"
     );
     assert_eq!(tones[3].tie_from.map(|t| t.prev_tone), Some(DefId(3)));
+}
+
+/// A kernel that moves each velocity towards the velocity of the row `offset` away (its
+/// own, at an edge) by `weight`: a plain neighbour read.
+fn mix_neighbor(offset: i16, weight: f64) -> PerformOp {
+    PerformOp::Kernel(Kernel {
+        label: "mix_neighbor",
+        init: Vec::new(),
+        row: vec![
+            Insn::Load {
+                dst: 0,
+                col: Column::Velocity,
+                offset,
+            },
+            Insn::Load {
+                dst: 1,
+                col: Column::Velocity,
+                offset: 0,
+            },
+            Insn::Binary {
+                op: BinaryOp::Sub,
+                dst: 2,
+                a: 0,
+                b: 1,
+            },
+            Insn::Const {
+                dst: 3,
+                value: weight,
+            },
+            Insn::Binary {
+                op: BinaryOp::Mul,
+                dst: 4,
+                a: 2,
+                b: 3,
+            },
+            Insn::Binary {
+                op: BinaryOp::Add,
+                dst: 5,
+                a: 1,
+                b: 4,
+            },
+            Insn::Store {
+                col: Column::Velocity,
+                src: 5,
+            },
+        ],
+        finish: Vec::new(),
+    })
 }

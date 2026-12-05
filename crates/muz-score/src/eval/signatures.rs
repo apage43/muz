@@ -237,6 +237,7 @@ pub const BUILTINS: &[Sig] = &[
     sig!("vibrato", ["rate:num", "depth:num", "delay:num"], 0),
     sig!("slur", ["glide:num"], 0),
     sig!("accent_bar_start", ["boost:num"], 0),
+    sig!("smooth_velocity", ["weight:num"], 0),
 ];
 
 /// Device constructors that are resolved by name before the `DeviceSpec` catalogue.

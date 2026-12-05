@@ -2,9 +2,9 @@ use super::*;
 use anyhow::ensure;
 use muz_gates::{
     AcousticCheckInput, StaticCheckInput, evaluate_acoustic_checks, evaluate_static_checks,
+    performed_parts,
 };
 use muz_kernels::write_wav_stereo;
-use muz_perform::{allocate_voices, lower_part};
 use muz_proto::{
     JobContext, JobWarning, PluginInspection, PluginParamInfo, RenderFailure, RenderJob,
 };
@@ -71,16 +71,17 @@ fn execute_with(
     let topo = ensure_renderable_topology(&ws);
     let gates = matches!(req, DaemonRequest::RunGates { .. });
     let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
-        let mut parts = BTreeMap::new();
-        for (id, part) in &ws.parts {
-            let tones = lower_part(part, &topo.spine).map_err(anyhow::Error::msg)?;
-            let voices = allocate_voices(&tones);
-            parts.insert(id.clone(), (tones, voices));
-        }
+        // The score rules judge the parts as performed, `with` modifiers included.
+        let performed = performed_parts(&ws, &topo.spine).map_err(|e| {
+            let at = e.at.as_ref().map_or(String::new(), |(file, span)| {
+                format!(" (at {file}:{}..{})", span.start, span.end)
+            });
+            anyhow::anyhow!("error[{}]: {e}{at}", e.code())
+        })?;
         evaluate_static_checks(&StaticCheckInput {
             topology: &topo,
             parts: &ws.parts,
-            performed: &parts,
+            performed: &performed,
             assertions: &ws.check_assertions,
             root_dir: &ws.root_dir,
         })
@@ -516,3 +517,8 @@ check sub_bus: true_peak(< -100dBTP), true_peak(> -100dBTP)
 #[allow(non_snake_case)]
 #[path = "W_render_worker_tests.rs"]
 mod W_render_worker_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "X_perform_worker_tests.rs"]
+mod X_perform_worker_tests;

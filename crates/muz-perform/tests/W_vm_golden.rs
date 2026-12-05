@@ -1,5 +1,5 @@
 //! Freezes the exact output of every built-in performance instruction, every built-in
-//! modifier and the voicing shaping (strum and gate) of `lower_part`, on several kinds of
+//! modifier and the written timing (articulation gates) of `lower_part`, on several kinds of
 //! input: a line across mixed meters, a scrambled table with near-zero onsets, duplicate
 //! onsets and extreme velocities, a table without written tick spans, an empty table and a
 //! single row. The performance VM can be rebuilt freely as long as this stays
@@ -261,7 +261,8 @@ enum Op {
     SwingGrid(f64, i64),
     Displace(f64),
     Rubato(f64, f64),
-    GateScale(f64),
+    Gate(f64),
+    Strum(StrumDirection, f64),
     AccentBarStart(f32),
     GrooveTiming(Vec<f64>, i64),
     GrooveVelocity(Vec<f64>, i64),
@@ -269,8 +270,6 @@ enum Op {
     Ramp(f32, f32),
     Vibrato(f64, f64, f64),
     NeighborVelocitySmooth(f32),
-    /// Copies the velocity `offset` rows away and mixes it in by `weight`.
-    MixNeighbor(i16, f32),
     TieToPrevious(f64, i64),
     SortByOnset,
     Flam(f64, f32, u64),
@@ -297,7 +296,8 @@ fn program(op: &Op) -> PerformProgram {
         Op::Rubato(amount_seconds, period_beats) => {
             vec![builtin::rubato(amount_seconds, period_beats)]
         }
-        Op::GateScale(factor) => vec![builtin::gate_scale(factor)],
+        Op::Gate(ratio) => vec![builtin::gate(ratio)],
+        Op::Strum(direction, step_s) => builtin::strum(direction, step_s).into(),
         Op::AccentBarStart(boost) => vec![builtin::accent_bar_start(boost)],
         Op::GrooveTiming(offsets, grid_ticks) => {
             vec![builtin::groove_timing(&offsets, grid_ticks, &mut consts)]
@@ -310,7 +310,6 @@ fn program(op: &Op) -> PerformProgram {
             vec![builtin::vibrato(rate_hz, depth_cents, delay_s)]
         }
         Op::NeighborVelocitySmooth(weight) => vec![builtin::smooth_velocity(weight)],
-        Op::MixNeighbor(offset, weight) => vec![builtin::mix_neighbor_velocity(offset, weight)],
         Op::TieToPrevious(glide_s, max_gap_ticks) => {
             vec![builtin::tie_to_previous(glide_s, max_gap_ticks)]
         }
@@ -350,9 +349,12 @@ fn ops() -> Vec<Op> {
         Op::Displace(-0.2),
         Op::Rubato(0.03, 4.0),
         Op::Rubato(0.1, 1.5),
-        Op::GateScale(0.5),
-        Op::GateScale(1.3),
-        Op::GateScale(0.0),
+        Op::Gate(0.46),
+        Op::Gate(1.196),
+        Op::Gate(0.0),
+        Op::Strum(StrumDirection::Down, 0.004),
+        Op::Strum(StrumDirection::Up, 0.03),
+        Op::Strum(StrumDirection::Down, 0.0),
         Op::AccentBarStart(0.15),
         Op::AccentBarStart(-0.3),
         Op::GrooveTiming(vec![0.01, -0.005, 0.02], eighth),
@@ -374,9 +376,6 @@ fn ops() -> Vec<Op> {
         Op::Vibrato(40.0, 10.0, 0.3),
         Op::NeighborVelocitySmooth(0.5),
         Op::NeighborVelocitySmooth(1.0),
-        Op::MixNeighbor(-1, 0.5),
-        Op::MixNeighbor(3, 1.0),
-        Op::MixNeighbor(-8, 0.25),
         Op::TieToPrevious(0.04, BEAT / 8),
         Op::TieToPrevious(0.0, 0),
         Op::TieToPrevious(0.02, 4 * BEAT),
@@ -583,80 +582,43 @@ fn write_outcome<E: std::fmt::Debug>(
     }
 }
 
-/// A part of chords with every strum and gate the score lowering applies.
+/// A part of chords with every kind of gate the score lowering applies.
 fn voicings() -> PartScore {
-    let chord = |voicing: u64,
-                 at: i64,
-                 dur: i64,
-                 pitches: &[f64],
-                 strum: Option<(StrumDirection, f64)>,
-                 gate: f32| {
-        ScoreEvent::Voicing {
-            voicing_id: DefId(voicing),
-            at: ScoreTick(at),
-            dur: ScoreTick(dur),
-            tones: pitches
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| ToneAtom {
-                    id: DefId(voicing * 10 + i as u64),
-                    pitch: PitchSpec::Midi(p),
-                    velocity: 0.5 + i as f32 * 0.1,
-                    tie_from: (voicing == 6 && i == 0).then_some(TieFrom {
-                        prev_tone: DefId(50),
-                        glide: Seconds(0.03),
-                    }),
-                })
-                .collect(),
-            strum: strum.map(|(d, s)| (d, Seconds(s))),
-            gate,
-        }
+    let chord = |voicing: u64, at: i64, dur: i64, pitches: &[f64], gate: f32| ScoreEvent::Voicing {
+        voicing_id: DefId(voicing),
+        at: ScoreTick(at),
+        dur: ScoreTick(dur),
+        tones: pitches
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| ToneAtom {
+                id: DefId(voicing * 10 + i as u64),
+                pitch: PitchSpec::Midi(p),
+                velocity: 0.5 + i as f32 * 0.1,
+                tie_from: (voicing == 6 && i == 0).then_some(TieFrom {
+                    prev_tone: DefId(50),
+                    glide: Seconds(0.03),
+                }),
+            })
+            .collect(),
+        gate,
     };
     PartScore {
         part_id: "gtr".into(),
         events: vec![
-            chord(1, 0, BEAT, &[64.0, 60.0, 67.0], None, 0.9),
-            chord(
-                2,
-                BEAT,
-                BEAT / 2,
-                &[52.0, 59.0, 64.0, 55.0],
-                Some((StrumDirection::Down, 0.004)),
-                0.92,
-            ),
-            chord(
-                3,
-                3 * BEAT / 2,
-                BEAT / 3,
-                &[71.0, 62.0, 67.0],
-                Some((StrumDirection::Up, 0.03)),
-                1.0,
-            ),
-            chord(
-                4,
-                2 * BEAT,
-                BEAT,
-                &[60.0],
-                Some((StrumDirection::Up, 0.01)),
-                0.5,
-            ),
+            chord(1, 0, BEAT, &[64.0, 60.0, 67.0], 0.9),
+            chord(2, BEAT, BEAT / 2, &[52.0, 59.0, 64.0, 55.0], 0.92),
+            chord(3, 3 * BEAT / 2, BEAT / 3, &[71.0, 62.0, 67.0], 1.0),
+            chord(4, 2 * BEAT, BEAT, &[60.0], 0.5),
             chord(
                 5,
                 3 * BEAT,
                 5 * BEAT,
                 &[48.0, 55.0, 52.0, 60.0, 64.0, 67.0],
-                Some((StrumDirection::Down, 0.0125)),
                 0.333,
             ),
-            chord(6, 8 * BEAT, 3 * BEAT, &[60.0, 64.0], None, 1.3),
-            chord(
-                7,
-                11 * BEAT + BEAT / 2,
-                BEAT / 7,
-                &[62.0, 62.0, 50.0],
-                Some((StrumDirection::Down, 0.002)),
-                0.0,
-            ),
+            chord(6, 8 * BEAT, 3 * BEAT, &[60.0, 64.0], 1.3),
+            chord(7, 11 * BEAT + BEAT / 2, BEAT / 7, &[62.0, 62.0, 50.0], 0.0),
         ],
         syllables: Vec::new(),
     }

@@ -155,13 +155,15 @@ pub enum EvalErrorKind {
         expected: &'static str,
         found: &'static str,
     },
-    /// A modifier argument outside the range it can mean.
+    /// A modifier argument outside the range it can mean, or (for [`crate::perf_meta::ArgUnit::Whole`]) not
+    /// a whole number. `unit` says how the value and bounds are shown.
     ArgumentRange {
         callee: String,
         name: String,
         value: f64,
         min: f64,
         max: f64,
+        unit: crate::perf_meta::ArgUnit,
     },
     /// A name or index that selects no value of an enumerated parameter.
     ParameterValue {
@@ -444,14 +446,12 @@ impl EvalErrorKind {
                 value,
                 min,
                 max,
-            } => {
-                let range = if max.is_infinite() {
-                    format!("at least {min}")
-                } else {
-                    format!("between {min} and {max}")
-                };
-                format!("`{callee}` `{name}` must be {range}, found {value}")
-            }
+                unit,
+            } => format!(
+                "`{callee}` `{name}` must be {}, found {}",
+                unit.range(*min, *max),
+                unit.show(*value)
+            ),
             Self::ParameterValue {
                 device,
                 name,

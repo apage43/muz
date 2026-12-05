@@ -1,11 +1,12 @@
 //! Layer `P` (`muz-perform`): lowers `PartScore` + `FormSpine` into continuous
-//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier, and
-//! the gate and strum of the written voicings, is lowered to a [`PerformProgram`]: register
-//! code with a statically bounded neighbour radius over a columnar [`ToneTable`] (see
-//! [`program`] and [`builtin`]). Voices are allocated deterministically.
+//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier
+//! (`gate` and `strum` included, in their written place), and the written timing of the
+//! voicings, is lowered to a [`PerformProgram`]: register code with a statically bounded
+//! neighbour radius over a columnar [`ToneTable`] (see [`program`] and [`builtin`]).
+//! Voices are allocated deterministically.
 
 use muz_score::{PartScore, ScoreEvent, resolve_pitch};
-use muz_types::{DefId, FormSpine, Seconds, StrumDirection, TickSpan, TieFrom};
+use muz_types::{DefId, FormSpine, Seconds, TickSpan, TieFrom};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,10 +24,14 @@ pub struct PerformedTone {
     pub lyric: String,
 }
 
-pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, &'static str> {
+/// The written tones of `part`: each voicing's tones at their written onsets, each sounding
+/// for the voicing's gate of its written length. A score that cannot be lowered is
+/// [`PerformError::Lower`]; a written time the performance layer refuses (one more than
+/// [`MAX_PERFORMED_S`] from the start) is the error the voicing program raised.
+pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, PerformError> {
     let mut tones_out = Vec::new();
-    // Per row: the gate, the rank in its strum, and the strum step.
-    let (mut gates, mut ranks, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+    // The written gate of each row.
+    let mut gates = Vec::new();
     for ev in &part.events {
         match ev {
             ScoreEvent::Voicing {
@@ -34,27 +39,21 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                 at,
                 dur,
                 tones,
-                strum,
                 gate,
             } => {
-                let full_end = at.checked_add(*dur)?;
+                let full_end = at.checked_add(*dur).map_err(PerformError::Lower)?;
 
                 let mut resolved = Vec::with_capacity(tones.len());
                 for t in tones {
                     resolved.push((
                         t.clone(),
-                        resolve_pitch(&t.pitch, &part.part_id, *at, spine)?,
+                        resolve_pitch(&t.pitch, &part.part_id, *at, spine)
+                            .map_err(PerformError::Lower)?,
                     ));
                 }
                 resolved.sort_by(|a, b| a.1.total_cmp(&b.1));
-                if let Some((StrumDirection::Up, _)) = strum {
-                    resolved.reverse();
-                }
-                let step_s = strum.map_or(0.0, |(_, s)| s.0);
-                for (rank, (t, pitch_midi)) in resolved.into_iter().enumerate() {
+                for (t, pitch_midi) in resolved {
                     gates.push(f64::from(*gate));
-                    ranks.push(rank as f64);
-                    steps.push(step_s);
                     tones_out.push(PerformedTone {
                         tone_id: t.id,
                         voicing_id: *voicing_id,
@@ -77,14 +76,12 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
     }
     if !tones_out.is_empty() {
         let mut consts = Vec::new();
-        let shape = builtin::voicing(&gates, &ranks, &steps, &mut consts);
-        PerformProgram::new(vec![shape], consts)
-            .execute(
-                &mut tones_out,
-                &PartClock::new(spine, &part.part_id),
-                &mut PerformanceOutcome::default(),
-            )
-            .map_err(|_| "the voicing program could not shape the part's notes")?;
+        let shape = builtin::voicing(&gates, &mut consts);
+        PerformProgram::new(vec![shape], consts).execute(
+            &mut tones_out,
+            &PartClock::new(spine, &part.part_id),
+            &mut PerformanceOutcome::default(),
+        )?;
     }
 
     for syl in &part.syllables {
@@ -133,7 +130,7 @@ pub fn lower_part_performed(
     perf: Option<&muz_score::PartPerformanceData>,
     spine: &FormSpine,
 ) -> Result<PerformedPart, PerformError> {
-    let mut tones = lower_part(part, spine).map_err(PerformError::Lower)?;
+    let mut tones = lower_part(part, spine)?;
     let (tone_meta, outcome) = match perf {
         Some(p) => (
             p.tone_meta.clone(),
@@ -144,6 +141,7 @@ pub fn lower_part_performed(
     tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
     let voices = allocate_voices_with(&tones, &VoicePolicy::default());
     let mut warnings = outcome.warnings;
+    warnings.extend(past_end(&tones, spine));
     warnings.extend(
         voices
             .stolen
@@ -161,6 +159,26 @@ pub fn lower_part_performed(
         tone_meta,
         extra_gestures: outcome.extra_gestures,
         warnings,
+    })
+}
+
+/// The notes of `tones` (in onset order) that start where the render of the piece has
+/// already stopped: at or after the end of the form plus its tail (the declared `tail`, or
+/// [`muz_types::DEFAULT_TAIL_SECONDS`]).
+fn past_end(tones: &[PerformedTone], spine: &FormSpine) -> Option<PerformWarning> {
+    let form_end = spine.sections.last()?.span.end;
+    let explicit = spine.tail_s.filter(|t| t.is_finite() && *t >= 0.0);
+    let end_s =
+        spine.ticks_to_seconds(form_end).0 + explicit.unwrap_or(muz_types::DEFAULT_TAIL_SECONDS);
+    let notes: Vec<_> = tones
+        .iter()
+        .filter(|t| t.onset.0 >= end_s)
+        .map(|t| (t.tone_id, t.pitch_midi, t.onset.0))
+        .collect();
+    (!notes.is_empty()).then_some(PerformWarning::PastEnd {
+        notes,
+        end_s,
+        explicit_tail: explicit.is_some(),
     })
 }
 
@@ -200,17 +218,9 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
                 )
             })),
             Err(e) => {
-                let at = match &e {
-                    PerformError::InClause {
-                        scope,
-                        modifier: Some(m),
-                        ..
-                    } => perf
-                        .and_then(|p| p.scopes.get(*scope))
-                        .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
-                    _ => None,
-                };
-                let at = at.unwrap_or_else(|| (target.clone(), ByteSpan::default()));
+                let at = perf
+                    .and_then(|p| e.written_at(p))
+                    .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
                 out.push(diagnostic(
                     e.code(),
                     DiagnosticSeverity::Error,
@@ -246,6 +256,10 @@ fn warning_source(
         PerformWarning::VoiceStolen { tone_id, by, .. } => perf
             .source_of(*tone_id)
             .or_else(|| perf.source_of(*by))
+            .map(|s| (s.file.clone(), s.span)),
+        PerformWarning::PastEnd { notes, .. } => notes
+            .iter()
+            .find_map(|(tone_id, ..)| perf.source_of(*tone_id))
             .map(|s| (s.file.clone(), s.span)),
     }
 }
@@ -436,7 +450,6 @@ mod tests {
                             tie_from: None,
                         },
                     ],
-                    strum: Some((StrumDirection::Down, Seconds(0.004))),
                     gate: 1.0,
                 },
                 ScoreEvent::Voicing {
@@ -472,7 +485,6 @@ mod tests {
                             }),
                         },
                     ],
-                    strum: Some((StrumDirection::Down, Seconds(0.004))),
                     gate: 0.9,
                 },
             ],

@@ -15,8 +15,8 @@ use muz_syntax::*;
 use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, DefId, DeviceCategory,
     DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
-    GateDecl as TypeGateDecl, NodeId, PICKUP_SECTION_ID, ParamIdx, ScoreTick, Seconds,
-    SectionSpine, SendRoute, SessionTopology, StrumDirection, TickSpan, TrackBinding, VoiceMode,
+    GateDecl as TypeGateDecl, NodeId, PICKUP_SECTION_ID, ParamIdx, ScoreTick,
+    SectionSpine, SendRoute, SessionTopology, TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -1733,7 +1733,6 @@ fn split_kit_part_by_pads(
         at: ScoreTick,
         dur: ScoreTick,
         gate: f32,
-        strum: Option<(StrumDirection, Seconds)>,
         tone: ToneAtom,
     }
 
@@ -1749,8 +1748,8 @@ fn split_kit_part_by_pads(
             at,
             dur,
             tones,
-            strum,
             gate,
+            ..
         } = ev;
         for tone in tones {
             let midi = match tone.pitch {
@@ -1766,7 +1765,6 @@ fn split_kit_part_by_pads(
                         at: *at,
                         dur: *dur,
                         gate: *gate,
-                        strum: *strum,
                         tone: tone.clone(),
                     });
                 }
@@ -1811,7 +1809,6 @@ fn split_kit_part_by_pads(
             at: it.at,
             dur: it.dur,
             tones: vec![it.tone],
-            strum: it.strum,
             gate: it.gate,
         });
     }

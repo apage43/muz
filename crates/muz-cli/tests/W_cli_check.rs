@@ -67,7 +67,7 @@ fn failures_print_values_and_limits_with_units() {
     assert!(!out.contains("Some("), "{out}");
     assert!(
         out.contains(
-            "error[check:monophonic]: target `lead` failed: value 1.84 beats, limit 0 beats"
+            "error[check:monophonic]: target `lead` failed: value 0.92 s, limit 0 s"
         ),
         "{out}"
     );

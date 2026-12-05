@@ -72,15 +72,13 @@ fn unit_suffix(unit: GateUnit) -> &'static str {
         GateUnit::DbTp => " dBTP",
         GateUnit::Db => " dB",
         GateUnit::Seconds => " s",
-        GateUnit::Ticks => " beats",
         GateUnit::MidiPitch => " st",
         GateUnit::Notes | GateUnit::Rules | GateUnit::Count | GateUnit::Scalar => "",
     }
 }
 
-/// `value` in `unit`: levels to two decimals, ticks as quarter-note beats,
-/// pitches with their name, counts as counts. Non-finite values are
-/// spelled out, never clamped.
+/// `value` in `unit`: levels to two decimals, pitches with their name,
+/// counts as counts. Non-finite values are spelled out, never clamped.
 pub(crate) fn format_value(unit: GateUnit, value: f64) -> String {
     if let Some(word) = non_finite(value) {
         return match unit {
@@ -98,7 +96,6 @@ pub(crate) fn format_value(unit: GateUnit, value: f64) -> String {
             format!("{value:.2}{}", unit_suffix(unit))
         }
         GateUnit::Seconds => format!("{} s", trimmed(value, 3)),
-        GateUnit::Ticks => format!("{} beats", trimmed(value / CANONICAL_PPQ as f64, 4)),
         GateUnit::MidiPitch => match pitch_name(value) {
             Some(name) => format!("{name} (MIDI {})", trimmed(value, 0)),
             None => format!("MIDI {}", trimmed(value, 2)),
@@ -124,11 +121,6 @@ pub(crate) fn format_delta(unit: GateUnit, delta: f64) -> String {
             };
             format!("{delta:+.2}{suffix}")
         }
-        GateUnit::Ticks => format!(
-            "{}{} beats",
-            if delta >= 0.0 { "+" } else { "" },
-            trimmed(delta / CANONICAL_PPQ as f64, 4)
-        ),
         other => format!(
             "{}{}{}",
             if delta >= 0.0 { "+" } else { "" },
@@ -641,7 +633,7 @@ mod W_cli_check_tests {
     #[test]
     fn values_read_in_their_units() {
         assert_eq!(format_value(GateUnit::Lu, 6.0), "6.00 LU");
-        assert_eq!(format_value(GateUnit::Ticks, 480_000.0), "0.5 beats");
+        assert_eq!(format_value(GateUnit::Seconds, 0.015625), "0.016 s");
         assert_eq!(format_value(GateUnit::MidiPitch, 61.0), "C#4 (MIDI 61)");
         assert_eq!(format_value(GateUnit::Notes, 1.0), "1 note");
         assert_eq!(format_value(GateUnit::Db, f64::INFINITY), "+inf dB");

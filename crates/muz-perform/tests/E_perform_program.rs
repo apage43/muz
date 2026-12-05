@@ -107,23 +107,15 @@ fn every_modifier() -> Vec<PerformModifier> {
         },
         PerformModifier::Slur { glide_s: 0.03 },
         PerformModifier::AccentBarStart { boost: 0.1 },
+        PerformModifier::SmoothVelocity { weight: 0.5 },
     ]
 }
 
 #[test]
-fn every_modifier_lowers_to_ops_except_those_the_score_lowering_applies() {
+fn every_modifier_lowers_to_ops() {
     for m in every_modifier() {
         let program = lower_modifiers(std::slice::from_ref(&m), 0).unwrap();
-        let score_side = matches!(
-            m,
-            PerformModifier::Strum { .. } | PerformModifier::Gate { .. }
-        );
-        assert_eq!(
-            program.ops.is_empty(),
-            score_side,
-            "{m:?} -> {:?}",
-            program.ops
-        );
+        assert!(!program.ops.is_empty(), "{m:?} lowers to no ops");
     }
 }
 
@@ -226,10 +218,7 @@ fn the_radius_is_computed_per_program_and_enforced() {
 
     // The radius itself is bounded.
     let far = PerformProgram::new(
-        vec![builtin::mix_neighbor_velocity(
-            -(i16::from(MAX_RADIUS) + 1),
-            0.5,
-        )],
+        vec![mix_neighbor(-(i16::from(MAX_RADIUS) + 1), 0.5)],
         Vec::new(),
     );
     assert_eq!(far.radius, MAX_RADIUS + 1);
@@ -239,7 +228,7 @@ fn the_radius_is_computed_per_program_and_enforced() {
             radius: MAX_RADIUS + 1
         })
     );
-    let within = PerformProgram::new(vec![builtin::mix_neighbor_velocity(2, 1.0)], Vec::new());
+    let within = PerformProgram::new(vec![mix_neighbor(2, 1.0)], Vec::new());
     assert_eq!(within.radius, 2);
     let mut tones: Vec<_> = (0..4).map(|i| tone(i, i as i64)).collect();
     tones[3].velocity = 0.2;
@@ -376,4 +365,53 @@ fn the_tone_table_keeps_phones_and_lyrics_with_their_tones() {
             .iter()
             .all(|t| t.phones == [format!("ph{}", t.lyric.trim_start_matches("syl"))])
     );
+}
+
+/// A kernel that moves each velocity towards the velocity of the row `offset` away (its
+/// own, at an edge) by `weight`: a plain neighbour read.
+fn mix_neighbor(offset: i16, weight: f64) -> PerformOp {
+    use muz_perform::{BinaryOp, Column, Insn, Kernel};
+    PerformOp::Kernel(Kernel {
+        label: "mix_neighbor",
+        init: Vec::new(),
+        row: vec![
+            Insn::Load {
+                dst: 0,
+                col: Column::Velocity,
+                offset,
+            },
+            Insn::Load {
+                dst: 1,
+                col: Column::Velocity,
+                offset: 0,
+            },
+            Insn::Binary {
+                op: BinaryOp::Sub,
+                dst: 2,
+                a: 0,
+                b: 1,
+            },
+            Insn::Const {
+                dst: 3,
+                value: weight,
+            },
+            Insn::Binary {
+                op: BinaryOp::Mul,
+                dst: 4,
+                a: 2,
+                b: 3,
+            },
+            Insn::Binary {
+                op: BinaryOp::Add,
+                dst: 5,
+                a: 1,
+                b: 4,
+            },
+            Insn::Store {
+                col: Column::Velocity,
+                src: 5,
+            },
+        ],
+        finish: Vec::new(),
+    })
 }

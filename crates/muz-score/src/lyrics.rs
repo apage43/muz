@@ -637,7 +637,6 @@ mod tests {
                     velocity: 0.9,
                     tie_from: None,
                 }],
-                strum: None,
                 gate: 1.0,
             },
             ScoreEvent::Voicing {
@@ -650,7 +649,6 @@ mod tests {
                     velocity: 0.9,
                     tie_from: None,
                 }],
-                strum: None,
                 gate: 1.0,
             },
         ];
