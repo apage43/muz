@@ -7,9 +7,8 @@ use crate::binding::{
 };
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
-    ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DeviceVal, DimHint, Evaluator,
-    KitPadSourceVal, KitPadVal, ModifierSource, PatchSource, PatternNote, PatternVal, Relayout,
-    Value, record_to_sample_zone, resolve_param_idx,
+    ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DimHint, Evaluator, ModifierSource,
+    PatchSource, PatternNote, PatternVal, Relayout, Value, record_to_sample_zone,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::memo::{BodyMemo, BodySite, CompileMemo, PatchMemo};
@@ -17,17 +16,14 @@ use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData,
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
-use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
-use muz_sema::{
-    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue, builtin_device_specs,
-};
+use crate::{PartScore, ScoreEvent};
+use muz_sema::{CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue};
 use muz_syntax::*;
 use muz_types::{
-    AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
-    DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
-    GateDecl as TypeGateDecl, KeySignature, LocalTonalScope, Meter, NodeId, PICKUP_SECTION,
-    PICKUP_SECTION_ID, ParamIdx, ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology,
-    SourceLocation, StrumDirection, TempoCurve, TickSpan, TrackBinding, VoiceMode,
+    Bar, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId, Diagnostic, DiagnosticSeverity, FormSpine,
+    KeySignature, LocalTonalScope, Meter, NodeId, PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick,
+    Seconds, SectionSpine, SessionTopology, SourceLocation, StrumDirection, TempoCurve, TickSpan,
+    VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -839,7 +835,7 @@ fn resolve_section_ref(spine: &FormSpine, sr: &SectionRef) -> Result<Vec<Section
 
 /// The ticks of `[bars start..end]` (end bar not included) in a bar table, or
 /// `None` when the range is reversed, empty or outside the table.
-fn bar_window(bars: &[Bar], start_bar: u32, end_bar: u32) -> Option<TickSpan> {
+pub(crate) fn bar_window(bars: &[Bar], start_bar: u32, end_bar: u32) -> Option<TickSpan> {
     if start_bar < 1 || end_bar <= start_bar || end_bar as usize - 1 > bars.len() {
         return None;
     }
@@ -1596,6 +1592,919 @@ fn apply_override(
     pv_entry.recompute_span_within(form_end(spine));
 }
 
+/// The piece declarations of every loaded module, each with the module that
+/// declares it. Each spine declaration is kept once (the first).
+struct PieceDecls {
+    piece_name: String,
+    pickup: Option<(String, PickupDecl)>,
+    tail: Option<(String, TailDecl)>,
+    meter: Option<(String, MeterDecl)>,
+    tempo: Option<(String, TempoDecl)>,
+    key: Option<(String, KeyDecl)>,
+    form: Option<(String, FormDecl)>,
+    harmonies: Vec<(String, HarmonyDecl)>,
+    parts: Vec<(String, PartDecl)>,
+    overrides: Vec<(String, OverrideDecl)>,
+    tracks: Vec<(String, TrackDecl)>,
+    buses: Vec<(String, BusDecl)>,
+    automations: Vec<(String, AutomateDecl)>,
+    mutes: Vec<(String, MuteDecl)>,
+    checks: Vec<(String, CheckDecl)>,
+}
+
+impl PieceDecls {
+    /// Collects the piece declarations of every loaded module (a pure AST
+    /// scan), reporting each spine declaration written twice.
+    fn scan(
+        analyses: &[(PathBuf, &ModuleAnalysis)],
+        root_dir: &Path,
+        target_path: &Path,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Self {
+        let mut piece_name = target_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled")
+            .to_owned();
+        let mut pickup_decl: Option<(String, PickupDecl)> = None;
+        let mut tail_decl: Option<(String, TailDecl)> = None;
+        let mut meter_decl: Option<(String, MeterDecl)> = None;
+        let mut tempo_decl: Option<(String, TempoDecl)> = None;
+        let mut key_decl: Option<(String, KeyDecl)> = None;
+        let mut form_decl: Option<(String, FormDecl)> = None;
+        let mut harmonies: Vec<(String, HarmonyDecl)> = Vec::new();
+        let mut part_decls: Vec<(String, PartDecl)> = Vec::new();
+        let mut override_decls: Vec<(String, OverrideDecl)> = Vec::new();
+        let mut track_decls: Vec<(String, TrackDecl)> = Vec::new();
+        let mut bus_decls: Vec<(String, BusDecl)> = Vec::new();
+        let mut automate_decls: Vec<(String, AutomateDecl)> = Vec::new();
+        let mut mute_decls: Vec<(String, MuteDecl)> = Vec::new();
+        let mut check_decls: Vec<(String, CheckDecl)> = Vec::new();
+        // Each spine declaration, and each section's entry in one, is written
+        // once; the first is kept and every other one reported.
+        let mut spine_items = SpineItems::default();
+
+        for (path, analysis) in analyses {
+            let mod_key = path.to_string_lossy().to_string();
+            let mut once = |item: String, span: ByteSpan, diags: &mut Vec<Diagnostic>| {
+                spine_items.declare(item, &mod_key, span, root_dir, diags)
+            };
+            for item in &analysis.ast.items {
+                if item_is_pub(item) {
+                    diagnostics.push(BindIssue::PubRemoved.diagnostic(&mod_key, item.span()));
+                }
+                match item {
+                    Item::Piece(p) => piece_name = p.name.name.clone(),
+                    Item::Pickup(p) => {
+                        if once("`pickup`".into(), p.span, diagnostics) {
+                            pickup_decl = Some((mod_key.clone(), p.clone()));
+                        }
+                    }
+                    Item::Tail(t) => {
+                        if once("`tail`".into(), t.span, diagnostics) {
+                            tail_decl = Some((mod_key.clone(), t.clone()));
+                        }
+                    }
+                    Item::Meter(m) => {
+                        if once("`meter`".into(), m.span, diagnostics) {
+                            meter_decl = Some((mod_key.clone(), m.clone()));
+                        }
+                        for o in &m.overrides {
+                            let target = o.section.display_key();
+                            let item = match (o.at_bar, &o.at_offset) {
+                                (Some(bar), _) => {
+                                    format!("the meter change at bar {bar} of `{target}`")
+                                }
+                                (None, Some(_)) => continue,
+                                (None, None) => format!("the meter of `{target}`"),
+                            };
+                            once(item, o.span, diagnostics);
+                        }
+                    }
+                    Item::Tempo(t) => {
+                        if once("`tempo`".into(), t.span, diagnostics) {
+                            tempo_decl = Some((mod_key.clone(), t.clone()));
+                        }
+                        for o in &t.overrides {
+                            let item = format!("the tempo of `{}`", o.section.display_key());
+                            once(item, o.span, diagnostics);
+                        }
+                    }
+                    Item::Key(k) => {
+                        if once("`key`".into(), k.span, diagnostics) {
+                            key_decl = Some((mod_key.clone(), k.clone()));
+                        }
+                        for o in &k.overrides {
+                            let item = format!("the key of `{}`", o.section.display_key());
+                            once(item, o.span, diagnostics);
+                        }
+                    }
+                    Item::Form(f) => {
+                        if once("`form`".into(), f.span, diagnostics) {
+                            form_decl = Some((mod_key.clone(), f.clone()));
+                        }
+                    }
+                    Item::Harmony(h) => {
+                        let item = format!("the `harmony` of `{}`", h.section.display_key());
+                        if once(item, h.span, diagnostics) {
+                            harmonies.push((mod_key.clone(), h.clone()));
+                        }
+                    }
+                    Item::Part(p) => part_decls.push((mod_key.clone(), p.clone())),
+                    Item::Override(o) => override_decls.push((mod_key.clone(), o.clone())),
+                    Item::Track(tr) => track_decls.push((mod_key.clone(), tr.clone())),
+                    Item::Bus(b) => bus_decls.push((mod_key.clone(), b.clone())),
+                    Item::Automate(a) => automate_decls.push((mod_key.clone(), a.clone())),
+                    Item::Mute(m) => mute_decls.push((mod_key.clone(), m.clone())),
+                    Item::Check(c) => check_decls.push((mod_key.clone(), c.clone())),
+                    _ => {}
+                }
+            }
+        }
+        PieceDecls {
+            piece_name,
+            pickup: pickup_decl,
+            tail: tail_decl,
+            meter: meter_decl,
+            tempo: tempo_decl,
+            key: key_decl,
+            form: form_decl,
+            harmonies,
+            parts: part_decls,
+            overrides: override_decls,
+            tracks: track_decls,
+            buses: bus_decls,
+            automations: automate_decls,
+            mutes: mute_decls,
+            checks: check_decls,
+        }
+    }
+
+    /// The spine as the declarations evaluate so far; with `issues`, what
+    /// fails to evaluate is reported.
+    fn form_spine(
+        &self,
+        main_bars: Option<u32>,
+        eval: &mut Evaluator,
+        issues: Option<&mut Vec<Diagnostic>>,
+    ) -> FormSpine {
+        build_form_spine(
+            self.pickup.as_ref(),
+            self.tail.as_ref(),
+            self.meter.as_ref(),
+            self.tempo.as_ref(),
+            self.key.as_ref(),
+            self.form.as_ref(),
+            &self.harmonies,
+            &self.parts,
+            main_bars,
+            eval,
+            issues,
+        )
+    }
+}
+
+/// What module evaluation leaves for the later stages.
+struct ModuleEval {
+    eval: Evaluator,
+    /// `let` bindings that read a part, evaluated once that part is lowered.
+    deferred_lets: Vec<(NodeKey, LetDecl, Needs)>,
+    /// `let` bindings without a value: their own error or that of one they read.
+    failed_lets: BTreeSet<NodeKey>,
+}
+
+/// Module evaluation: binds every loaded module in dependency order (its
+/// imports, assets, `fn`s, patches and `let`s) with qualified import
+/// namespaces.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_modules(
+    root_dir: &Path,
+    analyses: &[(PathBuf, &ModuleAnalysis)],
+    decls: &PieceDecls,
+    scopes: &Scopes,
+    dep_graph: &DepGraph,
+    main_bars: Option<u32>,
+    patch_memo: &mut PatchMemo,
+    patches: &mut BTreeMap<String, CompiledPatch>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> ModuleEval {
+    let mut eval = Evaluator::new(root_dir.to_path_buf());
+    // `compile_loaded_sources_with_imports` runs this on a deep-stack thread.
+    eval.use_deep_stack();
+    // Track, bus and part ids of every loaded file are routing names from the
+    // start, so forward and cross-file references resolve.
+    for (_, analysis) in analyses {
+        eval.declare_routing_symbols(&analysis.ast);
+    }
+    if let Some((_, md)) = &decls.meter {
+        eval.default_meter = md.default;
+    }
+    // Pre-seed `eval.spine` from literal spine declarations so `section()`, `sections()`,
+    // `at()`, `harmony()`, and beat-synced FX work even in `let` bindings!
+    eval.spine = Some(decls.form_spine(main_bars, &mut eval, None));
+    let mut declared_meters: Vec<Meter> = Vec::new();
+    for m in eval
+        .spine
+        .iter()
+        .flat_map(|spine| &spine.sections)
+        .flat_map(|s| std::iter::once(s.meter).chain(s.meter_changes.iter().map(|&(_, m)| m)))
+        .chain(decls.parts.iter().filter_map(|(_, p)| p.body.local_meter))
+        .chain([eval.default_meter])
+    {
+        if !declared_meters.contains(&m) {
+            declared_meters.push(m);
+        }
+    }
+    eval.declared_bar_ticks = declared_meters.iter().map(|m| m.bar_ticks().0).collect();
+    eval.declared_meters = declared_meters;
+    let mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)> = Vec::new();
+    let mut failed_lets: BTreeSet<NodeKey> = BTreeSet::new();
+
+    for (path, analysis) in analyses {
+        let mod_key = path.to_string_lossy().to_string();
+        eval.current_module = mod_key.clone();
+
+        // Bind `use` imports and what the spine shares first
+        bind_imports(&mut eval, scopes, &mod_key, None);
+
+        // Bind `asset` declarations
+        let mut mod_asset_names = BTreeSet::new();
+        for item in &analysis.ast.items {
+            if let Item::Asset(a) = item {
+                mod_asset_names.insert(a.name.name.clone());
+                eval.module_env_mut(&mod_key)
+                    .insert(a.name.name.clone(), Value::Str(a.path.clone()));
+            }
+        }
+
+        // Bind all `fn` declarations upfront so mutual recursion and forward calls work within a module!
+        for item in &analysis.ast.items {
+            if let Item::Fn(fd) = item {
+                let closure = Value::function(
+                    fd.params.clone(),
+                    ClosureBody::Block {
+                        stmts: fd.body.clone(),
+                        tail: fd.tail.clone(),
+                    },
+                    mod_key.clone(),
+                    fd.return_ty.clone(),
+                );
+                eval.module_env_mut(&mod_key)
+                    .insert(fd.name.name.clone(), closure);
+            }
+        }
+
+        // Pre-bind every patch (with its first-pass compile) so forward references work,
+        // then evaluate `let` and `patch` declarations in source order: a `patch` is
+        // compiled against the `let`s declared before it, and later `let`s (like
+        // `kit({ kick: kick_patch() })`) see the compiled `patch`. Each call of a patch
+        // compiles its own instance from the declaration (`PatchSource`).
+        let patch_source = |pd: &PatchDecl| {
+            Rc::new(PatchSource {
+                module: mod_key.clone(),
+                decl: pd.clone(),
+                asset_names: mod_asset_names.clone(),
+            })
+        };
+        let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
+        for item in &analysis.ast.items {
+            if let Item::Patch(pd) = item
+                && let Some(compiled) = analysis.patches.get(&pd.name.name)
+            {
+                eval.module_env_mut(&mod_key).insert(
+                    pd.name.name.clone(),
+                    Value::PatchRef {
+                        name: pd.name.name.clone(),
+                        compiled: Rc::new(compiled.clone()),
+                        source: Some(patch_source(pd)),
+                    },
+                );
+            }
+        }
+
+        // A `let` is evaluated once every `let` of this module it reads has a
+        // value, so one that reads a later one waits for it and one that
+        // fails holds back only the bindings that read it.
+        let mut evaluated: BTreeSet<String> = BTreeSet::new();
+        let mut waiting: Vec<&LetDecl> = Vec::new();
+        let eval_let = |ld: &LetDecl,
+                        eval: &mut Evaluator,
+                        evaluated: &mut BTreeSet<String>,
+                        failed: &mut BTreeSet<NodeKey>,
+                        diagnostics: &mut Vec<Diagnostic>|
+         -> bool {
+            let key = (mod_key.clone(), ld.name.name.clone());
+            if dep_graph.lets_read_by(&key).any(|dep| failed.contains(dep)) {
+                failed.insert(key);
+                return true;
+            }
+            let ready = dep_graph
+                .lets_read_by(&key)
+                .filter(|(m, _)| *m == mod_key)
+                .all(|(_, n)| evaluated.contains(n));
+            if !ready {
+                return false;
+            }
+            match eval.eval_let(ld) {
+                Ok(v) => {
+                    eval.module_env_mut(&mod_key)
+                        .insert(ld.name.name.clone(), v);
+                    evaluated.insert(ld.name.name.clone());
+                }
+                Err(msg) => {
+                    failed.insert(key);
+                    diagnostics.push(eval.error_diagnostic("E0302", &mod_key, ld.span, msg));
+                }
+            }
+            true
+        };
+        for item in &analysis.ast.items {
+            match item {
+                Item::Let(ld) => {
+                    let key = (mod_key.clone(), ld.name.name.clone());
+                    if dep_graph.is_deferred_let(&key) {
+                        let needs = dep_graph.needs_of_let(&key);
+                        deferred_lets.push((key, ld.clone(), needs));
+                    } else if !eval_let(
+                        ld,
+                        &mut eval,
+                        &mut evaluated,
+                        &mut failed_lets,
+                        diagnostics,
+                    ) {
+                        waiting.push(ld);
+                    }
+                }
+                Item::Patch(pd) => {
+                    // A patch that reads a `let` evaluated later (one that waits for a
+                    // later binding) is compiled again once that `let` has its value.
+                    if !compile_patch_template(
+                        &mut eval,
+                        patch_memo,
+                        patch_source(pd),
+                        analysis.patches.get(&pd.name.name),
+                        false,
+                        patches,
+                        diagnostics,
+                    ) {
+                        deferred_patches.push(pd);
+                    }
+                }
+                Item::Pickup(_)
+                | Item::Tail(_)
+                | Item::Meter(_)
+                | Item::Tempo(_)
+                | Item::Key(_)
+                | Item::Form(_)
+                | Item::Harmony(_) => {
+                    // Refresh `eval.spine` so spine items referencing earlier `let`s
+                    // (e.g. `let bpm = 128bpm; tempo bpm` or `#{chord}` in `harmony`)
+                    // immediately reflect into subsequent `section()`/`at()`/`harmony()` calls.
+                    eval.spine = Some(decls.form_spine(main_bars, &mut eval, None));
+                }
+                _ => {}
+            }
+        }
+        // Bindings that read a later `let` of this module.
+        while !waiting.is_empty() {
+            let before = waiting.len();
+            waiting.retain(|ld| {
+                !eval_let(ld, &mut eval, &mut evaluated, &mut failed_lets, diagnostics)
+            });
+            if waiting.len() == before {
+                let names = waiting.iter().map(|ld| ld.name.name.clone()).collect();
+                diagnostics.push(
+                    BindIssue::DependencyCycle { names }.diagnostic(&mod_key, waiting[0].name.span),
+                );
+                break;
+            }
+        }
+
+        for pd in deferred_patches {
+            compile_patch_template(
+                &mut eval,
+                patch_memo,
+                patch_source(pd),
+                analysis.patches.get(&pd.name.name),
+                true,
+                patches,
+                diagnostics,
+            );
+        }
+
+        // Export declared `track` and `bus` names as symbolic routing strings so
+        // module-qualified sidechain/send targets (`d.kick`, `d.drum_bus`, `d.drums.kick`)
+        // resolve without shadowing `let`/`fn`/`patch`/`asset` bindings.
+        for item in &analysis.ast.items {
+            match item {
+                Item::Track(tr) => {
+                    let name = tr.name.name.clone();
+                    eval.module_env_mut(&mod_key)
+                        .entry(name.clone())
+                        .or_insert(Value::Str(name));
+                }
+                Item::Bus(b) => {
+                    let name = b.name.name.clone();
+                    eval.module_env_mut(&mod_key)
+                        .entry(name.clone())
+                        .or_insert(Value::Str(name));
+                }
+                _ => {}
+            }
+        }
+    }
+    ModuleEval {
+        eval,
+        deferred_lets,
+        failed_lets,
+    }
+}
+
+/// What a failed `let` holds back: an item that reads one, or reads a part
+/// that was not lowered.
+#[derive(Clone, Copy)]
+struct Holds<'a> {
+    scopes: &'a Scopes,
+    dep_graph: &'a DepGraph,
+}
+
+impl Holds<'_> {
+    fn blocked(
+        &self,
+        mod_key: &str,
+        item: Item,
+        failed: &BTreeSet<NodeKey>,
+        missing: &BTreeSet<String>,
+    ) -> bool {
+        let mut free = FreeVars::default();
+        free.item(&item);
+        self.dep_graph
+            .blocked(self.scopes, mod_key, &free, failed, missing)
+    }
+}
+
+/// The spine stage: the `FormSpine` once every module is evaluated. None when
+/// a spine declaration reads a failed `let` (which has its own error) or the
+/// spine has errors of its own: everything is placed in the spine, so without
+/// one nothing else can be checked.
+fn settle_spine(
+    decls: &PieceDecls,
+    held_by: &Holds<'_>,
+    failed_lets: &BTreeSet<NodeKey>,
+    main_bars: Option<u32>,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<FormSpine> {
+    let spine_decls = (decls.pickup.iter())
+        .map(|(m, d)| (m, Item::Pickup(d.clone())))
+        .chain(decls.tail.iter().map(|(m, d)| (m, Item::Tail(d.clone()))))
+        .chain(decls.meter.iter().map(|(m, d)| (m, Item::Meter(d.clone()))))
+        .chain(decls.tempo.iter().map(|(m, d)| (m, Item::Tempo(d.clone()))))
+        .chain(
+            decls
+                .harmonies
+                .iter()
+                .map(|(m, d)| (m, Item::Harmony(d.clone()))),
+        );
+    let no_parts = BTreeSet::new();
+    if !failed_lets.is_empty() && { spine_decls }
+        .any(|(m, item)| held_by.blocked(m, item, failed_lets, &no_parts))
+    {
+        return None;
+    }
+    let errors_before = diagnostics.len();
+    let spine = decls.form_spine(main_bars, eval, Some(&mut *diagnostics));
+    eval.spine = Some(spine.clone());
+    (diagnostics.len() == errors_before).then_some(spine)
+}
+
+/// What part lowering leaves for routing and checks.
+struct LoweredParts {
+    parts: BTreeMap<String, PartScore>,
+    part_performance: BTreeMap<String, PartPerformanceData>,
+    part_voice_modes: BTreeMap<String, VoiceMode>,
+    part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>>,
+    /// Every declared part, in first-declaration order.
+    part_order: Vec<String>,
+    /// Parts not lowered because they read a failed `let`, a part that was
+    /// not lowered, or wait on themselves.
+    missing_parts: BTreeSet<String>,
+    /// The end of the last written bar of any part.
+    written_end: ScoreTick,
+}
+
+/// Part lowering: places every part declaration (registering part-local
+/// polymetric and polychordal overrides), resolves each override to the bars
+/// it replaces, then lowers every part and evaluates each `let` that reads
+/// parts as soon as what it reads is ready. A deferred `let` left without a
+/// value joins `failed_lets`.
+#[allow(clippy::too_many_arguments)]
+fn lower_parts(
+    part_decls: &[(String, PartDecl)],
+    override_decls: &[(String, OverrideDecl)],
+    mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)>,
+    failed_lets: &mut BTreeSet<NodeKey>,
+    held_by: &Holds<'_>,
+    module_keys: &[String],
+    partial_project: bool,
+    open_end: bool,
+    spine: &mut FormSpine,
+    eval: &mut Evaluator,
+    body_memo: &mut BodyMemo,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> LoweredParts {
+    let Holds { scopes, dep_graph } = *held_by;
+    // Phase 4: Resolve where each part declaration goes and register part-local
+    // polymetric / polychordal overrides
+    let mut part_voice_modes: BTreeMap<String, VoiceMode> = BTreeMap::new();
+    let mut part_order: Vec<String> = Vec::new();
+    let mut decl_sections: Vec<Vec<SectionSpine>> = Vec::with_capacity(part_decls.len());
+    let mut part_levels: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
+    let mut first_kind: BTreeMap<String, PartKind> = BTreeMap::new();
+    let mut placed_at: BTreeSet<(String, String, u8)> = BTreeSet::new();
+    for (mod_key, p) in part_decls {
+        let secs = match &p.section {
+            None => spine.sections.clone(),
+            Some(sr) => resolve_section_ref(spine, sr).unwrap_or_else(|issue| {
+                diagnostics.push(issue.diagnostic(mod_key, sr.span));
+                Vec::new()
+            }),
+        };
+        if !part_order.contains(&p.name.name) {
+            part_order.push(p.name.name.clone());
+        }
+        let vm = part_kind_to_voice_mode(&p.kind);
+        let first = first_kind
+            .entry(p.name.name.clone())
+            .or_insert_with(|| p.kind.clone());
+        let both_vocal = matches!(
+            (&*first, &p.kind),
+            (PartKind::Vocal { .. }, PartKind::Vocal { .. })
+        );
+        if !both_vocal && part_kind_to_voice_mode(first) != vm {
+            diagnostics.push(
+                BindIssue::ConflictingVoiceModes {
+                    part: p.name.name.clone(),
+                    first: part_kind_name(first).to_owned(),
+                    second: part_kind_name(&p.kind).to_owned(),
+                }
+                .diagnostic(mod_key, p.name.span),
+            );
+        }
+        part_voice_modes.insert(p.name.name.clone(), vm);
+        let level = section_level(p.section.as_ref());
+        let levels = part_levels.entry(p.name.name.clone()).or_default();
+        for sec in &secs {
+            let l = levels.entry(sec.id.clone()).or_insert(level);
+            *l = (*l).max(level);
+            // Two declarations at one level in one place both sound.
+            if !placed_at.insert((p.name.name.clone(), sec.id.clone(), level)) {
+                let issue = BindIssue::DuplicatePartPlacement {
+                    part: p.name.name.clone(),
+                    section: sec.id.clone(),
+                };
+                report(issue, mod_key, p.name.span, diagnostics, eval);
+            }
+        }
+        if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
+            for sec in &secs {
+                let local_meter = p.body.local_meter;
+                let local_harmony = if let Some((bars, rep)) = &p.body.local_harmony {
+                    lower_harmony_for_bars(
+                        bars,
+                        *rep,
+                        &sec.bars_in(local_meter),
+                        mod_key,
+                        eval,
+                        Some(&mut *diagnostics),
+                    )
+                } else {
+                    Vec::new()
+                };
+                spine.part_overrides.insert(
+                    (sec.id.clone(), p.name.name.clone()),
+                    LocalTonalScope {
+                        local_meter,
+                        local_harmony,
+                    },
+                );
+            }
+        }
+        decl_sections.push(secs);
+    }
+
+    // Resolve each override to the bars it replaces, most general first so a
+    // `section#k` override lands on top of a `section` one.
+    let mut override_steps: BTreeMap<String, Vec<OverrideStep>> = BTreeMap::new();
+    for (j, (mod_key, ov)) in override_decls.iter().enumerate() {
+        let secs = match resolve_section_ref(spine, &ov.section) {
+            Ok(secs) => secs,
+            Err(issue) => {
+                diagnostics.push(issue.diagnostic(mod_key, ov.section.span));
+                continue;
+            }
+        };
+        if !part_voice_modes.contains_key(&ov.part.name) {
+            let issue = BindIssue::UnknownPart {
+                name: ov.part.name.clone(),
+                role: PartRole::OverrideTarget,
+                candidates: nearest(&ov.part.name, part_order.iter().map(String::as_str)),
+                partial_project,
+            };
+            report(issue, mod_key, ov.part.span, diagnostics, eval);
+            continue;
+        }
+        let level = section_level(Some(&ov.section));
+        for sec in secs {
+            let (window, place) = match &ov.bars {
+                Some(r) => {
+                    let bars = spine.part_bars(&ov.part.name, &sec);
+                    let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
+                        push_unique(
+                            diagnostics,
+                            BindIssue::BadBarRange {
+                                start_bar: r.start_bar,
+                                end_bar: r.end_bar,
+                                section: sec.id.clone(),
+                                section_bars: bars.len() as u32,
+                            }
+                            .diagnostic(mod_key, r.span),
+                        );
+                        continue;
+                    };
+                    (
+                        window,
+                        format!(
+                            "bars {}..{} of section `{}`",
+                            r.start_bar, r.end_bar, sec.id
+                        ),
+                    )
+                }
+                None => (sec.span, format!("section `{}`", sec.id)),
+            };
+            let steps = override_steps.entry(ov.part.name.clone()).or_default();
+            let clash = steps.iter().any(|s| {
+                s.level == level
+                    && s.section.id == sec.id
+                    && s.window.start < window.end
+                    && window.start < s.window.end
+            });
+            if clash {
+                push_unique(
+                    diagnostics,
+                    BindIssue::OverlappingOverrides {
+                        part: ov.part.name.clone(),
+                        section: sec.id.clone(),
+                    }
+                    .diagnostic(mod_key, ov.span),
+                );
+                continue;
+            }
+            steps.push(OverrideStep {
+                decl: j,
+                section: sec,
+                window,
+                level,
+                place,
+            });
+        }
+    }
+    for steps in override_steps.values_mut() {
+        steps.sort_by_key(|s| (s.level, s.decl, s.window.start));
+    }
+
+    // Phase 5: Lower every part (its `PartDecl`s, block body or `part x = expr`,
+    // then its `OverrideDecl`s) and evaluate the `let` bindings that read parts,
+    // each as soon as what it reads is ready.
+    let mut part_needs: BTreeMap<String, Needs> = BTreeMap::new();
+    for (mod_key, p) in part_decls {
+        let mut free = FreeVars::default();
+        free.part_decl(p);
+        let needs = dep_graph.needs_of(scopes, mod_key, &free);
+        let entry = part_needs.entry(p.name.name.clone()).or_default();
+        entry.parts.extend(needs.parts);
+        entry.lets.extend(needs.lets);
+    }
+    for (mod_key, ov) in override_decls {
+        let mut free = FreeVars::default();
+        free.part_body(&ov.body);
+        let needs = dep_graph.needs_of(scopes, mod_key, &free);
+        if let Some(entry) = part_needs.get_mut(&ov.part.name) {
+            entry.parts.extend(needs.parts);
+            entry.lets.extend(needs.lets);
+        }
+    }
+    // A later declaration of a part may read what the part holds so far.
+    for (name, needs) in &mut part_needs {
+        needs.parts.remove(name);
+    }
+
+    let mut state = PartLowering {
+        parts: BTreeMap::new(),
+        part_performance: BTreeMap::new(),
+        part_patterns: BTreeMap::new(),
+        part_section_voice_modes: BTreeMap::new(),
+        ringing: BTreeMap::new(),
+        written_end: ScoreTick::ZERO,
+        clips: BTreeMap::new(),
+    };
+    body_memo.set_env(spine, eval);
+    let mut pending_parts: Vec<String> = part_order.clone();
+    let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
+    let mut done_lets: BTreeSet<NodeKey> = BTreeSet::new();
+    // Parts that read a failed `let` are not lowered; neither is what reads them.
+    let mut missing_parts: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut progressed = false;
+        let mut i = 0;
+        while i < deferred_lets.len() {
+            let (_, _, needs) = &deferred_lets[i];
+            let ready = needs.parts.iter().all(|p| lowered_parts.contains(p))
+                && needs.lets.iter().all(|l| done_lets.contains(l));
+            if !ready {
+                i += 1;
+                continue;
+            }
+            let (key, ld, _) = deferred_lets.remove(i);
+            progressed = true;
+            if dep_graph
+                .lets_read_by(&key)
+                .any(|dep| failed_lets.contains(dep))
+            {
+                failed_lets.insert(key);
+                continue;
+            }
+            match eval.eval_let_in_module(&key.0, &ld) {
+                Ok(v) => {
+                    eval.module_env_mut(&key.0).insert(ld.name.name.clone(), v);
+                    for importer in module_keys {
+                        bind_imports(eval, scopes, importer, Some(&key.0));
+                    }
+                    done_lets.insert(key);
+                }
+                Err(msg) => {
+                    failed_lets.insert(key.clone());
+                    diagnostics.push(eval.error_diagnostic("E0302", &key.0, ld.span, msg));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < pending_parts.len() {
+            let name = &pending_parts[i];
+            let ready = part_needs.get(name).is_none_or(|needs| {
+                needs.parts.iter().all(|p| lowered_parts.contains(p))
+                    && needs.lets.iter().all(|l| done_lets.contains(l))
+            });
+            if !ready {
+                i += 1;
+                continue;
+            }
+            let name = pending_parts.remove(i);
+            progressed = true;
+            let reads_failed = part_decls
+                .iter()
+                .map(|(m, p)| (m, Item::Part(p.clone())))
+                .chain(
+                    override_decls
+                        .iter()
+                        .map(|(m, o)| (m, Item::Override(o.clone()))),
+                )
+                .filter(|(_, item)| match item {
+                    Item::Part(p) => p.name.name == name,
+                    Item::Override(o) => o.part.name == name,
+                    _ => false,
+                })
+                .any(|(m, item)| held_by.blocked(m, item, failed_lets, &missing_parts));
+            if reads_failed {
+                missing_parts.insert(name);
+                continue;
+            }
+            let no_levels = BTreeMap::new();
+            let levels = part_levels.get(&name).unwrap_or(&no_levels);
+            let mut ordinal = 0;
+            for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
+                if p.name.name != name {
+                    continue;
+                }
+                lower_part_decl(
+                    &mut state,
+                    mod_key,
+                    p,
+                    ordinal,
+                    &decl_sections[idx],
+                    levels,
+                    open_end,
+                    spine,
+                    eval,
+                    diagnostics,
+                    body_memo,
+                );
+                publish_part(&name, mod_key, &state, scopes, eval);
+                ordinal += 1;
+            }
+            for step in override_steps.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
+                let (mod_key, ov) = &override_decls[step.decl];
+                let ordinal = override_decls[..step.decl]
+                    .iter()
+                    .filter(|(_, o)| o.part.name == name)
+                    .count();
+                apply_override(
+                    &mut state,
+                    mod_key,
+                    ov,
+                    step,
+                    ordinal,
+                    &part_voice_modes,
+                    spine,
+                    eval,
+                    diagnostics,
+                    body_memo,
+                );
+                publish_part(&name, mod_key, &state, scopes, eval);
+            }
+            lowered_parts.insert(name);
+        }
+        if !progressed {
+            break;
+        }
+    }
+    // What is left waits on itself, or on a failed `let` that has its own error.
+    let held_back = !failed_lets.is_empty() || !missing_parts.is_empty();
+    if !held_back && (!pending_parts.is_empty() || !deferred_lets.is_empty()) {
+        let mut names: Vec<String> = pending_parts.clone();
+        names.extend(deferred_lets.iter().map(|(k, _, _)| k.1.clone()));
+        let (file, span) = match pending_parts.first() {
+            Some(name) => part_decls
+                .iter()
+                .find(|(_, p)| &p.name.name == name)
+                .map(|(m, p)| (m.clone(), p.name.span))
+                .unwrap_or_default(),
+            None => deferred_lets
+                .first()
+                .map(|(k, ld, _)| (k.0.clone(), ld.name.span))
+                .unwrap_or_default(),
+        };
+        diagnostics.push(BindIssue::DependencyCycle { names }.diagnostic(&file, span));
+    }
+    missing_parts.extend(pending_parts);
+    failed_lets.extend(deferred_lets.into_iter().map(|(key, _, _)| key));
+
+    let PartLowering {
+        mut parts,
+        part_performance,
+        part_section_voice_modes,
+        written_end,
+        ringing,
+        clips,
+        ..
+    } = state;
+    for part in parts.values_mut() {
+        part.events.sort_by_key(|ev| match ev {
+            ScoreEvent::Voicing { at, .. } => *at,
+        });
+        part.syllables.sort_by_key(|s| s.span.start);
+    }
+    // A tie that leads nowhere rings on: into the next place of its part, or
+    // through the tail after the last bar.
+    if !open_end {
+        let ring_end = spine.tail_end_tick();
+        for part in parts.values_mut() {
+            if let Some(rings) = ringing.get(&part.part_id) {
+                score_lower::let_ring(&mut part.events, rings, ring_end);
+            }
+        }
+    }
+    // A note rung on into an `incoming = clip` override still stops at its start.
+    for part in parts.values_mut() {
+        for &start in clips.get(&part.part_id).into_iter().flatten() {
+            score_lower::clip_incoming(&mut part.events, start);
+        }
+    }
+    // A fermata holds its note in every part at once: the tempo slows under it.
+    let holds: Vec<score_lower::Hold> = parts
+        .iter()
+        .flat_map(|(name, part)| {
+            let metas = part_performance.get(name).map(|p| &p.tone_meta);
+            metas
+                .map(|m| score_lower::fermata_holds(&part.events, m))
+                .unwrap_or_default()
+        })
+        .collect();
+    if !holds.is_empty() {
+        score_lower::apply_holds(spine, &holds);
+        eval.spine = Some(spine.clone());
+    }
+    LoweredParts {
+        parts,
+        part_performance,
+        part_voice_modes,
+        part_section_voice_modes,
+        part_order,
+        missing_parts,
+        written_end,
+    }
+}
+
 fn compile_pass(
     root_dir: &Path,
     target_path: &Path,
@@ -1641,106 +2550,7 @@ fn compile_pass(
     // `FormSpine` (`section()`, `sections()`, `at()`, `harmony()`) and piece tempo
     // (for beat-synced `fx.delay`/`fx.stutter`) are available to pure `let`/`fn`
     // expressions across single-file and multi-file projects!
-    let mut piece_name = target_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("untitled")
-        .to_owned();
-    let mut pickup_decl: Option<(String, PickupDecl)> = None;
-    let mut tail_decl: Option<(String, TailDecl)> = None;
-    let mut meter_decl: Option<(String, MeterDecl)> = None;
-    let mut tempo_decl: Option<(String, TempoDecl)> = None;
-    let mut key_decl: Option<(String, KeyDecl)> = None;
-    let mut form_decl: Option<(String, FormDecl)> = None;
-    let mut harmonies: Vec<(String, HarmonyDecl)> = Vec::new();
-    let mut part_decls: Vec<(String, PartDecl)> = Vec::new();
-    let mut override_decls: Vec<(String, OverrideDecl)> = Vec::new();
-    let mut track_decls: Vec<(String, TrackDecl)> = Vec::new();
-    let mut bus_decls: Vec<(String, BusDecl)> = Vec::new();
-    let mut automate_decls: Vec<(String, AutomateDecl)> = Vec::new();
-    let mut mute_decls: Vec<(String, MuteDecl)> = Vec::new();
-    let mut check_decls: Vec<(String, CheckDecl)> = Vec::new();
-    // Each spine declaration, and each section's entry in one, is written
-    // once; the first is kept and every other one reported.
-    let mut spine_items = SpineItems::default();
-
-    for (path, analysis) in &analyses {
-        let mod_key = path.to_string_lossy().to_string();
-        let mut once = |item: String, span: ByteSpan, diags: &mut Vec<Diagnostic>| {
-            spine_items.declare(item, &mod_key, span, root_dir, diags)
-        };
-        for item in &analysis.ast.items {
-            if item_is_pub(item) {
-                diagnostics.push(BindIssue::PubRemoved.diagnostic(&mod_key, item.span()));
-            }
-            match item {
-                Item::Piece(p) => piece_name = p.name.name.clone(),
-                Item::Pickup(p) => {
-                    if once("`pickup`".into(), p.span, &mut diagnostics) {
-                        pickup_decl = Some((mod_key.clone(), p.clone()));
-                    }
-                }
-                Item::Tail(t) => {
-                    if once("`tail`".into(), t.span, &mut diagnostics) {
-                        tail_decl = Some((mod_key.clone(), t.clone()));
-                    }
-                }
-                Item::Meter(m) => {
-                    if once("`meter`".into(), m.span, &mut diagnostics) {
-                        meter_decl = Some((mod_key.clone(), m.clone()));
-                    }
-                    for o in &m.overrides {
-                        let target = o.section.display_key();
-                        let item = match (o.at_bar, &o.at_offset) {
-                            (Some(bar), _) => {
-                                format!("the meter change at bar {bar} of `{target}`")
-                            }
-                            (None, Some(_)) => continue,
-                            (None, None) => format!("the meter of `{target}`"),
-                        };
-                        once(item, o.span, &mut diagnostics);
-                    }
-                }
-                Item::Tempo(t) => {
-                    if once("`tempo`".into(), t.span, &mut diagnostics) {
-                        tempo_decl = Some((mod_key.clone(), t.clone()));
-                    }
-                    for o in &t.overrides {
-                        let item = format!("the tempo of `{}`", o.section.display_key());
-                        once(item, o.span, &mut diagnostics);
-                    }
-                }
-                Item::Key(k) => {
-                    if once("`key`".into(), k.span, &mut diagnostics) {
-                        key_decl = Some((mod_key.clone(), k.clone()));
-                    }
-                    for o in &k.overrides {
-                        let item = format!("the key of `{}`", o.section.display_key());
-                        once(item, o.span, &mut diagnostics);
-                    }
-                }
-                Item::Form(f) => {
-                    if once("`form`".into(), f.span, &mut diagnostics) {
-                        form_decl = Some((mod_key.clone(), f.clone()));
-                    }
-                }
-                Item::Harmony(h) => {
-                    let item = format!("the `harmony` of `{}`", h.section.display_key());
-                    if once(item, h.span, &mut diagnostics) {
-                        harmonies.push((mod_key.clone(), h.clone()));
-                    }
-                }
-                Item::Part(p) => part_decls.push((mod_key.clone(), p.clone())),
-                Item::Override(o) => override_decls.push((mod_key.clone(), o.clone())),
-                Item::Track(tr) => track_decls.push((mod_key.clone(), tr.clone())),
-                Item::Bus(b) => bus_decls.push((mod_key.clone(), b.clone())),
-                Item::Automate(a) => automate_decls.push((mod_key.clone(), a.clone())),
-                Item::Mute(m) => mute_decls.push((mod_key.clone(), m.clone())),
-                Item::Check(c) => check_decls.push((mod_key.clone(), c.clone())),
-                _ => {}
-            }
-        }
-    }
+    let decls = PieceDecls::scan(&analyses, root_dir, target_path, &mut diagnostics);
 
     // Resolve every `use` to a loaded module, tell project modules from
     // library ones, and work out what each name means in each module.
@@ -1870,692 +2680,78 @@ fn compile_pass(
         return Err(diagnostics);
     }
 
-    // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
-    let mut eval = Evaluator::new(root_dir.to_path_buf());
-    // `compile_loaded_sources_with_imports` runs this on a deep-stack thread.
-    eval.use_deep_stack();
-    // Track, bus and part ids of every loaded file are routing names from the
-    // start, so forward and cross-file references resolve.
-    for (_, analysis) in &analyses {
-        eval.declare_routing_symbols(&analysis.ast);
-    }
-    if let Some((_, ref md)) = meter_decl {
-        eval.default_meter = md.default;
-    }
-    // Pre-seed `eval.spine` from literal spine declarations so `section()`, `sections()`,
-    // `at()`, `harmony()`, and beat-synced FX work even in `let` bindings!
-    eval.spine = Some(build_form_spine(
-        pickup_decl.as_ref(),
-        tail_decl.as_ref(),
-        meter_decl.as_ref(),
-        tempo_decl.as_ref(),
-        key_decl.as_ref(),
-        form_decl.as_ref(),
-        &harmonies,
-        &part_decls,
+    let ModuleEval {
+        mut eval,
+        deferred_lets,
+        mut failed_lets,
+    } = evaluate_modules(
+        root_dir,
+        &analyses,
+        &decls,
+        &scopes,
+        &dep_graph,
         main_bars,
-        &mut eval,
-        None,
-    ));
-    let mut declared_meters: Vec<Meter> = Vec::new();
-    for m in eval
-        .spine
-        .iter()
-        .flat_map(|spine| &spine.sections)
-        .flat_map(|s| std::iter::once(s.meter).chain(s.meter_changes.iter().map(|&(_, m)| m)))
-        .chain(part_decls.iter().filter_map(|(_, p)| p.body.local_meter))
-        .chain([eval.default_meter])
-    {
-        if !declared_meters.contains(&m) {
-            declared_meters.push(m);
-        }
-    }
-    eval.declared_bar_ticks = declared_meters.iter().map(|m| m.bar_ticks().0).collect();
-    eval.declared_meters = declared_meters;
-    // `let` bindings that read a part wait until that part is lowered.
-    let mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)> = Vec::new();
-    // `let` bindings without a value: their own error or that of one they read.
-    let mut failed_lets: BTreeSet<NodeKey> = BTreeSet::new();
-
-    for (path, analysis) in &analyses {
-        let mod_key = path.to_string_lossy().to_string();
-        eval.current_module = mod_key.clone();
-
-        // Bind `use` imports and what the spine shares first
-        bind_imports(&mut eval, &scopes, &mod_key, None);
-
-        // Bind `asset` declarations
-        let mut mod_asset_names = BTreeSet::new();
-        for item in &analysis.ast.items {
-            if let Item::Asset(a) = item {
-                mod_asset_names.insert(a.name.name.clone());
-                eval.module_env_mut(&mod_key)
-                    .insert(a.name.name.clone(), Value::Str(a.path.clone()));
-            }
-        }
-
-        // Bind all `fn` declarations upfront so mutual recursion and forward calls work within a module!
-        for item in &analysis.ast.items {
-            if let Item::Fn(fd) = item {
-                let closure = Value::function(
-                    fd.params.clone(),
-                    ClosureBody::Block {
-                        stmts: fd.body.clone(),
-                        tail: fd.tail.clone(),
-                    },
-                    mod_key.clone(),
-                    fd.return_ty.clone(),
-                );
-                eval.module_env_mut(&mod_key)
-                    .insert(fd.name.name.clone(), closure);
-            }
-        }
-
-        // Pre-bind every patch (with its first-pass compile) so forward references work,
-        // then evaluate `let` and `patch` declarations in source order: a `patch` is
-        // compiled against the `let`s declared before it, and later `let`s (like
-        // `kit({ kick: kick_patch() })`) see the compiled `patch`. Each call of a patch
-        // compiles its own instance from the declaration (`PatchSource`).
-        let patch_source = |pd: &PatchDecl| {
-            Rc::new(PatchSource {
-                module: mod_key.clone(),
-                decl: pd.clone(),
-                asset_names: mod_asset_names.clone(),
-            })
-        };
-        let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
-        for item in &analysis.ast.items {
-            if let Item::Patch(pd) = item
-                && let Some(compiled) = analysis.patches.get(&pd.name.name)
-            {
-                eval.module_env_mut(&mod_key).insert(
-                    pd.name.name.clone(),
-                    Value::PatchRef {
-                        name: pd.name.name.clone(),
-                        compiled: Rc::new(compiled.clone()),
-                        source: Some(patch_source(pd)),
-                    },
-                );
-            }
-        }
-
-        // A `let` is evaluated once every `let` of this module it reads has a
-        // value, so one that reads a later one waits for it and one that
-        // fails holds back only the bindings that read it.
-        let mut evaluated: BTreeSet<String> = BTreeSet::new();
-        let mut waiting: Vec<&LetDecl> = Vec::new();
-        let eval_let = |ld: &LetDecl,
-                        eval: &mut Evaluator,
-                        evaluated: &mut BTreeSet<String>,
-                        failed: &mut BTreeSet<NodeKey>,
-                        diagnostics: &mut Vec<Diagnostic>|
-         -> bool {
-            let key = (mod_key.clone(), ld.name.name.clone());
-            if dep_graph.lets_read_by(&key).any(|dep| failed.contains(dep)) {
-                failed.insert(key);
-                return true;
-            }
-            let ready = dep_graph
-                .lets_read_by(&key)
-                .filter(|(m, _)| *m == mod_key)
-                .all(|(_, n)| evaluated.contains(n));
-            if !ready {
-                return false;
-            }
-            match eval.eval_let(ld) {
-                Ok(v) => {
-                    eval.module_env_mut(&mod_key)
-                        .insert(ld.name.name.clone(), v);
-                    evaluated.insert(ld.name.name.clone());
-                }
-                Err(msg) => {
-                    failed.insert(key);
-                    diagnostics.push(eval.error_diagnostic("E0302", &mod_key, ld.span, msg));
-                }
-            }
-            true
-        };
-        for item in &analysis.ast.items {
-            match item {
-                Item::Let(ld) => {
-                    let key = (mod_key.clone(), ld.name.name.clone());
-                    if dep_graph.is_deferred_let(&key) {
-                        let needs = dep_graph.needs_of_let(&key);
-                        deferred_lets.push((key, ld.clone(), needs));
-                    } else if !eval_let(
-                        ld,
-                        &mut eval,
-                        &mut evaluated,
-                        &mut failed_lets,
-                        &mut diagnostics,
-                    ) {
-                        waiting.push(ld);
-                    }
-                }
-                Item::Patch(pd) => {
-                    // A patch that reads a `let` evaluated later (one that waits for a
-                    // later binding) is compiled again once that `let` has its value.
-                    if !compile_patch_template(
-                        &mut eval,
-                        patch_memo,
-                        patch_source(pd),
-                        analysis.patches.get(&pd.name.name),
-                        false,
-                        &mut patches,
-                        &mut diagnostics,
-                    ) {
-                        deferred_patches.push(pd);
-                    }
-                }
-                Item::Pickup(_)
-                | Item::Tail(_)
-                | Item::Meter(_)
-                | Item::Tempo(_)
-                | Item::Key(_)
-                | Item::Form(_)
-                | Item::Harmony(_) => {
-                    // Refresh `eval.spine` so spine items referencing earlier `let`s
-                    // (e.g. `let bpm = 128bpm; tempo bpm` or `#{chord}` in `harmony`)
-                    // immediately reflect into subsequent `section()`/`at()`/`harmony()` calls.
-                    eval.spine = Some(build_form_spine(
-                        pickup_decl.as_ref(),
-                        tail_decl.as_ref(),
-                        meter_decl.as_ref(),
-                        tempo_decl.as_ref(),
-                        key_decl.as_ref(),
-                        form_decl.as_ref(),
-                        &harmonies,
-                        &part_decls,
-                        main_bars,
-                        &mut eval,
-                        None,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        // Bindings that read a later `let` of this module.
-        while !waiting.is_empty() {
-            let before = waiting.len();
-            waiting.retain(|ld| {
-                !eval_let(
-                    ld,
-                    &mut eval,
-                    &mut evaluated,
-                    &mut failed_lets,
-                    &mut diagnostics,
-                )
-            });
-            if waiting.len() == before {
-                let names = waiting.iter().map(|ld| ld.name.name.clone()).collect();
-                diagnostics.push(
-                    BindIssue::DependencyCycle { names }.diagnostic(&mod_key, waiting[0].name.span),
-                );
-                break;
-            }
-        }
-
-        for pd in deferred_patches {
-            compile_patch_template(
-                &mut eval,
-                patch_memo,
-                patch_source(pd),
-                analysis.patches.get(&pd.name.name),
-                true,
-                &mut patches,
-                &mut diagnostics,
-            );
-        }
-
-        // Export declared `track` and `bus` names as symbolic routing strings so
-        // module-qualified sidechain/send targets (`d.kick`, `d.drum_bus`, `d.drums.kick`)
-        // resolve without shadowing `let`/`fn`/`patch`/`asset` bindings.
-        for item in &analysis.ast.items {
-            match item {
-                Item::Track(tr) => {
-                    let name = tr.name.name.clone();
-                    eval.module_env_mut(&mod_key)
-                        .entry(name.clone())
-                        .or_insert(Value::Str(name));
-                }
-                Item::Bus(b) => {
-                    let name = b.name.name.clone();
-                    eval.module_env_mut(&mod_key)
-                        .entry(name.clone())
-                        .or_insert(Value::Str(name));
-                }
-                _ => {}
-            }
-        }
-    }
+        patch_memo,
+        &mut patches,
+        &mut diagnostics,
+    );
 
     // A failed `let` holds back only what reads it: every independent part,
-    // track and check is still evaluated, so all errors show in one run. The
-    // spine holds everything, so a spine that reads a failed `let` stops here.
+    // track and check is still evaluated, so all errors show in one run.
+    let held_by = Holds {
+        scopes: &scopes,
+        dep_graph: &dep_graph,
+    };
     let blocked =
         |mod_key: &str, item: Item, failed: &BTreeSet<NodeKey>, missing: &BTreeSet<String>| {
-            let mut free = FreeVars::default();
-            free.item(&item);
-            dep_graph.blocked(&scopes, mod_key, &free, failed, missing)
+            held_by.blocked(mod_key, item, failed, missing)
         };
-    let spine_decls = (pickup_decl
-        .iter()
-        .map(|(m, d)| (m, Item::Pickup(d.clone()))))
-    .chain(tail_decl.iter().map(|(m, d)| (m, Item::Tail(d.clone()))))
-    .chain(meter_decl.iter().map(|(m, d)| (m, Item::Meter(d.clone()))))
-    .chain(tempo_decl.iter().map(|(m, d)| (m, Item::Tempo(d.clone()))))
-    .chain(harmonies.iter().map(|(m, d)| (m, Item::Harmony(d.clone()))));
-    if !failed_lets.is_empty()
-        && spine_decls
-            .into_iter()
-            .any(|(m, item)| blocked(m, item, &failed_lets, &BTreeSet::new()))
-    {
-        return Err(diagnostics);
-    }
-
-    // Phase 3: Finalize `FormSpine` now that all module `let`/`fn` declarations are bound
-    let errors_before_spine = diagnostics.len();
-    let mut spine = build_form_spine(
-        pickup_decl.as_ref(),
-        tail_decl.as_ref(),
-        meter_decl.as_ref(),
-        tempo_decl.as_ref(),
-        key_decl.as_ref(),
-        form_decl.as_ref(),
-        &harmonies,
-        &part_decls,
+    let Some(mut spine) = settle_spine(
+        &decls,
+        &held_by,
+        &failed_lets,
         main_bars,
         &mut eval,
-        Some(&mut diagnostics),
-    );
-    eval.spine = Some(spine.clone());
-    // Everything is placed in the spine: without one nothing else can be checked.
-    if diagnostics.len() > errors_before_spine {
+        &mut diagnostics,
+    ) else {
         return Err(diagnostics);
-    }
-    // A piece without `form` is first lowered open-ended to measure it.
-    let open_end = form_decl.is_none() && main_bars.is_none();
-
-    // Phase 4: Resolve where each part declaration goes and register part-local
-    // polymetric / polychordal overrides
-    let mut part_voice_modes: BTreeMap<String, VoiceMode> = BTreeMap::new();
-    let mut part_order: Vec<String> = Vec::new();
-    let mut decl_sections: Vec<Vec<SectionSpine>> = Vec::with_capacity(part_decls.len());
-    let mut part_levels: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
-    let mut first_kind: BTreeMap<String, PartKind> = BTreeMap::new();
-    let mut placed_at: BTreeSet<(String, String, u8)> = BTreeSet::new();
-    for (mod_key, p) in &part_decls {
-        let secs = match &p.section {
-            None => spine.sections.clone(),
-            Some(sr) => resolve_section_ref(&spine, sr).unwrap_or_else(|issue| {
-                diagnostics.push(issue.diagnostic(mod_key, sr.span));
-                Vec::new()
-            }),
-        };
-        if !part_order.contains(&p.name.name) {
-            part_order.push(p.name.name.clone());
-        }
-        let vm = part_kind_to_voice_mode(&p.kind);
-        let first = first_kind
-            .entry(p.name.name.clone())
-            .or_insert_with(|| p.kind.clone());
-        let both_vocal = matches!(
-            (&*first, &p.kind),
-            (PartKind::Vocal { .. }, PartKind::Vocal { .. })
-        );
-        if !both_vocal && part_kind_to_voice_mode(first) != vm {
-            diagnostics.push(
-                BindIssue::ConflictingVoiceModes {
-                    part: p.name.name.clone(),
-                    first: part_kind_name(first).to_owned(),
-                    second: part_kind_name(&p.kind).to_owned(),
-                }
-                .diagnostic(mod_key, p.name.span),
-            );
-        }
-        part_voice_modes.insert(p.name.name.clone(), vm);
-        let level = section_level(p.section.as_ref());
-        let levels = part_levels.entry(p.name.name.clone()).or_default();
-        for sec in &secs {
-            let l = levels.entry(sec.id.clone()).or_insert(level);
-            *l = (*l).max(level);
-            // Two declarations at one level in one place both sound.
-            if !placed_at.insert((p.name.name.clone(), sec.id.clone(), level)) {
-                let issue = BindIssue::DuplicatePartPlacement {
-                    part: p.name.name.clone(),
-                    section: sec.id.clone(),
-                };
-                report(issue, mod_key, p.name.span, &mut diagnostics, &mut eval);
-            }
-        }
-        if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
-            for sec in &secs {
-                let local_meter = p.body.local_meter;
-                let local_harmony = if let Some((bars, rep)) = &p.body.local_harmony {
-                    lower_harmony_for_bars(
-                        bars,
-                        *rep,
-                        &sec.bars_in(local_meter),
-                        mod_key,
-                        &mut eval,
-                        Some(&mut diagnostics),
-                    )
-                } else {
-                    Vec::new()
-                };
-                spine.part_overrides.insert(
-                    (sec.id.clone(), p.name.name.clone()),
-                    LocalTonalScope {
-                        local_meter,
-                        local_harmony,
-                    },
-                );
-            }
-        }
-        decl_sections.push(secs);
-    }
-
-    // Resolve each override to the bars it replaces, most general first so a
-    // `section#k` override lands on top of a `section` one.
-    let mut override_steps: BTreeMap<String, Vec<OverrideStep>> = BTreeMap::new();
-    for (j, (mod_key, ov)) in override_decls.iter().enumerate() {
-        let secs = match resolve_section_ref(&spine, &ov.section) {
-            Ok(secs) => secs,
-            Err(issue) => {
-                diagnostics.push(issue.diagnostic(mod_key, ov.section.span));
-                continue;
-            }
-        };
-        if !part_voice_modes.contains_key(&ov.part.name) {
-            let issue = BindIssue::UnknownPart {
-                name: ov.part.name.clone(),
-                role: PartRole::OverrideTarget,
-                candidates: nearest(&ov.part.name, part_order.iter().map(String::as_str)),
-                partial_project,
-            };
-            report(issue, mod_key, ov.part.span, &mut diagnostics, &mut eval);
-            continue;
-        }
-        let level = section_level(Some(&ov.section));
-        for sec in secs {
-            let (window, place) = match &ov.bars {
-                Some(r) => {
-                    let bars = spine.part_bars(&ov.part.name, &sec);
-                    let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
-                        push_unique(
-                            &mut diagnostics,
-                            BindIssue::BadBarRange {
-                                start_bar: r.start_bar,
-                                end_bar: r.end_bar,
-                                section: sec.id.clone(),
-                                section_bars: bars.len() as u32,
-                            }
-                            .diagnostic(mod_key, r.span),
-                        );
-                        continue;
-                    };
-                    (
-                        window,
-                        format!(
-                            "bars {}..{} of section `{}`",
-                            r.start_bar, r.end_bar, sec.id
-                        ),
-                    )
-                }
-                None => (sec.span, format!("section `{}`", sec.id)),
-            };
-            let steps = override_steps.entry(ov.part.name.clone()).or_default();
-            let clash = steps.iter().any(|s| {
-                s.level == level
-                    && s.section.id == sec.id
-                    && s.window.start < window.end
-                    && window.start < s.window.end
-            });
-            if clash {
-                push_unique(
-                    &mut diagnostics,
-                    BindIssue::OverlappingOverrides {
-                        part: ov.part.name.clone(),
-                        section: sec.id.clone(),
-                    }
-                    .diagnostic(mod_key, ov.span),
-                );
-                continue;
-            }
-            steps.push(OverrideStep {
-                decl: j,
-                section: sec,
-                window,
-                level,
-                place,
-            });
-        }
-    }
-    for steps in override_steps.values_mut() {
-        steps.sort_by_key(|s| (s.level, s.decl, s.window.start));
-    }
-
-    // Phase 5: Lower every part (its `PartDecl`s, block body or `part x = expr`,
-    // then its `OverrideDecl`s) and evaluate the `let` bindings that read parts,
-    // each as soon as what it reads is ready.
-    let mut part_needs: BTreeMap<String, Needs> = BTreeMap::new();
-    for (mod_key, p) in &part_decls {
-        let mut free = FreeVars::default();
-        free.part_decl(p);
-        let needs = dep_graph.needs_of(&scopes, mod_key, &free);
-        let entry = part_needs.entry(p.name.name.clone()).or_default();
-        entry.parts.extend(needs.parts);
-        entry.lets.extend(needs.lets);
-    }
-    for (mod_key, ov) in &override_decls {
-        let mut free = FreeVars::default();
-        free.part_body(&ov.body);
-        let needs = dep_graph.needs_of(&scopes, mod_key, &free);
-        if let Some(entry) = part_needs.get_mut(&ov.part.name) {
-            entry.parts.extend(needs.parts);
-            entry.lets.extend(needs.lets);
-        }
-    }
-    // A later declaration of a part may read what the part holds so far.
-    for (name, needs) in &mut part_needs {
-        needs.parts.remove(name);
-    }
-
-    let mut state = PartLowering {
-        parts: BTreeMap::new(),
-        part_performance: BTreeMap::new(),
-        part_patterns: BTreeMap::new(),
-        part_section_voice_modes: BTreeMap::new(),
-        ringing: BTreeMap::new(),
-        written_end: ScoreTick::ZERO,
-        clips: BTreeMap::new(),
     };
-    body_memo.set_env(&spine, &eval);
-    let mut pending_parts: Vec<String> = part_order.clone();
-    let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
-    let mut done_lets: BTreeSet<NodeKey> = BTreeSet::new();
-    // Parts that read a failed `let` are not lowered; neither is what reads them.
-    let mut missing_parts: BTreeSet<String> = BTreeSet::new();
-    loop {
-        let mut progressed = false;
-        let mut i = 0;
-        while i < deferred_lets.len() {
-            let (_, _, needs) = &deferred_lets[i];
-            let ready = needs.parts.iter().all(|p| lowered_parts.contains(p))
-                && needs.lets.iter().all(|l| done_lets.contains(l));
-            if !ready {
-                i += 1;
-                continue;
-            }
-            let (key, ld, _) = deferred_lets.remove(i);
-            progressed = true;
-            if dep_graph
-                .lets_read_by(&key)
-                .any(|dep| failed_lets.contains(dep))
-            {
-                failed_lets.insert(key);
-                continue;
-            }
-            match eval.eval_let_in_module(&key.0, &ld) {
-                Ok(v) => {
-                    eval.module_env_mut(&key.0).insert(ld.name.name.clone(), v);
-                    for importer in &module_keys {
-                        bind_imports(&mut eval, &scopes, importer, Some(&key.0));
-                    }
-                    done_lets.insert(key);
-                }
-                Err(msg) => {
-                    failed_lets.insert(key.clone());
-                    diagnostics.push(eval.error_diagnostic("E0302", &key.0, ld.span, msg));
-                }
-            }
-        }
-        let mut i = 0;
-        while i < pending_parts.len() {
-            let name = &pending_parts[i];
-            let ready = part_needs.get(name).is_none_or(|needs| {
-                needs.parts.iter().all(|p| lowered_parts.contains(p))
-                    && needs.lets.iter().all(|l| done_lets.contains(l))
-            });
-            if !ready {
-                i += 1;
-                continue;
-            }
-            let name = pending_parts.remove(i);
-            progressed = true;
-            let reads_failed = part_decls
-                .iter()
-                .map(|(m, p)| (m, Item::Part(p.clone())))
-                .chain(
-                    override_decls
-                        .iter()
-                        .map(|(m, o)| (m, Item::Override(o.clone()))),
-                )
-                .filter(|(_, item)| match item {
-                    Item::Part(p) => p.name.name == name,
-                    Item::Override(o) => o.part.name == name,
-                    _ => false,
-                })
-                .any(|(m, item)| blocked(m, item, &failed_lets, &missing_parts));
-            if reads_failed {
-                missing_parts.insert(name);
-                continue;
-            }
-            let no_levels = BTreeMap::new();
-            let levels = part_levels.get(&name).unwrap_or(&no_levels);
-            let mut ordinal = 0;
-            for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
-                if p.name.name != name {
-                    continue;
-                }
-                lower_part_decl(
-                    &mut state,
-                    mod_key,
-                    p,
-                    ordinal,
-                    &decl_sections[idx],
-                    levels,
-                    open_end,
-                    &spine,
-                    &mut eval,
-                    &mut diagnostics,
-                    body_memo,
-                );
-                publish_part(&name, mod_key, &state, &scopes, &mut eval);
-                ordinal += 1;
-            }
-            for step in override_steps.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
-                let (mod_key, ov) = &override_decls[step.decl];
-                let ordinal = override_decls[..step.decl]
-                    .iter()
-                    .filter(|(_, o)| o.part.name == name)
-                    .count();
-                apply_override(
-                    &mut state,
-                    mod_key,
-                    ov,
-                    step,
-                    ordinal,
-                    &part_voice_modes,
-                    &spine,
-                    &mut eval,
-                    &mut diagnostics,
-                    body_memo,
-                );
-                publish_part(&name, mod_key, &state, &scopes, &mut eval);
-            }
-            lowered_parts.insert(name);
-        }
-        if !progressed {
-            break;
-        }
-    }
-    // What is left waits on itself, or on a failed `let` that has its own error.
-    let held_back = !failed_lets.is_empty() || !missing_parts.is_empty();
-    if !held_back && (!pending_parts.is_empty() || !deferred_lets.is_empty()) {
-        let mut names: Vec<String> = pending_parts.clone();
-        names.extend(deferred_lets.iter().map(|(k, _, _)| k.1.clone()));
-        let (file, span) = match pending_parts.first() {
-            Some(name) => part_decls
-                .iter()
-                .find(|(_, p)| &p.name.name == name)
-                .map(|(m, p)| (m.clone(), p.name.span))
-                .unwrap_or_default(),
-            None => deferred_lets
-                .first()
-                .map(|(k, ld, _)| (k.0.clone(), ld.name.span))
-                .unwrap_or_default(),
-        };
-        diagnostics.push(BindIssue::DependencyCycle { names }.diagnostic(&file, span));
-    }
-    missing_parts.extend(pending_parts);
-    failed_lets.extend(deferred_lets.into_iter().map(|(key, _, _)| key));
+    // A piece without `form` is first lowered open-ended to measure it.
+    let open_end = decls.form.is_none() && main_bars.is_none();
+    let PieceDecls {
+        piece_name,
+        parts: part_decls,
+        overrides: override_decls,
+        tracks: track_decls,
+        buses: bus_decls,
+        automations: automate_decls,
+        mutes: mute_decls,
+        checks: check_decls,
+        ..
+    } = decls;
 
-    let PartLowering {
+    let LoweredParts {
         mut parts,
         mut part_performance,
+        mut part_voice_modes,
         part_section_voice_modes,
+        part_order,
+        missing_parts,
         written_end,
-        ringing,
-        clips,
-        ..
-    } = state;
-    for part in parts.values_mut() {
-        part.events.sort_by_key(|ev| match ev {
-            ScoreEvent::Voicing { at, .. } => *at,
-        });
-        part.syllables.sort_by_key(|s| s.span.start);
-    }
-    // A tie that leads nowhere rings on: into the next place of its part, or
-    // through the tail after the last bar.
-    if !open_end {
-        let ring_end = spine.tail_end_tick();
-        for part in parts.values_mut() {
-            if let Some(rings) = ringing.get(&part.part_id) {
-                score_lower::let_ring(&mut part.events, rings, ring_end);
-            }
-        }
-    }
-    // A note rung on into an `incoming = clip` override still stops at its start.
-    for part in parts.values_mut() {
-        for &start in clips.get(&part.part_id).into_iter().flatten() {
-            score_lower::clip_incoming(&mut part.events, start);
-        }
-    }
-    // A fermata holds its note in every part at once: the tempo slows under it.
-    let holds: Vec<score_lower::Hold> = parts
-        .iter()
-        .flat_map(|(name, part)| {
-            let metas = part_performance.get(name).map(|p| &p.tone_meta);
-            metas
-                .map(|m| score_lower::fermata_holds(&part.events, m))
-                .unwrap_or_default()
-        })
-        .collect();
-    if !holds.is_empty() {
-        score_lower::apply_holds(&mut spine, &holds);
-        eval.spine = Some(spine.clone());
-    }
+    } = lower_parts(
+        &part_decls,
+        &override_decls,
+        deferred_lets,
+        &mut failed_lets,
+        &held_by,
+        &module_keys,
+        partial_project,
+        open_end,
+        &mut spine,
+        &mut eval,
+        body_memo,
+        &mut diagnostics,
+    );
 
     if open_end {
         // Whole bars up to the end of the longest part; an empty piece keeps
@@ -2709,22 +2905,34 @@ fn compile_pass(
         .collect();
 
     // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations)
-    let mut device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions> = BTreeMap::new();
-    let mut topology = build_session_topology(
+    let crate::topology::BuiltTopology {
+        mut topology,
+        kit_parts,
+        device_vocal_opts,
+    } = crate::topology::build_session_topology(
         piece_name,
         spine,
-        &track_decls,
-        &bus_decls,
-        &automate_decls,
-        &mute_decls,
+        crate::topology::RoutingDecls {
+            tracks: &track_decls,
+            buses: &bus_decls,
+            automations: &automate_decls,
+            mutes: &mute_decls,
+        },
         Vec::new(),
-        &mut parts,
-        &mut part_performance,
-        &mut part_voice_modes,
-        &mut device_vocal_opts,
+        &parts,
+        &part_performance,
+        &part_voice_modes,
         &mut eval,
         &mut diagnostics,
     );
+    for kit in kit_parts {
+        let id = kit.part.part_id.clone();
+        if let Some(perf) = kit.performance {
+            part_performance.insert(id.clone(), perf);
+        }
+        part_voice_modes.insert(id.clone(), kit.voice_mode);
+        parts.insert(id, kit.part);
+    }
     crate::part_lanes::lower_part_lanes(
         &mut topology,
         &part_performance,
@@ -4407,1952 +4615,6 @@ fn tempo_spec_to_curve(
     }
 }
 
-// ============================================================================
-// SessionTopology Builder (Tracks, Buses, Chains, Pan, Sends, Automations, Checks)
-// ============================================================================
-
-#[allow(clippy::too_many_arguments)]
-fn build_session_topology(
-    piece_name: String,
-    spine: FormSpine,
-    track_decls: &[(String, TrackDecl)],
-    bus_decls: &[(String, BusDecl)],
-    automate_decls: &[(String, AutomateDecl)],
-    mute_decls: &[(String, MuteDecl)],
-    gates: Vec<TypeGateDecl>,
-    parts: &mut BTreeMap<String, PartScore>,
-    part_performance: &mut BTreeMap<String, PartPerformanceData>,
-    part_voice_modes: &mut BTreeMap<String, VoiceMode>,
-    device_vocal_opts: &mut BTreeMap<NodeId, VocalSynthOptions>,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> SessionTopology {
-    let builtins: BTreeMap<String, DeviceSpec> = builtin_device_specs()
-        .into_iter()
-        .map(|s| (s.type_id.clone(), s))
-        .collect();
-
-    let mut devices: Vec<DeviceInstanceSpec> = Vec::new();
-    let mut edges: Vec<AudioEdge> = Vec::new();
-    let mut tracks: Vec<TrackBinding> = Vec::new();
-    let mut buses: Vec<BusBinding> = Vec::new();
-    let mut next_node_id: u32 = 1;
-    let mut alloc_node = || -> NodeId {
-        let id = NodeId(next_node_id);
-        next_node_id += 1;
-        id
-    };
-
-    // Pre-evaluate all track/bus devices, inserts, and sends so:
-    // 1. Every aux bus referenced by track, bus, OR per-pad kit `sends:` gets a bus node.
-    // 2. Every `sidechain:` target across tracks, buses, and kit pad FX is known BEFORE
-    //    deciding whether a `kit(...)` track can stay on the fast `KitKernel` path or must
-    //    desugar to per-pad chains (`<track>.<pad>`).
-    let mut track_inst_eval: Vec<DeviceVal> = Vec::with_capacity(track_decls.len());
-    let mut track_vocal_opts: Vec<Option<VocalSynthOptions>> =
-        Vec::with_capacity(track_decls.len());
-    let mut track_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> =
-        Vec::with_capacity(track_decls.len());
-    let mut track_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(track_decls.len());
-    let mut bus_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> = Vec::with_capacity(bus_decls.len());
-    let mut bus_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(bus_decls.len());
-    let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
-    let mut all_sidechain_targets: BTreeSet<String> = BTreeSet::new();
-
-    // A track or bus output names `master` or a declared bus (DESIGN 1).
-    let declared_buses: BTreeSet<&str> = bus_decls
-        .iter()
-        .map(|(_, b)| b.name.name.as_str())
-        .chain(["master"])
-        .collect();
-    let outputs = track_decls.iter().map(|(mk, t)| (mk, &t.output_bus)).chain(
-        bus_decls
-            .iter()
-            .filter_map(|(mk, b)| b.output_bus.as_ref().map(|o| (mk, o))),
-    );
-    for (mk, out) in outputs {
-        if !declared_buses.contains(out.name.as_str()) {
-            let kind = crate::eval::EvalErrorKind::UndefinedName {
-                name: out.name.clone(),
-                candidates: crate::eval::nearest_names(&out.name, declared_buses.iter().copied()),
-            };
-            diagnostics.push(automation_diagnostic(kind, mk, out.span));
-        }
-    }
-
-    for (mk, b) in bus_decls {
-        bus_names_seen.insert(b.name.name.clone());
-        if let Some(ob) = &b.output_bus {
-            bus_names_seen.insert(ob.name.clone());
-        }
-        let mut fx_vals_all = Vec::new();
-        for ins_expr in &b.inserts {
-            for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
-                if let Some((ref src, _)) = fx_val.sidechain {
-                    all_sidechain_targets.insert(src.clone());
-                }
-                fx_vals_all.push((fx_val, ins_expr.span));
-            }
-        }
-        bus_inserts_eval.push(fx_vals_all);
-        let sends = b
-            .sends
-            .as_ref()
-            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
-            .map(parse_send_routes)
-            .unwrap_or_default();
-        for sr in &sends {
-            bus_names_seen.insert(sr.bus_id.clone());
-        }
-        bus_sends_eval.push(sends);
-    }
-    for (mk, t) in track_decls {
-        bus_names_seen.insert(t.output_bus.name.clone());
-        let (inst_val, vocal_opt) = eval_track_device(mk, &t.device, eval, diagnostics);
-        if let Some((ref src, _)) = inst_val.sidechain {
-            all_sidechain_targets.insert(src.clone());
-        }
-        if let Some(ref pads) = inst_val.kit_pads {
-            for pad in pads {
-                for sr in &pad.sends {
-                    bus_names_seen.insert(sr.bus_id.clone());
-                }
-                for fx_val in &pad.fx {
-                    if let Some((ref src, _)) = fx_val.sidechain {
-                        all_sidechain_targets.insert(src.clone());
-                    }
-                }
-                if let KitPadSourceVal::Device(ref d) = pad.source
-                    && let Some((ref src, _)) = d.sidechain
-                {
-                    all_sidechain_targets.insert(src.clone());
-                }
-            }
-        }
-        track_inst_eval.push(inst_val);
-        track_vocal_opts.push(vocal_opt);
-        let mut fx_vals_all = Vec::new();
-        for ins_expr in &t.inserts {
-            for fx_val in eval_fx_chain_values(mk, ins_expr, eval, diagnostics) {
-                if let Some((ref src, _)) = fx_val.sidechain {
-                    all_sidechain_targets.insert(src.clone());
-                }
-                fx_vals_all.push((fx_val, ins_expr.span));
-            }
-        }
-        track_inserts_eval.push(fx_vals_all);
-        let sends = t
-            .sends
-            .as_ref()
-            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
-            .map(parse_send_routes)
-            .unwrap_or_default();
-        for sr in &sends {
-            bus_names_seen.insert(sr.bus_id.clone());
-        }
-        track_sends_eval.push(sends);
-    }
-    bus_names_seen.insert("master".to_owned());
-
-    let bus_spec = builtins
-        .get("bus.stereo")
-        .cloned()
-        .expect("bus.stereo builtin exists");
-    let zones_spec = builtins
-        .get("sampler.zones")
-        .cloned()
-        .expect("sampler.zones builtin exists");
-    let mut bus_nodes: BTreeMap<String, NodeId> = BTreeMap::new();
-    for bname in &bus_names_seen {
-        let nid = alloc_node();
-        bus_nodes.insert(bname.clone(), nid);
-        devices.push(DeviceInstanceSpec {
-            node_id: nid,
-            path: bname.clone(),
-            spec: bus_spec.clone(),
-            param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)],
-            voice_mode: VoiceMode::Poly,
-            patch: None,
-            asset_path: None,
-            plugin_bundle_id: None,
-            extra: None,
-        });
-    }
-
-    let mut track_out_nodes: BTreeMap<String, NodeId> = BTreeMap::new();
-    let mut track_inst_aliases: BTreeMap<String, NodeId> = BTreeMap::new();
-    let mut pad_keys: BTreeSet<String> = BTreeSet::new();
-    let mut bus_out_nodes: BTreeMap<String, NodeId> = bus_nodes.clone();
-    let mut pending_sidechains: Vec<(NodeId, String, f32, String, ByteSpan)> = Vec::new();
-    let track_names: BTreeSet<String> = track_decls
-        .iter()
-        .map(|(_, t)| t.name.name.clone())
-        .collect();
-    let mut automated_sends: BTreeSet<(String, String)> = BTreeSet::new();
-    for (_, auto) in automate_decls {
-        let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
-        if full_path.len() >= 3
-            && (track_names.contains(full_path[0]) || bus_names_seen.contains(full_path[0]))
-            && full_path[1] == "send"
-        {
-            automated_sends.insert((full_path[0].to_owned(), full_path[2].to_owned()));
-        } else if full_path.len() >= 4
-            && track_names.contains(full_path[0])
-            && full_path[2] == "send"
-        {
-            automated_sends.insert((
-                format!("{}.{}", full_path[0], full_path[1]),
-                full_path[3].to_owned(),
-            ));
-        }
-    }
-    let gain_spec = builtins
-        .get("fx.gain")
-        .cloned()
-        .expect("fx.gain builtin exists");
-
-    // Lower tracks (including compile-time desugaring for `kit(...)` tracks with per-pad FX,
-    // sends, non-patch/sampler.zones sources, or `<track>.<pad>` sidechain/automation taps)
-    for (((((mk, tr), inst_val), tr_vocal_opts), tr_inserts), extra_sends) in track_decls
-        .iter()
-        .zip(track_inst_eval)
-        .zip(track_vocal_opts)
-        .zip(track_inserts_eval)
-        .zip(track_sends_eval)
-    {
-        let part_id = tr.part.as_ref().map(|i| i.name.clone());
-        let mut voice_mode = part_id
-            .as_ref()
-            .and_then(|pid| part_voice_modes.get(pid))
-            .cloned()
-            .unwrap_or(VoiceMode::Poly);
-
-        let needs_kit_desugar = inst_val.kit_pads.as_ref().is_some_and(|pads| {
-            if pads.is_empty() {
-                return false;
-            }
-            let pad_names: BTreeSet<&str> = pads.iter().map(|p| p.name.as_str()).collect();
-            let prefix = format!("{}.", tr.name.name);
-            let targeted_by_sc_or_auto = all_sidechain_targets.iter().any(|sc| {
-                sc.strip_prefix(&prefix)
-                    .is_some_and(|rest| pad_names.contains(rest))
-            }) || automate_decls.iter().any(|(_, a)| {
-                a.target_path.len() >= 2
-                    && a.target_path[0].name == tr.name.name
-                    && pad_names.contains(a.target_path[1].name.as_str())
-            }) || mute_decls.iter().any(|(_, m)| {
-                m.targets.iter().any(|p| {
-                    p.len() == 2
-                        && p[0].name == tr.name.name
-                        && pad_names.contains(p[1].name.as_str())
-                })
-            });
-            targeted_by_sc_or_auto || pads.iter().any(|p| !p.supports_fast_kit_kernel())
-        });
-
-        let (mut prev_node, mut insert_nodes, track_inst_node, track_part_id) = if needs_kit_desugar
-        {
-            let pads = inst_val.kit_pads.unwrap_or_default();
-            if let Some(ref pid) = part_id
-                && let Some(source_part) = parts.get(pid).cloned()
-            {
-                let source_perf = part_performance.get(pid).cloned();
-                split_kit_part_by_pads(
-                    &tr.name.name,
-                    &source_part,
-                    source_perf.as_ref(),
-                    &pads,
-                    parts,
-                    part_performance,
-                    part_voice_modes,
-                );
-            }
-
-            let kit_sum_id = alloc_node();
-            devices.push(DeviceInstanceSpec {
-                node_id: kit_sum_id,
-                path: format!("{}.kit_sum", tr.name.name),
-                spec: bus_spec.clone(),
-                param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-
-            for pad in pads {
-                let pad_key = format!("{}.{}", tr.name.name, pad.name);
-                pad_keys.insert(pad_key.clone());
-
-                let pad_inst_id = alloc_node();
-                let pad_inst_val = match pad.source {
-                    KitPadSourceVal::Device(d) => *d,
-                    KitPadSourceVal::Sample(zone) => {
-                        let param_values = zones_spec
-                            .params
-                            .iter()
-                            .map(|p| (p.index, p.default_value))
-                            .collect();
-                        DeviceVal {
-                            short_name: "zones".to_owned(),
-                            spec: zones_spec.clone(),
-                            param_values,
-                            voice_mode: Some(VoiceMode::Poly),
-                            patch: None,
-                            asset_path: None,
-                            plugin_bundle_id: None,
-                            extra: Some(Box::new(muz_types::DeviceExtraSpec {
-                                zones: vec![*zone],
-                                ..muz_types::DeviceExtraSpec::default()
-                            })),
-                            sidechain: None,
-                            kit_pads: None,
-                            vocal_opts: None,
-                        }
-                    }
-                };
-                track_inst_aliases.insert(
-                    format!("{pad_key}.{}", pad_inst_val.short_name),
-                    pad_inst_id,
-                );
-                let pad_vm = pad_inst_val.voice_mode.clone().unwrap_or(VoiceMode::Poly);
-                let (mut pad_inst_dev, pad_sc) =
-                    pad_inst_val.into_instance(pad_inst_id, format!("{pad_key}.instrument"));
-                pad_inst_dev.voice_mode = pad_vm;
-                if let Some((src, db)) = pad_sc {
-                    pending_sidechains.push((pad_inst_id, src, db, mk.clone(), tr.device.span));
-                }
-                devices.push(pad_inst_dev);
-
-                let mut pad_prev = pad_inst_id;
-                let mut pad_insert_nodes = Vec::new();
-                for fx_val in pad.fx {
-                    let fx_id = alloc_node();
-                    let fx_path = format!("{pad_key}.{}", fx_val.short_name);
-                    let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
-                    if let Some((src, db)) = sc {
-                        pending_sidechains.push((fx_id, src, db, mk.clone(), tr.device.span));
-                    }
-                    devices.push(fx_dev);
-                    edges.push(AudioEdge {
-                        from: pad_prev,
-                        to: fx_id,
-                        gain_db: 0.0,
-                        is_sidechain: false,
-                    });
-                    pad_insert_nodes.push(fx_id);
-                    pad_prev = fx_id;
-                }
-
-                let pad_pre_fader = pad_prev;
-                let pad_out_id = alloc_node();
-                devices.push(DeviceInstanceSpec {
-                    node_id: pad_out_id,
-                    path: format!("{pad_key}.out"),
-                    spec: bus_spec.clone(),
-                    param_values: vec![(ParamIdx(0), pad.gain_db), (ParamIdx(1), pad.pan)],
-                    voice_mode: VoiceMode::Poly,
-                    patch: None,
-                    asset_path: None,
-                    plugin_bundle_id: None,
-                    extra: None,
-                });
-                edges.push(AudioEdge {
-                    from: pad_pre_fader,
-                    to: pad_out_id,
-                    gain_db: 0.0,
-                    is_sidechain: false,
-                });
-                pad_insert_nodes.push(pad_out_id);
-
-                // Sum pad output into `{track}.kit_sum`
-                edges.push(AudioEdge {
-                    from: pad_out_id,
-                    to: kit_sum_id,
-                    gain_db: 0.0,
-                    is_sidechain: false,
-                });
-
-                // Wire post-fader (or pre-fader) per-pad sends
-                for sr in &pad.sends {
-                    if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
-                        let from_node = if sr.pre_fader {
-                            pad_pre_fader
-                        } else {
-                            pad_out_id
-                        };
-                        if automated_sends.contains(&(pad_key.clone(), sr.bus_id.clone())) {
-                            let send_nid = alloc_node();
-                            devices.push(DeviceInstanceSpec {
-                                node_id: send_nid,
-                                path: format!("{pad_key}.send.{}", sr.bus_id),
-                                spec: gain_spec.clone(),
-                                param_values: vec![(ParamIdx(0), sr.gain_db), (ParamIdx(1), 0.0)],
-                                voice_mode: VoiceMode::Poly,
-                                patch: None,
-                                asset_path: None,
-                                plugin_bundle_id: None,
-                                extra: None,
-                            });
-                            edges.push(AudioEdge {
-                                from: from_node,
-                                to: send_nid,
-                                gain_db: 0.0,
-                                is_sidechain: false,
-                            });
-                            edges.push(AudioEdge {
-                                from: send_nid,
-                                to: aux_node,
-                                gain_db: 0.0,
-                                is_sidechain: false,
-                            });
-                        } else {
-                            edges.push(AudioEdge {
-                                from: from_node,
-                                to: aux_node,
-                                gain_db: sr.gain_db,
-                                is_sidechain: false,
-                            });
-                        }
-                    }
-                }
-
-                track_out_nodes.insert(pad_key.clone(), pad_out_id);
-                tracks.push(TrackBinding {
-                    track_id: pad_key.clone(),
-                    part_id: part_id.as_ref().map(|_| pad_key.clone()),
-                    instrument_node: Some(pad_inst_id),
-                    insert_nodes: pad_insert_nodes,
-                    output_bus: tr.output_bus.name.clone(),
-                    send_gain_db: pad.gain_db,
-                    pan: pad.pan,
-                    mute: false,
-                    solo: false,
-                    extra_sends: pad.sends,
-                });
-            }
-
-            (kit_sum_id, vec![kit_sum_id], None, None)
-        } else {
-            let inst_id = alloc_node();
-            let inst_path = format!("{}.instrument", tr.name.name);
-            track_inst_aliases.insert(format!("{}.{}", tr.name.name, inst_val.short_name), inst_id);
-            if let Some(vm) = &inst_val.voice_mode {
-                voice_mode = vm.clone();
-            }
-            if let Some(vopts) = tr_vocal_opts {
-                if let Some(ref v) = vopts.voice
-                    && !matches!(&voice_mode, VoiceMode::Vocal { voice, .. } if !voice.is_empty())
-                {
-                    voice_mode = VoiceMode::Vocal {
-                        voice: v.clone(),
-                        mode: muz_types::VocalMode::Melody,
-                    };
-                }
-                device_vocal_opts.insert(inst_id, vopts);
-            }
-            let (mut inst_dev, sc) = inst_val.into_instance(inst_id, inst_path);
-            inst_dev.voice_mode = voice_mode;
-            if let Some((src, db)) = sc {
-                pending_sidechains.push((inst_id, src, db, mk.clone(), tr.device.span));
-            }
-            devices.push(inst_dev);
-            (inst_id, Vec::new(), Some(inst_id), part_id)
-        };
-
-        for (fx_val, ins_span) in tr_inserts {
-            let fx_id = alloc_node();
-            let fx_path = format!("{}.{}", tr.name.name, fx_val.short_name);
-            let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
-            if let Some((src, db)) = sc {
-                pending_sidechains.push((fx_id, src, db, mk.clone(), ins_span));
-            }
-            devices.push(fx_dev);
-            edges.push(AudioEdge {
-                from: prev_node,
-                to: fx_id,
-                gain_db: 0.0,
-                is_sidechain: false,
-            });
-            insert_nodes.push(fx_id);
-            prev_node = fx_id;
-        }
-
-        let send_gain_db = eval_fader_db(mk, tr.gain_db.as_ref(), eval, diagnostics);
-        let pan = eval_fader_pan(mk, &tr.name.name, tr.pan.as_ref(), eval, diagnostics);
-
-        // Always emit a dedicated post-insert stereo fader/pan stage (`{track}.out`) so
-        // `track ... pan = ...` is preserved uniformly, post-fader sends and sidechain taps
-        // always tap after `tr.gain_db` & `tr.pan`, and adding fader automation never shifts
-        // send levels or topology.
-        let pre_fader_node = prev_node;
-        let out_id = alloc_node();
-        devices.push(DeviceInstanceSpec {
-            node_id: out_id,
-            path: format!("{}.out", tr.name.name),
-            spec: bus_spec.clone(),
-            param_values: vec![(ParamIdx(0), send_gain_db), (ParamIdx(1), pan)],
-            voice_mode: VoiceMode::Poly,
-            patch: None,
-            asset_path: None,
-            plugin_bundle_id: None,
-            extra: None,
-        });
-        edges.push(AudioEdge {
-            from: pre_fader_node,
-            to: out_id,
-            gain_db: 0.0,
-            is_sidechain: false,
-        });
-        insert_nodes.push(out_id);
-        prev_node = out_id;
-
-        let target_bus_node = *bus_nodes
-            .get(&tr.output_bus.name)
-            .unwrap_or_else(|| bus_nodes.get("master").unwrap());
-        edges.push(AudioEdge {
-            from: prev_node,
-            to: target_bus_node,
-            gain_db: 0.0,
-            is_sidechain: false,
-        });
-        for sr in &extra_sends {
-            if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
-                let from_node = if sr.pre_fader {
-                    pre_fader_node
-                } else {
-                    prev_node
-                };
-                if automated_sends.contains(&(tr.name.name.clone(), sr.bus_id.clone())) {
-                    let send_nid = alloc_node();
-                    devices.push(DeviceInstanceSpec {
-                        node_id: send_nid,
-                        path: format!("{}.send.{}", tr.name.name, sr.bus_id),
-                        spec: gain_spec.clone(),
-                        param_values: vec![(ParamIdx(0), sr.gain_db), (ParamIdx(1), 0.0)],
-                        voice_mode: VoiceMode::Poly,
-                        patch: None,
-                        asset_path: None,
-                        plugin_bundle_id: None,
-                        extra: None,
-                    });
-                    edges.push(AudioEdge {
-                        from: from_node,
-                        to: send_nid,
-                        gain_db: 0.0,
-                        is_sidechain: false,
-                    });
-                    edges.push(AudioEdge {
-                        from: send_nid,
-                        to: aux_node,
-                        gain_db: 0.0,
-                        is_sidechain: false,
-                    });
-                } else {
-                    edges.push(AudioEdge {
-                        from: from_node,
-                        to: aux_node,
-                        gain_db: sr.gain_db,
-                        is_sidechain: false,
-                    });
-                }
-            }
-        }
-        track_out_nodes.insert(tr.name.name.clone(), prev_node);
-
-        tracks.push(TrackBinding {
-            track_id: tr.name.name.clone(),
-            part_id: track_part_id,
-            instrument_node: track_inst_node,
-            insert_nodes,
-            output_bus: tr.output_bus.name.clone(),
-            send_gain_db,
-            pan,
-            mute: false,
-            solo: false,
-            extra_sends,
-        });
-    }
-
-    // Lower explicit buses (post-insert fader + single gain_db application + bus sends)
-    let mut explicit_buses: BTreeSet<String> = BTreeSet::new();
-    for (((mk, b), fx_vals_all), extra_bus_sends) in
-        bus_decls.iter().zip(bus_inserts_eval).zip(bus_sends_eval)
-    {
-        explicit_buses.insert(b.name.name.clone());
-        let bus_in_nid = bus_nodes[&b.name.name];
-
-        let gain_db = eval_fader_db(mk, b.gain_db.as_ref(), eval, diagnostics);
-        let pan = eval_fader_pan(mk, &b.name.name, b.pan.as_ref(), eval, diagnostics);
-
-        let mut prev_node = bus_in_nid;
-        let mut insert_nodes = Vec::new();
-        if fx_vals_all.is_empty() {
-            if let Some(bus_dev) = devices.iter_mut().find(|d| d.node_id == bus_in_nid) {
-                bus_dev.param_values = vec![(ParamIdx(0), gain_db), (ParamIdx(1), pan)];
-            }
-        } else {
-            // Keep `bus_in_nid` as a unity summing input node (`<bus>.in`) so inserts
-            // see unscaled input, then append a post-insert `bus.stereo` fader (`<bus>`)
-            // carrying `gain_db` and `pan` (applied once, post-insert!).
-            if let Some(bus_dev) = devices.iter_mut().find(|d| d.node_id == bus_in_nid) {
-                bus_dev.path = format!("{}.in", b.name.name);
-                bus_dev.param_values = vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)];
-            }
-            for (fx_val, ins_span) in fx_vals_all {
-                let fx_id = alloc_node();
-                let fx_path = format!("{}.{}", b.name.name, fx_val.short_name);
-                let (fx_dev, sc) = fx_val.into_instance(fx_id, fx_path);
-                if let Some((src, db)) = sc {
-                    pending_sidechains.push((fx_id, src, db, mk.clone(), ins_span));
-                }
-                devices.push(fx_dev);
-                edges.push(AudioEdge {
-                    from: prev_node,
-                    to: fx_id,
-                    gain_db: 0.0,
-                    is_sidechain: false,
-                });
-                insert_nodes.push(fx_id);
-                prev_node = fx_id;
-            }
-            let bus_out_nid = alloc_node();
-            devices.push(DeviceInstanceSpec {
-                node_id: bus_out_nid,
-                path: b.name.name.clone(),
-                spec: bus_spec.clone(),
-                param_values: vec![(ParamIdx(0), gain_db), (ParamIdx(1), pan)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            edges.push(AudioEdge {
-                from: prev_node,
-                to: bus_out_nid,
-                gain_db: 0.0,
-                is_sidechain: false,
-            });
-            insert_nodes.push(bus_out_nid);
-            prev_node = bus_out_nid;
-        }
-        bus_out_nodes.insert(b.name.name.clone(), prev_node);
-
-        let out_bus = b.output_bus.as_ref().map(|i| i.name.clone());
-        if let Some(target_name) = &out_bus
-            && let Some(&target_nid) = bus_nodes.get(target_name)
-        {
-            edges.push(AudioEdge {
-                from: prev_node,
-                to: target_nid,
-                gain_db: 0.0,
-                is_sidechain: false,
-            });
-        }
-        for sr in &extra_bus_sends {
-            if let Some(&aux_node) = bus_nodes.get(&sr.bus_id) {
-                let from_node = if sr.pre_fader { bus_in_nid } else { prev_node };
-                if automated_sends.contains(&(b.name.name.clone(), sr.bus_id.clone())) {
-                    let send_nid = alloc_node();
-                    devices.push(DeviceInstanceSpec {
-                        node_id: send_nid,
-                        path: format!("{}.send.{}", b.name.name, sr.bus_id),
-                        spec: gain_spec.clone(),
-                        param_values: vec![(ParamIdx(0), sr.gain_db), (ParamIdx(1), 0.0)],
-                        voice_mode: VoiceMode::Poly,
-                        patch: None,
-                        asset_path: None,
-                        plugin_bundle_id: None,
-                        extra: None,
-                    });
-                    edges.push(AudioEdge {
-                        from: from_node,
-                        to: send_nid,
-                        gain_db: 0.0,
-                        is_sidechain: false,
-                    });
-                    edges.push(AudioEdge {
-                        from: send_nid,
-                        to: aux_node,
-                        gain_db: 0.0,
-                        is_sidechain: false,
-                    });
-                } else {
-                    edges.push(AudioEdge {
-                        from: from_node,
-                        to: aux_node,
-                        gain_db: sr.gain_db,
-                        is_sidechain: false,
-                    });
-                }
-            }
-        }
-        buses.push(BusBinding {
-            bus_id: b.name.name.clone(),
-            node_id: bus_in_nid,
-            insert_nodes,
-            output_bus: out_bus,
-            gain_db,
-            pan,
-        });
-    }
-
-    // Add implicit buses
-    for bname in &bus_names_seen {
-        if !explicit_buses.contains(bname) {
-            buses.push(BusBinding {
-                bus_id: bname.clone(),
-                node_id: bus_nodes[bname],
-                insert_nodes: Vec::new(),
-                output_bus: if bname == "master" {
-                    None
-                } else {
-                    Some("master".to_owned())
-                },
-                gain_db: 0.0,
-                pan: 0.0,
-            });
-            if bname != "master" {
-                edges.push(AudioEdge {
-                    from: bus_nodes[bname],
-                    to: bus_nodes["master"],
-                    gain_db: 0.0,
-                    is_sidechain: false,
-                });
-            }
-        }
-    }
-
-    // Resolve sidechain edges (tapping post-insert/post-fader track or bus output)
-    for (dest_node, src_name, sc_gain_db, sc_file, sc_span) in pending_sidechains {
-        if src_name.is_empty() {
-            continue;
-        }
-        if !devices
-            .iter()
-            .any(|d| d.node_id == dest_node && d.spec.sidechain_in_channels > 0)
-        {
-            continue;
-        }
-        if let Some(&src_node) = track_out_nodes
-            .get(&src_name)
-            .or_else(|| bus_out_nodes.get(&src_name))
-        {
-            edges.push(AudioEdge {
-                from: src_node,
-                to: dest_node,
-                gain_db: sc_gain_db,
-                is_sidechain: true,
-            });
-        } else {
-            let available_tracks: Vec<&str> = track_out_nodes.keys().map(String::as_str).collect();
-            let available_buses: Vec<&str> = bus_out_nodes.keys().map(String::as_str).collect();
-            diagnostics.push(Diagnostic {
-                code: "E0307".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: sc_file,
-                span: sc_span,
-                message: format!(
-                    "unresolved sidechain target `{src_name}` (no declared track or bus with that name); available tracks: [{}]; available buses: [{}]",
-                    available_tracks.join(", "),
-                    available_buses.join(", ")
-                ),
-            });
-        }
-    }
-
-    // Lower automations (both scoped ramps and multi-point curves!)
-    let mut automations = Vec::new();
-    for (mk, auto) in automate_decls {
-        let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
-        if full_path.len() < 2 {
-            diagnostics.push(Diagnostic {
-                code: "E0305".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mk.clone(),
-                span: auto.span,
-                message: format!(
-                    "automation target `{}` must include a device/track and parameter name",
-                    full_path.join(".")
-                ),
-            });
-            continue;
-        }
-        let is_send_shorthand = full_path.len() == 3 && full_path[1] == "send";
-        let is_pad_send_shorthand = full_path.len() == 4
-            && full_path[2] == "send"
-            && pad_keys.contains(&format!("{}.{}", full_path[0], full_path[1]));
-        let (param_name, node_prefix) = if is_send_shorthand {
-            ("gain_db", format!("{}.send.{}", full_path[0], full_path[2]))
-        } else if is_pad_send_shorthand {
-            (
-                "gain_db",
-                format!("{}.{}.send.{}", full_path[0], full_path[1], full_path[3]),
-            )
-        } else {
-            (
-                *full_path.last().unwrap(),
-                full_path[..full_path.len() - 1].join("."),
-            )
-        };
-        let track_fader_target = if full_path.len() == 2
-            && track_names.contains(full_path[0])
-            && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
-        {
-            devices
-                .iter()
-                .find(|d| d.path == format!("{}.out", full_path[0]))
-        } else if full_path.len() == 3
-            && pad_keys.contains(&node_prefix)
-            && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
-        {
-            devices
-                .iter()
-                .find(|d| d.path == format!("{node_prefix}.out"))
-        } else {
-            None
-        };
-        let matched_dev = track_fader_target
-            .or_else(|| devices.iter().find(|d| d.path == node_prefix))
-            // `<track>.<patch_or_instrument_short_name>.<param>` -> track instrument node
-            .or_else(|| {
-                track_inst_aliases
-                    .get(&node_prefix)
-                    .and_then(|nid| devices.iter().find(|d| d.node_id == *nid))
-            })
-            // Backwards-compatible prefix-before-`_` match (e.g. `gtr.amp.gain` -> `gtr.amp_crunch`).
-            .or_else(|| {
-                let under_prefix = format!("{node_prefix}_");
-                let mut matches = devices.iter().filter(|d| d.path.starts_with(&under_prefix));
-                let first = matches.next()?;
-                if matches.next().is_none() {
-                    Some(first)
-                } else {
-                    None
-                }
-            })
-            // `<track>.<inst_param>` or `<track>.inst.<param>` or `<track>.<pad>.<inst_param>` -> instrument
-            .or_else(|| {
-                if full_path.len() == 2
-                    || (full_path.len() == 3 && matches!(full_path[1], "inst" | "instrument"))
-                {
-                    devices.iter().find(|d| {
-                        d.path == format!("{}.inst", full_path[0])
-                            || d.path == format!("{}.instrument", full_path[0])
-                    })
-                } else if full_path.len() == 3 && pad_keys.contains(&node_prefix) {
-                    devices
-                        .iter()
-                        .find(|d| d.path == format!("{node_prefix}.instrument"))
-                } else {
-                    None
-                }
-            })
-            // `<bus>.out.<param>` -> `<bus>` (post-insert stereo bus fader)
-            .or_else(|| {
-                if full_path.len() == 3
-                    && full_path[1] == "out"
-                    && bus_names_seen.contains(full_path[0])
-                {
-                    devices.iter().find(|d| d.path == full_path[0])
-                } else {
-                    None
-                }
-            });
-        let Some(dev) = matched_dev else {
-            let scope_prefix = format!("{}.", full_path[0]);
-            let available: Vec<&str> = devices
-                .iter()
-                .filter(|d| d.path == full_path[0] || d.path.starts_with(&scope_prefix))
-                .map(|d| d.path.as_str())
-                .collect();
-            let mut hint = if available.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; available targets under `{}`: {}",
-                    full_path[0],
-                    available.join(", ")
-                )
-            };
-            // Devices inside a rack are not graph nodes, so their ids are not
-            // targets; say so rather than leave the id looking misspelled.
-            if let Some(rack) = devices.iter().find(|d| {
-                d.spec.type_id == "fx.rack"
-                    && (d.path == full_path[0] || d.path.starts_with(&scope_prefix))
-            }) {
-                hint.push_str(&format!(
-                    "; devices inside `{}` (an `fx.rack`) cannot be automated: automate the rack's own `mix` or `gain_db`, or build the branch as a bus fed by `sends`",
-                    rack.path
-                ));
-            }
-            diagnostics.push(Diagnostic {
-                code: "E0305".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mk.clone(),
-                span: auto.span,
-                message: format!(
-                    "unmatched automation target `{}` (no device `{}` found){hint}",
-                    full_path.join("."),
-                    node_prefix
-                ),
-            });
-            continue;
-        };
-        let alias = crate::eval::automation_alias(&dev.spec, param_name);
-        let pidx = if let Some((idx, _)) = alias {
-            idx
-        } else if let Some(idx) = resolve_param_idx(&dev.spec, param_name) {
-            idx
-        } else if dev.spec.category == DeviceCategory::ExternalPlugin && dev.spec.params.is_empty()
-        {
-            muz_types::UNRESOLVED_EXTERNAL_PARAM
-        } else {
-            let valid_params: Vec<&str> = dev.spec.params.iter().map(|p| p.id.as_str()).collect();
-            let hint = if valid_params.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; valid parameters for `{}`: {}",
-                    dev.spec.type_id,
-                    valid_params.join(", ")
-                )
-            };
-            diagnostics.push(Diagnostic {
-                code: "E0306".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mk.clone(),
-                span: auto.span,
-                message: format!(
-                    "unknown parameter `{param_name}` on automation target `{}` (device `{}`){hint}",
-                    full_path.join("."),
-                    dev.path
-                ),
-            });
-            continue;
-        };
-        if let Some(fixed) = dev
-            .spec
-            .params
-            .iter()
-            .find(|p| p.index == pidx && !p.automatable)
-        {
-            // A patch parameter read in a compile-time operator slot (or a computed
-            // table) is fixed when the instance is compiled; automating it would do
-            // nothing. Other devices name their own build-time parameters.
-            let diagnostic = match dev.spec.type_id.strip_prefix("patch.") {
-                Some(patch) => {
-                    let span = match (auto.target_path.first(), auto.target_path.last()) {
-                        (Some(a), Some(b)) => ByteSpan {
-                            start: a.span.start,
-                            end: b.span.end,
-                        },
-                        _ => auto.span,
-                    };
-                    muz_sema::automated_compile_time_param_error(&mk, span, patch, &fixed.id)
-                }
-                None => fixed_param_automation(&mk, auto, &fixed.id, &dev.path),
-            };
-            diagnostics.push(diagnostic);
-            continue;
-        }
-        let (target_node, param) = (dev.node_id, pidx);
-        let alias = alias.map(|(_, a)| a);
-
-        // The spans the declaration covers: each occurrence of its section, or
-        // the whole form when it names none, narrowed to its bars. An unknown
-        // section or a bar range outside it is an error, never a fallback.
-        let windows = match automation_windows(&spine, auto) {
-            Ok(windows) => windows,
-            Err(kind) => {
-                let span = auto
-                    .bars
-                    .as_ref()
-                    .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
-                    .map(|b| b.span)
-                    .or(auto.section.as_ref().map(|s| s.span))
-                    .unwrap_or(auto.span);
-                diagnostics.push(automation_diagnostic(kind, mk, span));
-                continue;
-            }
-        };
-
-        let is_beat_synced_time_param = (dev.spec.type_id == "fx.delay" && pidx == ParamIdx(0))
-            || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
-        let bpm_for_sync = eval.current_bpm();
-
-        match &auto.body {
-            AutomateBody::Ramp { from, to, shape } => {
-                // An endpoint that fails to evaluate, or is not a number, is an
-                // error: a ramp never falls back to a default level.
-                let mut eval_endpoint = |expr: &Expr, eval: &mut Evaluator| -> Option<f32> {
-                    let kind = match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
-                        Ok(Value::Num {
-                            value,
-                            dim: DimHint::Ticks,
-                        }) if is_beat_synced_time_param => {
-                            return Some(
-                                ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32,
-                            );
-                        }
-                        // Read in the parameter's unit, like a device argument.
-                        Ok(v @ (Value::Num { .. } | Value::Str(_) | Value::Bool(_))) => {
-                            match eval.automation_value(&dev.spec, param, param_name, alias, &v) {
-                                Ok(x) if x.is_finite() => return Some(x),
-                                Ok(_) => crate::eval::EvalErrorKind::AutomationEndpoint {
-                                    found: "a non-finite number",
-                                },
-                                Err(msg) => {
-                                    diagnostics
-                                        .push(eval.error_diagnostic("E0302", mk, expr.span, msg));
-                                    return None;
-                                }
-                            }
-                        }
-                        Ok(other) => crate::eval::EvalErrorKind::AutomationEndpoint {
-                            found: other.type_name(),
-                        },
-                        Err(msg) => {
-                            diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
-                            return None;
-                        }
-                    };
-                    diagnostics.push(automation_diagnostic(kind, mk, expr.span));
-                    None
-                };
-                let from_value = eval_endpoint(from, eval);
-                let to_value = eval_endpoint(to, eval);
-                let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
-                    continue;
-                };
-                // `linear` and `smooth` ramp across the span; `step` holds and jumps at its end.
-                let ramps = *shape != RampShape::Step;
-                for &span in &windows {
-                    automations.push(AutomationSegment {
-                        target_node,
-                        node_path: full_path.join("."),
-                        param,
-                        span,
-                        from_value,
-                        to_value,
-                        smooth: *shape == RampShape::Smooth,
-                        waypoints: vec![
-                            (span.start, from_value, ramps),
-                            (span.end, to_value, ramps),
-                        ],
-                    });
-                }
-            }
-            AutomateBody::Curve(curve_expr) => {
-                // A misspelled curve function, a value that is not a curve, a
-                // curve without points and one that goes back in time are
-                // errors: none of them may leave the parameter silently
-                // unautomated or at zero.
-                let c = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
-                    Ok(Value::Curve(c)) if !c.points.is_empty() => c,
-                    Ok(Value::Curve(_)) => {
-                        diagnostics.push(automation_diagnostic(
-                            crate::eval::EvalErrorKind::AutomationEmptyCurve,
-                            mk,
-                            curve_expr.span,
-                        ));
-                        continue;
-                    }
-                    Ok(other) => {
-                        diagnostics.push(automation_diagnostic(
-                            crate::eval::EvalErrorKind::AutomationNotCurve {
-                                found: other.type_name(),
-                            },
-                            mk,
-                            curve_expr.span,
-                        ));
-                        continue;
-                    }
-                    Err(msg) => {
-                        diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
-                        continue;
-                    }
-                };
-                if c.points.windows(2).any(|w| w[1].0 < w[0].0) {
-                    diagnostics.push(automation_diagnostic(
-                        crate::eval::EvalErrorKind::AutomationOutOfOrder,
-                        mk,
-                        curve_expr.span,
-                    ));
-                    continue;
-                }
-                let ramp = c.interp != CurveInterp::Step;
-                let is_smooth = c.interp == CurveInterp::Smooth;
-                // Positions are score time: beats, or plain numbers of beats.
-                if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
-                    diagnostics.push(automation_diagnostic(
-                        crate::eval::EvalErrorKind::ArgumentUnit {
-                            callee: "automate".to_owned(),
-                            name: "curve position".to_owned(),
-                            expected: "score time (`beats`) or a plain number of beats",
-                            found: c.x_dim.label(),
-                        },
-                        mk,
-                        curve_expr.span,
-                    ));
-                    continue;
-                }
-                // Values are read in the parameter's unit, like ramp endpoints.
-                let mut points: Vec<(i64, f32)> = Vec::with_capacity(c.points.len());
-                let mut failed = false;
-                for &(x, y) in &c.points {
-                    let t = if c.x_dim == DimHint::Ticks {
-                        x.round() as i64
-                    } else {
-                        (x * CANONICAL_PPQ as f64).round() as i64
-                    };
-                    let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
-                        Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
-                    } else {
-                        let v = Value::Num {
-                            value: y,
-                            dim: c.y_dim,
-                        };
-                        eval.automation_value(&dev.spec, param, param_name, alias, &v)
-                    };
-                    match value {
-                        Ok(y) if y.is_finite() && x.is_finite() => points.push((t, y)),
-                        Ok(_) => {
-                            diagnostics.push(automation_diagnostic(
-                                crate::eval::EvalErrorKind::AutomationEndpoint {
-                                    found: "a non-finite number",
-                                },
-                                mk,
-                                curve_expr.span,
-                            ));
-                            failed = true;
-                            break;
-                        }
-                        Err(msg) => {
-                            diagnostics.push(eval.error_diagnostic(
-                                "E0302",
-                                mk,
-                                curve_expr.span,
-                                msg,
-                            ));
-                            failed = true;
-                            break;
-                        }
-                    }
-                }
-                if failed {
-                    continue;
-                }
-                // Positions count from the start of each window the declaration
-                // names: every occurrence of its section (and bar range), or the
-                // start of the form.
-                for window in &windows {
-                    let base_tick = window.start;
-                    let waypoints: Vec<(ScoreTick, f32, bool)> = points
-                        .iter()
-                        .map(|&(t, y)| (ScoreTick(base_tick.0 + t), y, ramp))
-                        .collect();
-                    let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) else {
-                        continue;
-                    };
-                    automations.push(AutomationSegment {
-                        target_node,
-                        node_path: full_path.join("."),
-                        param,
-                        span: TickSpan {
-                            start: first.0,
-                            end: last.0,
-                        },
-                        from_value: first.1,
-                        to_value: last.1,
-                        smooth: is_smooth,
-                        waypoints,
-                    });
-                }
-            }
-        }
-    }
-
-    // Lower `mute [targets...] during <window>` blackout declarations by splicing a
-    // dedicated unity `fx.gain` mute stage (`{target}.mute`) right before each target's
-    // output node (composing orthogonally with any existing `automate target.gain_db`).
-    if !mute_decls.is_empty() {
-        let mut windows_by_target: BTreeMap<String, Vec<MuteWindow>> = BTreeMap::new();
-        for (mk, md) in mute_decls {
-            let win_val = match eval.eval_in_module(mk, &md.window, &BTreeMap::new()) {
-                Ok(v) => v,
-                Err(msg) => {
-                    diagnostics.push(Diagnostic {
-                        code: "E0308".to_owned(),
-                        severity: DiagnosticSeverity::Error,
-                        file: mk.clone(),
-                        span: md.window.span,
-                        message: format!("error evaluating `mute` window: {msg}"),
-                    });
-                    continue;
-                }
-            };
-            let parsed_windows = match parse_mute_windows(&win_val) {
-                Ok(ws) => ws,
-                Err(msg) => {
-                    diagnostics.push(Diagnostic {
-                        code: "E0308".to_owned(),
-                        severity: DiagnosticSeverity::Error,
-                        file: mk.clone(),
-                        span: md.window.span,
-                        message: msg,
-                    });
-                    continue;
-                }
-            };
-            for target_segs in &md.targets {
-                let target_name: String = target_segs
-                    .iter()
-                    .map(|i| i.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                if !track_out_nodes.contains_key(&target_name)
-                    && !bus_out_nodes.contains_key(&target_name)
-                {
-                    let available_tracks: Vec<&str> =
-                        track_out_nodes.keys().map(String::as_str).collect();
-                    let available_buses: Vec<&str> =
-                        bus_out_nodes.keys().map(String::as_str).collect();
-                    diagnostics.push(Diagnostic {
-                        code: "E0308".to_owned(),
-                        severity: DiagnosticSeverity::Error,
-                        file: mk.clone(),
-                        span: md.span,
-                        message: format!(
-                            "unresolved `mute` target `{target_name}` (no declared track or bus with that name); available tracks: [{}]; available buses: [{}]",
-                            available_tracks.join(", "),
-                            available_buses.join(", ")
-                        ),
-                    });
-                    continue;
-                }
-                windows_by_target
-                    .entry(target_name)
-                    .or_default()
-                    .extend(parsed_windows.iter().copied());
-            }
-        }
-
-        for (target_name, raw_windows) in windows_by_target {
-            let merged = merge_mute_windows(raw_windows);
-            if merged.is_empty() {
-                continue;
-            }
-            let Some(&out_nid) = track_out_nodes
-                .get(&target_name)
-                .or_else(|| bus_out_nodes.get(&target_name))
-            else {
-                continue;
-            };
-            let mute_nid = alloc_node();
-            devices.push(DeviceInstanceSpec {
-                node_id: mute_nid,
-                path: format!("{target_name}.mute"),
-                spec: gain_spec.clone(),
-                param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)],
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            // Splice `{target}.mute` directly upstream of `out_nid`: all non-sidechain
-            // inputs feeding `out_nid` now enter `mute_nid`, which feeds `out_nid` at unity.
-            for edge in &mut edges {
-                if !edge.is_sidechain && edge.to == out_nid {
-                    edge.to = mute_nid;
-                }
-            }
-            edges.push(AudioEdge {
-                from: mute_nid,
-                to: out_nid,
-                gain_db: 0.0,
-                is_sidechain: false,
-            });
-
-            let waypoints = build_mute_waypoints(&merged);
-            if let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) {
-                automations.push(AutomationSegment {
-                    target_node: mute_nid,
-                    node_path: format!("{target_name}.mute.gain_db"),
-                    param: ParamIdx(0),
-                    span: TickSpan {
-                        start: first.0,
-                        end: last.0,
-                    },
-                    from_value: first.1,
-                    to_value: last.1,
-                    smooth: false,
-                    waypoints,
-                });
-            }
-        }
-    }
-
-    SessionTopology {
-        piece_name,
-        spine,
-        devices,
-        edges,
-        tracks,
-        buses,
-        automations,
-        gates,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct MuteWindow {
-    start_ticks: i64,
-    end_ticks: i64,
-    ramp_ticks: i64,
-    floor_db: f32,
-}
-
-/// The spans an `automate` declaration covers: each occurrence of its section,
-/// or the whole form when it names none, narrowed to its `[bars a..b]` (bar `b`
-/// excluded). Bars come from the bar table, so they follow meter changes. An
-/// unknown section, or bars that are empty, reversed or reach past the span,
-/// is an error.
-fn automation_windows(
-    spine: &FormSpine,
-    auto: &AutomateDecl,
-) -> Result<Vec<TickSpan>, crate::eval::EvalErrorKind> {
-    // (span, bar table, name used in diagnostics)
-    let scopes: Vec<(TickSpan, Vec<Bar>, String)> = match &auto.section {
-        Some(sr) => {
-            let base_matches =
-                |id: &str| id == sr.name || id.split('#').next() == Some(sr.name.as_str());
-            let found: Vec<&SectionSpine> = spine
-                .sections
-                .iter()
-                .filter(|s| match sr.occurrence {
-                    Some(k) => s.id == format!("{}#{k}", sr.name),
-                    None => base_matches(&s.id),
-                })
-                .collect();
-            if found.is_empty() {
-                let mut names: Vec<String> = spine.sections.iter().map(|s| s.id.clone()).collect();
-                names.extend(
-                    spine
-                        .sections
-                        .iter()
-                        .filter_map(|s| s.id.split('#').next().map(str::to_owned)),
-                );
-                names.sort();
-                names.dedup();
-                let candidates =
-                    crate::eval::nearest_names(&sr.display_key(), names.iter().map(String::as_str));
-                return Err(crate::eval::EvalErrorKind::AutomationUnknownSection {
-                    section: sr.display_key(),
-                    candidates,
-                });
-            }
-            found
-                .into_iter()
-                .map(|sec| (sec.span, sec.bars(), sec.id.clone()))
-                .collect()
-        }
-        None => match (spine.sections.first(), spine.sections.last()) {
-            (Some(first), Some(last)) => vec![(
-                TickSpan {
-                    start: first.span.start,
-                    end: last.span.end,
-                },
-                // Bars count from the first bar after any pickup.
-                spine
-                    .sections
-                    .iter()
-                    .filter(|s| s.id != PICKUP_SECTION_ID)
-                    .flat_map(|s| s.bars())
-                    .collect(),
-                "the form".to_owned(),
-            )],
-            _ => Vec::new(),
-        },
-    };
-    let Some(bars) = &auto.bars else {
-        return Ok(scopes.into_iter().map(|(span, _, _)| span).collect());
-    };
-    let mut windows = Vec::with_capacity(scopes.len());
-    for (_, table, name) in scopes {
-        let Some(window) = bar_window(&table, bars.start_bar, bars.end_bar) else {
-            return Err(crate::eval::EvalErrorKind::AutomationBars {
-                start: bars.start_bar,
-                end: bars.end_bar,
-                section: name,
-                bars: table.len() as u32,
-            });
-        };
-        windows.push(window);
-    }
-    Ok(windows)
-}
-
-/// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
-/// An `automate` aimed at a parameter that is fixed when its device is built
-/// (`ParamSpec::automatable` is false): the automation could never sound.
-/// Same code as automating a patch's compile-time parameter.
-fn fixed_param_automation(
-    file: &str,
-    auto: &AutomateDecl,
-    param: &str,
-    device: &str,
-) -> Diagnostic {
-    let span = match (auto.target_path.first(), auto.target_path.last()) {
-        (Some(first), Some(last)) => ByteSpan {
-            start: first.span.start,
-            end: last.span.end,
-        },
-        _ => auto.span,
-    };
-    Diagnostic {
-        code: "E0244".to_owned(),
-        severity: DiagnosticSeverity::Error,
-        file: file.to_owned(),
-        span,
-        message: format!(
-            "`{param}` of `{device}` is fixed when the device is built and cannot be automated; set it where the device is declared"
-        ),
-    }
-}
-
-/// The error diagnostic for `kind` at `span` in `file`.
-fn automation_diagnostic(
-    kind: crate::eval::EvalErrorKind,
-    file: &str,
-    span: ByteSpan,
-) -> Diagnostic {
-    Diagnostic {
-        code: kind.code().unwrap_or("E0302").to_owned(),
-        severity: DiagnosticSeverity::Error,
-        file: file.to_owned(),
-        span,
-        message: kind.message(),
-    }
-}
-
-fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
-    let default_ramp = (0.08 * CANONICAL_PPQ as f64).round() as i64;
-    let default_floor = -76.0_f32;
-    match val {
-        Value::Record(r) => {
-            let start = r
-                .get("start")
-                .and_then(Value::as_ticks)
-                .ok_or_else(|| "`mute` window record is missing `start`".to_owned())?;
-            let end = r
-                .get("end")
-                .and_then(Value::as_ticks)
-                .ok_or_else(|| "`mute` window record is missing `end`".to_owned())?;
-            let ramp = r
-                .get("ramp")
-                .and_then(Value::as_ticks)
-                .unwrap_or(default_ramp)
-                .max(0);
-            let floor_db = r
-                .get("floor_db")
-                .or_else(|| r.get("floor"))
-                .and_then(Value::as_f64)
-                .unwrap_or(default_floor as f64) as f32;
-            Ok(MuteWindow {
-                start_ticks: start.max(0),
-                end_ticks: end.max(start.max(0)),
-                ramp_ticks: ramp,
-                floor_db,
-            })
-        }
-        Value::List(xs) if xs.len() == 2 => {
-            let start = xs[0]
-                .as_ticks()
-                .ok_or_else(|| "`mute` window tuple start must be a beat position".to_owned())?;
-            let end = xs[1]
-                .as_ticks()
-                .ok_or_else(|| "`mute` window tuple end must be a beat position".to_owned())?;
-            Ok(MuteWindow {
-                start_ticks: start.max(0),
-                end_ticks: end.max(start.max(0)),
-                ramp_ticks: default_ramp,
-                floor_db: default_floor,
-            })
-        }
-        other => Err(format!(
-            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows (got `{other:?}`)"
-        )),
-    }
-}
-
-fn parse_mute_windows(val: &Value) -> Result<Vec<MuteWindow>, String> {
-    match val {
-        Value::Record(_) => Ok(vec![parse_one_mute_window(val)?]),
-        Value::List(xs) => {
-            if xs.is_empty() {
-                return Ok(Vec::new());
-            }
-            // Disambiguate `(start, end)` pair of numbers vs list of window records/pairs.
-            if xs.len() == 2
-                && matches!(xs[0], Value::Num { .. })
-                && matches!(xs[1], Value::Num { .. })
-            {
-                return Ok(vec![parse_one_mute_window(val)?]);
-            }
-            let mut out = Vec::with_capacity(xs.len());
-            for x in xs.iter() {
-                out.push(parse_one_mute_window(x)?);
-            }
-            Ok(out)
-        }
-        other => Err(format!(
-            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows (got `{other:?}`)"
-        )),
-    }
-}
-
-fn merge_mute_windows(mut windows: Vec<MuteWindow>) -> Vec<MuteWindow> {
-    windows.retain(|w| w.end_ticks > w.start_ticks);
-    if windows.is_empty() {
-        return Vec::new();
-    }
-    windows.sort_by_key(|w| (w.start_ticks, w.end_ticks));
-    let mut merged: Vec<MuteWindow> = Vec::with_capacity(windows.len());
-    for w in windows {
-        if let Some(last) = merged.last_mut()
-            && w.start_ticks <= last.end_ticks
-        {
-            last.end_ticks = last.end_ticks.max(w.end_ticks);
-            last.floor_db = last.floor_db.min(w.floor_db);
-            last.ramp_ticks = last.ramp_ticks.min(w.ramp_ticks);
-        } else {
-            merged.push(w);
-        }
-    }
-    merged
-}
-
-fn build_mute_waypoints(windows: &[MuteWindow]) -> Vec<(ScoreTick, f32, bool)> {
-    let mut pts: Vec<(ScoreTick, f32, bool)> = Vec::new();
-    if let Some(first) = windows.first()
-        && first.start_ticks > 0
-    {
-        pts.push((ScoreTick::ZERO, 0.0, true));
-    }
-    for w in windows {
-        let dur = (w.end_ticks - w.start_ticks).max(0);
-        if dur == 0 {
-            continue;
-        }
-        let r = w.ramp_ticks.min(dur / 2);
-        if r > 0 {
-            pts.push((ScoreTick(w.start_ticks), 0.0, true));
-            pts.push((ScoreTick(w.start_ticks + r), w.floor_db, true));
-            if w.end_ticks - r > w.start_ticks + r {
-                pts.push((ScoreTick(w.end_ticks - r), w.floor_db, true));
-            }
-            pts.push((ScoreTick(w.end_ticks), 0.0, true));
-        } else {
-            pts.push((ScoreTick(w.start_ticks), w.floor_db, false));
-            pts.push((ScoreTick(w.end_ticks), 0.0, false));
-        }
-    }
-    pts
-}
-
-/// Splits a kit track's compiled `PartScore` deterministically by pad `midi_note` and
-/// applies cross-pad `choke_group` truncation at compile time: whenever note B in the same
-/// `choke_group` starts at tick `t_b > t_a` while note A is still sounding, A's duration is
-/// clamped to `t_b - t_a`.
-fn split_kit_part_by_pads(
-    track_name: &str,
-    source_part: &PartScore,
-    source_perf: Option<&PartPerformanceData>,
-    pads: &[KitPadVal],
-    parts: &mut BTreeMap<String, PartScore>,
-    part_performance: &mut BTreeMap<String, PartPerformanceData>,
-    part_voice_modes: &mut BTreeMap<String, VoiceMode>,
-) {
-    struct PadNoteItem {
-        pad_idx: usize,
-        choke_group: Option<u8>,
-        voicing_id: DefId,
-        at: ScoreTick,
-        dur: ScoreTick,
-        gate: f32,
-        strum: Option<(StrumDirection, Seconds)>,
-        tone: ToneAtom,
-    }
-
-    let mut midi_to_pads: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
-    for (idx, pad) in pads.iter().enumerate() {
-        midi_to_pads.entry(pad.midi_note).or_default().push(idx);
-    }
-
-    let mut items: Vec<PadNoteItem> = Vec::new();
-    for ev in &source_part.events {
-        let ScoreEvent::Voicing {
-            voicing_id,
-            at,
-            dur,
-            tones,
-            strum,
-            gate,
-        } = ev;
-        for tone in tones {
-            let midi = match tone.pitch {
-                PitchSpec::Midi(m) => m.round().clamp(0.0, 127.0) as u8,
-                PitchSpec::ChordDegree { .. } | PitchSpec::Degree { .. } => continue,
-            };
-            if let Some(pad_indices) = midi_to_pads.get(&midi) {
-                for &pad_idx in pad_indices {
-                    items.push(PadNoteItem {
-                        pad_idx,
-                        choke_group: pads[pad_idx].choke_group,
-                        voicing_id: *voicing_id,
-                        at: *at,
-                        dur: *dur,
-                        gate: *gate,
-                        strum: *strum,
-                        tone: tone.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    // Collect sorted unique onset ticks per choke group for deterministic cross-pad truncation.
-    let mut choke_onsets: BTreeMap<u8, Vec<ScoreTick>> = BTreeMap::new();
-    for it in &items {
-        if let Some(cg) = it.choke_group {
-            choke_onsets.entry(cg).or_default().push(it.at);
-        }
-    }
-    for onsets in choke_onsets.values_mut() {
-        onsets.sort();
-        onsets.dedup();
-    }
-
-    for it in &mut items {
-        if let Some(cg) = it.choke_group
-            && let Some(onsets) = choke_onsets.get(&cg)
-        {
-            let next_pos = onsets.partition_point(|&t| t <= it.at);
-            if let Some(&t_b) = onsets.get(next_pos)
-                && it.at.0 + it.dur.0 > t_b.0
-            {
-                it.dur = ScoreTick((t_b.0 - it.at.0).max(1));
-                if it.gate > 1.0 {
-                    it.gate = 1.0;
-                }
-            }
-        }
-    }
-
-    let mut per_pad_events: Vec<Vec<ScoreEvent>> = vec![Vec::new(); pads.len()];
-    let mut per_pad_def_ids: Vec<BTreeSet<DefId>> = vec![BTreeSet::new(); pads.len()];
-    for it in items {
-        per_pad_def_ids[it.pad_idx].insert(it.tone.id);
-        per_pad_events[it.pad_idx].push(ScoreEvent::Voicing {
-            voicing_id: it.voicing_id,
-            at: it.at,
-            dur: it.dur,
-            tones: vec![it.tone],
-            strum: it.strum,
-            gate: it.gate,
-        });
-    }
-
-    for (idx, pad) in pads.iter().enumerate() {
-        let pad_part_id = format!("{track_name}.{}", pad.name);
-        let mut evs = std::mem::take(&mut per_pad_events[idx]);
-        evs.sort_by_key(|ev| match ev {
-            ScoreEvent::Voicing { at, .. } => *at,
-        });
-        parts.insert(
-            pad_part_id.clone(),
-            PartScore {
-                part_id: pad_part_id.clone(),
-                events: evs,
-                syllables: Vec::new(),
-            },
-        );
-        if let Some(perf) = source_perf {
-            let def_ids = &per_pad_def_ids[idx];
-            let tone_meta = perf
-                .tone_meta
-                .iter()
-                .filter(|(k, _)| def_ids.contains(k))
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            part_performance.insert(
-                pad_part_id.clone(),
-                PartPerformanceData {
-                    modifiers: perf.modifiers.clone(),
-                    scopes: perf.scopes.clone(),
-                    tone_meta,
-                    gestures: perf.gestures.clone(),
-                    sources: perf.sources.clone(),
-                },
-            );
-        }
-        part_voice_modes.insert(pad_part_id, VoiceMode::Poly);
-    }
-}
-
-fn eval_track_device(
-    mod_key: &str,
-    expr: &Expr,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> (DeviceVal, Option<VocalSynthOptions>) {
-    let mut dev = eval_device_value(mod_key, expr, eval, diagnostics);
-    if let Err(msg) = eval.check_device_role(&dev, crate::eval::DeviceRole::Instrument) {
-        diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
-    }
-    let vocal_opt = dev.vocal_opts.take();
-    (dev, vocal_opt)
-}
-
-fn eval_device_value(
-    mod_key: &str,
-    expr: &Expr,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> DeviceVal {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(Value::Device(d)) => Rc::unwrap_or_clone(d),
-        Ok(Value::PatchRef { name, compiled, .. }) => {
-            DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
-        }
-        Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
-            let spec = eval.builtins["synth.studio"].clone();
-            let param_values = spec
-                .params
-                .iter()
-                .map(|p| (p.index, p.default_value))
-                .collect();
-            DeviceVal {
-                short_name: "studio".to_owned(),
-                spec,
-                param_values,
-                voice_mode: None,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-                sidechain: None,
-                kit_pads: None,
-                vocal_opts: None,
-            }
-        }
-        _ => {
-            let spec = eval.builtins["synth.studio"].clone();
-            let param_values = spec
-                .params
-                .iter()
-                .map(|p| (p.index, p.default_value))
-                .collect();
-            DeviceVal {
-                short_name: "studio".to_owned(),
-                spec,
-                param_values,
-                voice_mode: None,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-                sidechain: None,
-                kit_pads: None,
-                vocal_opts: None,
-            }
-        }
-    }
-}
-
-/// Evaluates a routing expression (`pan`, `sends`), reporting a failure
-/// instead of dropping it.
-fn eval_or_report(
-    mod_key: &str,
-    expr: &Expr,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Value> {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(v) => Some(v),
-        Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
-            None
-        }
-    }
-}
-
-/// Evaluates a track or bus `@` fader to dB; an absent fader is unity.
-fn eval_fader_db(
-    mod_key: &str,
-    expr: Option<&Expr>,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> f32 {
-    let Some(expr) = expr else {
-        return 0.0;
-    };
-    let (code, message) = match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(Value::Num {
-            value,
-            dim: DimHint::Db | DimHint::None,
-        }) if (value as f32).is_finite() => return value as f32,
-        Ok(_) => (
-            "E0309",
-            "fader after `@` must evaluate to a finite level in dB".to_owned(),
-        ),
-        Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
-            return 0.0;
-        }
-    };
-    diagnostics.push(Diagnostic {
-        code: code.to_owned(),
-        severity: DiagnosticSeverity::Error,
-        file: mod_key.to_owned(),
-        span: expr.span,
-        message,
-    });
-    0.0
-}
-
-/// The `pan` of track or bus `owner`: see [`Evaluator::pan_value`]. An
-/// error is reported at the expression and the fader stays centred.
-fn eval_fader_pan(
-    mod_key: &str,
-    owner: &str,
-    expr: Option<&Expr>,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> f32 {
-    let Some(expr) = expr else {
-        return 0.0;
-    };
-    let pan = eval
-        .eval_in_module(mod_key, expr, &BTreeMap::new())
-        .and_then(|v| eval.pan_value(owner, "pan", &v));
-    match pan {
-        Ok(pan) => pan,
-        Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
-            0.0
-        }
-    }
-}
-
-fn eval_fx_chain_values(
-    mod_key: &str,
-    expr: &Expr,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<DeviceVal> {
-    let mut out = Vec::new();
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(v) => {
-            collect_fx_values(v, &mut out);
-            for dev in &out {
-                if let Err(msg) = eval.check_device_role(dev, crate::eval::DeviceRole::Effect) {
-                    diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
-                }
-            }
-        }
-        Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
-        }
-    }
-    out
-}
-
-fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) {
-    match val {
-        Value::Device(d) => out.push(Rc::unwrap_or_clone(d)),
-        Value::PatchRef { name, compiled, .. } => {
-            out.push(DeviceVal::from_compiled_patch(
-                name,
-                Rc::unwrap_or_clone(compiled),
-            ));
-        }
-        Value::List(xs) => {
-            for x in xs.iter() {
-                collect_fx_values(x.clone(), out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn parse_send_routes(val: Value) -> Vec<SendRoute> {
-    let mut out = Vec::new();
-    match val {
-        Value::Record(map) => {
-            for (bus_id, v) in map.iter() {
-                match v {
-                    Value::Num { value, .. } => out.push(SendRoute {
-                        bus_id: bus_id.clone(),
-                        gain_db: *value as f32,
-                        pre_fader: false,
-                    }),
-                    Value::Record(r) => {
-                        let gain_db = r
-                            .get("gain_db")
-                            .or_else(|| r.get("gain"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(-12.0) as f32;
-                        let pre_fader = r
-                            .get("pre_fader")
-                            .or_else(|| r.get("pre"))
-                            .is_some_and(Value::as_bool);
-                        out.push(SendRoute {
-                            bus_id: bus_id.clone(),
-                            gain_db,
-                            pre_fader,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Value::List(xs) => {
-            for x in xs.iter() {
-                if let Value::Record(r) = x {
-                    if let Some(bus_id) = r
-                        .get("bus")
-                        .or_else(|| r.get("bus_id"))
-                        .and_then(Value::as_str)
-                    {
-                        let gain_db = r
-                            .get("gain_db")
-                            .or_else(|| r.get("gain"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(-12.0) as f32;
-                        let pre_fader = r
-                            .get("pre_fader")
-                            .or_else(|| r.get("pre"))
-                            .is_some_and(Value::as_bool);
-                        out.push(SendRoute {
-                            bus_id: bus_id.to_owned(),
-                            gain_db,
-                            pre_fader,
-                        });
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
 fn io_diag(path: &Path, message: String) -> Diagnostic {
     Diagnostic {
         code: "E0300".to_owned(),
@@ -6366,6 +4628,7 @@ fn io_diag(path: &Path, message: String) -> Diagnostic {
 #[cfg(test)]
 mod vocal_wiring_tests {
     use super::*;
+    use muz_types::AudioEdge;
 
     #[test]
     fn per_section_vocal_voice_modes_do_not_collapse() {

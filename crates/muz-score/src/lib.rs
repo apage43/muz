@@ -16,6 +16,7 @@ pub mod perf_meta;
 pub mod perform_fn;
 pub mod pronunciation;
 pub mod score_lower;
+mod topology;
 
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
@@ -35,8 +36,8 @@ pub use perf_meta::{
 };
 
 use muz_types::{
-    BoundaryPolicy, ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError,
-    OccurrencePath, ScoreTick, Seconds, SemanticHash, StrumDirection, TickSpan, TieFrom,
+    ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError, ScoreTick,
+    Seconds, SemanticHash, StrumDirection, TickSpan, TieFrom,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -291,34 +292,6 @@ pub fn resolve_pitch(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScopedCell {
-    pub occurrence: OccurrencePath,
-    pub part_id: String,
-    pub span: TickSpan,
-    pub generator_expr: String,
-    pub incoming_sustaining_tones: usize,
-    pub scoped_override: Option<Vec<ScoreEvent>>,
-}
-
-pub fn put_cell_override(
-    cell: &ScopedCell,
-    events: Option<Vec<ScoreEvent>>,
-    policy: BoundaryPolicy,
-) -> Result<ScopedCell, LensError> {
-    if events.is_some()
-        && cell.incoming_sustaining_tones > 0
-        && policy == BoundaryPolicy::ForbidCrossingSustains
-    {
-        return Err(LensError::CrossingSustainAmbiguity {
-            count: cell.incoming_sustaining_tones,
-        });
-    }
-    let mut next = cell.clone();
-    next.scoped_override = events;
-    Ok(next)
-}
-
 pub fn check_control_edit_scope(
     owner: &ControlOwner,
     requested_part: &str,
@@ -347,8 +320,8 @@ mod tests {
         SketchCoordinateSpace, SketchNoteAtom,
     };
     use muz_types::{
-        CANONICAL_PPQ, ChordSpec, LensKind, LocalTonalScope, Meter, ParamIdx, PitchClass,
-        SectionSpine, TempoCurve,
+        BoundaryPolicy, CANONICAL_PPQ, ChordSpec, LensKind, LocalTonalScope, Meter, OccurrencePath,
+        ParamIdx, PitchClass, SectionSpine, TempoCurve,
     };
     use std::collections::BTreeMap;
 
@@ -424,31 +397,6 @@ mod tests {
             .unwrap(),
             71.0
         );
-
-        let cell = ScopedCell {
-            occurrence: OccurrencePath(vec!["chorus".into()]),
-            part_id: "lead".into(),
-            span: TickSpan {
-                start: ScoreTick(0),
-                end: ScoreTick(CANONICAL_PPQ * 4),
-            },
-            generator_expr: "motif".into(),
-            incoming_sustaining_tones: 2,
-            scoped_override: None,
-        };
-        assert_eq!(
-            put_cell_override(&cell, Some(vec![]), BoundaryPolicy::ForbidCrossingSustains),
-            Err(LensError::CrossingSustainAmbiguity { count: 2 })
-        );
-        let updated = put_cell_override(
-            &cell,
-            Some(vec![]),
-            BoundaryPolicy::ClipIncomingSustainsAtStart,
-        )
-        .unwrap();
-        let restored =
-            put_cell_override(&updated, None, BoundaryPolicy::ForbidCrossingSustains).unwrap();
-        assert_eq!(restored, cell);
     }
 
     #[test]

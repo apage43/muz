@@ -393,3 +393,33 @@ fn a_spine_that_reads_a_failed_let_reports_only_the_let() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(errors[0].contains("`zap`"), "{errors:#?}");
 }
+
+/// A kit pad that something routes to by name gets its own part,
+/// `<track>.<pad>`, beside the part of the kit track: its hits only, its note
+/// metadata and a poly voice.
+#[test]
+fn a_routed_kit_pad_gets_its_own_part() {
+    let src = "piece p\nmeter 4/4\ntempo 120bpm\nform verse:1\n\
+               part beat in verse {\n  drums {\n    | kick: x . . . x . . . |\n    | snare: . . x . . . x . |\n  }\n}\n\
+               part bass in verse {\n  score { | c2:w | }\n}\n\
+               track drums = beat -> kit({ kick: synth.studio(), snare: synth.studio() }) -> master\n\
+               track bass = bass -> synth.studio() -> fx.comp(sidechain = drums.kick) -> master\n";
+    let ws = ok(src);
+    let kick = ws
+        .parts
+        .get("drums.kick")
+        .expect("the kick pad has its own part");
+    let onsets: Vec<f64> = kick
+        .events
+        .iter()
+        .map(|ScoreEvent::Voicing { at, .. }| at.0 as f64 / BEAT)
+        .collect();
+    assert_eq!(onsets, vec![0.0, 2.0]);
+    assert!(ws.parts.contains_key("drums.snare"));
+    assert_eq!(
+        ws.part_voice_modes.get("drums.kick"),
+        Some(&muz_types::VoiceMode::Poly)
+    );
+    let perf = ws.part_performance.get("drums.kick").expect("pad metadata");
+    assert_eq!(perf.tone_meta.len(), 2);
+}
