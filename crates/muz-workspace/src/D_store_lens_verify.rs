@@ -151,3 +151,101 @@ fn a_directory_project_can_be_named_as_the_target() -> Result<()> {
     ));
     Ok(())
 }
+
+/// A one-note override of bar 1 of `verse#1` of the example's `melody` part, made from the
+/// compiled event on beat 2 of that bar in `ws` (so it carries that event's `Opaque` origin
+/// hash).
+fn melody_edit(ws: &muz_score::CompiledWorkspace) -> ChangeMutation {
+    use muz_types::{BoundaryPolicy, CANONICAL_PPQ, OccurrencePath, ScoreTick, TickSpan};
+    let bar = CANONICAL_PPQ * 4;
+    let verse = ws
+        .topology
+        .spine
+        .sections
+        .iter()
+        .find(|s| s.id == "verse" || s.id == "verse#1")
+        .expect("verse section")
+        .span
+        .start
+        .0;
+    let at = verse + CANONICAL_PPQ;
+    let hash = ws.parts["melody"]
+        .events
+        .iter()
+        .find(|e| matches!(e, muz_score::ScoreEvent::Voicing { at: t, .. } if t.0 == at))
+        .expect("melody event")
+        .semantic_hash();
+    ChangeMutation::Score(ScoreOverrideOp {
+        part_id: "melody".into(),
+        occurrence: OccurrencePath(vec!["verse#1".into()]),
+        span: TickSpan {
+            start: ScoreTick(verse),
+            end: ScoreTick(verse + bar),
+        },
+        space: SketchCoordinateSpace::Chromatic,
+        mode: ScoreOverrideMode::QuantizedScore,
+        boundary_policy: BoundaryPolicy::ClipIncomingSustainsAtStart,
+        notes: vec![SketchNoteAtom {
+            at: ScoreTick(at),
+            dur: ScoreTick(CANONICAL_PPQ),
+            coordinate: 74,
+            accidental_semitones: 0,
+            octave: 5,
+            velocity: 0.8,
+            origin_hash: Some(hash),
+        }],
+        asset_rel_path: None,
+    })
+}
+
+#[test]
+fn score_edits_check_origin_hashes_in_the_compile_the_record_names() -> Result<()> {
+    // Event hashes depend on what else is loaded, so a score record is checked against the
+    // compile it was hydrated from: `lead.mz` with its spine, or the whole directory.
+    for target in ["lead.mz", "."] {
+        let dir = tempdir()?;
+        let root = dir.path();
+        spine_project(root)?;
+        let store = CollaborationStore::open(root)?;
+        let ws = muz_score::compile_target(&root.join(target)).expect("example compiles");
+        let mut change = record(root, &store, vec![melody_edit(&ws)])?;
+        change.target_file = Some(target.into());
+        store.stage_change(&change)?;
+        store
+            .apply_staged_change(&change.ulid, 1, None)
+            .map_err(|e| anyhow::anyhow!("{target}: {e:#}"))?;
+        let lead = fs::read_to_string(root.join("lead.mz"))?;
+        assert!(
+            lead.contains("override verse#1 / melody [bars 1..2]"),
+            "{lead}"
+        );
+    }
+    // Hashes taken from another compile are refused, naming the missing event.
+    let dir = tempdir()?;
+    let root = dir.path();
+    spine_project(root)?;
+    let store = CollaborationStore::open(root)?;
+    let whole = muz_score::compile_target(root).expect("example compiles");
+    let alone = muz_score::compile_target(&root.join("lead.mz")).expect("example compiles");
+    let differ = melody_edit(&whole) != melody_edit(&alone);
+    let mut change = record(root, &store, vec![melody_edit(&whole)])?;
+    change.target_file = Some("lead.mz".into());
+    store.stage_change(&change)?;
+    let res = store.apply_staged_change(&change.ulid, 1, None);
+    if differ {
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                store_error(&err),
+                StoreError::Score {
+                    source: LensEditError::OpaquePreconditionFailed { .. },
+                    ..
+                }
+            ),
+            "{err:#}"
+        );
+    } else {
+        res?;
+    }
+    Ok(())
+}

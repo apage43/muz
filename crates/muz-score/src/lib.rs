@@ -16,7 +16,7 @@ pub use lens::{
     apply_change_to_workspace, apply_change_to_workspace_checked, apply_mutation_checked,
     bus_owner, incoming_sustaining_tones, override_window, put_opaque_override, put_param_checked,
     put_param_iso, put_score_checked, put_score_proj, recompile_with_sources,
-    render_score_override,
+    render_score_override, verify_param_written,
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use perf_meta::{

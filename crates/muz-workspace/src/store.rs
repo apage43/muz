@@ -787,6 +787,26 @@ impl CollaborationStore {
         Ok(Some(rel.components().collect()))
     }
 
+    /// The compile context a mutation is resolved in.
+    ///
+    /// Score mutations compile exactly the record's target, because their `Opaque` origin hashes
+    /// were taken from that compile and event hashes depend on what else is loaded. Parameter
+    /// mutations compile the target's whole piece ([`Self::project_entry`]) so the shared-bus
+    /// guard sees every track feeding a bus declared in a spine. Records without a target use the
+    /// piece of the file declaring the anchor.
+    fn entry_for(
+        &self,
+        target: Option<&PathBuf>,
+        file: &Path,
+        mutation: &ChangeMutation,
+    ) -> PathBuf {
+        match (target, mutation) {
+            (Some(rel), ChangeMutation::Score(_)) => rel.clone(),
+            (Some(rel), ChangeMutation::Param(_)) => self.project_entry(rel),
+            (None, _) => self.project_entry(file),
+        }
+    }
+
     /// The project a `.mz` file belongs to: the directory holding it when that directory has a
     /// `spine.mz` (a spine-first piece, compiled as one project so buses declared in the spine
     /// see every track that feeds them), otherwise the file itself. Directories are returned
@@ -942,9 +962,8 @@ impl CollaborationStore {
                 }
             );
         }
-        let target = target.map(|rel| self.project_entry(&rel));
-        // Compile contexts by entry: the record's target, or (older records) the project of each
-        // anchor file; a file of a spine-first piece compiles as its whole directory.
+        // Compile contexts by entry (see `entry_for`). Anchors resolve among the files the target
+        // loads; older records without a target resolve across the whole tree.
         let mut contexts: BTreeMap<PathBuf, CompiledWorkspace> = BTreeMap::new();
         let candidates: Vec<&PathBuf> = match &target {
             Some(rel) => {
@@ -967,6 +986,8 @@ impl CollaborationStore {
         let original: BTreeMap<&PathBuf, &[u8]> =
             files.iter().map(|(p, d)| (p, d.as_slice())).collect();
         let mut edits: BTreeMap<PathBuf, String> = BTreeMap::new();
+        // (mutation, file, compile entry) of each parameter edit, read back after all edits.
+        let mut written: Vec<(&ParamOverrideOp, PathBuf, PathBuf)> = Vec::new();
         for mutation in &change.mutations {
             let anchor = match mutation {
                 ChangeMutation::Param(op) => {
@@ -1006,7 +1027,7 @@ impl CollaborationStore {
                     .into());
                 }
             };
-            let entry = target.clone().unwrap_or_else(|| self.project_entry(&file));
+            let entry = self.entry_for(target.as_ref(), &file, mutation);
             if !contexts.contains_key(&entry) {
                 let ws = self.compile_entry(&entry)?;
                 contexts.insert(entry.clone(), ws);
@@ -1047,14 +1068,34 @@ impl CollaborationStore {
                     source,
                 },
             })?;
+            if let ChangeMutation::Param(op) = mutation {
+                // A later edit of the same parameter replaces this one's value.
+                written.retain(|(o, f, _)| {
+                    !(f == &file && o.node_path == op.node_path && o.param_id == op.param_id)
+                });
+                written.push((op, file.clone(), entry.clone()));
+            }
             edits.insert(file, res.updated_source);
         }
-        // The edited project must still compile in every context it was resolved in.
+        // The edited project must still compile in every context it was resolved in, and every
+        // edited parameter must compile to the value the record asks for.
+        let mut edited_contexts = BTreeMap::new();
         for (entry, base) in &contexts {
-            muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(
+            let ws = muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(
                 |diagnostics| StoreError::EditedProjectDoesNotCompile {
                     file: entry.clone(),
                     diagnostics,
+                },
+            )?;
+            edited_contexts.insert(entry.clone(), ws);
+        }
+        for (op, file, entry) in written {
+            muz_score::verify_param_written(&edited_contexts[&entry], &edits[&file], op).map_err(
+                |source| StoreError::Param {
+                    file: file.clone(),
+                    node: op.node_path.clone(),
+                    param: op.param_id.clone(),
+                    source,
                 },
             )?;
         }

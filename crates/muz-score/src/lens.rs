@@ -114,6 +114,14 @@ pub enum LensEditError {
         node: String,
         param: String,
     },
+    /// After the edit the compiled parameter is not `expected` (the record's `to_value`): the
+    /// written text does not mean what the lens assumed. Nothing is written.
+    WrittenValueMismatch {
+        node: String,
+        param: String,
+        expected: f32,
+        found: f32,
+    },
     /// Ownership or boundary guard (`SharedOwnerConflict`, `CrossingSustainAmbiguity`).
     Guard(LensError),
     /// The override names no section and its span starts in none.
@@ -237,6 +245,15 @@ impl fmt::Display for LensEditError {
             Self::NonFiniteValue { node, param } => {
                 write!(f, "new value for `{node}` `{param}` is not finite")
             }
+            Self::WrittenValueMismatch {
+                node,
+                param,
+                expected,
+                found,
+            } => write!(
+                f,
+                "writing {expected} to `{node}` `{param}` would compile to {found}; edit it by hand"
+            ),
             Self::Guard(LensError::SharedOwnerConflict {
                 bus_id,
                 affected_parts,
@@ -343,6 +360,7 @@ impl From<LensEditError> for LensError {
             | LensEditError::ParamNotInvertible { node, param, .. }
             | LensEditError::ParamNotInsertable { node, param, .. }
             | LensEditError::StaleFromValue { node, param, .. }
+            | LensEditError::WrittenValueMismatch { node, param, .. }
             | LensEditError::NonFiniteValue { node, param } => {
                 LensError::AmbiguousOccurrence(OccurrencePath(vec![node, param]))
             }
@@ -384,6 +402,18 @@ pub fn put_param_checked(
     topology: Option<&SessionTopology>,
     acknowledged_shared_buses: &[String],
 ) -> Result<LensPutResult, LensEditError> {
+    put_param(src, op, topology, acknowledged_shared_buses, false)
+}
+
+/// `readback`: compare `op.from_value` with the compiled value without first checking that the
+/// written literal reads as the compiled value (used by [`verify_param_written`]).
+fn put_param(
+    src: &str,
+    op: &ParamOverrideOp,
+    topology: Option<&SessionTopology>,
+    acknowledged_shared_buses: &[String],
+    readback: bool,
+) -> Result<LensPutResult, LensEditError> {
     let node = op.node_path.clone();
     let param = op.param_id.clone();
     if !op.to_value.is_finite() || !op.from_value.is_finite() {
@@ -400,6 +430,7 @@ pub fn put_param_checked(
         op,
         node: &node,
         param: &param,
+        readback,
     };
     let splice = match item {
         Item::Track(tr) => {
@@ -526,6 +557,34 @@ pub fn put_param_checked(
         needs_generalize: false,
         expected_semantic_hash: None,
     })
+}
+
+/// Read back an applied parameter edit: `src_after` is the edited text of the file declaring
+/// `op`'s node and `ws_after` the workspace compiled from the edited sources. The parameter must
+/// now compile to `op.to_value` (for patch defaults and `let`s, the written literal must read as
+/// it). A mismatch is [`LensEditError::WrittenValueMismatch`].
+pub fn verify_param_written(
+    ws_after: &CompiledWorkspace,
+    src_after: &str,
+    op: &ParamOverrideOp,
+) -> Result<(), LensEditError> {
+    let probe = ParamOverrideOp {
+        from_value: op.to_value,
+        ..op.clone()
+    };
+    let root = op.node_path.split('.').next().unwrap_or("").to_owned();
+    match put_param(src_after, &probe, Some(&ws_after.topology), &[root], true) {
+        Ok(_) => Ok(()),
+        Err(LensEditError::StaleFromValue { current, .. }) => {
+            Err(LensEditError::WrittenValueMismatch {
+                node: op.node_path.clone(),
+                param: op.param_id.clone(),
+                expected: op.to_value,
+                found: current,
+            })
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Who owns the controls of bus `bus_id`: a bus fed (directly, through sends, or through other
@@ -793,12 +852,13 @@ struct ParamCtx<'a> {
     op: &'a ParamOverrideOp,
     node: &'a str,
     param: &'a str,
+    readback: bool,
 }
 
 impl ParamCtx<'_> {
     fn stale(&self, current: f32) -> Result<(), LensEditError> {
         let recorded = self.op.from_value;
-        if (recorded - current).abs() <= 1e-4_f32.max(1e-3 * current.abs()) {
+        if close(recorded, current) {
             Ok(())
         } else {
             Err(LensEditError::StaleFromValue {
@@ -831,17 +891,7 @@ impl ParamCtx<'_> {
             "gain_db" | "gain" => {
                 let text = format!("{}dB", trim_float(to));
                 match gain {
-                    Some(g) => {
-                        match current {
-                            Some((gain_db, _)) => self.stale(gain_db)?,
-                            None => {
-                                if let Some(v) = literal_param_value(g, "gain_db") {
-                                    self.stale(v)?;
-                                }
-                            }
-                        }
-                        Ok(Splice { span: g.span, text })
-                    }
+                    Some(g) => self.replace_level(g, "gain_db", text, current.map(|c| c.0)),
                     None => {
                         self.stale(current.map_or(0.0, |c| c.0))?;
                         let pos = insert_after.ok_or_else(|| self.not_insertable(None))?;
@@ -852,17 +902,7 @@ impl ParamCtx<'_> {
             "pan" => {
                 let text = trim_float(to);
                 match pan {
-                    Some(p) => {
-                        match current {
-                            Some((_, pan)) => self.stale(pan)?,
-                            None => {
-                                if let Some(v) = literal_param_value(p, "pan") {
-                                    self.stale(v)?;
-                                }
-                            }
-                        }
-                        Ok(Splice { span: p.span, text })
-                    }
+                    Some(p) => self.replace_level(p, "pan", text, current.map(|c| c.1)),
                     None => {
                         self.stale(current.map_or(0.0, |c| c.1))?;
                         let pos = gain
@@ -879,6 +919,28 @@ impl ParamCtx<'_> {
                 candidates: vec!["gain_db".into(), "pan".into()],
             }),
         }
+    }
+
+    /// A written fader level or pan: a number literal is rewritten in its own unit; a computed
+    /// level (`@ levels.lead`, `@ base - 2dB`) is replaced by `text`, the requested value as a
+    /// literal, after checking `from_value` against the compiled value when it is known.
+    fn replace_level(
+        &self,
+        expr: &Expr,
+        spec_id: &str,
+        text: String,
+        current: Option<f32>,
+    ) -> Result<Splice, LensEditError> {
+        if literal_number(expr).is_some() {
+            return self.replace_literal(expr, spec_id, current);
+        }
+        if let Some(current) = current {
+            self.stale(current)?;
+        }
+        Ok(Splice {
+            span: expr.span,
+            text,
+        })
     }
 
     fn not_insertable(&self, span: Option<ByteSpan>) -> LensEditError {
@@ -900,6 +962,18 @@ impl ParamCtx<'_> {
         let (_, unit, _) = literal_number(expr).ok_or_else(|| self.not_literal(expr.span))?;
         let written =
             literal_param_value(expr, spec_id).ok_or_else(|| self.not_literal(expr.span))?;
+        if let Some(current) = current.filter(|_| !self.readback) {
+            // The compiled value must be what this literal reads as; otherwise the evaluator
+            // converts or overrides it, and a value written back here would not come out as
+            // `to_value`.
+            if !close(written, current) {
+                return Err(LensEditError::ParamNotInvertible {
+                    node: self.node.to_owned(),
+                    param: self.param.to_owned(),
+                    span: expr.span,
+                });
+            }
+        }
         self.stale(current.unwrap_or(written))?;
         let text = format_in_unit(self.op.to_value, unit, spec_id)
             .ok_or_else(|| self.not_literal(expr.span))?;
@@ -1093,12 +1167,16 @@ fn literal_param_value(expr: &Expr, spec_id: &str) -> Option<f32> {
     Some(if ms { base * 1000.0 } else { base } as f32)
 }
 
+/// Whether two parameter values agree to the precision the lens compares them at.
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4_f32.max(1e-3 * b.abs())
+}
+
 /// Write parameter value `to` in the literal's own unit. `None` for musical-time units.
 fn format_in_unit(to: f32, unit: UnitSuffix, spec_id: &str) -> Option<String> {
-    let to = to as f64;
     let ms = spec_id.ends_with("_ms") && matches!(unit, UnitSuffix::Millis | UnitSuffix::Seconds);
-    let base = if ms { to / 1000.0 } else { to };
-    let n = trim_float((base / unit_scale(unit)?) as f32);
+    let scale = unit_scale(unit)? * if ms { 1000.0 } else { 1.0 };
+    let n = format_scaled(to, scale);
     let suffix = match unit {
         UnitSuffix::None => "",
         UnitSuffix::Hz => "Hz",
@@ -1138,13 +1216,28 @@ fn format_for_param_id(to: f32, id: &str) -> String {
 }
 
 fn trim_float(v: f32) -> String {
-    let s = format!("{v:.4}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" {
-        "0".to_owned()
-    } else {
-        s.to_owned()
+    format_scaled(v, 1.0)
+}
+
+/// The shortest decimal `n` (at most 12 places) such that the literal `n` in a unit of `scale`
+/// reads back as exactly `to`, the way the evaluator computes it (`n * scale`, then `f32`).
+fn format_scaled(to: f32, scale: f64) -> String {
+    let x = f64::from(to) / scale;
+    let tidy = |s: String| {
+        let s = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        };
+        if s == "-0" { "0".to_owned() } else { s }
+    };
+    for places in 0..=12 {
+        let s = tidy(format!("{x:.places$}"));
+        if s.parse::<f64>().is_ok_and(|n| (n * scale) as f32 == to) {
+            return s;
+        }
     }
+    tidy(format!("{x}"))
 }
 
 // ============================================================================
@@ -1817,13 +1910,26 @@ pub fn apply_change_to_workspace_checked(
             .unwrap_or_default();
         let res =
             apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
-        edited.insert(file, res.updated_source.clone());
-        current = recompile_with_sources(ws, &edited)
+        current = recompile_with_sources(ws, &edited_with(&edited, &file, &res.updated_source))
             .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
+        if let ChangeMutation::Param(op) = mutation {
+            verify_param_written(&current, &res.updated_source, op)?;
+        }
+        edited.insert(file, res.updated_source.clone());
         results.push(res);
     }
     *ws = current;
     Ok(results)
+}
+
+fn edited_with(
+    edited: &BTreeMap<PathBuf, String>,
+    file: &Path,
+    text: &str,
+) -> BTreeMap<PathBuf, String> {
+    let mut out = edited.clone();
+    out.insert(file.to_path_buf(), text.to_owned());
+    out
 }
 
 /// [`apply_change_to_workspace_checked`] with the error reduced to a `LensError`.

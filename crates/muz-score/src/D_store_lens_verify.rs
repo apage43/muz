@@ -219,13 +219,103 @@ fn a_part_whose_running_velocity_changed_before_the_window_still_hears_written_v
 }
 
 #[test]
-fn probe_hash_contexts() {
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyrhythm_etude");
-    let whole = crate::compile_target(&dir).unwrap();
-    let alone = crate::compile_target(&dir.join("lead.mz")).unwrap();
-    let a: Vec<u64> = whole.parts["melody"].events.iter().map(|e| e.semantic_hash().0).collect();
-    let b: Vec<u64> = alone.parts["melody"].events.iter().map(|e| e.semantic_hash().0).collect();
-    let same = a.iter().filter(|h| b.contains(h)).count();
-    panic!("whole {} alone {} shared {}", a.len(), b.len(), same);
+fn computed_faders_and_pans_are_checked_against_their_compiled_value() {
+    // A computed level is replaced by the requested literal (the documented fader behaviour),
+    // but only when the record was staged from the value it compiles to.
+    let base = format!("{HEAD}let lvl = -3dB\nlet p = 0.25\n");
+    let cases = [
+        (
+            "track lead_trk = lead -> synth.studio() -> master @ lvl\n",
+            param("lead_trk", "gain_db", -3.0, -4.0),
+            "master @ -4dB\n",
+        ),
+        (
+            "track lead_trk = lead -> synth.studio() -> master @ lvl - 1dB\n",
+            param("lead_trk", "gain", -4.0, -5.0),
+            "master @ -5dB\n",
+        ),
+        (
+            "track lead_trk = lead -> synth.studio() -> master @ -3dB, pan = p\n",
+            param("lead_trk", "pan", 0.25, 0.5),
+            "pan = 0.5\n",
+        ),
+        (
+            "track lead_trk = lead -> synth.studio() -> fx_bus @ -3dB\nbus fx_bus = -> master @ lvl\n",
+            param("fx_bus", "gain_db", -3.0, -4.0),
+            "bus fx_bus = -> master @ -4dB\n",
+        ),
+    ];
+    for (tail, op, want) in cases {
+        let src = format!("{base}{tail}");
+        let out = put(&src, &op).unwrap_or_else(|e| panic!("{tail}: {e}"));
+        assert!(out.contains(want), "{tail}: {out}");
+        verify_param_written(&ws(&out), &out, &op).unwrap();
+        let stale = ParamOverrideOp {
+            from_value: op.from_value + 1.0,
+            ..op.clone()
+        };
+        assert!(
+            matches!(put(&src, &stale), Err(LensEditError::StaleFromValue { .. })),
+            "{tail}"
+        );
+    }
+    // Literal faders and pans keep their own unit.
+    let src = format!("{base}track lead_trk = lead -> synth.studio() -> master @ -3\n");
+    let out = put(&src, &param("lead_trk", "gain_db", -3.0, -4.5)).unwrap();
+    assert!(out.contains("-> master @ -4.5\n"), "{out}");
+    let src =
+        format!("{base}track lead_trk = lead -> synth.studio() -> master @ -3dB, pan = 25%\n");
+    let out = put(&src, &param("lead_trk", "pan", 0.25, -0.5)).unwrap();
+    assert!(out.contains("pan = -50%\n"), "{out}");
+}
+
+#[test]
+fn written_values_compile_to_exactly_the_requested_value() {
+    let src = format!(
+        "{HEAD}track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [fx.comp(attack = 10ms)] -> master @ -3dB\n"
+    );
+    let comp_attack = compiled_param(&src, "lead_trk.comp", "attack_ms");
+    for (path, id, from, to) in [
+        ("lead_trk.instrument", "cutoff_hz", 1800.0, 2512.3456_f32),
+        ("lead_trk.instrument", "cutoff_hz", 1800.0, 0.00012),
+        ("lead_trk.instrument", "cutoff_hz", 1800.0, 19_999.998),
+        ("lead_trk.comp", "attack_ms", comp_attack, 0.37),
+    ] {
+        let out = put(&src, &param(path, id, from, to)).unwrap();
+        let got = compiled_param(&out, path, id);
+        assert!(
+            (got - to).abs() <= to.abs() * 1e-6,
+            "{path} {id}: wrote {out} -> {got}, wanted {to}"
+        );
+        let w = ws(&out);
+        verify_param_written(&w, &out, &param(path, id, from, to)).unwrap();
+    }
+    for to in [-4.123456_f32, -0.000_5] {
+        let out = put(&src, &param("lead_trk", "gain_db", -3.0, to)).unwrap();
+        verify_param_written(&ws(&out), &out, &param("lead_trk", "gain_db", -3.0, to)).unwrap();
+    }
+}
+
+#[test]
+fn a_literal_that_does_not_read_as_the_compiled_value_is_not_rewritten() {
+    // Stand-in for an evaluator conversion the lens does not mirror: the compiled value (from
+    // `compiled`) is not what the written literal reads as.
+    let compiled =
+        format!("{HEAD}track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> master @ -3dB\n");
+    let written = compiled.replace("1.8kHz", "900Hz");
+    let topo = ws(&compiled).topology;
+    let op = param("lead_trk.instrument", "cutoff_hz", 1800.0, 2000.0);
+    let err = put_param_checked(&written, &op, Some(&topo), &[]).unwrap_err();
+    let LensEditError::ParamNotInvertible { span, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(&written[span.start as usize..span.end as usize], "900Hz");
+    // Read back: text that compiles to something other than the requested value is reported
+    // with the value it compiles to.
+    let after = compiled.replace("1.8kHz", "2kHz");
+    let err = verify_param_written(&ws(&compiled), &after, &op).unwrap_err();
+    assert!(
+        matches!(err, LensEditError::WrittenValueMismatch { expected, found, .. } if expected == 2000.0 && (found - 1800.0).abs() < 1e-3),
+        "{err:?}"
+    );
 }
