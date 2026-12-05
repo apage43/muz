@@ -185,6 +185,21 @@ fn D_desk_strips_stage_canonical_fader_pan_and_device_knob_ids() {
             "pad_trk.instrument"
         ]
     );
+
+    // The store's lens writes every one of them: faders and pans on the track and on the
+    // shared bus (which the bus strip acknowledges), and the DeviceSpec knobs.
+    st.apply_all_mix_changes();
+    assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
+    assert!(st.changes.is_empty());
+    let applied = muz_score::compile_target(&tmp.path().join("piece.mz")).unwrap();
+    let track = applied
+        .topology
+        .tracks
+        .iter()
+        .find(|t| t.track_id == "bass_trk")
+        .unwrap();
+    assert!((track.send_gain_db - -4.25).abs() < 1e-3);
+    assert!((track.pan - 0.3).abs() < 1e-3);
 }
 
 // ---------------------------------------------------------------- A2: coalescing
