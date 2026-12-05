@@ -227,6 +227,9 @@ state!(
         step: f64,
         tuning: f32,
         expression: f32,
+        volume: f32,
+        lane_level: f32,
+        pan: f32,
         sustained: bool,
         level: f32,
         velocity: f32,
@@ -234,6 +237,25 @@ state!(
         age: u64,
     }
 );
+impl Voice {
+    /// Applies one per-note expression lane; see `consumed_expression_lanes("sampler.zones")`.
+    fn set_lane(&mut self, lane: u16, value: f32) {
+        let unit = |default| if value.is_finite() { value } else { default };
+        match lane {
+            0 => self.volume = unit(1.).max(0.),
+            1 => self.pan = unit(0.).clamp(-1., 1.),
+            2 => self.expression = unit(1.),
+            3 => self.tuning = unit(0.),
+            4 => self.lane_level = unit(1.).max(0.),
+            _ => {}
+        }
+    }
+    fn apply_lanes(&mut self, lanes: &[f32; 8]) {
+        for (lane, &value) in lanes.iter().enumerate().take(5) {
+            self.set_lane(lane as u16, value);
+        }
+    }
+}
 struct Zones {
     zones: Vec<Zone>,
     timeline: Vec<usize>,
@@ -382,7 +404,8 @@ impl SampleZoneKernel {
     }
 }
 impl Unit for Zones {
-    const MAGIC: u32 = 0x5a4f4e47;
+    // 0x5a4f4e48: per-voice volume, level and pan expression lanes.
+    const MAGIC: u32 = 0x5a4f4e48;
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
         if !self.timeline.is_empty() || self.voices.iter().any(|v| v.stage != 0) {
             return false;
@@ -442,8 +465,7 @@ impl Unit for Zones {
                     v.velocity = velocity.clamp(0., 1.);
                     v.tone = tone_id.0;
                     v.sustained = false;
-                    v.tuning = if lanes[3].is_finite() { lanes[3] } else { 0. };
-                    v.expression = if lanes[2].is_finite() { lanes[2] } else { 1. };
+                    v.apply_lanes(&lanes);
                     return;
                 }
                 let key = pitch_midi.round().clamp(0., 127.) as u8;
@@ -501,14 +523,14 @@ impl Unit for Zones {
                     pitch,
                     step_pitch: f32::NAN,
                     step: 0.,
-                    tuning: if lanes[3].is_finite() { lanes[3] } else { 0. },
-                    expression: if lanes[2].is_finite() { lanes[2] } else { 1. },
                     sustained: false,
                     velocity: velocity.clamp(0., 1.),
                     velocity_gain: Default::default(),
                     level: 0.,
                     age: self.next,
+                    ..Default::default()
                 };
+                self.voices[i].apply_lanes(&lanes);
             }
             GestureKind::NoteOff {
                 voice_slot,
@@ -558,11 +580,7 @@ impl Unit for Zones {
                     .iter_mut()
                     .filter(|v| v.stage == 1 && v.slot == u32::from(voice_slot))
                 {
-                    match param.0 {
-                        2 => v.expression = value,
-                        3 => v.tuning = value,
-                        _ => {}
-                    }
+                    v.set_lane(param.0, value);
                 }
             }
             _ => {}
@@ -634,8 +652,10 @@ impl Unit for Zones {
                     gain
                 }
             };
+            let gain = edge * velocity_gain * v.expression * v.volume * v.lane_level * v.level;
+            let pan = crate::expression_lanes::pan_gains(v.pan);
             for ch in 0..2 {
-                out[ch] += edge * velocity_gain * v.expression * v.level * y[ch]
+                out[ch] += gain * pan[ch] * y[ch]
             }
             let pitch = v.pitch.value + v.tuning + self.bend;
             if pitch != v.step_pitch {
@@ -785,7 +805,10 @@ mod tests {
             after_size_mod + 1,
             "updating mtime on same-size file must invalidate cache and re-decode"
         );
-        assert!(!Arc::ptr_eq(&k4.0.unit.zones[0].audio, &k5.0.unit.zones[0].audio));
+        assert!(!Arc::ptr_eq(
+            &k4.0.unit.zones[0].audio,
+            &k5.0.unit.zones[0].audio
+        ));
         assert!((k5.0.unit.zones[0].audio[0][0] - 0.75).abs() < 1e-3);
     }
 

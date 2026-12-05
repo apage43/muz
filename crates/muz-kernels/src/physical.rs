@@ -86,9 +86,12 @@ impl Unit for Waveguide {
                     v.release = 1;
                 }
             }
+            // Volume and level lanes scale the excitation; see `consumed_expression_lanes`.
             GestureKind::VoiceExpression {
-                voice_slot, value, ..
-            } => self.voices[voice_slot as usize % 16].velocity = value,
+                voice_slot,
+                param: ParamIdx(0 | 4),
+                value,
+            } if value.is_finite() => self.voices[voice_slot as usize % 16].velocity = value,
             _ => {}
         }
     }

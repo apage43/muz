@@ -1,5 +1,5 @@
 //! Synthetic sampler tests: transposition aliasing, expression lanes, keyswitches, legato joins.
-use super::E_kernels_dsp_tests::{RATE, render, sine, tone_level};
+use super::E_kernels_dsp_tests::{RATE, device, render, sine, tone_level};
 use super::*;
 use muz_types::*;
 use std::path::Path;
@@ -221,4 +221,121 @@ fn E_kernels_dsp_sfz_parse_errors_are_located() {
         kind("<region> sample=a.wav\n/* open"),
         Some((UnterminatedComment, 2))
     );
+}
+
+fn lane(offset: u32, slot: u16, lane: u16, value: f32) -> GestureEvent {
+    GestureEvent {
+        sample_offset: offset,
+        kind: GestureKind::VoiceExpression {
+            voice_slot: slot,
+            param: ParamIdx(lane),
+            value,
+        },
+    }
+}
+
+/// A distinctive in-range value for each lane.
+const LANE_VALUES: [f32; 8] = [0.3, -0.8, 0.4, 1., 0.3, 0.9, 0.9, 0.9];
+
+/// Renders a held note with and without one lane set at its onset.
+fn lane_effect(
+    make: &dyn Fn() -> Box<dyn AudioKernel>,
+    which: u16,
+) -> ([Vec<f32>; 2], [Vec<f32>; 2]) {
+    let silent = vec![0.; 4_800];
+    let base = [note_on(0, 0, 69.)];
+    let with = [
+        note_on(0, 0, 69.),
+        lane(0, 0, which, LANE_VALUES[which as usize]),
+    ];
+    let a = render(&mut *make(), &base, &silent, &silent);
+    let b = render(&mut *make(), &with, &silent, &silent);
+    (a, b)
+}
+
+/// `consumed_expression_lanes` must match behaviour: a listed lane changes the output, an
+/// unlisted one leaves it bit-identical.
+fn assert_lane_data_matches(type_id: &str, make: &dyn Fn() -> Box<dyn AudioKernel>) {
+    let consumed = consumed_expression_lanes(type_id).unwrap();
+    for which in 0..EXPRESSION_LANES.len() as u16 {
+        let (a, b) = lane_effect(make, which);
+        assert!(a[0].iter().any(|v| v.abs() > 1e-3), "{type_id} is silent");
+        let name = EXPRESSION_LANES[which as usize];
+        assert_eq!(consumed.contains(&which), a != b, "{type_id} lane {name}");
+    }
+}
+
+fn lane_program(dir: &Path) -> String {
+    write_sine(dir, "tone.wav", 440., 1.);
+    // Brightness only acts when the program maps controller 74.
+    "<region> sample=tone.wav pitch_keycenter=69 fil_type=lpf_2p cutoff=300 \
+     cutoff_cc74=4800"
+        .into()
+}
+
+#[test]
+fn E_kernels_dsp_sampler_volume_level_and_pan_lanes_scale_voices() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = lane_program(dir.path());
+    let zone = SampleZoneSpec {
+        path: dir.path().join("tone.wav").to_string_lossy().into_owned(),
+        root_midi: 69.,
+        ..Default::default()
+    };
+    let makers: [(&str, Box<dyn Fn() -> Box<dyn AudioKernel>>); 2] = [
+        (
+            "sampler.sfz",
+            Box::new(|| {
+                Box::new(SfzKernel::from_text(NodeId(1), RATE, &text, dir.path()).unwrap())
+            }),
+        ),
+        (
+            "sampler.zones",
+            Box::new(|| {
+                Box::new(SampleZoneKernel::new(NodeId(1), RATE, vec![zone.clone()]).unwrap())
+            }),
+        ),
+    ];
+    let ratio = |a: &[f32], b: &[f32]| {
+        let energy = |x: &[f32]| x[2_400..].iter().map(|v| v * v).sum::<f32>();
+        (energy(b) / energy(a)).sqrt()
+    };
+    for (type_id, make) in &makers {
+        assert_lane_data_matches(type_id, make.as_ref());
+        // Volume and level are linear gains, applied together.
+        let (a, b) = lane_effect(make.as_ref(), 0);
+        assert!((ratio(&a[0], &b[0]) - 0.3).abs() < 1e-3, "{type_id} volume");
+        let (a, b) = lane_effect(make.as_ref(), 4);
+        assert!((ratio(&a[0], &b[0]) - 0.3).abs() < 1e-3, "{type_id} level");
+        // Pan uses the patch-voice law: sqrt(1 - pan), sqrt(1 + pan).
+        let (a, b) = lane_effect(make.as_ref(), 1);
+        assert!(
+            (ratio(&a[0], &b[0]) - 1.8f32.sqrt()).abs() < 1e-3,
+            "{type_id} pan left"
+        );
+        assert!(
+            (ratio(&a[1], &b[1]) - 0.2f32.sqrt()).abs() < 1e-3,
+            "{type_id} pan right"
+        );
+    }
+}
+
+#[test]
+fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
+    for type_id in ["synth.studio", "synth.waveguide", "synth.drums"] {
+        assert_lane_data_matches(type_id, &|| instantiate_kernel(&device(type_id, &[]), RATE));
+    }
+    for spec in builtin_device_specs() {
+        assert!(
+            consumed_expression_lanes(&spec.type_id).is_some(),
+            "{} has no lane data",
+            spec.type_id
+        );
+    }
+    assert_eq!(consumed_expression_lanes("plugin.some_synth"), None);
+    let program = PatchProgram {
+        ops: vec![PatchOp::NoteExpr { slot: 6 }, PatchOp::NoteExpr { slot: 6 }],
+        ..PatchProgram::default()
+    };
+    assert_eq!(patch_expression_lanes(&program), [0, 1, 4, 6]);
 }

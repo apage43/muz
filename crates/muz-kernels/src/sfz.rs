@@ -173,6 +173,9 @@ state!(
         glide: u32,
         gain: f32,
         expression: f32,
+        volume: f32,
+        level: f32,
+        lane_pan: f32,
         pan: [f32; 2],
         tuning: f64,
         looped: bool,
@@ -841,6 +844,8 @@ impl Sfz {
                 target: pitch,
                 gain: gain * crate::processor::db_gain(random * r.amp_random),
                 expression: 1.,
+                volume: 1.,
+                level: 1.,
                 pan: [1.; 2],
                 fade: 1.,
                 ..Default::default()
@@ -1006,10 +1011,14 @@ impl Sfz {
                 };
                 for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
                     if v.active && v.slot == s as u32 && v.tone == self.held[s].tone {
+                        let unit = |default| if value.is_finite() { value } else { default };
                         match param.0 {
-                            0 | 6 => dsp.note_controller(74, value),
-                            1 | 7 => dsp.note_controller(129, value),
-                            2 | 4 => v.expression = if value.is_finite() { value } else { 1. },
+                            0 => v.volume = unit(1.).max(0.),
+                            1 => v.lane_pan = unit(0.).clamp(-1., 1.),
+                            2 => v.expression = unit(1.),
+                            4 => v.level = unit(1.).max(0.),
+                            6 => dsp.note_controller(74, value),
+                            7 => dsp.note_controller(129, value),
                             3 => {
                                 v.tuning = if value.is_finite() {
                                     f64::from(value)
@@ -1048,6 +1057,9 @@ impl Sfz {
                     if v.active && !v.released && v.slot == s as u32 && v.tone == h.tone {
                         if h.tone != tone_id.0 {
                             v.expression = 1.;
+                            v.volume = 1.;
+                            v.level = 1.;
+                            v.lane_pan = 0.;
                             v.tuning = 0.;
                             dsp.note_controller(74, f32::NAN);
                             dsp.note_controller(129, f32::NAN);
@@ -1083,7 +1095,8 @@ impl Sfz {
     }
 }
 impl Unit for Sfz {
-    const MAGIC: u32 = 0x53465a35;
+    // 0x53465a36: per-voice volume, level and pan expression lanes.
+    const MAGIC: u32 = 0x53465a36;
     fn reset(&mut self, _: u32) {
         self.active_slots.clear();
         self.voices.fill(Default::default());
@@ -1238,11 +1251,12 @@ impl Unit for Sfz {
                 input,
                 &self.cc,
                 0.,
-                v.expression * v.gain * v.fade,
+                v.expression * v.volume * v.level * v.gain * v.fade,
                 self.generation,
             );
+            let lane_pan = crate::expression_lanes::pan_gains(v.lane_pan);
             for ch in 0..2 {
-                out[ch] += y[ch] * v.pan[ch]
+                out[ch] += y[ch] * v.pan[ch] * lane_pan[ch]
             }
             if v.glide > 0 {
                 v.pitch += (v.target - v.pitch) / v.glide as f64;
