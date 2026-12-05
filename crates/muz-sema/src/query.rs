@@ -2,7 +2,7 @@
 //! checker, and static effect (`pure`, `asset`, `seed`) analyzer.
 
 use crate::hash::{
-    combine_hashes, item_fingerprint, item_identity, module_def_id, structural_def_id,
+    Fingerprint, combine_hashes, item_fingerprint, item_identity, module_def_id, structural_def_id,
 };
 use crate::patch::{CompiledPatch, compile_patch, expr_dotted_name};
 use crate::types::{DimType, EffectSet, check_add_sub, check_div, check_mul, normalize_unit_value};
@@ -72,7 +72,9 @@ pub struct QueryLog {
 /// reads. Byte spans are kept apart in the [`SourceSpanTable`]; a memoised analysis stores
 /// its diagnostics relative to the declaration's start and is rebased onto the new
 /// position, so editing comments, blank lines or indentation above a declaration, or
-/// moving it, recomputes nothing and still reports exact spans.
+/// moving it, recomputes nothing and still reports exact spans. A declaration whose text
+/// is unchanged in a file that parses cleanly also keeps its fingerprint without walking
+/// its syntax tree again.
 ///
 /// The result of every `set_source` equals what a fresh database computes for the same
 /// text. The memo keeps the entries the current text of each file uses, so it stays
@@ -91,7 +93,17 @@ struct FileEntry {
     generation: u64,
     source: String,
     analysis: ModuleAnalysis,
-    memo: HashMap<DeclKey, MemoDecl>,
+    memo: FileMemo,
+}
+
+/// What one file's analysis keeps for the next version of its text.
+#[derive(Clone, Debug, Default)]
+struct FileMemo {
+    decls: HashMap<DeclKey, MemoDecl>,
+    /// Fingerprint of each declaration by a hash of its exact text. Kept only from a parse
+    /// without diagnostics, where a declaration's syntax tree (spans relative to its
+    /// start) is a function of its text.
+    fingerprints: HashMap<u64, Fingerprint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -342,14 +354,17 @@ impl QueryDb {
         db.files.remove(file).expect("analysis inserted").analysis
     }
 
-    fn analyze_file(
-        &mut self,
-        file: &str,
-        src: &str,
-        mut old_memo: HashMap<DeclKey, MemoDecl>,
-    ) -> (ModuleAnalysis, HashMap<DeclKey, MemoDecl>) {
+    fn analyze_file(&mut self, file: &str, src: &str, old: FileMemo) -> (ModuleAnalysis, FileMemo) {
         let parsed = parse(file, src);
         let module_id = module_def_id(file);
+        let FileMemo {
+            decls: mut old_memo,
+            fingerprints: old_fingerprints,
+        } = old;
+        // Walking a declaration's syntax tree costs more than hashing its text, and most
+        // declarations of an edited file are unchanged.
+        let clean = parsed.diagnostics.is_empty();
+        let mut fingerprints = HashMap::new();
 
         // Stable structural `DefId`s, the span table, and span-free fingerprints.
         let mut spans = SourceSpanTable::default();
@@ -364,7 +379,14 @@ impl QueryDb {
                 .and_modify(|c| *c += 1)
                 .or_insert(0);
             let def_id = structural_def_id(file, kind, &name, *occ);
-            let fp = item_fingerprint(item);
+            let text = item_text_hash(src, item.span()).filter(|_| clean);
+            let fp = match text.and_then(|t| old_fingerprints.get(&t)) {
+                Some(fp) => fp.clone(),
+                None => item_fingerprint(item),
+            };
+            if let Some(t) = text {
+                fingerprints.insert(t, fp.clone());
+            }
             spans.spans.insert(def_id, item.span());
             item_hashes.push(fp.semantic_hash);
             item_meta.push((def_id, fp, kind, name));
@@ -470,8 +492,22 @@ impl QueryDb {
             fn_effects,
             diagnostics: all_diagnostics,
         };
-        (analysis, memo)
+        (
+            analysis,
+            FileMemo {
+                decls: memo,
+                fingerprints,
+            },
+        )
     }
+}
+
+/// Hash of the text a declaration spans, or `None` when the span is not in `src`.
+fn item_text_hash(src: &str, span: ByteSpan) -> Option<u64> {
+    let text = src.get(span.start as usize..span.end as usize)?;
+    let mut h = DefaultHasher::new();
+    h.write(text.as_bytes());
+    Some(h.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
