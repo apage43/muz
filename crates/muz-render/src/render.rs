@@ -235,6 +235,9 @@ impl PreparedRender {
     ) -> Result<RenderOutput, RenderError> {
         let rate = self.sample_rate;
         let mut warnings = Vec::new();
+        for (_, notes) in &self.unanswered {
+            notes.clear();
+        }
         let tracks = select(
             &request.stems,
             "track",
@@ -418,6 +421,16 @@ impl PreparedRender {
                 .iter()
                 .cloned()
                 .map(RenderWarning::Checkpoint),
+        );
+        warnings.extend(
+            self.unanswered
+                .iter()
+                .filter(|(_, notes)| notes.count() > 0)
+                .map(|(device, notes)| RenderWarning::UnansweredNotes {
+                    device: device.clone(),
+                    count: notes.count(),
+                    keys: notes.keys(),
+                }),
         );
         Ok(RenderOutput {
             section,

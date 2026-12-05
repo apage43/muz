@@ -227,6 +227,13 @@ pub enum RenderWarning {
     /// Live playback could not prepare a vocal preview for a part; the
     /// built-in vocal synth plays its notes instead.
     VocalPreviewUnavailable { part: String, message: String },
+    /// A sampled instrument was sent `count` notes in the rendered window that
+    /// nothing in it answers (no zone, region or pad), on MIDI `keys`.
+    UnansweredNotes {
+        device: String,
+        count: u64,
+        keys: Vec<u8>,
+    },
 }
 
 impl RenderWarning {
@@ -241,6 +248,7 @@ impl RenderWarning {
             Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint(_) => "W0366",
             Self::PartNotPerformed { .. } => "W0367",
             Self::VocalPreviewUnavailable { .. } => "W0368",
+            Self::UnansweredNotes { .. } => "W0369",
         }
     }
 }
@@ -342,6 +350,19 @@ impl std::fmt::Display for RenderWarning {
             Self::VocalPreviewUnavailable { part, message } => write!(
                 f,
                 "vocal preview unavailable for `{part}` ({message}); the built-in vocal synth plays it"
+            ),
+            Self::UnansweredNotes {
+                device,
+                count,
+                keys,
+            } => write!(
+                f,
+                "`{device}` has no sample for {count} note{} it was sent, so they are silent (MIDI {})",
+                if *count == 1 { "" } else { "s" },
+                keys.iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }

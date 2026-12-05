@@ -6,7 +6,7 @@ use crate::{
     PluginSubstitute, RenderError, RenderWarning, asset_source_digest, total_piece_frames,
 };
 use muz_graph::{AuditionCache, GraphExecutor};
-use muz_kernels::{GainKernel, StudioSynthKernel, instantiate_kernel};
+use muz_kernels::{GainKernel, StudioSynthKernel, UnansweredNotes, instantiate_kernel_with_report};
 use muz_perform::{GestureSchedule, PerformedPart, lower_part_performed};
 use muz_plugins::vocal_runner::{
     VocalFallbackPolicy, VocalRenderOutput, mix_vocal_renders, synthesize_vocals_builtin,
@@ -187,6 +187,9 @@ pub struct PreparedRender {
     pub(crate) restart_signals: BTreeMap<NodeId, Arc<AtomicBool>>,
     /// Nodes playing synthesized (or previewed) vocals.
     pub vocal_nodes: BTreeSet<NodeId>,
+    /// Each sampled instrument's count of the notes nothing in it answered, by
+    /// device path.
+    pub(crate) unanswered: Vec<(String, UnansweredNotes)>,
 }
 
 /// True when `dev` is hosted from an external plugin bundle rather than built in.
@@ -408,6 +411,7 @@ impl PreparedRender {
         let mut restart_signals = BTreeMap::new();
         let mut vocal_nodes = BTreeSet::new();
         let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+        let mut unanswered = Vec::new();
         for dev in &topology.devices {
             let resolved = &resolved_devs[&dev.node_id];
             if is_external_plugin_device(resolved) {
@@ -532,7 +536,11 @@ impl PreparedRender {
                 }
             }
 
-            let mut kernel = instantiate_kernel(resolved, rate)?;
+            let built = instantiate_kernel_with_report(resolved, rate)?;
+            if let Some(notes) = built.unanswered_notes {
+                unanswered.push((dev.path.clone(), notes));
+            }
+            let mut kernel = built.kernel;
             kernel.reset(rate);
             kernels.insert(dev.node_id, kernel);
         }
@@ -560,6 +568,7 @@ impl PreparedRender {
             plugin_labels,
             restart_signals,
             vocal_nodes,
+            unanswered,
         })
     }
 

@@ -370,6 +370,39 @@ fn trackless_pieces_play_every_part_on_the_studio_synth_and_say_so() {
     assert!(w.to_string().contains("`drum_kit`"), "{w}");
 }
 
+/// Notes a sampled instrument has no sample for are silent, and the render
+/// says so (W0369) naming the device and keys; a second render counts afresh.
+#[test]
+fn notes_no_sample_answers_are_a_render_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    write_sample(&dir.path().join("tone.wav"), 0.5);
+    let ws = compile(
+        dir.path(),
+        "gaps.mz",
+        "piece gaps\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+         let narrow = sampler.zones([\n  \
+         { path: \"tone.wav\", root: C4, lokey: C4, hikey: E4, gain_db: 0dB }\n])\n\
+         part p : Poly { score { | c4:q a2:q d4:q a2:q | } }\n\
+         track t = p -> narrow -> master\n",
+    );
+    let mut prepared = prepare(&ws);
+    for _ in 0..2 {
+        let out = prepared.render(&RenderRequest::full()).unwrap();
+        let found: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|w| w.code() == "W0369")
+            .collect();
+        assert_eq!(found.len(), 1, "{:?}", out.warnings);
+        assert!(
+            matches!(found[0], RenderWarning::UnansweredNotes { count: 2, keys, .. } if keys == &[45]),
+            "{:?}",
+            found[0]
+        );
+        assert!(found[0].to_string().contains("MIDI 45"), "{}", found[0]);
+    }
+}
+
 #[test]
 fn sections_resolve_by_id_or_unique_name() {
     let dir = tempfile::tempdir().unwrap();
