@@ -161,7 +161,7 @@ pub const BUILTINS: &[Sig] = &[
     ),
     // Pattern builders and queries
     sig!("note", ["pitch:pitch", "dur:num", "velocity|vel:num"], 1, named [
-        "gate:num", "tag:str", "articulation:str", "express:record"
+        "gate:num", "tag:str", "articulation:str", "express:record", "slur:any"
     ]),
     sig!("rest", ["dur:num"], 0),
     sig!(

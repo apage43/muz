@@ -4355,6 +4355,14 @@ impl Evaluator {
                 } else {
                     vec![tag.clone()]
                 };
+                // A slurred note continues the note before it without a new attack.
+                let slur = match named.get("slur") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return self.fail(wrong_type(name, "slur", "`true` or `false`", other));
+                    }
+                };
                 let vg = self.alloc_group();
                 return Ok(Value::pattern(PatternVal {
                     notes: vec![PatternNote {
@@ -4367,7 +4375,7 @@ impl Evaluator {
                         tags,
                         articulation,
                         glide_s: 0.0,
-                        slur: false,
+                        slur,
                         tie: false,
                         strum: None,
                         express,

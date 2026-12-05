@@ -555,6 +555,7 @@ fn same_pitch(a: &PitchSpec, b: &PitchSpec) -> bool {
 
 /// One voicing already built, for linking ties and slurs into later ones.
 struct Built {
+    start: i64,
     end: i64,
     /// Tone id, pitch and whether the note is tied onward.
     tones: Vec<(DefId, PitchSpec, bool)>,
@@ -565,7 +566,10 @@ struct Built {
 /// A note tied onward (`~`) continues into a note of the same pitch that starts
 /// where it ends. A slurred note, or the note after a tie to a different pitch,
 /// continues from the tone in the same position of the voicing that ends where
-/// it starts. A tie with nothing starting where the note ends rings on.
+/// it starts; a slurred note that overlaps the voicing before it (nothing ends
+/// where it starts) continues from the latest voicing still sounding at its
+/// onset, which it then cuts off. A tie with nothing starting where the note
+/// ends rings on.
 fn build_events(pl: &Placement, out: &mut Placed) {
     let ids = IdScope::new(pl.part, pl.scope);
     let notes = &out.notes;
@@ -595,6 +599,8 @@ fn build_events(pl: &Placement, out: &mut Placed) {
         let dur = ScoreTick(first.dur_ticks.max(1));
         // Voicings that end where this one starts, latest first.
         let before: Vec<&Built> = built.iter().rev().filter(|b| b.end == at).collect();
+        // Otherwise the latest voicing still sounding here, which a slur joins.
+        let sounding = built.iter().rev().find(|b| b.start < at && b.end > at);
         let starting_here = |pitch: &PitchSpec| {
             notes
                 .iter()
@@ -618,7 +624,12 @@ fn build_events(pl: &Placement, out: &mut Placed) {
             });
             let from = tied_into.or_else(|| {
                 if n.slur || tie_elsewhere {
-                    before.first().and_then(|b| b.tones.get(k)).map(|t| t.0)
+                    before
+                        .first()
+                        .copied()
+                        .or(sounding.filter(|_| n.slur))
+                        .and_then(|b| b.tones.get(k))
+                        .map(|t| t.0)
                 } else {
                     None
                 }
@@ -665,6 +676,7 @@ fn build_events(pl: &Placement, out: &mut Placed) {
             out.ringing.push(voicing_id);
         }
         built.push(Built {
+            start: at,
             end: at + dur.0,
             tones: record,
         });
