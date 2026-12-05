@@ -280,3 +280,21 @@ fn E_kernels_dsp_amp_crunch_reports_its_filter_latency() {
             .all(|&v| v == 0.)
     );
 }
+
+#[test]
+fn E_kernels_dsp_inactive_stutter_ignores_every_shaping_parameter() {
+    // Reversed, negative-rate, fully stopped, with feedback and a partial mix: still dry.
+    let params = [(2, -2.), (3, 1.), (4, 1.), (5, 0.9), (6, 0.6)];
+    let mut k = instantiate_kernel(&device("fx.stutter", &params), RATE);
+    let mut x = sine(72_000, 330., 0.5);
+    let x2: Vec<f32> = x.iter().map(|v| -0.25 * v).collect();
+    let y = render(&mut *k, &[], &x, &x2);
+    assert_eq!(y, [x.clone(), x2.clone()]);
+    // A held slice released under a full tape stop fades into dry, then nothing replays.
+    let mut k = instantiate_kernel(&device("fx.stutter", &params), RATE);
+    x[40_000..].fill(0.);
+    let y = render(&mut *k, &[set(10_000, 0, 1.), set(20_000, 0, 0.)], &x, &x);
+    let fade = (0.004 * RATE as f32) as usize + 1;
+    assert_eq!(&y[0][20_000 + fade..], &x[20_000 + fade..]);
+    assert!(y[1][40_000..].iter().all(|&v| v == 0.));
+}

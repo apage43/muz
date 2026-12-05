@@ -604,3 +604,45 @@ fn E_kernels_dsp_slurred_glide_continues_the_sampled_voice() {
         }
     }
 }
+
+#[test]
+fn E_kernels_dsp_high_rate_recordings_and_reversed_zones_are_band_limited() {
+    // A 96 kHz recording at native pitch in a 48 kHz project steps two source frames per output
+    // frame: its 30 kHz content would fold to 18 kHz without band-limiting.
+    let dir = tempfile::tempdir().unwrap();
+    let tone = |hz: f32| -> Vec<f32> {
+        (0..96_000)
+            .map(|i| 0.5 * (std::f32::consts::TAU * hz * i as f32 / 96_000.).sin())
+            .collect()
+    };
+    let (hi, lo) = (tone(30_000.), tone(5_000.));
+    write_wav_stereo(&dir.path().join("hi.wav"), 96_000, &hi, &hi).unwrap();
+    write_wav_stereo(&dir.path().join("lo.wav"), 96_000, &lo, &lo).unwrap();
+    let sfz = |name: &str| {
+        let text = format!("<region> sample={name} pitch_keycenter=60");
+        let mut k = SfzKernel::from_text(NodeId(1), RATE, &text, dir.path()).unwrap();
+        play(&mut k, 16_384, &[note_on(0, 0, 60.)])
+    };
+    let passband = tone_level(&sfz("lo.wav")[2_048..], 5_000.);
+    assert!(passband > 0.1, "{passband}");
+    let alias = 20. * (tone_level(&sfz("hi.wav")[2_048..], 18_000.) / passband).log10();
+    assert!(alias < -60., "96 kHz recording alias at {alias:.1} dB");
+
+    // A reversed zone transposed an octave up is filtered like a forward one.
+    write_sine(dir.path(), "high.wav", 15_000., 1.);
+    write_sine(dir.path(), "low.wav", 5_000., 1.);
+    let zone = |name: &str, hz: f64| {
+        let spec = SampleZoneSpec {
+            path: dir.path().join(name).to_string_lossy().into_owned(),
+            root_midi: 60.,
+            reverse: true,
+            ..Default::default()
+        };
+        let mut k = SampleZoneKernel::new(NodeId(1), RATE, vec![spec]).unwrap();
+        tone_level(&play(&mut k, 16_384, &[note_on(0, 0, 72.)])[2_048..], hz)
+    };
+    let passband = zone("low.wav", 10_000.);
+    assert!(passband > 0.1, "{passband}");
+    let alias = 20. * (zone("high.wav", 18_000.) / passband).log10();
+    assert!(alias < -60., "reversed zone alias at {alias:.1} dB");
+}

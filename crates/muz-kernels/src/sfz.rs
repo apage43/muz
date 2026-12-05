@@ -449,7 +449,7 @@ impl SfzKernel {
                 return Err(located(format!("lokey={low} hikey={high}")));
             }
             let index = regions.len() as u32;
-            let on = Gates::compile(&op, "on_").map_err(&located)?;
+            let on = Gates::compile(&op, "on_").map_err(located)?;
             if on.0.is_empty() {
                 for k in low..=high {
                     if get("key", "") == "-1" || get("hikey", "") == "-1" {
@@ -555,7 +555,7 @@ impl SfzKernel {
                 dsp.clone()
             } else {
                 let dsp = Arc::new(
-                    RegionDsp::compile_with_curves(&config, &program.curves).map_err(&located)?,
+                    RegionDsp::compile_with_curves(&config, &program.curves).map_err(located)?,
                 );
                 configs.insert(config, dsp.clone());
                 dsp
@@ -577,7 +577,7 @@ impl SfzKernel {
                 track: num("pitch_keytrack", 100.)? as f64 / 100.,
                 transpose: num("transpose", 0.)? as f64 + num("tune", 0.)? as f64 / 100.,
                 offset: dsp::Param::compile(&op, "offset", 0., &program.curves)
-                    .map_err(&located)?,
+                    .map_err(located)?,
                 polyphony: int("polyphony", u32::MAX)?.max(1) as usize,
                 note_polyphony: int("note_polyphony", u32::MAX)?.max(1) as usize,
                 sustain_cc: usize::try_from(int("sustain_cc", 64)?)
@@ -599,7 +599,7 @@ impl SfzKernel {
                 off,
                 off_time: num("off_time", 0.006)?.max(0.) as f64,
                 delay: dsp::Param::compile(&op, "delay", 0., &program.curves)
-                    .map_err(&located)?,
+                    .map_err(located)?,
                 delay_random: num("delay_random", 0.)? as f64,
                 amp_random: num("amp_random", 0.)?,
                 pitch_random: num("pitch_random", 0.)? as f64,
@@ -608,7 +608,7 @@ impl SfzKernel {
                 previous: key("sw_previous")?,
                 up: key("sw_up")?,
                 down: key("sw_down")?,
-                gates: Gates::compile(&op, "").map_err(&located)?,
+                gates: Gates::compile(&op, "").map_err(located)?,
                 on,
                 rt_decay: num("rt_decay", 0.)?,
                 bend: [
