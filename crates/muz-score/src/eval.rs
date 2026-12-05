@@ -896,6 +896,18 @@ impl DrumSource {
 }
 
 impl PatternVal {
+    /// Like [`Self::recompute_span`], but a note sounding past `limit` (the end
+    /// of the form, into the tail) lengthens the span only up to `limit`.
+    pub fn recompute_span_within(&mut self, limit: i64) {
+        let max_end = self
+            .notes
+            .iter()
+            .map(|n| (n.at_ticks + n.dur_ticks).min(limit))
+            .max()
+            .unwrap_or(0);
+        self.span_ticks = self.span_ticks.max(max_end);
+    }
+
     pub fn recompute_span(&mut self) {
         let max_end = self
             .notes

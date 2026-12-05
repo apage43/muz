@@ -905,6 +905,37 @@ fn publish_part(
     }
 }
 
+/// The end of the form; a piece without `form` has no end.
+fn form_end(spine: &FormSpine) -> i64 {
+    spine.sections.last().map_or(OPEN_END.0, |s| s.span.end.0)
+}
+
+/// The length of the music written for a place, from its start. A place that
+/// ends where the form ends may hold its last notes on into the tail: when
+/// everything written past the end is a note struck before the end and still
+/// sounding, the music ends at the end of the form and the notes keep their
+/// length. Anything else past the end counts.
+fn written_within_form(
+    placed_notes: &[PatternNote],
+    written: i64,
+    span: TickSpan,
+    spine: &FormSpine,
+) -> i64 {
+    // Rounding of uneven tuplets is not an overrun.
+    const TOLERANCE: i64 = 64;
+    let place_len = span.end.0 - span.start.0;
+    let form_end = spine.sections.last().map(|s| s.span.end);
+    let ends_the_form = span.end != OPEN_END && Some(span.end) == form_end;
+    let held = placed_notes.iter().any(|n| {
+        n.at_ticks < span.end.0 && n.at_ticks + n.dur_ticks >= span.start.0 + written - TOLERANCE
+    });
+    if written > place_len && ends_the_form && held {
+        place_len
+    } else {
+        written
+    }
+}
+
 /// Reports what did not fit when a pattern was placed: notes past the end of
 /// the place, bars of rests past it, and degree notes with no chord.
 #[allow(clippy::too_many_arguments)]
@@ -1073,9 +1104,10 @@ fn lower_part_decl(
                         spine,
                     };
                     let placed = score_lower::place(pat, &placement);
+                    let written = written_within_form(&placed.notes, pat.span_ticks, span, spine);
                     report_placement(
                         &placed,
-                        pat.span_ticks,
+                        written,
                         span,
                         &p.name.name,
                         &place,
@@ -1111,10 +1143,8 @@ fn lower_part_decl(
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
                     ringing.extend(rings);
-                    let filled = (span.start.0 + pat.span_ticks).min(span.end.0);
-                    state.written_end = state
-                        .written_end
-                        .max(ScoreTick(span.start.0 + pat.span_ticks));
+                    let filled = (span.start.0 + written).min(span.end.0);
+                    state.written_end = state.written_end.max(ScoreTick(span.start.0 + written));
                     let chunk = PatternVal {
                         notes: notes
                             .into_iter()
@@ -1130,7 +1160,12 @@ fn lower_part_decl(
                         drum_source: Default::default(),
                     };
                     first_place = false;
-                    merge_part_pattern(&mut state.part_patterns, &p.name.name, chunk);
+                    merge_part_pattern(
+                        &mut state.part_patterns,
+                        &p.name.name,
+                        chunk,
+                        form_end(spine),
+                    );
                 }
             }
             Ok(other) => push_unique(
@@ -1257,7 +1292,12 @@ fn lower_part_decl(
         pat_chunk
             .notes
             .retain(|n| !outranked(ScoreTick(n.at_ticks)));
-        merge_part_pattern(&mut state.part_patterns, &p.name.name, pat_chunk);
+        merge_part_pattern(
+            &mut state.part_patterns,
+            &p.name.name,
+            pat_chunk,
+            form_end(spine),
+        );
     }
 }
 
@@ -1395,7 +1435,7 @@ fn apply_override(
     pv_entry.notes.extend(lowered.pattern.notes);
     pv_entry.notes.sort_by_key(|n| n.at_ticks);
     pv_entry.gestures.extend(lowered.pattern.gestures);
-    pv_entry.recompute_span();
+    pv_entry.recompute_span_within(form_end(spine));
 }
 
 fn compile_pass(
@@ -2612,7 +2652,14 @@ fn try_as_sample_zones(xs: &[Value]) -> Option<Vec<muz_types::SampleZoneSpec>> {
     if zones.is_empty() { None } else { Some(zones) }
 }
 
-fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk: PatternVal) {
+/// Adds one placement's notes to the part's pattern value. A note held past
+/// `form_end` (into the tail) does not lengthen the part.
+fn merge_part_pattern(
+    map: &mut BTreeMap<String, PatternVal>,
+    name: &str,
+    chunk: PatternVal,
+    form_end: i64,
+) {
     let entry = map.entry(name.to_owned()).or_default();
     entry.notes.extend(chunk.notes);
     entry.gestures.extend(chunk.gestures);
@@ -2627,7 +2674,7 @@ fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk:
         entry.modifiers.extend(chunk.modifiers);
     }
     entry.span_ticks = entry.span_ticks.max(chunk.span_ticks);
-    entry.recompute_span();
+    entry.recompute_span_within(form_end);
 }
 
 /// Evaluates an expression of a spine declaration. A failure is reported
@@ -3439,9 +3486,10 @@ fn lower_part_body(
             spine,
         };
         let placed = score_lower::place(&pat, &placement);
+        let written = written_within_form(&placed.notes, pat.span_ticks, span, spine);
         report_placement(
             &placed,
-            pat.span_ticks,
+            written,
             span,
             part_id,
             place,
@@ -3451,7 +3499,7 @@ fn lower_part_body(
             diagnostics,
             eval,
         );
-        body_end = body_end.max(ScoreTick(section_start.0 + pat.span_ticks));
+        body_end = body_end.max(ScoreTick(section_start.0 + written));
         events.extend(placed.events);
         perf.tone_meta.extend(placed.metas);
         perf.gestures.extend(placed.gestures);
@@ -3528,7 +3576,7 @@ fn lower_part_body(
         modifiers: perf.modifiers.clone(),
         drum_source: Default::default(),
     };
-    pattern.recompute_span();
+    pattern.recompute_span_within(form_end(spine));
 
     BodyLowering {
         events,
