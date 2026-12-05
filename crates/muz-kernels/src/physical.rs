@@ -124,7 +124,7 @@ impl Unit for Waveguide {
         for (v, line) in self
             .voices
             .iter_mut()
-            .zip(self.lines.chunks_exact_mut(STRIDE))
+            .zip(self.lines.as_chunks_mut::<STRIDE>().0)
             .filter(|(v, _)| v.active != 0)
         {
             v.rng = v.rng.wrapping_mul(1664525).wrapping_add(1013904223);

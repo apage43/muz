@@ -1610,7 +1610,9 @@ mod schema {
         pub defines: BTreeMap<String, String>,
         #[serde(default)]
         pub source_overlays: BTreeMap<String, String>,
+        /// Each articulation's keyswitch and `(cc, value)` pairs.
         #[serde(default)]
+        #[allow(clippy::type_complexity)] // a plain serialized table
         pub articulations: BTreeMap<String, (Option<u8>, Vec<(u8, u8)>)>,
         #[serde(default)]
         pub default_articulation: Option<String>,

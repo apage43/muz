@@ -60,9 +60,8 @@ pub fn wsola_stretch(audio: &[[f32; 2]], sample_rate: f64, stretch: f64) -> Vec<
             let score = |cand: usize| -> f64 {
                 let (mut dot, mut lhs, mut rhs) = (0., 0., 0.);
                 for k in (0..corr_len.min(n - ref_start).min(n - cand)).step_by(corr_stride) {
-                    for ch in 0..2 {
-                        let a = audio[ref_start + k][ch] as f64;
-                        let b = audio[cand + k][ch] as f64;
+                    for (&a, &b) in audio[ref_start + k].iter().zip(&audio[cand + k]) {
+                        let (a, b) = (a as f64, b as f64);
                         dot += a * b;
                         lhs += a * a;
                         rhs += b * b;
@@ -93,6 +92,8 @@ pub fn wsola_stretch(audio: &[[f32; 2]], sample_rate: f64, stretch: f64) -> Vec<
             best_pos
         };
 
+        // The index walks several parallel arrays at once.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..win {
             let src = ana_pos + i;
             if src >= n {

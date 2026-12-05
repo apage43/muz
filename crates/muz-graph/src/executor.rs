@@ -444,6 +444,9 @@ fn guarded_chain(nodes: &mut [Box<NodeBlock>], frames: usize, rate: u32) -> Opti
 /// real-time scheduling. See [`GraphExecutor::setup_dsp_workers`].
 pub type WorkerSetup = Arc<dyn Fn() + Send + Sync>;
 
+// Node blocks move between their slots and chains on the audio thread; boxed,
+// each move is a pointer copy rather than a copy of the block's buffers.
+#[allow(clippy::vec_box)]
 enum Job {
     // A dispatched chain owns its kernels until the worker publishes completion.
     Chain(usize, Vec<Box<NodeBlock>>, usize, u32),
@@ -529,6 +532,7 @@ struct Chain {
     preferred_worker: Option<usize>,
     cost: u64,
     critical: u64,
+    #[allow(clippy::vec_box)] // see `Job`
     nodes: Vec<Box<NodeBlock>>,
 }
 

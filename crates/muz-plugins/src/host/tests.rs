@@ -841,9 +841,11 @@ fn voice_expression_legato_notes_nih_state_automations_and_meter_map() {
     controller.spec.params[1].label = "Mode".into();
     let mut host = MainThreadHost::new();
     let handle = host.attach(controller).unwrap();
-    let mut opts = PluginDeviceOptions::default();
-    opts.state_nih_json = Some(json.to_owned());
-    opts.legato_notes = true;
+    let opts = PluginDeviceOptions {
+        state_nih_json: Some(json.to_owned()),
+        legato_notes: true,
+        ..Default::default()
+    };
     host.configure(handle, &opts).unwrap();
     assert_eq!(host.save_state(handle).unwrap(), framed);
 

@@ -121,7 +121,8 @@ fn json_keeps_non_finite_measurements_and_baselines_read_them_back() {
     let src = piece("silent", "r:w", "");
     p.write("silent.mz", &src);
     let run = p.mz(&["check", "--audio", "--json", "silent.mz"]);
-    let rows: Vec<serde_json::Value> = serde_json::from_str(&run.stdout).expect(&run.all());
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
     let lufs = rows
         .iter()
         .find(|r| r["gate_id"] == "telemetry.lufs")

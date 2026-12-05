@@ -271,7 +271,7 @@ fn D_desk_stage_reports_store_failure_and_adds_no_card() {
             .iter()
             .map(|c| c.record.clone())
             .collect::<Vec<_>>(),
-        [first.clone()],
+        std::slice::from_ref(&first),
         "the card list shows what the store really holds"
     );
     assert_eq!(pending(tmp.path()), [first]);
@@ -498,7 +498,7 @@ fn D_desk_scanner_reads_off_thread_and_drops_scans_older_than_a_local_mutation()
 
     scanner.request();
     let snap = wait_for("first snapshot", || scanner.take_latest());
-    assert_eq!(snap.notes, [first.clone()]);
+    assert_eq!(snap.notes, std::slice::from_ref(&first));
     assert_eq!(snap.store.as_ref().map(|v| v.revision), Ok(0));
 
     // An unchanged directory produces no further snapshot.
@@ -582,7 +582,7 @@ fn D_desk_unreadable_collaboration_records_are_reported_not_skipped() {
         snap.unreadable,
         [PathBuf::from(".muzdesk/notes/01BROKENNOTE.toml")]
     );
-    assert_eq!(snap.notes, [good.clone()]);
+    assert_eq!(snap.notes, std::slice::from_ref(&good));
 
     assert!(st.apply_collab_snapshot(snap.clone()));
     let banner = st.error_banner.clone().expect("unreadable record reported");

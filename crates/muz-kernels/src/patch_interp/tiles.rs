@@ -61,6 +61,7 @@ impl Tiles {
         })
     }
 
+    #[allow(clippy::too_many_arguments)] // per-voice audio step; its inputs stay separate values on the hot path
     fn voice(
         &mut self,
         frame: &mut StepContext<'_>,

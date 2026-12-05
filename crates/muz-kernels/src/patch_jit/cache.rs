@@ -97,7 +97,7 @@ macro_rules! bytes {
     };
 }
 
-impl<'a> Serializer for &'a mut Hasher {
+impl Serializer for &mut Hasher {
     type Ok = ();
     type Error = Never;
     type SerializeSeq = Self;

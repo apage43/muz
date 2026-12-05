@@ -351,7 +351,7 @@ fn run_check_render(
 
 /// `--baseline` adds each metric's change from the saved run;
 /// `--save-baseline` writes this run's metrics.
-fn apply_baselines(opts: &CheckOptions<'_>, metrics: &mut Vec<GateMetric>) -> Result<()> {
+fn apply_baselines(opts: &CheckOptions<'_>, metrics: &mut [GateMetric]) -> Result<()> {
     if let Some(bp) = opts.baseline {
         let raw = std::fs::read_to_string(bp)
             .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;

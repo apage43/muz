@@ -599,7 +599,12 @@ fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
     };
     match spec.channels {
         1 => Ok((samples.clone(), samples)),
-        2 => Ok(samples.chunks_exact(2).map(|f| (f[0], f[1])).unzip()),
+        2 => Ok(samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|f| (f[0], f[1]))
+            .unzip()),
         n => bail!("the file has {n} channels; a reference is mono or stereo"),
     }
 }

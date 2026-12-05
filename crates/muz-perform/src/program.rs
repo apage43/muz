@@ -884,6 +884,8 @@ fn unary(op: UnaryOp, x: f64) -> f64 {
     }
 }
 
+// `ApproxNe` is the exact negation of `ApproxEq`, so NaN operands are not equal.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn binary(op: BinaryOp, a: f64, b: f64) -> f64 {
     let integers = |f: fn(i64, i64) -> Option<i64>| {
         if a.is_finite() && b.is_finite() {

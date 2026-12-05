@@ -28,6 +28,7 @@ const TRACK: &str = "\ntrack lead_trk = lead -> synth.studio () -> master @ -3dB
 
 /// `(start, end, key, velocity)` of every note the SMF export of `ws` writes
 /// for `track`.
+#[allow(clippy::type_complexity)] // the file's bytes and its (start, end, key, velocity) rows
 fn smf_notes(ws: &CompiledWorkspace, track: &str) -> (Vec<u8>, Vec<(i64, i64, u8, f32)>) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("take.mid");

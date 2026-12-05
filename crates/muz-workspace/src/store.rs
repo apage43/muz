@@ -100,6 +100,9 @@ fn valid(id: &str) -> bool {
     id.len() == 26 && id.as_bytes()[0] <= b'7' && id.bytes().all(|b| ALPHABET.contains(&b))
 }
 
+// Store errors come back on the cold apply path; boxing a variant would make
+// matching on them awkward for no gain.
+#[allow(clippy::result_large_err)]
 fn check_id(id: &str) -> Result<(), StoreError> {
     if valid(id) {
         Ok(())
@@ -1297,6 +1300,9 @@ impl CollaborationStore {
         compile(sessions.entry(rel.to_owned()).or_default())
     }
 
+    // Store errors come back on the cold apply path; boxing a variant would make
+    // matching on them awkward for no gain.
+    #[allow(clippy::result_large_err)]
     fn compile_entry(&self, rel: &Path) -> Result<CompiledWorkspace, StoreError> {
         self.with_session(rel, |session| session.compile_target(&self.root.join(rel)))
             .map_err(|diagnostics| StoreError::BaseDoesNotCompile {
@@ -1306,6 +1312,7 @@ impl CollaborationStore {
     }
 
     /// `base` (compiled from entry `rel`) with `edits` in place of the files they name.
+    #[allow(clippy::result_large_err)] // see `compile_entry`
     fn recompile_entry(
         &self,
         rel: &Path,
@@ -1638,6 +1645,7 @@ impl CollaborationStore {
 
     /// [`Self::rebase_changes`], with each conflict paired with the error that stopped it from
     /// resolving against the current tree (usually a [`StoreError`]).
+    #[allow(clippy::type_complexity)] // rebased ids, and each conflict with its error
     pub fn rebase_changes_explained(
         &self,
         new_tree_digest: &str,

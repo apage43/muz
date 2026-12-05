@@ -214,7 +214,7 @@ fn W_patch_verify_imported_scalars_resolve_in_signal_and_constant_positions() {
     );
     for typo in ["cal.gainz", "cal.flute.relz", "nomod.gain"] {
         std::fs::write(&path, piece(typo)).unwrap();
-        let errs = muz_score::compile_target(&path).err().expect("errors");
+        let errs = muz_score::compile_target(&path).expect_err("errors");
         assert!(
             errs.iter()
                 .any(|d| matches!(d.code.as_str(), "E0203" | "E0231")),

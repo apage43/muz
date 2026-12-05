@@ -1,5 +1,5 @@
-//! Native GPU studio companion (`mz desk`): live audio synthesis engine (`cpal`
-//! + `NullSink` + `rtrb` + `PcmRingCursors`), calm Listen-first Arrangement with
+//! Native GPU studio companion (`mz desk`): live audio synthesis engine (`cpal` +
+//! `NullSink` + `rtrb` + `PcmRingCursors`), calm Listen-first Arrangement with
 //! bus-grouped lanes, truthful fitted-chromatic Sketch workbench, scalable 25+ track
 //! Mixer & hierarchical Signal Flow with live per-node CPU & track Freeze, piece-first
 //! vertical Source viewer, honest A/B/X Review rail, `muz-kb` playable Keys strip,
@@ -150,7 +150,11 @@ mod tests {
         }
 
         fn pixels(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
-            self.rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]])
+            self.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| [c[0], c[1], c[2], c[3]])
         }
 
         fn pixel_count(&self) -> usize {
@@ -310,7 +314,7 @@ part lead_part in chorus : Poly {
                 src.push_str(&format!("bus {b} = [hp(40Hz)] -> {target} @ -1.0dB\n"));
             }
         }
-        src.push_str("\n");
+        src.push('\n');
 
         // 25 tracks distributed cleanly across the 11 sub-buses
         let tracks: [(&str, &str, &str); 25] = [
@@ -1833,7 +1837,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         let min_n = bass_norms.iter().copied().fold(f32::INFINITY, f32::min);
         let max_n = bass_norms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            min_n >= 0.08 && min_n <= 0.25 && max_n >= 0.75 && max_n <= 0.92,
+            (0.08..=0.25).contains(&min_n) && (0.75..=0.92).contains(&max_n),
             "low bass contour (D1..D2) must fill lane height gracefully, got [{min_n:.2}..{max_n:.2}]"
         );
 
@@ -2246,8 +2250,10 @@ automate lead.gain in main [bars 1..3]: -6dB -> -1dB
         );
 
         // 2. Performed note with vibrato + slur glide + bend + expression swell + brightness
-        let mut meta = muz_score::TonePerformanceMeta::default();
-        meta.bend_semitones = Some(1.5);
+        let mut meta = muz_score::TonePerformanceMeta {
+            bend_semitones: Some(1.5),
+            ..Default::default()
+        };
         meta.express.insert(
             "expression".into(),
             muz_score::ExpressCurve::Piecewise(vec![(0.0, 0.25), (0.5, 0.95), (1.0, 0.35)]),

@@ -7,7 +7,10 @@ use crate::state::{
 use muz_proto::{NoteRecord, RequestCandidate, RequestRecord};
 use muz_types::{CANONICAL_PPQ, ScoreTick};
 
-pub const SCENES: &[(&str, fn(&mut DeskState))] = &[
+/// Sets up one scene.
+pub type Scene = fn(&mut DeskState);
+
+pub const SCENES: &[(&str, Scene)] = &[
     ("default", scene_default),
     ("auto-lanes", scene_auto_lanes),
     ("playing-meters", scene_playing_meters),

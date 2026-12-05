@@ -2089,27 +2089,26 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                if let Value::Record(r) = x {
-                    if let Some(bus_id) = r
+                if let Value::Record(r) = x
+                    && let Some(bus_id) = r
                         .get("bus")
                         .or_else(|| r.get("bus_id"))
                         .and_then(Value::as_str)
-                    {
-                        let gain_db = r
-                            .get("gain_db")
-                            .or_else(|| r.get("gain"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(-12.0) as f32;
-                        let pre_fader = r
-                            .get("pre_fader")
-                            .or_else(|| r.get("pre"))
-                            .is_some_and(Value::as_bool);
-                        out.push(SendRoute {
-                            bus_id: bus_id.to_owned(),
-                            gain_db,
-                            pre_fader,
-                        });
-                    }
+                {
+                    let gain_db = r
+                        .get("gain_db")
+                        .or_else(|| r.get("gain"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(-12.0) as f32;
+                    let pre_fader = r
+                        .get("pre_fader")
+                        .or_else(|| r.get("pre"))
+                        .is_some_and(Value::as_bool);
+                    out.push(SendRoute {
+                        bus_id: bus_id.to_owned(),
+                        gain_db,
+                        pre_fader,
+                    });
                 }
             }
         }

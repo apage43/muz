@@ -174,7 +174,7 @@ fn a_repeat_in_another_file_names_the_first_file() {
     )
     .unwrap();
     std::fs::write(dir.path().join("zz.mz"), "meter 3/4\n").unwrap();
-    let diags = compile_target(dir.path()).err().expect("an error");
+    let diags = compile_target(dir.path()).expect_err("an error");
     let d = diags.iter().find(|d| d.code == "E0384").expect("E0384");
     assert!(d.message.contains("spine.mz"), "{d:?}");
 }

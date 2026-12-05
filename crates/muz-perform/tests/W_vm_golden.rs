@@ -68,6 +68,7 @@ fn mixed_spine() -> FormSpine {
 /// A line with a chord, a tie, rests, off-beat eighths and notes in both sections.
 fn line(spine: &FormSpine) -> Vec<PerformedTone> {
     // (id, voicing, start in eighths, length in eighths, gate, pitch, velocity, tied from)
+    #[allow(clippy::type_complexity)] // a literal table of test rows
     let notes: &[(u64, u64, i64, i64, f64, f64, f32, Option<u64>)] = &[
         (1, 101, 0, 2, 0.9, 60.0, 0.8, None),
         (2, 101, 0, 2, 0.9, 64.0, 0.7, None),
@@ -121,6 +122,7 @@ fn line(spine: &FormSpine) -> Vec<PerformedTone> {
 /// velocities at 0 and 1, sixteenth and triplet positions.
 fn scrambled() -> Vec<PerformedTone> {
     // (id, voicing, start tick, end tick, onset, release, pitch, velocity, tied from)
+    #[allow(clippy::type_complexity)] // a literal table of test rows
     let rows: &[(u64, u64, i64, i64, f64, f64, f64, f32, Option<u64>)] = &[
         (31, 201, BEAT, 2 * BEAT, 0.5, 0.95, 62.0, 1.0, None),
         (32, 202, 0, BEAT / 4, 0.0, 0.1, 60.0, 0.0, None),

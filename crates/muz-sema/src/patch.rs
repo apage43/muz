@@ -762,14 +762,13 @@ fn compile_impl(
                 let (idx, dim) = lowerer.lower_expr(&ns.value, StateContext::NodeTop);
                 lowerer.bind_name(&ns.name, idx, dim);
                 lowerer.record_local_const(&ns.name.name, &ns.value);
-                if lowerer.delay_line_slots > before_delays {
-                    if let Some(PatchOp::DelayRead { delay_slot, .. }) =
+                if lowerer.delay_line_slots > before_delays
+                    && let Some(PatchOp::DelayRead { delay_slot, .. }) =
                         lowerer.ops.get(idx as usize).cloned()
-                    {
-                        lowerer
-                            .node_delay_refs
-                            .insert(ns.name.name.clone(), (delay_slot, idx, ns.name.span));
-                    }
+                {
+                    lowerer
+                        .node_delay_refs
+                        .insert(ns.name.name.clone(), (delay_slot, idx, ns.name.span));
                 }
             }
             Stmt::Let(ld) => {
@@ -830,19 +829,19 @@ fn compile_impl(
             }
             Stmt::Expr(e) => {
                 // Allow bare `oversample(2)` and `delay.write(...)` statements inside `patch`.
-                if let ExprKind::Call { callee, args } = &e.kind {
-                    if let Some(path) = expr_dotted_name(callee) {
-                        if path == "oversample" {
-                            let b = lowerer.bind(&path, &OVERSAMPLE, args, e.span);
-                            if let Some(a) = b.slots[0] {
-                                lowerer.set_oversample(&a.value, e.span);
-                            }
-                            continue;
+                if let ExprKind::Call { callee, args } = &e.kind
+                    && let Some(path) = expr_dotted_name(callee)
+                {
+                    if path == "oversample" {
+                        let b = lowerer.bind(&path, &OVERSAMPLE, args, e.span);
+                        if let Some(a) = b.slots[0] {
+                            lowerer.set_oversample(&a.value, e.span);
                         }
-                        if path == "delay.write" {
-                            lowerer.lower_expr(e, StateContext::StatefulExpr);
-                            continue;
-                        }
+                        continue;
+                    }
+                    if path == "delay.write" {
+                        lowerer.lower_expr(e, StateContext::StatefulExpr);
+                        continue;
                     }
                 }
                 lowerer.lower_expr(e, StateContext::PureOnly);
@@ -2443,35 +2442,32 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn lower_out_expr(&mut self, expr: &Expr) -> (u16, u16) {
-        if let ExprKind::Call { callee, args } = &expr.kind {
-            if let Some(path) = expr_dotted_name(callee) {
-                if path == "stereo" {
-                    for a in args {
-                        if let Some(n) = &a.name {
-                            self.report(
-                                PatchErrorKind::UnknownArgument {
-                                    op: "stereo".to_owned(),
-                                    name: n.name.clone(),
-                                    candidates: Vec::new(),
-                                },
-                                n.span,
-                            );
-                        }
-                    }
-                    let positional: Vec<&CallArg> =
-                        args.iter().filter(|a| a.name.is_none()).collect();
-                    if positional.len() == 1 {
-                        let (m, _) =
-                            self.lower_expr(&positional[0].value, StateContext::StatefulExpr);
-                        return (m, m);
-                    } else if positional.len() == 2 {
-                        let (l, _) =
-                            self.lower_expr(&positional[0].value, StateContext::StatefulExpr);
-                        let (r, _) =
-                            self.lower_expr(&positional[1].value, StateContext::StatefulExpr);
-                        return (l, r);
-                    } else {
-                        self.error(
+        if let ExprKind::Call { callee, args } = &expr.kind
+            && let Some(path) = expr_dotted_name(callee)
+            && path == "stereo"
+        {
+            for a in args {
+                if let Some(n) = &a.name {
+                    self.report(
+                        PatchErrorKind::UnknownArgument {
+                            op: "stereo".to_owned(),
+                            name: n.name.clone(),
+                            candidates: Vec::new(),
+                        },
+                        n.span,
+                    );
+                }
+            }
+            let positional: Vec<&CallArg> = args.iter().filter(|a| a.name.is_none()).collect();
+            if positional.len() == 1 {
+                let (m, _) = self.lower_expr(&positional[0].value, StateContext::StatefulExpr);
+                return (m, m);
+            } else if positional.len() == 2 {
+                let (l, _) = self.lower_expr(&positional[0].value, StateContext::StatefulExpr);
+                let (r, _) = self.lower_expr(&positional[1].value, StateContext::StatefulExpr);
+                return (l, r);
+            } else {
+                self.error(
                             DiagCode::E0212,
                             expr.span,
                             format!(
@@ -2479,10 +2475,8 @@ impl<'a> PatchLowerer<'a> {
                                 positional.len()
                             ),
                         );
-                        let z = self.push_op(PatchOp::Const(0.0));
-                        return (z, z);
-                    }
-                }
+                let z = self.push_op(PatchOp::Const(0.0));
+                return (z, z);
             }
         }
         let (m, _) = self.lower_expr(expr, StateContext::StatefulExpr);
@@ -2643,10 +2637,10 @@ impl<'a> PatchLowerer<'a> {
                     }
                 }
                 // Check qualified constant lookup `alias.name`
-                if let Some(full) = expr_dotted_name(expr) {
-                    if let Some(&(val, dim)) = self.global_consts.get(&full) {
-                        return (self.push_op(PatchOp::Const(val as f32)), dim);
-                    }
+                if let Some(full) = expr_dotted_name(expr)
+                    && let Some(&(val, dim)) = self.global_consts.get(&full)
+                {
+                    return (self.push_op(PatchOp::Const(val as f32)), dim);
                 }
                 if self.unseen_import_path(expr) {
                     return (self.push_op(PatchOp::Const(0.0)), DimType::Any);

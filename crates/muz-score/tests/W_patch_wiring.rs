@@ -313,7 +313,7 @@ fn W_patch_record_tables_in_imported_modules_resolve() {
     );
     // A misspelt field is an error, not the default table.
     std::fs::write(&path, piece("cal.flute.centz")).unwrap();
-    let errs = compile_target(&path).err().expect("errors");
+    let errs = compile_target(&path).expect_err("errors");
     assert!(
         errs.iter()
             .any(|d| d.code == "E0203" && d.message.contains("cal.flute.centz")),

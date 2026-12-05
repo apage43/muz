@@ -100,6 +100,8 @@ pub struct PatternScope {
 /// What replaces one note of a pattern (see [`PatternVal::set_notes_nested`]).
 ///
 /// [`PatternVal::set_notes_nested`]: super::PatternVal::set_notes_nested
+// Most parts are `Own` notes; boxing them would allocate once per note.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum NotesPart {
     /// A note whose scope is one of the pattern's own.
     Own(super::PatternNote),
@@ -384,6 +386,7 @@ impl Evaluator {
     }
 
     /// The argument read as `arg`, or `default` when it is not given.
+    #[allow(clippy::too_many_arguments)] // a call's parts plus the argument being read
     pub(super) fn modifier_value(
         &mut self,
         callee: &str,

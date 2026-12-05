@@ -125,6 +125,7 @@ fn W_kernels_held_notes_continue_from_every_built_in_kernels_checkpoint() {
             value: 1.,
         },
     );
+    #[allow(clippy::type_complexity)] // a literal table of test rows
     let modes: [(&str, &[(usize, f32)], Vec<(usize, GestureKind)>); 3] = [
         (
             synth_bowed_string::TYPE_ID,

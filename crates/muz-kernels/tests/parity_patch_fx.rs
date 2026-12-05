@@ -657,7 +657,7 @@ fn procedural_irs_convolve_stereo_across_partition_checkpoints() {
             procedural_ir: Some(spec),
             ..DeviceExtraSpec::default()
         }));
-        parameters(&mut d, &[(1, 6.0205999)]);
+        parameters(&mut d, &[(1, 6.020_6)]);
         let mut k = instantiate_kernel(&d, RATE).unwrap();
         let y = render(&mut *k, 0, &impulse(71), &[]);
         let rest = continuation(&mut *k, 71, &silence(350), &[]);
@@ -668,7 +668,7 @@ fn procedural_irs_convolve_stereo_across_partition_checkpoints() {
         }
     }
     let flat = ProceduralIrSpec::MinPhase {
-        points_hz_db: vec![[0., -6.0205999]],
+        points_hz_db: vec![[0., -6.020_6]],
         taps: 64,
     };
     let (left, _) = generate_procedural_ir(&flat, f64::from(RATE));
@@ -823,7 +823,7 @@ fn frequency_shift_rejects_the_image_sideband() {
 #[test]
 fn gain_inverts_and_upward_compression_lifts_quiet_input() {
     let mut d = instance("fx.gain");
-    parameters(&mut d, &[(0, 6.0205999), (1, 1.)]);
+    parameters(&mut d, &[(0, 6.020_6), (1, 1.)]);
     let mut k = instantiate_kernel(&d, RATE).unwrap();
     assert_eq!(render(&mut *k, 0, &impulse(4), &[])[0][0], -2.);
     assert_eq!(render(&mut *k, 4, &impulse(4), &[set(0, 1, 0.)])[0][0], 2.);
@@ -989,7 +989,7 @@ fn kit_dispatches_samples_and_patches_with_pan_and_choke() {
 #[test]
 fn limiter_anticipates_a_peak_at_the_advertised_latency() {
     let mut d = instance("fx.limiter");
-    parameters(&mut d, &[(0, -6.0205999), (1, 80.), (2, 7.)]);
+    parameters(&mut d, &[(0, -6.020_6), (1, 80.), (2, 7.)]);
     let mut k = instantiate_kernel(&d, RATE).unwrap();
     let delayed = k.latency_frames() as usize;
     let mut x = [vec![0.25; 512], vec![-0.125; 512]];
@@ -1139,7 +1139,7 @@ fn upward_compression_follows_amplitude_and_gates_noise() {
 fn rack_output_trim_applies_after_the_parallel_mix_and_restores() {
     let mut d = instance("fx.rack");
     let mut gain = instance("fx.gain");
-    parameters(&mut gain, &[(0, 6.0205999)]);
+    parameters(&mut gain, &[(0, 6.020_6)]);
     d.extra = Some(Box::new(DeviceExtraSpec {
         rack: Some(RackSpec {
             branches: vec![RackBranchSpec {

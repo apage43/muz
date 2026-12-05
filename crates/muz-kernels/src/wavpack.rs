@@ -146,7 +146,7 @@ pub fn read_wavpack_stereo(path: &Path) -> io::Result<(u32, Vec<f32>, Vec<f32>)>
         if crc32(bytes) != u32::from_le_bytes(sum) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        for pair in bytes.chunks_exact(8) {
+        for pair in bytes.as_chunks::<8>().0 {
             l.push(f32::from_le_bytes(pair[..4].try_into().unwrap()));
             right.push(f32::from_le_bytes(pair[4..].try_into().unwrap()));
         }

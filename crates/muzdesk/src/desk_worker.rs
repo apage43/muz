@@ -328,6 +328,8 @@ impl DeskWorkerCore {
 
     /// Write one collaboration record through the store (kept in memory without a project
     /// folder). `Err` is the reply that reports the failure.
+    // The reply goes back to the desk as it is, so it is not boxed.
+    #[allow(clippy::result_large_err)]
     fn write_record<T>(
         &mut self,
         what: &'static str,

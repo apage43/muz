@@ -262,7 +262,7 @@ fn records_move_through_lifecycle_directories() -> Result<()> {
             by: second.ulid.clone()
         }
     );
-    assert_eq!(store.list_changes()?, [second.clone()]);
+    assert_eq!(store.list_changes()?, std::slice::from_ref(&second));
     let err = store.apply_staged_change(&first.ulid, 1, None).unwrap_err();
     assert!(matches!(store_error(&err), StoreError::Superseded { by, .. } if by == &second.ulid));
 

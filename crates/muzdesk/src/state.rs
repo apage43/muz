@@ -535,7 +535,7 @@ pub enum BgCompletion {
     FreezeDone {
         track_id: String,
         out_node: NodeId,
-        result: Result<Arc<(Vec<f32>, Vec<f32>)>, String>,
+        result: Result<crate::engine::FrozenStem, String>,
     },
     RenderPlayDone {
         revision: u64,
@@ -666,6 +666,7 @@ pub struct DeskLayout {
 }
 
 impl DeskLayout {
+    #[allow(clippy::too_many_arguments)] // each argument is an independent layout input
     pub fn compute(
         viewport: (f32, f32),
         drawer_open: bool,
@@ -1828,7 +1829,7 @@ impl DeskState {
                 compile_session: new_compile_session(),
                 telemetry_region: TelemetryRegion::Off,
                 bg_jobs: BgJobChannel::default(),
-                desk_worker: desk_worker,
+                desk_worker,
                 desk_jobs_in_flight: 0,
                 desk_progress: None,
                 engine: None,
@@ -1854,7 +1855,7 @@ impl DeskState {
                 source_follow_playhead: false,
                 source_file_path: default_source,
                 source_focus_line: None,
-                collapsed_source_groups: collapsed_source_groups,
+                collapsed_source_groups,
             },
         };
         st.sync_live_bindings();
@@ -4365,14 +4366,17 @@ impl DeskState {
         // A move on a bus strip edits that bus on purpose, so it acknowledges that the bus is
         // shared by every track feeding it.
         let root_id = node_path.split('.').next().unwrap_or_default();
-        let acknowledged_shared_buses = self
+        let acknowledged_shared_buses = if self
             .workspace
             .topology
             .buses
             .iter()
             .any(|b| b.bus_id == root_id)
-            .then(|| vec![root_id.to_owned()])
-            .unwrap_or_default();
+        {
+            vec![root_id.to_owned()]
+        } else {
+            Default::default()
+        };
         let record = ChangeRecord {
             ulid: generate_ulid(),
             base_revision: self.revision,
@@ -6481,10 +6485,10 @@ pub fn pick_default_source_path(
         if ws.sources.contains_key(target) {
             return Some(target.to_path_buf());
         }
-        if let Ok(canon) = target.canonicalize() {
-            if ws.sources.contains_key(&canon) {
-                return Some(canon);
-            }
+        if let Ok(canon) = target.canonicalize()
+            && ws.sources.contains_key(&canon)
+        {
+            return Some(canon);
         }
         // Check by filename inside project_root if target was a directory
         if target.is_dir() {
@@ -6946,12 +6950,11 @@ pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec
     for src in ws.sources.values() {
         for line in src.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("part ") {
-                if rest.contains(": Drums") || rest.contains(":Drums") {
-                    if let Some(pid) = rest.split_whitespace().next() {
-                        declared_drum_parts.insert(pid.to_owned());
-                    }
-                }
+            if let Some(rest) = trimmed.strip_prefix("part ")
+                && (rest.contains(": Drums") || rest.contains(":Drums"))
+                && let Some(pid) = rest.split_whitespace().next()
+            {
+                declared_drum_parts.insert(pid.to_owned());
             }
         }
     }
@@ -7026,6 +7029,8 @@ pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec
         .collect()
 }
 
+// Clips, note contours and section bounds come out of one walk over the parts.
+#[allow(clippy::type_complexity)]
 fn build_timeline_clips(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
@@ -7514,7 +7519,7 @@ pub fn build_automation_lanes(
                 || param_id.contains("cutoff")
             {
                 ParamScale::LogHz {
-                    min_hz: p_min.max(20.0).min(80.0),
+                    min_hz: p_min.clamp(20.0, 80.0),
                     max_hz: p_max.max(16_000.0),
                 }
             } else {

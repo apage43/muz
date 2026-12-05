@@ -475,13 +475,12 @@ impl Unit for Stage {
                 dr = yr;
             }
 
-            let mut taps = [0.0_f32; 8];
-            for i in 0..8 {
-                taps[i] = self.fdn[i].read(g.fdn_delays[i]);
-            }
+            let taps: [f32; 8] = std::array::from_fn(|i| self.fdn[i].read(g.fdn_delays[i]));
 
             // Orthogonal Householder / Hadamard feedback mixing matrix: M = I - (2/N) 11^T
             let mean = taps.iter().sum::<f32>() * 0.25;
+            // The index walks several parallel arrays at once.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..8 {
                 let mixed = taps[i] - mean;
                 // Dual-band damping: warm timber low band (<360 Hz) + air-damped high band

@@ -51,9 +51,7 @@ fn lyrics_naming_an_undefined_binding_are_an_error_not_sung_as_text() {
         "{HEAD}let chorus = \"one two red blue\"\n{}",
         part("chrous")
     );
-    let errs = compile_source_str("lyric_expr.mz", &src)
-        .err()
-        .expect("undefined name fails");
+    let errs = compile_source_str("lyric_expr.mz", &src).expect_err("undefined name fails");
     assert!(
         errs.iter()
             .any(|d| d.code == "E0320" && d.message.contains("undefined name `chrous`")),
@@ -64,9 +62,7 @@ fn lyrics_naming_an_undefined_binding_are_an_error_not_sung_as_text() {
 #[test]
 fn lyrics_that_are_not_a_string_are_an_error() {
     let src = format!("{HEAD}{}", part("42"));
-    let errs = compile_source_str("lyric_expr.mz", &src)
-        .err()
-        .expect("non-string lyrics fail");
+    let errs = compile_source_str("lyric_expr.mz", &src).expect_err("non-string lyrics fail");
     assert!(
         errs.iter()
             .any(|d| d.message.contains("`lyrics` expects a string")),

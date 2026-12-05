@@ -308,7 +308,7 @@ pub fn compute_live_mix_state(topo: &SessionTopology, strips: &[StripInfo]) -> L
                 let parent_needs_it = bus
                     .output_bus
                     .as_deref()
-                    .is_some_and(&bus_chain_feeds_soloed_aux);
+                    .is_some_and(bus_chain_feeds_soloed_aux);
                 if !parent_needs_it
                     && let Some(parent) = bus.output_bus.as_deref()
                     && let Some(&parent_in) = bus_in_node.get(parent)

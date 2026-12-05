@@ -466,6 +466,8 @@ pub(crate) struct Zone {
     pub(crate) ranges: [u8; 4],
 }
 impl Zone {
+    // `!(end > start)` deliberately refuses a NaN bound too.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn load(spec: &SampleZoneSpec, zone: u16, samples: &mut Vec<f32>) -> Result<Self, PatchError> {
         let (rate, left, right) =
             crate::samples::load(&crate::samples::resolve(Path::new(&spec.path))).map_err(|e| {

@@ -212,6 +212,8 @@ fn full_compass_helmholtz_oscillation_and_pitch_accuracy() {
                 .map(|&v| f64::from(v) * f64::from(v))
                 .sum::<f64>()
                 .max(1e-12);
+            // `k` is the harmonic number as well as the index.
+            #[allow(clippy::needless_range_loop)]
             for k in 0..4 {
                 let fk = f0 * (k + 1) as f64;
                 let w = std::f64::consts::TAU * fk / f64::from(SR);

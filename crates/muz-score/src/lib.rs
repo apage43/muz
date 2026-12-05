@@ -666,12 +666,8 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
             let sr: u32 = 48_000;
             let n: usize = 24_000;
             let mut pcm = vec![0i16; n];
-            for i in 2400..2800 {
-                pcm[i] = 24000;
-            }
-            for i in 12000..12400 {
-                pcm[i] = 24000;
-            }
+            pcm[2400..2800].fill(24000);
+            pcm[12000..12400].fill(24000);
             let data_len = (n * 2) as u32;
             let mut wav = Vec::with_capacity(44 + data_len as usize);
             wav.extend_from_slice(b"RIFF");

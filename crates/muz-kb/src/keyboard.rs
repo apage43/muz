@@ -39,7 +39,7 @@ pub const PIANO_KEYS: [Code; 18] = [
 
 /// 3-row 4ths isomorphic QWERTY layout (`2..9`, `Q..I`, `A..K`) — 24 pads with
 /// `+1` semitone horizontally and `+5` semitones (perfect 4th) per row up.
-pub const ISO_KEYS: [(Code, &'static str, u8, u8, u8); 24] = [
+pub const ISO_KEYS: [(Code, &str, u8, u8, u8); 24] = [
     // Bottom row (row 2 visually, base offsets 0..7)
     (Code::KeyA, "A", 2, 0, 0),
     (Code::KeyS, "S", 2, 1, 1),
@@ -652,16 +652,15 @@ impl KeyboardState {
         };
         let vel = self.velocity();
         for iv in intervals {
-            if let Some(pitch) = root_midi.checked_add(iv).filter(|&p| p <= 127) {
-                if self.chord_latch.latched_pitches.insert(pitch)
-                    && !self.held.contains(&Some(pitch))
-                {
-                    self.last_pitch = Some(pitch);
-                    events.push(KeyboardEvent::NoteOn {
-                        pitch,
-                        velocity: vel,
-                    });
-                }
+            if let Some(pitch) = root_midi.checked_add(iv).filter(|&p| p <= 127)
+                && self.chord_latch.latched_pitches.insert(pitch)
+                && !self.held.contains(&Some(pitch))
+            {
+                self.last_pitch = Some(pitch);
+                events.push(KeyboardEvent::NoteOn {
+                    pitch,
+                    velocity: vel,
+                });
             }
         }
         events
@@ -690,16 +689,14 @@ impl KeyboardState {
                 .checked_add(iv)
                 .and_then(|p| p.checked_add(oct_bump))
                 .filter(|&p| p <= 127)
+                && self.chord_latch.latched_pitches.insert(pitch)
+                && !self.held.contains(&Some(pitch))
             {
-                if self.chord_latch.latched_pitches.insert(pitch)
-                    && !self.held.contains(&Some(pitch))
-                {
-                    self.last_pitch = Some(pitch);
-                    events.push(KeyboardEvent::NoteOn {
-                        pitch,
-                        velocity: vel,
-                    });
-                }
+                self.last_pitch = Some(pitch);
+                events.push(KeyboardEvent::NoteOn {
+                    pitch,
+                    velocity: vel,
+                });
             }
         }
         events
@@ -725,10 +722,10 @@ impl KeyboardState {
         let was_sustain = self.sustain_down;
         self.sustain_down = false;
         for src in 0..self.held.len() {
-            if let Some(p) = self.held[src].take() {
-                if !self.held.contains(&Some(p)) {
-                    events.push(KeyboardEvent::NoteOff { pitch: p });
-                }
+            if let Some(p) = self.held[src].take()
+                && !self.held.contains(&Some(p))
+            {
+                events.push(KeyboardEvent::NoteOff { pitch: p });
             }
         }
         for p in std::mem::take(&mut self.sustained_pitches) {

@@ -130,12 +130,14 @@ fn curves_and_devices_print_their_contents() {
         "<curve linear: [[0beats, 400Hz], [4beats, 2000Hz]]>"
     );
     let run = p.mz(&["eval", "--json", "evals.mz", curve]);
-    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    let value: serde_json::Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
     assert_eq!(value["points"], serde_json::json!([[0, 400], [4, 2000]]));
 
     // Note fields stored as `f32` read as written, not as their widening.
     let run = p.mz(&["eval", "--json", "evals.mz", "notes(lead)[0]"]);
-    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    let value: serde_json::Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
     assert_eq!(value["velocity"], serde_json::json!(0.8), "{value}");
 
     let run = p.mz(&[
@@ -144,7 +146,8 @@ fn curves_and_devices_print_their_contents() {
         "evals.mz",
         "synth.studio(cutoff_hz = 1234Hz)",
     ]);
-    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    let value: serde_json::Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
     assert_eq!(value["type_id"], "synth.studio");
     assert_eq!(value["params"]["cutoff_hz"], serde_json::json!(1234));
 }

@@ -425,8 +425,8 @@ impl Parser<'_> {
             let points = points.into_iter().collect::<Vec<_>>();
             for pair in points.windows(2) {
                 let ((a, x), (b, y)) = (pair[0], pair[1]);
-                for i in a..=b {
-                    table[i] = x + (y - x) * (i - a) as f32 / (b - a) as f32
+                for (i, v) in (a..=b).zip(&mut table[a..=b]) {
+                    *v = x + (y - x) * (i - a) as f32 / (b - a) as f32
                 }
             }
             self.program.curves.insert(id, table);

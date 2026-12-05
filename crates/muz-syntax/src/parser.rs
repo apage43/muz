@@ -654,12 +654,11 @@ impl<'a> Parser<'a> {
         }
 
         // Uppercase scientific pitch literal in normal mode (e.g. `G3`, `F5`, `F#4`, `Bb3`)
-        if matches!(bytes[0], b'A'..=b'G') {
-            if let Some(len) = scan_uppercase_pitch_lit(rem)
-                && !self.name_words.contains(&rem[..len])
-            {
-                return Some((SyntaxKind::PitchLit, &rem[..len], start, start + len));
-            }
+        if matches!(bytes[0], b'A'..=b'G')
+            && let Some(len) = scan_uppercase_pitch_lit(rem)
+            && !self.name_words.contains(&rem[..len])
+        {
+            return Some((SyntaxKind::PitchLit, &rem[..len], start, start + len));
         }
 
         // Identifier / keyword
@@ -1691,10 +1690,10 @@ impl<'a> Parser<'a> {
             if self.peek_normal_kind() == Some(SyntaxKind::LBracket) {
                 self.bump_normal(); // [
                 // Allow `[bar 5]` or `[bars 5]` or `[5]`
-                if let Some((_, txt, _, _)) = self.peek_normal() {
-                    if txt == "bar" || txt == "bars" {
-                        self.bump_normal();
-                    }
+                if let Some((_, txt, _, _)) = self.peek_normal()
+                    && (txt == "bar" || txt == "bars")
+                {
+                    self.bump_normal();
                 }
                 if let Some(tok) = self.expect_normal(SyntaxKind::IntLit, "bar number") {
                     at_bar = self.parse_count(&tok, "bar number");
@@ -3878,10 +3877,9 @@ impl<'a> Parser<'a> {
         let mut stages = Vec::new();
         if self.peek_normal_kind() != Some(SyntaxKind::Arrow)
             && self.peek_normal_kind() != Some(SyntaxKind::At)
+            && let Some(expr) = self.parse_stage_expr()
         {
-            if let Some(expr) = self.parse_stage_expr() {
-                stages.push(expr);
-            }
+            stages.push(expr);
         }
         while self.eat_normal(SyntaxKind::Arrow).is_some() {
             if let Some(expr) = self.parse_stage_expr() {
@@ -3895,16 +3893,13 @@ impl<'a> Parser<'a> {
         let mut output_bus = None;
         let mut inserts = Vec::new();
         if stages.len() >= 2 {
-            if let Some(last) = stages.last() {
-                if let ExprKind::Ident(_) = last.kind {
-                    let last = stages.pop().unwrap();
-                    if let ExprKind::Ident(b) = last.kind {
-                        output_bus = Some(Ident {
-                            name: b,
-                            span: last.span,
-                        });
-                    }
-                }
+            if let Some(last) = stages.pop_if(|s| matches!(s.kind, ExprKind::Ident(_)))
+                && let ExprKind::Ident(b) = last.kind
+            {
+                output_bus = Some(Ident {
+                    name: b,
+                    span: last.span,
+                });
             }
             for s in stages {
                 inserts.extend(unwrap_fx_list(s));
@@ -4085,10 +4080,7 @@ impl<'a> Parser<'a> {
 
     fn parse_check_rules_list(&mut self) -> Vec<CheckRuleAst> {
         let mut rules = Vec::new();
-        loop {
-            let Some(name) = self.expect_ident_or_kw("check rule name") else {
-                break;
-            };
+        while let Some(name) = self.expect_ident_or_kw("check rule name") {
             let args = if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
                 self.parse_check_rule_args()
             } else {
@@ -4642,15 +4634,14 @@ impl<'a> Parser<'a> {
                         self.peek_normal_kind(),
                         Some(SyntaxKind::Comma | SyntaxKind::RParen) | None
                     )
+                    && let Some(extra) = self.parse_expr()
                 {
-                    if let Some(extra) = self.parse_expr() {
-                        let sp = extra.span;
-                        args.push(CallArg {
-                            name: None,
-                            value: extra,
-                            span: sp,
-                        });
-                    }
+                    let sp = extra.span;
+                    args.push(CallArg {
+                        name: None,
+                        value: extra,
+                        span: sp,
+                    });
                 }
             } else {
                 break;

@@ -29,6 +29,9 @@ use rune::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// What clicking a drillable node does to the desk.
+type DrillAction = Box<dyn Fn(&mut DeskState)>;
+
 // ============================================================================
 // 1. Mix Dock: Horizontal Bus-Grouped Strips + Pinned Master
 // ============================================================================
@@ -1436,34 +1439,34 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                 let self_nodes: BTreeSet<NodeId> = self_st.chain_nodes.iter().copied().collect();
                 let mut added_sc_strips: BTreeSet<usize> = BTreeSet::new();
                 for edge in &s.topology.edges {
-                    if edge.is_sidechain && self_nodes.contains(&edge.to) {
-                        if let Some((si, src_st)) = s
+                    if edge.is_sidechain
+                        && self_nodes.contains(&edge.to)
+                        && let Some((si, src_st)) = s
                             .strips
                             .iter()
                             .enumerate()
                             .find(|(_, st)| st.chain_nodes.contains(&edge.from))
-                        {
-                            let already_present = draft_nodes
-                                .iter()
-                                .any(|n| n.represented_nodes.contains(&edge.from));
-                            if !already_present && added_sc_strips.insert(si) {
-                                draft_nodes.push(DraftNode {
-                                    key: format!("fg-sc-src-{si}"),
-                                    title: src_st.id.clone(),
-                                    subtitle: "Sidechain key source".into(),
-                                    accent: theme::flow_sidechain(),
-                                    col_index: 0,
-                                    badge: Some("SC key".into()),
-                                    inspect_nid: Some(src_st.node_id),
-                                    represented_nodes: src_st.chain_nodes.clone(),
-                                    drill: if src_st.is_bus {
-                                        Some(FlowDrill::Bus(src_st.id.clone()))
-                                    } else {
-                                        Some(FlowDrill::Track(si))
-                                    },
-                                    sort_group: 2000 + si,
-                                });
-                            }
+                    {
+                        let already_present = draft_nodes
+                            .iter()
+                            .any(|n| n.represented_nodes.contains(&edge.from));
+                        if !already_present && added_sc_strips.insert(si) {
+                            draft_nodes.push(DraftNode {
+                                key: format!("fg-sc-src-{si}"),
+                                title: src_st.id.clone(),
+                                subtitle: "Sidechain key source".into(),
+                                accent: theme::flow_sidechain(),
+                                col_index: 0,
+                                badge: Some("SC key".into()),
+                                inspect_nid: Some(src_st.node_id),
+                                represented_nodes: src_st.chain_nodes.clone(),
+                                drill: if src_st.is_bus {
+                                    Some(FlowDrill::Bus(src_st.id.clone()))
+                                } else {
+                                    Some(FlowDrill::Track(si))
+                                },
+                                sort_group: 2000 + si,
+                            });
                         }
                     }
                 }
@@ -1471,7 +1474,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
 
             // Include any Aux send target buses referenced by tracks in this bus (in Col 1 below Bus)
             let mut aux_targets: Vec<String> = Vec::new();
-            for (&ti, _) in &track_node_by_idx {
+            for &ti in track_node_by_idx.keys() {
                 if let Some(tr) = s.topology.tracks.get(ti) {
                     for send in &tr.extra_sends {
                         if send.bus_id != *bus_id && !aux_targets.contains(&send.bus_id) {
@@ -1694,14 +1697,16 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
         let c = dn.col_index.min(num_cols - 1);
         col_nodes[c].push(idx);
     }
-    for c in 0..num_cols {
-        col_nodes[c].sort_by_key(|&idx| draft_nodes[idx].sort_group);
+    for nodes in &mut col_nodes {
+        nodes.sort_by_key(|&idx| draft_nodes[idx].sort_group);
     }
     // Barycenter sort columns 1..num_cols using connected predecessor row positions
     let mut row_pos: Vec<f32> = vec![0.0; draft_nodes.len()];
     for (r, &idx) in col_nodes[0].iter().enumerate() {
         row_pos[idx] = r as f32;
     }
+    // Each column's order is read from `col_nodes[c]` and written back to it.
+    #[allow(clippy::needless_range_loop)]
     for c in 1..num_cols {
         let mut keys: Vec<(usize, f32, usize)> = col_nodes[c]
             .iter()
@@ -2287,13 +2292,12 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
 
         // Positioned interactive node cards (rendered cleanly above connector canvas)
         for node in layout.nodes {
-            let drill_cb: Option<Box<dyn Fn(&mut DeskState) + 'static>> =
-                node.drill.map(|target_drill| {
-                    Box::new(move |st: &mut DeskState| {
-                        st.hovered_flow_node = None;
-                        st.shell.flow_drill = target_drill.clone();
-                    }) as Box<dyn Fn(&mut DeskState) + 'static>
-                });
+            let drill_cb: Option<DrillAction> = node.drill.map(|target_drill| {
+                Box::new(move |st: &mut DeskState| {
+                    st.hovered_flow_node = None;
+                    st.shell.flow_drill = target_drill.clone();
+                }) as DrillAction
+            });
             let [nx, ny, nw, nh] = node.rect;
             canvas_el = canvas_el.child(
                 graph_node_card(
@@ -2346,7 +2350,7 @@ fn graph_node_card(
     on_focus_path: bool,
     badge_opt: Option<String>,
     inspect_nid: Option<NodeId>,
-    on_drill: Option<Box<dyn Fn(&mut DeskState) + 'static>>,
+    on_drill: Option<DrillAction>,
 ) -> El {
     let mut main_btn = row()
         .key(format!("{key}-sel"))

@@ -97,6 +97,7 @@ const ALIGNED: &[usize] = &[512, 1024, 256];
 
 /// Runs `input` (silence for an instrument) through one exported device in
 /// host blocks of the lengths `blocks` cycles through.
+#[allow(clippy::too_many_arguments)] // test helper; each argument is part of the host setup
 fn host_device(
     rate: u32,
     archive: &Path,
@@ -135,6 +136,7 @@ fn host_device(
 
 /// A channel's device chain as a host runs it: the instrument (when the
 /// channel plays notes) then each insert.
+#[allow(clippy::too_many_arguments)] // test helper; each argument is part of the host setup
 fn host_channel(
     rate: u32,
     ws: &CompiledWorkspace,

@@ -107,7 +107,7 @@ mod D_desk_store_tests {
         let second = record(root, 0.75);
         store.replace_staged_change(&first.ulid, &second)?;
 
-        assert_eq!(store.list_pending_changes()?, [second.clone()]);
+        assert_eq!(store.list_pending_changes()?, std::slice::from_ref(&second));
         assert_eq!(store.change_history()?.len(), 2, "record files are kept");
         assert_eq!(store.load_change(&first.ulid)?, first);
         assert_eq!(
@@ -141,7 +141,7 @@ mod D_desk_store_tests {
         store.stage_change(&kept)?;
         store.withdraw_staged_change(&dropped.ulid)?;
         store.withdraw_staged_change(&dropped.ulid)?;
-        assert_eq!(store.list_pending_changes()?, [kept.clone()]);
+        assert_eq!(store.list_pending_changes()?, std::slice::from_ref(&kept));
         assert!(
             root.join(".muzdesk/changes/discarded")
                 .join(format!("{}.toml", dropped.ulid))

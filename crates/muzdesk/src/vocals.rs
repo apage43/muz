@@ -317,54 +317,53 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
         //    cache status always reflects the shared VocalCache — even offline when cached
         //    external phrases are present on disk).
         let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
-        if is_vocal_device {
-            if let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
-                && let Ok(reqs) = build_vocal_synth_requests_for_track(
-                    ws,
-                    part_id,
-                    dev,
-                    &performed.tones,
-                    DEFAULT_SAMPLE_RATE,
-                    topo,
-                )
-            {
-                for req in &reqs {
-                    if let Ok(planned) = plan_vocal_phrases_for_piece(req, Some(&ws.root_dir)) {
-                        for ph in planned {
-                            let sr = ph.request.sample_rate.max(1) as f64;
-                            let start_s = ph.start_frame as f64 / sr;
-                            let dur_s = (ph.request.total_frames as f64 / sr).max(0.05);
-                            let end_s = start_s + dur_s;
-                            let start_tick = seconds_to_tick_approx(&topo.spine, start_s);
-                            let end_tick = seconds_to_tick_approx(&topo.spine, end_s);
-                            let raw_text: String = ph
-                                .request
-                                .notes
-                                .iter()
-                                .map(|n| n.lyric.trim())
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            let sung_text = sung(&raw_text);
-                            let hit = cache
-                                .as_ref()
-                                .is_some_and(|c| c.has_phrase_hit(&ph.request));
-                            let cached = if has_external_backend { hit } else { true };
-                            phrases.push(DeskVocalPhrase {
-                                start_tick,
-                                end_tick,
-                                start_s,
-                                dur_s: (end_s - start_s).max(0.05),
-                                text: raw_text,
-                                sung_text,
-                                cached,
-                                has_expr: has_any_expr,
-                            });
-                        }
+        if is_vocal_device
+            && let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
+            && let Ok(reqs) = build_vocal_synth_requests_for_track(
+                ws,
+                part_id,
+                dev,
+                &performed.tones,
+                DEFAULT_SAMPLE_RATE,
+                topo,
+            )
+        {
+            for req in &reqs {
+                if let Ok(planned) = plan_vocal_phrases_for_piece(req, Some(&ws.root_dir)) {
+                    for ph in planned {
+                        let sr = ph.request.sample_rate.max(1) as f64;
+                        let start_s = ph.start_frame as f64 / sr;
+                        let dur_s = (ph.request.total_frames as f64 / sr).max(0.05);
+                        let end_s = start_s + dur_s;
+                        let start_tick = seconds_to_tick_approx(&topo.spine, start_s);
+                        let end_tick = seconds_to_tick_approx(&topo.spine, end_s);
+                        let raw_text: String = ph
+                            .request
+                            .notes
+                            .iter()
+                            .map(|n| n.lyric.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let sung_text = sung(&raw_text);
+                        let hit = cache
+                            .as_ref()
+                            .is_some_and(|c| c.has_phrase_hit(&ph.request));
+                        let cached = if has_external_backend { hit } else { true };
+                        phrases.push(DeskVocalPhrase {
+                            start_tick,
+                            end_tick,
+                            start_s,
+                            dur_s: (end_s - start_s).max(0.05),
+                            text: raw_text,
+                            sung_text,
+                            cached,
+                            has_expr: has_any_expr,
+                        });
                     }
                 }
-                phrases.sort_by_key(|p| p.start_tick);
             }
+            phrases.sort_by_key(|p| p.start_tick);
         }
 
         // Fallback / builtin phrase grouping directly from `syllables` (works for both

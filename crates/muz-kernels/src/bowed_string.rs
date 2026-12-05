@@ -713,6 +713,7 @@ impl BowedString {
             .map_or(0, |(i, _)| i)
     }
 
+    #[allow(clippy::too_many_arguments)] // one player's note-on state, set field by field from the note
     fn init_player_slot(
         slot: &mut StringSlot,
         voice_slot: u16,
@@ -821,7 +822,11 @@ impl BowedString {
         let pan_pos = if is_ens {
             let norm = (player_idx as f32 + 0.5) / (ensemble_size as f32) * 2.0 - 1.0;
             // Deterministic micro-shuffle so adjacent divisi players still span L..R evenly
-            let bit_rev = if player_idx % 2 == 0 { norm } else { -norm };
+            let bit_rev = if player_idx.is_multiple_of(2) {
+                norm
+            } else {
+                -norm
+            };
             (bit_rev * spread).clamp(-1.0, 1.0)
         } else {
             0.0
@@ -1007,6 +1012,8 @@ impl BowedString {
             }
 
             let spawn_count = n_reassigned.max(target_per_voice).min(ens);
+            // The index walks several parallel arrays at once.
+            #[allow(clippy::needless_range_loop)]
             for k in 0..spawn_count {
                 let p = if k < n_reassigned {
                     reassigned_players[k]
@@ -1035,6 +1042,7 @@ impl BowedString {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // one note's glide inputs, handled on the audio thread
     fn handle_note_glide(
         &mut self,
         voice_slot: u16,
@@ -1071,6 +1079,7 @@ impl BowedString {
 
 /// Solve the thermal-rosin hysteretic Friedlander stick-slip junction against the coupled
 /// transverse + torsional driving-point admittance.
+#[allow(clippy::too_many_arguments)] // per-sample junction solve; its inputs stay in registers
 #[inline(always)]
 fn solve_thermal_bow(
     core: &mut StringCore,

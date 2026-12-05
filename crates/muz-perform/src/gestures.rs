@@ -358,6 +358,7 @@ fn emit_automations(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // each argument is an independent input of the lowering
 pub fn lower_to_gestures(
     tones: &[PerformedTone],
     allocations: &[(u16, bool)],
@@ -1501,7 +1502,7 @@ part lead in verse : Poly {
         let smooth_events = lower_to_gestures(
             &[],
             &[],
-            &[smooth_seg.clone()],
+            std::slice::from_ref(&smooth_seg),
             Some(node),
             &spine,
             rate,
@@ -1511,7 +1512,7 @@ part lead in verse : Poly {
         let linear_events = lower_to_gestures(
             &[],
             &[],
-            &[linear_seg.clone()],
+            std::slice::from_ref(&linear_seg),
             Some(node),
             &spine,
             rate,

@@ -593,7 +593,7 @@ fn X_desk_a_staged_revision_that_fails_names_its_own_device() {
         .iter()
         .filter(|d| !h.worker.topo.devices.iter().any(|o| o.node_id == d.node_id))
         .map(|d| (d.node_id, d.path.clone()))
-        .last()
+        .next_back()
         .expect("a node only the reload has");
     let exec = next.executor.as_mut().unwrap();
     let _ = exec.replace_kernel(node, Box::new(Exploding(node)));

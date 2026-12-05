@@ -161,6 +161,7 @@ fn device(type_id: &str, params: &[(usize, f32)]) -> Box<dyn AudioKernel> {
 /// notes a host sends itself and must still sound like the render. Repeated notes still vary.
 #[test]
 fn X_kernels_note_variation_follows_the_onset_not_the_tone_id() {
+    #[allow(clippy::type_complexity)] // a literal table of test rows
     let instruments: [(&str, Vec<(usize, f32)>, f64); 3] = [
         (bs::TYPE_ID, vec![(bs::ENSEMBLE_SIZE, 4.)], 67.),
         ("synth.drums", vec![], 38.),

@@ -208,11 +208,11 @@ fn cli_check_eval_and_fmt_roundtrip_with_isolated_part() {
     assert!(eval_json.contains("\"piece\": \"cli_demo\""));
 
     // `mz fmt --check` detects messy bass.mz, `mz fmt` normalizes it preserving comment, then `--check` passes!
-    assert!(run_fmt(&[bass.clone()], true).is_err());
-    run_fmt(&[bass.clone()], false).unwrap();
+    assert!(run_fmt(std::slice::from_ref(&bass), true).is_err());
+    run_fmt(std::slice::from_ref(&bass), false).unwrap();
     let formatted_bass = std::fs::read_to_string(&bass).unwrap();
     assert!(formatted_bass.contains("// Bass part comment"));
-    run_fmt(&[bass.clone()], true).unwrap();
+    run_fmt(std::slice::from_ref(&bass), true).unwrap();
 
     // End-to-end `.mz -> WAV` render beside broken sibling produces valid non-silent WAV!
     let wav_path = dir.path().join("bass.wav");

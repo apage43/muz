@@ -24,6 +24,9 @@ use std::{
 const MAX_STRONG_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const WEAK_PRUNE_INTERVAL: usize = 64;
 
+/// Decoded stereo sample frames.
+type Frames = [[f32; 2]];
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SampleCacheKey {
     path: PathBuf,
@@ -33,13 +36,13 @@ struct SampleCacheKey {
 
 struct StrongEntry {
     rate: f64,
-    audio: Arc<[[f32; 2]]>,
+    audio: Arc<Frames>,
     bytes: usize,
     seq: u64,
 }
 
 struct SampleCache {
-    weak: HashMap<SampleCacheKey, (f64, Weak<[[f32; 2]]>)>,
+    weak: HashMap<SampleCacheKey, (f64, Weak<Frames>)>,
     strong: HashMap<SampleCacheKey, StrongEntry>,
     lru: BTreeMap<u64, SampleCacheKey>,
     strong_by_path: HashMap<PathBuf, SampleCacheKey>,
@@ -63,7 +66,7 @@ impl SampleCache {
         }
     }
 
-    fn get(&mut self, key: &SampleCacheKey) -> Option<(f64, Arc<[[f32; 2]]>)> {
+    fn get(&mut self, key: &SampleCacheKey) -> Option<(f64, Arc<Frames>)> {
         if let Some(entry) = self.strong.get_mut(key) {
             self.lru.remove(&entry.seq);
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -88,12 +91,7 @@ impl SampleCache {
         }
     }
 
-    fn insert(
-        &mut self,
-        key: SampleCacheKey,
-        rate: f64,
-        audio: Arc<[[f32; 2]]>,
-    ) -> (f64, Arc<[[f32; 2]]>) {
+    fn insert(&mut self, key: SampleCacheKey, rate: f64, audio: Arc<Frames>) -> (f64, Arc<Frames>) {
         if let Some(existing) = self.get(&key) {
             return existing;
         }
@@ -108,7 +106,7 @@ impl SampleCache {
         (rate, audio)
     }
 
-    fn insert_strong(&mut self, key: SampleCacheKey, rate: f64, audio: Arc<[[f32; 2]]>) {
+    fn insert_strong(&mut self, key: SampleCacheKey, rate: f64, audio: Arc<Frames>) {
         if self.strong.contains_key(&key) {
             return;
         }
@@ -179,7 +177,7 @@ fn sample_cache_key(path: &Path) -> io::Result<SampleCacheKey> {
     })
 }
 
-fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<[[f32; 2]]>)> {
+fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<Frames>)> {
     let key = sample_cache_key(path)?;
     {
         let mut cache = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,7 +186,7 @@ fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<[[f32; 2]]>)> {
         }
     }
     let (sr, l, r) = samples::load(&key.path)?;
-    let audio: Arc<[[f32; 2]]> = l.into_iter().zip(r).map(|(a, b)| [a, b]).collect();
+    let audio: Arc<Frames> = l.into_iter().zip(r).map(|(a, b)| [a, b]).collect();
     #[cfg(test)]
     TEST_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut cache = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,7 +194,7 @@ fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<[[f32; 2]]>)> {
 }
 struct Zone {
     spec: SampleZoneSpec,
-    audio: Arc<[[f32; 2]]>,
+    audio: Arc<Frames>,
     rate: f64,
     pan: [f32; 2],
     start: f64,
@@ -425,7 +423,7 @@ impl SampleZoneKernel {
     ) -> Result<Self, (usize, io::Error)> {
         let mut zones = vec![];
         let mut timeline = vec![];
-        let mut local_cache: HashMap<PathBuf, (f64, Arc<[[f32; 2]]>)> = HashMap::new();
+        let mut local_cache: HashMap<PathBuf, (f64, Arc<Frames>)> = HashMap::new();
         for (index, (spec, pan)) in specs.into_iter().enumerate() {
             let fail = || io::Error::from(io::ErrorKind::InvalidInput);
             if rate == 0
@@ -446,7 +444,7 @@ impl SampleZoneKernel {
             } else {
                 samples::resolve(path)
             };
-            let (sr, mut audio): (f64, Arc<[[f32; 2]]>) = match local_cache.get(&path) {
+            let (sr, mut audio): (f64, Arc<Frames>) = match local_cache.get(&path) {
                 Some(pair) => Clone::clone(pair),
                 None => {
                     let pair = load_cached_audio(&path).map_err(|err| (index, err))?;
@@ -928,7 +926,7 @@ mod tests {
         );
         assert!(
             Arc::ptr_eq(&k1.0.unit.zones[0].audio, &k2.0.unit.zones[0].audio),
-            "cached sample loads must share the exact same Arc<[[f32; 2]]> buffer"
+            "cached sample loads must share the exact same Arc<Frames> buffer"
         );
 
         // Even after dropping both live kernels, strong LRU should still satisfy a reload.
@@ -1000,7 +998,7 @@ mod tests {
             len: 32,
             modified: None,
         };
-        let mk_buf = |v: f32| -> Arc<[[f32; 2]]> { vec![[v, v]; 4].into() };
+        let mk_buf = |v: f32| -> Arc<Frames> { vec![[v, v]; 4].into() };
 
         let k1 = mk_key("/a.wav");
         let k2 = mk_key("/b.wav");

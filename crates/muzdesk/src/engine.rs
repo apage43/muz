@@ -438,7 +438,7 @@ pub fn render_track_stem_offline(
     sample_rate: u32,
     cancel: &AtomicBool,
     progress_pct: &AtomicU8,
-) -> Result<Arc<(Vec<f32>, Vec<f32>)>> {
+) -> Result<FrozenStem> {
     progress_pct.store(2, Ordering::Relaxed);
     let mut prepared = prepare_offline(ws, sample_rate)?;
     let request = RenderRequest::full().stems(Selection::Only([track_id.to_owned()].into()));
@@ -557,6 +557,11 @@ struct FadingRevision {
     xfade_len: usize,
 }
 
+/// A frozen track's left and right channels.
+pub type FrozenStem = Arc<(Vec<f32>, Vec<f32>)>;
+
+// `Retire` is sent from the audio callback, which must not allocate to box the executor.
+#[allow(clippy::large_enum_variant)]
 enum LoaderMsg {
     Prepare {
         seq: u64,
@@ -619,7 +624,7 @@ pub enum EngineCmd {
     Pause,
     Toggle,
     SeekTick(ScoreTick),
-    SetFrozenStem(NodeId, Option<Arc<(Vec<f32>, Vec<f32>)>>),
+    SetFrozenStem(NodeId, Option<FrozenStem>),
     SetLoop(Option<TickSpan>),
     SetLooping(bool),
     SetTrackMix {

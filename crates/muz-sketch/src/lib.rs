@@ -243,6 +243,7 @@ pub fn resolve_atom_midi(
 
 /// Encode a MIDI pitch into a [`SketchNoteAtom`] in `space`, guaranteeing exact
 /// round-trip resolution under [`resolve_atom_midi`].
+#[allow(clippy::too_many_arguments)] // each argument is an independent part of the note
 pub fn encode_midi_to_atom(
     midi: f64,
     at: ScoreTick,

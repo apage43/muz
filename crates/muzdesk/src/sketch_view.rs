@@ -342,15 +342,14 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                 .on_press(|st: &mut DeskState| st.toggle_sketch()),
         );
 
-    let row1 = row()
+    row()
         .w(inner_w)
         .h(26.0)
         .items_center()
         .justify_between()
         .gap(8.0)
         .child(row1_left)
-        .child(row1_right);
-    row1
+        .child(row1_right)
 }
 
 /// Header row 2: highlight Off|Scale|Chord, snap, draw mode, held-note policy, undo/redo,
@@ -388,7 +387,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
         .on_press(|st: &mut DeskState| st.toggle_boundary_policy())
     });
 
-    let row2 = row()
+    row()
         .w(inner_w)
         .h(26.0)
         .items_center()
@@ -485,8 +484,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                         }
                     }),
                 ),
-        );
-    row2
+        )
 }
 
 /// The inline notice banner: a pinned dirty draft, or where Sketch auto-located.
@@ -814,7 +812,7 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
         );
     }
 
-    let ruler_row = row()
+    row()
         .size(inner_w, bar_ruler_h)
         .child(
             row()
@@ -826,8 +824,7 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
                 .child(meta_text("Pitch", theme::faint())),
         )
         .child(bar_ruler)
-        .children(needs_vscroll.then(|| el().size(vscroll_w, bar_ruler_h)));
-    ruler_row
+        .children(needs_vscroll.then(|| el().size(vscroll_w, bar_ruler_h)))
 }
 
 /// Left chromatic pitch gutter, scrolled with the canvas; a click auditions the row.

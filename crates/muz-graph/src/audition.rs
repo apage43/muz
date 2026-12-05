@@ -275,7 +275,7 @@ impl AudioKernel for CachedProcessor {
         self.latency
     }
     fn horizon(&self) -> RenderHorizon {
-        self.horizon.clone()
+        self.horizon
     }
     fn reset(&mut self, rate: u32) {
         self.retrieve();

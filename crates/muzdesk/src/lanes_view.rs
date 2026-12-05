@@ -506,13 +506,12 @@ fn arrangement_header(
                 ),
         );
 
-    let panel_header = row()
+    row()
         .size(content_w, header_h)
         .items_center()
         .justify_between()
         .child(header_left)
-        .child(header_right);
-    panel_header
+        .child(header_right)
 }
 
 /// The song map overview: sections, loop range and the viewport bracket when zoomed in.
@@ -757,7 +756,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
             .live_offset(&s.live.overview_playhead),
     );
 
-    let sec_row = row()
+    row()
         .size(content_w, sec_h)
         .child(
             row()
@@ -766,8 +765,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                 .items_center()
                 .child(meta_bold("Song map", theme::dim())),
         )
-        .child(sec_strip);
-    sec_row
+        .child(sec_strip)
 }
 
 /// The harmony row: a chord grid when chords are wide enough, else a compact readout.
@@ -1723,7 +1721,7 @@ fn lane_timeline_body(
         .size(timeline_w, lane_h)
         .fill(if is_group {
             theme::bg()
-        } else if primary_ti % 2 == 0 {
+        } else if primary_ti.is_multiple_of(2) {
             theme::well()
         } else {
             theme::bg()

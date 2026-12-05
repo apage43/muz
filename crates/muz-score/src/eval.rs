@@ -2813,14 +2813,14 @@ impl Evaluator {
             let callee_name = Some(dotted.as_str());
             // Check if base is an imported module (`alias.func(...)`)
             if let ExprKind::Field { base, field } = &callee.kind {
-                if let ExprKind::Ident(root) = &base.kind {
-                    if let Some(Value::Module(m)) = self.lookup_var(root, locals) {
-                        let target = m.get(&field.name).cloned().ok_or_else(|| {
-                            format!("symbol `{}` not found in module `{root}`", field.name)
-                        })?;
-                        let (pos, named) = self.eval_args(callee_name, args, locals)?;
-                        return self.invoke_named(&dotted, target, pos, named);
-                    }
+                if let ExprKind::Ident(root) = &base.kind
+                    && let Some(Value::Module(m)) = self.lookup_var(root, locals)
+                {
+                    let target = m.get(&field.name).cloned().ok_or_else(|| {
+                        format!("symbol `{}` not found in module `{root}`", field.name)
+                    })?;
+                    let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                    return self.invoke_named(&dotted, target, pos, named);
                 }
                 // Check if this is a method call on an evaluated receiver (`pat.transpose(...)`, `xs.map(...)`, `c.value(...)`)
                 let is_device_constructor = resolve_builtin_type_id(&dotted).is_some()
@@ -6811,17 +6811,15 @@ impl Evaluator {
                         let mut ccs = Vec::new();
                         if let Some(Value::List(xs)) = ar.get("cc") {
                             for x in xs.iter() {
-                                if let Value::List(pair) = x {
-                                    if pair.len() >= 2 {
-                                        if let (Some(c), Some(val)) =
-                                            (pair[0].as_f64(), pair[1].as_f64())
-                                        {
-                                            ccs.push((
-                                                c.clamp(0.0, 127.0) as u8,
-                                                val.clamp(0.0, 127.0) as u8,
-                                            ));
-                                        }
-                                    }
+                                if let Value::List(pair) = x
+                                    && pair.len() >= 2
+                                    && let (Some(c), Some(val)) =
+                                        (pair[0].as_f64(), pair[1].as_f64())
+                                {
+                                    ccs.push((
+                                        c.clamp(0.0, 127.0) as u8,
+                                        val.clamp(0.0, 127.0) as u8,
+                                    ));
                                 }
                             }
                         }
@@ -8419,13 +8417,13 @@ fn parse_express_record(rec: &BTreeMap<String, Value>) -> BTreeMap<String, Expre
             Value::List(pts) => {
                 let mut pairs = Vec::with_capacity(pts.len());
                 for p in pts.iter() {
-                    if let Value::List(xy) = p {
-                        if xy.len() >= 2 {
-                            pairs.push((
-                                xy[0].as_f64().unwrap_or(0.0) as f32,
-                                xy[1].as_f64().unwrap_or(0.0) as f32,
-                            ));
-                        }
+                    if let Value::List(xy) = p
+                        && xy.len() >= 2
+                    {
+                        pairs.push((
+                            xy[0].as_f64().unwrap_or(0.0) as f32,
+                            xy[1].as_f64().unwrap_or(0.0) as f32,
+                        ));
                     }
                 }
                 if !pairs.is_empty() {
@@ -8553,27 +8551,26 @@ pub fn parse_send_routes_val(val: &Value) -> Result<Vec<SendRoute>, String> {
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                if let Value::Record(r) = x {
-                    if let Some(bus_id) = r
+                if let Value::Record(r) = x
+                    && let Some(bus_id) = r
                         .get("bus")
                         .or_else(|| r.get("bus_id"))
                         .and_then(Value::as_str)
-                    {
-                        let gain_db = r
-                            .get("gain_db")
-                            .or_else(|| r.get("gain"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(-12.0) as f32;
-                        let pre_fader = r
-                            .get("pre_fader")
-                            .or_else(|| r.get("pre"))
-                            .is_some_and(Value::as_bool);
-                        out.push(SendRoute {
-                            bus_id: bus_id.to_owned(),
-                            gain_db,
-                            pre_fader,
-                        });
-                    }
+                {
+                    let gain_db = r
+                        .get("gain_db")
+                        .or_else(|| r.get("gain"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(-12.0) as f32;
+                    let pre_fader = r
+                        .get("pre_fader")
+                        .or_else(|| r.get("pre"))
+                        .is_some_and(Value::as_bool);
+                    out.push(SendRoute {
+                        bus_id: bus_id.to_owned(),
+                        gain_db,
+                        pre_fader,
+                    });
                 }
             }
         }
@@ -8875,10 +8872,9 @@ pub fn record_to_sample_zone(r: &BTreeMap<String, Value>) -> SampleZoneSpec {
         .get("loop_bounds_s")
         .or_else(|| r.get("loop_seconds"))
         .or_else(|| r.get("loop"))
+        && lb.len() >= 2
     {
-        if lb.len() >= 2 {
-            z.loop_bounds_s = Some((lb[0].as_f64().unwrap_or(0.0), lb[1].as_f64().unwrap_or(0.0)));
-        }
+        z.loop_bounds_s = Some((lb[0].as_f64().unwrap_or(0.0), lb[1].as_f64().unwrap_or(0.0)));
     }
     if let Some(b) = r.get("one_shot") {
         z.one_shot = b.as_bool();
@@ -8909,15 +8905,15 @@ fn extract_vec_f32_4(val: Option<&Value>) -> Vec<[f32; 4]> {
     let mut out = Vec::new();
     if let Some(Value::List(xs)) = val {
         for x in xs.iter() {
-            if let Value::List(row) = x {
-                if row.len() >= 4 {
-                    out.push([
-                        row[0].as_f64().unwrap_or(0.0) as f32,
-                        row[1].as_f64().unwrap_or(0.0) as f32,
-                        row[2].as_f64().unwrap_or(0.0) as f32,
-                        row[3].as_f64().unwrap_or(0.0) as f32,
-                    ]);
-                }
+            if let Value::List(row) = x
+                && row.len() >= 4
+            {
+                out.push([
+                    row[0].as_f64().unwrap_or(0.0) as f32,
+                    row[1].as_f64().unwrap_or(0.0) as f32,
+                    row[2].as_f64().unwrap_or(0.0) as f32,
+                    row[3].as_f64().unwrap_or(0.0) as f32,
+                ]);
             }
         }
     }
@@ -8928,13 +8924,13 @@ fn extract_vec_f32_2(val: Option<&Value>) -> Vec<[f32; 2]> {
     let mut out = Vec::new();
     if let Some(Value::List(xs)) = val {
         for x in xs.iter() {
-            if let Value::List(row) = x {
-                if row.len() >= 2 {
-                    out.push([
-                        row[0].as_f64().unwrap_or(0.0) as f32,
-                        row[1].as_f64().unwrap_or(0.0) as f32,
-                    ]);
-                }
+            if let Value::List(row) = x
+                && row.len() >= 2
+            {
+                out.push([
+                    row[0].as_f64().unwrap_or(0.0) as f32,
+                    row[1].as_f64().unwrap_or(0.0) as f32,
+                ]);
             }
         }
     }

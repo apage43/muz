@@ -385,6 +385,8 @@ impl AudioKernel for RackKernel {
             let slice = subslice(t, start, n);
             let detector = if a.sidechain.is_empty() { &dry } else { &side };
             for m in &mut self.mods {
+                // The index walks several parallel arrays at once.
+                #[allow(clippy::needless_range_loop)]
                 for i in 0..n {
                     let level = detector[0][i].abs().max(detector[1][i].abs());
                     m.values[i] =

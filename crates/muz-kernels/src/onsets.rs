@@ -76,6 +76,8 @@ pub fn detect_onsets(
     let mut prev_mag = vec![0.0_f64; bins];
     let mut flux = vec![0.0_f64; num_frames];
 
+    // The index walks several parallel arrays at once.
+    #[allow(clippy::needless_range_loop)]
     for f in 0..num_frames {
         let start = f * hop;
         for i in 0..fft_size {
