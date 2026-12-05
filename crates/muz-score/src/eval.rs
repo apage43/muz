@@ -749,12 +749,13 @@ impl Evaluator {
         bar: &ScoreBar,
         number: usize,
         meter: Meter,
+        expected: i64,
         literal: Option<i64>,
         measured: i64,
     ) {
         // Rounding of uneven tuplets is not a wrong bar.
         const TOLERANCE: i64 = 64;
-        let expected = meter.bar_ticks().0.max(1);
+        let expected = expected.max(1);
         let length = literal.unwrap_or(measured);
         let rest = length % expected;
         let whole_bars =
@@ -787,13 +788,21 @@ impl Evaluator {
             severity: DiagnosticSeverity::Warning,
             file: file.to_owned(),
             span: bar.span,
-            message: format!(
-                "`score` bar {number} lasts {} quarter-note beats but a {}/{} bar holds {}; {effect}",
-                beats(length),
-                meter.beats,
-                meter.unit,
-                beats(expected),
-            ),
+            message: if expected == meter.bar_ticks().0 {
+                format!(
+                    "`score` bar {number} lasts {} quarter-note beats but a {}/{} bar holds {}; {effect}",
+                    beats(length),
+                    meter.beats,
+                    meter.unit,
+                    beats(expected),
+                )
+            } else {
+                format!(
+                    "`score` bar {number} lasts {} quarter-note beats but the short bar it lands on (a pickup, or one the section cuts off) holds {}; {effect}",
+                    beats(length),
+                    beats(expected),
+                )
+            },
         });
     }
 
@@ -890,16 +899,11 @@ impl Evaluator {
             .spine
             .as_ref()
             .ok_or_else(|| format!("cannot query section `{name}`: no FormSpine is loaded"))?;
-        let mut bar_cursor: u32 = 1;
-        let mut entries: Vec<(&muz_types::SectionSpine, u32)> =
-            Vec::with_capacity(spine.sections.len());
-        for sec in &spine.sections {
-            let start_bar = bar_cursor;
-            let bt = sec.meter.bar_ticks().0.max(1);
-            let bars = ((sec.span.end.0 - sec.span.start.0).max(0) / bt) as u32;
-            bar_cursor += bars.max(1);
-            entries.push((sec, start_bar));
-        }
+        let entries: Vec<(&muz_types::SectionSpine, u32)> = spine
+            .sections
+            .iter()
+            .zip(spine.section_start_bars())
+            .collect();
         // 1. Exact ID match (`verse#2`, `drop#1`)
         if let Some(&(sec, start_bar)) = entries.iter().find(|(s, _)| s.id == name) {
             return Ok((spine, sec, start_bar));
@@ -929,7 +933,7 @@ impl Evaluator {
     ) -> Value {
         let span_ticks = (sec.span.end.0 - sec.span.start.0).max(0);
         let bt = sec.meter.bar_ticks().0.max(1);
-        let bars = (span_ticks / bt) as u32;
+        let bars = sec.bars().len() as u32;
         let mut m = BTreeMap::new();
         m.insert(
             "name".into(),
@@ -3030,13 +3034,8 @@ impl Evaluator {
                 let Some(spine) = self.spine.as_ref() else {
                     return Ok(Value::list(Vec::new()));
                 };
-                let mut bar_cursor: u32 = 1;
                 let mut out = Vec::with_capacity(spine.sections.len());
-                for sec in &spine.sections {
-                    let start_bar = bar_cursor;
-                    let bt = sec.meter.bar_ticks().0.max(1);
-                    let bars = ((sec.span.end.0 - sec.span.start.0).max(0) / bt) as u32;
-                    bar_cursor += bars.max(1);
+                for (sec, start_bar) in spine.sections.iter().zip(spine.section_start_bars()) {
                     out.push(Self::section_to_record(spine, sec, start_bar));
                 }
                 return Ok(Value::list(out));
@@ -3074,9 +3073,23 @@ impl Evaluator {
                     .or_else(|| pos.get(2))
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0);
-                let bt = sec.meter.bar_ticks().0 as f64;
-                let tick = sec.span.start.0
-                    + ((bar - 1.0) * bt).round() as i64
+                // Whole bars come from the section's bar table, so they follow
+                // its meter changes; a fraction is of the bar it lands in.
+                let bars = sec.bars();
+                let whole = (bar - 1.0).floor();
+                let (bar_start, bar_len) = match bars.get(whole.max(0.0) as usize) {
+                    _ if whole < 0.0 => {
+                        let bt = sec.meter.bar_ticks().0;
+                        (sec.span.start.0 + whole as i64 * bt, bt)
+                    }
+                    Some(b) => (b.start.0, b.ticks()),
+                    None => {
+                        let bt = bars.last().map_or(sec.meter, |b| b.meter).bar_ticks().0;
+                        (sec.span.end.0 + (whole as i64 - bars.len() as i64) * bt, bt)
+                    }
+                };
+                let tick = bar_start
+                    + ((bar - 1.0 - whole) * bar_len as f64).round() as i64
                     + ((beat - 1.0) * CANONICAL_PPQ as f64).round() as i64;
                 return Ok(Value::ticks(tick));
             }
@@ -4548,8 +4561,7 @@ impl Evaluator {
                 for bar in &seg.bars {
                     bar_number += 1;
                     let bar_start = cursor;
-                    let meter = frame.grid.meter_at(bar_start, self.default_meter);
-                    let bar_ticks = meter.bar_ticks().0;
+                    let (meter, bar_ticks) = frame.grid.bar_at(bar_start, self.default_meter);
                     let literal = literal_bar_ticks(bar, current_dur);
                     for item in &bar.items {
                         match item {
@@ -4702,6 +4714,7 @@ impl Evaluator {
                             bar,
                             bar_number,
                             meter,
+                            bar_ticks,
                             literal,
                             cursor - bar_start,
                         );
@@ -4754,8 +4767,7 @@ impl Evaluator {
                 }
             }
             for _ in 0..group.repeat.max(1) {
-                let meter = frame.grid.meter_at(cursor, self.default_meter);
-                let bar_ticks = meter.bar_ticks().0;
+                let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
                 let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
                 for lane in &group.lanes {
                     let name = &lane.name.name;

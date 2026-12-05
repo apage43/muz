@@ -12,7 +12,7 @@ use crate::binding::{
 };
 use crate::lyrics::{LyricMismatch, align_lyrics};
 use crate::score_lower::{
-    self, BarGrid, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
+    self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
 use crate::perf_meta::{
     CheckAssertionResult, PartPerformanceData, PerformModifier,
@@ -24,11 +24,11 @@ use muz_sema::{
 };
 use muz_syntax::*;
 use muz_types::{
-    AudioEdge, AutomationSegment, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
+    AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
     DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
     GateDecl as TypeGateDecl, GateRule, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
-    ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology, StrumDirection, TempoCurve,
-    TickSpan, TrackBinding, VoiceMode,
+    PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick, Seconds, SectionSpine, SendRoute,
+    SessionTopology, StrumDirection, TempoCurve, TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -746,7 +746,8 @@ fn resolve_section_ref(spine: &FormSpine, sr: &SectionRef) -> Result<Vec<Section
     }
 }
 
-/// Sections an `automate` declaration names; without one, the first section.
+/// Sections an `automate` declaration names; without one, the first section
+/// of the form (not the pickup).
 fn automation_sections(
     spine: &FormSpine,
     sr: Option<&SectionRef>,
@@ -754,12 +755,47 @@ fn automation_sections(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<SectionSpine> {
     match sr {
-        None => spine.sections.first().cloned().into_iter().collect(),
+        None => {
+            let skip = usize::from(spine.pickup_section().is_some());
+            spine.sections.get(skip).cloned().into_iter().collect()
+        }
         Some(sr) => resolve_section_ref(spine, sr).unwrap_or_else(|issue| {
             push_unique(diagnostics, issue.diagnostic(mod_key, sr.span));
             Vec::new()
         }),
     }
+}
+
+/// The ticks of `[bars start..end]` (end bar not included) in a bar table, or
+/// `None` when the range is reversed, empty or outside the table.
+fn bar_window(bars: &[Bar], start_bar: u32, end_bar: u32) -> Option<TickSpan> {
+    if start_bar < 1 || end_bar <= start_bar || end_bar as usize - 1 > bars.len() {
+        return None;
+    }
+    let start = bars[start_bar as usize - 1].start;
+    let end = bars[end_bar as usize - 2].end;
+    Some(TickSpan { start, end })
+}
+
+/// The section holding `tick` and the number of the bar of `part` it falls in
+/// there, from 1. Past the end of the form, bars of the last section's final
+/// meter are counted on.
+fn bar_in_section(spine: &FormSpine, part: &str, tick: ScoreTick) -> Option<(String, u32)> {
+    let sec = spine
+        .section_at(tick)
+        .or_else(|| spine.sections.iter().rev().find(|s| s.span.start <= tick))?;
+    Some((sec.id.clone(), bar_counted_in(spine, part, sec, tick)))
+}
+
+/// Number of the bar of `part` holding `tick`, counted from the start of
+/// `sec` (from 1) and on past its end in its last bar's meter.
+fn bar_counted_in(spine: &FormSpine, part: &str, sec: &SectionSpine, tick: ScoreTick) -> u32 {
+    let bars = spine.part_bars(part, sec);
+    let fallback = Meter { beats: 4, unit: 4 };
+    BarLines::of_place(spine, part, sec.span.start, sec.span.end, bars.first().map_or(fallback, |b| b.meter))
+        .index_of(tick)
+        .max(0) as u32
+        + 1
 }
 
 /// Id of the section holding `tick`; music past the end belongs to the last one.
@@ -780,6 +816,40 @@ fn part_kind_name(kind: &PartKind) -> &'static str {
         PartKind::PolyLegato => "PolyLegato",
         PartKind::Drums => "Drums",
         PartKind::Vocal { .. } => "Vocal",
+    }
+}
+
+/// The spine declarations seen so far, for reporting repeats.
+#[derive(Default)]
+struct SpineItems {
+    /// Item phrase to the file of its first declaration.
+    first: BTreeMap<String, String>,
+}
+
+impl SpineItems {
+    /// Records a declaration of `item`; reports it and returns `false` when
+    /// `item` was declared before.
+    fn declare(
+        &mut self,
+        item: String,
+        mod_key: &str,
+        span: ByteSpan,
+        root_dir: &Path,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        match self.first.get(&item) {
+            None => {
+                self.first.insert(item, mod_key.to_owned());
+                true
+            }
+            Some(first) => {
+                let first_file =
+                    (first != mod_key).then(|| display_in_root(Path::new(first), root_dir));
+                let issue = BindIssue::DuplicateSpine { item, first_file };
+                diagnostics.push(issue.diagnostic(mod_key, span));
+                false
+            }
+        }
     }
 }
 
@@ -845,38 +915,26 @@ fn report_placement(
     const TOLERANCE: i64 = 64;
     let overrun = span.end != OPEN_END && span.start.0 + written > span.end.0 + TOLERANCE;
     if placed.dropped_notes || overrun {
-        let bar = spine
+        let fallback = spine
             .meter_at(part, span.start)
-            .unwrap_or(Meter { beats: 4, unit: 4 })
-            .bar_ticks()
-            .0
-            .max(1);
-        let bars = |ticks: i64| ((ticks.max(0) + bar - 1) / bar) as u32;
+            .unwrap_or(Meter { beats: 4, unit: 4 });
+        let bars = BarLines::of_place(spine, part, span.start, span.end, fallback);
         let issue = BindIssue::MusicPastSection {
             part: part.to_owned(),
             place: place.to_owned(),
-            written_bars: bars(written),
-            place_bars: bars(span.end.0 - span.start.0),
+            written_bars: bars.count_before(ScoreTick(span.start.0 + written)),
+            place_bars: bars.count_before(span.end),
             notes_lost: placed.dropped_notes,
         };
         report(issue, mod_key, src, diagnostics, eval);
     }
     if let Some(&tick) = placed.chordless.first()
-        && let Some(sec) = spine
-            .sections
-            .iter()
-            .find(|s| s.span.start <= tick && tick < s.span.end)
+        && let Some(sec) = spine.section_at(tick)
     {
-        let bar_ticks = spine
-            .meter_at(part, tick)
-            .unwrap_or(sec.meter)
-            .bar_ticks()
-            .0
-            .max(1);
         let issue = BindIssue::DegreeWithoutChord {
             part: part.to_owned(),
             section: sec.id.clone(),
-            bar: ((tick.0 - sec.span.start.0) / bar_ticks + 1) as u32,
+            bar: bar_counted_in(spine, part, sec, tick),
         };
         report(issue, mod_key, src, diagnostics, eval);
     }
@@ -1326,8 +1384,8 @@ fn compile_pass(
     let mut tail_decl: Option<(String, TailDecl)> = None;
     let mut meter_decl: Option<(String, MeterDecl)> = None;
     let mut tempo_decl: Option<(String, TempoDecl)> = None;
-    let mut key_decl: Option<KeyDecl> = None;
-    let mut form_decl: Option<FormDecl> = None;
+    let mut key_decl: Option<(String, KeyDecl)> = None;
+    let mut form_decl: Option<(String, FormDecl)> = None;
     let mut harmonies: Vec<(String, HarmonyDecl)> = Vec::new();
     let mut part_decls: Vec<(String, PartDecl)> = Vec::new();
     let mut override_decls: Vec<(String, OverrideDecl)> = Vec::new();
@@ -1336,22 +1394,70 @@ fn compile_pass(
     let mut automate_decls: Vec<(String, AutomateDecl)> = Vec::new();
     let mut mute_decls: Vec<(String, MuteDecl)> = Vec::new();
     let mut check_decls: Vec<(String, CheckDecl)> = Vec::new();
+    // Each spine declaration, and each section's entry in one, is written
+    // once; the first is kept and every other one reported.
+    let mut spine_items = SpineItems::default();
 
     for (path, analysis) in &analyses {
         let mod_key = path.to_string_lossy().to_string();
+        let mut once = |item: String, span: ByteSpan, diags: &mut Vec<Diagnostic>| {
+            spine_items.declare(item, &mod_key, span, root_dir, diags)
+        };
         for item in &analysis.ast.items {
             if item_is_pub(item) {
                 diagnostics.push(BindIssue::PubRemoved.diagnostic(&mod_key, item.span()));
             }
             match item {
                 Item::Piece(p) => piece_name = p.name.name.clone(),
-                Item::Pickup(p) => pickup_decl = Some((mod_key.clone(), p.clone())),
-                Item::Tail(t) => tail_decl = Some((mod_key.clone(), t.clone())),
-                Item::Meter(m) => meter_decl = Some((mod_key.clone(), m.clone())),
-                Item::Tempo(t) => tempo_decl = Some((mod_key.clone(), t.clone())),
-                Item::Key(k) => key_decl = Some(k.clone()),
-                Item::Form(f) => form_decl = Some(f.clone()),
-                Item::Harmony(h) => harmonies.push((mod_key.clone(), h.clone())),
+                Item::Pickup(p) => {
+                    if once("`pickup`".into(), p.span, &mut diagnostics) {
+                        pickup_decl = Some((mod_key.clone(), p.clone()));
+                    }
+                }
+                Item::Tail(t) => {
+                    if once("`tail`".into(), t.span, &mut diagnostics) {
+                        tail_decl = Some((mod_key.clone(), t.clone()));
+                    }
+                }
+                Item::Meter(m) => {
+                    if once("`meter`".into(), m.span, &mut diagnostics) {
+                        meter_decl = Some((mod_key.clone(), m.clone()));
+                    }
+                    for o in &m.overrides {
+                        let target = o.section.display_key();
+                        let item = match (o.at_bar, &o.at_offset) {
+                            (Some(bar), _) => format!("the meter change at bar {bar} of `{target}`"),
+                            (None, Some(_)) => continue,
+                            (None, None) => format!("the meter of `{target}`"),
+                        };
+                        once(item, o.span, &mut diagnostics);
+                    }
+                }
+                Item::Tempo(t) => {
+                    if once("`tempo`".into(), t.span, &mut diagnostics) {
+                        tempo_decl = Some((mod_key.clone(), t.clone()));
+                    }
+                    for o in &t.overrides {
+                        let item = format!("the tempo of `{}`", o.section.display_key());
+                        once(item, o.span, &mut diagnostics);
+                    }
+                }
+                Item::Key(k) => {
+                    if once("`key`".into(), k.span, &mut diagnostics) {
+                        key_decl = Some((mod_key.clone(), k.clone()));
+                    }
+                }
+                Item::Form(f) => {
+                    if once("`form`".into(), f.span, &mut diagnostics) {
+                        form_decl = Some((mod_key.clone(), f.clone()));
+                    }
+                }
+                Item::Harmony(h) => {
+                    let item = format!("the `harmony` of `{}`", h.section.display_key());
+                    if once(item, h.span, &mut diagnostics) {
+                        harmonies.push((mod_key.clone(), h.clone()));
+                    }
+                }
                 Item::Part(p) => part_decls.push((mod_key.clone(), p.clone())),
                 Item::Override(o) => override_decls.push((mod_key.clone(), o.clone())),
                 Item::Track(tr) => track_decls.push((mod_key.clone(), tr.clone())),
@@ -1842,13 +1948,11 @@ fn compile_pass(
         if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
             for sec in &secs {
                 let local_meter = p.body.local_meter;
-                let bar_ticks = local_meter.unwrap_or(sec.meter).bar_ticks();
                 let local_harmony = if let Some((bars, rep)) = &p.body.local_harmony {
-                    lower_harmony_for_span(
+                    lower_harmony_for_bars(
                         bars,
                         *rep,
-                        sec.span,
-                        bar_ticks,
+                        &sec.bars_in(local_meter),
                         mod_key,
                         &mut eval,
                         Some(&mut diagnostics),
@@ -1891,36 +1995,24 @@ fn compile_pass(
         }
         let level = section_level(Some(&ov.section));
         for sec in secs {
-            let bar_ticks = spine
-                .meter_at(&ov.part.name, sec.span.start)
-                .unwrap_or(sec.meter)
-                .bar_ticks()
-                .0
-                .max(1);
-            let section_bars = ((sec.span.end.0 - sec.span.start.0 + bar_ticks - 1) / bar_ticks) as u32;
             let (window, place) = match &ov.bars {
                 Some(r) => {
-                    if r.start_bar < 1 || r.end_bar <= r.start_bar || r.end_bar - 1 > section_bars
-                    {
+                    let bars = spine.part_bars(&ov.part.name, &sec);
+                    let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
                         push_unique(
                             &mut diagnostics,
                             BindIssue::BadBarRange {
                                 start_bar: r.start_bar,
                                 end_bar: r.end_bar,
                                 section: sec.id.clone(),
-                                section_bars,
+                                section_bars: bars.len() as u32,
                             }
                             .diagnostic(mod_key, r.span),
                         );
                         continue;
-                    }
-                    let start = sec.span.start.0 + (r.start_bar as i64 - 1) * bar_ticks;
-                    let end = sec.span.start.0 + (r.end_bar as i64 - 1) * bar_ticks;
+                    };
                     (
-                        TickSpan {
-                            start: ScoreTick(start),
-                            end: ScoreTick(end.min(sec.span.end.0)),
-                        },
+                        window,
                         format!(
                             "bars {}..{} of section `{}`",
                             r.start_bar, r.end_bar, sec.id
@@ -2140,14 +2232,17 @@ fn compile_pass(
     if open_end {
         // Whole bars up to the end of the longest part; an empty piece keeps
         // the placeholder length.
-        let bar = spine.sections[0].meter.bar_ticks().0.max(1);
+        // The one section after any pickup.
+        let main = spine.sections.last().expect("a piece has a section");
+        let bar = main.meter.bar_ticks().0.max(1);
         let mut end = written_end.0;
         for part in parts.values() {
             for ScoreEvent::Voicing { at, dur, .. } in &part.events {
                 end = end.max(at.0 + dur.0);
             }
         }
-        let placeholder = (spine.sections[0].span.end.0 / bar) as u32;
+        let end = end - main.span.start.0;
+        let placeholder = main.bars().len() as u32;
         let bars = if end > 0 {
             ((end + bar - 1) / bar) as u32
         } else {
@@ -2484,168 +2579,348 @@ fn spine_length_ticks(
     }
 }
 
+/// The entry of a spine declaration that applies to one section occurrence:
+/// one written for `id` itself (`verse#2`) first, then one for every
+/// occurrence of `name` (`verse`).
+fn entry_for_section<'a, T>(
+    items: &'a [T],
+    section: impl Fn(&T) -> &SectionRef,
+    id: &str,
+    name: &str,
+) -> Option<&'a T> {
+    items
+        .iter()
+        .find(|x| section(x).occurrence.is_some() && section(x).display_key() == id)
+        .or_else(|| {
+            items
+                .iter()
+                .find(|x| section(x).occurrence.is_none() && section(x).name == name)
+        })
+}
+
+/// Name of a section occurrence id (`verse` for `verse#2`).
+fn section_name(id: &str) -> &str {
+    id.split('#').next().unwrap_or(id)
+}
+
+/// Meter written for the whole of one section occurrence, if any.
+fn section_wide_meter(meter_decl: Option<&(String, MeterDecl)>, id: &str, name: &str) -> Option<Meter> {
+    let (_, m) = meter_decl?;
+    let section_wide: Vec<&MeterOverride> = m
+        .overrides
+        .iter()
+        .filter(|o| o.at_bar.is_none() && o.at_offset.is_none())
+        .collect();
+    entry_for_section(&section_wide, |o| &o.section, id, name).map(|o| o.meter)
+}
+
+/// Where a mid-section meter change is written.
+enum ChangeAt {
+    Bar(u32),
+    Offset(i64),
+}
+
+/// Lays out the bar table of one section occurrence: `count` bars from
+/// `start`, the first in `meter`, then each in the meter of the latest change
+/// declared at or before it. Returns the meter of the first bar, the changes
+/// at the bars where they take effect, and where the section ends.
+#[allow(clippy::too_many_arguments)]
+fn layout_section_bars(
+    id: &str,
+    name: &str,
+    start: ScoreTick,
+    count: u32,
+    meter: Meter,
+    meter_decl: Option<&(String, MeterDecl)>,
+    eval: &mut Evaluator,
+    issues: &mut Option<&mut Vec<Diagnostic>>,
+) -> (Meter, Vec<(ScoreTick, Meter)>, ScoreTick) {
+    // (where, meter, written for this occurrence, span)
+    let mut changes: Vec<(ChangeAt, Meter, bool, ByteSpan)> = Vec::new();
+    let mut decl_file = "";
+    if let Some((mk, m)) = meter_decl {
+        decl_file = mk;
+        for ov in &m.overrides {
+            let specific = ov.section.occurrence.is_some() && ov.section.display_key() == id;
+            let generic = ov.section.occurrence.is_none() && ov.section.name == name;
+            if !(specific || generic) {
+                continue;
+            }
+            let at = if let Some(b) = ov.at_bar {
+                ChangeAt::Bar(b)
+            } else if let Some(expr) = &ov.at_offset {
+                match spine_length_ticks("meter change offset", mk, expr, eval, issues) {
+                    Some(t) => ChangeAt::Offset(t),
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            changes.push((at, ov.meter, specific, ov.span));
+        }
+    }
+    let mut used = vec![false; changes.len()];
+    let mut first = meter;
+    let mut current = meter;
+    let mut out = Vec::new();
+    let mut bar_starts = Vec::with_capacity(count as usize);
+    let mut cursor = start;
+    for bar in 1..=count {
+        let offset = cursor.0 - start.0;
+        // A change written for this occurrence wins over one for every occurrence.
+        let mut chosen: Option<(usize, bool)> = None;
+        for (k, (at, _, specific, _)) in changes.iter().enumerate() {
+            let here = match at {
+                ChangeAt::Bar(b) => *b == bar,
+                ChangeAt::Offset(o) => *o == offset,
+            };
+            if here {
+                used[k] = true;
+                if chosen.is_none_or(|(_, s)| *specific >= s) {
+                    chosen = Some((k, *specific));
+                }
+            }
+        }
+        if let Some((k, _)) = chosen {
+            current = changes[k].1;
+            if bar == 1 {
+                first = current;
+            } else {
+                out.push((cursor, current));
+            }
+        }
+        bar_starts.push(offset);
+        cursor = ScoreTick(cursor.0 + current.bar_ticks().0);
+    }
+    let total = cursor.0 - start.0;
+    if let Some(sink) = issues {
+        for ((at, _, _, span), used) in changes.iter().zip(&used) {
+            if *used {
+                continue;
+            }
+            let issue = match *at {
+                ChangeAt::Bar(bar) => BindIssue::MeterChangePastSection {
+                    section: id.to_owned(),
+                    bar,
+                    section_bars: count,
+                },
+                ChangeAt::Offset(o) if (0..total).contains(&o) => BindIssue::MeterChangeInsideBar {
+                    section: id.to_owned(),
+                    offset_beats: o as f64 / CANONICAL_PPQ as f64,
+                    bar: bar_starts.partition_point(|&s| s <= o) as u32,
+                },
+                ChangeAt::Offset(_) => BindIssue::MeterChangePastSection {
+                    section: id.to_owned(),
+                    bar: count + 1,
+                    section_bars: count,
+                },
+            };
+            push_unique(sink, issue.diagnostic(decl_file, *span));
+        }
+    }
+    (first, out, cursor)
+}
+
+/// Tempo in force at `tick` under `curve`.
+fn tempo_bpm_at(curve: &TempoCurve, tick: ScoreTick) -> f64 {
+    match curve {
+        TempoCurve::ConstantBpm(b) => *b,
+        TempoCurve::LinearRamp { start_bpm, .. } => *start_bpm,
+        TempoCurve::PiecewisePoints(pts) => {
+            let idx = pts.partition_point(|p| p.0 <= tick);
+            match (idx.checked_sub(1).map(|i| pts[i]), pts.get(idx).copied()) {
+                (None, Some(next)) => next.1,
+                (Some(prev), None) => prev.1,
+                (Some((t0, b0, true)), Some((t1, b1, _))) if t1 > t0 => {
+                    b0 + (b1 - b0) * (tick.0 - t0.0) as f64 / (t1.0 - t0.0) as f64
+                }
+                (Some(prev), Some(_)) => prev.1,
+                (None, None) => 120.0,
+            }
+        }
+    }
+}
+
+/// The piece's default tempo before it is laid over the sections.
+enum DefaultTempo {
+    Curve(TempoCurve),
+    /// `tempo ramp(a -> b)`: one straight ramp from the start of the form to
+    /// its end, not one per section.
+    Ramp { start_bpm: f64, end_bpm: f64 },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_form_spine(
     pickup_decl: Option<&(String, PickupDecl)>,
     tail_decl: Option<&(String, TailDecl)>,
     meter_decl: Option<&(String, MeterDecl)>,
     tempo_decl: Option<&(String, TempoDecl)>,
-    key_decl: Option<&KeyDecl>,
-    form_decl: Option<&FormDecl>,
+    key_decl: Option<&(String, KeyDecl)>,
+    form_decl: Option<&(String, FormDecl)>,
     harmonies: &[(String, HarmonyDecl)],
     part_decls: &[(String, PartDecl)],
     main_bars: Option<u32>,
     eval: &mut Evaluator,
     mut issues: Option<&mut Vec<Diagnostic>>,
 ) -> FormSpine {
-    let pickup_ticks = pickup_decl
-        .and_then(|(mk, pd)| spine_length_ticks("pickup", mk, &pd.duration, eval, &mut issues))
-        .map(ScoreTick)
-        .unwrap_or(ScoreTick::ZERO);
-
     let default_meter = meter_decl.map_or(Meter { beats: 4, unit: 4 }, |(_, m)| m.default);
-    let default_tempo = tempo_decl.map_or(TempoCurve::ConstantBpm(120.0), |(mk, t)| {
-        tempo_spec_to_curve(&t.default, mk, ScoreTick::ZERO, eval, &mut issues)
-    });
-    let key = key_decl.map(|k| KeySignature {
+    let key = key_decl.map(|(_, k)| KeySignature {
         root: k.root,
         mode: k.mode,
     });
 
-    let mut sections = Vec::new();
-    let mut cursor = ScoreTick::ZERO;
-
-    if let Some(form) = form_decl {
-        let mut occ_counts: BTreeMap<String, u32> = BTreeMap::new();
-        for entry in &form.entries {
-            let occ = occ_counts
-                .entry(entry.section.name.clone())
-                .and_modify(|c| *c += 1)
-                .or_insert(1);
-            let sec_id = format!("{}#{}", entry.section.name, *occ);
-
-            // Section-wide meter override (those without `at_bar`/`at_offset`)
-            let meter = meter_decl
-                .and_then(|(_, m)| {
-                    m.overrides
-                        .iter()
-                        .filter(|o| o.at_bar.is_none() && o.at_offset.is_none())
-                        .find(|o| o.section.display_key() == sec_id)
-                        .or_else(|| {
-                            m.overrides
-                                .iter()
-                                .filter(|o| o.at_bar.is_none() && o.at_offset.is_none())
-                                .find(|o| {
-                                    o.section.occurrence.is_none()
-                                        && o.section.name == entry.section.name
-                                })
-                        })
-                        .map(|o| o.meter)
-                })
-                .unwrap_or(default_meter);
-
-            let bar_ticks = meter.bar_ticks();
-            let span = TickSpan {
-                start: cursor,
-                end: ScoreTick(cursor.0 + bar_ticks.0 * entry.bars as i64),
-            };
-            cursor = span.end;
-
-            // Mid-section meter changes (`verse#1 [bar 3]: 7/8` or `verse#1 @ 8beats: 5/8`)
-            let mut meter_changes: Vec<(ScoreTick, Meter)> = Vec::new();
-            if let Some((mk, m)) = meter_decl {
-                for ov in &m.overrides {
-                    if ov.at_bar.is_none() && ov.at_offset.is_none() {
-                        continue;
-                    }
-                    let matches = ov.section.display_key() == sec_id
-                        || (ov.section.occurrence.is_none()
-                            && ov.section.name == entry.section.name);
-                    if !matches {
-                        continue;
-                    }
-                    let offset_ticks = if let Some(b) = ov.at_bar {
-                        (b.saturating_sub(1) as i64) * bar_ticks.0
-                    } else if let Some(expr) = &ov.at_offset {
-                        spine_length_ticks("meter change offset", mk, expr, eval, &mut issues)
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    meter_changes.push((ScoreTick(span.start.0 + offset_ticks), ov.meter));
-                }
-                meter_changes.sort_by_key(|(t, _)| *t);
-            }
-
-            let tempo = tempo_decl
-                .and_then(|(mk, t)| {
-                    t.overrides
-                        .iter()
-                        .find(|o| o.section.display_key() == sec_id)
-                        .or_else(|| {
-                            t.overrides.iter().find(|o| {
-                                o.section.occurrence.is_none()
-                                    && o.section.name == entry.section.name
-                            })
-                        })
-                        .map(|o| tempo_spec_to_curve(&o.tempo, mk, span.start, eval, &mut issues))
-                })
-                .unwrap_or_else(|| default_tempo.clone());
-
-            let harmony = harmonies
-                .iter()
-                .find(|(_, h)| h.section.display_key() == sec_id)
-                .or_else(|| {
-                    harmonies.iter().find(|(_, h)| {
-                        h.section.occurrence.is_none() && h.section.name == entry.section.name
-                    })
-                })
-                .map(|(mk, h)| {
-                    let issues = issues.as_deref_mut();
-                    lower_harmony_for_span(&h.bars, h.repeat, span, bar_ticks, mk, eval, issues)
-                })
-                .unwrap_or_default();
-
-            sections.push(SectionSpine {
-                id: sec_id,
-                span,
-                meter,
-                tempo,
-                harmony,
-                meter_changes,
+    // The sections of the form, in order, with how many bars each has.
+    let entries: Vec<(String, u32)> = match form_decl {
+        Some((_, form)) => form
+            .entries
+            .iter()
+            .map(|e| (e.section.name.clone(), e.bars))
+            .collect(),
+        None => {
+            // Without `form` the piece is one section as long as its longest
+            // part: `main_bars` once the parts are measured, a guess before that.
+            let bars = main_bars.unwrap_or_else(|| {
+                part_decls
+                    .iter()
+                    .map(|(_, p)| estimate_part_bars(p))
+                    .max()
+                    .unwrap_or(4)
+                    .max(1)
             });
+            vec![("main".to_owned(), bars)]
         }
-    } else {
-        // Without `form` the piece is one section as long as its longest
-        // part: `main_bars` once the parts are measured, a guess before that.
-        let max_bars = main_bars.unwrap_or_else(|| {
-            part_decls
-                .iter()
-                .map(|(_, p)| estimate_part_bars(p))
-                .max()
-                .unwrap_or(4)
-                .max(1)
-        });
-        let bar_ticks = default_meter.bar_ticks();
-        let span = TickSpan {
-            start: ScoreTick::ZERO,
-            end: ScoreTick(bar_ticks.0 * max_bars as i64),
-        };
-        let harmony = harmonies
-            .first()
-            .map(|(mk, h)| {
-                let issues = issues.as_deref_mut();
-                lower_harmony_for_span(&h.bars, h.repeat, span, bar_ticks, mk, eval, issues)
+    };
+    let ids: Vec<String> = {
+        let mut occ_counts: BTreeMap<&str, u32> = BTreeMap::new();
+        entries
+            .iter()
+            .map(|(name, _)| {
+                let occ = occ_counts.entry(name).or_insert(0);
+                *occ += 1;
+                format!("{name}#{occ}")
             })
-            .unwrap_or_default();
+            .collect()
+    };
+
+    // The pickup bar comes before bar 1 of the form, in its own section.
+    let mut pickup: Option<(ScoreTick, Meter)> = None;
+    if let Some((mk, pd)) = pickup_decl
+        && let Some(ticks) = spine_length_ticks("pickup", mk, &pd.duration, eval, &mut issues)
+    {
+        let first_meter = ids.first().map_or(default_meter, |id| {
+            section_wide_meter(meter_decl, id, section_name(id)).unwrap_or(default_meter)
+        });
+        let meter = section_wide_meter(meter_decl, PICKUP_SECTION_ID, PICKUP_SECTION)
+            .unwrap_or(first_meter);
+        let bar = meter.bar_ticks().0;
+        if ticks > 0 && ticks <= bar {
+            pickup = Some((ScoreTick(ticks), meter));
+        } else if let Some(sink) = &mut issues {
+            let issue = BindIssue::BadPickup {
+                pickup_beats: ticks as f64 / CANONICAL_PPQ as f64,
+                bar_beats: bar as f64 / CANONICAL_PPQ as f64,
+            };
+            push_unique(sink, issue.diagnostic(mk, pd.duration.span));
+        }
+        if pickup.is_some()
+            && let Some(sink) = &mut issues
+            && let Some((form_file, form)) = form_decl
+            && let Some(entry) = form.entries.iter().find(|e| e.section.name == PICKUP_SECTION)
+        {
+            push_unique(sink, BindIssue::PickupSectionClash.diagnostic(form_file, entry.span));
+        }
+    }
+
+    // Bar tables first: section spans do not depend on tempo or harmony.
+    let placeholder = TempoCurve::ConstantBpm(120.0);
+    let mut sections: Vec<SectionSpine> = Vec::with_capacity(entries.len() + 1);
+    if let Some((ticks, meter)) = pickup {
         sections.push(SectionSpine {
-            id: "main#1".to_owned(),
-            span,
-            meter: default_meter,
-            tempo: default_tempo.clone(),
-            harmony,
+            id: PICKUP_SECTION_ID.to_owned(),
+            span: TickSpan {
+                start: ScoreTick::ZERO,
+                end: ticks,
+            },
+            meter,
+            tempo: placeholder.clone(),
+            harmony: Vec::new(),
             meter_changes: Vec::new(),
         });
+    }
+    let mut cursor = pickup.map_or(ScoreTick::ZERO, |(t, _)| t);
+    for ((name, count), id) in entries.iter().zip(ids) {
+        let meter = section_wide_meter(meter_decl, &id, name).unwrap_or(default_meter);
+        let (meter, meter_changes, end) =
+            layout_section_bars(&id, name, cursor, *count, meter, meter_decl, eval, &mut issues);
+        sections.push(SectionSpine {
+            id,
+            span: TickSpan { start: cursor, end },
+            meter,
+            tempo: placeholder.clone(),
+            harmony: Vec::new(),
+            meter_changes,
+        });
+        cursor = end;
+    }
+    let form_end = cursor;
+
+    // Tempo of each section: its own override, else the piece's tempo.
+    let default_tempo = match tempo_decl.map(|(mk, t)| (mk, &t.default)) {
+        None => DefaultTempo::Curve(TempoCurve::ConstantBpm(120.0)),
+        Some((_, &TempoSpec::Ramp { start_bpm, end_bpm })) => {
+            DefaultTempo::Ramp { start_bpm, end_bpm }
+        }
+        Some((mk, spec)) => {
+            let whole = TickSpan {
+                start: ScoreTick::ZERO,
+                end: form_end,
+            };
+            DefaultTempo::Curve(tempo_spec_to_curve(spec, mk, whole, eval, &mut issues))
+        }
+    };
+    let mut overridden: Vec<bool> = Vec::with_capacity(sections.len());
+    for sec in &mut sections {
+        let name = section_name(&sec.id).to_owned();
+        let own = tempo_decl.and_then(|(mk, t)| {
+            entry_for_section(&t.overrides, |o| &o.section, &sec.id, &name).map(|o| (mk, o))
+        });
+        overridden.push(own.is_some());
+        sec.tempo = match (own, &default_tempo) {
+            (Some((mk, o)), _) => tempo_spec_to_curve(&o.tempo, mk, sec.span, eval, &mut issues),
+            (None, DefaultTempo::Curve(c)) => c.clone(),
+            (None, DefaultTempo::Ramp { start_bpm, end_bpm }) => {
+                let at = |t: ScoreTick| {
+                    let frac = t.0 as f64 / form_end.0.max(1) as f64;
+                    start_bpm + (end_bpm - start_bpm) * frac
+                };
+                TempoCurve::PiecewisePoints(vec![
+                    (sec.span.start, at(sec.span.start), true),
+                    (sec.span.end, at(sec.span.end), true),
+                ])
+            }
+        };
+    }
+    // A pickup without its own tempo leads into the first section at its tempo.
+    if pickup.is_some() && !overridden[0] && overridden.get(1) == Some(&true) {
+        let bpm = tempo_bpm_at(&sections[1].tempo, sections[1].span.start);
+        sections[0].tempo = TempoCurve::ConstantBpm(bpm);
+    }
+
+    // Harmony, one written bar to each bar of the section's table.
+    for sec in &mut sections {
+        let name = section_name(&sec.id).to_owned();
+        let mut decl = entry_for_section(harmonies, |(_, h)| &h.section, &sec.id, &name);
+        if form_decl.is_none() && sec.id != PICKUP_SECTION_ID && decl.is_none() {
+            // Without `form` any harmony that is not the pickup's is the piece's.
+            decl = harmonies
+                .iter()
+                .find(|(_, h)| h.section.name != PICKUP_SECTION);
+        }
+        if let Some((mk, h)) = decl {
+            let bars = sec.bars();
+            let issues = issues.as_deref_mut();
+            sec.harmony = lower_harmony_for_bars(&h.bars, h.repeat, &bars, mk, eval, issues);
+        }
     }
 
     let tail_s = tail_decl.and_then(|(mk, td)| {
@@ -2659,13 +2934,10 @@ fn build_form_spine(
                 value,
                 dim: DimHint::Ticks,
             } if value.is_finite() => {
-                let end_tempo = sections.last().map_or(&default_tempo, |s| &s.tempo);
-                let end_bpm = match end_tempo {
-                    TempoCurve::ConstantBpm(b) => *b,
-                    TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
-                    TempoCurve::PiecewisePoints(pts) => pts.last().map_or(120.0, |p| p.1),
-                }
-                .max(1.0);
+                let end_bpm = sections
+                    .last()
+                    .map_or(120.0, |s| tempo_bpm_at(&s.tempo, s.span.end))
+                    .max(1.0);
                 let beats = value.max(0.0) / CANONICAL_PPQ as f64;
                 Some(beats * 60.0 / end_bpm)
             }
@@ -2681,7 +2953,7 @@ fn build_form_spine(
         key,
         sections,
         part_overrides: BTreeMap::new(),
-        pickup_ticks,
+        pickup_ticks: pickup.map_or(ScoreTick::ZERO, |(t, _)| t),
         tail_s,
     }
 }
@@ -2702,11 +2974,13 @@ fn estimate_part_bars(p: &PartDecl) -> u32 {
     4
 }
 
-fn lower_harmony_for_span(
+/// Lays `harmony` bars over a bar table: each written bar takes the next bar
+/// of the table, and the chords in it share that bar evenly. The written bars
+/// repeat `repeat` times or until the table runs out.
+fn lower_harmony_for_bars(
     bars: &[HarmonyBar],
     repeat: u32,
-    span: TickSpan,
-    bar_ticks: ScoreTick,
+    table: &[Bar],
     mod_key: &str,
     eval: &mut Evaluator,
     mut issues: Option<&mut Vec<Diagnostic>>,
@@ -2715,14 +2989,14 @@ fn lower_harmony_for_span(
         return Vec::new();
     }
     let mut out: Vec<(ScoreTick, ChordSpec)> = Vec::new();
-    let mut cursor = span.start;
+    let mut slots = table.iter();
     let mut last_chord: Option<ChordSpec> = None;
 
-    for _ in 0..repeat.max(1) {
+    'written: for _ in 0..repeat.max(1) {
         for bar in bars {
-            if cursor >= span.end {
-                break;
-            }
+            let Some(slot) = slots.next() else {
+                break 'written;
+            };
             // Expand any `#{expr}` interpolation atoms in this bar
             let mut expanded: Vec<Option<ChordSpec>> = Vec::new();
             for atom in &bar.atoms {
@@ -2774,17 +3048,12 @@ fn lower_harmony_for_span(
                 }
             }
             let count = expanded.len().max(1) as i64;
-            let step = bar_ticks.0 / count;
+            let step = slot.ticks() / count;
             for (i, ch) in expanded.into_iter().enumerate() {
-                let tick = ScoreTick(cursor.0 + i as i64 * step);
-                if tick >= span.end {
-                    break;
-                }
                 if let Some(spec) = ch {
-                    out.push((tick, spec));
+                    out.push((ScoreTick(slot.start.0 + i as i64 * step), spec));
                 }
             }
-            cursor = ScoreTick(cursor.0 + bar_ticks.0);
         }
     }
     out
@@ -2798,21 +3067,24 @@ fn warn_lyric_mismatch(
     part_id: &str,
     mismatch: LyricMismatch,
     span: ByteSpan,
-    bar_ticks: ScoreTick,
     lowered: TickSpan,
     spine: &FormSpine,
     mod_key: &str,
     eval: &mut Evaluator,
 ) {
-    let Some(section) = spine
-        .sections
-        .iter()
-        .find(|s| s.span.start <= lowered.start && lowered.start < s.span.end)
-    else {
+    // Barlines in the lyric can count past the place: count on from its last section.
+    let last_of_place = ScoreTick(lowered.end.0.saturating_sub(1).max(lowered.start.0));
+    let found = if mismatch.at >= lowered.end
+        && let Some(sec) = spine.section_at(last_of_place)
+    {
+        Some((sec.id.clone(), bar_counted_in(spine, part_id, sec, mismatch.at)))
+    } else {
+        bar_in_section(spine, part_id, mismatch.at)
+    };
+    let Some((id, bar)) = found else {
         return;
     };
-    let bar = (mismatch.at.0 - section.span.start.0).div_euclid(bar_ticks.0.max(1)) + 1;
-    let id = &section.id;
+    let id = &id;
     // Barlines in the lyric can count past the bars the part has.
     let place_in_form = if mismatch.at >= lowered.end {
         format!("past the end of the part in section `{id}` (bar {bar})")
@@ -2904,7 +3176,6 @@ fn lower_part_body(
         }
     }
 
-    let bar_ticks = meter.bar_ticks();
     // Where the written bars end, whether or not they fit.
     let mut body_end = section_start;
     let span = TickSpan {
@@ -2986,15 +3257,14 @@ fn lower_part_body(
     *written_end = (*written_end).max(body_end);
 
     let syllables = if let Some((lyr, span)) = &body.lyrics {
-        let (syllables, mismatch) = align_lyrics(lyr, &events, bar_ticks, section_start);
+        let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
+        let (syllables, mismatch) = align_lyrics(lyr, &events, &bars);
         if let Some(mismatch) = mismatch {
             let lowered = TickSpan {
                 start: section_start,
                 end: section_end,
             };
-            warn_lyric_mismatch(
-                part_id, mismatch, *span, bar_ticks, lowered, spine, mod_key, eval,
-            );
+            warn_lyric_mismatch(part_id, mismatch, *span, lowered, spine, mod_key, eval);
         }
         syllables
     } else {
@@ -3260,19 +3530,24 @@ fn part_kind_to_voice_mode(kind: &PartKind) -> VoiceMode {
     }
 }
 
+/// The tempo `spec` describes over `span`. A ramp is a straight line in beats
+/// from its start tempo at the start of `span` to its end tempo at the end,
+/// the same as the two-point `curve` it equals; curve points count from the
+/// start of `span`.
 fn tempo_spec_to_curve(
     spec: &TempoSpec,
     mod_key: &str,
-    section_start: ScoreTick,
+    span: TickSpan,
     eval: &mut Evaluator,
     issues: &mut Option<&mut Vec<Diagnostic>>,
 ) -> TempoCurve {
+    let section_start = span.start;
     match spec {
         TempoSpec::Constant(bpm) => TempoCurve::ConstantBpm(*bpm),
-        TempoSpec::Ramp { start_bpm, end_bpm } => TempoCurve::LinearRamp {
-            start_bpm: *start_bpm,
-            end_bpm: *end_bpm,
-        },
+        TempoSpec::Ramp { start_bpm, end_bpm } => TempoCurve::PiecewisePoints(vec![
+            (span.start, *start_bpm, true),
+            (span.end, *end_bpm, true),
+        ]),
         TempoSpec::Curve(expr) => {
             // The value used when the expression cannot be read yet; the
             // final spine build reports the failure instead of using it.
@@ -4228,16 +4503,21 @@ fn build_session_topology(
                 let from_value = eval_endpoint(from, 0.0, eval);
                 let to_value = eval_endpoint(to, 1.0, eval);
                 for sec in automation_sections(&spine, auto.section.as_ref(), mk, diagnostics) {
-                    let bt = sec.meter.bar_ticks();
                     let span = match &auto.bars {
-                        Some(r) => TickSpan {
-                            start: ScoreTick(
-                                sec.span.start.0 + (r.start_bar.saturating_sub(1) as i64) * bt.0,
-                            ),
-                            end: ScoreTick(
-                                sec.span.start.0 + (r.end_bar.saturating_sub(1) as i64) * bt.0,
-                            ),
-                        },
+                        Some(r) => {
+                            let bars = sec.bars();
+                            let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
+                                let issue = BindIssue::BadBarRange {
+                                    start_bar: r.start_bar,
+                                    end_bar: r.end_bar,
+                                    section: sec.id.clone(),
+                                    section_bars: bars.len() as u32,
+                                };
+                                push_unique(diagnostics, issue.diagnostic(mk, r.span));
+                                continue;
+                            };
+                            window
+                        }
                         None => sec.span,
                     };
                     automations.push(AutomationSegment {

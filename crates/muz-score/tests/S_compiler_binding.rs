@@ -138,7 +138,7 @@ fn a_part_is_a_value_in_every_file_whatever_the_load_order() {
 
 // ---------------------------------------------------------------- evaluator errors
 
-const BOOM: &str = "piece boom\nfn boom(x) = \"s\".nosuch(x)\nmeter 4/4\n";
+const BOOM: &str = "piece boom\nfn boom(x) = \"s\".nosuch(x)\n";
 
 #[test]
 fn spine_expression_errors_are_reported() {

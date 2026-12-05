@@ -2,6 +2,7 @@
 //! markers) into orthogonal `SyllableSpan`s (`onset_consonants`, `nucleus_vowel`, `coda_consonants`).
 
 use crate::pronunciation::{stress, word_syllables};
+use crate::score_lower::BarLines;
 use crate::{ScoreEvent, SyllableSpan};
 use muz_types::{ScoreTick, TickSpan};
 use std::collections::BTreeMap;
@@ -363,17 +364,16 @@ pub fn align_lyrics_to_events(
     bar_ticks: ScoreTick,
     section_start: ScoreTick,
 ) -> Vec<SyllableSpan> {
-    align_lyrics(lyrics, events, bar_ticks, section_start).0
+    align_lyrics(lyrics, events, &BarLines::uniform(section_start, bar_ticks)).0
 }
 
-/// [`align_lyrics_to_events`], also reporting where the counts disagree. A tied
-/// or slurred note that is left without a syllable continues the previous one and
-/// is not a mismatch.
+/// [`align_lyrics_to_events`] on the barlines of a place in the form, also
+/// reporting where the counts disagree. A tied or slurred note that is left
+/// without a syllable continues the previous one and is not a mismatch.
 pub fn align_lyrics(
     lyrics: &str,
     events: &[ScoreEvent],
-    bar_ticks: ScoreTick,
-    section_start: ScoreTick,
+    bars: &BarLines,
 ) -> (Vec<SyllableSpan>, Option<LyricMismatch>) {
     let spans: Vec<TickSpan> = events
         .iter()
@@ -398,19 +398,18 @@ pub fn align_lyrics(
     let mut tally = Tally {
         counts: BTreeMap::new(),
         first: None,
-        bar_ticks: bar_ticks.0.max(1),
-        section_start: section_start.0,
+        bars,
         per_bar: has_barlines,
-        last_note: spans.last().map_or(section_start, |s| s.start),
+        last_note: spans.last().map_or(bars.start_of(0), |s| s.start),
     };
     let phones = lyric_phones(lyrics);
     let mut written_idx = 0usize;
 
     for raw_tok in lyrics.split_whitespace() {
-        let bar_end = ScoreTick(section_start.0 + (bar_idx + 1) * bar_ticks.0);
+        let bar_end = bars.start_of(bar_idx + 1);
         if raw_tok == "|" {
             bar_idx += 1;
-            let next_bar_start = ScoreTick(section_start.0 + bar_idx * bar_ticks.0);
+            let next_bar_start = bars.start_of(bar_idx);
             while ev_idx < spans.len() && spans[ev_idx].start < next_bar_start {
                 if !continues[ev_idx] {
                     tally.unsung(spans[ev_idx].start);
@@ -473,20 +472,19 @@ pub fn align_lyrics(
 }
 
 /// Notes and syllables counted per bar while aligning.
-struct Tally {
+struct Tally<'a> {
     /// Bar index to `(notes, syllables)`.
     counts: BTreeMap<i64, (usize, usize)>,
     /// First mismatch as `(bar index, tick, unsung note)`.
     first: Option<(i64, ScoreTick, bool)>,
-    bar_ticks: i64,
-    section_start: i64,
+    bars: &'a BarLines,
     per_bar: bool,
     last_note: ScoreTick,
 }
 
-impl Tally {
+impl Tally<'_> {
     fn bar(&self, tick: ScoreTick) -> i64 {
-        (tick.0 - self.section_start).div_euclid(self.bar_ticks)
+        self.bars.index_of(tick)
     }
 
     fn sung(&mut self, tick: ScoreTick) {
@@ -504,8 +502,7 @@ impl Tally {
     fn dropped(&mut self, lyric_bar: i64) {
         // Without barlines the lyric does not say which bar it meant.
         let (bar, tick) = if self.per_bar {
-            let start = self.section_start + lyric_bar * self.bar_ticks;
-            (lyric_bar, ScoreTick(start))
+            (lyric_bar, self.bars.start_of(lyric_bar))
         } else {
             (self.bar(self.last_note), self.last_note)
         };

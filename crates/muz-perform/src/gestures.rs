@@ -11,10 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct TempoMap {
     segments: Vec<TempoSegment>,
 }
-// FormSpine uses mean BPM for section ramps and integrates piecewise ramps.
+// Ramps move linearly in beats, integrated exactly as in `FormSpine::ticks_to_seconds`.
 enum TempoLaw {
     Constant,
-    AverageRamp,
     IntegratedRamp,
 }
 struct TempoSegment {
@@ -44,7 +43,6 @@ impl TempoMap {
             let delta = last - bpm;
             let duration = match law {
                 TempoLaw::Constant => beats * 60. / bpm,
-                TempoLaw::AverageRamp => beats * 60. / (0.5 * (bpm + bpm + delta)),
                 TempoLaw::IntegratedRamp if delta.abs() >= 1e-9 => {
                     beats * 60. * (last / bpm).ln() / delta
                 }
@@ -67,7 +65,7 @@ impl TempoMap {
             match &sec.tempo {
                 TempoCurve::ConstantBpm(b) => push(start, end, *b, *b, TempoLaw::Constant),
                 TempoCurve::LinearRamp { start_bpm, end_bpm } => {
-                    push(start, end, *start_bpm, *end_bpm, TempoLaw::AverageRamp)
+                    push(start, end, *start_bpm, *end_bpm, TempoLaw::IntegratedRamp)
                 }
                 TempoCurve::PiecewisePoints(points) if points.is_empty() => {
                     push(start, end, 120., 120., TempoLaw::Constant)
@@ -130,7 +128,6 @@ impl TempoSegment {
         let slope = self.delta / ticks;
         let dt = target.0 - self.seconds;
         let offset = match self.law {
-            TempoLaw::AverageRamp => dt * self.bpm / (per_tick - 0.5 * dt * slope),
             TempoLaw::IntegratedRamp if self.delta.abs() >= 1e-9 => {
                 self.bpm * (dt * slope / per_tick).exp_m1() / slope
             }

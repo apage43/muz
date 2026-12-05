@@ -767,17 +767,18 @@ check disjoint(base_motif, base_motif.shift(4beats))
 
         let ws = compile_target(&piece_path).expect("full parity piece should compile cleanly");
         assert_eq!(ws.topology.spine.pickup_ticks, ScoreTick(CANONICAL_PPQ));
+        // The pickup bar has its own section before the form's first.
+        assert_eq!(ws.topology.spine.sections[0].id, "pickup#1");
+        let verse = &ws.topology.spine.sections[1];
+        assert_eq!(verse.span.start, ScoreTick(CANONICAL_PPQ));
         assert!(matches!(
-            ws.topology.spine.sections[0].tempo,
+            verse.tempo,
             TempoCurve::PiecewisePoints(ref pts) if pts.len() == 2
         ));
-        assert_eq!(ws.topology.spine.sections[0].meter_changes.len(), 1);
-        assert_eq!(
-            ws.topology.spine.sections[0].meter_changes[0].1,
-            Meter { beats: 7, unit: 8 }
-        );
+        assert_eq!(verse.meter_changes.len(), 1);
+        assert_eq!(verse.meter_changes[0].1, Meter { beats: 7, unit: 8 });
         // Check harmony interpolation produced Em7
-        assert_eq!(ws.topology.spine.sections[0].harmony[0].1.symbol, "Em7");
+        assert_eq!(verse.harmony[0].1.symbol, "Em7");
         // Check track pan, sends, flattened chain + rack
         let bass_trk = ws
             .topology

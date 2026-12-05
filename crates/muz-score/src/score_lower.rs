@@ -31,8 +31,8 @@ use crate::eval::{PatternNote, PatternVal};
 use crate::perf_meta::{ScoreGesture, TonePerformanceMeta};
 use crate::{PitchSpec, ScoreEvent, ToneAtom};
 use muz_types::{
-    ByteSpan, ChordSpec, DefId, FormSpine, KeyMode, KeySignature, Meter, PitchClass, ScoreTick,
-    Seconds, StrumDirection, TieFrom,
+    Bar, ByteSpan, ChordSpec, DefId, FormSpine, KeyMode, KeySignature, Meter, PitchClass,
+    ScoreTick, Seconds, StrumDirection, TieFrom,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,23 +54,107 @@ pub enum BarGrid<'a> {
 }
 
 impl BarGrid<'_> {
-    /// Meter of the bar that starts `rel` ticks into the block.
-    pub fn meter_at(&self, rel: i64, default: Meter) -> Meter {
+    /// Meter and length in ticks of the bar that starts `rel` ticks into the
+    /// block. A placed bar takes both from the bar table of the form, so a
+    /// pickup bar is short; past the form it continues in `fallback`.
+    pub fn bar_at(&self, rel: i64, default: Meter) -> (Meter, i64) {
         match self {
-            Self::Default => default,
+            Self::Default => (default, default.bar_ticks().0),
             Self::Placed {
                 spine,
                 part,
                 start,
                 fallback,
-            } => spine
-                .meter_at(part, ScoreTick(start.0 + rel))
-                .unwrap_or(*fallback),
+            } => match spine.bar_at(part, ScoreTick(start.0 + rel)) {
+                Some((_, bar)) => (bar.meter, bar.ticks()),
+                None => (*fallback, fallback.bar_ticks().0),
+            },
         }
     }
 
     pub fn is_placed(&self) -> bool {
         matches!(self, Self::Placed { .. })
+    }
+}
+
+/// The barlines of a place in the form: the bar tables of the sections it
+/// covers, from its start, continued past its last bar in that bar's meter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarLines {
+    starts: Vec<i64>,
+    /// End of the last listed bar.
+    end: i64,
+    /// Length of each bar past `end`.
+    tail: i64,
+}
+
+impl BarLines {
+    /// Bars of `len` ticks from `start` on.
+    pub fn uniform(start: ScoreTick, len: ScoreTick) -> Self {
+        let tail = len.0.max(1);
+        Self {
+            starts: vec![start.0],
+            end: start.0 + tail,
+            tail,
+        }
+    }
+
+    /// The bars `part` counts that start in `start..end`, in the meter
+    /// `fallback` where the form has none.
+    pub fn of_place(
+        spine: &FormSpine,
+        part: &str,
+        start: ScoreTick,
+        end: ScoreTick,
+        fallback: Meter,
+    ) -> Self {
+        let bars: Vec<Bar> = spine
+            .sections
+            .iter()
+            .filter(|s| s.span.end > start && s.span.start < end)
+            .flat_map(|s| spine.part_bars(part, s))
+            .filter(|b| b.start >= start && b.start < end)
+            .collect();
+        match (bars.first(), bars.last()) {
+            (Some(first), Some(last)) if first.start == start => Self {
+                starts: bars.iter().map(|b| b.start.0).collect(),
+                end: last.end.0,
+                tail: last.meter.bar_ticks().0.max(1),
+            },
+            _ => Self::uniform(start, fallback.bar_ticks()),
+        }
+    }
+
+    /// Index of the bar holding `tick`, from 0 at the start of the place.
+    pub fn index_of(&self, tick: ScoreTick) -> i64 {
+        let t = tick.0;
+        if t < self.starts[0] {
+            (t - self.starts[0]).div_euclid(self.tail)
+        } else if t >= self.end {
+            self.starts.len() as i64 + (t - self.end).div_euclid(self.tail)
+        } else {
+            self.starts.partition_point(|&s| s <= t) as i64 - 1
+        }
+    }
+
+    /// Where bar `index` starts.
+    pub fn start_of(&self, index: i64) -> ScoreTick {
+        let n = self.starts.len() as i64;
+        ScoreTick(if index < 0 {
+            self.starts[0] + index * self.tail
+        } else if index < n {
+            self.starts[index as usize]
+        } else {
+            self.end + (index - n) * self.tail
+        })
+    }
+
+    /// How many bars start before `tick` (counting from the place's start).
+    pub fn count_before(&self, tick: ScoreTick) -> u32 {
+        if tick.0 <= self.starts[0] {
+            return 0;
+        }
+        (self.index_of(ScoreTick(tick.0 - 1)) + 1).max(0) as u32
     }
 }
 

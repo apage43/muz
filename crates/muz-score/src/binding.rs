@@ -134,6 +134,35 @@ pub enum BindIssue {
         section: String,
         bar: u32,
     },
+    /// A spine declaration, or one section's entry in it, is written twice.
+    DuplicateSpine {
+        /// What is repeated, as a phrase: "`meter`", "the `tempo` of `b`".
+        item: String,
+        /// The file of the first declaration when it is not this one.
+        first_file: Option<String>,
+    },
+    /// A mid-section meter change names a bar the section does not have.
+    MeterChangePastSection {
+        section: String,
+        bar: u32,
+        section_bars: u32,
+    },
+    /// A meter change written as an offset falls inside a bar.
+    MeterChangeInsideBar {
+        section: String,
+        offset_beats: f64,
+        bar: u32,
+    },
+    /// `pickup` is negative or longer than a bar.
+    BadPickup { pickup_beats: f64, bar_beats: f64 },
+    /// The form has a section named `pickup` and the piece declares a pickup.
+    PickupSectionClash,
+    /// A lyric word has letters the English pronunciation cannot read.
+    LyricNotEnglish {
+        word: String,
+        /// What is sung instead: the letters that are kept, or nothing.
+        kept: String,
+    },
 }
 
 impl BindIssue {
@@ -181,6 +210,11 @@ impl BindIssue {
             Self::UnknownDrumLane { .. } => "E0379",
             Self::UnevenDrumSteps { .. } => "W0314",
             Self::DegreeWithoutChord { .. } => "E0383",
+            Self::DuplicateSpine { .. } => "E0384",
+            Self::MeterChangePastSection { .. } | Self::MeterChangeInsideBar { .. } => "E0385",
+            Self::BadPickup { .. } => "E0386",
+            Self::PickupSectionClash => "E0387",
+            Self::LyricNotEnglish { .. } => "W0315",
         }
     }
 
@@ -352,6 +386,51 @@ impl BindIssue {
             Self::DegreeWithoutChord { part, section, bar } => format!(
                 "part `{part}` uses `^` degree notes in bar {bar} of section `{section}`, where no chord is active; add `harmony` there or write pitches"
             ),
+            Self::DuplicateSpine { item, first_file } => {
+                let place = match first_file {
+                    Some(file) => format!("in `{file}`"),
+                    None => "earlier in this file".to_owned(),
+                };
+                format!("{item} is declared more than once; the first is {place}")
+            }
+            Self::MeterChangePastSection {
+                section,
+                bar,
+                section_bars,
+            } => format!(
+                "meter change at bar {bar} of section `{section}`, which has {section_bars} bars"
+            ),
+            Self::MeterChangeInsideBar {
+                section,
+                offset_beats,
+                bar,
+            } => format!(
+                "meter change {} beats into section `{section}` falls inside bar {bar}; a meter changes at a barline",
+                beats_text(*offset_beats)
+            ),
+            Self::BadPickup {
+                pickup_beats,
+                bar_beats,
+            } => format!(
+                "pickup of {} beats must be longer than 0 and no longer than a bar ({} beats)",
+                beats_text(*pickup_beats),
+                beats_text(*bar_beats)
+            ),
+            Self::PickupSectionClash => format!(
+                "the form has a section named `{}`, the name of the pickup bar's section; rename it",
+                muz_types::PICKUP_SECTION
+            ),
+            Self::LyricNotEnglish { word, kept } => {
+                if kept.is_empty() {
+                    format!(
+                        "lyric word `{word}` has no English letters, so it is sung as a neutral vowel; spell it in English letters or ARPAbet"
+                    )
+                } else {
+                    format!(
+                        "lyric word `{word}` has letters outside English spelling, so it is sung as `{kept}`; spell it in English letters or ARPAbet"
+                    )
+                }
+            }
         }
     }
 
@@ -364,6 +443,12 @@ impl BindIssue {
             message: self.message(),
         }
     }
+}
+
+/// A beat count with at most three decimals and no trailing zeros.
+fn beats_text(beats: f64) -> String {
+    let text = format!("{beats:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Short noun for a value's type, for diagnostics.
