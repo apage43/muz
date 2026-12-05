@@ -2404,15 +2404,42 @@ impl Evaluator {
                             "`curve` point {i} is not an `[x, y]` pair of numbers"
                         ));
                     };
-                    if let Value::List(pair) = it
-                        && let Value::Num { dim, .. } = &pair[0]
-                        && x_dim == DimHint::None
-                        && *dim != DimHint::None
-                    {
-                        x_dim = *dim;
+                    let dim = match it {
+                        Value::List(pair) => match &pair[0] {
+                            Value::Num { dim, .. } => *dim,
+                            _ => DimHint::None,
+                        },
+                        _ => DimHint::None,
+                    };
+                    // Positions share one unit; a bare number is read in that unit's
+                    // terms below (beats), never as a raw tick or a different unit.
+                    if dim != DimHint::None {
+                        if x_dim == DimHint::None {
+                            x_dim = dim;
+                        } else if dim != x_dim {
+                            return Err(format!(
+                                "`curve` point {i} position is {}, but an earlier one is {}",
+                                crate::perf_meta::value_kind(&Value::Num { value: x, dim }),
+                                crate::perf_meta::value_kind(&Value::Num {
+                                    value: 0.0,
+                                    dim: x_dim
+                                }),
+                            ));
+                        }
                     }
-                    pts.push((x, y));
+                    pts.push((x, y, dim));
                 }
+                // With beat positions a bare number is beats too, held here as ticks.
+                let pts: Vec<(f64, f64)> = pts
+                    .into_iter()
+                    .map(|(x, y, dim)| {
+                        if x_dim == DimHint::Ticks && dim == DimHint::None {
+                            (x * CANONICAL_PPQ as f64, y)
+                        } else {
+                            (x, y)
+                        }
+                    })
+                    .collect();
                 let interp = match pos.get(1).or_else(|| named.get("interp")) {
                     None => CurveInterp::Linear,
                     Some(v) => match v.as_str() {

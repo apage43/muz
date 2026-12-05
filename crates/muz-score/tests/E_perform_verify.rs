@@ -83,6 +83,27 @@ fn automation_in_an_unknown_section_or_occurrence_is_an_error() {
 }
 
 #[test]
+fn curve_positions_are_read_in_one_unit() {
+    let beat = muz_types::CANONICAL_PPQ;
+    // A bare position beside beat positions is beats, not a raw tick.
+    let ws = compile(&automate(
+        HEAD,
+        "automate t.instrument.cutoff_hz = curve([[1, 200Hz], [2beats, 1kHz]])",
+    ));
+    let ticks: Vec<_> = ws.topology.automations[0]
+        .waypoints
+        .iter()
+        .map(|w| w.0.0)
+        .collect();
+    assert_eq!(ticks, [beat, 2 * beat]);
+    // Beats and seconds in one curve: the seconds would have been read as ticks.
+    let line = "automate t.instrument.cutoff_hz = curve([[0beats, 200Hz], [2s, 1kHz]])";
+    let found = errors(&automate(HEAD, line));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].0, "E0350");
+}
+
+#[test]
 fn a_list_valued_with_item_keeps_written_order() {
     let ws = compile(&part_with("[displace(5ms), swing(60%)], humanize(time = 3ms, vel = 0%)"));
     let names: Vec<_> = ws.part_performance["lead"].scopes[0]
