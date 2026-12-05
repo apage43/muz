@@ -2,8 +2,8 @@ mod render_profile;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use muz_gates::{
-    AudioMeasurements, attach_baseline_deltas, evaluate_acoustic_gates,
-    evaluate_static_gates_with_tracks,
+    AcousticCheckInput, AudioMeasurements, StaticCheckInput, attach_baseline_deltas,
+    evaluate_acoustic_checks, evaluate_static_checks,
 };
 use muz_graph::{GraphExecutor, StereoBuffer};
 use muz_interchange::{InterchangeError, export_dawproject, export_smf};
@@ -506,6 +506,11 @@ fn compile_warning_metrics(warnings: &[Diagnostic]) -> Vec<GateMetric> {
                 baseline_delta: None,
                 threshold: Some(0.0),
                 severity: GateSeverity::Warn,
+                location: Some(muz_types::SourceLocation {
+                    file: d.file.clone(),
+                    span: d.span,
+                }),
+                detail: None,
             }
         })
         .collect()
@@ -527,13 +532,13 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         performed_by_part.insert(part_id.clone(), (tones, allocs));
     }
 
-    let mut metrics = evaluate_static_gates_with_tracks(
-        &topo.gates,
-        &topo.tracks,
-        &ws.parts,
-        &performed_by_part,
-        &topo.spine,
-    );
+    let mut metrics = evaluate_static_checks(&StaticCheckInput {
+        topology: &topo,
+        parts: &ws.parts,
+        performed: &performed_by_part,
+        assertions: &ws.check_assertions,
+        root_dir: &ws.root_dir,
+    });
     append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
 
     if !run_audio {
@@ -609,8 +614,30 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         None => None,
     };
 
+    // Buses named by an acoustic rule are captured and measured under their bus
+    // ids. Section renders do not capture buses yet; such rules then fail as
+    // `target.unresolved` (not rendered).
+    let bus_nodes: Vec<(String, NodeId)> = topo
+        .buses
+        .iter()
+        .filter(|b| {
+            b.bus_id != "master"
+                && topo
+                    .gates
+                    .iter()
+                    .any(|g| g.target == b.bus_id && g.rules.iter().any(|r| !r.is_static()))
+        })
+        .map(|b| {
+            let node_id = b.insert_nodes.last().copied().unwrap_or(b.node_id);
+            (b.bus_id.clone(), node_id)
+        })
+        .collect();
+    let mut bus_captures: BTreeMap<NodeId, StereoBuffer> = bus_nodes
+        .iter()
+        .map(|(_, node_id)| (*node_id, (Vec::new(), Vec::new())))
+        .collect();
     let mut stems = BTreeMap::new();
-    let (master_l, master_r) = render_with_stem_cache(
+    let (master_l, master_r) = render_with_stem_cache_and_nodes(
         &mut prepared,
         &topo,
         &schedule,
@@ -618,29 +645,23 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         false,
         false,
         Some(&mut stems),
+        (!bus_nodes.is_empty()).then_some(&mut bus_captures),
     )?;
     drop(prepared);
-
-    metrics.extend(evaluate_acoustic_gates(
-        &topo.gates,
-        "master",
-        resolved_section,
-        &master_l,
-        &master_r,
-        DEFAULT_SAMPLE_RATE,
-        None,
-    ));
-    for (track_id, (sl, sr)) in &stems {
-        metrics.extend(evaluate_acoustic_gates(
-            &topo.gates,
-            track_id,
-            resolved_section,
-            sl,
-            sr,
-            DEFAULT_SAMPLE_RATE,
-            None,
-        ));
+    for (bus_id, node_id) in &bus_nodes {
+        if let Some(buf) = bus_captures.remove(node_id).filter(|(l, _)| !l.is_empty()) {
+            stems.insert(bus_id.clone(), buf);
+        }
     }
+
+    metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+        topology: &topo,
+        section: resolved_section,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        master: (&master_l, &master_r),
+        stems: &stems,
+        references: &BTreeMap::new(),
+    }));
 
     // Always append core master acoustic telemetry rows so engineers have full visibility
     let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
@@ -652,6 +673,8 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         baseline_delta: None,
         threshold: None,
         severity: GateSeverity::Info,
+        location: None,
+        detail: None,
     };
     for (gid, val) in [
         ("telemetry.lufs", meas.integrated_lufs),
@@ -804,6 +827,8 @@ fn append_monophonic_static_checks(
                 baseline_delta: None,
                 threshold: Some(max_overlap_ticks as f64),
                 severity,
+                location: None,
+                detail: None,
             });
         }
     }
@@ -3422,12 +3447,12 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
                 syllables: Vec::new(),
             },
         );
-        let decls = vec![GateDecl {
-            target: "mono_lead".to_owned(),
-            rules: vec![GateRule::Monophonic {
+        let decls = vec![GateDecl::new(
+            "mono_lead",
+            vec![GateRule::Monophonic {
                 max_overlap_ticks: 120_000,
             }],
-        }];
+        )];
         let mut metrics = Vec::new();
         append_monophonic_static_checks(&decls, &[], &parts, &mut metrics);
         assert_eq!(metrics.len(), 1);
@@ -3835,12 +3860,10 @@ track lead = p -> synth.studio() -> sub_bus
     }
 
     #[test]
-    fn static_check_surfaces_track_prosody_and_unresolved_target_warnings() {
+    fn static_check_surfaces_track_prosody_and_rejects_unknown_targets() {
         let tmp = tempfile::tempdir().unwrap();
         let src_path = tmp.path().join("prosody_warn.mz");
-        std::fs::write(
-            &src_path,
-            r#"piece prosody_warn
+        let source = r#"piece prosody_warn
 meter 4/4
 tempo 120bpm
 key C major
@@ -3855,10 +3878,16 @@ part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
 track vocal_trk = lead_vox -> vocal.synth() -> master
 
 check vocal_trk: prosody(max_phrase = 5.0s)
-check missing_trk: prosody(max_phrase = 5.0s)
-"#,
+"#;
+        // A check on a target that does not exist is a compile error.
+        let typo_path = tmp.path().join("typo_target.mz");
+        std::fs::write(
+            &typo_path,
+            format!("{source}check missing_trk: prosody(max_phrase = 5.0s)\n"),
         )
         .unwrap();
+        assert!(run_check_with_options(&typo_path, &CheckOptions::default()).is_err());
+        std::fs::write(&src_path, source).unwrap();
 
         let (report, failed) =
             run_check_with_options(&src_path, &CheckOptions::default()).unwrap();
@@ -3869,10 +3898,6 @@ check missing_trk: prosody(max_phrase = 5.0s)
         assert!(
             report.contains("warning[check:prosody.stress_meter]: target `vocal_trk`"),
             "expected track-named prosody stress warning in check output, got:\n{report}"
-        );
-        assert!(
-            report.contains("warning[check:target.unresolved]: target `missing_trk`"),
-            "expected unresolved target warning in check output, got:\n{report}"
         );
         assert!(
             report.contains("ok: prosody_warn"),

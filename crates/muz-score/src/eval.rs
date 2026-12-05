@@ -1888,7 +1888,12 @@ impl Evaluator {
                 let rv = self.eval_expr(rhs, locals)?;
                 self.eval_binary(*op, lv, rv)
             }
-            ExprKind::PrefixCmp { rhs, .. } => self.eval_expr(rhs, locals),
+            // `< x` / `> x` is a bound, not a value: check-rule lowering reads it
+            // from the syntax, and anywhere else it must not collapse to `x`.
+            ExprKind::PrefixCmp { .. } => Err(
+                "a bare comparator (`< x`, `> x`) is only valid as a check rule argument"
+                    .to_owned(),
+            ),
             ExprKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {

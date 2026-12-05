@@ -4,6 +4,7 @@
 
 pub mod audio_inspect;
 pub mod binding;
+pub mod check_rules;
 pub mod compiler;
 pub mod eval;
 pub mod lens;
@@ -860,10 +861,11 @@ check disjoint(base_motif, base_motif.shift(4beats))
         let lead_perf = &ws.part_performance["lead"];
         assert!(lead_perf.tone_meta.values().any(|m| m.keyswitch == Some(24) && m.bend_semitones == Some(-2.0) && !m.cc.is_empty()));
 
-        // Verify failing `check <bool_expr>` produces E0401 error
-        let fail = compile_source_str("fail.mz", "piece f\ncheck 1 == 2, \"math broken\"\n");
-        let errs = fail.unwrap_err();
-        assert!(errs.iter().any(|d| d.code == "E0401" && d.message.contains("math broken")));
+        // A failing `check <bool_expr>` is recorded as a failed assertion, not a compile error
+        let fail = compile_source_str("fail.mz", "piece f\ncheck 1 == 2, \"math broken\"\n").unwrap();
+        assert_eq!(fail.check_assertions.len(), 1);
+        assert!(!fail.check_assertions[0].passed);
+        assert_eq!(fail.check_assertions[0].message.as_deref(), Some("math broken"));
     }
 
     #[test]

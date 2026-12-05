@@ -1,6 +1,7 @@
 //! Spine-first workspace loader and Layer `S` (`FormSpine`, `PartScore`, `SessionTopology`) compiler
 //! backed by the pure functional `.mz` evaluator and qualified module loader.
 
+use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
     ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
     PatternNote, PatternVal, Value, record_to_sample_zone,
@@ -26,9 +27,10 @@ use muz_syntax::*;
 use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
     DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
-    GateDecl as TypeGateDecl, GateRule, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
+    GateDecl as TypeGateDecl, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
     PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick, Seconds, SectionSpine, SendRoute,
-    SessionTopology, StrumDirection, TempoCurve, TickSpan, TrackBinding, VoiceMode,
+    SessionTopology, SourceLocation, StrumDirection, TempoCurve, TickSpan, TrackBinding,
+    VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -2286,49 +2288,33 @@ fn compile_pass(
         return Err(diagnostics);
     }
 
-    // Phase 6: Evaluate programmatic `check <bool_expr>` assertions & lower declarative `check <target>:` rules
-    let mut check_assertions = Vec::new();
-    let mut lowered_gates = Vec::new();
+    // Phase 6: Evaluate programmatic `check <bool_expr>` assertions.
+    // A false assertion is recorded, not raised: it fails `mz check` without
+    // blocking evaluation or rendering.
+    let mut check_assertions: Vec<CheckAssertionResult> = Vec::new();
+    let mut check_errors = Vec::new();
     for (mod_key, chk) in &check_decls {
-        match &chk.kind {
-            CheckKind::Rules { target, rules } => {
-                lowered_gates.push(lower_check_rules_decl(target, rules, mod_key, &mut eval));
-            }
-            CheckKind::Assert { expr, message } => {
-                match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-                    Ok(v) => {
-                        let passed = v.as_bool();
-                        let msg = message
-                            .clone()
-                            .unwrap_or_else(|| "check assertion failed".to_owned());
-                        check_assertions.push(CheckAssertionResult {
-                            passed,
-                            message: msg.clone(),
-                            file: mod_key.clone(),
-                        });
-                        if !passed {
-                            diagnostics.push(Diagnostic {
-                                code: "E0401".to_owned(),
-                                severity: DiagnosticSeverity::Error,
-                                file: mod_key.clone(),
-                                span: chk.span,
-                                message: format!("check failed: {msg}"),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        diagnostics.push(Diagnostic {
-                            code: "E0401".to_owned(),
-                            severity: DiagnosticSeverity::Error,
-                            file: mod_key.clone(),
-                            span: chk.span,
-                            message: format!("error evaluating check assertion: {err}"),
-                        });
-                    }
-                }
-            }
+        let CheckKind::Assert { expr, message } = &chk.kind else {
+            continue;
+        };
+        let mut eval_arg = |expr: &Expr| {
+            eval.eval_in_module(mod_key, expr, &BTreeMap::new())
+                .map_err(|err| err.to_string())
+        };
+        let line = sources.get(Path::new(mod_key)).map_or(0, |src| {
+            let end = (chk.span.start as usize).min(src.len());
+            1 + src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() as u32
+        });
+        let location = SourceLocation {
+            file: mod_key.clone(),
+            span: chk.span,
+        };
+        match evaluate_assertion(expr, message.as_deref(), location, line, &mut eval_arg) {
+            Ok(result) => check_assertions.push(result),
+            Err(err) => check_errors.push(err),
         }
     }
+    diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
 
     if !diagnostics.is_empty() {
         return Err(diagnostics);
@@ -2364,16 +2350,16 @@ fn compile_pass(
         return Err(diagnostics);
     }
 
-    // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations, checks)
+    // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations)
     let mut device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions> = BTreeMap::new();
-    let topology = build_session_topology(
+    let mut topology = build_session_topology(
         piece_name,
         spine,
         &track_decls,
         &bus_decls,
         &automate_decls,
         &mute_decls,
-        lowered_gates,
+        Vec::new(),
         &mut parts,
         &mut part_performance,
         &mut part_voice_modes,
@@ -2400,6 +2386,42 @@ fn compile_pass(
                 push_unique(&mut eval.warnings, issue.diagnostic(file, *span));
             }
         }
+    }
+
+    // Phase 8: Lower declarative `check <target>:` rules. Targets resolve
+    // against the built topology, so buses that exist only because something
+    // routes or sends to them are targets too.
+    let check_targets = CheckTargets {
+        parts: part_decls
+            .iter()
+            .map(|(_, p)| p.name.name.clone())
+            .chain(parts.keys().cloned())
+            .collect(),
+        tracks: topology.tracks.iter().map(|t| t.track_id.clone()).collect(),
+        buses: topology.buses.iter().map(|b| b.bus_id.clone()).collect(),
+        sections: topology.spine.sections.iter().map(|s| s.id.clone()).collect(),
+    };
+    for (mod_key, chk) in &check_decls {
+        let CheckKind::Rules { target, rules } = &chk.kind else {
+            continue;
+        };
+        let mut eval_arg = |expr: &Expr| {
+            eval.eval_in_module(mod_key, expr, &BTreeMap::new())
+                .map_err(|err| err.to_string())
+        };
+        topology.gates.push(lower_check_rules_decl(
+            target,
+            rules,
+            chk.span,
+            &check_targets,
+            mod_key,
+            &mut eval_arg,
+            &mut check_errors,
+        ));
+    }
+    diagnostics.extend(check_errors.into_iter().map(CheckError::into_diagnostic));
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
     }
 
     Ok(PassOutcome::Done(Box::new(CompiledWorkspace {
@@ -5502,153 +5524,6 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
         _ => {}
     }
     out
-}
-
-fn lower_check_rules_decl(
-    target: &Ident,
-    rules_ast: &[CheckRuleAst],
-    mod_key: &str,
-    eval: &mut Evaluator,
-) -> TypeGateDecl {
-    let mut rules = Vec::new();
-    for r in rules_ast {
-        match r.name.name.as_str() {
-            "prosody" => {
-                let max_phrase_s = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(5.5);
-                rules.push(GateRule::Prosody { max_phrase_s });
-            }
-            "range" => {
-                if let Some(arg) = r.args.first() {
-                    if let Some((lo, hi)) = eval_range_pair(mod_key, &arg.value, eval) {
-                        rules.push(GateRule::PitchRange {
-                            min_midi: lo,
-                            max_midi: hi,
-                        });
-                    }
-                }
-            }
-            "monophonic" => {
-                let max_overlap_ticks = r
-                    .args
-                    .first()
-                    .and_then(|a| {
-                        eval.eval_in_module(mod_key, &a.value, &BTreeMap::new())
-                            .ok()
-                            .and_then(|v| v.as_ticks())
-                    })
-                    .unwrap_or(0)
-                    .max(0) as u64;
-                rules.push(GateRule::Monophonic { max_overlap_ticks });
-            }
-            "overrun" | "sample_overrun" => {
-                rules.push(GateRule::SampleOverrun);
-            }
-            "lufs" => {
-                if let Some(arg) = r.args.first() {
-                    if let Some((min_lufs, max_lufs)) = eval_range_pair(mod_key, &arg.value, eval) {
-                        rules.push(GateRule::LufsRange { min_lufs, max_lufs });
-                    }
-                }
-            }
-            "lra" => {
-                let max_lu = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(10.0);
-                rules.push(GateRule::LraMax { max_lu });
-            }
-            "true_peak" => {
-                let max_dbtp = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(-1.0);
-                rules.push(GateRule::TruePeakMax { max_dbtp });
-            }
-            "crest" => {
-                let min_db = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(8.0);
-                rules.push(GateRule::CrestFactorMin { min_db });
-            }
-            "ltas" => {
-                let (low_hz, high_hz) = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_range_pair(mod_key, &a.value, eval))
-                    .map(|(a, b)| (a as f32, b as f32))
-                    .unwrap_or((60.0, 200.0));
-                let (min_db, max_db) = r
-                    .args
-                    .get(1)
-                    .and_then(|a| eval_range_pair(mod_key, &a.value, eval))
-                    .unwrap_or((-24.0, -6.0));
-                rules.push(GateRule::LtasBand {
-                    low_hz,
-                    high_hz,
-                    min_db,
-                    max_db,
-                });
-            }
-            "ms_ratio" => {
-                let (min_db, max_db) = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_range_pair(mod_key, &a.value, eval))
-                    .unwrap_or((-6.0, 0.0));
-                rules.push(GateRule::MidSideRatio { min_db, max_db });
-            }
-            "sub_mono_corr" => {
-                let cutoff_hz = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(150.0) as f32;
-                let min_corr = r
-                    .args
-                    .get(1)
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(0.95);
-                rules.push(GateRule::SubMonoCorr {
-                    cutoff_hz,
-                    min_corr,
-                });
-            }
-            "stem_null" => {
-                let max_diff_db = r
-                    .args
-                    .first()
-                    .and_then(|a| eval_num(mod_key, &a.value, eval))
-                    .unwrap_or(-90.0);
-                rules.push(GateRule::StemNull { max_diff_db });
-            }
-            _ => {}
-        }
-    }
-    TypeGateDecl {
-        target: target.name.clone(),
-        rules,
-    }
-}
-
-fn eval_num(mod_key: &str, expr: &Expr, eval: &mut Evaluator) -> Option<f64> {
-    eval.eval_in_module(mod_key, expr, &BTreeMap::new())
-        .ok()
-        .and_then(|v| v.as_f64())
-}
-
-fn eval_range_pair(mod_key: &str, expr: &Expr, eval: &mut Evaluator) -> Option<(f64, f64)> {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()).ok()? {
-        Value::Range { start, end, .. } => Some((start, end)),
-        _ => None,
-    }
 }
 
 #[allow(dead_code)]

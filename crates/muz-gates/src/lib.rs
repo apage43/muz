@@ -1,42 +1,83 @@
 //! Deterministic static and acoustic verification gates (`muz-gates`):
 //! embedded CMUdict prosody/slur alignment, variable-speed `sample.overrun`
-//! pitch-integral checks, BS.1770 LUFS/LRA, 4x true-peak, 1/3-octave LTAS,
-//! M/S correlation, and stem-null verification.
+//! pitch-integral checks, sampler zone coverage, BS.1770 LUFS/LRA, 4x true-peak,
+//! 1/3-octave LTAS, M/S correlation, and stem-null verification.
+//!
+//! Every declared rule yields a metric: a measurement judged against the bound
+//! that was written, or a record of why it could not be measured. Nothing is
+//! skipped silently, and a measurement that is not a finite number fails.
 //!
 //! Emits structured `muz_types::GateMetric` records; human presentation lives
 //! in `muz-cli` and `docs/`.
 
 pub mod acoustic;
 pub mod prosody;
+mod samples;
+mod zones;
 
-pub use acoustic::{AudioMeasurements, stem_null_diff_db};
+pub use acoustic::{AudioMeasurements, DB_FLOOR, stem_null_diff_db};
 pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, word_syllables};
+pub use samples::sample_seconds;
 
-use muz_perform::PerformedTone;
-use muz_score::PartScore;
-use muz_types::{FormSpine, GateDecl, GateMetric, GateRule, GateSeverity, Seconds, TrackBinding};
+use muz_perform::{PerformedTone, allocate_voices};
+use muz_score::{CheckAssertionResult, PartScore};
+use muz_types::{
+    FormSpine, GateBound, GateDecl, GateDetail, GateMetric, GateRule, GateSeverity,
+    GateUnevaluated, Seconds, SessionTopology, SourceLocation, TrackBinding,
+};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::Path;
+
+/// A part's performed tones with the voice each is allocated to
+/// (`muz_perform::allocate_voices`).
+pub type PerformedPart = (Vec<PerformedTone>, Vec<(u16, bool)>);
+
+/// Left and right channels of one rendered target.
+pub type StereoSignal = (Vec<f32>, Vec<f32>);
+
+/// A recording a voice plays: its root pitch and the seconds it lasts at that pitch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleExtent {
+    pub root_midi: f64,
+    pub seconds: Seconds,
+}
+
+/// A note may end this close past the end of its recording without counting.
+const OVERRUN_TOLERANCE_S: f64 = 1e-3;
+
+pub(crate) struct OverrunHit {
+    pub(crate) index: usize,
+    pub(crate) voice: u16,
+    pub(crate) consumed_s: f64,
+    pub(crate) available_s: f64,
+}
 
 /// Exact variable-speed sample consumption integrating `2^((p(t) - root)/12) dt`
-/// per allocated voice across glides and ties.
-pub fn check_voice_sample_overruns(
-    part_id: &str,
+/// per allocated voice across glides and ties. `extent_of` names the recording
+/// a tone triggers; a tone that glides on from a sounding voice keeps that
+/// voice's recording, and a tone with no recording is not judged.
+pub(crate) fn overrunning_tones(
     tones: &[PerformedTone],
     allocations: &[(u16, bool)],
-    root_midi: f64,
-    sample_seconds: Seconds,
-) -> Vec<GateMetric> {
-    let mut voice_state: BTreeMap<u16, (f64, f64)> = BTreeMap::new();
-    let mut metrics = Vec::new();
+    mut extent_of: impl FnMut(&PerformedTone) -> Option<SampleExtent>,
+) -> Vec<OverrunHit> {
+    // Per voice: recording, seconds of it consumed so far, last pitch.
+    let mut voice_state: BTreeMap<u16, (SampleExtent, f64, f64)> = BTreeMap::new();
+    let mut hits = Vec::new();
 
-    for (t, &(vid, is_glide)) in tones.iter().zip(allocations) {
+    for (index, (t, &(vid, is_glide))) in tones.iter().zip(allocations).enumerate() {
         let dur = (t.release.0 - t.onset.0).max(0.0);
+        let continued = voice_state.get(&vid).copied().filter(|_| is_glide);
+        let Some(extent) = continued.map(|(extent, ..)| extent).or_else(|| extent_of(t)) else {
+            voice_state.remove(&vid);
+            continue;
+        };
+        let root_midi = extent.root_midi;
         let rate_target = 2.0_f64.powf((t.pitch_midi - root_midi) / 12.0);
         let consumed = if is_glide {
-            let (prev_consumed, prev_pitch) = voice_state
-                .get(&vid)
-                .copied()
-                .unwrap_or((0.0, t.pitch_midi));
+            let (prev_consumed, prev_pitch) =
+                continued.map_or((0.0, t.pitch_midi), |(_, consumed, pitch)| (consumed, pitch));
             let glide_s = t.tie_from.map_or(0.0, |tf| tf.glide.0).clamp(0.0, dur);
             let steady_s = dur - glide_s;
             let rate_start = 2.0_f64.powf((prev_pitch - root_midi) / 12.0);
@@ -52,20 +93,48 @@ pub fn check_voice_sample_overruns(
         } else {
             rate_target * dur
         };
-        voice_state.insert(vid, (consumed, t.pitch_midi));
-        if consumed > sample_seconds.0 {
-            metrics.push(GateMetric {
-                gate_id: "sample.overrun".to_owned(),
-                target: format!("{part_id}:voice#{vid}"),
-                section: None,
-                value: consumed,
-                baseline_delta: None,
-                threshold: Some(sample_seconds.0),
-                severity: GateSeverity::Fail,
+        voice_state.insert(vid, (extent, consumed, t.pitch_midi));
+        if consumed > extent.seconds.0 + OVERRUN_TOLERANCE_S {
+            hits.push(OverrunHit {
+                index,
+                voice: vid,
+                consumed_s: consumed,
+                available_s: extent.seconds.0,
             });
         }
     }
-    metrics
+    hits
+}
+
+/// Sample consumption of every voice against one recording of `sample_seconds`
+/// rooted at `root_midi`: a failing metric per tone that outlasts it.
+///
+/// [`evaluate_static_checks`] runs the same integral against the zones of the
+/// target's `sampler.zones` instrument for the `overrun` rule.
+pub fn check_voice_sample_overruns(
+    part_id: &str,
+    tones: &[PerformedTone],
+    allocations: &[(u16, bool)],
+    root_midi: f64,
+    sample_seconds: Seconds,
+) -> Vec<GateMetric> {
+    let extent = SampleExtent {
+        root_midi,
+        seconds: sample_seconds,
+    };
+    overrunning_tones(tones, allocations, |_| Some(extent))
+        .into_iter()
+        .map(|hit| {
+            metric(
+                "sample.overrun",
+                &format!("{part_id}:voice#{}", hit.voice),
+                None,
+                hit.consumed_s,
+                Some(hit.available_s),
+                GateSeverity::Fail,
+            )
+        })
+        .collect()
 }
 
 fn metric(
@@ -84,59 +153,73 @@ fn metric(
         baseline_delta: None,
         threshold,
         severity,
+        location: None,
+        detail: None,
     }
 }
 
-struct ThresholdCheck {
+/// Judges `value` against the bound that was written. The threshold reported
+/// is the limit the value is closest to violating. A value that is not a
+/// finite number fails whatever the bound.
+pub(crate) fn bound_metric(
+    gate_id: &str,
+    target: &str,
+    section: Option<&str>,
     value: f64,
-    threshold: f64,
-    margin: f64,
-}
-
-impl ThresholdCheck {
-    fn minimum(value: f64, threshold: f64) -> Self {
-        Self {
-            value,
-            threshold,
-            margin: value - threshold,
-        }
-    }
-
-    fn maximum(value: f64, threshold: f64) -> Self {
-        Self {
-            value,
-            threshold,
-            margin: threshold - value,
-        }
-    }
-
-    fn into_metric(self, gate_id: &str, target: &str, section: Option<&str>) -> GateMetric {
-        let severity = if self.margin.is_nan() {
-            GateSeverity::Info
-        } else if self.margin < 0.0 {
-            GateSeverity::Fail
-        } else {
-            GateSeverity::Pass
-        };
-        metric(
+    bound: &GateBound,
+) -> GateMetric {
+    let threshold = Some(bound.nearest_limit(value));
+    if !value.is_finite() {
+        let mut failed = metric(
             gate_id,
             target,
             section,
-            self.value,
-            Some(self.threshold),
-            severity,
-        )
+            value,
+            threshold,
+            GateSeverity::Fail,
+        );
+        failed.detail = Some(GateDetail::Unevaluated(GateUnevaluated::NotFinite));
+        return failed;
     }
+    let severity = if bound.admits(value) {
+        GateSeverity::Pass
+    } else {
+        GateSeverity::Fail
+    };
+    metric(gate_id, target, section, value, threshold, severity)
 }
 
-fn range_check(value: f64, min: f64, max: f64) -> ThresholdCheck {
-    let lower = ThresholdCheck::minimum(value, min);
-    let upper = ThresholdCheck::maximum(value, max);
-    if lower.margin < upper.margin {
-        lower
-    } else {
-        upper
-    }
+/// A rule that produced no measurement, with the reason.
+fn unevaluated(
+    gate_id: &str,
+    target: &str,
+    section: Option<&str>,
+    severity: GateSeverity,
+    reason: GateUnevaluated,
+) -> GateMetric {
+    let mut m = metric(gate_id, target, section, 0.0, None, severity);
+    m.detail = Some(GateDetail::Unevaluated(reason));
+    m
+}
+
+/// A declaration none of whose rules could be evaluated: one failing
+/// `target.unresolved` metric whose value counts the rules it stands for.
+fn unresolved(
+    decl: &GateDecl,
+    section: Option<&str>,
+    rules: usize,
+    reason: GateUnevaluated,
+) -> GateMetric {
+    let mut m = unevaluated(
+        "target.unresolved",
+        &decl.target,
+        section,
+        GateSeverity::Fail,
+        reason,
+    );
+    m.value = rules as f64;
+    m.location = decl.location.clone();
+    m
 }
 
 /// Checks that no two sounding notes in `target` overlap by more than `max_overlap_ticks`.
@@ -204,25 +287,298 @@ pub fn check_monophonic(
     )
 }
 
-fn is_static_rule(rule: &GateRule) -> bool {
-    matches!(
-        rule,
-        GateRule::Prosody { .. }
-            | GateRule::PitchRange { .. }
-            | GateRule::Monophonic { .. }
-            | GateRule::SampleOverrun
-    )
+/// Everything the score and performance checks read.
+pub struct StaticCheckInput<'a> {
+    /// The topology that will be rendered; its `gates` are the declarations
+    /// evaluated, and its tracks, buses and devices resolve their targets.
+    pub topology: &'a SessionTopology,
+    pub parts: &'a BTreeMap<String, PartScore>,
+    pub performed: &'a BTreeMap<String, PerformedPart>,
+    /// `check <expr>` results from compilation.
+    pub assertions: &'a [CheckAssertionResult],
+    /// Directory that relative sample paths resolve against.
+    pub root_dir: &'a Path,
+}
+
+/// The tones of `performed` with a voice allocation each, allocating here when
+/// the caller passed none.
+fn allocations(performed: &PerformedPart) -> Cow<'_, [(u16, bool)]> {
+    let (tones, given) = performed;
+    if given.len() == tones.len() {
+        Cow::Borrowed(given)
+    } else {
+        Cow::Owned(allocate_voices(tones))
+    }
+}
+
+/// Tracks a declaration target names: the track of that id, or every track
+/// playing the part of that id.
+fn target_tracks<'a>(topology: &'a SessionTopology, target: &str) -> Vec<&'a TrackBinding> {
+    let by_id: Vec<_> = topology
+        .tracks
+        .iter()
+        .filter(|t| t.track_id == target)
+        .collect();
+    if !by_id.is_empty() {
+        return by_id;
+    }
+    topology
+        .tracks
+        .iter()
+        .filter(|t| t.part_id.as_deref() == Some(target))
+        .collect()
+}
+
+fn assertion_metric(assertion: &CheckAssertionResult) -> GateMetric {
+    let file = Path::new(&assertion.file)
+        .file_name()
+        .map_or_else(|| assertion.file.clone(), |n| n.to_string_lossy().into_owned());
+    let target = if assertion.line > 0 {
+        format!("{file}:{}", assertion.line)
+    } else {
+        file
+    };
+    // A failed numeric comparison reports its sides as value and threshold.
+    let (value, threshold) = match assertion.operands {
+        Some((lhs, rhs)) => (lhs, Some(rhs)),
+        None => (f64::from(u8::from(assertion.passed)), None),
+    };
+    let severity = if assertion.passed {
+        GateSeverity::Pass
+    } else {
+        GateSeverity::Fail
+    };
+    let mut m = metric("assert", &target, None, value, threshold, severity);
+    m.location = Some(SourceLocation {
+        file: assertion.file.clone(),
+        span: assertion.span,
+    });
+    m.detail = Some(GateDetail::Assertion {
+        message: assertion.message.clone(),
+        comparison: assertion.comparison.clone(),
+    });
+    m
+}
+
+/// Evaluates every score and performance rule of `input.topology.gates`, the
+/// `check <expr>` assertions, and sampler zone coverage of every track.
+///
+/// - A declaration whose target is not a part, track, bus or `master` fails
+///   with `target.unresolved`, whatever kinds of rule it holds.
+/// - A score rule on a target with no bound part fails with `target.unresolved`.
+/// - `overrun` and `zone_coverage` read the zones of the target's
+///   `sampler.zones` instrument; on any other instrument they report a warning.
+/// - A track whose part sends notes that no zone of its `sampler.zones`
+///   instrument answers gets a `zone_coverage` warning without being declared.
+/// - Each assertion becomes an `assert` metric that fails when it is false.
+///
+/// Acoustic rules are left to [`evaluate_acoustic_checks`].
+pub fn evaluate_static_checks(input: &StaticCheckInput<'_>) -> Vec<GateMetric> {
+    let mut metrics = evaluate_static(input, true);
+    metrics.extend(input.assertions.iter().map(assertion_metric));
+    metrics
+}
+
+fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateMetric> {
+    let topology = input.topology;
+    let mut lengths = samples::SampleLengths::new(input.root_dir);
+    let mut metrics = Vec::new();
+    let mut coverage_declared: Vec<&str> = Vec::new();
+
+    for decl in &topology.gates {
+        let target = decl.target.as_str();
+        let track = topology.tracks.iter().find(|t| t.track_id == target);
+        let part_id = if input.performed.contains_key(target) {
+            Some(target)
+        } else {
+            track
+                .and_then(|t| t.part_id.as_deref())
+                .filter(|part_id| input.performed.contains_key(*part_id))
+        };
+        let static_rules = decl.rules.iter().filter(|r| r.is_static()).count();
+        let known = part_id.is_some()
+            || track.is_some()
+            || target == "master"
+            || topology.buses.iter().any(|b| b.bus_id == target)
+            || input.parts.contains_key(target)
+            || topology
+                .tracks
+                .iter()
+                .any(|t| t.part_id.as_deref() == Some(target));
+        if !known && (knows_buses || static_rules > 0) {
+            metrics.push(unresolved(
+                decl,
+                None,
+                decl.rules.len(),
+                GateUnevaluated::UnknownTarget,
+            ));
+            continue;
+        }
+        if static_rules == 0 {
+            continue;
+        }
+        let Some(part_id) = part_id else {
+            metrics.push(unresolved(
+                decl,
+                None,
+                static_rules,
+                GateUnevaluated::NoBoundPart,
+            ));
+            continue;
+        };
+        let performed = &input.performed[part_id];
+        let tones = &performed.0;
+        let from = metrics.len();
+        for (index, rule) in decl.rules.iter().enumerate() {
+            let rule_from = metrics.len();
+            match rule {
+                GateRule::Prosody { max_phrase_s } => {
+                    if let Some(part) = input.parts.get(part_id) {
+                        let mut prosody =
+                            check_part_prosody(part, tones, &topology.spine, *max_phrase_s);
+                        for m in &mut prosody {
+                            m.target = decl.target.clone();
+                        }
+                        metrics.extend(prosody);
+                    } else {
+                        metrics.push(unevaluated(
+                            "prosody.max_phrase",
+                            target,
+                            None,
+                            GateSeverity::Fail,
+                            GateUnevaluated::NoBoundPart,
+                        ));
+                    }
+                }
+                GateRule::PitchRange { bound } => {
+                    metrics.push(check_pitch_range(target, tones, bound));
+                }
+                GateRule::Monophonic { max_overlap_ticks } => {
+                    metrics.push(check_monophonic(
+                        target,
+                        input.parts.get(part_id),
+                        tones,
+                        *max_overlap_ticks,
+                    ));
+                }
+                GateRule::SampleOverrun | GateRule::ZoneCoverage => {
+                    let overrun = matches!(rule, GateRule::SampleOverrun);
+                    let gate_id = if overrun {
+                        "sample.overrun"
+                    } else {
+                        coverage_declared.push(target);
+                        "zone_coverage"
+                    };
+                    let voices = allocations(performed);
+                    let mut notes = Vec::new();
+                    let mut samplers = 0;
+                    let mut unreadable = false;
+                    for zones in target_tracks(topology, target)
+                        .into_iter()
+                        .filter_map(|t| zones::zone_sampler(topology, t))
+                    {
+                        samplers += 1;
+                        if overrun {
+                            let found = zones::zone_overruns(zones, tones, &voices, &mut lengths);
+                            unreadable |= found.unreadable;
+                            notes.extend(found.notes);
+                        } else {
+                            notes.extend(zones::uncovered_notes(zones, tones, &voices));
+                        }
+                    }
+                    metrics.push(if samplers == 0 {
+                        unevaluated(
+                            gate_id,
+                            target,
+                            None,
+                            GateSeverity::Warn,
+                            GateUnevaluated::NotZoneSampler,
+                        )
+                    } else if notes.is_empty() && unreadable {
+                        unevaluated(
+                            gate_id,
+                            target,
+                            None,
+                            GateSeverity::Warn,
+                            GateUnevaluated::SampleUnreadable,
+                        )
+                    } else {
+                        note_count_metric(gate_id, target, notes, GateSeverity::Fail)
+                    });
+                }
+                GateRule::Lufs { .. }
+                | GateRule::Lra { .. }
+                | GateRule::TruePeak { .. }
+                | GateRule::CrestFactor { .. }
+                | GateRule::LtasBand { .. }
+                | GateRule::MidSideRatio { .. }
+                | GateRule::SubMonoCorr { .. }
+                | GateRule::StemNull { .. } => {}
+            }
+            for m in &mut metrics[rule_from..] {
+                m.location = decl.rule_location(index).cloned();
+            }
+        }
+        debug_assert!(metrics.len() - from >= static_rules);
+    }
+
+    // Undeclared zone coverage: a note no zone answers is dropped by the sampler.
+    for track in &topology.tracks {
+        let (Some(zones), Some(part_id)) = (
+            zones::zone_sampler(topology, track),
+            track.part_id.as_deref(),
+        ) else {
+            continue;
+        };
+        if coverage_declared.contains(&track.track_id.as_str())
+            || coverage_declared.contains(&part_id)
+        {
+            continue;
+        }
+        let Some(performed) = input.performed.get(part_id) else {
+            continue;
+        };
+        let notes = zones::uncovered_notes(zones, &performed.0, &allocations(performed));
+        if !notes.is_empty() {
+            metrics.push(note_count_metric(
+                "zone_coverage",
+                &track.track_id,
+                notes,
+                GateSeverity::Warn,
+            ));
+        }
+    }
+    metrics
+}
+
+/// A count of offending notes against a limit of zero, naming the first few.
+fn note_count_metric(
+    gate_id: &str,
+    target: &str,
+    mut notes: Vec<muz_types::GateNote>,
+    when_any: GateSeverity,
+) -> GateMetric {
+    let count = notes.len();
+    let severity = if count == 0 {
+        GateSeverity::Pass
+    } else {
+        when_any
+    };
+    let mut m = metric(gate_id, target, None, count as f64, Some(0.0), severity);
+    if count > 0 {
+        notes.sort_by_key(|n| n.tick);
+        notes.truncate(zones::MAX_DETAIL_NOTES);
+        m.detail = Some(GateDetail::Notes(notes));
+    }
+    m
 }
 
 /// Evaluate score and performance rules for the declared parts or tracks.
 ///
-/// Resolves each `decl.target` first directly against `performed` (part id), then via
-/// `tracks` (`TrackBinding::track_id` -> `TrackBinding::part_id`). Declarations with
-/// static rules whose target resolves to neither a part nor a track with a bound part
-/// emit a `target.unresolved` warning metric rather than silently returning no metrics.
-///
-/// Sample overruns require asset root and duration. Resolve those inputs before
-/// calling [`check_voice_sample_overruns`].
+/// This entry point sees neither buses, devices nor assertions: `overrun` and
+/// `zone_coverage` report that they have no zone sampler, and only
+/// declarations holding a score rule are checked for an unknown target.
+/// Prefer [`evaluate_static_checks`].
 #[allow(clippy::type_complexity)]
 pub fn evaluate_static_gates_with_tracks(
     decls: &[GateDecl],
@@ -231,73 +587,26 @@ pub fn evaluate_static_gates_with_tracks(
     performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
     spine: &FormSpine,
 ) -> Vec<GateMetric> {
-    let mut metrics = Vec::new();
-    for decl in decls {
-        if !decl.rules.iter().any(is_static_rule) {
-            continue;
-        }
-        let resolved_part_id = if performed.contains_key(&decl.target) {
-            Some(decl.target.as_str())
-        } else {
-            tracks
-                .iter()
-                .find(|t| t.track_id == decl.target)
-                .and_then(|t| t.part_id.as_deref())
-                .filter(|part_id| performed.contains_key(*part_id))
-        };
-        let Some(part_id) = resolved_part_id else {
-            metrics.push(metric(
-                "target.unresolved",
-                &decl.target,
-                None,
-                1.0,
-                None,
-                GateSeverity::Warn,
-            ));
-            continue;
-        };
-        let (tones, _) = &performed[part_id];
-        for rule in &decl.rules {
-            match *rule {
-                GateRule::Prosody { max_phrase_s } => {
-                    if let Some(part) = parts.get(part_id) {
-                        let mut prosody = check_part_prosody(part, tones, spine, max_phrase_s);
-                        for m in &mut prosody {
-                            m.target = decl.target.clone();
-                        }
-                        metrics.extend(prosody);
-                    }
-                }
-                GateRule::PitchRange { min_midi, max_midi } => {
-                    metrics.extend(check_pitch_range(&decl.target, tones, min_midi, max_midi));
-                }
-                GateRule::Monophonic { max_overlap_ticks } => {
-                    metrics.push(check_monophonic(
-                        &decl.target,
-                        parts.get(part_id),
-                        tones,
-                        max_overlap_ticks,
-                    ));
-                }
-                GateRule::SampleOverrun => metrics.push(metric(
-                    "sample.overrun",
-                    &decl.target,
-                    None,
-                    f64::NAN,
-                    None,
-                    GateSeverity::Info,
-                )),
-                _ => {}
-            }
-        }
-    }
-    metrics
+    let topology = SessionTopology {
+        spine: spine.clone(),
+        tracks: tracks.to_vec(),
+        gates: decls.to_vec(),
+        ..SessionTopology::default()
+    };
+    evaluate_static(
+        &StaticCheckInput {
+            topology: &topology,
+            parts,
+            performed,
+            assertions: &[],
+            root_dir: Path::new(""),
+        },
+        false,
+    )
 }
 
 /// Evaluate score and performance rules for the declared parts.
-///
-/// Sample overruns require asset root and duration. Resolve those inputs before
-/// calling [`check_voice_sample_overruns`].
+/// See [`evaluate_static_gates_with_tracks`].
 #[allow(clippy::type_complexity)]
 pub fn evaluate_static_gates(
     decls: &[GateDecl],
@@ -308,7 +617,92 @@ pub fn evaluate_static_gates(
     evaluate_static_gates_with_tracks(decls, &[], parts, performed, spine)
 }
 
+/// Measures the acoustic rules of one declaration against one render. Rules
+/// outside `section`'s scope and score rules produce nothing; every other rule
+/// produces exactly one metric.
+fn measure_acoustic_rules(
+    decl: &GateDecl,
+    section: Option<&str>,
+    (left, right): (&[f32], &[f32]),
+    sample_rate: u32,
+    reference: Option<(&[f32], &[f32])>,
+    metrics: &mut Vec<GateMetric>,
+) {
+    let target = decl.target.as_str();
+    let measurements = std::cell::OnceCell::new();
+    let audio = || measurements.get_or_init(|| AudioMeasurements::new(left, right, sample_rate));
+    for (index, rule) in decl.rules.iter().enumerate() {
+        if !rule.scope().is_some_and(|scope| scope.applies_to(section)) {
+            continue;
+        }
+        let ltas_id;
+        let (id, value, bound) = match rule {
+            GateRule::Lufs { bound, .. } => ("lufs", audio().integrated_lufs, bound),
+            GateRule::Lra { bound, .. } => ("lra", audio().lra_lu, bound),
+            GateRule::TruePeak { bound, .. } => ("true_peak", audio().true_peak_dbtp, bound),
+            GateRule::CrestFactor { bound, .. } => ("crest", audio().crest_db, bound),
+            GateRule::LtasBand {
+                low_hz,
+                high_hz,
+                bound,
+                ..
+            } => {
+                // Include the frequency interval in the key for baseline matching.
+                ltas_id = format!("ltas.{low_hz}-{high_hz}");
+                (
+                    ltas_id.as_str(),
+                    audio().ltas_band_db(*low_hz, *high_hz),
+                    bound,
+                )
+            }
+            GateRule::MidSideRatio { bound, .. } => ("ms_ratio", audio().mid_side_db, bound),
+            GateRule::SubMonoCorr {
+                cutoff_hz, bound, ..
+            } => (
+                "sub_mono_corr",
+                audio().sub_mono_correlation(*cutoff_hz),
+                bound,
+            ),
+            GateRule::StemNull { bound, .. } => {
+                let Some((ref_l, ref_r)) = reference else {
+                    let mut m = unevaluated(
+                        "stem_null",
+                        target,
+                        section,
+                        GateSeverity::Warn,
+                        GateUnevaluated::NoReference,
+                    );
+                    m.location = decl.rule_location(index).cloned();
+                    metrics.push(m);
+                    continue;
+                };
+                (
+                    "stem_null",
+                    stem_null_diff_db(left, right, ref_l, ref_r),
+                    bound,
+                )
+            }
+            GateRule::Prosody { .. }
+            | GateRule::PitchRange { .. }
+            | GateRule::SampleOverrun
+            | GateRule::Monophonic { .. }
+            | GateRule::ZoneCoverage => continue,
+        };
+        let mut m = bound_metric(id, target, section, value, bound);
+        if !audio().is_valid() {
+            m.severity = GateSeverity::Fail;
+            m.detail = Some(GateDetail::Unevaluated(GateUnevaluated::InvalidAudio));
+        }
+        m.location = decl.rule_location(index).cloned();
+        metrics.push(m);
+    }
+}
+
 /// Evaluate acoustic declarations for one rendered target and optional section.
+///
+/// `reference_stem` is the signal `stem_null` rules compare the render with;
+/// without one they report a warning. Declarations on other targets are not
+/// looked at: use [`evaluate_acoustic_checks`] to account for every declaration.
 pub fn evaluate_acoustic_gates(
     decls: &[GateDecl],
     target: &str,
@@ -318,59 +712,94 @@ pub fn evaluate_acoustic_gates(
     sample_rate: u32,
     reference_stem: Option<(&[f32], &[f32])>,
 ) -> Vec<GateMetric> {
-    use GateRule::*;
-    use ThresholdCheck as Check;
-
-    let measurements = std::cell::OnceCell::new();
-    let audio = || measurements.get_or_init(|| AudioMeasurements::new(left, right, sample_rate));
     let mut metrics = Vec::new();
-    for rule in decls
-        .iter()
-        .filter(|decl| decl.target == target)
-        .flat_map(|decl| &decl.rules)
-    {
-        let (id, check) = match *rule {
-            LufsRange { min_lufs, max_lufs } => (
-                "lufs",
-                range_check(audio().integrated_lufs, min_lufs, max_lufs),
-            ),
-            LraMax { max_lu } => ("lra", Check::maximum(audio().lra_lu, max_lu)),
-            TruePeakMax { max_dbtp } => (
-                "true_peak",
-                Check::maximum(audio().true_peak_dbtp, max_dbtp),
-            ),
-            CrestFactorMin { min_db } => ("crest", Check::minimum(audio().crest_db, min_db)),
-            LtasBand {
-                low_hz,
-                high_hz,
-                min_db,
-                max_db,
-            } => {
-                // Include the frequency interval in the key for baseline matching.
-                let id = format!("ltas.{low_hz}-{high_hz}");
-                let check = range_check(audio().ltas_band_db(low_hz, high_hz), min_db, max_db);
-                metrics.push(check.into_metric(&id, target, section));
-                continue;
+    for decl in decls.iter().filter(|decl| decl.target == target) {
+        measure_acoustic_rules(
+            decl,
+            section,
+            (left, right),
+            sample_rate,
+            reference_stem,
+            &mut metrics,
+        );
+    }
+    metrics
+}
+
+/// One render of a piece or section, for the acoustic rules of its topology.
+pub struct AcousticCheckInput<'a> {
+    /// The rendered topology; its `gates` are the declarations evaluated.
+    pub topology: &'a SessionTopology,
+    /// The rendered section occurrence, or `None` for the whole piece.
+    pub section: Option<&'a str>,
+    pub sample_rate: u32,
+    pub master: (&'a [f32], &'a [f32]),
+    /// Rendered outputs by track id and by bus id.
+    pub stems: &'a BTreeMap<String, StereoSignal>,
+    /// Signals that `stem_null` rules compare against, by declaration target
+    /// (`master`, a track id, a bus id or a part id).
+    pub references: &'a BTreeMap<String, StereoSignal>,
+}
+
+/// Evaluates every acoustic rule of `input.topology.gates` whose scope covers
+/// the render. Each such rule yields one metric.
+///
+/// A target resolves to `master`, to the stem of its track or bus id, or, for
+/// a part id, to the stem of the one track playing that part. A declaration
+/// whose target has no rendered signal fails with `target.unresolved`: an
+/// unknown name, a part on no track or on several, or a track or bus that
+/// was not captured.
+pub fn evaluate_acoustic_checks(input: &AcousticCheckInput<'_>) -> Vec<GateMetric> {
+    let topology = input.topology;
+    let mut metrics = Vec::new();
+    for decl in &topology.gates {
+        let in_scope = decl
+            .rules
+            .iter()
+            .filter(|r| r.scope().is_some_and(|s| s.applies_to(input.section)))
+            .count();
+        if in_scope == 0 {
+            continue;
+        }
+        let target = decl.target.as_str();
+        let stem = |id: &str| input.stems.get(id).map(|(l, r)| (l.as_slice(), r.as_slice()));
+        let part_tracks: Vec<&TrackBinding> = topology
+            .tracks
+            .iter()
+            .filter(|t| t.part_id.as_deref() == Some(target))
+            .collect();
+        let signal = if target == "master" {
+            Ok(input.master)
+        } else if let Some(found) = stem(target) {
+            Ok(found)
+        } else if topology.tracks.iter().any(|t| t.track_id == target)
+            || topology.buses.iter().any(|b| b.bus_id == target)
+        {
+            Err(GateUnevaluated::NotRendered)
+        } else {
+            match part_tracks.as_slice() {
+                [only] => stem(&only.track_id).ok_or(GateUnevaluated::NotRendered),
+                [] => Err(GateUnevaluated::NotRendered),
+                _ => Err(GateUnevaluated::PartNotOnOneTrack),
             }
-            MidSideRatio { min_db, max_db } => {
-                ("ms_ratio", range_check(audio().mid_side_db, min_db, max_db))
-            }
-            SubMonoCorr {
-                cutoff_hz,
-                min_corr,
-            } => (
-                "sub_mono_corr",
-                Check::minimum(audio().sub_mono_correlation(cutoff_hz), min_corr),
-            ),
-            StemNull { max_diff_db } => {
-                let diff = reference_stem.map_or(f64::NAN, |(ref_l, ref_r)| {
-                    stem_null_diff_db(left, right, ref_l, ref_r)
-                });
-                ("stem_null", Check::maximum(diff, max_diff_db))
-            }
-            Prosody { .. } | PitchRange { .. } | SampleOverrun | Monophonic { .. } => continue,
         };
-        metrics.push(check.into_metric(id, target, section));
+        match signal {
+            Ok(signal) => {
+                let reference = input
+                    .references
+                    .get(target)
+                    .map(|(l, r)| (l.as_slice(), r.as_slice()));
+                measure_acoustic_rules(
+                    decl,
+                    input.section,
+                    signal,
+                    input.sample_rate,
+                    reference,
+                    &mut metrics,
+                );
+            }
+            Err(reason) => metrics.push(unresolved(decl, input.section, in_scope, reason)),
+        }
     }
     metrics
 }
@@ -479,3 +908,11 @@ mod tests {
 
 #[cfg(test)]
 mod verification;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod S_checks_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod S_checks_verify_tests;

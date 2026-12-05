@@ -146,11 +146,27 @@ pub struct PartPerformanceData {
 }
 
 /// Result of a programmatic `check <bool_expr>` assertion evaluated during compilation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A false assertion is recorded here with `passed == false`; it does not stop
+/// compilation. `muz-gates` turns each record into a `GateMetric`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckAssertionResult {
     pub passed: bool,
-    pub message: String,
+    /// The message written after the expression, if any.
+    pub message: Option<String>,
     pub file: String,
+    #[serde(default)]
+    pub span: muz_types::ByteSpan,
+    /// 1-based source line of the assertion; 0 when the source text is unavailable.
+    #[serde(default)]
+    pub line: u32,
+    /// Both sides of a failed comparison, rendered as `.mz` values.
+    #[serde(default)]
+    pub comparison: Option<muz_types::GateComparison>,
+    /// Left and right operands of a failed comparison when both are numbers,
+    /// with tick counts read as quarter-note beats.
+    #[serde(default)]
+    pub operands: Option<(f64, f64)>,
 }
 
 /// Helper for mapping a standard articulation name to default gate scaling, velocity multiplier,
