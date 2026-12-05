@@ -204,7 +204,7 @@ fn a_span_render_is_the_window_of_the_full_render_or_a_labelled_preview() {
     assert!(matches!(preview.exactness, Exactness::Preview { .. }));
     let bad = RenderRequest {
         scope: RenderScope::Span {
-            frames: 10..5,
+            frames: std::ops::Range { start: 10, end: 5 },
             mode: SectionMode::Exact,
         },
         ..RenderRequest::full()

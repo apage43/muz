@@ -15,8 +15,10 @@ pub(crate) fn read_float_wav(path: &Path) -> (Vec<f32>, Vec<f32>) {
         let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
         if id == b"data" {
             let samples: Vec<f32> = bytes[at + 8..at + 8 + len]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             let left = samples.iter().step_by(2).copied().collect();
             let right = samples.iter().skip(1).step_by(2).copied().collect();
