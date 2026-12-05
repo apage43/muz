@@ -87,6 +87,21 @@ impl DimHint {
             UnitSuffix::Ticks | UnitSuffix::Beats => Self::Ticks,
         }
     }
+
+    /// The dimension's name in diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "plain number",
+            Self::Ticks => "score time",
+            Self::Seconds => "time in seconds",
+            Self::Hz => "frequency",
+            Self::Db => "level in dB",
+            Self::Ratio => "ratio",
+            Self::Bpm => "tempo",
+            Self::Semitones => "interval",
+            Self::Pitch => "pitch",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -828,6 +843,32 @@ impl Evaluator {
         Err(message)
     }
 
+    /// The dimension shared by two arguments of `function`. A plain number
+    /// adopts the other's dimension; two different dimensions are an error.
+    fn common_dim(&mut self, function: &'static str, a: DimHint, b: DimHint) -> Result<DimHint, String> {
+        match (a, b) {
+            (DimHint::None, d) | (d, DimHint::None) => Ok(d),
+            (x, y) if x == y => Ok(x),
+            (x, y) => self.fail(EvalErrorKind::DimensionMismatch {
+                function,
+                lhs: x.label(),
+                rhs: y.label(),
+            }),
+        }
+    }
+
+    /// `result` of `function` applied to `input`, or an error when it overflowed.
+    fn finite_result(&mut self, function: &'static str, input: f64, result: f64) -> Result<Value, String> {
+        if result.is_finite() || !input.is_finite() {
+            Ok(Value::num(result))
+        } else {
+            self.fail(EvalErrorKind::MathOverflow {
+                function,
+                value: input,
+            })
+        }
+    }
+
     /// Notes where an error is passing through, innermost expression first.
     fn locate_error(&mut self, message: &str, span: ByteSpan) {
         if self
@@ -1218,20 +1259,7 @@ impl Evaluator {
                 }
             },
             Value::Curve(c) => match field {
-                "points" => Ok(Value::list(
-                    c.points
-                        .iter()
-                        .map(|(x, y)| {
-                            Value::list(vec![
-                                Value::Num {
-                                    value: *x,
-                                    dim: c.x_dim,
-                                },
-                                Value::num(*y),
-                            ])
-                        })
-                        .collect(),
-                )),
+                "points" => Ok(curve_points_value(&c)),
                 _ => self.fail(EvalErrorKind::MissingField {
                     field: field.to_owned(),
                     available: vec!["points".to_owned()],
@@ -2850,7 +2878,7 @@ impl Evaluator {
             }
             "has" => {
                 let ok = match (pos.first(), pos.get(1)) {
-                    (Some(Value::Record(m)), Some(Value::Str(k))) => m.contains_key(k),
+                    (Some(v), Some(Value::Str(k))) => lenient_field(v, k).is_some(),
                     (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
                         let i = value.round() as i64;
                         let i = if i < 0 { i + xs.len() as i64 } else { i };
@@ -2863,9 +2891,7 @@ impl Evaluator {
             "get" => {
                 let def = pos.get(2).cloned().unwrap_or(Value::Null);
                 let val = match (pos.first(), pos.get(1)) {
-                    (Some(Value::Record(m)), Some(Value::Str(k))) => {
-                        m.get(k).cloned().unwrap_or(def)
-                    }
+                    (Some(v), Some(Value::Str(k))) => lenient_field(v, k).unwrap_or(def),
                     (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
                         let i = value.round() as i64;
                         let i = if i < 0 { i + xs.len() as i64 } else { i };
@@ -2942,7 +2968,6 @@ impl Evaluator {
             Some(Value::Num { dim, .. }) => *dim,
             _ => DimHint::None,
         };
-        let merge_dim = |a: DimHint, b: DimHint| if a != DimHint::None { a } else { b };
         match name {
             "min" | "max" => {
                 // The result keeps the dimension of its arguments (`min(1beats, 2beats)`).
@@ -2951,7 +2976,8 @@ impl Evaluator {
                 for v in &pos[1..] {
                     let x = v.as_f64().unwrap_or(value);
                     value = if name == "min" { value.min(x) } else { value.max(x) };
-                    dim = merge_dim(dim, val_dim(Some(v)));
+                    let function = if name == "min" { "min" } else { "max" };
+                    dim = self.common_dim(function, dim, val_dim(Some(v)))?;
                 }
                 return Ok(Value::Num { value, dim });
             }
@@ -2966,10 +2992,8 @@ impl Evaluator {
                 let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let lo = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0);
                 let hi = pos.get(2).and_then(Value::as_f64).unwrap_or(1.0);
-                let dim = merge_dim(
-                    val_dim(pos.first()),
-                    merge_dim(val_dim(pos.get(1)), val_dim(pos.get(2))),
-                );
+                let bounds = self.common_dim("clamp", val_dim(pos.get(1)), val_dim(pos.get(2)))?;
+                let dim = self.common_dim("clamp", val_dim(pos.first()), bounds)?;
                 // `f64::clamp` panics on these bounds.
                 if lo > hi || lo.is_nan() || hi.is_nan() {
                     return self.fail(EvalErrorKind::ClampBounds { lo, hi });
@@ -2989,8 +3013,12 @@ impl Evaluator {
                 return Ok(Value::num(y.atan2(x)));
             }
             "tanh" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).tanh())),
-            "exp" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).exp())),
-            "exp2" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).exp2())),
+            "exp" | "exp2" => {
+                let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let result = if name == "exp" { x.exp() } else { x.exp2() };
+                let function = if name == "exp" { "exp" } else { "exp2" };
+                return self.finite_result(function, x, result);
+            }
             "log" | "ln" | "log2" => {
                 let x = pos.first().and_then(Value::as_f64).unwrap_or(1.0);
                 if x.is_nan() || x <= 0.0 {
@@ -3020,7 +3048,7 @@ impl Evaluator {
                         value: a,
                     });
                 }
-                return Ok(Value::num(result));
+                return self.finite_result("pow", a, result);
             }
             "floor" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).floor())),
             "ceil" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).ceil())),
@@ -3055,7 +3083,7 @@ impl Evaluator {
             }
             "db_to_lin" | "gain_of" => {
                 let db = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
-                return Ok(Value::num(10.0_f64.powf(db / 20.0)));
+                return self.finite_result("db_to_lin", db, 10.0_f64.powf(db / 20.0));
             }
             "lin_to_db" | "db_of" => {
                 let lin = pos.first().and_then(Value::as_f64).unwrap_or(1.0);
@@ -5775,6 +5803,40 @@ fn splitmix64(state: u64) -> u64 {
 
 /// Fills `{}` and `{:.N}` placeholders of `template` with `args`, in order.
 /// `{{` and `}}` are literal braces.
+/// A curve's breakpoints as `[[x, y], ...]`, the value of `curve.points`.
+fn curve_points_value(c: &CurveVal) -> Value {
+    Value::list(
+        c.points
+            .iter()
+            .map(|(x, y)| {
+                Value::list(vec![
+                    Value::Num {
+                        value: *x,
+                        dim: c.x_dim,
+                    },
+                    Value::num(*y),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// `value.field` when the value has that field, for the lenient `has` and
+/// `get`: records, imported modules, a curve's `points` and a pattern's
+/// `span` and `notes`. Any other value has no fields.
+fn lenient_field(value: &Value, field: &str) -> Option<Value> {
+    match value {
+        Value::Record(m) | Value::Module(m) => m.get(field).cloned(),
+        Value::Curve(c) if field == "points" => Some(curve_points_value(c)),
+        Value::Pattern(p) => match field {
+            "span" => Some(Value::ticks(p.span_ticks)),
+            "notes" => Some(Value::list(p.notes.iter().map(PatternNote::to_record).collect())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKind> {
     let malformed = |found: &'static str| EvalErrorKind::ArgumentType {
         callee: "format".to_owned(),

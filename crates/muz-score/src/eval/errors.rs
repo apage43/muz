@@ -80,9 +80,20 @@ pub enum EvalErrorKind {
         function: &'static str,
         value: f64,
     },
+    /// A math function whose result does not fit in a finite number.
+    MathOverflow {
+        function: &'static str,
+        value: f64,
+    },
     ClampBounds {
         lo: f64,
         hi: f64,
+    },
+    /// Arguments of `min`, `max` or `clamp` with different dimensions.
+    DimensionMismatch {
+        function: &'static str,
+        lhs: &'static str,
+        rhs: &'static str,
     },
     /// `fail(message)` called from `.mz` code.
     Failed {
@@ -130,13 +141,14 @@ impl EvalErrorKind {
             Self::NoFields { .. } => "E0332",
             Self::OperandType { .. } => "E0333",
             Self::DivisionByZero { .. } => "E0334",
-            Self::MathDomain { .. } => "E0335",
+            Self::MathDomain { .. } | Self::MathOverflow { .. } => "E0335",
             Self::ClampBounds { .. } => "E0336",
             Self::Failed { .. } => "E0337",
             Self::AutomationNotCurve { .. } | Self::AutomationEndpoint { .. } => "E0338",
             Self::AutomationEmptyCurve => "E0339",
             Self::UnknownDevice { .. } => "E0340",
             Self::UnknownDeviceParameter { .. } => "E0341",
+            Self::DimensionMismatch { .. } => "E0342",
             Self::Other => return None,
         })
     }
@@ -226,6 +238,12 @@ impl EvalErrorKind {
             Self::DivisionByZero { op } => format!("{op} by zero"),
             Self::MathDomain { function, value } => {
                 format!("`{function}` is undefined for {value}")
+            }
+            Self::MathOverflow { function, value } => {
+                format!("`{function}` of {value} is too large to represent")
+            }
+            Self::DimensionMismatch { function, lhs, rhs } => {
+                format!("`{function}` cannot compare a {lhs} with a {rhs}")
             }
             Self::ClampBounds { lo, hi } => {
                 format!("`clamp` lower bound {lo} is above its upper bound {hi}")

@@ -722,3 +722,69 @@ fn an_error_inside_an_imported_function_points_at_both_files() {
     assert!(d.message.contains("index 0 is out of range"), "{}", d.message);
     assert!(d.message.contains("lib.mz"), "{}", d.message);
 }
+
+#[test]
+fn has_and_get_are_lenient_for_every_value_with_fields() {
+    // `std/automation.mz` takes a curve or a constant level; telling them apart
+    // must not read `.points` of a number.
+    assert!(is_true(
+        "let c = curve([[0beats, -3.0], [4beats, -6.0]])\nlet probe = has(c, \"points\") && !has(-6dB, \"points\")"
+    ));
+    assert_eq!(number("let c = curve([[0beats, -3.0]])\nlet probe = len(get(c, \"points\", []))"), 1.0);
+    assert_eq!(number("let probe = len(get(-6dB, \"points\", []))"), 0.0);
+    assert!(is_true(
+        "let p = note(c4, 2beats)\nlet probe = get(p, \"span\", 0) == 2beats && !has(p, \"pitch\")"
+    ));
+    assert!(is_true("let probe = !has([1, 2], \"start\") && get(null, \"a\", 4) == 4"));
+}
+
+#[test]
+fn min_max_and_clamp_reject_mixed_dimensions() {
+    let (error, text) = failure("let probe = min(1s, 2Hz)");
+    assert_eq!(text, "min(1s, 2Hz)");
+    assert_eq!(error.code(), Some("E0342"));
+    assert_eq!(
+        error.kind,
+        EvalErrorKind::DimensionMismatch {
+            function: "min",
+            lhs: "time in seconds",
+            rhs: "frequency",
+        }
+    );
+    assert!(matches!(
+        kind("let probe = max(-6dB, 1beats)"),
+        EvalErrorKind::DimensionMismatch { function: "max", .. }
+    ));
+    assert!(matches!(
+        kind("let probe = clamp(1beats, 0s, 2s)"),
+        EvalErrorKind::DimensionMismatch { function: "clamp", .. }
+    ));
+    // A plain number beside a dimensioned value takes its dimension.
+    assert!(matches!(value("let probe = max(0, -6dB)"), Value::Num { value, dim: DimHint::Db } if value == 0.0));
+    assert!(matches!(
+        value("let probe = clamp(3beats, 0, 2beats)"),
+        Value::Num { dim: DimHint::Ticks, .. }
+    ));
+}
+
+#[test]
+fn math_that_overflows_is_an_error_not_infinity() {
+    let (error, text) = failure("let probe = [exp(1000)]");
+    assert_eq!(text, "exp(1000)");
+    assert_eq!(error.code(), Some("E0335"));
+    assert_eq!(
+        error.kind,
+        EvalErrorKind::MathOverflow {
+            function: "exp",
+            value: 1000.0,
+        }
+    );
+    assert!(matches!(kind("let probe = exp2(5000)"), EvalErrorKind::MathOverflow { function: "exp2", .. }));
+    assert!(matches!(kind("let probe = pow(10, 400)"), EvalErrorKind::MathOverflow { function: "pow", .. }));
+    assert!(matches!(
+        kind("let probe = db_to_lin(7000)"),
+        EvalErrorKind::MathOverflow { function: "db_to_lin", .. }
+    ));
+    assert!(number("let probe = exp(1)") > 2.71);
+    assert_eq!(number("let probe = exp(-1000)"), 0.0);
+}

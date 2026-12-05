@@ -136,6 +136,109 @@ fn std_functions_built_on_group_by_work() {
     assert_eq!(ws.part_performance["p"].gestures.len(), 5);
 }
 
+/// A sample argument for a required parameter, from its type annotation or,
+/// for the common pattern-taking helpers, its name. `None` when no sensible
+/// sample exists, in which case the function is not probed.
+fn sample_argument(param: &muz_syntax::ParamDecl) -> Option<&'static str> {
+    if let Some(ty) = &param.ty {
+        return match ty.name.as_str() {
+            "Pattern" => Some("__probe_pattern"),
+            "Int" => Some("2"),
+            "Db" => Some("-6dB"),
+            "Time" => Some("0.5beats"),
+            "Bpm" => Some("120bpm"),
+            "Freq" => Some("440Hz"),
+            "Ratio" => Some("50%"),
+            _ => None,
+        };
+    }
+    match param.name.name.as_str() {
+        "pattern" | "p" | "pat" | "motif" | "mel" | "melody" | "phrase" | "line" | "ch"
+        | "chords" => Some("__probe_pattern"),
+        "harmony" => Some("__probe_pattern"),
+        "syllables" => Some("[\"la\", \"~\", \"di\"]"),
+        "base_curve" => Some("-6dB"),
+        "windows" => Some("[[1beats, 2beats], { start: 4beats, end: 6beats }]"),
+        "low_midi" => Some("48"),
+        "high_midi" => Some("84"),
+        "max_beats" | "expected_beats" => Some("4beats"),
+        _ => None,
+    }
+}
+
+/// Calls every `fn` and `patch` of every `std/` and `packs/` module that can be
+/// called with its defaults (or with a sample pattern for its pattern
+/// parameter). Importing a module evaluates none of its function bodies, so
+/// without this a body that relied on the old lenient evaluator (reading a
+/// field of a non-record, calling a misspelled builtin) would only fail in a
+/// user's piece.
+#[test]
+fn every_std_and_packs_function_evaluates_with_sample_arguments() {
+    let root = repo_root();
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let mut failures = Vec::new();
+    let mut probed = 0;
+    for library in ["std", "packs"] {
+        for module in mz_files(&root.join(library)) {
+            let name = module.file_name().and_then(|n| n.to_str()).expect("module name");
+            let src = std::fs::read_to_string(&module).expect("read module");
+            let parsed = muz_syntax::parse(name, &src);
+            let mut calls = Vec::new();
+            for item in &parsed.file.items {
+                let (fn_name, params) = match item {
+                    muz_syntax::Item::Fn(f) => (&f.name.name, &f.params),
+                    muz_syntax::Item::Patch(p) => (&p.name.name, &p.params),
+                    _ => continue,
+                };
+                if fn_name.starts_with('_') {
+                    continue;
+                }
+                let args: Option<Vec<&str>> = params
+                    .iter()
+                    .filter(|p| p.default.is_none())
+                    .map(sample_argument)
+                    .collect();
+                if let Some(args) = args {
+                    calls.push(format!("lib.{fn_name}({})", args.join(", ")));
+                }
+            }
+            if calls.is_empty() {
+                continue;
+            }
+            probed += calls.len();
+            let lets: String = calls
+                .iter()
+                .enumerate()
+                .map(|(i, call)| format!("let probe_{i} = {call}\n"))
+                .collect();
+            let piece = tmp.path().join(format!("calls_{library}_{name}"));
+            std::fs::write(
+                &piece,
+                format!(
+                    "piece call_probe\nuse \"{library}/{name}\" as lib\ntempo 120bpm\nmeter 4/4\nkey C major\n\
+                     form a:2\nharmony a = | Cmaj7 | G7 |\n\
+                     let __probe_pattern = seq([chord([c4, e4, g4], 1beats), note(d4, 1beats), note(e4, 2beats)])\n\
+                     {lets}part p in a {{\n  score {{ | c4:w | c4:w | }}\n}}\n\
+                     track t = p -> synth.studio() -> master\n"
+                ),
+            )
+            .expect("write probe piece");
+            if let Err(errors) = compile_target(&piece) {
+                let src = std::fs::read_to_string(&piece).unwrap_or_default();
+                for d in errors {
+                    let line = src[..(d.span.start as usize).min(src.len())]
+                        .matches('\n')
+                        .count();
+                    let call = src.lines().nth(line).unwrap_or("");
+                    failures.push(format!("{library}/{name}: `{call}`: {} {}", d.code, d.message));
+                }
+            }
+        }
+    }
+    assert!(probed >= 200, "expected to probe the shipped library, probed {probed}");
+    assert!(failures.is_empty(), "library functions that fail:\n{}", failures.join("\n"));
+}
+
 #[test]
 fn every_std_and_packs_module_imports() {
     let root = repo_root();
