@@ -4736,6 +4736,39 @@ impl Evaluator {
         }
     }
 
+    /// The value an `automate` endpoint sets parameter `param` of `spec` to,
+    /// read in the parameter's unit like a device argument (`5ms` on an
+    /// `_ms` parameter is 5, a level in dB on a frequency is an error), or
+    /// through `alias` when the target was named in another unit.
+    pub fn automation_value(
+        &mut self,
+        spec: &DeviceSpec,
+        param: ParamIdx,
+        written: &str,
+        alias: Option<AutomationAlias>,
+        value: &Value,
+    ) -> Result<f32, String> {
+        if let Some(alias) = alias {
+            return match self.option_in_unit(&spec.type_id, written, units::ParamUnit::Db, value)? {
+                Some(db) => Ok(alias.apply(db) as f32),
+                None => self.fail(EvalErrorKind::AutomationEndpoint { found: "null" }),
+            };
+        }
+        let Some(param_spec) = spec.params.iter().find(|p| p.index == param).cloned() else {
+            // A hosted plugin parameter resolved later: no unit to check.
+            return match value.as_f64() {
+                Some(v) => Ok(v as f32),
+                None => self.fail(EvalErrorKind::AutomationEndpoint {
+                    found: value.type_name(),
+                }),
+            };
+        };
+        match self.device_param(spec, &param_spec, written, value)? {
+            Some(v) => Ok(v),
+            None => self.fail(EvalErrorKind::AutomationEndpoint { found: "null" }),
+        }
+    }
+
     /// Seconds of a time option that may also be written in beats, read at
     /// the piece's tempo (`fx.delay(time = 0.5beats)`).
     fn tempo_synced_seconds(
@@ -5329,12 +5362,47 @@ impl Evaluator {
         merged.remove("max_voices");
         let mut base = self.build_builtin_device("sampler.zones", Vec::new(), merged)?;
         let mut zones = Vec::new();
-        if let Value::List(xs) = zones_val {
-            for x in xs.iter() {
-                if let Value::Record(r) = x {
-                    zones.push(record_to_sample_zone(r));
+        let Value::List(xs) = zones_val else {
+            return self.fail(EvalErrorKind::ArgumentType {
+                callee: "sampler.zones".to_owned(),
+                name: "zones".to_owned(),
+                expected: "a list of zone records",
+                found: zones_val.type_name(),
+            });
+        };
+        // An entry that is not a zone, a misspelled zone field or a zone
+        // without a sample would silence its keys (or the whole instrument).
+        for (index, x) in xs.iter().enumerate() {
+            let Value::Record(r) = x else {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: "sampler.zones".to_owned(),
+                    name: format!("zones[{index}]"),
+                    expected: "a zone record",
+                    found: x.type_name(),
+                });
+            };
+            if let Some(key) = r.keys().find(|k| !ZONE_FIELDS.contains(&k.as_str())) {
+                return self.fail(EvalErrorKind::UnknownArgument {
+                    callee: format!("sampler.zones zone {index}"),
+                    name: key.clone(),
+                    accepted: ZONE_FIELDS.iter().map(|s| (*s).to_owned()).collect(),
+                });
+            }
+            match r.get("path") {
+                Some(Value::Str(s)) if !s.trim().is_empty() => {}
+                None | Some(Value::Null | Value::Str(_)) => {
+                    return self.fail(EvalErrorKind::ZoneWithoutPath { index });
+                }
+                Some(other) => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: format!("sampler.zones zone {index}"),
+                        name: "path".to_owned(),
+                        expected: "a sample path string",
+                        found: other.type_name(),
+                    });
                 }
             }
+            zones.push(record_to_sample_zone(r));
         }
         base.extra
             .get_or_insert_with(|| Box::new(DeviceExtraSpec::default()))
@@ -6483,6 +6551,38 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
     }
 }
 
+/// Fields a `sampler.zones` zone record may carry (aliases included).
+const ZONE_FIELDS: &[&str] = &[
+    "path",
+    "gain_db",
+    "gain",
+    "root_midi",
+    "root",
+    "keys",
+    "key",
+    "lokey",
+    "hikey",
+    "velocity",
+    "vel",
+    "lovel",
+    "hivel",
+    "offset_s",
+    "offset_seconds",
+    "offset",
+    "end_s",
+    "end_seconds",
+    "end",
+    "loop_bounds_s",
+    "loop_seconds",
+    "loop",
+    "one_shot",
+    "reverse",
+    "choke_group",
+    "stretch",
+    "warp",
+    "song_seconds",
+];
+
 pub fn record_to_sample_zone(r: &BTreeMap<String, Value>) -> SampleZoneSpec {
     let mut z = SampleZoneSpec::default();
     if let Some(s) = r.get("path").and_then(Value::as_str) {
@@ -6657,6 +6757,33 @@ pub fn default_drum_midi(name: &str) -> f64 {
         "splash" => 55.0,
         "cowbell" => 56.0,
         _ => 60.0,
+    }
+}
+
+/// A parameter that `automate` may name in another unit than its own, with
+/// the conversion to the parameter's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomationAlias {
+    /// Written in dB, applied as linear gain: `fx.drive`'s `drive_db` sets
+    /// its linear `drive` to `10^(dB/20)`, as it does when the device is built.
+    DbToLinear,
+}
+
+impl AutomationAlias {
+    pub fn apply(self, value: f64) -> f64 {
+        match self {
+            Self::DbToLinear => 10_f64.powf(value / 20.0),
+        }
+    }
+}
+
+/// The parameter an automation `name` written in another unit stands for.
+pub fn automation_alias(spec: &DeviceSpec, name: &str) -> Option<(ParamIdx, AutomationAlias)> {
+    match (spec.type_id.as_str(), name) {
+        ("fx.drive", "drive_db") => {
+            resolve_param_idx(spec, "drive").map(|idx| (idx, AutomationAlias::DbToLinear))
+        }
+        _ => None,
     }
 }
 

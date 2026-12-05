@@ -3684,11 +3684,22 @@ fn build_session_topology(
                 .filter(|d| d.path == full_path[0] || d.path.starts_with(&scope_prefix))
                 .map(|d| d.path.as_str())
                 .collect();
-            let hint = if available.is_empty() {
+            let mut hint = if available.is_empty() {
                 String::new()
             } else {
                 format!("; available targets under `{}`: {}", full_path[0], available.join(", "))
             };
+            // Devices inside a rack are not graph nodes, so their ids are not
+            // targets; say so rather than leave the id looking misspelled.
+            if let Some(rack) = devices.iter().find(|d| {
+                d.spec.type_id == "fx.rack"
+                    && (d.path == full_path[0] || d.path.starts_with(&scope_prefix))
+            }) {
+                hint.push_str(&format!(
+                    "; devices inside `{}` (an `fx.rack`) cannot be automated: automate the rack's own `mix` or `gain_db`, or build the branch as a bus fed by `sends`",
+                    rack.path
+                ));
+            }
             diagnostics.push(Diagnostic {
                 code: "E0305".to_owned(),
                 severity: DiagnosticSeverity::Error,
@@ -3702,7 +3713,10 @@ fn build_session_topology(
             });
             continue;
         };
-        let pidx = if let Some(idx) = resolve_param_idx(&dev.spec, param_name) {
+        let alias = crate::eval::automation_alias(&dev.spec, param_name);
+        let pidx = if let Some((idx, _)) = alias {
+            idx
+        } else if let Some(idx) = resolve_param_idx(&dev.spec, param_name) {
             idx
         } else if dev.spec.category == DeviceCategory::ExternalPlugin && dev.spec.params.is_empty()
         {
@@ -3732,6 +3746,7 @@ fn build_session_topology(
             continue;
         };
         let (target_node, param) = (dev.node_id, pidx);
+        let alias = alias.map(|(_, a)| a);
 
         // The section and bars must exist: an unknown section used to fall back
         // to the first one, and reversed or overlong bars to a wrong span.
@@ -3765,8 +3780,18 @@ fn build_session_topology(
                                 ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32,
                             );
                         }
-                        Ok(v) if v.as_f64().is_some_and(f64::is_finite) => {
-                            return v.as_f64().map(|value| value as f32);
+                        // Read in the parameter's unit, like a device argument.
+                        Ok(v @ (Value::Num { .. } | Value::Str(_) | Value::Bool(_))) => {
+                            match eval.automation_value(&dev.spec, param, param_name, alias, &v) {
+                                Ok(x) if x.is_finite() => return Some(x),
+                                Ok(_) => crate::eval::EvalErrorKind::AutomationEndpoint {
+                                    found: "a non-finite number",
+                                },
+                                Err(msg) => {
+                                    diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                                    return None;
+                                }
+                            }
                         }
                         Ok(other) => crate::eval::EvalErrorKind::AutomationEndpoint {
                             found: other.type_name(),
@@ -3855,6 +3880,7 @@ fn build_session_topology(
                             } else {
                                 (x * CANONICAL_PPQ as f64).round() as i64
                             };
+                            let y = alias.map_or(y, |a| a.apply(y));
                             (ScoreTick(base_tick.0 + t), y as f32, ramp)
                         })
                         .collect();
