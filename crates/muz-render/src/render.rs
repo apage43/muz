@@ -544,6 +544,16 @@ impl PreparedRender {
                         .render_preview(&self.schedule, rate, request, pre_roll)
                 }
             };
+            // A failure of its own is reported as it is, not hidden behind a
+            // restart that happens to fail too.
+            let result = match result {
+                Err(error)
+                    if !matches!(error, GraphError::Cancelled | GraphError::LatencyChanged(_)) =>
+                {
+                    return Err(render_failure(error, |n| self.node_path(n)));
+                }
+                other => other,
+            };
             let restarted = self.restart_pending_plugins()?;
             let changed = match result {
                 Ok(render) if restarted.is_empty() => return Ok(render),

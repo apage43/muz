@@ -294,3 +294,58 @@ track t = p -> sampler.sfz("inst.sfz") -> [fx.convolution("room.wav")] -> master
         bits(&full.master.0[96_000..96_000 + len])
     );
 }
+
+/// A render that fails on its own (a NaN sample in the first block) reports
+/// that failure, even when a hosted plugin asked for a restart meanwhile and
+/// cannot be reactivated.
+#[test]
+fn a_render_failure_is_not_hidden_behind_a_failed_plugin_restart() {
+    use crate::testing::{FakePlugin, fake_plugin_loader};
+    let dir = tempfile::tempdir().unwrap();
+    let nan = vec![f32::NAN; 4_800];
+    muz_kernels::write_wav_stereo(&dir.path().join("nan.wav"), DEFAULT_SAMPLE_RATE, &nan, &nan)
+        .unwrap();
+    let mut ws = compile(
+        dir.path(),
+        "nan_plugin.mz",
+        r#"piece nan_plugin
+meter 4/4
+tempo 120bpm
+form a:1
+
+let broken = sampler.zones([
+  { path: "nan.wav", root: C4, lokey: C0, hikey: C8 }
+])
+
+part p : Mono {
+  score { | c4:w | }
+}
+track t = p -> broken -> [fx.gain()] -> master
+"#,
+    );
+    let insert = ws.topology.tracks[0].insert_nodes[0];
+    let device = ws
+        .topology
+        .devices
+        .iter_mut()
+        .find(|d| d.node_id == insert)
+        .unwrap();
+    device.spec.category = muz_types::DeviceCategory::ExternalPlugin;
+    device.plugin_bundle_id = Some("test.render.nan_restart".to_owned());
+    let plugin = FakePlugin::register("test.render.nan_restart", 0);
+    let mut prepared = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions {
+            plugin_loader: Some(fake_plugin_loader),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    plugin.change_latency(32);
+    plugin.refuse_activation();
+    let error = prepared
+        .render(&RenderRequest::full().stem_cache(StemCaching::Off))
+        .unwrap_err();
+    assert_eq!(error.code(), "E0524", "{error}");
+}

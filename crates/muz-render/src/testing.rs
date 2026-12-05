@@ -17,6 +17,7 @@ pub struct FakePlugin {
     latency: AtomicU32,
     activations: AtomicU32,
     restart: Arc<AtomicBool>,
+    refuse_activation: AtomicBool,
 }
 
 static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
@@ -51,6 +52,12 @@ impl FakePlugin {
 
     pub fn restart_pending(&self) -> bool {
         self.restart.load(Ordering::Acquire)
+    }
+
+    /// Makes every later activation fail, as a plugin that cannot be
+    /// reactivated does.
+    pub fn refuse_activation(&self) {
+        self.refuse_activation.store(true, Ordering::Release);
     }
 }
 
@@ -103,6 +110,9 @@ impl PluginController for FakeController {
         }])
     }
     fn activate(&mut self, _: ActivationConfig) -> Result<Activation, HostError> {
+        if self.plugin.refuse_activation.load(Ordering::Acquire) {
+            return Err(HostError::ActivateFailed);
+        }
         self.plugin.activations.fetch_add(1, Ordering::AcqRel);
         self.plugin.restart.store(false, Ordering::Release);
         let delay = self.plugin.latency.load(Ordering::Acquire) as usize;
