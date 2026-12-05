@@ -791,7 +791,12 @@ impl FreeVars {
                         }
                     }
                 }
-                CheckKind::Assert { expr, .. } => self.expr(expr),
+                CheckKind::Assert { expr, message } => {
+                    self.expr(expr);
+                    if let Some(m) = message {
+                        self.expr(m);
+                    }
+                }
             },
         }
     }

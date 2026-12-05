@@ -425,7 +425,8 @@ pub enum CheckKind {
     },
     Assert {
         expr: Expr,
-        message: Option<String>,
+        /// The text reported when the assertion fails: any expression giving a string.
+        message: Option<Expr>,
     },
 }
 

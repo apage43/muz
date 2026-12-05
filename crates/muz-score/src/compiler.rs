@@ -2539,7 +2539,7 @@ fn compile_pass(
             file: mod_key.clone(),
             span: chk.span,
         };
-        match evaluate_assertion(expr, message.as_deref(), location, line, &mut eval_arg) {
+        match evaluate_assertion(expr, message.as_ref(), location, line, &mut eval_arg) {
             Ok(result) => check_assertions.push(result),
             Err(mut err) => {
                 // An evaluation failure keeps the evaluator's code.

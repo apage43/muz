@@ -3974,7 +3974,7 @@ impl<'a> Parser<'a> {
         self.start_node(SyntaxKind::CheckDecl);
         self.bump_normal(); // check
 
-        // Disambiguate `check <target>: rules...` vs `check <bool_expr> [, "msg"]`
+        // Disambiguate `check <target>: rules...` vs `check <bool_expr> [, <message>]`
         let is_target_rules = if let Some((kind, _, _, after_ident)) = self.peek_normal() {
             if kind == SyntaxKind::Ident || kind.is_keyword() {
                 let mut p = after_ident;
@@ -3998,7 +3998,7 @@ impl<'a> Parser<'a> {
         } else {
             let expr = self.parse_expr()?;
             let message = if self.eat_normal(SyntaxKind::Comma).is_some() {
-                self.expect_string_lit().map(|(s, _)| s)
+                Some(self.parse_expr()?)
             } else {
                 None
             };
