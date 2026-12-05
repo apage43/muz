@@ -71,8 +71,8 @@ fn child_host() {
     std::process::exit(i32::from(served.is_err()));
 }
 
-fn child(mode: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+fn child(mode: &str) -> std::io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
     command
         .args([
             "--exact",
@@ -80,15 +80,46 @@ fn child(mode: &str) -> Command {
             "--test-threads=1",
         ])
         .env(CHILD_MODE_ENV, mode);
-    command
+    Ok(command)
 }
 
-fn working_host() -> Command {
+fn working_host() -> std::io::Result<Command> {
     child("ok")
 }
 
-fn crashing_host() -> Command {
+fn crashing_host() -> std::io::Result<Command> {
     child("crash")
+}
+
+fn unfindable_host() -> std::io::Result<Command> {
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+/// A host program that cannot be found fails the render; nothing else is
+/// started in its place.
+#[test]
+fn a_plugin_host_that_cannot_be_found_fails_preparing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
+    let error = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &isolated(unfindable_host),
+    )
+    .err()
+    .expect("an unfindable plugin host must fail the render");
+    assert_eq!(error.code(), "E0532", "{error}");
+    assert!(
+        matches!(
+            &error,
+            RenderError::Plugin {
+                failure: PluginFailure::HostCommand(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!error.is_missing_external_asset());
 }
 
 fn isolated(command: PluginHostCommand) -> PrepareOptions {

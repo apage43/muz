@@ -1,7 +1,7 @@
 //! Building a render: performed events, kernels (external plugins, vocals,
 //! built-in devices), source digests and the executor.
 
-use crate::coverage::SwitchedKeys;
+use crate::coverage::{CoverageKind, SwitchedKeys};
 use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
@@ -71,8 +71,9 @@ pub type PluginLoader = fn(&DeviceInstanceSpec) -> Option<Box<dyn PluginControll
 
 /// Builds the command that starts one out-of-process plugin host: a process
 /// that serves `muz_plugins::serve_plugin_host_stdio`, such as `mz
-/// plugin-host`.
-pub type PluginHostCommand = fn() -> std::process::Command;
+/// plugin-host`; an error when the host program cannot be found (the path of
+/// the running executable cannot be read, for example).
+pub type PluginHostCommand = fn() -> std::io::Result<std::process::Command>;
 
 /// Where external plugin modules loaded from disk run.
 #[derive(Clone, Copy, Debug, Default)]
@@ -378,8 +379,11 @@ impl PreparedRender {
                         // before any host process starts.
                         locate_device_plugin(&resolved)
                             .map_err(|e| plugin_error(dev, PluginFailure::Load(e)))?;
+                        let command = command().map_err(|e| {
+                            plugin_error(dev, PluginFailure::HostCommand(Arc::new(e)))
+                        })?;
                         let kernel = IsolatedPluginKernel::spawn_command(
-                            command(),
+                            command,
                             &resolved,
                             activation,
                             dev.node_id,
@@ -551,9 +555,18 @@ impl PreparedRender {
             kernels.insert(dev.node_id, kernel);
         }
 
-        // What each instrument does not do with what its part sends it.
+        // What each instrument does not do with what its part sends it. Keys
+        // nothing answers are left to the render's own count of the notes it
+        // played into silence (W0369), which covers the rendered window only
+        // and would otherwise say the same thing twice.
         let coverage = crate::coverage::coverage(ws, &topology, &performed);
-        warnings.extend(coverage.issues.into_iter().map(RenderWarning::Coverage));
+        warnings.extend(
+            coverage
+                .issues
+                .into_iter()
+                .filter(|issue| !matches!(issue.kind, CoverageKind::UnansweredKeys { .. }))
+                .map(RenderWarning::Coverage),
+        );
 
         let audition = options.audition.then(|| {
             AuditionCache::attach(

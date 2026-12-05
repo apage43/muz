@@ -253,3 +253,37 @@ fn keyswitches_on_instruments_without_that_articulation() {
         issues[0]
     );
 }
+
+/// Keys nothing answers are said once in a render: by its count of the notes
+/// played into silence (W0369), not again as the static W0353 `mz check`
+/// gives for them.
+#[test]
+fn unanswered_keys_are_reported_once_by_a_render() {
+    let dir = tempfile::tempdir().unwrap();
+    write_keyswitched_program(dir.path());
+    let ws = compile(
+        dir.path(),
+        &format!(
+            "{HEAD}part p in a : Poly = score {{ | c2:h c4:h | }}\n\
+             track t = p -> sampler.sfz(\"ks.sfz\") -> master\n"
+        ),
+    );
+    assert_eq!(
+        coverage(&ws).iter().map(|i| i.code()).collect::<Vec<_>>(),
+        ["W0353"]
+    );
+    let mut prepared = prepare(&ws);
+    assert!(
+        prepared.warnings.iter().all(|w| w.code() != "W0353"),
+        "{:?}",
+        prepared.warnings
+    );
+    let out = prepared.render(&RenderRequest::full()).unwrap();
+    let silent: Vec<_> = out
+        .warnings
+        .iter()
+        .filter(|w| matches!(w, RenderWarning::UnansweredNotes { keys, .. } if keys == &[36]))
+        .collect();
+    assert_eq!(silent.len(), 1, "{:?}", out.warnings);
+    assert!(out.warnings.iter().all(|w| w.code() != "W0353"));
+}

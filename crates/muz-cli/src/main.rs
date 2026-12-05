@@ -555,12 +555,12 @@ fn vocal_fallback(allow: bool) -> VocalFallback {
 }
 
 /// `mz plugin-host`: this executable, hosting one external plugin out of
-/// process for an offline render.
-fn plugin_host_command() -> std::process::Command {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mz"));
-    let mut command = std::process::Command::new(exe);
+/// process for an offline render. Never another `mz` found on `PATH`: when
+/// this executable's path cannot be read, the render fails.
+fn plugin_host_command() -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("plugin-host");
-    command
+    Ok(command)
 }
 
 /// Code of the warning a render raises when the external vocal backend

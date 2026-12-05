@@ -26,6 +26,9 @@ pub enum PluginFailure {
     /// The plugin was hosted out of process and its host could not start,
     /// could not load it, or crashed, hung or broke protocol while rendering.
     Isolated(Arc<IsolationError>),
+    /// The command that starts an out-of-process plugin host could not be
+    /// built (the host program could not be found).
+    HostCommand(Arc<std::io::Error>),
 }
 
 /// Why a render could not be produced.
@@ -222,6 +225,10 @@ impl std::fmt::Display for RenderError {
                     }
                     PluginFailure::Load(e) => write!(f, "could not be loaded ({e})"),
                     PluginFailure::Activate(e) => write!(f, "failed to activate ({e})"),
+                    PluginFailure::HostCommand(e) => write!(
+                        f,
+                        "could not be hosted: the plugin host program could not be found ({e})"
+                    ),
                     PluginFailure::Isolated(e) => match &**e {
                         IsolationError::Spawn { program, source } => write!(
                             f,

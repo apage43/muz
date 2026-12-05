@@ -369,3 +369,34 @@ pub fn stem_null_diff_db(
     let rms = (power / (2.0 * frames.max(1) as f64)).sqrt();
     Ok(20.0 * rms.max(1e-12).log10())
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_stem_null_tests {
+    use super::*;
+
+    /// A reference of another length is a mismatch naming both frame counts
+    /// (render first), whichever channel is short; a non-finite residual
+    /// stays a measurement of `+inf`.
+    #[test]
+    fn X_render_a_length_mismatch_is_not_a_measurement() {
+        let a = [0.1_f32; 8];
+        assert_eq!(
+            stem_null_diff_db(&a, &a, &a[..5], &a[..5]),
+            Err(FrameCountMismatch {
+                rendered_frames: 8,
+                reference_frames: 5
+            })
+        );
+        assert_eq!(
+            stem_null_diff_db(&a[..3], &a[..3], &a, &a[..6]),
+            Err(FrameCountMismatch {
+                rendered_frames: 3,
+                reference_frames: 8
+            })
+        );
+        let mut b = a;
+        b[2] = f32::NAN;
+        assert_eq!(stem_null_diff_db(&a, &a, &b, &a), Ok(f64::INFINITY));
+    }
+}
