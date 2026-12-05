@@ -1803,6 +1803,7 @@ impl Evaluator {
                         // builtin to call.
                         other if !self.is_builtin_function(&dotted) => {
                             return self.fail(EvalErrorKind::NotCallable {
+                                name: dotted,
                                 found: other.type_name(),
                             });
                         }
@@ -2055,6 +2056,7 @@ impl Evaluator {
                 })))
             }
             other => self.fail(EvalErrorKind::NotCallable {
+                name: callee_name.to_owned(),
                 found: other.type_name(),
             }),
         }

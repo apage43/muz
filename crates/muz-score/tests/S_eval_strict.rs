@@ -176,8 +176,18 @@ fn an_unknown_function_is_an_error_with_candidates() {
     // Calling a value that is not a function.
     assert_eq!(
         kind("let x = 3\nlet probe = x(1)"),
-        EvalErrorKind::NotCallable { found: "number" }
+        EvalErrorKind::NotCallable {
+            name: "x".to_owned(),
+            found: "number",
+        }
     );
+    // An instrument function sharing its name with a part used to render
+    // silence; the part binding hides the function, which is now an error.
+    let text = messages(&compile_errors(
+        "fn x(level) = synth.studio(gain_db = level)\npart x in a {\n  score { | c4:w | c4:w | }\n}\n\
+         track t = x -> x(-3dB) -> master\n",
+    ));
+    assert!(text.contains("cannot call `x`: it is bound to a pattern value"), "{text}");
 }
 
 #[test]

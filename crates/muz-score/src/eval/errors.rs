@@ -49,7 +49,10 @@ pub enum EvalErrorKind {
         expected: &'static str,
         found: &'static str,
     },
+    /// `name(...)` where `name` is bound to a value that is not a function. A
+    /// part, track or `let` of the same name hides a function in scope.
     NotCallable {
+        name: String,
         found: &'static str,
     },
     IndexOutOfRange {
@@ -241,7 +244,12 @@ impl EvalErrorKind {
                 expected,
                 found,
             } => format!("`{callee}` expects {expected} for `{name}`, found {found}"),
-            Self::NotCallable { found } => format!("cannot call a {found} value"),
+            Self::NotCallable { name, found } if name == "function" => {
+                format!("cannot call a {found} value")
+            }
+            Self::NotCallable { name, found } => format!(
+                "cannot call `{name}`: it is bound to a {found} value, not a function (a part, track or `let` of that name hides any function)"
+            ),
             Self::IndexOutOfRange { index, len } => {
                 format!("index {index} is out of range for a length of {len}")
             }
