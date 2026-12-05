@@ -1611,6 +1611,72 @@ mod schema {
         pub modulations: Vec<RackModSpec>,
     }
 
+    /// Parameters of the devices inside a rack are parameters of the rack
+    /// itself, after its own: each branch device in order (branch by branch)
+    /// takes a run of indices as wide as its highest parameter index plus one.
+    /// Automation of `<track>.<inner>.<param>` targets the rack node with the
+    /// flattened index; the rack routes it to the inner device.
+    impl RackSpec {
+        /// First flattened index: the rack's own parameters come before it.
+        pub const INNER_PARAM_BASE: u16 = crate::devices::param::fx_rack::COUNT as u16;
+
+        fn device_width(device: &DeviceInstanceSpec) -> u32 {
+            device
+                .spec
+                .params
+                .iter()
+                .map(|p| u32::from(p.index.0) + 1)
+                .max()
+                .unwrap_or(0)
+        }
+
+        /// Flattened rack index of parameter `param` of device `device` in
+        /// branch `branch`, or `None` when there is no such device or
+        /// parameter, or the index does not fit.
+        pub fn inner_param(
+            &self,
+            branch: usize,
+            device: usize,
+            param: ParamIdx,
+        ) -> Option<ParamIdx> {
+            let target = self.branches.get(branch)?.devices.get(device)?;
+            if !target.spec.params.iter().any(|p| p.index == param) {
+                return None;
+            }
+            let mut base = u32::from(Self::INNER_PARAM_BASE);
+            for (b, spec) in self.branches.iter().enumerate() {
+                for (d, inner) in spec.devices.iter().enumerate() {
+                    if (b, d) == (branch, device) {
+                        return u16::try_from(base + u32::from(param.0)).ok().map(ParamIdx);
+                    }
+                    base += Self::device_width(inner);
+                }
+            }
+            None
+        }
+
+        /// The `(branch, device, param)` a flattened rack index names, or
+        /// `None` for the rack's own parameters and indices past the last
+        /// device.
+        pub fn locate_inner_param(&self, param: ParamIdx) -> Option<(usize, usize, ParamIdx)> {
+            let index = u32::from(param.0);
+            let mut base = u32::from(Self::INNER_PARAM_BASE);
+            if index < base {
+                return None;
+            }
+            for (b, spec) in self.branches.iter().enumerate() {
+                for (d, inner) in spec.devices.iter().enumerate() {
+                    let width = Self::device_width(inner);
+                    if index < base + width {
+                        return Some((b, d, ParamIdx((index - base) as u16)));
+                    }
+                    base += width;
+                }
+            }
+            None
+        }
+    }
+
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub enum KitVoiceSource {
         Patch(Box<PatchProgram>),

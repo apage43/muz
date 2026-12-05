@@ -21,6 +21,9 @@ pub struct RackKernel {
     branch_mix: Vec<BranchMix>,
     mods: Vec<Modulation>,
     mod_events: Vec<GestureEvent>,
+    /// The branch devices' parameter layout: automation of a flattened index
+    /// past the rack's own parameters is routed to the device it names.
+    layout: RackSpec,
 }
 impl RackKernel {
     pub fn new(id: NodeId, rate: u32, branches: Vec<RackBranch>) -> Self {
@@ -46,6 +49,7 @@ impl RackKernel {
             branch_mix,
             mods: Vec::new(),
             mod_events: Vec::new(),
+            layout: RackSpec::default(),
         }
     }
     pub fn from_spec(id: NodeId, rate: u32, spec: &RackSpec) -> Result<Self, crate::KernelError> {
@@ -106,7 +110,8 @@ impl RackKernel {
                 values: [0.; TILE],
             });
         }
-        rack.mod_events = Vec::with_capacity(rack.mods.len() * TILE);
+        rack.mod_events = Vec::with_capacity((rack.mods.len() + 1) * TILE);
+        rack.layout = spec.clone();
         Ok(rack)
     }
 
@@ -172,6 +177,37 @@ impl Modulation {
         };
         s.base_value + s.depth * wave
     }
+}
+
+/// `kind` addressed to parameter of device `device` in branch `branch`, when
+/// it is a parameter event whose flattened rack index names that device.
+fn inner_event(
+    layout: &RackSpec,
+    kind: GestureKind,
+    branch: usize,
+    device: usize,
+) -> Option<GestureKind> {
+    let (param, retarget): (ParamIdx, fn(GestureKind, ParamIdx) -> GestureKind) = match kind {
+        GestureKind::ParamSet { param, .. } => (param, |k, p| match k {
+            GestureKind::ParamSet { value, .. } => GestureKind::ParamSet { param: p, value },
+            other => other,
+        }),
+        GestureKind::ParamLinearRamp { param, .. } => (param, |k, p| match k {
+            GestureKind::ParamLinearRamp {
+                target,
+                duration_frames,
+                ..
+            } => GestureKind::ParamLinearRamp {
+                param: p,
+                target,
+                duration_frames,
+            },
+            other => other,
+        }),
+        _ => return None,
+    };
+    let (b, d, inner) = layout.locate_inner_param(param)?;
+    ((b, d) == (branch, device)).then(|| retarget(kind, inner))
 }
 
 pub(crate) fn subslice(t: TransportSlice, start: usize, n: usize) -> TransportSlice {
@@ -370,8 +406,27 @@ impl AudioKernel for RackKernel {
                             None
                         }
                     });
-                    if sources.clone().next().is_some() {
+                    // Automation of this device's parameters, in tile frames.
+                    let layout = &self.layout;
+                    let mut automation = events
+                        .iter()
+                        .filter_map(|e| {
+                            let offset = (e.sample_offset as usize).checked_sub(start)?;
+                            let kind = inner_event(layout, e.kind, b, d)?;
+                            (offset < n).then_some(GestureEvent {
+                                sample_offset: offset as u32,
+                                kind,
+                            })
+                        })
+                        .peekable();
+                    let modulated = sources.clone().next().is_some();
+                    if modulated || automation.peek().is_some() {
                         for i in 0..n {
+                            while let Some(e) =
+                                automation.next_if(|e| e.sample_offset as usize <= i)
+                            {
+                                self.mod_events.push(e);
+                            }
                             for (m, param) in sources.clone() {
                                 self.mod_events.push(GestureEvent {
                                     sample_offset: i as u32,
