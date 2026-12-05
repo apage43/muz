@@ -3844,6 +3844,15 @@ fn build_session_topology(
             || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
         let bpm_for_sync = eval.current_bpm();
 
+        let windows = match automation_windows(&spine, auto) {
+            Ok(windows) => windows,
+            Err(err) => {
+                let span = auto.bars.as_ref().map_or(auto.span, |b| b.span);
+                diagnostics.push(err.diagnostic(mk, span));
+                continue;
+            }
+        };
+
         match &auto.body {
             AutomateBody::Ramp { from, to, shape } => {
                 let sync_bpm = is_beat_synced_time_param.then_some(bpm_for_sync);
@@ -3861,19 +3870,7 @@ fn build_session_topology(
                 };
                 // `linear` and `smooth` ramp across the span; `step` holds and jumps at its end.
                 let ramps = *shape != RampShape::Step;
-                for sec in matching_sections(&spine, auto.section.as_ref()) {
-                    let bt = sec.meter.bar_ticks();
-                    let span = match &auto.bars {
-                        Some(r) => TickSpan {
-                            start: ScoreTick(
-                                sec.span.start.0 + (r.start_bar.saturating_sub(1) as i64) * bt.0,
-                            ),
-                            end: ScoreTick(
-                                sec.span.start.0 + (r.end_bar.saturating_sub(1) as i64) * bt.0,
-                            ),
-                        },
-                        None => sec.span,
-                    };
+                for &span in &windows {
                     automations.push(AutomationSegment {
                         target_node,
                         node_path: full_path.join("."),
@@ -3899,6 +3896,9 @@ fn build_session_topology(
                     {
                         Err(AutomationValueError::NotFinite)
                     }
+                    Ok(Value::Curve(c)) if c.points.windows(2).any(|w| w[1].0 < w[0].0) => {
+                        Err(AutomationValueError::OutOfOrder)
+                    }
                     Ok(Value::Curve(c)) => Ok(c),
                     Ok(other) => Err(AutomationValueError::NotACurve {
                         found: value_kind(&other),
@@ -3913,41 +3913,52 @@ fn build_session_topology(
                         continue;
                     }
                 };
-                let base_tick = auto
-                    .section
-                    .as_ref()
-                    .and_then(|sr| matching_sections(&spine, Some(sr)).first().map(|s| s.span.start))
-                    .unwrap_or(ScoreTick::ZERO);
+                // Curve positions are beats (a bare number reads as beats), never seconds.
+                if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
+                    let err = AutomationValueError::PositionNotBeats {
+                        found: value_kind(&Value::Num {
+                            value: 0.0,
+                            dim: c.x_dim,
+                        }),
+                    };
+                    diagnostics.push(err.diagnostic(mk, curve_expr.span));
+                    continue;
+                }
                 let ramp = c.interp != CurveInterp::Step;
                 let is_smooth = c.interp == CurveInterp::Smooth;
-                let waypoints: Vec<(ScoreTick, f32, bool)> = c
-                    .points
-                    .iter()
-                    .map(|&(x, y)| {
-                        let t = if c.x_dim == DimHint::Ticks {
-                            x.round() as i64
-                        } else {
-                            (x * CANONICAL_PPQ as f64).round() as i64
-                        };
-                        (ScoreTick(base_tick.0 + t), y as f32, ramp)
-                    })
-                    .collect();
-                let span = TickSpan {
-                    start: waypoints.first().map_or(base_tick, |w| w.0),
-                    end: waypoints.last().map_or(base_tick, |w| w.0),
-                };
-                let from_value = waypoints.first().map_or(0.0, |w| w.1);
-                let to_value = waypoints.last().map_or(from_value, |w| w.1);
-                automations.push(AutomationSegment {
-                    target_node,
-                    node_path: full_path.join("."),
-                    param,
-                    span,
-                    from_value,
-                    to_value,
-                    smooth: is_smooth,
-                    waypoints,
-                });
+                // Positions count from the start of each window the declaration names: every
+                // occurrence of its section (and bar range), or the start of the form.
+                for window in &windows {
+                    let base_tick = window.start;
+                    let waypoints: Vec<(ScoreTick, f32, bool)> = c
+                        .points
+                        .iter()
+                        .map(|&(x, y)| {
+                            let t = if c.x_dim == DimHint::Ticks {
+                                x.round() as i64
+                            } else {
+                                (x * CANONICAL_PPQ as f64).round() as i64
+                            };
+                            (ScoreTick(base_tick.0 + t), y as f32, ramp)
+                        })
+                        .collect();
+                    let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) else {
+                        continue;
+                    };
+                    automations.push(AutomationSegment {
+                        target_node,
+                        node_path: full_path.join("."),
+                        param,
+                        span: TickSpan {
+                            start: first.0,
+                            end: last.0,
+                        },
+                        from_value: first.1,
+                        to_value: last.1,
+                        smooth: is_smooth,
+                        waypoints,
+                    });
+                }
             }
         }
     }
@@ -4098,15 +4109,22 @@ pub enum AutomationValueError {
     NotANumber { found: &'static str },
     /// An endpoint or curve point is NaN or infinite.
     NotFinite,
+    /// Curve points go back in time.
+    OutOfOrder,
+    /// Curve positions carry a unit other than beats.
+    PositionNotBeats { found: &'static str },
+    /// `[bars a..b]` covers no bars (`b` is not after `a`, or `a` is 0).
+    EmptyBars { start_bar: u32, end_bar: u32 },
 }
 
 impl AutomationValueError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Eval(_) => "E0376",
-            Self::NotACurve { .. } => "E0377",
-            Self::EmptyCurve => "E0378",
-            Self::NotANumber { .. } | Self::NotFinite => "E0379",
+            Self::Eval(_) => "E0350",
+            Self::NotACurve { .. } => "E0351",
+            Self::EmptyCurve => "E0352",
+            Self::NotANumber { .. } | Self::NotFinite => "E0353",
+            Self::OutOfOrder | Self::PositionNotBeats { .. } | Self::EmptyBars { .. } => "E0354",
         }
     }
 
@@ -4131,8 +4149,56 @@ impl std::fmt::Display for AutomationValueError {
                 write!(f, "automation ramp endpoint is {found}, not a number")
             }
             Self::NotFinite => write!(f, "automation value is not finite"),
+            Self::OutOfOrder => write!(f, "automation curve points must be in time order"),
+            Self::PositionNotBeats { found } => {
+                write!(f, "automation curve positions are {found}, not beats")
+            }
+            Self::EmptyBars { start_bar, end_bar } => {
+                write!(f, "automation bar range `{start_bar}..{end_bar}` covers no bars")
+            }
         }
     }
+}
+
+/// The spans an `automate` declaration covers: each occurrence of its section, or the
+/// whole form when it names none, narrowed to its `[bars a..b]` (bar `b` excluded). Bars
+/// past the end of the section or form lie in the tail and are kept.
+fn automation_windows(
+    spine: &FormSpine,
+    auto: &AutomateDecl,
+) -> Result<Vec<TickSpan>, AutomationValueError> {
+    let scopes: Vec<(TickSpan, ScoreTick)> = match &auto.section {
+        Some(_) => matching_sections(spine, auto.section.as_ref())
+            .into_iter()
+            .map(|sec| (sec.span, sec.meter.bar_ticks()))
+            .collect(),
+        None => match (spine.sections.first(), spine.sections.last()) {
+            (Some(first), Some(last)) => vec![(
+                TickSpan {
+                    start: first.span.start,
+                    end: last.span.end,
+                },
+                first.meter.bar_ticks(),
+            )],
+            _ => Vec::new(),
+        },
+    };
+    let Some(bars) = &auto.bars else {
+        return Ok(scopes.into_iter().map(|(span, _)| span).collect());
+    };
+    if bars.start_bar == 0 || bars.end_bar <= bars.start_bar {
+        return Err(AutomationValueError::EmptyBars {
+            start_bar: bars.start_bar,
+            end_bar: bars.end_bar,
+        });
+    }
+    Ok(scopes
+        .into_iter()
+        .map(|(span, bar)| TickSpan {
+            start: ScoreTick(span.start.0 + i64::from(bars.start_bar - 1) * bar.0),
+            end: ScoreTick(span.start.0 + i64::from(bars.end_bar - 1) * bar.0),
+        })
+        .collect())
 }
 
 /// Evaluates one endpoint of an `automate x: a -> b` ramp. A beat length on a

@@ -2385,33 +2385,50 @@ impl Evaluator {
         // 3. Curves
         match name {
             "curve" => {
+                // A malformed point or an unknown interpolation is an error, never a point
+                // at zero or a silent `linear`.
                 let mut pts = Vec::new();
                 let mut x_dim = DimHint::None;
-                if let Some(Value::List(items)) = pos.first() {
-                    for it in items.iter() {
-                        if let Value::List(pair) = it {
-                            if pair.len() >= 2 {
-                                if let Value::Num { dim, .. } = &pair[0] {
-                                    if x_dim == DimHint::None && *dim != DimHint::None {
-                                        x_dim = *dim;
-                                    }
-                                }
-                                let x = pair[0].as_f64().unwrap_or(0.0);
-                                let y = pair[1].as_f64().unwrap_or(0.0);
-                                pts.push((x, y));
-                            }
+                let Some(Value::List(items)) = pos.first() else {
+                    return Err("`curve` expects a list of `[x, y]` points".to_owned());
+                };
+                for (i, it) in items.iter().enumerate() {
+                    let point = match it {
+                        Value::List(pair) if pair.len() == 2 => {
+                            pair[0].as_f64().zip(pair[1].as_f64())
                         }
+                        _ => None,
+                    };
+                    let Some((x, y)) = point else {
+                        return Err(format!(
+                            "`curve` point {i} is not an `[x, y]` pair of numbers"
+                        ));
+                    };
+                    if let Value::List(pair) = it
+                        && let Value::Num { dim, .. } = &pair[0]
+                        && x_dim == DimHint::None
+                        && *dim != DimHint::None
+                    {
+                        x_dim = *dim;
                     }
+                    pts.push((x, y));
                 }
-                let interp_str = pos
-                    .get(1)
-                    .or_else(|| named.get("interp"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("linear");
-                let interp = match interp_str.to_ascii_lowercase().as_str() {
-                    "smooth" => CurveInterp::Smooth,
-                    "step" => CurveInterp::Step,
-                    _ => CurveInterp::Linear,
+                let interp = match pos.get(1).or_else(|| named.get("interp")) {
+                    None => CurveInterp::Linear,
+                    Some(v) => match v.as_str() {
+                        Some("linear") => CurveInterp::Linear,
+                        Some("smooth") => CurveInterp::Smooth,
+                        Some("step") => CurveInterp::Step,
+                        found => {
+                            let found = found.map_or_else(
+                                || crate::perf_meta::value_kind(v).to_owned(),
+                                |s| format!("\"{s}\""),
+                            );
+                            return Err(format!(
+                                "`curve` interpolation must be \"linear\", \"smooth\" or \"step\", found {found}"
+                            ));
+                        }
+                    },
                 };
                 return Ok(Value::curve(CurveVal {
                     points: pts,

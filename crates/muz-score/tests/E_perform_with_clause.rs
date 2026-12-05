@@ -277,26 +277,87 @@ fn an_undefined_or_empty_automation_curve_is_an_error() {
     };
     // A misspelled curve function must not pass as "no automation".
     let (code, at) = one("automate t.instrument.cutoff_hz = no_such_function([[0, 0.0], [4, -12.0]])");
-    assert!(code == "E0376" || code == "E0377", "{code}");
+    assert!(code == "E0350" || code == "E0351", "{code}");
     assert_eq!(at, "no_such_function([[0, 0.0], [4, -12.0]])");
 
     assert_eq!(
         one("automate t.instrument.cutoff_hz = curve([])"),
-        ("E0378".into(), "curve([])".into())
+        ("E0352".into(), "curve([])".into())
     );
     assert_eq!(
         one("automate t.instrument.cutoff_hz = 800Hz"),
-        ("E0377".into(), "800Hz".into())
+        ("E0351".into(), "800Hz".into())
     );
     // A ramp endpoint that is not a number used to fall back to 0 or 1.
     assert_eq!(
         one("fn closed() = \"closed\"\nautomate t.instrument.cutoff_hz: closed() -> 1kHz linear"),
-        ("E0379".into(), "closed()".into())
+        ("E0353".into(), "closed()".into())
     );
     assert_eq!(
         one("fn pair() = [200Hz, 1kHz]\nautomate t.instrument.cutoff_hz: 200Hz -> pair() smooth"),
-        ("E0379".into(), "pair()".into())
+        ("E0353".into(), "pair()".into())
     );
+}
+
+#[test]
+fn a_malformed_curve_is_an_error_not_a_silent_default() {
+    let one = |line: &str| {
+        let found = errors(&automate(line));
+        assert_eq!(found.len(), 1, "`{line}`: {found:#?}");
+        (found[0].0.clone(), found[0].1.clone())
+    };
+    // A misspelled interpolation used to fall back to `linear`.
+    let (code, message) = one("automate t.instrument.cutoff_hz = curve([[0, 200], [4, 900]], \"smoth\")");
+    assert_eq!(code, "E0350");
+    assert!(message.contains("\"smoth\""), "{message}");
+    // A point that is not a pair of numbers used to be skipped or read as zero.
+    assert_eq!(
+        one("automate t.instrument.cutoff_hz = curve([[0, 200], [4]])").0,
+        "E0350"
+    );
+    assert_eq!(
+        one("automate t.instrument.cutoff_hz = curve([[0, 200], [4, \"high\"]])").0,
+        "E0350"
+    );
+    assert_eq!(
+        one("automate t.instrument.cutoff_hz = curve([[4, 200], [0, 900]])").0,
+        "E0354"
+    );
+    // Positions are beats; seconds would be read as beats.
+    assert_eq!(
+        one("automate t.instrument.cutoff_hz = curve([[0s, 200], [2s, 900]])").0,
+        "E0354"
+    );
+    assert_eq!(
+        one("automate t.instrument.cutoff_hz in a [bars 2..2]: 200Hz -> 1kHz").0,
+        "E0354"
+    );
+}
+
+#[test]
+fn automation_covers_every_occurrence_or_the_whole_form() {
+    let bar = 4 * muz_types::CANONICAL_PPQ;
+    let spans = |line: &str| -> Vec<(i64, i64)> {
+        compile(&automate(line))
+            .topology
+            .automations
+            .iter()
+            .map(|a| (a.span.start.0 / bar, a.span.end.0 / bar))
+            .collect()
+    };
+    // No section: one ramp across the whole three-bar form, not the first section only.
+    assert_eq!(spans("automate t.instrument.cutoff_hz: 200Hz -> 1kHz"), [(0, 3)]);
+    // A curve in a recurring section runs in each occurrence, like a ramp does.
+    assert_eq!(
+        spans("automate t.instrument.cutoff_hz in a = curve([[0beats, 200Hz], [2beats, 1kHz]])"),
+        [(0, 0), (1, 1)]
+    );
+    let curve = compile(&automate(
+        "automate t.instrument.cutoff_hz in a = curve([[0beats, 200Hz], [2beats, 1kHz]])",
+    ));
+    let second = &curve.topology.automations[1];
+    assert_eq!(second.span.start, ScoreTick(bar));
+    assert_eq!(second.span.end, ScoreTick(bar + 2 * muz_types::CANONICAL_PPQ));
 }
 
 #[test]
