@@ -400,12 +400,57 @@ mod schema {
         #[serde(default)]
         pub key: Option<KeySignature>,
         pub sections: Vec<SectionSpine>,
+        /// Part-local meter and harmony, keyed by `(section id, part id)`.
+        /// Serialised as a list of `{ section, part, scope }` records, since
+        /// formats such as JSON only allow string map keys.
+        #[serde(with = "part_overrides_serde")]
         pub part_overrides: BTreeMap<(String, String), LocalTonalScope>,
         #[serde(default)]
         pub pickup_ticks: ScoreTick,
         /// Optional explicit export tail ring-out duration in seconds (`tail 3.5s`).
         #[serde(default)]
         pub tail_s: Option<f64>,
+    }
+
+    mod part_overrides_serde {
+        use super::LocalTonalScope;
+        use alloc::{collections::BTreeMap, string::String, vec::Vec};
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        #[derive(Serialize)]
+        struct EntryRef<'a> {
+            section: &'a str,
+            part: &'a str,
+            scope: &'a LocalTonalScope,
+        }
+
+        #[derive(Deserialize)]
+        struct Entry {
+            section: String,
+            part: String,
+            scope: LocalTonalScope,
+        }
+
+        pub fn serialize<S: Serializer>(
+            map: &BTreeMap<(String, String), LocalTonalScope>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(map.iter().map(|((section, part), scope)| EntryRef {
+                section,
+                part,
+                scope,
+            }))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<BTreeMap<(String, String), LocalTonalScope>, D::Error> {
+            let entries = Vec::<Entry>::deserialize(deserializer)?;
+            Ok(entries
+                .into_iter()
+                .map(|e| ((e.section, e.part), e.scope))
+                .collect())
+        }
     }
 
     /// Integrate `60 / bpm(u)` over `delta_beats` as BPM ramps linearly from `bpm_a` to `bpm_b`.
