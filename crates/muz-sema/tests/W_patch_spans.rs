@@ -108,3 +108,27 @@ fn W_patch_an_empty_zone_range_is_an_error() {
         assert_eq!(ds[0].span.start, at, "{range}: points at the zone");
     }
 }
+
+/// The engine reads zone channels 0 (both), 1 (left) and 2 (right); any other channel is a
+/// compile error rather than a program the engine refuses.
+#[test]
+fn W_patch_zone_reader_channel_is_0_1_or_2() {
+    let src = |ch: &str| {
+        format!(
+            "patch p() : Instrument {{\n  \
+             node z = zone_reader([{{ path: \"a.wav\" }}], channel = {ch})\n  out stereo(z)\n}}\n"
+        )
+    };
+    for ch in ["0", "1", "2"] {
+        let (_, ds) = compile(&src(ch));
+        assert!(ds.is_empty(), "{ch}: {ds:#?}");
+    }
+    for ch in ["3", "255"] {
+        let bad = src(ch);
+        let (_, ds) = compile(&bad);
+        assert_eq!(ds.len(), 1, "{ch}: {ds:#?}");
+        assert_eq!(ds[0].code, "E0246");
+        let at = bad.find(&format!("= {ch})")).unwrap() as u32 + 2;
+        assert_eq!(ds[0].span.start, at, "{ch}: points at the channel");
+    }
+}

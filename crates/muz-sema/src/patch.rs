@@ -3206,7 +3206,7 @@ impl<'a> PatchLowerer<'a> {
                     let zones = self.extract_sample_zones(ze);
                     self.sample_zones.extend(zones);
                 }
-                let ch = self.const_int_arg(path, sig, &b, 1, 0.0, 255.0);
+                let ch = self.const_int_arg(path, sig, &b, 1, 0.0, 2.0);
                 let (speed, _) = self.sig_arg(path, sig, &b, 2, c);
                 let state_slot = self.alloc_state(4);
                 (
