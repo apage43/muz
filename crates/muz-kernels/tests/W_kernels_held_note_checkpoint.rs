@@ -212,3 +212,87 @@ fn W_kernels_held_notes_continue_from_every_built_in_kernels_checkpoint() {
         wrong.join("\n  ")
     );
 }
+
+/// The sampler configurations the default sweep does not reach: a `sampler.clean_strat` playing
+/// an SFZ program (its per-voice studio envelope and filter), legato and mono voice modes, and a
+/// device pan ramp in progress across the cut.
+#[test]
+fn W_kernels_sampler_modes_continue_from_their_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let pan_ramp = vec![
+        (
+            10_000,
+            GestureKind::ParamSet {
+                param: ParamIdx(sampler_sfz::PAN as u16),
+                value: -0.8,
+            },
+        ),
+        (
+            10_000,
+            GestureKind::ParamLinearRamp {
+                param: ParamIdx(sampler_sfz::PAN as u16),
+                target: 0.9,
+                duration_frames: 9_000,
+            },
+        ),
+    ];
+    let program = || {
+        let spec = device_instance(dir.path(), sampler_sfz::TYPE_ID, &[]);
+        spec.asset_path.clone()
+    };
+    let mut cases = Vec::new();
+    let mut strat = device_instance(
+        dir.path(),
+        sampler_clean_strat::TYPE_ID,
+        &[(sampler_clean_strat::SUSTAIN, 0.5)],
+    );
+    strat.asset_path = program();
+    cases.push(("clean_strat with a program", strat, vec![]));
+    for mode in [
+        VoiceMode::PolyLegato,
+        VoiceMode::Mono,
+        VoiceMode::MonoLegato,
+    ] {
+        let mut sfz = device_instance(dir.path(), sampler_sfz::TYPE_ID, &[]);
+        sfz.voice_mode = mode.clone();
+        cases.push(("sfz", sfz, vec![]));
+        let mut zones = device_instance(dir.path(), "sampler.zones", &[]);
+        zones.voice_mode = mode;
+        cases.push(("zones", zones, vec![]));
+    }
+    cases.push((
+        "sfz pan ramp",
+        device_instance(dir.path(), sampler_sfz::TYPE_ID, &[]),
+        pan_ramp,
+    ));
+    let mut wrong = Vec::new();
+    for (name, spec, extra) in cases {
+        let name = format!("{name} {:?}", spec.voice_mode);
+        let fresh = || {
+            let mut k = instantiate_kernel(&spec, RATE).unwrap_or_else(|e| panic!("{name}: {e}"));
+            k.reset(RATE);
+            k
+        };
+        let mut events = score();
+        events.extend(extra);
+        events.sort_by_key(|e| e.0);
+        let mut full = fresh();
+        run(full.as_mut(), true, &events, 0, CUT);
+        let mut blob = vec![0; full.snapshot_byte_len()];
+        let len = full.write_snapshot(RATE, &mut blob).unwrap();
+        let reference = run(full.as_mut(), true, &events, CUT, FRAMES);
+        assert!(
+            reference.iter().any(|v| v.abs() > 1e-4),
+            "{name}: silent after the cut"
+        );
+        let mut restored = fresh();
+        restored.read_snapshot(RATE, &blob[..len]).unwrap();
+        let section = run(restored.as_mut(), true, &events, CUT, FRAMES);
+        if let Some((frame, want, got)) = first_difference(&reference, &section) {
+            wrong.push(format!(
+                "{name}: diverges {frame} frames after the cut ({want} vs {got})"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n  {}", wrong.join("\n  "));
+}

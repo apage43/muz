@@ -193,6 +193,51 @@ fn W_kernels_bowed_string_keeps_its_fundamental_across_the_register() {
     );
 }
 
+/// The same in the upper register of every family, at the bow positions, pressures and
+/// articulations the register test leaves at their defaults.
+#[test]
+fn W_kernels_every_string_family_keeps_its_fundamental_up_high() {
+    let families: [(f32, [f64; 3]); 4] = [
+        (0., [86., 94., 98.]),
+        (1., [76., 81., 86.]),
+        (2., [69., 74., 79.]),
+        (3., [50., 55., 62.]),
+    ];
+    let mut octave_high = Vec::new();
+    for (family, notes) in families {
+        for (bow_pos, pressure, articulation) in [
+            (0.04, None, 0.),
+            (0.28, None, 0.),
+            (0.125, Some(0.5), 0.),
+            (0.125, None, 5.),
+        ] {
+            for midi in notes {
+                let mut k = kernel(&[
+                    (bs::FAMILY, family),
+                    (bs::BOW_POS, bow_pos),
+                    (bs::ARTICULATION, articulation),
+                    (bs::VIBRATO_DEPTH, 0.),
+                ]);
+                let mut events = vec![on(0, 0, 1, midi)];
+                events.extend(pressure.map(|v| lane(0, 0, PRESSURE, v)));
+                let x = play(k.as_mut(), &events, 24_000);
+                let r = odd_even(&x[12_000..], hz(midi));
+                if r < FUNDAMENTAL || rms(&x[12_000..]) < 1e-3 {
+                    octave_high.push(format!(
+                        "family {family}, bow_pos {bow_pos}, pressure {pressure:?}, \
+                         articulation {articulation}, midi {midi}: {r:.3}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        octave_high.is_empty(),
+        "notes sounding their octave (or silent):\n  {}",
+        octave_high.join("\n  ")
+    );
+}
+
 #[test]
 fn W_kernels_bowed_string_glides_settle_on_the_target_fundamental() {
     let mut octave_high = Vec::new();
