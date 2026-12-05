@@ -203,7 +203,7 @@ fn sidechain_signal() -> Stereo {
 fn render_direct(sidechain: Option<&Stereo>) -> Stereo {
     let mut signal: Stereo = [vec![0.; FRAMES], vec![0.; FRAMES]];
     for (index, instance) in chain().iter().enumerate() {
-        let mut kernel = instantiate_kernel(instance, RATE);
+        let mut kernel = instantiate_kernel(instance, RATE).unwrap();
         kernel.reset(RATE);
         let mut out: Stereo = [vec![0.; FRAMES], vec![0.; FRAMES]];
         let side: Vec<&[f32]> = match sidechain {
@@ -293,19 +293,94 @@ fn assert_null(rendered: &Stereo, reference: &Stereo) {
 fn plugin_identity_and_native_catalog_match_interchange() {
     assert_eq!(MUZ2_CLAP_INSTRUMENT_ID, MUZ2_INSTRUMENT_PLUGIN_ID);
     assert_eq!(MUZ2_CLAP_FX_ID, MUZ2_FX_PLUGIN_ID);
-    let native: Vec<String> = builtin_device_specs()
-        .into_iter()
-        .map(|s| s.type_id)
-        .collect();
-    assert_eq!(native, NATIVE_DEVICE_TYPE_IDS);
+    // Structural: the interchange list is derived from the catalogue, so this
+    // holds by construction whatever devices are added.
+    assert!(
+        NATIVE_DEVICE_TYPE_IDS
+            .iter()
+            .copied()
+            .eq(muz_types::builtin_device_type_ids())
+    );
+    // Every catalogue device loads into Muz2.clap; devices that read an asset
+    // load once given one and report a typed error without.
+    struct Fixtures(std::path::PathBuf);
+    impl Fixtures {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for Fixtures {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let fixtures = Fixtures(std::env::temp_dir().join(format!(
+        "muz-clap-catalogue-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    std::fs::create_dir_all(fixtures.path()).unwrap();
+    let tone: Vec<f32> = (0..4800).map(|n| (n as f32 * 0.05).sin() * 0.5).collect();
+    let wav = fixtures.path().join("tone_c4.wav");
+    muz_kernels::write_wav_stereo(&wav, RATE, &tone, &tone).unwrap();
+    let sfz = fixtures.path().join("tone.sfz");
+    std::fs::write(&sfz, "<region> sample=tone_c4.wav pitch_keycenter=60\n").unwrap();
     for spec in builtin_device_specs() {
         let kind = if Muz2PluginKind::Fx.accepts(spec.category) {
             Muz2PluginKind::Fx
         } else {
             Muz2PluginKind::Instrument
         };
-        let state = DeviceState::from_instance(&device(&spec.type_id, &[]));
-        Muz2ClapInstance::from_state(kind, state, RATE).unwrap();
+        let mut instance = device(&spec.type_id, &[]);
+        match Muz2ClapInstance::from_state(kind, DeviceState::from_instance(&instance), RATE) {
+            Ok(_) => continue,
+            Err(Muz2Error::Kernel(muz_kernels::KernelError::MissingAsset { type_id, .. })) => {
+                let fixture = match type_id.as_str() {
+                    "sampler.sfz" => sfz.as_path(),
+                    "sampler.dir" => fixtures.path(),
+                    "fx.convolution" => wav.as_path(),
+                    other => panic!("no asset fixture for `{other}`"),
+                };
+                instance.asset_path = Some(fixture.to_str().unwrap().to_owned());
+            }
+            Err(e) => panic!("{}: {e}", spec.type_id),
+        }
+        Muz2ClapInstance::from_state(kind, DeviceState::from_instance(&instance), RATE)
+            .unwrap_or_else(|e| panic!("{}: {e}", spec.type_id));
+    }
+}
+
+#[allow(non_snake_case)]
+mod E_registry_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_device_state_is_a_typed_error_not_a_silent_plugin() {
+        let mut state = DeviceState::from_instance(&device("fx.gain", &[]));
+        state.type_id = "fx.nonexistent".into();
+        state.params.clear();
+        assert!(matches!(
+            Muz2ClapInstance::from_state(Muz2PluginKind::Fx, state, RATE),
+            Err(Muz2Error::Kernel(
+                muz_kernels::KernelError::UnknownDevice { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn missing_sfz_asset_is_a_typed_error_not_a_studio_synth() {
+        let mut instance = device("sampler.sfz", &[]);
+        instance.asset_path = Some("/nonexistent/dir/missing.sfz".into());
+        let result = Muz2ClapInstance::from_state(
+            Muz2PluginKind::Instrument,
+            DeviceState::from_instance(&instance),
+            RATE,
+        );
+        match result {
+            Err(Muz2Error::Kernel(e)) => assert!(e.is_missing_external_asset(), "{e:?}"),
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(_) => panic!("a missing SFZ must not load as a plugin"),
+        }
     }
 }
 

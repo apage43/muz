@@ -216,7 +216,7 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
             kernels.insert(device.node_id, Box::new(hosted));
             continue;
         }
-        let mut kernel = instantiate_kernel(&resolved, RATE);
+        let mut kernel = instantiate_kernel(&resolved, RATE)?;
         kernel.reset(RATE);
         kernels.insert(device.node_id, kernel);
     }

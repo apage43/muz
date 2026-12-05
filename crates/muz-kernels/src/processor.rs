@@ -28,6 +28,11 @@ impl Ramp {
         }
     }
 }
+/// Parameter slots of a `Processor` kernel: room for the largest device in
+/// the catalogue plus one hidden slot (the SVF filter mode), so a parameter
+/// added to the catalogue can never fall off the end.
+pub(crate) const PARAM_SLOTS: usize = MAX_BUILTIN_PARAMS + 1;
+pub(crate) type Params = [f32; PARAM_SLOTS];
 pub(crate) trait Dsp: State + Copy + Default + Send {
     const MAGIC: u32;
     const SIDECHAIN_CHANNELS: usize = 1;
@@ -36,10 +41,10 @@ pub(crate) trait Dsp: State + Copy + Default + Send {
         false
     }
     fn clear_tail(&mut self) {}
-    fn prepare(&mut self, _params: &[f32; 12], _rate: f32) {}
+    fn prepare(&mut self, _params: &Params, _rate: f32) {}
     fn sample(
         &mut self,
-        params: &[f32; 12],
+        params: &Params,
         rate: f32,
         input: [f32; 2],
         detector: [f32; 2],
@@ -48,8 +53,8 @@ pub(crate) trait Dsp: State + Copy + Default + Send {
 
 pub struct Processor<D> {
     pub(crate) id: NodeId,
-    initial: [f32; 12],
-    params: [Ramp; 12],
+    initial: Params,
+    params: [Ramp; PARAM_SLOTS],
     pub(crate) dsp: D,
     rate: u32,
 }
@@ -59,8 +64,8 @@ impl<D: Dsp> Processor<D> {
         let mut s = Self {
             id,
             rate,
-            initial: [0.; 12],
-            params: [Ramp::default(); 12],
+            initial: [0.; PARAM_SLOTS],
+            params: [Ramp::default(); PARAM_SLOTS],
             dsp: D::default(),
         };
         for (i, &v) in defaults.iter().enumerate() {
@@ -79,7 +84,7 @@ impl<D: Dsp> Processor<D> {
 }
 impl<D: Dsp> SnapshotBlob for Processor<D> {
     fn snapshot_byte_len(&self) -> usize {
-        10 + D::SIZE + <[Ramp; 12]>::SIZE
+        10 + D::SIZE + <[Ramp; PARAM_SLOTS]>::SIZE
     }
     fn write_snapshot(&self, rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
         if self.rate != rate {
@@ -149,7 +154,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
         }
         let mut events = events.iter().peekable();
         let mut refresh = true;
-        let mut values = [0.; 12];
+        let mut values = [0.; PARAM_SLOTS];
         for i in 0..audio.frames {
             while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
                 let (param, value, frames) = match e.kind {

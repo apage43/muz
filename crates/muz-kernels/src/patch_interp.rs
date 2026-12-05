@@ -225,6 +225,25 @@ fn node(
 pub enum PatchError {
     InvalidProgram,
     UnsupportedTarget,
+    /// `sample_zones[zone]` could not be loaded (missing or unreadable file,
+    /// or an empty region).
+    ZoneLoad {
+        zone: u16,
+        kind: std::io::ErrorKind,
+    },
+}
+/// Loads every sample zone in order, so zone indices in the program stay valid.
+fn load_zones(p: &PatchProgram) -> Result<Vec<Zone>, PatchError> {
+    p.sample_zones
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            Zone::load(spec).map_err(|kind| PatchError::ZoneLoad {
+                zone: i as u16,
+                kind,
+            })
+        })
+        .collect()
 }
 fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     use PatchOp::*;
@@ -746,22 +765,23 @@ struct Zone {
     gain: f32,
 }
 impl Zone {
-    fn load(spec: &SampleZoneSpec) -> Option<Self> {
+    fn load(spec: &SampleZoneSpec) -> Result<Self, std::io::ErrorKind> {
         let (rate, left, right) =
-            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path))).ok()?;
+            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path)))
+                .map_err(|e| e.kind())?;
         let rate = f64::from(rate);
         let limit = left.len() as f64;
         let start = (spec.offset_s * rate).clamp(0., limit);
         let end = (spec.end_s.unwrap_or(limit / rate) * rate).clamp(start, limit);
         if end <= start {
-            return None;
+            return Err(std::io::ErrorKind::InvalidInput);
         }
         let loop_range = spec.loop_bounds_s.and_then(|(lo, hi)| {
             let lo = (lo * rate).clamp(start, end);
             let hi = (hi * rate).clamp(start, end);
             (hi > lo).then_some((lo, hi))
         });
-        Some(Self {
+        Ok(Self {
             spec: spec.clone(),
             rate,
             data: [left, right],
@@ -1589,7 +1609,8 @@ pub type PatchJitKernel = PatchKernel<Native>;
 impl VoicePatchKernel {
     pub fn new(id: NodeId, rate: u32, p: PatchProgram) -> Result<Self, PatchError> {
         validate(&p)?;
-        Ok(build(id, rate, p, Interpreter, VoiceMode::Poly))
+        let zones = load_zones(&p)?;
+        Ok(build(id, rate, p, Interpreter, VoiceMode::Poly, zones))
     }
 }
 impl PatchJitKernel {
@@ -1604,8 +1625,9 @@ impl PatchJitKernel {
         mode: VoiceMode,
     ) -> Result<Self, PatchError> {
         validate(&p)?;
+        let zones = load_zones(&p)?;
         let native = Native::compile(&p);
-        Ok(build(id, rate, p, native, mode))
+        Ok(build(id, rate, p, native, mode, zones))
     }
 }
 #[allow(private_bounds)]
@@ -1708,6 +1730,7 @@ fn build<B: Backend>(
     p: PatchProgram,
     backend: B,
     mode: VoiceMode,
+    zones: Vec<Zone>,
 ) -> PatchKernel<B> {
     let factor = match p.oversample {
         2 => 2,
@@ -1727,7 +1750,7 @@ fn build<B: Backend>(
             .iter()
             .map(|points| Shape::new(points))
             .collect(),
-        zones: p.sample_zones.iter().filter_map(Zone::load).collect(),
+        zones,
     };
     let count = p
         .ops

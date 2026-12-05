@@ -31,7 +31,7 @@ impl WaveguideKernel {
                 voices: Default::default(),
                 lines: vec![0.; 16 * STRIDE],
             },
-            vec![-12., 0.995, 0.18, 0.],
+            crate::registry::catalogue_defaults("synth.waveguide"),
         )
     }
 }
@@ -238,7 +238,7 @@ payload!(Reverb, lines, diffusers, pre, damp, early_lp, hp);
 pub type ReverbKernel = Engine<Reverb>;
 impl ReverbKernel {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        crate::fx::make_unit(id, rate, vec![0.82, 0.35, 0.18, 1., 0., 0., 40.])
+        crate::fx::make_unit(id, rate, crate::registry::catalogue_defaults("fx.reverb"))
     }
 }
 
@@ -332,7 +332,13 @@ impl ParametricEqKernel {
 }
 impl crate::processor::Dsp for EqBand {
     const MAGIC: u32 = 0x45514232;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+    fn sample(
+        &mut self,
+        p: &crate::processor::Params,
+        rate: f32,
+        x: [f32; 2],
+        _: [f32; 2],
+    ) -> [f32; 2] {
         let w = std::f32::consts::TAU * (p[0] / rate).clamp(0.00001, 0.49);
         let a = db_gain(p[2] * 0.5);
         let alpha = w.sin() / (2. * p[1].clamp(0.1, 32.));

@@ -914,7 +914,13 @@ state!(
 impl Dsp for DynamicEq {
     const MAGIC: u32 = 0x44595134;
     const SIDECHAIN_CHANNELS: usize = 2;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], key: [f32; 2]) -> [f32; 2] {
+    fn sample(
+        &mut self,
+        p: &crate::processor::Params,
+        rate: f32,
+        x: [f32; 2],
+        key: [f32; 2],
+    ) -> [f32; 2] {
         let x = x.map(safe);
         let detector = f64::from(peak(key.map(safe)));
         let ms = if detector > self.envelope { p[5] } else { p[6] };

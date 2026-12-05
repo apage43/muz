@@ -561,33 +561,16 @@ payload!(
 
 pub type BowedStringKernel = Engine<BowedString>;
 
-/// Canonical parameter defaults (must match `registry.rs` and `muz-sema/src/types.rs`).
-pub const BOWED_STRING_DEFAULTS: [f32; 18] = [
-    0.0,    // 0: gain_db
-    0.0,    // 1: family (0=violin, 1=viola, 2=cello, 3=contrabass)
-    0.0,    // 2: articulation (0=legato, 1=spiccato, 2=marcato, 3=tremolo, 4=pizz, 5=detache)
-    1.0,    // 3: bow_force
-    1.0,    // 4: bow_speed
-    0.125,  // 5: bow_pos (beta)
-    0.28,   // 6: rosin
-    4800.0, // 7: brightness (Hz)
-    0.45,   // 8: vibrato_depth
-    5.4,    // 9: vibrato_rate (Hz)
-    0.0,    // 10: mute (con sordino 0..1)
-    1.0,    // 11: ensemble_size (1..16)
-    0.55,   // 12: ensemble_spread (0..1)
-    6.5,    // 13: ensemble_detune (cents)
-    12.0,   // 14: ensemble_timing_ms
-    0.85,   // 15: body_mix
-    1.0,    // 16: seed
-    55.0,   // 17: glide_ms
-];
-
 impl BowedStringKernel {
     pub fn new(id: NodeId, rate: u32) -> Self {
         let mut unit = BowedString::new();
         unit.reset(rate);
-        Self::build(id, rate, unit, BOWED_STRING_DEFAULTS.to_vec())
+        Self::build(
+            id,
+            rate,
+            unit,
+            crate::registry::catalogue_defaults("synth.bowed_string"),
+        )
     }
 
     /// Synchronize static configuration parameters into the unit so the very first

@@ -47,7 +47,7 @@ impl RackKernel {
             mod_events: Vec::new(),
         }
     }
-    pub fn from_spec(id: NodeId, rate: u32, spec: &RackSpec) -> Self {
+    pub fn from_spec(id: NodeId, rate: u32, spec: &RackSpec) -> Result<Self, crate::KernelError> {
         let branches = spec
             .branches
             .iter()
@@ -55,9 +55,9 @@ impl RackKernel {
                 b.devices
                     .iter()
                     .map(|d| crate::instantiate_kernel(d, rate))
-                    .collect()
+                    .collect::<Result<RackBranch, _>>()
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let mut rack = Self::new(id, rate, branches);
         for (mix, b) in rack.branch_mix.iter_mut().zip(&spec.branches) {
             mix.gain_db = b.gain_db;
@@ -106,7 +106,7 @@ impl RackKernel {
             });
         }
         rack.mod_events = Vec::with_capacity(rack.mods.len() * TILE);
-        rack
+        Ok(rack)
     }
 
     pub(crate) fn configure(&mut self, values: [f32; 2]) {

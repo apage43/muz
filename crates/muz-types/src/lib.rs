@@ -1707,6 +1707,17 @@ mod schema {
 #[cfg(feature = "alloc")]
 pub use schema::*;
 
+#[cfg(feature = "alloc")]
+pub mod devices;
+#[cfg(feature = "alloc")]
+pub use devices::{
+    BUILTIN_DEVICES, BuiltinDevice, BuiltinParam, MAX_BUILTIN_PARAMS, builtin_device,
+    builtin_device_spec, builtin_device_specs, builtin_device_type_ids, is_builtin_device,
+};
+
+#[cfg(all(test, feature = "alloc"))]
+mod E_registry_catalogue_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
