@@ -127,3 +127,99 @@ fn worker_section_renders_are_the_exact_window_of_the_full_render() {
         "exact sections keep checkpoints in the given store"
     );
 }
+
+/// A sampled part whose sample is NaN, sounding in both sections.
+const NAN_PIECE: &str = r#"piece nan_probe
+meter 4/4
+tempo 120bpm
+form a:1 b:1
+
+let broken = sampler.zones([
+  { path: "nan.wav", root: C4, lokey: C0, hikey: C8 }
+])
+
+part p : Mono {
+  score { | r:h c4:h | c4:w | }
+}
+track t = p -> broken -> master
+
+check master: true_peak(< 0dBTP)
+"#;
+
+/// Writes `NAN_PIECE` and its NaN sample into `dir`.
+pub(crate) fn write_nan_piece(dir: &Path) -> PathBuf {
+    let nan = vec![f32::NAN; 48_000];
+    muz_kernels::write_wav_stereo(&dir.join("nan.wav"), 48_000, &nan, &nan).unwrap();
+    let path = dir.join("nan.mz");
+    std::fs::write(&path, NAN_PIECE).unwrap();
+    path
+}
+
+#[test]
+fn worker_gates_report_non_finite_audio_as_a_failed_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_nan_piece(dir.path());
+    let path = path.to_string_lossy().into_owned();
+    let store = Checkpoints::Dir(dir.path().join("checkpoints"));
+    for section in [None, Some("b")] {
+        let response = execute_with(
+            dir.path(),
+            DaemonRequest::RunGates {
+                path: path.clone(),
+                section: section.map(str::to_owned),
+            },
+            &store,
+        )
+        .unwrap();
+        let DaemonResponse::GateReport { metrics, .. } = response else {
+            panic!("{response:?}");
+        };
+        let row = metrics
+            .iter()
+            .find(|m| m.gate_id == "render.non_finite")
+            .unwrap_or_else(|| panic!("{metrics:#?}"));
+        assert_eq!(row.severity, muz_types::GateSeverity::Fail);
+        assert_eq!(row.section.as_deref(), section.map(|_| "b#1"));
+    }
+
+    // A render job has no report to fail: it is a typed error.
+    let error = execute_with(
+        dir.path(),
+        DaemonRequest::RenderTarget {
+            path,
+            section: None,
+            out_path: Some(dir.path().join("nan.wav").to_string_lossy().into_owned()),
+            preview: false,
+            fresh: false,
+        },
+        &store,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<muz_render::RenderError>(),
+            Some(muz_render::RenderError::NonFinite { .. })
+        ),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_worker_preview_without_a_section_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("probe.mz"), PIECE).unwrap();
+    let error = execute_with(
+        dir.path(),
+        DaemonRequest::RenderTarget {
+            path: dir.path().join("probe.mz").to_string_lossy().into_owned(),
+            section: None,
+            out_path: Some(dir.path().join("x.wav").to_string_lossy().into_owned()),
+            preview: true,
+            fresh: false,
+        },
+        &Checkpoints::Off,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "render.preview_section");
+    assert!(!dir.path().join("x.wav").exists());
+}

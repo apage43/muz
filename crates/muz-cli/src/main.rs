@@ -669,69 +669,30 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     .stems(Selection::All)
     .buses(Selection::Only(bus_targets))
     .checkpoints(opts.checkpoints.clone());
-    let output = prepared.render(&request).map_err(render_error)?;
-    emit_render_warnings(&output.warnings);
+    let section_id = opts
+        .section
+        .map(|s| muz_render::resolve_section(&prepared.topology.spine, s).map(str::to_owned))
+        .transpose()
+        .map_err(render_error)?;
+    let resolved_section = section_id.as_deref();
+    // A non-finite sample fails the check (`render.non_finite`); there is no
+    // audio left to measure.
+    let rendered = match prepared.render(&request) {
+        Ok(output) => Some(output),
+        Err(error) => match error.as_failed_check(resolved_section) {
+            Some(metric) => {
+                eprintln!("error[{}]: {error}", error.code());
+                metrics.push(metric);
+                None
+            }
+            None => return Err(render_error(error)),
+        },
+    };
     let topo = prepared.topology.clone();
     drop(prepared);
-    let RenderOutput {
-        section,
-        master: (master_l, master_r),
-        mut stems,
-        buses,
-        ..
-    } = output;
-    let resolved_section = section.as_deref();
-    // Buses are measured under their bus ids.
-    stems.extend(buses);
-
-    metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
-        topology: &topo,
-        section: resolved_section,
-        sample_rate: DEFAULT_SAMPLE_RATE,
-        master: (&master_l, &master_r),
-        stems: &stems,
-        references: &BTreeMap::new(),
-    }));
-
-    // Always append core master acoustic telemetry rows so engineers have full visibility
-    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
-    let info_row = |gate_id: &str, value: f64| GateMetric {
-        gate_id: gate_id.to_owned(),
-        target: "master".to_owned(),
-        section: resolved_section.map(str::to_owned),
-        value,
-        baseline_delta: None,
-        threshold: None,
-        severity: GateSeverity::Info,
-        location: None,
-        detail: None,
-    };
-    for (gid, val) in [
-        ("telemetry.lufs", meas.integrated_lufs),
-        ("telemetry.lra", meas.lra_lu),
-        ("telemetry.true_peak_dbtp", meas.true_peak_dbtp),
-        ("telemetry.crest_db", meas.crest_db),
-        (
-            "telemetry.ltas_2k_4k_db",
-            meas.ltas_band_db(2_000.0, 4_000.0),
-        ),
-        (
-            "telemetry.ltas_4k_8k_db",
-            meas.ltas_band_db(4_000.0, 8_000.0),
-        ),
-        (
-            "telemetry.ltas_8k_16k_db",
-            meas.ltas_band_db(8_000.0, 16_000.0),
-        ),
-        ("telemetry.mid_side_db", meas.mid_side_db),
-        ("telemetry.sub_150hz_corr", meas.sub_mono_correlation(150.0)),
-    ] {
-        if !metrics
-            .iter()
-            .any(|m| m.target == "master" && m.gate_id == gid)
-        {
-            metrics.push(info_row(gid, val));
-        }
+    if let Some(output) = rendered {
+        emit_render_warnings(&output.warnings);
+        measure_check_render(output, &topo, resolved_section, &mut metrics);
     }
 
     // Clamp non-finite telemetry/check values (e.g. +inf Mid/Side on dual-mono mixes)
@@ -793,6 +754,74 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         ));
     }
     Ok((table.trim_end().to_owned(), failed))
+}
+
+/// Runs the acoustic checks on a check render and appends the master's
+/// telemetry rows.
+fn measure_check_render(
+    output: RenderOutput,
+    topo: &SessionTopology,
+    resolved_section: Option<&str>,
+    metrics: &mut Vec<GateMetric>,
+) {
+    let RenderOutput {
+        master: (master_l, master_r),
+        mut stems,
+        buses,
+        ..
+    } = output;
+    // Buses are measured under their bus ids.
+    stems.extend(buses);
+
+    metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+        topology: topo,
+        section: resolved_section,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        master: (&master_l, &master_r),
+        stems: &stems,
+        references: &BTreeMap::new(),
+    }));
+
+    // Always append core master acoustic telemetry rows so engineers have full visibility
+    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
+    let info_row = |gate_id: &str, value: f64| GateMetric {
+        gate_id: gate_id.to_owned(),
+        target: "master".to_owned(),
+        section: resolved_section.map(str::to_owned),
+        value,
+        baseline_delta: None,
+        threshold: None,
+        severity: GateSeverity::Info,
+        location: None,
+        detail: None,
+    };
+    for (gid, val) in [
+        ("telemetry.lufs", meas.integrated_lufs),
+        ("telemetry.lra", meas.lra_lu),
+        ("telemetry.true_peak_dbtp", meas.true_peak_dbtp),
+        ("telemetry.crest_db", meas.crest_db),
+        (
+            "telemetry.ltas_2k_4k_db",
+            meas.ltas_band_db(2_000.0, 4_000.0),
+        ),
+        (
+            "telemetry.ltas_4k_8k_db",
+            meas.ltas_band_db(4_000.0, 8_000.0),
+        ),
+        (
+            "telemetry.ltas_8k_16k_db",
+            meas.ltas_band_db(8_000.0, 16_000.0),
+        ),
+        ("telemetry.mid_side_db", meas.mid_side_db),
+        ("telemetry.sub_150hz_corr", meas.sub_mono_correlation(150.0)),
+    ] {
+        if !metrics
+            .iter()
+            .any(|m| m.target == "master" && m.gate_id == gid)
+        {
+            metrics.push(info_row(gid, val));
+        }
+    }
 }
 
 fn append_monophonic_static_checks(

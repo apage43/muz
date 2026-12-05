@@ -137,3 +137,79 @@ fn stems_of_a_middle_section_match_the_full_render_in_both_formats() {
         );
     }
 }
+
+/// A sampled part whose sample is NaN, sounding from the second beat.
+fn nan_piece(dir: &Path) -> PathBuf {
+    let nan = vec![f32::NAN; 48_000];
+    write_wav_stereo(&dir.join("nan.wav"), 48_000, &nan, &nan).unwrap();
+    let path = dir.join("nan.mz");
+    std::fs::write(
+        &path,
+        r#"piece nan_cli
+meter 4/4
+tempo 120bpm
+form a:1 b:1
+
+let broken = sampler.zones([
+  { path: "nan.wav", root: C4, lokey: C0, hikey: C8 }
+])
+
+part p : Mono {
+  score { | r:q c4:h. | c4:w | }
+}
+track t = p -> broken -> master
+
+check master: true_peak(< 0dBTP)
+"#,
+    )
+    .unwrap();
+    path
+}
+
+/// DESIGN 18: non-finite audio is an error at render time and a failed check.
+#[test]
+fn non_finite_audio_fails_render_with_its_source_and_fails_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = nan_piece(dir.path());
+    let wav = dir.path().join("nan.wav.out.wav");
+    let error = run_render(
+        &piece,
+        &RenderArgs {
+            out: Some(&wav),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let Some(RenderError::NonFinite { frame, source, .. }) = error.downcast_ref::<RenderError>()
+    else {
+        panic!("{error:#}");
+    };
+    // The note starts on the second beat.
+    assert!((24_000..24_256).contains(frame), "{frame}");
+    assert_eq!(source.as_deref(), Some("t.instrument"), "{error}");
+    assert!(error.to_string().starts_with("error[E0524]"), "{error}");
+    assert!(!wav.exists(), "no audio is written");
+
+    for section in [None, Some("b")] {
+        let (json, failed) = run_check_with_options(
+            &piece,
+            &CheckOptions {
+                audio: true,
+                section,
+                json: true,
+                checkpoints: Checkpoints::Dir(dir.path().join("checkpoints")),
+                ..Default::default()
+            },
+        )
+        .expect("a check reports the render failure as a failed check");
+        assert!(failed);
+        let rows: Vec<GateMetric> = serde_json::from_str(&json).unwrap();
+        let row = rows
+            .iter()
+            .find(|m| m.gate_id == "render.non_finite")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(row.severity, GateSeverity::Fail);
+        assert_eq!(row.target, "master");
+        assert_eq!(row.section.as_deref(), section.map(|_| "b#1"));
+    }
+}

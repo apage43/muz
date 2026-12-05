@@ -5,7 +5,7 @@ use muz_graph::{CheckpointIssue, CheckpointIssueKind, GraphError, GraphOutput};
 use muz_kernels::KernelError;
 use muz_perform::PerformError;
 use muz_plugins::vocal_runner::{VocalError, VocalFallbackReason};
-use muz_types::NodeId;
+use muz_types::{GateMetric, GateSeverity, NodeId};
 use std::path::PathBuf;
 
 /// Why a render could not be produced.
@@ -79,6 +79,24 @@ impl RenderError {
     /// warning.
     pub fn is_missing_external_asset(&self) -> bool {
         matches!(self, Self::Device(e) if e.is_missing_external_asset())
+    }
+
+    /// A check render that produced a non-finite sample is a failed check
+    /// (DESIGN 18), not a crash of the checker: the failing row
+    /// `render.non_finite` on the output where it appeared, valued at the
+    /// timeline frame of the first bad sample. `None` for every other error.
+    pub fn as_failed_check(&self, section: Option<&str>) -> Option<GateMetric> {
+        let Self::NonFinite { output, frame, .. } = self else {
+            return None;
+        };
+        let mut metric = GateMetric::new(
+            "render.non_finite",
+            output.clone(),
+            *frame as f64,
+            GateSeverity::Fail,
+        );
+        metric.section = section.map(str::to_owned);
+        Some(metric)
     }
 }
 

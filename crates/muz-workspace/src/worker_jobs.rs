@@ -56,6 +56,9 @@ fn execute_with(
         DaemonRequest::CheckTarget { path } => (path, None, false, false),
         _ => anyhow::bail!("worker.request"),
     };
+    // A preview auditions one section; without one it would silently be a
+    // full exact render.
+    ensure!(!preview || section.is_some(), "render.preview_section");
     let (revision, ws) =
         crate::CollaborationStore::open(root)?.compile_snapshot(Path::new(path))?;
     let topo = ensure_renderable_topology(&ws);
@@ -112,7 +115,24 @@ fn execute_with(
                 .collect(),
         ));
     }
-    let output = prepared.render(&request).map_err(render_error)?;
+    let output = match prepared.render(&request) {
+        Ok(output) => output,
+        Err(error) => {
+            // A non-finite sample in a gate render is a failed gate.
+            let section = section
+                .map(|s| muz_render::resolve_section(&prepared.topology.spine, s))
+                .transpose()
+                .map_err(render_error)?;
+            match error.as_failed_check(section).filter(|_| gates) {
+                Some(metric) => {
+                    eprintln!("error[{}]: {error}", error.code());
+                    metrics.push(metric);
+                    return Ok(DaemonResponse::GateReport { revision, metrics });
+                }
+                None => return Err(render_error(error)),
+            }
+        }
+    };
     emit_warnings(&output.warnings);
     let topo = prepared.topology.clone();
     drop(prepared);
