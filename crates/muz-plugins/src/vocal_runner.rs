@@ -181,6 +181,8 @@ pub enum VocalConfigProblem {
     AmbiguousBackend { available: Vec<String> },
     /// The selected backend's `command` is empty.
     EmptyCommand { name: String },
+    /// A voice profile lacks a field every profile needs.
+    VoiceMissingField { voice: String, field: &'static str },
 }
 
 /// What a render does when the external vocal backend fails.
@@ -305,6 +307,9 @@ impl std::fmt::Display for VocalError {
                     ),
                     VocalConfigProblem::EmptyCommand { name } => {
                         write!(f, "backend `{name}` has an empty `command`")
+                    }
+                    VocalConfigProblem::VoiceMissingField { voice, field } => {
+                        write!(f, "voice `{voice}` has no `{field}`")
                     }
                 }
             }
@@ -697,12 +702,22 @@ fn voice_prompt_base_dirs(
     dirs
 }
 
+/// `Ok(None)` when `entry` is not a voice profile (neither a prompt path nor an
+/// object); an error names the field a profile lacks.
 fn parse_voice_config_entry(
+    voice_id: &str,
     entry: &serde_json::Value,
     base_dirs: &[PathBuf],
     home: Option<&Path>,
     config_path: &Path,
-) -> Option<ResolvedVoiceConfig> {
+) -> Result<Option<ResolvedVoiceConfig>, VocalError> {
+    let missing = |field| VocalError::Config {
+        path: config_path.to_path_buf(),
+        problem: VocalConfigProblem::VoiceMissingField {
+            voice: voice_id.to_owned(),
+            field,
+        },
+    };
     let resolve_path = |raw: &str| -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -726,17 +741,21 @@ fn parse_voice_config_entry(
         Some(full.to_string_lossy().into_owned())
     };
     match entry {
-        serde_json::Value::String(s) => resolve_path(s).map(|prompt_wav| ResolvedVoiceConfig {
-            prompt_wav,
-            config_path: config_path.to_path_buf(),
-            ..Default::default()
-        }),
+        serde_json::Value::String(s) => {
+            let prompt_wav = resolve_path(s).ok_or_else(|| missing("prompt_wav"))?;
+            Ok(Some(ResolvedVoiceConfig {
+                prompt_wav,
+                config_path: config_path.to_path_buf(),
+                ..Default::default()
+            }))
+        }
         serde_json::Value::Object(map) => {
-            let raw_wav = map
+            let prompt_wav = map
                 .get("prompt_wav")
                 .or_else(|| map.get("prompt"))
-                .and_then(|v| v.as_str())?;
-            let prompt_wav = resolve_path(raw_wav)?;
+                .and_then(|v| v.as_str())
+                .and_then(resolve_path)
+                .ok_or_else(|| missing("prompt_wav"))?;
             let prompt_text = ["prompt_text", "text"]
                 .into_iter()
                 .find_map(|key| {
@@ -769,7 +788,7 @@ fn parse_voice_config_entry(
                 .get("phrase_gap_s")
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite() && *v >= 0.0);
-            Some(ResolvedVoiceConfig {
+            Ok(Some(ResolvedVoiceConfig {
                 prompt_wav,
                 prompt_text,
                 control_mode,
@@ -778,9 +797,9 @@ fn parse_voice_config_entry(
                 seed,
                 phrase_gap_s,
                 config_path: config_path.to_path_buf(),
-            })
+            }))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -823,7 +842,7 @@ fn candidate_voice_config_paths(
 pub fn resolve_voice_config_for_piece(
     voice_id: &str,
     piece_root: Option<&Path>,
-) -> Option<ResolvedVoiceConfig> {
+) -> Result<Option<ResolvedVoiceConfig>, VocalError> {
     resolve_voice_config_for_piece_with(voice_id, piece_root, |name| std::env::var_os(name))
 }
 
@@ -832,8 +851,8 @@ pub fn resolve_voice_config_for_piece_with(
     voice_id: &str,
     piece_root: Option<&Path>,
     var: impl Fn(&str) -> Option<OsString>,
-) -> Option<ResolvedVoiceConfig> {
-    resolve_voice_entry_with(voice_id, piece_root, var).map(|(resolved, _)| resolved)
+) -> Result<Option<ResolvedVoiceConfig>, VocalError> {
+    Ok(resolve_voice_entry_with(voice_id, piece_root, var)?.map(|(resolved, _)| resolved))
 }
 
 /// The voice profile [`resolve_voice_config_for_piece_with`] selects, with its
@@ -842,7 +861,7 @@ fn resolve_voice_entry_with(
     voice_id: &str,
     piece_root: Option<&Path>,
     var: impl Fn(&str) -> Option<OsString>,
-) -> Option<(ResolvedVoiceConfig, serde_json::Value)> {
+) -> Result<Option<(ResolvedVoiceConfig, serde_json::Value)>, VocalError> {
     const RESERVED_KEYS: &[&str] = &[
         "backends",
         "default_backend",
@@ -852,7 +871,7 @@ fn resolve_voice_entry_with(
 
     let voice_id = voice_id.trim();
     if voice_id.is_empty() {
-        return None;
+        return Ok(None);
     }
     let home = var("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
     for path in candidate_voice_config_paths(piece_root, &var) {
@@ -874,12 +893,12 @@ fn resolve_voice_entry_with(
             .or_else(|| (!RESERVED_KEYS.contains(&voice_id)).then(|| obj.get(voice_id))?);
         if let Some(entry) = entry
             && let Some(resolved) =
-                parse_voice_config_entry(entry, &base_dirs, home.as_deref(), &path)
+                parse_voice_config_entry(voice_id, entry, &base_dirs, home.as_deref(), &path)?
         {
-            return Some((resolved, entry.clone()));
+            return Ok(Some((resolved, entry.clone())));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Resolves a voice prompt `(prompt_wav, prompt_text)` for `voice_id`, honoring
@@ -887,14 +906,19 @@ fn resolve_voice_entry_with(
 pub fn resolve_voice_prompt_for_piece(
     voice_id: &str,
     piece_root: Option<&Path>,
-) -> Option<(String, Option<String>)> {
-    resolve_voice_config_for_piece(voice_id, piece_root).map(|c| (c.prompt_wav, c.prompt_text))
+) -> Result<Option<(String, Option<String>)>, VocalError> {
+    Ok(
+        resolve_voice_config_for_piece(voice_id, piece_root)?
+            .map(|c| (c.prompt_wav, c.prompt_text)),
+    )
 }
 
 /// Resolves a voice prompt `(prompt_wav, prompt_text)` from `$MZ_VOCAL_CONFIG` or
 /// `$XDG_CONFIG_HOME/mz/{vocals,voices}.json` (fallback `~/.config/mz/`). Returns
 /// `None` when not configured so the external backend worker can apply its own lookup.
-pub fn resolve_voice_prompt(voice_id: &str) -> Option<(String, Option<String>)> {
+pub fn resolve_voice_prompt(
+    voice_id: &str,
+) -> Result<Option<(String, Option<String>)>, VocalError> {
     resolve_voice_prompt_with(voice_id, |name| std::env::var_os(name))
 }
 
@@ -902,8 +926,9 @@ pub fn resolve_voice_prompt(voice_id: &str) -> Option<(String, Option<String>)> 
 pub fn resolve_voice_prompt_with(
     voice_id: &str,
     var: impl Fn(&str) -> Option<OsString>,
-) -> Option<(String, Option<String>)> {
-    resolve_voice_config_for_piece_with(voice_id, None, var).map(|c| (c.prompt_wav, c.prompt_text))
+) -> Result<Option<(String, Option<String>)>, VocalError> {
+    Ok(resolve_voice_config_for_piece_with(voice_id, None, var)?
+        .map(|c| (c.prompt_wav, c.prompt_text)))
 }
 
 /// The backend a `vocals.json` selects: `default_backend` when set, else its
@@ -1155,7 +1180,7 @@ impl VocalBackend {
         }
         // Options only the worker reads. Standard fields already reach the
         // request (the prompt by content), so its path stays out of the key.
-        let profile = resolve_voice_entry_with(voice_id, piece_root, var)
+        let profile = resolve_voice_entry_with(voice_id, piece_root, var)?
             .map(|(_, entry)| worker_private_profile(&entry))
             .unwrap_or_default();
         fields.push(profile.into_bytes());

@@ -254,7 +254,7 @@ pub fn build_vocal_synth_requests(
             }
         }
 
-        let voice_cfg = resolve_voice_config_for_piece(&voice_id, Some(&ws.root_dir));
+        let voice_cfg = resolve_voice_config_for_piece(&voice_id, Some(&ws.root_dir))?;
         let (prompt_wav, prompt_text) = match eff_opts.prompt_wav.as_deref() {
             Some(raw) => (
                 Some(expand_user_path(&ws.root_dir, raw)),

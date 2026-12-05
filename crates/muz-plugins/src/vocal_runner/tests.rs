@@ -1081,7 +1081,8 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
         "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
         "HOME" => Some(home.as_os_str().to_os_string()),
         _ => None,
-    });
+    })
+    .unwrap();
     assert_eq!(
         resolved_tenor,
         Some((
@@ -1097,7 +1098,8 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
             "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
             "HOME" => Some(home.as_os_str().to_os_string()),
             _ => None,
-        }),
+        })
+        .unwrap(),
         None
     );
 
@@ -1125,14 +1127,14 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
         _ => None,
     };
     assert_eq!(
-        resolve_voice_prompt_with("soprano_air", env_lookup),
+        resolve_voice_prompt_with("soprano_air", env_lookup).unwrap(),
         Some((
             soprano_wav.to_string_lossy().into_owned(),
             Some("light".to_owned()),
         ))
     );
     assert_eq!(
-        resolve_voice_prompt_with("local_alt", env_lookup),
+        resolve_voice_prompt_with("local_alt", env_lookup).unwrap(),
         Some((
             cfg_fallback_wav.to_string_lossy().into_owned(),
             Some("warm".to_owned()),
@@ -1140,8 +1142,41 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
     );
     // Reserved top-level keys in voices.json/vocals.json must not resolve as voices.
     assert_eq!(
-        resolve_voice_prompt_with("default_prompt_dir", env_lookup),
+        resolve_voice_prompt_with("default_prompt_dir", env_lookup).unwrap(),
         None
+    );
+}
+
+#[test]
+fn a_voice_profile_without_a_prompt_is_an_error_naming_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = dir.path().join("piece");
+    fs::create_dir_all(&piece).unwrap();
+    fs::write(
+        piece.join("vocals.json"),
+        r#"{ "voices": { "alto_warm": { "prompt_text": "la la", "seed": 42, "takes": 3 } } }"#,
+    )
+    .unwrap();
+    let env_lookup = |_: &str| None;
+    let err = resolve_voice_config_for_piece_with("alto_warm", Some(&piece), env_lookup)
+        .expect_err("a profile without `prompt_wav` is refused, not skipped");
+    match &err {
+        VocalError::Config {
+            path,
+            problem: VocalConfigProblem::VoiceMissingField { voice, field },
+        } => {
+            assert_eq!(path, &piece.join("vocals.json"));
+            assert_eq!(voice, "alto_warm");
+            assert_eq!(*field, "prompt_wav");
+        }
+        other => panic!("expected a missing-field config error, got {other:?}"),
+    }
+    assert!(err.to_string().contains("`prompt_wav`"), "{err}");
+    // A voice the file does not name is still simply not configured there.
+    assert!(
+        resolve_voice_config_for_piece_with("tenor", Some(&piece), env_lookup)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -1277,6 +1312,7 @@ fn piece_local_vocals_json_precedence_and_relative_backend_paths() {
 
     // 2. Piece-local voice profile wins over global and extracts control/cfg/steps/seed/phrase_gap_s.
     let resolved = resolve_voice_config_for_piece_with("shared_voice", Some(&piece), env_lookup)
+        .expect("the voice profile is valid")
         .expect("piece-local voice resolves");
     assert_eq!(
         resolved.prompt_wav,
@@ -1291,6 +1327,7 @@ fn piece_local_vocals_json_precedence_and_relative_backend_paths() {
 
     // 3. Unknown voice in piece-local config falls through cleanly to global vocals.json.
     let fallback = resolve_voice_config_for_piece_with("global_only", Some(&piece), env_lookup)
+        .expect("the voice profile is valid")
         .expect("global fallback voice resolves");
     assert_eq!(fallback.prompt_text.as_deref(), Some("only"));
 
