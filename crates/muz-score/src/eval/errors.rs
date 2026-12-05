@@ -109,6 +109,13 @@ pub enum EvalErrorKind {
     AutomationEndpoint {
         found: &'static str,
     },
+    /// `at(section, bar, beat)` names a position outside the section.
+    PositionOutsideSection {
+        section: String,
+        bar: f64,
+        beat: f64,
+        bars: u32,
+    },
     /// `automate ... in <section>` names no section of the form.
     AutomationUnknownSection {
         section: String,
@@ -163,6 +170,7 @@ impl EvalErrorKind {
             Self::DimensionMismatch { .. } => "E0342",
             Self::AutomationUnknownSection { .. } => "E0343",
             Self::AutomationBars { .. } => "E0344",
+            Self::PositionOutsideSection { .. } => "E0345",
             Self::Other => return None,
         })
     }
@@ -271,6 +279,16 @@ impl EvalErrorKind {
             Self::AutomationEndpoint { found } => {
                 format!("`automate` ramp endpoint must be a number, found {found}")
             }
+            Self::PositionOutsideSection {
+                section,
+                bar,
+                beat,
+                bars,
+            } => format!(
+                "bar {bar} beat {beat} is outside section `{section}`, which has {bars} bar{} (bar {} beat 1 is its end)",
+                if *bars == 1 { "" } else { "s" },
+                bars + 1
+            ),
             Self::AutomationUnknownSection {
                 section,
                 candidates,

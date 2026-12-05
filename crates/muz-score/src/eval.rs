@@ -3854,6 +3854,18 @@ impl Evaluator {
                 let tick = sec.span.start.0
                     + ((bar - 1.0) * bt).round() as i64
                     + ((beat - 1.0) * CANONICAL_PPQ as f64).round() as i64;
+                // A position before the section or past its end is a wrong
+                // bar or beat, not a position in a neighbouring section.
+                if bar < 1.0 || beat < 1.0 || tick > sec.span.end.0 {
+                    let bars = ((sec.span.end.0 - sec.span.start.0).max(0) as f64 / bt.max(1.0)) as u32;
+                    let section = sec.id.clone();
+                    return self.fail(EvalErrorKind::PositionOutsideSection {
+                        section,
+                        bar,
+                        beat,
+                        bars,
+                    });
+                }
                 return Ok(Value::ticks(tick));
             }
             "harmony" => {
@@ -4528,6 +4540,8 @@ impl Evaluator {
         let mut vocal_opts: Option<VocalSynthOptions> = None;
 
         let mut param_pos = 0usize;
+        // Parameters set by position, which a named argument may not set again.
+        let mut positional: Vec<ParamIdx> = Vec::new();
         for v in pos {
             match v {
                 Value::Ir(ir) => {
@@ -4555,18 +4569,8 @@ impl Evaluator {
                 Value::Record(rec) if type_id == "vocal.synth" => {
                     let mut opts = vocal_opts.take().unwrap_or_default();
                     for (rk, rv) in rec.iter() {
-                        if !apply_vocal_synth_kv(&mut opts, rk, rv)
-                            && let Some(pidx) = resolve_param_idx(&spec, rk)
-                        {
-                            let pid = spec
-                                .params
-                                .iter()
-                                .find(|p| p.index == pidx)
-                                .map(|p| p.id.as_str())
-                                .unwrap_or(rk.as_str());
-                            if let Some(f) = rv.to_device_param_f32(pid) {
-                                set_param(&mut param_values, pidx, f);
-                            }
+                        if !apply_vocal_synth_kv(&mut opts, rk, rv) {
+                            self.set_vocal_synth_param(&spec, rk, rv, &mut param_values)?;
                         }
                     }
                     if !opts.is_empty() {
@@ -4616,14 +4620,23 @@ impl Evaluator {
                             spec.params[0].index
                         };
                         set_param(&mut param_values, idx, f);
+                        positional.push(idx);
                     } else {
                         set_param(&mut param_values, p.index, f);
+                        positional.push(p.index);
                     }
                     param_pos += 1;
                 }
             }
         }
         for (k, v) in named {
+            // `synth.studio(-6dB, gain_db = -3dB)` gives one parameter twice.
+            if resolve_param_idx(&spec, &k).is_some_and(|idx| positional.contains(&idx)) {
+                return self.fail(EvalErrorKind::DuplicateArgument {
+                    callee: spec.type_id.clone(),
+                    name: k,
+                });
+            }
             self.apply_device_kv(
                 &spec,
                 &k,
@@ -4662,6 +4675,46 @@ impl Evaluator {
         })
     }
 
+    /// Sets a `vocal.synth` parameter from an options record. A key that is
+    /// neither a vocal option nor a parameter, or a value of the wrong kind,
+    /// is an error.
+    fn set_vocal_synth_param(
+        &mut self,
+        spec: &DeviceSpec,
+        key: &str,
+        value: &Value,
+        param_values: &mut Vec<(ParamIdx, f32)>,
+    ) -> Result<(), String> {
+        let Some(pidx) = resolve_param_idx(spec, key) else {
+            let mut valid: Vec<String> = VOCAL_SYNTH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+            valid.extend(spec.params.iter().map(|p| p.id.clone()));
+            return self.fail(EvalErrorKind::UnknownDeviceParameter {
+                device: spec.type_id.clone(),
+                name: key.to_owned(),
+                valid,
+            });
+        };
+        let pid = spec
+            .params
+            .iter()
+            .find(|p| p.index == pidx)
+            .map(|p| p.id.as_str())
+            .unwrap_or(key);
+        match value.to_device_param_f32(pid) {
+            Some(f) => set_param(param_values, pidx, f),
+            None if matches!(value, Value::Null) => {}
+            None => {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: spec.type_id.clone(),
+                    name: key.to_owned(),
+                    expected: "a number",
+                    found: value.type_name(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_device_kv(
         &mut self,
@@ -4676,24 +4729,24 @@ impl Evaluator {
         custom_id: &mut Option<String>,
         vocal_opts: &mut Option<VocalSynthOptions>,
     ) -> Result<(), String> {
+        // A value of the wrong kind is an error; `null` leaves the default.
+        let mismatch = |expected: &'static str| EvalErrorKind::ArgumentType {
+            callee: spec.type_id.clone(),
+            name: k.to_owned(),
+            expected,
+            found: v.type_name(),
+        };
+        if matches!(v, Value::Null) && k != "voice_mode" {
+            return Ok(());
+        }
         if spec.type_id == "vocal.synth" {
             if matches!(k, "opts" | "synth_opts")
                 && let Value::Record(rec) = v
             {
                 let mut opts = vocal_opts.take().unwrap_or_default();
                 for (rk, rv) in rec.iter() {
-                    if !apply_vocal_synth_kv(&mut opts, rk, rv)
-                        && let Some(pidx) = resolve_param_idx(spec, rk)
-                    {
-                        let pid = spec
-                            .params
-                            .iter()
-                            .find(|p| p.index == pidx)
-                            .map(|p| p.id.as_str())
-                            .unwrap_or(rk.as_str());
-                        if let Some(f) = rv.to_device_param_f32(pid) {
-                            set_param(param_values, pidx, f);
-                        }
+                    if !apply_vocal_synth_kv(&mut opts, rk, rv) {
+                        self.set_vocal_synth_param(spec, rk, rv, param_values)?;
                     }
                 }
                 if !opts.is_empty() {
@@ -4712,13 +4765,20 @@ impl Evaluator {
         }
         match k {
             "id" => {
+                if !matches!(v, Value::Str(_)) {
+                    return self.fail(mismatch("an id string"));
+                }
                 if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
                     *custom_id = Some(s.to_owned());
                 }
             }
-            "voice_mode" => {
-                *voice_mode = parse_voice_mode(v);
-            }
+            "voice_mode" => match v {
+                Value::Null => *voice_mode = None,
+                _ => match parse_voice_mode(v) {
+                    Some(mode) => *voice_mode = Some(mode),
+                    None => return self.fail(mismatch("Poly, Mono, MonoLegato or PolyLegato")),
+                },
+            },
             "sidechain" => {
                 if spec.sidechain_in_channels == 0 {
                     return Err(format!(
@@ -4740,24 +4800,30 @@ impl Evaluator {
                             *sidechain = Some((name.to_owned(), 0.0));
                         }
                     }
-                    _ => {}
+                    _ => return self.fail(mismatch("a track, bus or part name")),
                 }
             }
             "decay" | "decay_s" if spec.type_id == "fx.reverb" => {
                 if let Some(seconds) = v.as_f64() {
                     let feedback = (-6.9078 * 1423. / (seconds.max(0.01) * 48000.)).exp();
                     set_param(param_values, ParamIdx(0), feedback as f32);
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "damping_hz" if spec.type_id == "fx.reverb" => {
                 if let Some(hz) = v.as_f64() {
                     let pole = (-std::f64::consts::TAU * hz.max(0.) / 48000.).exp();
                     set_param(param_values, ParamIdx(1), pole as f32);
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "drive_db" if spec.type_id == "fx.drive" => {
                 if let Some(db) = v.as_f64() {
                     set_param(param_values, ParamIdx(0), 10_f64.powf(db / 20.) as f32);
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "up_ratio" if spec.type_id == "fx.comp" => {
@@ -4771,6 +4837,8 @@ impl Evaluator {
                     {
                         set_param(param_values, ParamIdx(5), f32::from(ratio > 1.));
                     }
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "time" | "time_s" if spec.type_id == "fx.delay" => {
@@ -4781,6 +4849,8 @@ impl Evaluator {
                         *value
                     };
                     set_param(param_values, ParamIdx(0), seconds as f32);
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "slice" | "slice_s" if spec.type_id == "fx.stutter" => {
@@ -4791,14 +4861,21 @@ impl Evaluator {
                         *value
                     };
                     set_param(param_values, ParamIdx(1), seconds as f32);
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "release_ms" if spec.type_id == "sampler.zones" => {
                 if let Some(ms) = v.to_device_param_f32("release_ms") {
                     set_param(param_values, ParamIdx(2), ms * 0.001);
+                } else {
+                    return self.fail(mismatch("a number"));
                 }
             }
             "asset" | "sfz" | "path" => {
+                if !matches!(v, Value::Str(_)) {
+                    return self.fail(mismatch("a path string"));
+                }
                 if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
                     *asset_path = Some(s.to_owned());
                     if spec.type_id == "vocal.synth" {
@@ -4816,7 +4893,7 @@ impl Evaluator {
                         .procedural_ir = Some(ir.clone());
                 }
                 Value::Str(s) => *asset_path = Some(s.clone()),
-                _ => {}
+                _ => return self.fail(mismatch("an impulse response or a path string")),
             },
             other => {
                 if let Some(pidx) = resolve_param_idx(spec, other) {
@@ -4840,12 +4917,15 @@ impl Evaluator {
                         }
                     }
                 } else if spec.type_id == "vocal.synth" {
-                    let valid_params: Vec<&str> =
-                        spec.params.iter().map(|p| p.id.as_str()).collect();
-                    return Err(format!(
-                        "unknown parameter `{other}` for device `vocal.synth` (valid parameters: prompt_wav, prompt_text, control_mode, cfg, steps, seed, phrase_gap_s, scoop_cents, fall_cents, voice, opts, {})",
-                        valid_params.join(", ")
-                    ));
+                    let mut valid: Vec<String> =
+                        VOCAL_SYNTH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+                    valid.push("opts".to_owned());
+                    valid.extend(spec.params.iter().map(|p| p.id.clone()));
+                    return self.fail(EvalErrorKind::UnknownDeviceParameter {
+                        device: spec.type_id.clone(),
+                        name: other.to_owned(),
+                        valid,
+                    });
                 } else {
                     // Catalogue devices and patches alike: a name that is not a
                     // parameter is a mistake, never ignored.
@@ -6029,6 +6109,24 @@ fn parse_express_record(rec: &BTreeMap<String, Value>) -> BTreeMap<String, Expre
     }
     out
 }
+
+/// Option keys `vocal.synth` reads besides its catalogue parameters (see
+/// `compiler::apply_vocal_synth_kv`), for "valid parameters" lists.
+const VOCAL_SYNTH_OPTIONS: &[&str] = &[
+    "voice",
+    "prompt_wav",
+    "prompt_text",
+    "control_mode",
+    "cfg",
+    "steps",
+    "seed",
+    "phrase_gap_s",
+    "scoop_cents",
+    "fall_cents",
+    "vibrato_rate_hz",
+    "vibrato_depth_cents",
+    "vibrato_delay_s",
+];
 
 fn parse_voice_mode(v: &Value) -> Option<VoiceMode> {
     match v.as_str()? {

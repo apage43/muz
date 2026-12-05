@@ -760,6 +760,64 @@ fn automation_scope_must_name_a_real_section_and_bars() {
 }
 
 #[test]
+fn device_arguments_of_the_wrong_kind_or_given_twice_are_errors() {
+    // A parameter set by position and again by name.
+    assert_eq!(
+        kind("let probe = synth.studio(-6dB, gain_db = -3dB)"),
+        EvalErrorKind::DuplicateArgument {
+            callee: "synth.studio".to_owned(),
+            name: "gain_db".to_owned(),
+        }
+    );
+    // Values of the wrong kind used to be dropped silently.
+    for (src, name) in [
+        ("let probe = synth.studio(voice_mode = \"Legato\")", "voice_mode"),
+        ("let probe = fx(\"fx.comp\", { sidechain: 3 })", "sidechain"),
+        ("let probe = fx(\"fx.gain\", { id: 3 })", "id"),
+        ("let probe = fx(\"fx.reverb\", { decay: \"long\" })", "decay"),
+        ("let probe = fx(\"fx.delay\", { time: \"8th\" })", "time"),
+        ("let probe = fx(\"fx.convolution\", { ir: 3 })", "ir"),
+    ] {
+        match kind(src) {
+            EvalErrorKind::ArgumentType { name: found, .. } => assert_eq!(found, name, "{src}"),
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    // An unknown key in a `vocal.synth` options record.
+    match kind("let probe = vocal.synth({ voice: \"alto\", vibrato_rat: 5 })") {
+        EvalErrorKind::UnknownDeviceParameter { device, name, valid } => {
+            assert_eq!(device, "vocal.synth");
+            assert_eq!(name, "vibrato_rat");
+            assert!(valid.iter().any(|v| v == "vibrato_rate_hz"), "{valid:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        kind("let probe = vocal.synth(opts = { cfgg: 2 })"),
+        EvalErrorKind::UnknownDeviceParameter { .. }
+    ));
+    // `null` still leaves a parameter at its default.
+    assert!(matches!(value("let probe = fx(\"fx.reverb\", { decay: null, id: null })"), Value::Device(_)));
+    assert!(matches!(value("let probe = synth.studio(voice_mode = PolyLegato)"), Value::Device(_)));
+}
+
+#[test]
+fn a_position_outside_its_section_is_an_error() {
+    let ws = compile(&format!(
+        "{PART}let end = at(\"a\", 3, 1)\ncheck end == 8beats\ncheck at(\"a\", 2, 3) == 6beats\n\
+         track t = p -> synth.studio() -> master\n"
+    ))
+    .unwrap_or_else(|e| panic!("{}", messages(&e)));
+    assert!(ws.check_assertions.iter().all(|c| c.passed));
+    for position in ["9, 1", "0, 1", "1, 0", "3, 2"] {
+        let text = messages(&compile_errors(&format!(
+            "{PART}let x = at(\"a\", {position})\ntrack t = p -> synth.studio() -> master\n"
+        )));
+        assert!(text.contains("outside section `a#1`, which has 2 bars"), "{position}: {text}");
+    }
+}
+
+#[test]
 fn has_and_get_are_lenient_for_every_value_with_fields() {
     // `std/automation.mz` takes a curve or a constant level; telling them apart
     // must not read `.points` of a number.
