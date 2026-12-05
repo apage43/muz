@@ -29,6 +29,8 @@ track held_trk = held -> synth.studio () -> master @ 0dB
 "#;
 
 type Stereo = [Vec<f32>; 2];
+/// Host events at absolute frames.
+type HostEvents = Vec<(usize, Muz2EventKind)>;
 
 /// One XML element: its name, attributes and the elements inside it.
 #[derive(Debug)]
@@ -359,7 +361,7 @@ fn replay(
     clips: &[(&str, &str)],
     strict: bool,
     renumber: bool,
-) -> (Vec<(String, String)>, Vec<Vec<(usize, Muz2EventKind)>>) {
+) -> (Vec<(String, String)>, Vec<HostEvents>) {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("roundtrip.dawproject");
     let options = DawProjectOptions {
