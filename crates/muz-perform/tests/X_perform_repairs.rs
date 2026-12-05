@@ -89,3 +89,35 @@ fn X_perform_a_runaway_groove_push_is_an_error_at_the_groove() {
     );
     assert!(d.message.contains("1e300 s"), "{}", d.message);
 }
+
+#[test]
+fn X_perform_a_clause_gate_has_the_one_gate_range() {
+    // A `with` clause used to refuse gates above 100% (E0358, "0.05 to 1") while the
+    // message of the other check named 2 as the limit. 150% now lets a quarter note
+    // (0.5 s) ring for 0.75 s, and 300% is refused with the range it breaks.
+    let lead = |with: &str| {
+        format!(
+            "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q r:q r:h | }}\n  with {with}\n}}\n"
+        )
+    };
+    let ws =
+        compile_source_str("repairs.mz", &lead("gate(150%)")).unwrap_or_else(|d| panic!("{d:#?}"));
+    let part = lower_part_performed(
+        &ws.parts["lead"],
+        ws.part_performance.get("lead"),
+        &ws.topology.spine,
+    )
+    .unwrap();
+    assert!(
+        (part.tones[0].release.0 - 0.75).abs() < 1e-9,
+        "{:?}",
+        part.tones
+    );
+    let errors = compile_source_str("repairs.mz", &lead("gate(300%)")).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].code, "E0347", "{errors:#?}");
+    assert!(
+        errors[0].message.contains("between 0.01 and 2, found 3"),
+        "{errors:#?}"
+    );
+}

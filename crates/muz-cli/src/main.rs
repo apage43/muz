@@ -2673,7 +2673,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
     }
 
     #[test]
-    fn cli_external_plugin_graceful_fallback_and_monophonic_static_check() {
+    fn cli_external_plugin_graceful_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let piece_file = dir.path().join("plugin_fallback.mz");
         std::fs::write(
