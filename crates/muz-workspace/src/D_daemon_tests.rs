@@ -269,6 +269,67 @@ fn duplicate_op_id_is_ignored_and_retried_records_are_idempotent() -> Result<()>
 }
 
 #[test]
+fn reused_op_id_with_a_different_command_is_refused_not_ignored() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let mut state = DaemonState::open(root)?;
+    let edit = epoch(state.handle(A, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    let first = change(root, 0)?;
+    let second = change(root, 0)?;
+    assert_eq!(state.handle(A, stage(1, edit, 5, &first))?, ACCEPTED);
+    // Same client and op id, different command: not a retry, so it must not be swallowed.
+    assert_eq!(
+        code(state.handle(A, stage(1, edit, 5, &second))),
+        "fence.op_id_reused"
+    );
+    assert!(state.store_is_untouched(&second.ulid));
+    // A genuine retry stays a duplicate even when it carries a newer lease epoch and revision
+    // (the client re-acquired the lease after a reconnect).
+    let gone = state.disconnect(A);
+    assert_eq!(gone.released, [LeaseKind::Edit]);
+    let renewed = epoch(state.handle(B, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    let retry = DaemonRequest::StageChange {
+        fence: FencedCommand {
+            client_id: 1,
+            lease_epoch: renewed,
+            expected_revision: 0,
+            op_id: 5,
+        },
+        change: first.clone(),
+    };
+    assert_eq!(
+        state.handle(B, retry)?,
+        DaemonResponse::FenceOutcome(FenceVerdict::IdempotentDuplicateIgnored)
+    );
+    Ok(())
+}
+
+#[test]
+fn sessions_sharing_a_stable_client_id_do_not_swallow_each_others_ops() -> Result<()> {
+    let dir = tempdir()?;
+    let project = dir.path().join("project");
+    fs::create_dir(&project)?;
+    let socket = dir.path().join("run/daemon.sock");
+    let _daemon = DaemonServer::bind(&project, &socket, exit_pool())?.spawn()?;
+    let config = ClientConfig {
+        client_id: Some(42),
+        ..ClientConfig::new(&socket)
+    };
+    // Two successive invocations of a tool that uses a fixed client id.
+    for _ in 0..2 {
+        let mut session = Session::connect(&project, config.clone())?;
+        let staged = change(&project, 0)?;
+        assert_eq!(
+            session.stage_change(&staged)?,
+            crate::client::Fenced::Applied(())
+        );
+        let records = session.collaboration_records()?;
+        assert!(records.changes.iter().any(|c| c.ulid == staged.ulid));
+    }
+    Ok(())
+}
+
+#[test]
 fn hello_refuses_another_protocol_version() -> Result<()> {
     let dir = tempdir()?;
     let mut state = DaemonState::open(dir.path())?;

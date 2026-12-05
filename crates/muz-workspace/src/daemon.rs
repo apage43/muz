@@ -75,6 +75,10 @@ pub enum DaemonError {
     Protocol { supported: u32, received: u32 },
     #[error("request is not a collaboration request")]
     NotCollaboration,
+    /// A fenced command reused an op id this client already spent on a different command.
+    /// It is refused rather than reported as a duplicate, which would drop it silently.
+    #[error("client {client_id} already used op id {op_id} for a different command")]
+    OpIdReused { client_id: u64, op_id: u64 },
 }
 
 /// Wire error codes carried in `DaemonResponse::Error::code`.
@@ -84,6 +88,7 @@ pub enum ErrorCode {
     StaleLeaseEpoch,
     ActiveAgentLease,
     DirtySourceTreeMismatch,
+    OpIdReused,
     LeaseRequired,
     LeaseHeld,
     ClientIdInUse,
@@ -110,6 +115,7 @@ impl ErrorCode {
             Self::StaleLeaseEpoch => "fence.stale_lease_epoch",
             Self::ActiveAgentLease => "fence.active_agent_lease",
             Self::DirtySourceTreeMismatch => "fence.dirty_source_tree_mismatch",
+            Self::OpIdReused => "fence.op_id_reused",
             Self::LeaseRequired => "lease.required",
             Self::LeaseHeld => "lease.held",
             Self::ClientIdInUse => "client.id_in_use",
@@ -131,6 +137,7 @@ impl ErrorCode {
             Self::StaleLeaseEpoch,
             Self::ActiveAgentLease,
             Self::DirtySourceTreeMismatch,
+            Self::OpIdReused,
             Self::LeaseRequired,
             Self::LeaseHeld,
             Self::ClientIdInUse,
@@ -163,6 +170,7 @@ impl ErrorCode {
             Some(DaemonError::LeaseRequired { .. }) => Self::LeaseRequired,
             Some(DaemonError::LeaseHeld { .. }) => Self::LeaseHeld,
             Some(DaemonError::Protocol { .. }) => Self::Protocol,
+            Some(DaemonError::OpIdReused { .. }) => Self::OpIdReused,
             Some(DaemonError::NotCollaboration) | None => Self::Request,
         }
     }
@@ -202,12 +210,36 @@ struct Lease {
     epoch: u64,
 }
 
+struct RetiredOp {
+    client_id: u64,
+    op_id: u64,
+    fingerprint: u64,
+}
+
+/// Identity of a fenced command apart from its fence: a retry after a reconnect carries a
+/// newer lease epoch and possibly a newer expected revision, but the same command.
+fn command_fingerprint(request: &DaemonRequest) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut request = request.clone();
+    if let DaemonRequest::StageChange { fence, .. }
+    | DaemonRequest::ApplyChange { fence, .. }
+    | DaemonRequest::RebaseChanges { fence, .. } = &mut request
+    {
+        fence.lease_epoch = 0;
+        fence.expected_revision = 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&serde_json::to_vec(&request).unwrap_or_default());
+    hasher.finish()
+}
+
 /// The collaboration state machine shared by the daemon and in-process sessions.
 pub struct DaemonState {
     edit: Lease,
     transport: Lease,
     revision: u64,
-    retired_ops: VecDeque<(u64, u64)>,
+    /// `(client_id, op_id, command fingerprint)` of recently applied fenced commands.
+    retired_ops: VecDeque<RetiredOp>,
     clients: HashMap<ConnectionId, u64>,
     root: PathBuf,
     store: CollaborationStore,
@@ -342,9 +374,21 @@ impl DaemonState {
     fn fenced(
         &mut self,
         fence: FencedCommand,
+        fingerprint: u64,
         action: impl FnOnce(&mut Self) -> Result<DaemonResponse>,
     ) -> Result<DaemonResponse> {
-        if self.retired_ops.contains(&(fence.client_id, fence.op_id)) {
+        if let Some(retired) = self
+            .retired_ops
+            .iter()
+            .find(|r| (r.client_id, r.op_id) == (fence.client_id, fence.op_id))
+        {
+            if retired.fingerprint != fingerprint {
+                return Err(DaemonError::OpIdReused {
+                    client_id: fence.client_id,
+                    op_id: fence.op_id,
+                }
+                .into());
+            }
             return Ok(DaemonResponse::FenceOutcome(
                 FenceVerdict::IdempotentDuplicateIgnored,
             ));
@@ -366,7 +410,11 @@ impl DaemonState {
         if self.retired_ops.len() == RETIRED_OPS {
             self.retired_ops.pop_front();
         }
-        self.retired_ops.push_back((fence.client_id, fence.op_id));
+        self.retired_ops.push_back(RetiredOp {
+            client_id: fence.client_id,
+            op_id: fence.op_id,
+            fingerprint,
+        });
         Ok(response)
     }
     /// Handles one collaboration request arriving on `conn`.
@@ -384,6 +432,12 @@ impl DaemonState {
         if let Some(client_id) = claimed_client(&request) {
             self.bind(conn, client_id)?;
         }
+        let fingerprint = match request {
+            StageChange { .. } | ApplyChange { .. } | RebaseChanges { .. } => {
+                command_fingerprint(&request)
+            }
+            _ => 0,
+        };
         self.revision = self.store.revision()?;
         let accepted = DaemonResponse::FenceOutcome(FenceVerdict::Accepted);
         Ok(match request {
@@ -416,7 +470,7 @@ impl DaemonState {
                 self.release(LeaseKind::Transport, client_id, lease_epoch)?;
                 DaemonResponse::TransportLeaseReleased
             }
-            StageChange { fence, change } => self.fenced(fence, |s| {
+            StageChange { fence, change } => self.fenced(fence, fingerprint, |s| {
                 if change.base_revision != s.revision {
                     return Err(FenceError::StaleRevision {
                         current: s.revision,
@@ -428,7 +482,7 @@ impl DaemonState {
                 write_once(s, s.store.stage_change(&change), existing, &change)?;
                 Ok(accepted)
             })?,
-            ApplyChange { fence, change_ulid } => self.fenced(fence, |s| {
+            ApplyChange { fence, change_ulid } => self.fenced(fence, fingerprint, |s| {
                 s.revision =
                     s.store
                         .apply_staged_change(&change_ulid, fence.client_id, s.edit.holder)?;
@@ -437,7 +491,7 @@ impl DaemonState {
             RebaseChanges {
                 fence,
                 new_tree_digest,
-            } => self.fenced(fence, |s| {
+            } => self.fenced(fence, fingerprint, |s| {
                 let (rebased_ulids, conflicted_ulids) = s.store.rebase_changes(&new_tree_digest)?;
                 Ok(DaemonResponse::RebaseCompleted {
                     rebased_ulids,

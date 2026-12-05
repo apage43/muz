@@ -9,7 +9,8 @@
 //! transport failure or timeout. Fenced commands carry an op id that stays the same across
 //! retries, and the session's client id stays the same across reconnects, so the daemon
 //! answers a retry of an op it already applied with `IdempotentDuplicateIgnored` instead of
-//! applying it twice. A dropped connection loses its leases; fenced helpers re-acquire the
+//! applying it twice. Each session numbers its ops from a random start, and the daemon refuses
+//! (`fence.op_id_reused`) an op id that arrives again with a different command. A dropped connection loses its leases; fenced helpers re-acquire the
 //! edit lease before retrying.
 use crate::{
     daemon::{ConnectionId, DaemonState, ErrorCode, FrameError, LeaseKind, read_frame, send},
@@ -274,6 +275,13 @@ fn random_u64() -> u64 {
     hasher.finish()
 }
 
+/// Op ids start at a random point per session. The daemon remembers applied `(client_id,
+/// op_id)` pairs, so two sessions that share a configured client id (successive runs of one
+/// tool) must never number their commands alike.
+fn first_op_id() -> u64 {
+    (random_u64() >> 1).max(1)
+}
+
 fn hello(
     conn: &mut DaemonClient,
     socket: &Path,
@@ -390,7 +398,7 @@ impl Session {
             revision: 0,
             edit: None,
             transport: None,
-            next_op: 1,
+            next_op: first_op_id(),
         };
         session.reconnect()?;
         Ok(session)
@@ -414,7 +422,7 @@ impl Session {
             revision: 0,
             edit: None,
             transport: None,
-            next_op: 1,
+            next_op: first_op_id(),
         };
         let request = DaemonRequest::Hello {
             client_id: session.client_id,
