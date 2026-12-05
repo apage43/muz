@@ -20,6 +20,8 @@ enum Mode {
     Ok,
     Crash,
     Hang,
+    /// Dies while the child loads and activates it.
+    CrashOnLoad,
 }
 
 /// Multiplies its input by a gain parameter (initially 2).
@@ -34,7 +36,7 @@ impl PluginProcessor for Stub {
 
     fn process(&mut self, block: PluginBlock<'_, '_>) {
         match self.mode {
-            Mode::Ok => {}
+            Mode::Ok | Mode::CrashOnLoad => {}
             // SAFETY: deliberately kills the child process, past the handler
             // `std` installs for stack overflows.
             Mode::Crash => unsafe {
@@ -79,6 +81,10 @@ impl PluginController for StubController {
         }])
     }
     fn activate(&mut self, _: ActivationConfig) -> Result<Activation, HostError> {
+        if self.mode == Mode::CrashOnLoad {
+            // SAFETY: deliberately kills the child process.
+            unsafe { libc::abort() };
+        }
         // Plugins print; the protocol must survive it.
         let noise = b"plugin chatter on stdout\n";
         // SAFETY: writes a static buffer to file descriptor 1.
@@ -159,6 +165,7 @@ fn child_host() {
         Some("ok") => Some(Mode::Ok),
         Some("crash") => Some(Mode::Crash),
         Some("hang") => Some(Mode::Hang),
+        Some("crash_on_load") => Some(Mode::CrashOnLoad),
         _ => None,
     };
     let served = serve_plugin_host_stdio(|host, device| match mode {
@@ -307,4 +314,20 @@ fn isolation_is_requested_by_environment() {
     assert!(isolation_requested_with(var("true")));
     assert!(!isolation_requested_with(var("0")));
     assert!(!isolation_requested_with(|_| None));
+}
+
+#[test]
+fn a_plugin_that_crashes_while_loading_is_a_typed_error() {
+    let started = Instant::now();
+    let error = spawn("crash_on_load").err().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert!(
+        matches!(
+            &error,
+            IsolationError::Crashed { status: Some(status), .. }
+                if status.signal() == Some(libc::SIGABRT)
+        ),
+        "{error:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
