@@ -159,6 +159,46 @@ fn X_render_a_render_failure_prints_its_message_once() {
     assert!(!run.stderr.contains("Caused by"), "{}", run.stderr);
 }
 
+#[test]
+fn X_render_warns_about_notes_that_start_after_the_render_ends() {
+    let p = Project::new();
+    p.write(
+        "late.mz",
+        "piece late\nmeter 4/4\ntempo 120bpm\nform a:1\n\n\
+         part lead in a : Poly {\n  score { | c4:q e4:q g4:q c5:q | }\n  with displace(5s)\n}\n\n\
+         track lead_trk = lead -> synth.studio() -> master @ -6dB\n",
+    );
+    // `--tail` replaces the piece's tail, so every note starts after the render.
+    let short = p.mz(&[
+        "render",
+        "late.mz",
+        "--no-daemon",
+        "--tail",
+        "0.1",
+        "-o",
+        "late.wav",
+    ]);
+    assert!(short.ok, "{}", short.all());
+    assert_eq!(
+        count(&short.stderr, "warning[W0357]"),
+        1,
+        "{}",
+        short.stderr
+    );
+    // A tail long enough for every note: nothing to report.
+    let long = p.mz(&[
+        "render",
+        "late.mz",
+        "--no-daemon",
+        "--tail",
+        "10",
+        "-o",
+        "late.wav",
+    ]);
+    assert!(long.ok, "{}", long.all());
+    assert_eq!(count(&long.stderr, "W0357"), 0, "{}", long.stderr);
+}
+
 const VOCAL_PIECE: &str = r#"piece vocal_demo
 meter 4/4
 tempo 120bpm

@@ -12,7 +12,7 @@ use muz_render::{
     SectionMode, VocalFallback, VocalPolicy, ensure_renderable_topology, write_audio_file,
 };
 use muz_score::CompiledWorkspace;
-use muz_types::DiagCode;
+use muz_types::{DiagCode, DiagnosticSeverity};
 use muz_types::{GateMetric, GateSeverity, SessionTopology};
 use std::path::{Path, PathBuf};
 
@@ -278,7 +278,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         ));
     }
     let mut daemon = cli_daemon::attach_render(&args.daemon, path, "render")?;
-    let ws = compile_or_report(path)?;
+    let mut ws = compile_or_report(path)?;
     let mut topo = ensure_renderable_topology(&ws);
     if let Some(tail) = args.tail {
         if !(tail.is_finite() && tail >= 0.0) {
@@ -287,6 +287,17 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
             )));
         }
         topo.spine.tail_s = Some(tail);
+        ws.topology.spine.tail_s = Some(tail);
+    }
+    // What performing the parts changes unasked (a note clamped at the start,
+    // a stolen voice, notes starting after the render ends) is reported as
+    // `mz check` reports it; performance errors fail the render below.
+    let perform_warnings: Vec<_> = muz_perform::performance_diagnostics(&ws)
+        .into_iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Warning)
+        .collect();
+    if !perform_warnings.is_empty() {
+        eprintln!("{}", render_diagnostics(&perform_warnings));
     }
     let out_path = args
         .out
