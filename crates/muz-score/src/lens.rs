@@ -44,20 +44,31 @@ pub struct LensPutResult {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LensEditError {
     /// No track, bus, patch or `let` with this name is declared in the file.
-    NodeNotFound { node: String },
+    NodeNotFound {
+        node: String,
+    },
     /// More than one declaration in the file has this name.
-    DuplicateNode { node: String },
+    DuplicateNode {
+        node: String,
+    },
     /// A dotted node path was used on a declaration that has no devices (a patch or `let`).
-    NotADeviceHost { node: String },
+    NotADeviceHost {
+        node: String,
+    },
     /// No device on the track or bus matches the node path.
     DeviceNotFound {
         node: String,
         candidates: Vec<String>,
     },
     /// More than one device on the track or bus matches the node path.
-    DeviceAmbiguous { node: String, matches: Vec<String> },
+    DeviceAmbiguous {
+        node: String,
+        matches: Vec<String>,
+    },
     /// The written device chain cannot be paired one-to-one with the compiled devices.
-    DeviceChainMismatch { node: String },
+    DeviceChainMismatch {
+        node: String,
+    },
     /// The parameter is not a control of this node. `candidates` lists the valid ids.
     ParamNotFound {
         node: String,
@@ -99,12 +110,17 @@ pub enum LensEditError {
         recorded: f32,
         current: f32,
     },
-    NonFiniteValue { node: String, param: String },
+    NonFiniteValue {
+        node: String,
+        param: String,
+    },
     /// Ownership or boundary guard (`SharedOwnerConflict`, `CrossingSustainAmbiguity`).
     Guard(LensError),
     /// The override names no section and its span starts in none.
     SectionUnspecified,
-    SectionNotFound { section: String },
+    SectionNotFound {
+        section: String,
+    },
     /// The span is empty or reaches outside the section.
     SpanOutsideSection {
         section: String,
@@ -118,28 +134,54 @@ pub enum LensEditError {
         bar_ticks: ScoreTick,
     },
     /// The meter changes inside the span; the override would be read with another bar length.
-    MeterChangeInSpan { section: String },
+    MeterChangeInSpan {
+        section: String,
+    },
     /// A note starts before the span, ends after it, or has no duration.
-    NoteOutsideSpan { at: ScoreTick, dur: ScoreTick },
+    NoteOutsideSpan {
+        at: ScoreTick,
+        dur: ScoreTick,
+    },
     /// Notes overlap without sharing onset and duration, which one score line cannot write.
-    OverlappingNotes { at: ScoreTick },
+    OverlappingNotes {
+        at: ScoreTick,
+    },
     /// The same pitch is given twice at one onset.
-    DuplicateNote { at: ScoreTick, midi: i32 },
+    DuplicateNote {
+        at: ScoreTick,
+        midi: i32,
+    },
     /// Tones of one chord have different velocities, which a chord cannot write.
-    ChordVelocityMismatch { at: ScoreTick },
-    PitchOutOfRange { at: ScoreTick, midi: i32 },
+    ChordVelocityMismatch {
+        at: ScoreTick,
+    },
+    PitchOutOfRange {
+        at: ScoreTick,
+        midi: i32,
+    },
     NoKeySignature,
-    NoActiveChord { at: ScoreTick },
+    NoActiveChord {
+        at: ScoreTick,
+    },
     /// The language has no construct that binds a recorded take to a part.
-    AssetTakeUnsupported { part: String },
+    AssetTakeUnsupported {
+        part: String,
+    },
     /// A note was hydrated from a score event that no longer exists in the compiled part.
-    OpaquePreconditionFailed { part: String, expected: SemanticHash },
+    OpaquePreconditionFailed {
+        part: String,
+        expected: SemanticHash,
+    },
     /// The part is not declared in this file.
-    PartNotFound { part: String },
+    PartNotFound {
+        part: String,
+    },
     /// The computed edit span does not fall on token boundaries (internal consistency check).
     Splice(muz_syntax::SpliceError),
     /// The edited workspace does not compile.
-    Recompile { diagnostics: Vec<Diagnostic> },
+    Recompile {
+        diagnostics: Vec<Diagnostic>,
+    },
 }
 
 impl fmt::Display for LensEditError {
@@ -163,7 +205,11 @@ impl fmt::Display for LensEditError {
                 node,
                 param,
                 candidates,
-            } => write!(f, "`{node}` has no parameter `{param}`; expected one of: {}", list(candidates)),
+            } => write!(
+                f,
+                "`{node}` has no parameter `{param}`; expected one of: {}",
+                list(candidates)
+            ),
             Self::ParamAmbiguous { node, param, .. } => {
                 write!(f, "`{param}` is written more than once on `{node}`")
             }
@@ -382,8 +428,9 @@ pub fn put_param_checked(
                         }
                         _ => None,
                     };
-                    let exprs: Vec<&Expr> =
-                        std::iter::once(&tr.device).chain(tr.inserts.iter()).collect();
+                    let exprs: Vec<&Expr> = std::iter::once(&tr.device)
+                        .chain(tr.inserts.iter())
+                        .collect();
                     ctx.device(sub, &exprs, chain)?
                 }
             }
@@ -471,8 +518,8 @@ pub fn put_param_checked(
         }
         _ => unreachable!("find_named_item returns only tracks, buses, patches and lets"),
     };
-    let updated_source =
-        splice_cst_span(&parsed.cst, src, splice.span, &splice.text).map_err(LensEditError::Splice)?;
+    let updated_source = splice_cst_span(&parsed.cst, src, splice.span, &splice.text)
+        .map_err(LensEditError::Splice)?;
     Ok(LensPutResult {
         grade: LensKind::Iso,
         updated_source,
@@ -509,7 +556,10 @@ pub fn bus_owner(topology: &SessionTopology, bus_id: &str) -> ControlOwner {
         }
     } else {
         ControlOwner::ExclusiveTrack {
-            part_id: feeders.into_iter().next().unwrap_or_else(|| bus_id.to_owned()),
+            part_id: feeders
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| bus_id.to_owned()),
         }
     }
 }
@@ -827,10 +877,11 @@ impl ParamCtx<'_> {
         current: Option<f32>,
     ) -> Result<Splice, LensEditError> {
         let (_, unit, _) = literal_number(expr).ok_or_else(|| self.not_literal(expr.span))?;
-        let written = literal_param_value(expr, spec_id).ok_or_else(|| self.not_literal(expr.span))?;
+        let written =
+            literal_param_value(expr, spec_id).ok_or_else(|| self.not_literal(expr.span))?;
         self.stale(current.unwrap_or(written))?;
-        let text =
-            format_in_unit(self.op.to_value, unit, spec_id).ok_or_else(|| self.not_literal(expr.span))?;
+        let text = format_in_unit(self.op.to_value, unit, spec_id)
+            .ok_or_else(|| self.not_literal(expr.span))?;
         Ok(Splice {
             span: expr.span,
             text,
@@ -884,7 +935,11 @@ impl ParamCtx<'_> {
                 param: self.param.to_owned(),
                 candidates: spec.params.iter().map(|p| p.id.clone()).collect(),
             })?;
-        let pspec = spec.params.iter().find(|p| p.index == idx).expect("resolved index");
+        let pspec = spec
+            .params
+            .iter()
+            .find(|p| p.index == idx)
+            .expect("resolved index");
         let current = dev
             .device
             .param_values
@@ -915,7 +970,10 @@ impl ParamCtx<'_> {
         };
         match hit {
             Some(arg) => {
-                if arg.key.is_some_and(|k| non_invertible_key(&spec.type_id, k)) {
+                if arg
+                    .key
+                    .is_some_and(|k| non_invertible_key(&spec.type_id, k))
+                {
                     return Err(LensEditError::ParamNotInvertible {
                         node: self.node.to_owned(),
                         param: self.param.to_owned(),
@@ -959,7 +1017,9 @@ impl ParamCtx<'_> {
             .as_ref()
             .map(ArgSite::written)
             .unwrap_or_default();
-        let mut hits = written.iter().filter(|a| a.key == Some(self.op.param_id.as_str()));
+        let mut hits = written
+            .iter()
+            .filter(|a| a.key == Some(self.op.param_id.as_str()));
         match (hits.next(), hits.next()) {
             (Some(one), None) => self.replace_literal(one.value, &self.op.param_id, None),
             (Some(_), Some(second)) => Err(LensEditError::ParamAmbiguous {
@@ -970,7 +1030,10 @@ impl ParamCtx<'_> {
             (None, _) => Err(LensEditError::ParamNotFound {
                 node: self.node.to_owned(),
                 param: self.param.to_owned(),
-                candidates: written.iter().filter_map(|a| a.key.map(str::to_owned)).collect(),
+                candidates: written
+                    .iter()
+                    .filter_map(|a| a.key.map(str::to_owned))
+                    .collect(),
             }),
         }
     }
@@ -1056,7 +1119,11 @@ fn format_for_param_id(to: f32, id: &str) -> String {
 fn trim_float(v: f32) -> String {
     let s = format!("{v:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".to_owned() } else { s.to_owned() }
+    if s == "-0" {
+        "0".to_owned()
+    } else {
+        s.to_owned()
+    }
 }
 
 // ============================================================================
@@ -1075,7 +1142,10 @@ pub struct OverrideWindow {
 }
 
 /// Resolve the section and whole-bar window of `op` (see [`OverrideWindow`]).
-pub fn override_window(op: &ScoreOverrideOp, spine: &FormSpine) -> Result<OverrideWindow, LensEditError> {
+pub fn override_window(
+    op: &ScoreOverrideOp,
+    spine: &FormSpine,
+) -> Result<OverrideWindow, LensEditError> {
     let section_id = op
         .occurrence
         .0
@@ -1096,7 +1166,8 @@ pub fn override_window(op: &ScoreOverrideOp, spine: &FormSpine) -> Result<Overri
         .ok_or_else(|| LensEditError::SectionNotFound {
             section: section_id.clone(),
         })?;
-    if op.span.end <= op.span.start || op.span.start < sec.span.start || op.span.end > sec.span.end {
+    if op.span.end <= op.span.start || op.span.start < sec.span.start || op.span.end > sec.span.end
+    {
         return Err(LensEditError::SpanOutsideSection {
             section: section_id,
             start: op.span.start,
@@ -1108,7 +1179,10 @@ pub fn override_window(op: &ScoreOverrideOp, spine: &FormSpine) -> Result<Overri
         .meter_at(&op.part_id, sec.span.start)
         .unwrap_or(sec.meter)
         .bar_ticks();
-    let (rel_s, rel_e) = (op.span.start.0 - sec.span.start.0, op.span.end.0 - sec.span.start.0);
+    let (rel_s, rel_e) = (
+        op.span.start.0 - sec.span.start.0,
+        op.span.end.0 - sec.span.start.0,
+    );
     if bt.0 <= 0 || rel_s % bt.0 != 0 || rel_e % bt.0 != 0 {
         return Err(LensEditError::SpanNotBarAligned {
             start: op.span.start,
@@ -1118,7 +1192,11 @@ pub fn override_window(op: &ScoreOverrideOp, spine: &FormSpine) -> Result<Overri
     }
     let mut t = op.span.start.0;
     while t < op.span.end.0 {
-        if spine.meter_at(&op.part_id, ScoreTick(t)).map(|m| m.bar_ticks()) != Some(bt) {
+        if spine
+            .meter_at(&op.part_id, ScoreTick(t))
+            .map(|m| m.bar_ticks())
+            != Some(bt)
+        {
             return Err(LensEditError::MeterChangeInSpan {
                 section: section_id,
             });
@@ -1142,7 +1220,10 @@ pub fn override_window(op: &ScoreOverrideOp, spine: &FormSpine) -> Result<Overri
 /// they change (the score's running velocity starts at 80%). Degree-space notes are written as
 /// degree tokens with their octave (`^3_5`) when the compiler reads that token back to the same
 /// pitch, and as scientific pitches otherwise. Anything one score line cannot express is an error.
-pub fn render_score_override(op: &ScoreOverrideOp, spine: &FormSpine) -> Result<String, LensEditError> {
+pub fn render_score_override(
+    op: &ScoreOverrideOp,
+    spine: &FormSpine,
+) -> Result<String, LensEditError> {
     if matches!(
         op.mode,
         ScoreOverrideMode::AssetMidiTake | ScoreOverrideMode::AssetAudioTake
@@ -1173,11 +1254,18 @@ struct Resolved {
     vel_pct: i64,
 }
 
-fn render_bars(op: &ScoreOverrideOp, spine: &FormSpine, w: &OverrideWindow) -> Result<Vec<Vec<String>>, LensEditError> {
+fn render_bars(
+    op: &ScoreOverrideOp,
+    spine: &FormSpine,
+    w: &OverrideWindow,
+) -> Result<Vec<Vec<String>>, LensEditError> {
     let mut notes = Vec::with_capacity(op.notes.len());
     for n in &op.notes {
         if n.dur.0 <= 0 || n.at < w.start || n.at.0 + n.dur.0 > w.end.0 {
-            return Err(LensEditError::NoteOutsideSpan { at: n.at, dur: n.dur });
+            return Err(LensEditError::NoteOutsideSpan {
+                at: n.at,
+                dur: n.dur,
+            });
         }
         let (midi, token) = pitch_token(n, op.space, &op.part_id, spine)?;
         notes.push(Resolved {
@@ -1245,7 +1333,11 @@ fn render_bars(op: &ScoreOverrideOp, spine: &FormSpine, w: &OverrideWindow) -> R
             let toks: Vec<String> = g
                 .iter()
                 .map(|n| {
-                    let t = if i == 0 { n.token.clone() } else { midi_to_scientific(n.midi) };
+                    let t = if i == 0 {
+                        n.token.clone()
+                    } else {
+                        midi_to_scientific(n.midi)
+                    };
                     format!("{t}{tie}")
                 })
                 .collect();
@@ -1274,7 +1366,14 @@ const CHORD_DEGREE_NUMBERS: [i16; 5] = [1, 3, 5, 7, 9];
 /// The MIDI pitch a degree token `[acc]^degree_octave` lowers to at `tick`, mirroring the
 /// compiler (compiler.rs `lower_pitch_atom` and `resolve_pitch`). Kept in step by the
 /// round-trip tests in this crate.
-fn compiler_degree_midi(degree: i16, accidental: i8, octave: i8, part: &str, tick: ScoreTick, spine: &FormSpine) -> Option<i32> {
+fn compiler_degree_midi(
+    degree: i16,
+    accidental: i8,
+    octave: i8,
+    part: &str,
+    tick: ScoreTick,
+    spine: &FormSpine,
+) -> Option<i32> {
     if accidental == 0
         && let Some(idx) = CHORD_DEGREE_NUMBERS.iter().position(|d| *d == degree)
         && let Some(chord) = spine.chord_at(part, tick)
@@ -1298,12 +1397,21 @@ fn compiler_degree_midi(degree: i16, accidental: i8, octave: i8, part: &str, tic
 
 /// Resolve a sketch atom to `(midi, token)`; `token` is a degree token only when it lowers back
 /// to the same pitch.
-fn pitch_token(note: &SketchNoteAtom, space: SketchCoordinateSpace, part: &str, spine: &FormSpine) -> Result<(i32, String), LensEditError> {
+fn pitch_token(
+    note: &SketchNoteAtom,
+    space: SketchCoordinateSpace,
+    part: &str,
+    spine: &FormSpine,
+) -> Result<(i32, String), LensEditError> {
     let (midi, degree) = match space {
-        SketchCoordinateSpace::Chromatic => (note.coordinate as i32 + note.accidental_semitones as i32, None),
+        SketchCoordinateSpace::Chromatic => (
+            note.coordinate as i32 + note.accidental_semitones as i32,
+            None,
+        ),
         SketchCoordinateSpace::ScaleDegree => {
             let key = spine.key.ok_or(LensEditError::NoKeySignature)?;
-            let midi = key.degree_to_midi(note.coordinate, note.accidental_semitones, note.octave) as i32;
+            let midi =
+                key.degree_to_midi(note.coordinate, note.accidental_semitones, note.octave) as i32;
             (midi, Some((note.coordinate + 1, note.accidental_semitones)))
         }
         SketchCoordinateSpace::ChordDegree => {
@@ -1317,7 +1425,9 @@ fn pitch_token(note: &SketchNoteAtom, space: SketchCoordinateSpace, part: &str, 
             let len = pcs.len() as isize;
             let idx = (note.coordinate as isize).rem_euclid(len) as usize;
             let shift = (note.coordinate as isize).div_euclid(len) as i32;
-            let midi = (note.octave as i32 + 1 + shift) * 12 + pcs[idx] as i32 + note.accidental_semitones as i32;
+            let midi = (note.octave as i32 + 1 + shift) * 12
+                + pcs[idx] as i32
+                + note.accidental_semitones as i32;
             let degree = usize::try_from(note.coordinate)
                 .ok()
                 .and_then(|i| CHORD_DEGREE_NUMBERS.get(i))
@@ -1332,20 +1442,27 @@ fn pitch_token(note: &SketchNoteAtom, space: SketchCoordinateSpace, part: &str, 
         if !(1..=99).contains(&deg) || !(-1..=1).contains(&acc) {
             return None;
         }
-        (compiler_degree_midi(deg, acc, note.octave, part, note.at, spine) == Some(midi)).then(|| {
-            let acc = match acc {
-                1 => "#",
-                -1 => "b",
-                _ => "",
-            };
-            format!("{acc}^{deg}_{}", note.octave)
-        })
+        (compiler_degree_midi(deg, acc, note.octave, part, note.at, spine) == Some(midi)).then(
+            || {
+                let acc = match acc {
+                    1 => "#",
+                    -1 => "b",
+                    _ => "",
+                };
+                format!("{acc}^{deg}_{}", note.octave)
+            },
+        )
     });
-    Ok((midi, degree_token.unwrap_or_else(|| midi_to_scientific(midi))))
+    Ok((
+        midi,
+        degree_token.unwrap_or_else(|| midi_to_scientific(midi)),
+    ))
 }
 
 fn midi_to_scientific(midi: i32) -> String {
-    const NAMES: [&str; 12] = ["c", "c#", "d", "eb", "e", "f", "f#", "g", "ab", "a", "bb", "b"];
+    const NAMES: [&str; 12] = [
+        "c", "c#", "d", "eb", "e", "f", "f#", "g", "ab", "a", "bb", "b",
+    ];
     let pc = midi.rem_euclid(12) as usize;
     let oct = midi.div_euclid(12) - 1;
     format!("{}{}", NAMES[pc], oct)
@@ -1373,7 +1490,11 @@ fn format_duration_ticks(ticks: ScoreTick) -> String {
     }
     let g = gcd(t.unsigned_abs(), CANONICAL_PPQ as u64);
     let (n, d) = (t.unsigned_abs() / g, CANONICAL_PPQ as u64 / g);
-    if d == 1 { format!("{n}") } else { format!("{n}/{d}") }
+    if d == 1 {
+        format!("{n}")
+    } else {
+        format!("{n}/{d}")
+    }
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -1394,7 +1515,8 @@ pub fn put_score_proj(
     spine: &FormSpine,
     incoming_sustaining_tones: usize,
 ) -> Result<LensPutResult, LensError> {
-    if incoming_sustaining_tones > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains {
+    if incoming_sustaining_tones > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains
+    {
         return Err(LensError::CrossingSustainAmbiguity {
             count: incoming_sustaining_tones,
         });
@@ -1415,7 +1537,8 @@ pub fn put_opaque_override(
     if expected_hash != actual_hash {
         return Err(LensError::OpaqueTargetRequiresScopedOverride);
     }
-    if incoming_sustaining_tones > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains {
+    if incoming_sustaining_tones > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains
+    {
         return Err(LensError::CrossingSustainAmbiguity {
             count: incoming_sustaining_tones,
         });
@@ -1429,7 +1552,11 @@ pub fn incoming_sustaining_tones(part: &PartScore, start: ScoreTick) -> usize {
         .iter()
         .map(|ev| {
             let crate::ScoreEvent::Voicing { at, dur, tones, .. } = ev;
-            if *at < start && at.0 + dur.0 > start.0 { tones.len() } else { 0 }
+            if *at < start && at.0 + dur.0 > start.0 {
+                tones.len()
+            } else {
+                0
+            }
         })
         .sum()
 }
@@ -1437,9 +1564,17 @@ pub fn incoming_sustaining_tones(part: &PartScore, start: ScoreTick) -> usize {
 /// `Proj`/`Opaque` lens against a compiled workspace: the boundary policy is evaluated on the
 /// part's compiled events, and every note that carries an `origin_hash` must still match an
 /// event of the part (the `Opaque` precondition).
-pub fn put_score_checked(src: &str, op: &ScoreOverrideOp, ws: &CompiledWorkspace) -> Result<LensPutResult, LensEditError> {
+pub fn put_score_checked(
+    src: &str,
+    op: &ScoreOverrideOp,
+    ws: &CompiledWorkspace,
+) -> Result<LensPutResult, LensEditError> {
     let parsed = parse("<lens>", src);
-    let declared = parsed.file.items.iter().any(|i| matches!(i, Item::Part(p) if p.name.name == op.part_id));
+    let declared = parsed
+        .file
+        .items
+        .iter()
+        .any(|i| matches!(i, Item::Part(p) if p.name.name == op.part_id));
     if !declared {
         return Err(LensEditError::PartNotFound {
             part: op.part_id.clone(),
@@ -1451,7 +1586,9 @@ pub fn put_score_checked(src: &str, op: &ScoreOverrideOp, ws: &CompiledWorkspace
     let part = ws.parts.get(&op.part_id).unwrap_or(&empty);
     let incoming = incoming_sustaining_tones(part, w.start);
     if incoming > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains {
-        return Err(LensEditError::Guard(LensError::CrossingSustainAmbiguity { count: incoming }));
+        return Err(LensEditError::Guard(LensError::CrossingSustainAmbiguity {
+            count: incoming,
+        }));
     }
     let current: BTreeSet<u64> = part.events.iter().map(|e| e.semantic_hash().0).collect();
     let mut first_hash = None;
@@ -1464,7 +1601,11 @@ pub fn put_score_checked(src: &str, op: &ScoreOverrideOp, ws: &CompiledWorkspace
         }
         first_hash.get_or_insert(h);
     }
-    let grade = if first_hash.is_some() { LensKind::Opaque } else { LensKind::Proj };
+    let grade = if first_hash.is_some() {
+        LensKind::Opaque
+    } else {
+        LensKind::Proj
+    };
     write_override(src, op, spine, grade, first_hash)
 }
 
@@ -1486,7 +1627,12 @@ fn write_override(
     })
 }
 
-fn insert_or_replace_override(src: &str, w: &OverrideWindow, part_id: &str, new_block: &str) -> Result<String, LensEditError> {
+fn insert_or_replace_override(
+    src: &str,
+    w: &OverrideWindow,
+    part_id: &str,
+    new_block: &str,
+) -> Result<String, LensEditError> {
     let parsed = parse("<lens>", src);
     for item in &parsed.file.items {
         if let Item::Override(ov) = item
@@ -1546,7 +1692,9 @@ pub fn apply_mutation_checked(
     acknowledged_shared_buses: &[String],
 ) -> Result<LensPutResult, LensEditError> {
     match mutation {
-        ChangeMutation::Param(op) => put_param_checked(src, op, Some(&ws.topology), acknowledged_shared_buses),
+        ChangeMutation::Param(op) => {
+            put_param_checked(src, op, Some(&ws.topology), acknowledged_shared_buses)
+        }
         ChangeMutation::Score(op) => put_score_checked(src, op, ws),
     }
 }
@@ -1571,7 +1719,11 @@ pub fn recompile_with_sources(
 
 /// The loaded file of `ws` that declares the anchor of `mutation` (the node path's first segment,
 /// or the part), or an error naming the files when there are none or several.
-pub fn anchor_file(ws: &CompiledWorkspace, sources: &BTreeMap<PathBuf, String>, mutation: &ChangeMutation) -> Result<PathBuf, LensEditError> {
+pub fn anchor_file(
+    ws: &CompiledWorkspace,
+    sources: &BTreeMap<PathBuf, String>,
+    mutation: &ChangeMutation,
+) -> Result<PathBuf, LensEditError> {
     let mut hits = Vec::new();
     for path in &ws.loaded_files {
         let Some(src) = sources.get(path).or_else(|| ws.sources.get(path)) else {
@@ -1609,11 +1761,17 @@ pub fn declares_anchor(file: &SourceFile, mutation: &ChangeMutation) -> bool {
             }
         }
         ChangeMutation::Score(op) => match item {
-            Item::Part(part) if part.name.name == op.part_id => match (&part.section, op.occurrence.0.first()) {
-                (Some(section), Some(key)) if section.occurrence.is_some() => section.display_key() == *key,
-                (Some(section), Some(key)) => key.split('#').next() == Some(section.name.as_str()),
-                _ => true,
-            },
+            Item::Part(part) if part.name.name == op.part_id => {
+                match (&part.section, op.occurrence.0.first()) {
+                    (Some(section), Some(key)) if section.occurrence.is_some() => {
+                        section.display_key() == *key
+                    }
+                    (Some(section), Some(key)) => {
+                        key.split('#').next() == Some(section.name.as_str())
+                    }
+                    _ => true,
+                }
+            }
             _ => false,
         },
     })
@@ -1636,9 +1794,11 @@ pub fn apply_change_to_workspace_checked(
             .or_else(|| current.sources.get(&file))
             .cloned()
             .unwrap_or_default();
-        let res = apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
+        let res =
+            apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
         edited.insert(file, res.updated_source.clone());
-        current = recompile_with_sources(ws, &edited).map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
+        current = recompile_with_sources(ws, &edited)
+            .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
         results.push(res);
     }
     *ws = current;

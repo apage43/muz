@@ -41,8 +41,14 @@ fn preview_is_exactly_what_apply_writes_for_every_note() {
         SketchCoordinateSpace::Chromatic,
     );
     for (i, midi) in [60.0, 62.0, 64.0, 65.0, 67.0, 69.0].iter().enumerate() {
-        roll.add_note_midi(*midi, ScoreTick(i as i64 * q / 2), ScoreTick(q / 2), 0.8, false)
-            .unwrap();
+        roll.add_note_midi(
+            *midi,
+            ScoreTick(i as i64 * q / 2),
+            ScoreTick(q / 2),
+            0.8,
+            false,
+        )
+        .unwrap();
     }
     roll.add_note_midi(48.0, ScoreTick(3 * q), ScoreTick(2 * q), 0.8, false)
         .unwrap();
@@ -71,8 +77,19 @@ fn change_records_can_name_their_target_file() {
         SketchCoordinateSpace::Chromatic,
     );
     let rec = roll
-        .to_change_record_for("01J00000000000000000000001", 0, "d", "s", Some("piece.mz".into()))
+        .to_change_record_for(
+            "01J00000000000000000000001",
+            0,
+            "d",
+            "s",
+            Some("piece.mz".into()),
+        )
         .unwrap();
     assert_eq!(rec.target_file.as_deref(), Some("piece.mz"));
-    assert_eq!(roll.to_change_record("01J00000000000000000000001", 0, "d", "s").unwrap().target_file, None);
+    assert_eq!(
+        roll.to_change_record("01J00000000000000000000001", 0, "d", "s")
+            .unwrap()
+            .target_file,
+        None
+    );
 }

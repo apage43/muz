@@ -26,7 +26,8 @@ fn inserts_at_token_boundaries_only() {
     let src = "track a = p -> synth.studio() -> master\n";
     let parsed = parse("a.mz", src);
     let at = span_of(src, "master").end;
-    let out = splice_cst_span(&parsed.cst, src, ByteSpan { start: at, end: at }, " @ -2dB").unwrap();
+    let out =
+        splice_cst_span(&parsed.cst, src, ByteSpan { start: at, end: at }, " @ -2dB").unwrap();
     assert_eq!(out, "track a = p -> synth.studio() -> master @ -2dB\n");
     let inside = span_of(src, "master").start + 2;
     let err = splice_cst_span(

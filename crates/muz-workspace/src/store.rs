@@ -31,20 +31,20 @@ fn random_80() -> u128 {
     let mut filled = 0;
     while filled < buf.len() {
         // SAFETY: the pointer and length describe the unfilled tail of `buf`.
-        let n = unsafe {
-            libc::getrandom(
-                buf[filled..].as_mut_ptr().cast(),
-                buf.len() - filled,
-                0,
-            )
-        };
+        let n =
+            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
         if n > 0 {
             filled += n as usize;
         } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             // No kernel randomness: fall back to the hasher's per-process random keys.
             use std::hash::{BuildHasher, Hasher};
             let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+            h.write_u128(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+            );
             let a = h.finish() as u128;
             h.write_u64(a as u64);
             return ((a << 64) | h.finish() as u128) & ((1 << 80) - 1);
@@ -116,21 +116,41 @@ const CHANGE_DIRS: [&str; 4] = [
 #[derive(Debug)]
 pub enum StoreError {
     /// The change is not in the staged state (unknown id, or already applied or discarded).
-    NotStaged { id: String },
-    Superseded { id: String, by: String },
-    Discarded { id: String },
+    NotStaged {
+        id: String,
+    },
+    Superseded {
+        id: String,
+        by: String,
+    },
+    Discarded {
+        id: String,
+    },
     /// A record with this id exists with different contents; records are immutable.
-    RecordExists { id: String },
+    RecordExists {
+        id: String,
+    },
     /// A replacement must carry a new id.
-    SameId { id: String },
+    SameId {
+        id: String,
+    },
     /// The record's `target_file` is not a `.mz` file under the collaboration root.
-    TargetFile { file: String },
+    TargetFile {
+        file: String,
+    },
     /// No candidate `.mz` file declares the item a mutation edits.
-    MissingAnchor { anchor: String },
+    MissingAnchor {
+        anchor: String,
+    },
     /// Several candidate files declare it.
-    AmbiguousAnchor { anchor: String, files: Vec<PathBuf> },
+    AmbiguousAnchor {
+        anchor: String,
+        files: Vec<PathBuf>,
+    },
     /// The file declaring the anchor has syntax errors or is not UTF-8.
-    InvalidAnchor { file: PathBuf },
+    InvalidAnchor {
+        file: PathBuf,
+    },
     /// A parameter mutation was refused.
     Param {
         file: PathBuf,
@@ -193,13 +213,21 @@ impl fmt::Display for StoreError {
             Self::Superseded { id, by } => write!(f, "{code}: change {id} was replaced by {by}"),
             Self::Discarded { id } => write!(f, "{code}: change {id} was discarded"),
             Self::RecordExists { id } => {
-                write!(f, "{code}: record {id} already exists with different contents")
+                write!(
+                    f,
+                    "{code}: record {id} already exists with different contents"
+                )
             }
             Self::SameId { id } => write!(f, "{code}: replacement for {id} needs a new id"),
             Self::TargetFile { file } => {
-                write!(f, "{code}: `{file}` is not a `.mz` file under the collaboration root")
+                write!(
+                    f,
+                    "{code}: `{file}` is not a `.mz` file under the collaboration root"
+                )
             }
-            Self::MissingAnchor { anchor } => write!(f, "{code}: no `.mz` file declares `{anchor}`"),
+            Self::MissingAnchor { anchor } => {
+                write!(f, "{code}: no `.mz` file declares `{anchor}`")
+            }
             Self::AmbiguousAnchor { anchor, files } => {
                 let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
                 write!(f, "{code}: `{anchor}` is declared in {}", files.join(", "))
@@ -212,7 +240,11 @@ impl fmt::Display for StoreError {
                 node,
                 param,
                 source,
-            } => write!(f, "{code}: {}: `{node}` `{param}`: {source}", file.display()),
+            } => write!(
+                f,
+                "{code}: {}: `{node}` `{param}`: {source}",
+                file.display()
+            ),
             Self::Score { file, part, source } => {
                 write!(f, "{code}: {}: part `{part}`: {source}", file.display())
             }
@@ -346,9 +378,11 @@ fn record_rel(dir: &str, id: &str) -> PathBuf {
 }
 
 fn is_record_path(rel: &Path) -> bool {
-    rel.parent()
-        .is_some_and(|p| CHANGE_DIRS.iter().any(|d| p == Path::new(".muzdesk").join(d)))
-        && rel.extension().is_some_and(|e| e == "toml")
+    rel.parent().is_some_and(|p| {
+        CHANGE_DIRS
+            .iter()
+            .any(|d| p == Path::new(".muzdesk").join(d))
+    }) && rel.extension().is_some_and(|e| e == "toml")
         && rel.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
 }
 
@@ -370,7 +404,10 @@ impl CollaborationStore {
         let root = root.canonicalize()?;
         let desk = root.join(".muzdesk");
         directory(&desk)?;
-        for kind in ["notes", "requests", "answers", "tmp"].into_iter().chain(CHANGE_DIRS) {
+        for kind in ["notes", "requests", "answers", "tmp"]
+            .into_iter()
+            .chain(CHANGE_DIRS)
+        {
             directory(&desk.join(kind))?;
         }
         let store = Self { root, desk };
@@ -584,7 +621,11 @@ impl CollaborationStore {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "toml") {
                 ensure!(entry.file_type()?.is_file(), "store.path");
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| valid(s)) {
+                if let Some(stem) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| valid(s))
+                {
                     ids.push(stem.to_owned());
                 }
             }
@@ -626,7 +667,10 @@ impl CollaborationStore {
         for dir in CHANGE_DIRS {
             for id in self.ids_in(dir)? {
                 let status = state.status(&id).unwrap_or(ChangeStatus::Staged);
-                out.push((status, read::<ChangeRecord>(&self.desk.join(dir).join(format!("{id}.toml")))?));
+                out.push((
+                    status,
+                    read::<ChangeRecord>(&self.desk.join(dir).join(format!("{id}.toml")))?,
+                ));
             }
         }
         out.sort_by(|a, b| a.1.ulid.cmp(&b.1.ulid));
@@ -787,11 +831,19 @@ impl CollaborationStore {
     }
 
     /// The loaded-file keys of `ws` paired with edited text, for an in-memory recompile.
-    fn overlay(&self, ws: &CompiledWorkspace, edits: &BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, String> {
+    fn overlay(
+        &self,
+        ws: &CompiledWorkspace,
+        edits: &BTreeMap<PathBuf, String>,
+    ) -> BTreeMap<PathBuf, String> {
         let mut out = BTreeMap::new();
         for (rel, text) in edits {
             let abs = self.root.join(rel);
-            if let Some(key) = ws.loaded_files.iter().find(|p| muz_score::lens::same_file(p, &abs)) {
+            if let Some(key) = ws
+                .loaded_files
+                .iter()
+                .find(|p| muz_score::lens::same_file(p, &abs))
+            {
                 out.insert(key.clone(), text.clone());
             }
         }
@@ -819,7 +871,9 @@ impl CollaborationStore {
                     .map(|(p, _)| p)
                     .filter(|p| {
                         let abs = self.root.join(p);
-                        ws.loaded_files.iter().any(|l| muz_score::lens::same_file(l, &abs))
+                        ws.loaded_files
+                            .iter()
+                            .any(|l| muz_score::lens::same_file(l, &abs))
                     })
                     .collect();
                 contexts.insert(rel.clone(), ws);
@@ -827,24 +881,33 @@ impl CollaborationStore {
             }
             None => files.iter().map(|(p, _)| p).collect(),
         };
-        let original: BTreeMap<&PathBuf, &[u8]> = files.iter().map(|(p, d)| (p, d.as_slice())).collect();
+        let original: BTreeMap<&PathBuf, &[u8]> =
+            files.iter().map(|(p, d)| (p, d.as_slice())).collect();
         let mut edits: BTreeMap<PathBuf, String> = BTreeMap::new();
         for mutation in &change.mutations {
             let anchor = match mutation {
-                ChangeMutation::Param(op) => op.node_path.split('.').next().unwrap_or("").to_owned(),
+                ChangeMutation::Param(op) => {
+                    op.node_path.split('.').next().unwrap_or("").to_owned()
+                }
                 ChangeMutation::Score(op) => op.part_id.clone(),
             };
             let mut hits = Vec::new();
             for rel in &candidates {
                 let src = match edits.get(*rel) {
                     Some(s) => s.as_str(),
-                    None => std::str::from_utf8(original[rel])
-                        .map_err(|_| StoreError::InvalidAnchor { file: (*rel).clone() })?,
+                    None => std::str::from_utf8(original[rel]).map_err(|_| {
+                        StoreError::InvalidAnchor {
+                            file: (*rel).clone(),
+                        }
+                    })?,
                 };
                 let parsed = muz_syntax::parse("<anchor>", src);
                 if muz_score::lens::declares_anchor(&parsed.file, mutation) {
                     if !parsed.diagnostics.is_empty() {
-                        return Err(StoreError::InvalidAnchor { file: (*rel).clone() }.into());
+                        return Err(StoreError::InvalidAnchor {
+                            file: (*rel).clone(),
+                        }
+                        .into());
                     }
                     hits.push((*rel).clone());
                 }
@@ -870,12 +933,11 @@ impl CollaborationStore {
             let ws = if edits.is_empty() {
                 base
             } else {
-                current = muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(
-                    |diagnostics| StoreError::EditedProjectDoesNotCompile {
+                current = muz_score::recompile_with_sources(base, &self.overlay(base, &edits))
+                    .map_err(|diagnostics| StoreError::EditedProjectDoesNotCompile {
                         file: entry.clone(),
                         diagnostics,
-                    },
-                )?;
+                    })?;
                 &current
             };
             let src = match edits.get(&file) {
@@ -883,30 +945,35 @@ impl CollaborationStore {
                 None => String::from_utf8(original[&file].to_vec())
                     .map_err(|_| StoreError::InvalidAnchor { file: file.clone() })?,
             };
-            let res = muz_score::apply_mutation_checked(ws, &src, mutation, &change.acknowledged_shared_buses)
-                .map_err(|source| match mutation {
-                    ChangeMutation::Param(op) => StoreError::Param {
-                        file: file.clone(),
-                        node: op.node_path.clone(),
-                        param: op.param_id.clone(),
-                        source,
-                    },
-                    ChangeMutation::Score(op) => StoreError::Score {
-                        file: file.clone(),
-                        part: op.part_id.clone(),
-                        source,
-                    },
-                })?;
+            let res = muz_score::apply_mutation_checked(
+                ws,
+                &src,
+                mutation,
+                &change.acknowledged_shared_buses,
+            )
+            .map_err(|source| match mutation {
+                ChangeMutation::Param(op) => StoreError::Param {
+                    file: file.clone(),
+                    node: op.node_path.clone(),
+                    param: op.param_id.clone(),
+                    source,
+                },
+                ChangeMutation::Score(op) => StoreError::Score {
+                    file: file.clone(),
+                    part: op.part_id.clone(),
+                    source,
+                },
+            })?;
             edits.insert(file, res.updated_source);
         }
         // The edited project must still compile in every context it was resolved in.
         for (entry, base) in &contexts {
-            muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(|diagnostics| {
-                StoreError::EditedProjectDoesNotCompile {
+            muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(
+                |diagnostics| StoreError::EditedProjectDoesNotCompile {
                     file: entry.clone(),
                     diagnostics,
-                }
-            })?;
+                },
+            )?;
         }
         Ok(edits
             .into_iter()
@@ -933,7 +1000,8 @@ impl CollaborationStore {
                 continue;
             }
             let (mut change, text) = self.staged(&state, &id)?;
-            if change.base_tree_digest == new_tree_digest && change.base_revision == state.revision {
+            if change.base_tree_digest == new_tree_digest && change.base_revision == state.revision
+            {
                 continue;
             }
             if self.resolve(&files, &change).is_err() {

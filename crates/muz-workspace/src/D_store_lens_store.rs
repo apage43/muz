@@ -27,7 +27,11 @@ fn param(node: &str, id: &str, from: f32, to: f32) -> ChangeMutation {
     })
 }
 
-fn record(root: &Path, store: &CollaborationStore, mutations: Vec<ChangeMutation>) -> Result<ChangeRecord> {
+fn record(
+    root: &Path,
+    store: &CollaborationStore,
+    mutations: Vec<ChangeMutation>,
+) -> Result<ChangeRecord> {
     Ok(ChangeRecord::new(
         generate_ulid(),
         store.revision()?,
@@ -44,8 +48,9 @@ fn store_error(err: &anyhow::Error) -> &StoreError {
 
 fn decode(id: &str) -> u128 {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    id.bytes()
-        .fold(0u128, |n, b| (n << 5) | ALPHABET.iter().position(|a| *a == b).unwrap() as u128)
+    id.bytes().fold(0u128, |n, b| {
+        (n << 5) | ALPHABET.iter().position(|a| *a == b).unwrap() as u128
+    })
 }
 
 #[test]
@@ -77,7 +82,10 @@ fn desk_fader_and_pan_records_edit_the_fader_not_a_device_argument() -> Result<(
     store.stage_change(&gain)?;
     store.apply_staged_change(&gain.ulid, 1, None)?;
     let text = fs::read_to_string(root.join("piece.mz"))?;
-    assert!(text.contains("synth.studio(gain_db = -12dB, cutoff = 900Hz) -> master @ -4.5dB\n"), "{text}");
+    assert!(
+        text.contains("synth.studio(gain_db = -12dB, cutoff = 900Hz) -> master @ -4.5dB\n"),
+        "{text}"
+    );
     let pan = record(root, &store, vec![param("pad_trk", "pan", 0.0, -0.3)])?;
     store.stage_change(&pan)?;
     store.apply_staged_change(&pan.ulid, 1, None)?;
@@ -93,7 +101,11 @@ fn apply_errors_are_typed_and_name_node_param_and_file() -> Result<()> {
     let root = dir.path();
     fs::write(root.join("piece.mz"), PIECE)?;
     let store = CollaborationStore::open(root)?;
-    let bad = record(root, &store, vec![param("pad_trk.instrument", "no_such_param", 0.0, 1.0)])?;
+    let bad = record(
+        root,
+        &store,
+        vec![param("pad_trk.instrument", "no_such_param", 0.0, 1.0)],
+    )?;
     store.stage_change(&bad)?;
     let err = store.apply_staged_change(&bad.ulid, 1, None).unwrap_err();
     match store_error(&err) {
@@ -111,10 +123,17 @@ fn apply_errors_are_typed_and_name_node_param_and_file() -> Result<()> {
         other => panic!("{other:?}"),
     }
     let msg = err.to_string();
-    assert!(msg.contains("piece.mz") && msg.contains("pad_trk.instrument") && msg.contains("no_such_param"), "{msg}");
+    assert!(
+        msg.contains("piece.mz")
+            && msg.contains("pad_trk.instrument")
+            && msg.contains("no_such_param"),
+        "{msg}"
+    );
     let missing = record(root, &store, vec![param("ghost", "gain_db", 0.0, 1.0)])?;
     store.stage_change(&missing)?;
-    let err = store.apply_staged_change(&missing.ulid, 1, None).unwrap_err();
+    let err = store
+        .apply_staged_change(&missing.ulid, 1, None)
+        .unwrap_err();
     assert!(matches!(store_error(&err), StoreError::MissingAnchor { anchor } if anchor == "ghost"));
     assert_eq!(store.revision()?, 0);
     Ok(())
@@ -124,7 +143,10 @@ fn apply_errors_are_typed_and_name_node_param_and_file() -> Result<()> {
 fn shared_bus_edits_need_acknowledgement_in_the_record() -> Result<()> {
     let dir = tempdir()?;
     let root = dir.path();
-    fs::write(root.join("piece.mz"), PIECE.replace("cutoff = 900Hz) -> master", "cutoff = 900Hz) -> band_bus"))?;
+    fs::write(
+        root.join("piece.mz"),
+        PIECE.replace("cutoff = 900Hz) -> master", "cutoff = 900Hz) -> band_bus"),
+    )?;
     let store = CollaborationStore::open(root)?;
     let plain = record(root, &store, vec![param("band_bus", "gain_db", -1.0, -2.0)])?;
     store.stage_change(&plain)?;
@@ -143,7 +165,10 @@ fn shared_bus_edits_need_acknowledgement_in_the_record() -> Result<()> {
     acked.acknowledged_shared_buses = vec!["band_bus".into()];
     store.replace_staged_change(&plain.ulid, &acked)?;
     store.apply_staged_change(&acked.ulid, 1, None)?;
-    assert!(fs::read_to_string(root.join("piece.mz"))?.contains("bus band_bus = [fx.comp(ratio = 2)] -> master @ -2dB"));
+    assert!(
+        fs::read_to_string(root.join("piece.mz"))?
+            .contains("bus band_bus = [fx.comp(ratio = 2)] -> master @ -2dB")
+    );
     Ok(())
 }
 
@@ -156,7 +181,9 @@ fn two_pieces_in_one_directory_are_told_apart_by_target_file() -> Result<()> {
     let store = CollaborationStore::open(root)?;
     let legacy = record(root, &store, vec![param("pad_trk", "gain_db", -3.0, -6.0)])?;
     store.stage_change(&legacy)?;
-    let err = store.apply_staged_change(&legacy.ulid, 1, None).unwrap_err();
+    let err = store
+        .apply_staged_change(&legacy.ulid, 1, None)
+        .unwrap_err();
     match store_error(&err) {
         StoreError::AmbiguousAnchor { anchor, files } => {
             assert_eq!(anchor, "pad_trk");
@@ -174,7 +201,10 @@ fn two_pieces_in_one_directory_are_told_apart_by_target_file() -> Result<()> {
     let mut bad = targeted.clone();
     bad.ulid = generate_ulid();
     bad.target_file = Some("../outside.mz".into());
-    assert!(matches!(store_error(&store.stage_change(&bad).unwrap_err()), StoreError::TargetFile { .. }));
+    assert!(matches!(
+        store_error(&store.stage_change(&bad).unwrap_err()),
+        StoreError::TargetFile { .. }
+    ));
     Ok(())
 }
 
@@ -210,14 +240,27 @@ fn records_move_through_lifecycle_directories() -> Result<()> {
     store.stage_change(&first)?; // identical restage is a no-op
     let mut changed = first.clone();
     changed.summary = "different".into();
-    assert!(matches!(store_error(&store.stage_change(&changed).unwrap_err()), StoreError::RecordExists { .. }));
+    assert!(matches!(
+        store_error(&store.stage_change(&changed).unwrap_err()),
+        StoreError::RecordExists { .. }
+    ));
 
     // Replace: the old record is superseded, the new one staged.
     let second = record(root, &store, vec![param("pad_trk", "gain_db", -3.0, -5.0)])?;
     store.replace_staged_change(&first.ulid, &second)?;
-    assert!(changes.join("superseded").join(format!("{}.toml", first.ulid)).is_file());
+    assert!(
+        changes
+            .join("superseded")
+            .join(format!("{}.toml", first.ulid))
+            .is_file()
+    );
     assert!(!changes.join(format!("{}.toml", first.ulid)).exists());
-    assert_eq!(store.change_status(&first.ulid)?, ChangeStatus::Superseded { by: second.ulid.clone() });
+    assert_eq!(
+        store.change_status(&first.ulid)?,
+        ChangeStatus::Superseded {
+            by: second.ulid.clone()
+        }
+    );
     assert_eq!(store.list_changes()?, [second.clone()]);
     let err = store.apply_staged_change(&first.ulid, 1, None).unwrap_err();
     assert!(matches!(store_error(&err), StoreError::Superseded { by, .. } if by == &second.ulid));
@@ -225,7 +268,12 @@ fn records_move_through_lifecycle_directories() -> Result<()> {
     // Apply: the record moves to applied/, re-applying is idempotent.
     assert_eq!(store.apply_staged_change(&second.ulid, 1, None)?, 1);
     assert!(fs::read_to_string(root.join("piece.mz"))?.contains("-> master @ -5dB\n"));
-    assert!(changes.join("applied").join(format!("{}.toml", second.ulid)).is_file());
+    assert!(
+        changes
+            .join("applied")
+            .join(format!("{}.toml", second.ulid))
+            .is_file()
+    );
     assert!(store.list_changes()?.is_empty());
     assert_eq!(store.change_status(&second.ulid)?, ChangeStatus::Applied);
     assert_eq!(store.apply_staged_change(&second.ulid, 1, None)?, 1);
@@ -235,9 +283,17 @@ fn records_move_through_lifecycle_directories() -> Result<()> {
     let third = record(root, &store, vec![param("pad_trk", "gain_db", -5.0, -6.0)])?;
     store.stage_change(&third)?;
     store.discard_staged_change(&third.ulid)?;
-    assert!(changes.join("discarded").join(format!("{}.toml", third.ulid)).is_file());
+    assert!(
+        changes
+            .join("discarded")
+            .join(format!("{}.toml", third.ulid))
+            .is_file()
+    );
     assert_eq!(store.change_status(&third.ulid)?, ChangeStatus::Discarded);
-    assert!(matches!(store_error(&store.apply_staged_change(&third.ulid, 1, None).unwrap_err()), StoreError::Discarded { .. }));
+    assert!(matches!(
+        store_error(&store.apply_staged_change(&third.ulid, 1, None).unwrap_err()),
+        StoreError::Discarded { .. }
+    ));
     assert_eq!(store.change_history()?.len(), 3);
     Ok(())
 }
@@ -256,7 +312,11 @@ fn reopening_moves_finished_records_out_of_the_staged_directory() -> Result<()> 
         format!("revision = 1\napplied = [\"{}\"]\n[superseded]\n", old.ulid),
     )?;
     let store = CollaborationStore::open(root)?;
-    assert!(root.join(".muzdesk/changes/applied").join(format!("{}.toml", old.ulid)).is_file());
+    assert!(
+        root.join(".muzdesk/changes/applied")
+            .join(format!("{}.toml", old.ulid))
+            .is_file()
+    );
     assert!(store.list_changes()?.is_empty());
     Ok(())
 }
@@ -310,7 +370,13 @@ fn asset_take_overrides_are_refused_and_never_touch_the_header() -> Result<()> {
     store.stage_change(&take)?;
     let err = store.apply_staged_change(&take.ulid, 1, None).unwrap_err();
     assert!(
-        matches!(store_error(&err), StoreError::Score { source: LensEditError::AssetTakeUnsupported { .. }, .. }),
+        matches!(
+            store_error(&err),
+            StoreError::Score {
+                source: LensEditError::AssetTakeUnsupported { .. },
+                ..
+            }
+        ),
         "{err:#}"
     );
     assert_eq!(fs::read_to_string(root.join("piece.mz"))?, PIECE);
@@ -336,7 +402,13 @@ fn edits_that_break_the_project_are_rolled_back() -> Result<()> {
         assert_eq!(fs::read_to_string(root.join("piece.mz"))?, edited);
     } else {
         let err = result.unwrap_err();
-        assert!(matches!(store_error(&err), StoreError::EditedProjectDoesNotCompile { .. }), "{err:#}");
+        assert!(
+            matches!(
+                store_error(&err),
+                StoreError::EditedProjectDoesNotCompile { .. }
+            ),
+            "{err:#}"
+        );
         assert_eq!(fs::read_to_string(root.join("piece.mz"))?, src);
         assert_eq!(store.revision()?, 0);
         assert_eq!(store.change_status(&change.ulid)?, ChangeStatus::Staged);
@@ -373,7 +445,11 @@ fn score_overrides_apply_through_the_store_with_bars_and_chords() -> Result<()> 
             space: SketchCoordinateSpace::Chromatic,
             mode: ScoreOverrideMode::QuantizedScore,
             boundary_policy: BoundaryPolicy::ForbidCrossingSustains,
-            notes: vec![note(0, 2 * q, 60), note(0, 2 * q, 64), note(3 * q, 2 * q, 67)],
+            notes: vec![
+                note(0, 2 * q, 60),
+                note(0, 2 * q, 64),
+                note(3 * q, 2 * q, 67),
+            ],
             asset_rel_path: None,
         })],
     )?;
@@ -385,5 +461,66 @@ fn score_overrides_apply_through_the_store_with_bars_and_chords() -> Result<()> 
         text.ends_with("override a#1 / lead [bars 1..3] {\n  score {\n    | [c4 e4]:h r:q g4~:q |\n    | g4:q r:h. |\n  }\n}\n"),
         "{text}"
     );
+    Ok(())
+}
+
+/// The desk's headless CAS check stages these two records against the shipped example piece;
+/// they must keep applying.
+#[test]
+fn desk_headless_cas_records_apply_to_the_example_piece() -> Result<()> {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/centrifuge_band.mz");
+    let dir = tempdir()?;
+    let root = dir.path();
+    let piece = root.join("centrifuge_band.mz");
+    fs::copy(&example, &piece)?;
+    let store = CollaborationStore::open(root)?;
+    let gain = record(root, &store, vec![param("gtr.amp", "gain", 0.42, 0.58)])?;
+    store.stage_change(&gain)?;
+    assert_eq!(store.apply_staged_change(&gain.ulid, 1, None)?, 1);
+    assert!(fs::read_to_string(&piece)?.contains("amp.crunch(gain = 58%)"));
+    let ws = muz_score::compile_target(&piece).map_err(|d| anyhow::anyhow!("{d:?}"))?;
+    let chorus = ws
+        .topology
+        .spine
+        .sections
+        .iter()
+        .find(|s| s.id == "chorus#1")
+        .unwrap();
+    let span = TickSpan {
+        start: chorus.span.start,
+        end: ScoreTick(chorus.span.start.0 + chorus.meter.bar_ticks().0),
+    };
+    let score = record(
+        root,
+        &store,
+        vec![ChangeMutation::Score(ScoreOverrideOp {
+            part_id: "gtr_rhythm".into(),
+            occurrence: OccurrencePath(vec!["chorus#1".into()]),
+            span,
+            space: SketchCoordinateSpace::Chromatic,
+            mode: ScoreOverrideMode::QuantizedScore,
+            boundary_policy: BoundaryPolicy::ClipIncomingSustainsAtStart,
+            notes: vec![SketchNoteAtom {
+                at: span.start,
+                dur: ScoreTick(2 * 960_000),
+                coordinate: 64,
+                accidental_semitones: 0,
+                octave: 4,
+                velocity: 0.85,
+                origin_hash: None,
+            }],
+            asset_rel_path: None,
+        })],
+    )?;
+    store.stage_change(&score)?;
+    assert_eq!(store.apply_staged_change(&score.ulid, 1, None)?, 2);
+    let text = fs::read_to_string(&piece)?;
+    assert!(
+        text.contains(
+            "override chorus#1 / gtr_rhythm [bars 1..2] {\n  score {\n    | e4:h@vel(85%) r:h |"
+        ),
+        "{text}"
+    );
+    muz_score::compile_target(&piece).map_err(|d| anyhow::anyhow!("{d:?}"))?;
     Ok(())
 }

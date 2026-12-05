@@ -45,8 +45,15 @@ bus band_bus = [fx.comp(ratio = 2)] -> master @ -1dB\n";
 fn fader_ids_edit_the_fader_never_a_device_argument() {
     for id in ["gain_db", "gain"] {
         let out = put(MIX, &param("pad_trk", id, -3.0, -4.5)).unwrap();
-        assert_eq!(out, MIX.replace("master @ -3dB\n", "master @ -4.5dB\n"), "{id}");
-        assert!(out.contains("gain_db = -12dB"), "{id}: instrument argument must be untouched");
+        assert_eq!(
+            out,
+            MIX.replace("master @ -3dB\n", "master @ -4.5dB\n"),
+            "{id}"
+        );
+        assert!(
+            out.contains("gain_db = -12dB"),
+            "{id}: instrument argument must be untouched"
+        );
     }
 }
 
@@ -62,7 +69,11 @@ fn pan_is_inserted_after_the_fader_and_replaced_when_written() {
 #[test]
 fn device_params_resolve_by_spec_id_and_written_alias() {
     // DeviceSpec id on the instrument path rewrites the written `cutoff`.
-    let out = put(MIX, &param("lead_trk.instrument", "cutoff_hz", 1800.0, 2500.0)).unwrap();
+    let out = put(
+        MIX,
+        &param("lead_trk.instrument", "cutoff_hz", 1800.0, 2500.0),
+    )
+    .unwrap();
     assert!(out.contains("synth.studio(cutoff = 2.5kHz)"), "{out}");
     // Spec id `threshold_db` on the comp rewrites the written `thresh` spelling.
     let out = put(MIX, &param("lead_trk.comp", "threshold_db", -14.0, -12.0)).unwrap();
@@ -79,7 +90,10 @@ fn unwritten_device_params_are_inserted_as_named_arguments() {
         panic!("stale from value must be refused");
     };
     let out = put(MIX, &param("lead_trk.comp", "attack_ms", current, 15.0)).unwrap();
-    assert!(out.contains("fx.comp(thresh = -14dB, attack_ms = 15ms)"), "{out}");
+    assert!(
+        out.contains("fx.comp(thresh = -14dB, attack_ms = 15ms)"),
+        "{out}"
+    );
     let w = ws(&out);
     let comp = w
         .topology
@@ -87,7 +101,13 @@ fn unwritten_device_params_are_inserted_as_named_arguments() {
         .iter()
         .find(|d| d.path == "lead_trk.comp")
         .unwrap();
-    let idx = comp.spec.params.iter().find(|p| p.id == "attack_ms").unwrap().index;
+    let idx = comp
+        .spec
+        .params
+        .iter()
+        .find(|p| p.id == "attack_ms")
+        .unwrap()
+        .index;
     let v = comp.param_values.iter().find(|(i, _)| *i == idx).unwrap().1;
     assert!((v - 15.0).abs() < 1e-4, "attack_ms compiled to {v}");
 }
@@ -119,7 +139,10 @@ fn stale_from_values_are_refused() {
 
 #[test]
 fn shared_bus_needs_acknowledgement() {
-    let src = MIX.replace("track pad_trk = pad -> synth.studio(gain_db = -12dB, cutoff = 900Hz) -> master", "track pad_trk = pad -> synth.studio(gain_db = -12dB, cutoff = 900Hz) -> band_bus");
+    let src = MIX.replace(
+        "track pad_trk = pad -> synth.studio(gain_db = -12dB, cutoff = 900Hz) -> master",
+        "track pad_trk = pad -> synth.studio(gain_db = -12dB, cutoff = 900Hz) -> band_bus",
+    );
     let w = ws(&src);
     let op = param("band_bus", "gain_db", -1.0, -2.0);
     let err = put_param_checked(&src, &op, Some(&w.topology), &[]).unwrap_err();
@@ -137,14 +160,29 @@ fn shared_bus_needs_acknowledgement() {
 fn let_and_expression_values_are_not_replaced_wholesale() {
     let src = "let levels = { lead: -6dB } // keep\nlet drive_amt = 20%\n";
     let err = put_param_checked(src, &param("levels", "levels", 0.0, -3.0), None, &[]).unwrap_err();
-    assert!(matches!(err, LensEditError::ParamNotLiteral { .. }), "{err:?}");
-    let err = put_param_checked(src, &param("drive_amt", "cutoff", 0.2, 0.35), None, &[]).unwrap_err();
-    assert!(matches!(err, LensEditError::ParamNotFound { .. }), "{err:?}");
-    let ok = put_param_checked(src, &param("drive_amt", "drive_amt", 0.2, 0.35), None, &[]).unwrap();
+    assert!(
+        matches!(err, LensEditError::ParamNotLiteral { .. }),
+        "{err:?}"
+    );
+    let err =
+        put_param_checked(src, &param("drive_amt", "cutoff", 0.2, 0.35), None, &[]).unwrap_err();
+    assert!(
+        matches!(err, LensEditError::ParamNotFound { .. }),
+        "{err:?}"
+    );
+    let ok =
+        put_param_checked(src, &param("drive_amt", "drive_amt", 0.2, 0.35), None, &[]).unwrap();
     assert!(ok.updated_source.ends_with("let drive_amt = 35%\n"));
     let computed = MIX.replace("cutoff = 900Hz", "cutoff = 450Hz * 2");
-    let err = put(&computed, &param("pad_trk.instrument", "cutoff_hz", 900.0, 1200.0)).unwrap_err();
-    assert!(matches!(err, LensEditError::ParamNotLiteral { .. }), "{err:?}");
+    let err = put(
+        &computed,
+        &param("pad_trk.instrument", "cutoff_hz", 900.0, 1200.0),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, LensEditError::ParamNotLiteral { .. }),
+        "{err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -168,7 +206,11 @@ fn note(at: i64, dur: i64, coordinate: i16, octave: i8) -> SketchNoteAtom {
     }
 }
 
-fn op(bars: (i64, i64), space: SketchCoordinateSpace, notes: Vec<SketchNoteAtom>) -> ScoreOverrideOp {
+fn op(
+    bars: (i64, i64),
+    space: SketchCoordinateSpace,
+    notes: Vec<SketchNoteAtom>,
+) -> ScoreOverrideOp {
     ScoreOverrideOp {
         part_id: "lead".into(),
         occurrence: OccurrencePath(vec!["verse#1".into()]),
@@ -195,7 +237,11 @@ fn applied_notes(src: &str, op: &ScoreOverrideOp) -> (String, Vec<(i64, i64, i32
         .iter()
         .filter(|d| d.code == "W0301" && d.severity == DiagnosticSeverity::Warning)
         .collect();
-    assert!(bar_warnings.is_empty(), "{bar_warnings:#?}\n{}", out.updated_source);
+    assert!(
+        bar_warnings.is_empty(),
+        "{bar_warnings:#?}\n{}",
+        out.updated_source
+    );
     let part = &w2.parts["lead"];
     let mut notes = Vec::new();
     for ev in &part.events {
@@ -243,12 +289,19 @@ fn simultaneous_notes_become_one_chord() {
     let o = op(
         (1, 2),
         SketchCoordinateSpace::Chromatic,
-        vec![note(BAR, 2 * Q, 64, 4), note(BAR, 2 * Q, 60, 4), note(BAR, 2 * Q, 67, 4)],
+        vec![
+            note(BAR, 2 * Q, 64, 4),
+            note(BAR, 2 * Q, 60, 4),
+            note(BAR, 2 * Q, 67, 4),
+        ],
     );
     let text = render_score_override(&o, &ws(SONG).topology.spine).unwrap();
     assert!(text.contains("| [c4 e4 g4]:h r:h |"), "{text}");
     let (_, got) = applied_notes(SONG, &o);
-    assert_eq!(got, vec![(BAR, 2 * Q, 60), (BAR, 2 * Q, 64), (BAR, 2 * Q, 67)]);
+    assert_eq!(
+        got,
+        vec![(BAR, 2 * Q, 60), (BAR, 2 * Q, 64), (BAR, 2 * Q, 67)]
+    );
 }
 
 #[test]
@@ -256,11 +309,20 @@ fn chords_crossing_a_barline_tie_every_tone() {
     let o = op(
         (1, 3),
         SketchCoordinateSpace::Chromatic,
-        vec![note(BAR + 2 * Q, 4 * Q, 60, 4), note(BAR + 2 * Q, 4 * Q, 64, 4)],
+        vec![
+            note(BAR + 2 * Q, 4 * Q, 60, 4),
+            note(BAR + 2 * Q, 4 * Q, 64, 4),
+        ],
     );
     let (text, got) = applied_notes(SONG, &o);
-    assert!(text.contains("| r:h [c4~ e4~]:h |\n    | [c4 e4]:h r:h |"), "{text}");
-    assert_eq!(got, vec![(BAR + 2 * Q, 4 * Q, 60), (BAR + 2 * Q, 4 * Q, 64)]);
+    assert!(
+        text.contains("| r:h [c4~ e4~]:h |\n    | [c4 e4]:h r:h |"),
+        "{text}"
+    );
+    assert_eq!(
+        got,
+        vec![(BAR + 2 * Q, 4 * Q, 60), (BAR + 2 * Q, 4 * Q, 64)]
+    );
 }
 
 #[test]
@@ -270,10 +332,17 @@ fn velocities_are_written_where_they_change() {
     let o = op(
         (1, 2),
         SketchCoordinateSpace::Chromatic,
-        vec![loud, note(BAR + Q, Q, 62, 4), note(BAR + 2 * Q, 2 * Q, 64, 4)],
+        vec![
+            loud,
+            note(BAR + Q, Q, 62, 4),
+            note(BAR + 2 * Q, 2 * Q, 64, 4),
+        ],
     );
     let text = render_score_override(&o, &ws(SONG).topology.spine).unwrap();
-    assert!(text.contains("| c4:q@vel(100%) d4:q@vel(80%) e4:h |"), "{text}");
+    assert!(
+        text.contains("| c4:q@vel(100%) d4:q@vel(80%) e4:h |"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -282,12 +351,18 @@ fn scale_degree_overrides_keep_their_octave() {
     let o = op(
         (2, 3),
         SketchCoordinateSpace::ScaleDegree,
-        vec![note(2 * BAR, 2 * Q, 1, 3), note(2 * BAR + 2 * Q, 2 * Q, 5, 5)],
+        vec![
+            note(2 * BAR, 2 * Q, 1, 3),
+            note(2 * BAR + 2 * Q, 2 * Q, 5, 5),
+        ],
     );
     let text = render_score_override(&o, &ws(SONG).topology.spine).unwrap();
     assert!(text.contains("| ^2_3:h ^6_5:h |"), "{text}");
     let (_, got) = applied_notes(SONG, &o);
-    assert_eq!(got, vec![(2 * BAR, 2 * Q, 50), (2 * BAR + 2 * Q, 2 * Q, 81)]);
+    assert_eq!(
+        got,
+        vec![(2 * BAR, 2 * Q, 50), (2 * BAR + 2 * Q, 2 * Q, 81)]
+    );
 }
 
 #[test]
@@ -295,10 +370,17 @@ fn scale_degrees_the_compiler_would_read_as_chord_tones_are_written_as_pitches()
     // Scale degree 3 (e) over G: `^3` would mean the chord's third (b), so write e3/e6.
     let mut flat = note(2 * BAR + 2 * Q, 2 * Q, 2, 6);
     flat.accidental_semitones = -1;
-    let o = op((2, 3), SketchCoordinateSpace::ScaleDegree, vec![note(2 * BAR, 2 * Q, 2, 3), flat]);
+    let o = op(
+        (2, 3),
+        SketchCoordinateSpace::ScaleDegree,
+        vec![note(2 * BAR, 2 * Q, 2, 3), flat],
+    );
     let (text, got) = applied_notes(SONG, &o);
     assert!(text.contains("| e3:h b^3_6:h |"), "{text}");
-    assert_eq!(got, vec![(2 * BAR, 2 * Q, 52), (2 * BAR + 2 * Q, 2 * Q, 87)]);
+    assert_eq!(
+        got,
+        vec![(2 * BAR, 2 * Q, 52), (2 * BAR + 2 * Q, 2 * Q, 87)]
+    );
 }
 
 #[test]
@@ -308,11 +390,18 @@ fn chord_degree_overrides_resolve_against_the_active_chord() {
     let o = op(
         (1, 2),
         SketchCoordinateSpace::ChordDegree,
-        vec![note(BAR, Q, 0, 3), note(BAR + Q, Q, 1, 4), note(BAR + 2 * Q, 2 * Q, 2, 5)],
+        vec![
+            note(BAR, Q, 0, 3),
+            note(BAR + Q, Q, 1, 4),
+            note(BAR + 2 * Q, 2 * Q, 2, 5),
+        ],
     );
     let (text, got) = applied_notes(SONG, &o);
     assert!(text.contains("| ^1_3:q ^3_4:q ^5_5:h |"), "{text}");
-    assert_eq!(got, vec![(BAR, Q, 53), (BAR + Q, Q, 69), (BAR + 2 * Q, 2 * Q, 72)]);
+    assert_eq!(
+        got,
+        vec![(BAR, Q, 53), (BAR + Q, Q, 69), (BAR + 2 * Q, 2 * Q, 72)]
+    );
 }
 
 #[test]
@@ -333,7 +422,11 @@ fn unrepresentable_sketches_are_errors_not_plausible_text() {
         render_score_override(&unaligned, &spine),
         Err(LensEditError::SpanNotBarAligned { .. })
     ));
-    let outside = op((1, 2), SketchCoordinateSpace::Chromatic, vec![note(2 * BAR, Q, 60, 4)]);
+    let outside = op(
+        (1, 2),
+        SketchCoordinateSpace::Chromatic,
+        vec![note(2 * BAR, Q, 60, 4)],
+    );
     assert!(matches!(
         render_score_override(&outside, &spine),
         Err(LensEditError::NoteOutsideSpan { .. })
@@ -369,9 +462,16 @@ fn empty_override_writes_a_full_bar_rest_in_the_meter() {
 #[test]
 fn crossing_sustain_policy_is_checked_against_the_compiled_part() {
     // b4:h in bar 1 ends on the barline; lengthen it so it sustains into bar 2.
-    let src = SONG.replace("| e4:q g4:q b4:h | c5:w |", "| e4:q g4:q b4:w | c5:q r:h. |");
+    let src = SONG.replace(
+        "| e4:q g4:q b4:h | c5:w |",
+        "| e4:q g4:q b4:w | c5:q r:h. |",
+    );
     let w = ws(&src);
-    let mut o = op((1, 2), SketchCoordinateSpace::Chromatic, vec![note(BAR + Q, Q, 60, 4)]);
+    let mut o = op(
+        (1, 2),
+        SketchCoordinateSpace::Chromatic,
+        vec![note(BAR + Q, Q, 60, 4)],
+    );
     o.boundary_policy = BoundaryPolicy::ForbidCrossingSustains;
     assert_eq!(
         put_score_checked(&src, &o, &w).unwrap_err(),
@@ -425,7 +525,11 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
                     start: ScoreTick(0),
                     end: ScoreTick(BAR),
                 },
-                ..op((0, 1), SketchCoordinateSpace::Chromatic, vec![note(0, 2 * Q, 67, 4)])
+                ..op(
+                    (0, 1),
+                    SketchCoordinateSpace::Chromatic,
+                    vec![note(0, 2 * Q, 67, 4)],
+                )
             }),
         ],
     );
@@ -434,7 +538,13 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
     let text = &w.sources[&w.target_path];
     assert!(text.contains("gain = 65%") && text.contains("override a#1 / lead [bars 1..2]"));
     let before = w.sources.clone();
-    let bad = ChangeRecord::new("01J00000000000000000000002", 0, "x", "s", vec![ChangeMutation::Param(param("nowhere", "gain_db", 0.0, 1.0))]);
+    let bad = ChangeRecord::new(
+        "01J00000000000000000000002",
+        0,
+        "x",
+        "s",
+        vec![ChangeMutation::Param(param("nowhere", "gain_db", 0.0, 1.0))],
+    );
     assert!(apply_change_to_workspace_checked(&mut w, &bad).is_err());
     assert_eq!(w.sources, before);
     let _ = PitchSpec::Midi(0.0);
