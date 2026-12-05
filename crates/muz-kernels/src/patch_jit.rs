@@ -421,7 +421,7 @@ impl Code {
             params: field(&mut b, ptr, offset_of!(Frame, params)),
             expression: field(&mut b, ptr, offset_of!(Frame, expression)),
             delay: field(&mut b, ptr, offset_of!(Frame, delay)),
-            legacy: usize::from(p.state_f32_slots),
+            strings: usize::from(p.state_f32_slots),
             freq: scalar(&mut b, note),
             velocity: scalar(&mut b, note + 4),
             gate: scalar(&mut b, note + 8),
@@ -569,7 +569,7 @@ struct Gen<'a> {
     expression: Value,
     delay: Value,
     // The state slot where waveguide string lines begin.
-    legacy: usize,
+    strings: usize,
     freq: Value,
     velocity: Value,
     gate: Value,
@@ -1163,7 +1163,7 @@ impl Gen<'_> {
         // memory, then the samples.
         const HEADER: i32 = (STRING_STRIDE - LINE) as i32;
         const SAMPLES: i32 = HEADER * 4;
-        let base = ((self.legacy + usize::from(slot) * STRING_STRIDE) * 4) as i32;
+        let base = ((self.strings + usize::from(slot) * STRING_STRIDE) * 4) as i32;
         let line = self.b.ins().iadd_imm_s(self.state, i64::from(base));
         let load = |g: &mut Self, k: i32| g.b.ins().load(F32, g.mem, line, k * 4);
         let store = |g: &mut Self, k: i32, x: Value| {
