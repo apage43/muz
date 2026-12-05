@@ -3,14 +3,16 @@
 //! its warnings and errors, and describing what it wrote.
 
 use crate::errors::Coded;
+use crate::errors::usage;
 use crate::{cli_daemon, cli_kernels, compile_or_report, render_diagnostics, render_profile};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use muz_render::{
     AudioFileKind, Checkpoints, DEFAULT_SAMPLE_RATE, Exactness, PluginHosting, PrepareOptions,
     PreparedRender, RenderError, RenderOutput, RenderRequest, RenderWarning, SampleFormat,
     SectionMode, VocalFallback, VocalPolicy, ensure_renderable_topology, write_audio_file,
 };
 use muz_score::CompiledWorkspace;
+use muz_types::DiagCode;
 use muz_types::{GateMetric, GateSeverity, SessionTopology};
 use std::path::{Path, PathBuf};
 
@@ -79,16 +81,13 @@ pub(crate) fn plugin_host_command() -> std::io::Result<std::process::Command> {
     Ok(command)
 }
 
-/// Code of the warning a render raises when the external vocal backend
-/// failed and the built-in voice sang instead (`--allow-vocal-fallback`).
-const VOCAL_FALLBACK_CODE: &str = "W0364";
-
 /// How many vocal parts a render sang with the built-in voice because the
-/// external backend failed, from the codes of its warnings.
-pub(crate) fn vocal_fallback_parts<'a>(codes: impl IntoIterator<Item = &'a str>) -> usize {
+/// external backend failed (`--allow-vocal-fallback`), from the codes of its
+/// warnings.
+pub(crate) fn vocal_fallback_parts(codes: impl IntoIterator<Item = DiagCode>) -> usize {
     codes
         .into_iter()
-        .filter(|&code| code == VOCAL_FALLBACK_CODE)
+        .filter(|&code| code == DiagCode::W0364)
         .count()
 }
 
@@ -111,9 +110,11 @@ pub(crate) fn render_error(error: RenderError) -> anyhow::Error {
     anyhow::Error::new(Coded(error))
 }
 
+/// Prints render warnings on stderr as diagnostics.
 pub(crate) fn emit_render_warnings(warnings: &[RenderWarning]) {
-    for warning in warnings {
-        eprintln!("warning[{}]: {warning}", warning.code());
+    if !warnings.is_empty() {
+        let diagnostics: Vec<_> = warnings.iter().map(RenderWarning::to_diagnostic).collect();
+        eprintln!("{}", render_diagnostics(&diagnostics));
     }
 }
 
@@ -271,14 +272,18 @@ pub(crate) fn emit_clipped(path: &Path, samples: u64, format: SampleFormat) {
 
 pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     if args.preview && args.section.is_none() {
-        bail!("`--preview` auditions one section; name it with `--section`");
+        return Err(usage(
+            "`--preview` auditions one section; name it with `--section`",
+        ));
     }
     let mut daemon = cli_daemon::attach_render(&args.daemon, path, "render")?;
     let ws = compile_or_report(path)?;
     let mut topo = ensure_renderable_topology(&ws);
     if let Some(tail) = args.tail {
         if !(tail.is_finite() && tail >= 0.0) {
-            bail!("`--tail` must be a non-negative number of seconds, got {tail}");
+            return Err(usage(format!(
+                "`--tail` must be a non-negative number of seconds, got {tail}"
+            )));
         }
         topo.spine.tail_s = Some(tail);
     }
@@ -317,7 +322,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
             let (output, warnings) =
                 cli_daemon::render(session, &ws, args.tail, vocals, &request, rate)
                     .map_err(cli_daemon::render_failure)?;
-            let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+            let parts = vocal_fallback_parts(warnings.iter().map(|w| w.code));
             (output, piece_name, parts)
         }
         None => {
@@ -331,7 +336,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
                 render_profile::measure(&mut live, mode != "1", mode == "audition")?;
             }
             let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
-            let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
+            let parts = vocal_fallback_parts(prepared.warnings.iter().map(RenderWarning::code));
             let offline_profile = profile.as_deref() == Some("offline");
             if offline_profile {
                 prepared.executor.set_node_profiling(true);

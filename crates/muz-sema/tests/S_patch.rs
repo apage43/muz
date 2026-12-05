@@ -15,7 +15,7 @@ fn diags(src: &str) -> Vec<Diagnostic> {
 }
 
 fn codes(src: &str) -> Vec<String> {
-    diags(src).into_iter().map(|d| d.code).collect()
+    diags(src).into_iter().map(|d| d.code.to_string()).collect()
 }
 
 /// Asserts `src` produces exactly one diagnostic with `code`, whose message contains `needle`.

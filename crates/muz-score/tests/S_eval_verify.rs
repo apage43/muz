@@ -31,7 +31,12 @@ fn arithmetic_on_unrelated_dimensions_is_an_error() {
         "fn add(a, b) = a + b\nlet x = add(1s, 1Hz)",
     ] {
         let error = failure(src);
-        assert_eq!(error.code(), Some("E0342"), "{src}: {}", error.message);
+        assert_eq!(
+            error.code().map(|c| c.as_str()),
+            Some("E0342"),
+            "{src}: {}",
+            error.message
+        );
         assert!(error.span.is_some(), "{src}: no span");
     }
 }
@@ -343,7 +348,12 @@ fn conditions_are_true_or_false_not_truthy() {
 fn a_declared_return_type_is_checked_at_run_time() {
     // The static checker cannot see through a parameter.
     let error = failure("fn g(x): Freq = x\nlet y = g(3s)");
-    assert_eq!(error.code(), Some("E0350"), "{}", error.message);
+    assert_eq!(
+        error.code().map(|c| c.as_str()),
+        Some("E0350"),
+        "{}",
+        error.message
+    );
     assert!(
         error.message.contains("`g(...)` is declared `Freq`"),
         "{}",
@@ -387,7 +397,12 @@ fn with_item(prelude: &str, item: &str) -> Result<Value, (String, Option<&'stati
         }
     }
     eval.eval_with_item("probe.mz", &expr.expect("item"))
-        .map_err(|m| (m, eval.take_error().and_then(|e| e.code())))
+        .map_err(|m| {
+            (
+                m,
+                eval.take_error().and_then(|e| e.code()).map(|c| c.as_str()),
+            )
+        })
 }
 
 #[test]

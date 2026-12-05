@@ -189,18 +189,21 @@ fn past_end(tones: &[PerformedTone], spine: &FormSpine) -> Option<PerformWarning
 /// warning about one note otherwise points at the part name of the declaration that wrote
 /// it. Anything with no source position points at the target file with an empty span.
 pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_types::Diagnostic> {
-    use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
+    use muz_types::{ByteSpan, DiagCode, Diagnostic, DiagnosticSeverity};
     let target = ws.target_path.display().to_string();
-    let diagnostic =
-        |code: &str, severity, (file, span): (String, ByteSpan), part_id: &str, message: String| {
-            Diagnostic {
-                code: code.to_owned(),
-                severity,
-                file,
-                span,
-                message: format!("part `{part_id}`: {message}"),
-            }
-        };
+    let diagnostic = |code: DiagCode,
+                      severity,
+                      (file, span): (String, ByteSpan),
+                      part_id: &str,
+                      message: String| {
+        Diagnostic {
+            code: code.to_owned(),
+            severity,
+            file,
+            span,
+            message: format!("part `{part_id}`: {message}"),
+        }
+    };
     let mut out = Vec::new();
     for (part_id, part) in &ws.parts {
         let perf = ws.part_performance.get(part_id);

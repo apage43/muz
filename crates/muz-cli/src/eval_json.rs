@@ -2,6 +2,7 @@
 //! performed tones of every part, and the checks that fail.
 
 use crate::check_report::MetricRow;
+use crate::errors::compile_failed;
 use anyhow::Result;
 use muz_perform::{PerformedPart, PerformedTone, lower_part_performed};
 use muz_score::{
@@ -210,7 +211,9 @@ pub(crate) fn perform_parts(ws: &CompiledWorkspace) -> Result<BTreeMap<String, P
         .map(|(part_id, part)| {
             let performed =
                 lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
-                    .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+                    .map_err(|e| {
+                        compile_failed(format!("lowering part `{part_id}` failed: {e}"))
+                    })?;
             Ok((part_id.clone(), performed))
         })
         .collect()

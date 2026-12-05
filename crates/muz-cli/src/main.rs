@@ -23,11 +23,13 @@ mod errors;
 mod eval_json;
 mod render_profile;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 pub use cli_diag::render_diagnostics;
+use errors::Exit;
 use muz_score::{CompiledWorkspace, compile_target};
 use std::path::Path;
+use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -89,8 +91,20 @@ enum Command {
     PluginHost,
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
+/// Runs the command. A failure is printed as `Error: ...` with its causes,
+/// and the exit status says what kind of failure it was ([`Exit`]).
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(()) => Exit::Success.into(),
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            errors::exit_of(&error).into()
+        }
+    }
+}
+
+fn run(command: Command) -> Result<()> {
+    match command {
         Command::Check(cmd) => cli_check::run(cmd),
         Command::Eval(cmd) => cli_eval::run(cmd),
         Command::Fmt(cmd) => cli_fmt::run(cmd),
@@ -138,7 +152,10 @@ fn compile_workspace(path: &Path, warnings_to_stderr: bool) -> Result<CompiledWo
         Err(diags) => {
             let rendered = render_diagnostics(&diags);
             eprintln!("{rendered}");
-            bail!("compilation failed with {} diagnostic(s)", diags.len());
+            Err(errors::compile_failed(format!(
+                "compilation failed with {} diagnostic(s)",
+                diags.len()
+            )))
         }
     }
 }

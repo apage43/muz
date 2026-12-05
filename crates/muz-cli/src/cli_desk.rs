@@ -1,8 +1,9 @@
 //! `mz desk`: launch the companion UI, or run its headless
 //! `--check-render` / `--check-engine` checks.
 
+use crate::errors::usage;
 use crate::render_profile;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use muzdesk::{DeskLaunchOptions, run_check_engine, run_desk};
 use std::path::{Path, PathBuf};
 
@@ -87,14 +88,21 @@ pub(crate) fn run(cmd: DeskCmd) -> Result<()> {
 }
 
 fn parse_viewport_size(spec: &str) -> Result<(u32, u32)> {
+    let invalid = || {
+        usage(format!(
+            "invalid `--size {spec}` (expected WxH, e.g. 1680x980)"
+        ))
+    };
     let (w_str, h_str) = spec
         .split_once('x')
         .or_else(|| spec.split_once('X'))
-        .ok_or_else(|| anyhow::anyhow!("invalid `--size {spec}` (expected WxH, e.g. 1680x980)"))?;
-    let w: u32 = w_str.parse()?;
-    let h: u32 = h_str.parse()?;
+        .ok_or_else(invalid)?;
+    let w: u32 = w_str.parse().map_err(|_| invalid())?;
+    let h: u32 = h_str.parse().map_err(|_| invalid())?;
     if w < 320 || h < 240 {
-        bail!("viewport `--size {spec}` too small (minimum 320x240)");
+        return Err(usage(format!(
+            "viewport `--size {spec}` too small (minimum 320x240)"
+        )));
     }
     Ok((w, h))
 }

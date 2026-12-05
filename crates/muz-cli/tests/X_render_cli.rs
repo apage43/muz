@@ -124,8 +124,9 @@ fn X_render_a_crashing_plugin_fails_the_render_and_mz_exits_normally() {
         &[],
     );
     let (stdout, stderr) = text(&out);
-    // `mz` itself reports the failure; only its plugin host process died.
-    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    // `mz` itself reports the failure, with the render-error exit status;
+    // only its plugin host process died.
+    assert_eq!(out.status.code(), Some(4), "{stdout}\n{stderr}");
     assert_eq!(count(&stderr, "error[E0532]"), 1, "{stderr}");
     assert!(stderr.contains("isolated plugin host"), "{stderr}");
     assert!(stderr.contains("Crashed"), "{stderr}");

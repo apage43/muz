@@ -122,7 +122,7 @@ fn an_undefined_name_is_an_error_with_candidates_and_a_span() {
         text, "cutof",
         "the span is the innermost failing expression"
     );
-    assert_eq!(error.code(), Some("E0320"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0320"));
     assert_eq!(error.file, "probe.mz");
     assert_eq!(error.entry_span, error.span);
     assert_eq!(
@@ -178,7 +178,7 @@ fn a_check_on_an_undefined_name_or_unknown_predicate_no_longer_passes() {
 fn an_unknown_function_is_an_error_with_candidates() {
     let (error, text) = failure("let probe = 1 + clmp(3, 0, 2)");
     assert_eq!(text, "clmp(3, 0, 2)");
-    assert_eq!(error.code(), Some("E0321"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0321"));
     let EvalErrorKind::UnknownFunction { name, candidates } = &error.kind else {
         panic!("{:?}", error.kind);
     };
@@ -252,7 +252,7 @@ fn unknown_devices_are_errors() {
     );
     let (error, text) = failure("let probe = [fx.revreb(mix = 1.0)]");
     assert_eq!(text, "fx.revreb(mix = 1.0)");
-    assert_eq!(error.code(), Some("E0340"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0340"));
     assert_eq!(
         error.kind,
         EvalErrorKind::UnknownDevice {
@@ -319,7 +319,7 @@ fn function_calls_reject_unknown_surplus_duplicated_and_missing_arguments() {
 
     let (error, text) = failure(&format!("{f}let probe = shape(frequency = 2000)"));
     assert_eq!(text, "shape(frequency = 2000)");
-    assert_eq!(error.code(), Some("E0323"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0323"));
     assert_eq!(
         error.kind,
         EvalErrorKind::UnknownArgument {
@@ -478,7 +478,7 @@ fn symbol_words_are_read_from_the_syntax_not_from_bindings() {
 fn indexing_out_of_range_and_missing_fields_are_errors() {
     let (error, text) = failure("let probe = filter([1, 2], fn(x) => x > 5)[0]");
     assert_eq!(text, "filter([1, 2], fn(x) => x > 5)[0]");
-    assert_eq!(error.code(), Some("E0329"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0329"));
     assert_eq!(
         error.kind,
         EvalErrorKind::IndexOutOfRange { index: 0, len: 0 }
@@ -556,7 +556,7 @@ fn indexing_out_of_range_and_missing_fields_are_errors() {
 fn arithmetic_domain_errors_are_errors_not_zero_and_not_a_panic() {
     let (error, text) = failure("let probe = [1 / 0]");
     assert_eq!(text, "1 / 0");
-    assert_eq!(error.code(), Some("E0334"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0334"));
     assert_eq!(error.message, "division by zero");
     assert_eq!(
         kind("let probe = 5 % 0"),
@@ -595,7 +595,7 @@ fn arithmetic_domain_errors_are_errors_not_zero_and_not_a_panic() {
     // `clamp` with crossed bounds used to panic the evaluator.
     let (error, text) = failure("let length = 0.1\nlet probe = clamp(0.2, 0.05, 0.4 * length)");
     assert_eq!(text, "clamp(0.2, 0.05, 0.4 * length)");
-    assert_eq!(error.code(), Some("E0336"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0336"));
     assert!(matches!(error.kind, EvalErrorKind::ClampBounds { lo, .. } if lo == 0.05));
     assert_eq!(number("let probe = clamp(7, 0, 5)"), 5.0);
 
@@ -844,7 +844,7 @@ fn library_code_can_warn_fail_randomise_and_format() {
     let (error, text) = failure(
         "fn need(x) = if x > 0 { x } else { fail(\"x must be positive\") }\nlet probe = need(-1)",
     );
-    assert_eq!(error.code(), Some("E0337"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0337"));
     assert_eq!(error.message, "x must be positive");
     assert_eq!(text, "fail(\"x must be positive\")");
 
@@ -1130,7 +1130,7 @@ fn has_and_get_are_lenient_for_every_value_with_fields() {
 fn min_max_and_clamp_reject_mixed_dimensions() {
     let (error, text) = failure("let probe = min(1s, 2Hz)");
     assert_eq!(text, "min(1s, 2Hz)");
-    assert_eq!(error.code(), Some("E0342"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0342"));
     assert_eq!(
         error.kind,
         EvalErrorKind::DimensionMismatch {
@@ -1190,7 +1190,7 @@ fn min_max_and_clamp_reject_mixed_dimensions() {
 fn math_that_overflows_is_an_error_not_infinity() {
     let (error, text) = failure("let probe = [exp(1000)]");
     assert_eq!(text, "exp(1000)");
-    assert_eq!(error.code(), Some("E0335"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0335"));
     assert_eq!(
         error.kind,
         EvalErrorKind::MathOverflow {

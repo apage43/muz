@@ -10,6 +10,7 @@
 //! changed (`{ ...n, velocity: n.velocity * 0.8 }`). Every neighbour read sees the notes as
 //! they stood before the function ran, so the result does not depend on row order.
 
+use muz_types::DiagCode;
 use serde::{Deserialize, Serialize};
 
 /// Furthest neighbour a performance function may read, counted from its own row.
@@ -360,19 +361,19 @@ pub struct PerformFnError {
 }
 
 impl PerformFnError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self.reason {
             FnReason::Arity { .. }
             | FnReason::Impure { .. }
             | FnReason::PerNoteCall { .. }
             | FnReason::Unsupported { .. }
             | FnReason::Recursive { .. }
-            | FnReason::TooLarge => "E0552",
-            FnReason::UnboundedNeighbour | FnReason::TooFar { .. } => "E0553",
+            | FnReason::TooLarge => DiagCode::E0552,
+            FnReason::UnboundedNeighbour | FnReason::TooFar { .. } => DiagCode::E0553,
             FnReason::NotARecord { .. }
             | FnReason::UnknownField { .. }
             | FnReason::ReadOnlyField { .. }
-            | FnReason::FieldUnit { .. } => "E0554",
+            | FnReason::FieldUnit { .. } => DiagCode::E0554,
         }
     }
 

@@ -34,7 +34,7 @@ fn codes(checks: &str) -> Vec<String> {
         Err(errs) => errs
             .iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
-            .map(|d| d.code.clone())
+            .map(|d| d.code.to_string())
             .collect(),
     }
 }

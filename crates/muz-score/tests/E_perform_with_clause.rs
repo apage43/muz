@@ -25,7 +25,7 @@ fn errors(src: &str) -> Vec<(String, String, String)> {
         .map(|d| {
             assert_eq!(d.severity, DiagnosticSeverity::Error);
             let at = &src[d.span.start as usize..d.span.end as usize];
-            (d.code.clone(), d.message.clone(), at.to_owned())
+            (d.code.to_string(), d.message.clone(), at.to_owned())
         })
         .collect()
 }

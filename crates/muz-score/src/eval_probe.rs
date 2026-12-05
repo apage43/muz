@@ -12,6 +12,7 @@
 use crate::compiler::{CompiledWorkspace, compile_target};
 use crate::eval::{Evaluator, Value};
 use muz_syntax::Expr;
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 pub const PROBE_FILE: &str = "<eval>";
 
 /// Code of a probe failure that has no more specific code.
-const PROBE_ERROR_CODE: &str = "E0303";
+const PROBE_ERROR_CODE: DiagCode = DiagCode::E0303;
 
 struct Pending {
     src: String,

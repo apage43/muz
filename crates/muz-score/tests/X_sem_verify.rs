@@ -39,7 +39,7 @@ fn expect_code(src: &str, code: &str) -> Diagnostic {
 fn eval(lets: &str, expr: &str) -> Result<Value, String> {
     let (result, error) = common::eval_src(&format!("{lets}\nlet probe_value = {expr}\n"));
     result.map_err(|message| {
-        let code = error.and_then(|e| e.code()).unwrap_or("none");
+        let code = error.and_then(|e| e.code()).map_or("none", |c| c.as_str());
         format!("{code} {message}")
     })
 }

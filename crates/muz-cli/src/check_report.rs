@@ -3,6 +3,7 @@
 //! non-finite measurements as such.
 
 use crate::cli_diag::{render_location, source_location};
+use crate::errors::usage;
 use anyhow::{Context, Result, bail};
 use muz_gates::{GateUnit, StereoSignal, metric_unit};
 use muz_score::CheckAssertionResult;
@@ -535,7 +536,9 @@ pub(crate) fn parse_reference_spec(spec: &str) -> Result<(String, PathBuf)> {
         Some((target, path)) if !target.trim().is_empty() && !path.trim().is_empty() => {
             Ok((target.trim().to_owned(), PathBuf::from(path)))
         }
-        _ => bail!("`--reference {spec}`: expected `<target>=<file.wav>`"),
+        _ => Err(usage(format!(
+            "`--reference {spec}`: expected `<target>=<file.wav>`"
+        ))),
     }
 }
 
@@ -558,10 +561,14 @@ pub(crate) fn load_references(
                     .any(|r| matches!(r, GateRule::StemNull { .. }))
         });
         if !declared {
-            bail!("`--reference {target}=...`: no `stem_null` rule is declared on `{target}`");
+            return Err(usage(format!(
+                "`--reference {target}=...`: no `stem_null` rule is declared on `{target}`"
+            )));
         }
         if out.contains_key(target) {
-            bail!("`--reference {target}=...` is given more than once");
+            return Err(usage(format!(
+                "`--reference {target}=...` is given more than once"
+            )));
         }
         let signal = read_wav_stereo(path, sample_rate)
             .with_context(|| format!("reading `stem_null` reference `{}`", path.display()))?;

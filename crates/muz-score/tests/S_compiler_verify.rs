@@ -42,7 +42,7 @@ fn an_automation_curve_that_is_not_a_curve_is_an_error() {
     // that is not a curve, the automation reports it at the expression.
     let d = at(&diags, &src, "no_such_function([[0, 0.0], [4, -12.0]])");
     assert!(
-        d.code == "E0388" || d.code == "E0302" || d.code.starts_with("E032"),
+        d.code == "E0388" || d.code == "E0302" || d.code.as_str().starts_with("E032"),
         "{d:?}"
     );
 }

@@ -4,6 +4,7 @@
 
 use crate::cli_render::{emit_render_warnings, prepare_render, render_error};
 use crate::compile_or_report;
+use crate::errors::{check_failed, usage};
 use anyhow::{Result, bail};
 use muz_interchange::{DawProjectOptions, InterchangeError, export_dawproject, export_smf};
 use muz_render::{
@@ -45,7 +46,9 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
     }
     let is_smf = out.extension().is_some_and(|e| e == "mid" || e == "midi");
     if with_stems && is_smf {
-        bail!("`--stems` embeds audio and needs a `.dawproject` output");
+        return Err(usage(
+            "`--stems` embeds audio and needs a `.dawproject` output",
+        ));
     }
     let res = if is_smf {
         export_smf(&topo, &ws.parts, &ws.part_performance, out, strict)
@@ -109,10 +112,10 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
             for &issue in &non_exact {
                 print_issue(issue);
             }
-            bail!(
+            Err(check_failed(format!(
                 "`--strict` interchange rejected {} non-exact fidelity issue(s)",
                 non_exact.len()
-            );
+            )))
         }
         Err(other) => bail!("interchange export failed: {other}"),
     }

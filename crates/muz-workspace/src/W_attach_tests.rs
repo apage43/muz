@@ -405,7 +405,7 @@ fn W_attach_render_failures_keep_their_code_and_failed_check() {
     );
     metric.section = None;
     let error = DaemonRenderError::Failed(Box::new(RenderFailure {
-        code: "E0524".into(),
+        code: muz_types::DiagCode::E0524,
         message: "non-finite".into(),
         warnings: Vec::new(),
         failed_check: Some(metric),

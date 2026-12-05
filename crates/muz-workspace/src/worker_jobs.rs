@@ -17,14 +17,14 @@ use std::collections::BTreeMap;
 
 /// Keeps the typed render error in the chain under a coded message.
 fn render_error(error: RenderError) -> anyhow::Error {
-    let message = format!("error[{}]: {error}", error.code());
+    let message = error.to_diagnostic().to_string();
     anyhow::Error::new(error).context(message)
 }
 
 /// Warnings go to the worker's stderr, which the supervisor keeps.
 fn emit_warnings(warnings: &[RenderWarning]) {
     for warning in warnings {
-        eprintln!("warning[{}]: {warning}", warning.code());
+        eprintln!("{}", warning.to_diagnostic());
     }
 }
 
@@ -133,7 +133,7 @@ fn execute_with(
                 .map_err(render_error)?;
             match error.as_failed_check(section).filter(|_| gates) {
                 Some(metric) => {
-                    eprintln!("error[{}]: {error}", error.code());
+                    eprintln!("{}", error.to_diagnostic());
                     metrics.push(metric);
                     return Ok(DaemonResponse::GateReport { revision, metrics });
                 }

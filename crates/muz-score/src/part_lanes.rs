@@ -11,6 +11,7 @@ use crate::eval::{Evaluator, Value};
 use crate::perf_meta::{LaneShape, PartLane, PartPerformanceData, ScoreGesture};
 use muz_sema::CompiledPatch;
 use muz_syntax::TrackDecl;
+use muz_types::DiagCode;
 use muz_types::{
     AutomationSegment, ByteSpan, CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, SessionTopology,
     TickSpan,
@@ -18,9 +19,9 @@ use muz_types::{
 use std::collections::BTreeMap;
 
 /// A lane names no parameter of any device of a track that plays its part.
-pub const LANE_WITHOUT_TARGET: &str = "E0556";
+pub const LANE_WITHOUT_TARGET: DiagCode = DiagCode::E0556;
 /// A lane and an `automate` declaration, or two lanes, drive one parameter at once.
-pub const LANE_CONFLICT: &str = "E0557";
+pub const LANE_CONFLICT: DiagCode = DiagCode::E0557;
 
 /// Adds one automation segment to `topology` for each lane of each played part and each
 /// device parameter it drives. Mistakes are reported at the declaration of the track that
@@ -130,7 +131,8 @@ pub(crate) fn lower_part_lanes(
                                 "lane `{}` of part `{part_id}` cannot drive `{}.{}`",
                                 lane.name, dev.path, lane.name
                             );
-                            let mut d = eval.error_diagnostic("E0302", &at.0, at.1, message);
+                            let mut d =
+                                eval.error_diagnostic(DiagCode::E0302, &at.0, at.1, message);
                             if !d.message.starts_with("lane ") {
                                 d.message = format!(
                                     "lane `{}` of part `{part_id}` on `{}`: {}",

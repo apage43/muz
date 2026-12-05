@@ -3,6 +3,7 @@
 
 use crate::eval::Value;
 use muz_syntax::*;
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, Meter};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -198,68 +199,66 @@ pub enum BindIssue {
 }
 
 impl BindIssue {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::UnknownSection { .. } => "E0360",
-            Self::UnknownOccurrence { .. } => "E0361",
+            Self::UnknownSection { .. } => DiagCode::E0360,
+            Self::UnknownOccurrence { .. } => DiagCode::E0361,
             Self::UnknownPart {
                 partial_project, ..
             } => {
                 if *partial_project {
-                    "W0310"
+                    DiagCode::W0310
                 } else {
-                    "E0362"
+                    DiagCode::E0362
                 }
             }
-            Self::BadBarRange { .. } => "E0363",
-            Self::OverlappingOverrides { .. } => "E0364",
+            Self::BadBarRange { .. } => DiagCode::E0363,
+            Self::OverlappingOverrides { .. } => DiagCode::E0364,
             Self::MusicPastSection { notes_lost, .. } => {
                 if *notes_lost {
-                    "E0365"
+                    DiagCode::E0365
                 } else {
-                    "W0311"
+                    DiagCode::W0311
                 }
             }
-            Self::ConflictingVoiceModes { .. } => "E0366",
-            Self::DuplicateName { .. } => "E0367",
-            Self::AmbiguousName { .. } => "E0368",
-            Self::ImportCycle { .. } => "E0369",
-            Self::ShadowsStd { .. } => "E0370",
-            Self::PubRemoved => "E0371",
-            Self::DependencyCycle { .. } => "E0372",
-            Self::NotAPattern { .. } => "E0373",
-            Self::DuplicateRoute { .. } => "E0374",
-            Self::SpliceType { .. } => "E0375",
-            Self::AnnotationType { .. } => "E0376",
-            Self::UnroutedPart { .. } => "W0312",
-            Self::DuplicateDrumLane { .. } => "W0313",
-            Self::ModuleNotLoaded { .. } => "E0301",
-            Self::SpineEval { .. } => "E0380",
-            Self::SpineType { .. } => "E0381",
-            Self::BadChord { .. } => "E0382",
-            Self::UnknownAnnotation { .. } => "E0377",
-            Self::VelocityOutOfRange { .. } => "E0378",
-            Self::UnknownDrumLane { .. } => "E0379",
-            Self::UnevenDrumSteps { .. } => "W0314",
-            Self::DegreeWithoutChord { .. } => "E0383",
-            Self::DuplicateSpine { .. } => "E0384",
-            Self::MeterChangePastSection { .. } | Self::MeterChangeInsideBar { .. } => "E0385",
-            Self::BadPickup { .. } => "E0386",
-            Self::PickupSectionClash => "E0387",
-            Self::LyricNotEnglish { .. } => "W0315",
-            Self::AutomationValue { .. } => "E0388",
-            Self::DuplicatePartPlacement { .. } => "W0316",
-            Self::PatternBarsMisaligned { .. } => "W0317",
-            Self::PatternBarOverfull { .. } => "W0301",
+            Self::ConflictingVoiceModes { .. } => DiagCode::E0366,
+            Self::DuplicateName { .. } => DiagCode::E0367,
+            Self::AmbiguousName { .. } => DiagCode::E0368,
+            Self::ImportCycle { .. } => DiagCode::E0369,
+            Self::ShadowsStd { .. } => DiagCode::E0370,
+            Self::PubRemoved => DiagCode::E0371,
+            Self::DependencyCycle { .. } => DiagCode::E0372,
+            Self::NotAPattern { .. } => DiagCode::E0373,
+            Self::DuplicateRoute { .. } => DiagCode::E0374,
+            Self::SpliceType { .. } => DiagCode::E0375,
+            Self::AnnotationType { .. } => DiagCode::E0376,
+            Self::UnroutedPart { .. } => DiagCode::W0312,
+            Self::DuplicateDrumLane { .. } => DiagCode::W0313,
+            Self::ModuleNotLoaded { .. } => DiagCode::E0301,
+            Self::SpineEval { .. } => DiagCode::E0380,
+            Self::SpineType { .. } => DiagCode::E0381,
+            Self::BadChord { .. } => DiagCode::E0382,
+            Self::UnknownAnnotation { .. } => DiagCode::E0377,
+            Self::VelocityOutOfRange { .. } => DiagCode::E0378,
+            Self::UnknownDrumLane { .. } => DiagCode::E0379,
+            Self::UnevenDrumSteps { .. } => DiagCode::W0314,
+            Self::DegreeWithoutChord { .. } => DiagCode::E0383,
+            Self::DuplicateSpine { .. } => DiagCode::E0384,
+            Self::MeterChangePastSection { .. } | Self::MeterChangeInsideBar { .. } => {
+                DiagCode::E0385
+            }
+            Self::BadPickup { .. } => DiagCode::E0386,
+            Self::PickupSectionClash => DiagCode::E0387,
+            Self::LyricNotEnglish { .. } => DiagCode::W0315,
+            Self::AutomationValue { .. } => DiagCode::E0388,
+            Self::DuplicatePartPlacement { .. } => DiagCode::W0316,
+            Self::PatternBarsMisaligned { .. } => DiagCode::W0317,
+            Self::PatternBarOverfull { .. } => DiagCode::W0301,
         }
     }
 
     pub fn severity(&self) -> DiagnosticSeverity {
-        if self.code().starts_with('W') {
-            DiagnosticSeverity::Warning
-        } else {
-            DiagnosticSeverity::Error
-        }
+        self.code().severity()
     }
 
     pub fn message(&self) -> String {

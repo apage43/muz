@@ -20,7 +20,7 @@ fn codes(src: &str) -> Vec<String> {
     parse("t.mz", src)
         .diagnostics
         .into_iter()
-        .map(|d| d.code)
+        .map(|d| d.code.to_string())
         .collect()
 }
 

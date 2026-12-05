@@ -1,7 +1,7 @@
 //! Human rendering of compiler diagnostics: `level[code]: message`, the
 //! `file:line:col` pointer, and the source line with its span underlined.
 
-use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
+use muz_types::{ByteSpan, Diagnostic};
 
 /// Where a byte offset falls in a source file.
 pub(crate) struct SourcePoint {
@@ -31,12 +31,11 @@ pub(crate) fn render_diagnostics_with(
 ) -> String {
     let mut out = String::new();
     for d in diags {
-        let level = match d.severity {
-            DiagnosticSeverity::Error => "error",
-            DiagnosticSeverity::Warning => "warning",
-            DiagnosticSeverity::Note => "note",
-        };
-        out.push_str(&format!("{level}[{}]: {}\n", d.code, d.message));
+        out.push_str(&format!("{d}\n"));
+        // A diagnostic that points at no source has no location to show.
+        if d.file.is_empty() {
+            continue;
+        }
         let point = match source(&d.file) {
             Some(src) => locate_in(&src, d.span),
             None => locate(&d.file, d.span),
@@ -122,6 +121,7 @@ pub(crate) fn locate_in(src: &str, span: ByteSpan) -> SourcePoint {
 #[allow(non_snake_case)]
 mod W_cli_diag_tests {
     use super::*;
+    use muz_types::{DiagCode, DiagnosticSeverity};
 
     fn span(start: u32, end: u32) -> ByteSpan {
         ByteSpan { start, end }
@@ -129,7 +129,7 @@ mod W_cli_diag_tests {
 
     fn rendered(src: &str, span: ByteSpan) -> String {
         let diag = Diagnostic {
-            code: "E0000".to_owned(),
+            code: DiagCode::E0101,
             severity: DiagnosticSeverity::Error,
             file: "x.mz".to_owned(),
             span,

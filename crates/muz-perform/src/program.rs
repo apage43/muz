@@ -22,6 +22,7 @@ use muz_score::perform_fn::FnFault;
 use muz_score::{
     ArgUnit, ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
 };
+use muz_types::DiagCode;
 use muz_types::{DefId, FormSpine, GestureKind, ScoreTick, Seconds, TieFrom};
 use std::collections::BTreeMap;
 
@@ -573,7 +574,7 @@ impl PerformError {
         }
     }
 
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
             Self::InClause { error, .. } => error.code(),
             Self::NeighborOutOfRadius { .. }
@@ -581,14 +582,14 @@ impl PerformError {
             | Self::InvalidOperand { .. }
             | Self::InvalidRegister(_)
             | Self::UninitializedRegister(_)
-            | Self::UnsetGlobal(_) => "E0516",
-            Self::StepLimit { .. } => "E0550",
-            Self::NoNeighbor { .. } => "E0551",
-            Self::Lower(_) => "E0517",
+            | Self::UnsetGlobal(_) => DiagCode::E0516,
+            Self::StepLimit { .. } => DiagCode::E0550,
+            Self::NoNeighbor { .. } => DiagCode::E0551,
+            Self::Lower(_) => DiagCode::E0517,
             Self::Modifier(e) => e.code(),
-            Self::OnsetBeforeStart { .. } => "E0518",
-            Self::TimeOutOfRange { .. } => "E0519",
-            Self::Fault { .. } => "E0555",
+            Self::OnsetBeforeStart { .. } => DiagCode::E0518,
+            Self::TimeOutOfRange { .. } => DiagCode::E0519,
+            Self::Fault { .. } => DiagCode::E0555,
         }
     }
 }
@@ -687,11 +688,11 @@ pub enum PerformWarning {
 }
 
 impl PerformWarning {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::ClampedAtStart { .. } => "W0358",
-            Self::VoiceStolen { .. } => "W0359",
-            Self::PastEnd { .. } => "W0357",
+            Self::ClampedAtStart { .. } => DiagCode::W0358,
+            Self::VoiceStolen { .. } => DiagCode::W0359,
+            Self::PastEnd { .. } => DiagCode::W0357,
             Self::InClause { warning, .. } => warning.code(),
         }
     }

@@ -7,7 +7,7 @@ use super::{EvalErrorKind, Evaluator, Value};
 use crate::compiler::{extract_patch_extern_data, table_value_of};
 use muz_sema::{
     CompiledPatch, ComputedTable, DimType, PatchExternData, PatchInstance, PatchInstanceValue,
-    compile_patch_instance, computed_tables, patch_diagnostic_code, referenced_roots, table_lets,
+    compile_patch_instance, computed_tables, referenced_roots, table_lets,
 };
 use muz_syntax::{ExprKind, PatchDecl, Stmt};
 use muz_types::{ByteSpan, Diagnostic};
@@ -90,7 +90,7 @@ impl Evaluator {
             return Ok(compiled);
         };
         let r = self.fail(EvalErrorKind::Patch {
-            code: patch_diagnostic_code(&d.code).unwrap_or("E0302"),
+            code: d.code,
             patch: source.decl.name.name.clone(),
             message: d.message.clone(),
         });

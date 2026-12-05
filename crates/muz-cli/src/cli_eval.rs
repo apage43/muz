@@ -4,9 +4,10 @@
 use crate::check_report;
 use crate::cli_check::static_check_metrics;
 use crate::cli_diag::render_diagnostics_with;
+use crate::errors::compile_failed;
 use crate::eval_json;
 use crate::{compile_or_report, render_diagnostics};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use muz_render::ensure_renderable_topology;
 use muz_score::ScoreEvent;
 use muz_score::eval::{CurveInterp, CurveVal, DimHint, Value};
@@ -57,7 +58,10 @@ fn show_probe(
         Ok(outcome) => outcome,
         Err(diags) => {
             eprintln!("{}", render(&diags, expr));
-            bail!("evaluation failed with {} diagnostic(s)", diags.len());
+            return Err(compile_failed(format!(
+                "evaluation failed with {} diagnostic(s)",
+                diags.len()
+            )));
         }
     };
     if !outcome.workspace.warnings.is_empty() {
@@ -71,7 +75,7 @@ fn show_probe(
         Ok(value) => Ok(render_value(&value)),
         Err(diag) => {
             eprintln!("{}", render(std::slice::from_ref(&diag), expr));
-            bail!("`{expr}` could not be evaluated");
+            Err(compile_failed(format!("`{expr}` could not be evaluated")))
         }
     }
 }
@@ -308,10 +312,10 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
         .collect();
     if !perform_errors.is_empty() {
         eprintln!("{}", render_diagnostics(&perform_errors));
-        bail!(
+        return Err(compile_failed(format!(
             "performance failed with {} diagnostic(s)",
             perform_errors.len()
-        );
+        )));
     }
     // Failing checks are shown, not enforced: `mz check` is the gate.
     let topo = ensure_renderable_topology(&ws);

@@ -7,6 +7,7 @@ use crate::hash::{
 use crate::patch::{CompiledPatch, compile_patch, expr_dotted_name};
 use crate::types::{DimType, EffectSet, check_add_sub, check_div, check_mul, normalize_unit_value};
 use muz_syntax::*;
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, DefId, Diagnostic, DiagnosticSeverity, SemanticHash, SourceSpanTable};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -562,7 +563,7 @@ fn evaluate_item(
                 let expected = DimType::from_type_ref(ann);
                 if !ty.is_compatible_with(expected) {
                     ctx.error(
-                        "E0202",
+                        DiagCode::E0202,
                         ld.value.span,
                         format!(
                             "type mismatch for `{}`: expected `{expected}`, found `{ty}`",
@@ -591,7 +592,7 @@ fn evaluate_item(
                     effects = effects.union(d_eff);
                     if !d_ty.is_compatible_with(p_dim) {
                         ctx.error(
-                            "E0202",
+                            DiagCode::E0202,
                             def.span,
                             format!(
                                 "default for parameter `{}` expects `{p_dim}`, found `{d_ty}`",
@@ -618,7 +619,7 @@ fn evaluate_item(
                 let expected = DimType::from_type_ref(ann);
                 if !ret_ty.is_compatible_with(expected) {
                     ctx.error(
-                        "E0202",
+                        DiagCode::E0202,
                         fd.span,
                         format!(
                             "function `{}` return type mismatch: expected `{expected}`, found `{ret_ty}`",
@@ -702,7 +703,7 @@ fn evaluate_item(
                 effects = e1.union(e2);
                 if !t_from.is_compatible_with(t_to) && !t_to.is_compatible_with(t_from) {
                     ctx.error(
-                        "E0201",
+                        DiagCode::E0201,
                         auto.span,
                         format!(
                             "automation ramp endpoints have incompatible dimensions `{t_from}` and `{t_to}`"
@@ -849,13 +850,13 @@ impl<'a> ExprChecker<'a> {
             format!("; did you mean `{}`?", candidates.join("`, `"))
         };
         self.error(
-            "E0250",
+            DiagCode::E0250,
             ty.span,
             format!("unknown type `{}`{hint}", ty.name),
         );
     }
 
-    fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+    fn error(&mut self, code: DiagCode, span: ByteSpan, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             code: code.to_owned(),
             severity: DiagnosticSeverity::Error,
@@ -881,7 +882,7 @@ impl<'a> ExprChecker<'a> {
                                             eff = eff.union(e);
                                             if !ty.is_compatible_with(DimType::Seconds) {
                                                 self.error(
-                                                    "E0201",
+                                                    DiagCode::E0201,
                                                     expr.span,
                                                     format!("`@glide(...)` expects Seconds (`ms`/`s`), found `{ty}`"),
                                                 );
@@ -892,7 +893,7 @@ impl<'a> ExprChecker<'a> {
                                             eff = eff.union(e);
                                             if !ty.is_compatible_with(DimType::Ratio) {
                                                 self.error(
-                                                    "E0201",
+                                                    DiagCode::E0201,
                                                     expr.span,
                                                     format!("`@vel(...)` expects Ratio (`%` or scalar), found `{ty}`"),
                                                 );
@@ -928,7 +929,7 @@ impl<'a> ExprChecker<'a> {
                     let expected = DimType::from_type_ref(ann);
                     if !ty.is_compatible_with(expected) {
                         self.error(
-                            "E0202",
+                            DiagCode::E0202,
                             ld.value.span,
                             format!(
                                 "type mismatch for `{}`: expected `{expected}`, found `{ty}`",
@@ -942,7 +943,7 @@ impl<'a> ExprChecker<'a> {
             }
             Stmt::Node(ns) => {
                 self.error(
-                    "E0220",
+                    DiagCode::E0220,
                     ns.span,
                     "`node` statements are only valid inside `patch` declarations",
                 );
@@ -1047,7 +1048,7 @@ impl<'a> ExprChecker<'a> {
                     BinaryOp::Add | BinaryOp::Sub => match check_add_sub(l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
-                            self.error("E0201", expr.span, msg);
+                            self.error(DiagCode::E0201, expr.span, msg);
                             DimType::Any
                         }
                     },
@@ -1057,21 +1058,21 @@ impl<'a> ExprChecker<'a> {
                     BinaryOp::Mul => match check_mul(l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
-                            self.error("E0201", expr.span, msg);
+                            self.error(DiagCode::E0201, expr.span, msg);
                             DimType::Any
                         }
                     },
                     BinaryOp::Div | BinaryOp::Mod => match check_div(l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
-                            self.error("E0201", expr.span, msg);
+                            self.error(DiagCode::E0201, expr.span, msg);
                             DimType::Any
                         }
                     },
                     BinaryOp::Range | BinaryOp::Arrow => {
                         if !l_ty.is_compatible_with(r_ty) && !r_ty.is_compatible_with(l_ty) {
                             self.error(
-                                "E0201",
+                                DiagCode::E0201,
                                 expr.span,
                                 format!("range endpoints have incompatible dimensions `{l_ty}` and `{r_ty}`"),
                             );
@@ -1081,7 +1082,7 @@ impl<'a> ExprChecker<'a> {
                     BinaryOp::SendAt => {
                         if !r_ty.is_compatible_with(DimType::Db) {
                             self.error(
-                                "E0201",
+                                DiagCode::E0201,
                                 rhs.span,
                                 format!("send gain after `@` expects `Db`, found `{r_ty}`"),
                             );

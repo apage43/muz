@@ -10,7 +10,7 @@ fn diags(src: &str) -> Vec<Diagnostic> {
 }
 
 fn codes(src: &str) -> Vec<String> {
-    diags(src).into_iter().map(|d| d.code).collect()
+    diags(src).into_iter().map(|d| d.code.to_string()).collect()
 }
 
 fn has(src: &str, code: &str, needle: &str) {

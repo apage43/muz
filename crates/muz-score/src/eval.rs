@@ -19,6 +19,7 @@ use muz_sema::{
     resolve_builtin_type_id,
 };
 use muz_syntax::*;
+use muz_types::DiagCode;
 use muz_types::{
     ByteSpan, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec,
     Diagnostic, DiagnosticSeverity, FormSpine, KitSpec, KitVoiceSource, KitVoiceSpec, Meter,
@@ -1682,7 +1683,7 @@ impl Evaluator {
     /// when the failure has no structured form or no span of its own.
     pub fn error_diagnostic(
         &mut self,
-        code: &str,
+        code: DiagCode,
         file: &str,
         span: ByteSpan,
         message: String,
@@ -1745,7 +1746,7 @@ impl Evaluator {
             || self
                 .warnings
                 .iter()
-                .any(|d| d.code == "W0301" && d.file == file && d.span == bar.span)
+                .any(|d| d.code == DiagCode::W0301 && d.file == file && d.span == bar.span)
         {
             return;
         }
@@ -1759,7 +1760,7 @@ impl Evaluator {
             "the missing time is padded with silence"
         };
         self.warnings.push(Diagnostic {
-            code: "W0301".to_owned(),
+            code: DiagCode::W0301,
             severity: DiagnosticSeverity::Warning,
             file: file.to_owned(),
             span: bar.span,

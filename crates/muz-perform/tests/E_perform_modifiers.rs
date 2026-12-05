@@ -438,7 +438,7 @@ fn performance_problems_reach_check_as_diagnostics() {
             .into_iter()
             .map(|d| {
                 assert!(d.message.starts_with("part `lead`: "), "{}", d.message);
-                (d.code, d.severity)
+                (d.code.to_string(), d.severity)
             })
             .collect()
     };

@@ -8,6 +8,7 @@
 use crate::eval::{DimHint, Value};
 use crate::perf_meta::CheckAssertionResult;
 use muz_syntax::{BinaryOp, CallArg, CheckRuleAst, Expr, ExprKind, Ident, UnaryOp, UnitSuffix};
+use muz_types::DiagCode;
 use muz_types::{
     ByteSpan, CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateBound, GateCompareOp,
     GateComparison, GateDecl, GateRule, GateScope, SourceLocation,
@@ -223,7 +224,7 @@ pub enum CheckErrorKind {
         message: String,
         /// The evaluator's own code for the failure, when it has one (`E0357` for
         /// runaway recursion, `E0320` for an undefined name, ...).
-        code: Option<&'static str>,
+        code: Option<DiagCode>,
     },
 }
 
@@ -236,23 +237,25 @@ pub struct CheckError {
 }
 
 impl CheckError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self.kind {
-            CheckErrorKind::AssertionEval { code, .. } => code.unwrap_or("E0401"),
-            CheckErrorKind::UnknownRule { .. } => "E0410",
-            CheckErrorKind::ArgumentCount { .. } => "E0411",
-            CheckErrorKind::UnknownArgument { .. } => "E0412",
-            CheckErrorKind::DuplicateArgument { .. } => "E0413",
-            CheckErrorKind::WrongUnit { .. } => "E0414",
-            CheckErrorKind::UnsupportedForm { .. } => "E0415",
-            CheckErrorKind::NotNumeric { .. } => "E0416",
-            CheckErrorKind::ArgumentEval { .. } => "E0417",
-            CheckErrorKind::InvalidBound { .. } => "E0418",
-            CheckErrorKind::UnknownTarget { .. } => "E0419",
-            CheckErrorKind::TargetHasNoPart { .. } => "E0420",
-            CheckErrorKind::InvalidScope { .. } | CheckErrorKind::UnknownSection { .. } => "E0421",
-            CheckErrorKind::AssertionNotBool { .. } => "E0422",
-            CheckErrorKind::AssertionMessageNotString { .. } => "E0423",
+            CheckErrorKind::AssertionEval { code, .. } => code.unwrap_or(DiagCode::E0401),
+            CheckErrorKind::UnknownRule { .. } => DiagCode::E0410,
+            CheckErrorKind::ArgumentCount { .. } => DiagCode::E0411,
+            CheckErrorKind::UnknownArgument { .. } => DiagCode::E0412,
+            CheckErrorKind::DuplicateArgument { .. } => DiagCode::E0413,
+            CheckErrorKind::WrongUnit { .. } => DiagCode::E0414,
+            CheckErrorKind::UnsupportedForm { .. } => DiagCode::E0415,
+            CheckErrorKind::NotNumeric { .. } => DiagCode::E0416,
+            CheckErrorKind::ArgumentEval { .. } => DiagCode::E0417,
+            CheckErrorKind::InvalidBound { .. } => DiagCode::E0418,
+            CheckErrorKind::UnknownTarget { .. } => DiagCode::E0419,
+            CheckErrorKind::TargetHasNoPart { .. } => DiagCode::E0420,
+            CheckErrorKind::InvalidScope { .. } | CheckErrorKind::UnknownSection { .. } => {
+                DiagCode::E0421
+            }
+            CheckErrorKind::AssertionNotBool { .. } => DiagCode::E0422,
+            CheckErrorKind::AssertionMessageNotString { .. } => DiagCode::E0423,
         }
     }
 

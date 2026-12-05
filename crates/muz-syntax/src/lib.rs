@@ -27,6 +27,7 @@ mod D_store_lens_splice;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muz_types::DiagCode;
     use muz_types::{KeyMode, PitchClass};
 
     const ARCHITECTURE_EXAMPLE: &str = r#"piece centrifuge
@@ -162,9 +163,9 @@ part kit in verse : Drums {
             "let a = phrase(\"e4 q\")\nlet b = drum_grid(\"x...\")\n",
         );
         assert_eq!(diags.len(), 3);
-        assert_eq!(diags[0].code, "E0001");
-        assert_eq!(diags[1].code, "E0002");
-        assert_eq!(diags[2].code, "E0002");
+        assert_eq!(diags[0].code, DiagCode::E0001);
+        assert_eq!(diags[1].code, DiagCode::E0002);
+        assert_eq!(diags[2].code, DiagCode::E0002);
     }
 
     #[test]
@@ -206,9 +207,12 @@ part lead in verse : MonoLegato {
         let parsed_old = parse("old.mz", old);
         assert_eq!(parsed_old.cst.text(), old);
         assert!(
-            parsed_old.diagnostics.iter().any(|d| d.code == "E0120"
-                && d.message
-                    .contains("verification declarations use `check`, not `gate`")),
+            parsed_old
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0120
+                    && d.message
+                        .contains("verification declarations use `check`, not `gate`")),
             "expected E0120 migration diagnostic, got {:?}",
             parsed_old.diagnostics
         );

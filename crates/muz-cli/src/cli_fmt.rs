@@ -1,7 +1,8 @@
 //! `mz fmt`: canonical formatting of `.mz` files through the lossless CST.
 
+use crate::errors::{check_failed, compile_failed, usage};
 use crate::render_diagnostics;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use muz_syntax::format_source;
 use std::path::{Path, PathBuf};
 
@@ -46,7 +47,10 @@ pub fn run_fmt(paths: &[PathBuf], check: bool) -> Result<String> {
             Err(diags) => {
                 let rendered = render_diagnostics(&diags);
                 eprintln!("{rendered}");
-                bail!("formatting failed with {} error(s)", diags.len());
+                return Err(compile_failed(format!(
+                    "formatting failed with {} error(s)",
+                    diags.len()
+                )));
             }
         };
         if formatted != src {
@@ -61,7 +65,10 @@ pub fn run_fmt(paths: &[PathBuf], check: bool) -> Result<String> {
 
     if check {
         if !unformatted.is_empty() {
-            bail!("unformatted `.mz` file(s):\n  {}", unformatted.join("\n  "));
+            return Err(check_failed(format!(
+                "unformatted `.mz` file(s):\n  {}",
+                unformatted.join("\n  ")
+            )));
         }
         return Ok(format!(
             "ok: {} `.mz` file(s) canonically formatted",
@@ -96,5 +103,5 @@ fn collect_mz_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
         return Ok(());
     }
-    bail!("path does not exist: {}", path.display());
+    Err(usage(format!("path does not exist: {}", path.display())))
 }

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 fn diagnostic() -> Diagnostic {
     Diagnostic {
-        code: "E0347".into(),
+        code: muz_types::DiagCode::E0347,
         severity: DiagnosticSeverity::Error,
         file: "piece.mz".into(),
         span: ByteSpan::default(),

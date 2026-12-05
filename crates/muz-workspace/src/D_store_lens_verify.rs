@@ -274,7 +274,7 @@ fn an_anchor_file_with_syntax_errors_is_refused_with_its_diagnostics() -> Result
         .expect("an error diagnostic");
     assert_eq!(first.file, "piece.mz");
     assert!(first.span.start > 0, "{first:?}");
-    assert!(err.to_string().contains(&first.code), "{err}");
+    assert!(err.to_string().contains(first.code.as_str()), "{err}");
     Ok(())
 }
 

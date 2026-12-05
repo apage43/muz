@@ -5,6 +5,7 @@
 use crate::ast::*;
 use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, spelled_pitch_number};
 use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity, Meter, VocalMode};
 
 #[derive(Clone, Debug)]
@@ -23,7 +24,7 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
     let mut out = Vec::new();
     if path.ends_with(".muz") {
         out.push(Diagnostic {
-            code: "E0001".to_owned(),
+            code: DiagCode::E0001,
             severity: DiagnosticSeverity::Error,
             file: path.to_owned(),
             span: ByteSpan { start: 0, end: 0 },
@@ -75,7 +76,7 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
         if is_legacy_call {
             let string_start = toks[i + 2].2;
             out.push(Diagnostic {
-                code: "E0002".to_owned(),
+                code: DiagCode::E0002,
                 severity: DiagnosticSeverity::Error,
                 file: path.to_owned(),
                 span: ByteSpan {
@@ -134,7 +135,7 @@ pub fn parse_expression(
     parser.consume_trivia();
     if let Some((_, text, start, end)) = parser.peek_normal().filter(|_| expr.is_some()) {
         parser.error(
-            "E0102",
+            DiagCode::E0102,
             ByteSpan {
                 start: start as u32,
                 end: end as u32,
@@ -145,7 +146,7 @@ pub fn parse_expression(
     match expr {
         Some(expr) if parser.diagnostics.is_empty() => Ok(expr),
         _ if parser.diagnostics.is_empty() => Err(vec![Diagnostic {
-            code: "E0114".to_owned(),
+            code: DiagCode::E0114,
             severity: DiagnosticSeverity::Error,
             file: path.to_owned(),
             span: ByteSpan {
@@ -236,7 +237,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Reports a diagnostic from inside a `score` / `drums` block, within that block's budget.
-    fn modal_error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+    fn modal_error(&mut self, code: DiagCode, span: ByteSpan, msg: impl Into<String>) {
         if self.modal_errors_left > 0 {
             self.modal_errors_left -= 1;
             self.error(code, span, msg);
@@ -314,7 +315,7 @@ impl<'a> Parser<'a> {
     fn push_token(&mut self, kind: SyntaxKind, start: usize, end: usize) -> SyntaxToken {
         if kind == SyntaxKind::StringLit && !string_lit_terminated(&self.src[start..end]) {
             self.error(
-                "E0130",
+                DiagCode::E0130,
                 ByteSpan {
                     start: start as u32,
                     end: end as u32,
@@ -338,7 +339,7 @@ impl<'a> Parser<'a> {
         tok
     }
 
-    fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+    fn error(&mut self, code: DiagCode, span: ByteSpan, msg: impl Into<String>) {
         if self.too_deep {
             return;
         }
@@ -432,7 +433,7 @@ impl<'a> Parser<'a> {
         }
         if depth > 0 {
             self.error(
-                "E0100",
+                DiagCode::E0100,
                 ByteSpan {
                     start: s as u32,
                     end: (s + 2) as u32,
@@ -739,7 +740,7 @@ impl<'a> Parser<'a> {
                 None => ("end of file".to_owned(), p as usize),
             };
             self.error(
-                "E0101",
+                DiagCode::E0101,
                 ByteSpan {
                     start: p,
                     end: end as u32,
@@ -796,7 +797,7 @@ impl<'a> Parser<'a> {
         let opener_line = self.line_of(open.span.start as usize);
         match self.peek_normal() {
             None => self.error(
-                "E0131",
+                DiagCode::E0131,
                 open.span,
                 format!(
                     "unclosed `{}` from line {opener_line}: expected `{closer}` before end of file",
@@ -807,7 +808,7 @@ impl<'a> Parser<'a> {
                 if self.starts_top_level_decl(kind, text, start) {
                     let line = self.line_of(start);
                     self.error(
-                        "E0131",
+                        DiagCode::E0131,
                         open.span,
                         format!(
                             "unclosed `{}` from line {opener_line}: expected `{closer}` before `{text}` on line {line}",
@@ -816,7 +817,7 @@ impl<'a> Parser<'a> {
                     );
                 } else {
                     self.error(
-                        "E0101",
+                        DiagCode::E0101,
                         ByteSpan {
                             start: start as u32,
                             end: end as u32,
@@ -863,7 +864,7 @@ impl<'a> Parser<'a> {
             return false;
         }
         self.error(
-            "E0141",
+            DiagCode::E0141,
             ByteSpan {
                 start: start as u32,
                 end: end as u32,
@@ -898,7 +899,7 @@ impl<'a> Parser<'a> {
                 "pitch `{text}` is MIDI note {number}, outside the playable range `c-1` (0) to `g9` (127)"
             );
             // Outside `score` / `drums` blocks the budget is unlimited.
-            self.modal_error("E0143", span, msg);
+            self.modal_error(DiagCode::E0143, span, msg);
         }
         f64::from(number.clamp(0, 127))
     }
@@ -952,7 +953,7 @@ impl<'a> Parser<'a> {
             None => {
                 let p = self.pos as u32;
                 self.error(
-                    "E0101",
+                    DiagCode::E0101,
                     ByteSpan { start: p, end: p },
                     format!("expected {what}, found EOF"),
                 );
@@ -968,7 +969,7 @@ impl<'a> Parser<'a> {
             })
         } else {
             self.error(
-                "E0101",
+                DiagCode::E0101,
                 ByteSpan {
                     start: start as u32,
                     end: end as u32,
@@ -1005,7 +1006,7 @@ impl<'a> Parser<'a> {
             self.pitch_shaped_bindings.insert(text.to_owned());
         } else if kind == SyntaxKind::PitchLit {
             self.error(
-                "E0132",
+                DiagCode::E0132,
                 span,
                 format!(
                     "`{text}` is reserved as a pitch literal and cannot be used as a {what}; choose a name that does not read as a note, for example `{}`",
@@ -1014,7 +1015,7 @@ impl<'a> Parser<'a> {
             );
         } else if is_reserved_keyword(kind) {
             self.error(
-                "E0133",
+                DiagCode::E0133,
                 span,
                 format!("`{text}` is a reserved word and cannot be used as a {what}"),
             );
@@ -1097,7 +1098,7 @@ impl<'a> Parser<'a> {
                     } else if !items.is_empty() && !self.token_starts_line(start) {
                         let hint = self.percent_hint(start);
                         self.error(
-                            "E0102",
+                            DiagCode::E0102,
                             ByteSpan {
                                 start: start as u32,
                                 end: end as u32,
@@ -1111,7 +1112,7 @@ impl<'a> Parser<'a> {
                             .map(|k| format!("; did you mean `{k}`?"))
                             .unwrap_or_default();
                         self.error(
-                            "E0102",
+                            DiagCode::E0102,
                             ByteSpan {
                                 start: start as u32,
                                 end: end as u32,
@@ -1206,7 +1207,7 @@ impl<'a> Parser<'a> {
             _ => {
                 let p = self.peek_non_trivia_pos() as u32;
                 self.error(
-                    "E0101",
+                    DiagCode::E0101,
                     ByteSpan { start: p, end: p },
                     "expected `asset`, `let`, `fn`, `patch`, `part`, `track`, or `bus` after `pub`",
                 );
@@ -1497,7 +1498,7 @@ impl<'a> Parser<'a> {
                             {
                                 let sign = &self.src[expr.span.start as usize..][..1];
                                 self.error(
-                                    "E0141",
+                                    DiagCode::E0141,
                                     expr.span,
                                     format!(
                                         "this line is a separate statement starting with `{sign}`, and its value is discarded; to continue the previous line, end that line with the operator or wrap the expression in parentheses"
@@ -1514,7 +1515,7 @@ impl<'a> Parser<'a> {
             if failed || self.pos == before {
                 if let Some((_, text, start, end)) = self.peek_normal().filter(|_| !failed) {
                     self.error(
-                        "E0114",
+                        DiagCode::E0114,
                         ByteSpan {
                             start: start as u32,
                             end: end as u32,
@@ -1541,7 +1542,7 @@ impl<'a> Parser<'a> {
                 if !quiet {
                     let hint = self.percent_hint(start);
                     self.error(
-                        "E0142",
+                        DiagCode::E0142,
                         ByteSpan {
                             start: start as u32,
                             end: end as u32,
@@ -1604,7 +1605,7 @@ impl<'a> Parser<'a> {
         match tok.text.replace('_', "").parse::<u32>() {
             Ok(0) => {
                 self.error(
-                    "E0138",
+                    DiagCode::E0138,
                     tok.span,
                     format!("{what} must be at least 1, found `0`"),
                 );
@@ -1613,7 +1614,7 @@ impl<'a> Parser<'a> {
             Ok(n) => Some(n),
             Err(_) => {
                 self.error(
-                    "E0138",
+                    DiagCode::E0138,
                     tok.span,
                     format!("{what} `{}` is out of range", tok.text),
                 );
@@ -1630,7 +1631,7 @@ impl<'a> Parser<'a> {
             Ok(b) if b > 0 => b,
             _ => {
                 self.error(
-                    "E0138",
+                    DiagCode::E0138,
                     num_tok.span,
                     format!(
                         "meter numerator `{}` must be between 1 and 255",
@@ -1644,7 +1645,7 @@ impl<'a> Parser<'a> {
             Ok(u) if u > 0 && u.is_power_of_two() => u,
             _ => {
                 self.error(
-                    "E0103",
+                    DiagCode::E0103,
                     den_tok.span,
                     format!(
                         "meter denominator `{}` must be a positive power of two",
@@ -1702,7 +1703,7 @@ impl<'a> Parser<'a> {
                     let end_tok = self.expect_normal(SyntaxKind::IntLit, "end bar number");
                     let end = end_tok.map_or(dots.span.end, |t| t.span.end);
                     self.error(
-                        "E0139",
+                        DiagCode::E0139,
                         ByteSpan {
                             start: dots.span.start,
                             end,
@@ -1743,7 +1744,7 @@ impl<'a> Parser<'a> {
                 let (val, unit) = parse_number_with_unit(&tok.text);
                 if unit != UnitSuffix::Bpm {
                     self.error(
-                        "E0104",
+                        DiagCode::E0104,
                         tok.span,
                         format!("expected `bpm` tempo literal, found `{}`", tok.text),
                     );
@@ -1756,7 +1757,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.error(
-                    "E0104",
+                    DiagCode::E0104,
                     tok.span,
                     format!(
                         "expected tempo literal (e.g. `124bpm`), found `{}`",
@@ -1829,7 +1830,7 @@ impl<'a> Parser<'a> {
             let Some((root, consumed)) = parse_pitch_class(rem) else {
                 let at = p.pos as u32;
                 p.error(
-                    "E0105",
+                    DiagCode::E0105,
                     ByteSpan { start: at, end: at },
                     "expected key root pitch class (e.g. `E`, `F#`, `Bb`)",
                 );
@@ -1843,7 +1844,7 @@ impl<'a> Parser<'a> {
                 Some(m) => m,
                 None => {
                     p.error(
-                        "E0105",
+                        DiagCode::E0105,
                         mode_ident.span,
                         format!("unknown key mode `{}`; expected major, minor, dorian, phrygian, lydian, mixolydian, or locrian", mode_ident.name),
                     );
@@ -1915,7 +1916,7 @@ impl<'a> Parser<'a> {
             if bytes.get(look) != Some(&b':') {
                 if entries.is_empty() {
                     self.error(
-                        "E0101",
+                        DiagCode::E0101,
                         ByteSpan {
                             start: look as u32,
                             end: look as u32,
@@ -2053,7 +2054,7 @@ impl<'a> Parser<'a> {
                 } else {
                     match parse_chord_spec(&tok.text) {
                         Ok(spec) => atoms.push(HarmonyAtom::Chord(spec, tok.span)),
-                        Err(msg) => self.error("E0106", tok.span, msg),
+                        Err(msg) => self.error(DiagCode::E0106, tok.span, msg),
                     }
                 }
             }
@@ -2129,7 +2130,7 @@ impl<'a> Parser<'a> {
                 "Fx" | "FX" => PatchKind::Fx,
                 other => {
                     self.error(
-                        "E0107",
+                        DiagCode::E0107,
                         k_ident.span,
                         format!("unknown patch kind `{other}`; expected `Instrument` or `Fx`"),
                     );
@@ -2195,7 +2196,7 @@ impl<'a> Parser<'a> {
                                     "voice"
                                 } else {
                                     self.error(
-                                        "E0137",
+                                        DiagCode::E0137,
                                         arg.span,
                                         "`Vocal(...)` takes one positional argument, the voice name",
                                     );
@@ -2204,7 +2205,7 @@ impl<'a> Parser<'a> {
                             }
                             Some(other) => {
                                 self.error(
-                                    "E0137",
+                                    DiagCode::E0137,
                                     arg.name.as_ref().map_or(arg.span, |n| n.span),
                                     format!(
                                         "unknown `Vocal(...)` argument `{other}`; expected `voice` or `mode`"
@@ -2220,7 +2221,7 @@ impl<'a> Parser<'a> {
                         };
                         if std::mem::replace(seen, true) {
                             self.error(
-                                "E0137",
+                                DiagCode::E0137,
                                 arg.span,
                                 format!("`Vocal(...)` argument `{slot}` is given twice"),
                             );
@@ -2229,7 +2230,7 @@ impl<'a> Parser<'a> {
                         match (slot, arg.value.kind) {
                             ("voice", ExprKind::StringLit(s)) => voice = s,
                             ("voice", _) => self.error(
-                                "E0137",
+                                DiagCode::E0137,
                                 arg.value.span,
                                 "`Vocal(...)` voice must be a string literal, for example `voice = \"alto\"`",
                             ),
@@ -2239,7 +2240,7 @@ impl<'a> Parser<'a> {
                                 "Spoken" => mode = VocalMode::Spoken,
                                 "Choir" => mode = VocalMode::Choir,
                                 other => self.error(
-                                    "E0137",
+                                    DiagCode::E0137,
                                     arg.value.span,
                                     format!(
                                         "unknown vocal mode `{other}`; expected Melody, Rap, Spoken, or Choir"
@@ -2247,7 +2248,7 @@ impl<'a> Parser<'a> {
                                 ),
                             },
                             (_, _) => self.error(
-                                "E0137",
+                                DiagCode::E0137,
                                 arg.value.span,
                                 "vocal mode must be one of Melody, Rap, Spoken, or Choir",
                             ),
@@ -2258,7 +2259,7 @@ impl<'a> Parser<'a> {
             }
             other => {
                 self.error(
-                    "E0108",
+                    DiagCode::E0108,
                     ident.span,
                     format!("unknown part kind `{other}`; expected Poly, Mono, MonoLegato, PolyLegato, Drums, or Vocal(...)"),
                 );
@@ -2413,7 +2414,7 @@ impl<'a> Parser<'a> {
         };
         if name.name != "incoming" {
             self.error(
-                "E0144",
+                DiagCode::E0144,
                 name.span,
                 format!("unknown override attribute `{}`; {EXPECTED}", name.name),
             );
@@ -2436,7 +2437,7 @@ impl<'a> Parser<'a> {
             "clip" => IncomingSustains::Clip,
             other => {
                 self.error(
-                    "E0144",
+                    DiagCode::E0144,
                     value.span,
                     format!("unknown incoming policy `{other}`; {EXPECTED}"),
                 );
@@ -2481,7 +2482,7 @@ impl<'a> Parser<'a> {
                 if let Some((_, first)) = seen.iter().find(|(k, _)| *k == kind) {
                     let line = self.line_of(first.start as usize);
                     self.error(
-                        "E0136",
+                        DiagCode::E0136,
                         clause_span,
                         format!(
                             "duplicate `{text}` clause in part body; the first one is on line {line}"
@@ -2558,7 +2559,7 @@ impl<'a> Parser<'a> {
                     && self.report_leading_operator(kind, text, start, end) => {}
                 _ => {
                     self.error(
-                        "E0109",
+                        DiagCode::E0109,
                         clause_span,
                         format!(
                             "unexpected `{text}` inside part body; expected `score`, `drums`, `lyrics`, `with`, `meter`, or `harmony`"
@@ -2784,7 +2785,7 @@ impl<'a> Parser<'a> {
             }
             if let Some(span) = grace_hairpin(item) {
                 self.modal_error(
-                    "E0147",
+                    DiagCode::E0147,
                     span,
                     "a hairpin starts on a note or chord, not on a grace note",
                 );
@@ -2803,7 +2804,7 @@ impl<'a> Parser<'a> {
                         .any(|(_, it)| annotations(it).is_some_and(has_level));
                 if !later && !wraps {
                     self.modal_error(
-                        "E0147",
+                        DiagCode::E0147,
                         *span,
                         "hairpin has no dynamic to end on; mark a later note with a dynamic such as `@f` or `@vel(...)`",
                     );
@@ -2821,7 +2822,7 @@ impl<'a> Parser<'a> {
                 let repeat = seg.repeat.max(1);
                 if let Some(&pass) = ending.passes.iter().find(|p| **p > repeat) {
                     self.modal_error(
-                        "E0146",
+                        DiagCode::E0146,
                         ending.span,
                         format!(
                             "ending `{pass}` is never played: its bars repeat {repeat} time{}; write `* {pass}` or more after them",
@@ -2835,7 +2836,7 @@ impl<'a> Parser<'a> {
 
     fn grace_without_note(&mut self, span: ByteSpan) {
         self.modal_error(
-            "E0145",
+            DiagCode::E0145,
             span,
             "grace note has no note or chord after it to lead into",
         );
@@ -2945,7 +2946,7 @@ impl<'a> Parser<'a> {
             if self.pos == before {
                 let tok = self.consume_error_run();
                 self.modal_error(
-                    "E0110",
+                    DiagCode::E0110,
                     tok.span,
                     format!("unexpected `{}` inside `score` block", tok.text),
                 );
@@ -2995,7 +2996,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => self.modal_error(
-                    "E0138",
+                    DiagCode::E0138,
                     tok.span,
                     format!(
                         "repeat ending pass must be a whole number from 1, found `{}`",
@@ -3045,7 +3046,7 @@ impl<'a> Parser<'a> {
             } else {
                 let tok = self.consume_error_run();
                 self.modal_error(
-                    "E0110",
+                    DiagCode::E0110,
                     tok.span,
                     format!("unexpected `{}` inside chord `[...]`", tok.text),
                 );
@@ -3058,7 +3059,7 @@ impl<'a> Parser<'a> {
         } else {
             let p = self.pos as u32;
             self.modal_error(
-                "E0110",
+                DiagCode::E0110,
                 ByteSpan { start: p, end: p },
                 "expected `]` to close chord",
             );
@@ -3125,7 +3126,7 @@ impl<'a> Parser<'a> {
             self.pos += 2;
             let tok = self.push_token(SyntaxKind::ErrorToken, s, self.pos);
             self.modal_error(
-                "E0110",
+                DiagCode::E0110,
                 tok.span,
                 "`:x` is not a duration; a muted note is its own item (`x:q`), separated from the note before it by a space",
             );
@@ -3190,7 +3191,7 @@ impl<'a> Parser<'a> {
         }
         if self.pos == name_start {
             self.modal_error(
-                "E0111",
+                DiagCode::E0111,
                 ByteSpan {
                     start: at_start as u32,
                     end: self.pos as u32,
@@ -3256,7 +3257,7 @@ impl<'a> Parser<'a> {
             if to.is_none() {
                 let p = self.pos as u32;
                 self.modal_error(
-                    "E0110",
+                    DiagCode::E0110,
                     ByteSpan { start: p, end: p },
                     "expected target pitch after `~>`",
                 );
@@ -3344,14 +3345,14 @@ impl<'a> Parser<'a> {
             // An unreadable degree or octave is reported rather than replaced by a default.
             if degree.is_none() {
                 self.modal_error(
-                    "E0138",
+                    DiagCode::E0138,
                     tok.span,
                     format!("chord degree `{degree_text}` is out of range"),
                 );
             }
             if let (None, Some(text)) = (octave, octave_text) {
                 self.modal_error(
-                    "E0138",
+                    DiagCode::E0138,
                     tok.span,
                     format!("octave `{text}` is out of range; expected -2 to 10"),
                 );
@@ -3475,7 +3476,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     let found = if text.is_empty() { "nothing" } else { text };
                     self.modal_error(
-                        "E0138",
+                        DiagCode::E0138,
                         tok.span,
                         format!("{what} must be a whole number from 1 to 65535, found `{found}`"),
                     );
@@ -3573,7 +3574,7 @@ impl<'a> Parser<'a> {
                 let own = lane.barlines.len() + 1;
                 if own != bars {
                     self.modal_error(
-                        "E0148",
+                        DiagCode::E0148,
                         lane.span,
                         format!(
                             "drum lane `{}` has {own} bar{} but its group has {bars}; give every lane of a group the same barlines",
@@ -3611,7 +3612,7 @@ impl<'a> Parser<'a> {
         } else {
             let p = self.pos as u32;
             self.modal_error(
-                "E0112",
+                DiagCode::E0112,
                 ByteSpan { start: p, end: p },
                 "expected `:` after drum lane name",
             );
@@ -3675,7 +3676,7 @@ impl<'a> Parser<'a> {
                 self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
                 let tok = self.push_token(SyntaxKind::ErrorToken, ss, self.pos);
                 self.modal_error(
-                    "E0112",
+                    DiagCode::E0112,
                     tok.span,
                     format!(
                         "invalid drum step `{}`; expected x, X, o, g, or .",
@@ -3780,7 +3781,7 @@ impl<'a> Parser<'a> {
 
         if stages.len() < 2 {
             self.error(
-                "E0113",
+                DiagCode::E0113,
                 span,
                 "track declaration requires at least `<device> -> <bus>`",
             );
@@ -3793,7 +3794,11 @@ impl<'a> Parser<'a> {
                 span: bus_expr.span,
             },
             _ => {
-                self.error("E0113", bus_expr.span, "expected target bus identifier");
+                self.error(
+                    DiagCode::E0113,
+                    bus_expr.span,
+                    "expected target bus identifier",
+                );
                 Ident {
                     name: "master".to_owned(),
                     span: bus_expr.span,
@@ -4019,7 +4024,7 @@ impl<'a> Parser<'a> {
         } else {
             let pos = self.pos as u32;
             self.error(
-                "E0101",
+                DiagCode::E0101,
                 ByteSpan {
                     start: pos,
                     end: pos,
@@ -4110,7 +4115,7 @@ impl<'a> Parser<'a> {
         self.start_node(SyntaxKind::GateDecl);
         let kw = self.bump_normal()?; // gate
         self.error(
-            "E0120",
+            DiagCode::E0120,
             kw.span,
             "verification declarations use `check`, not `gate` — `gate` is reserved for DSP `note.gate` and `fx.gate`",
         );
@@ -4172,7 +4177,7 @@ impl<'a> Parser<'a> {
                 let p = self.peek_non_trivia_pos();
                 let end = self.peek_normal().map_or(p, |(_, _, _, e)| e);
                 self.error(
-                    "E0140",
+                    DiagCode::E0140,
                     ByteSpan {
                         start: p as u32,
                         end: end as u32,
@@ -4210,7 +4215,7 @@ impl<'a> Parser<'a> {
         }
         if !self.too_deep {
             self.error(
-                "E0150",
+                DiagCode::E0150,
                 at,
                 format!(
                     "this expression chains more than {MAX_TREE_DEPTH} operators or calls; split it into several `let`s"
@@ -4304,7 +4309,7 @@ impl<'a> Parser<'a> {
                 end: rhs.span.end,
             };
             self.error(
-                "E0135",
+                DiagCode::E0135,
                 span,
                 format!(
                     "a comparator such as `{} ...` is only valid as a check-rule argument, for example `check master: true_peak(< -1dBTP)`",
@@ -4666,7 +4671,7 @@ impl<'a> Parser<'a> {
             }
             let p = self.src.len() as u32;
             self.error(
-                "E0114",
+                DiagCode::E0114,
                 ByteSpan { start: p, end: p },
                 "expected expression, found end of file",
             );
@@ -4918,7 +4923,7 @@ impl<'a> Parser<'a> {
                     format!("`{text}`")
                 };
                 self.error(
-                    "E0114",
+                    DiagCode::E0114,
                     ByteSpan {
                         start: start as u32,
                         end: end as u32,
@@ -5117,7 +5122,7 @@ impl<'a> Parser<'a> {
                 ) {
                     let tok = self.bump_normal()?;
                     self.error(
-                        "E0134",
+                        DiagCode::E0134,
                         tok.span,
                         format!(
                             "record keys are names or strings; write `\"{}\"` for a numeric key",

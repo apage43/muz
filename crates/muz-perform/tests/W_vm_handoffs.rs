@@ -80,7 +80,7 @@ fn located(src: &str) -> Vec<(String, String)> {
         .map(|d| {
             assert_eq!(d.file, "piece.mz", "{d:?}");
             let text = &src[d.span.start as usize..d.span.end as usize];
-            (d.code, text.to_owned())
+            (d.code.to_string(), text.to_owned())
         })
         .collect()
 }

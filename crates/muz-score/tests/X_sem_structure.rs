@@ -65,7 +65,7 @@ fn eval(lets: &str, expr: &str) -> Result<String, String> {
         Ok(Value::Str(json)) => Ok(json),
         Ok(other) => panic!("json_encode gave {other:?}"),
         Err(message) => {
-            let code = error.and_then(|e| e.code()).unwrap_or("none");
+            let code = error.and_then(|e| e.code()).map_or("none", |c| c.as_str());
             Err(format!("{code} {message}"))
         }
     }

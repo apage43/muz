@@ -75,7 +75,7 @@ pub fn kind(src: &str) -> EvalErrorKind {
 
 /// The code of the error `src` fails with.
 pub fn code(src: &str) -> &'static str {
-    failure(src).code().unwrap_or("none")
+    failure(src).code().map_or("none", |c| c.as_str())
 }
 
 /// Value of parameter `id` of the device `src` evaluates to.

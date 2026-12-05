@@ -14,7 +14,7 @@ fn codes(body: &str) -> Vec<String> {
     QueryDb::check_source_once("probe.mz", &src)
         .diagnostics
         .into_iter()
-        .map(|d| d.code)
+        .map(|d| d.code.to_string())
         .collect()
 }
 

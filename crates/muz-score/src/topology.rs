@@ -12,6 +12,7 @@ use crate::perf_meta::PartPerformanceData;
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::builtin_device_specs;
 use muz_syntax::*;
+use muz_types::DiagCode;
 use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, DefId, DeviceCategory,
     DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
@@ -787,7 +788,7 @@ pub(crate) fn build_session_topology(
             let available_tracks: Vec<&str> = track_out_nodes.keys().map(String::as_str).collect();
             let available_buses: Vec<&str> = bus_out_nodes.keys().map(String::as_str).collect();
             diagnostics.push(Diagnostic {
-                code: "E0307".to_owned(),
+                code: DiagCode::E0307,
                 severity: DiagnosticSeverity::Error,
                 file: sc_file,
                 span: sc_span,
@@ -806,7 +807,7 @@ pub(crate) fn build_session_topology(
         let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
         if full_path.len() < 2 {
             diagnostics.push(Diagnostic {
-                code: "E0305".to_owned(),
+                code: DiagCode::E0305,
                 severity: DiagnosticSeverity::Error,
                 file: mk.clone(),
                 span: auto.span,
@@ -930,7 +931,7 @@ pub(crate) fn build_session_topology(
             let scope_prefix = format!("{}.", full_path[0]);
             if !rack_ambiguous.is_empty() {
                 diagnostics.push(Diagnostic {
-                    code: "E0305".to_owned(),
+                    code: DiagCode::E0305,
                     severity: DiagnosticSeverity::Error,
                     file: mk.clone(),
                     span: auto.span,
@@ -973,7 +974,7 @@ pub(crate) fn build_session_topology(
                 ));
             }
             diagnostics.push(Diagnostic {
-                code: "E0305".to_owned(),
+                code: DiagCode::E0305,
                 severity: DiagnosticSeverity::Error,
                 file: mk.clone(),
                 span: auto.span,
@@ -1005,7 +1006,7 @@ pub(crate) fn build_session_topology(
                 )
             };
             diagnostics.push(Diagnostic {
-                code: "E0306".to_owned(),
+                code: DiagCode::E0306,
                 severity: DiagnosticSeverity::Error,
                 file: mk.clone(),
                 span: auto.span,
@@ -1051,7 +1052,7 @@ pub(crate) fn build_session_topology(
                 Some(flat) => (rack_node, flat),
                 None => {
                     diagnostics.push(Diagnostic {
-                        code: "E0305".to_owned(),
+                        code: DiagCode::E0305,
                         severity: DiagnosticSeverity::Error,
                         file: mk.clone(),
                         span: auto.span,
@@ -1110,8 +1111,12 @@ pub(crate) fn build_session_topology(
                                     found: "a non-finite number",
                                 },
                                 Err(msg) => {
-                                    diagnostics
-                                        .push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                                    diagnostics.push(eval.error_diagnostic(
+                                        DiagCode::E0302,
+                                        mk,
+                                        expr.span,
+                                        msg,
+                                    ));
                                     return None;
                                 }
                             }
@@ -1120,7 +1125,12 @@ pub(crate) fn build_session_topology(
                             found: other.type_name(),
                         },
                         Err(msg) => {
-                            diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                            diagnostics.push(eval.error_diagnostic(
+                                DiagCode::E0302,
+                                mk,
+                                expr.span,
+                                msg,
+                            ));
                             return None;
                         }
                     };
@@ -1176,7 +1186,12 @@ pub(crate) fn build_session_topology(
                         continue;
                     }
                     Err(msg) => {
-                        diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                        diagnostics.push(eval.error_diagnostic(
+                            DiagCode::E0302,
+                            mk,
+                            curve_expr.span,
+                            msg,
+                        ));
                         continue;
                     }
                 };
@@ -1237,7 +1252,7 @@ pub(crate) fn build_session_topology(
                         }
                         Err(msg) => {
                             diagnostics.push(eval.error_diagnostic(
-                                "E0302",
+                                DiagCode::E0302,
                                 mk,
                                 curve_expr.span,
                                 msg,
@@ -1290,7 +1305,7 @@ pub(crate) fn build_session_topology(
                 Ok(v) => v,
                 Err(msg) => {
                     diagnostics.push(Diagnostic {
-                        code: "E0308".to_owned(),
+                        code: DiagCode::E0308,
                         severity: DiagnosticSeverity::Error,
                         file: mk.clone(),
                         span: md.window.span,
@@ -1303,7 +1318,7 @@ pub(crate) fn build_session_topology(
                 Ok(ws) => ws,
                 Err(msg) => {
                     diagnostics.push(Diagnostic {
-                        code: "E0308".to_owned(),
+                        code: DiagCode::E0308,
                         severity: DiagnosticSeverity::Error,
                         file: mk.clone(),
                         span: md.window.span,
@@ -1326,7 +1341,7 @@ pub(crate) fn build_session_topology(
                     let available_buses: Vec<&str> =
                         bus_out_nodes.keys().map(String::as_str).collect();
                     diagnostics.push(Diagnostic {
-                        code: "E0308".to_owned(),
+                        code: DiagCode::E0308,
                         severity: DiagnosticSeverity::Error,
                         file: mk.clone(),
                         span: md.span,
@@ -1566,7 +1581,7 @@ fn fixed_param_automation(
         _ => auto.span,
     };
     Diagnostic {
-        code: "E0244".to_owned(),
+        code: DiagCode::E0244,
         severity: DiagnosticSeverity::Error,
         file: file.to_owned(),
         span,
@@ -1583,7 +1598,7 @@ fn automation_diagnostic(
     span: ByteSpan,
 ) -> Diagnostic {
     Diagnostic {
-        code: kind.code().unwrap_or("E0302").to_owned(),
+        code: kind.code().unwrap_or(DiagCode::E0302).to_owned(),
         severity: DiagnosticSeverity::Error,
         file: file.to_owned(),
         span,
@@ -1857,7 +1872,7 @@ fn eval_track_device(
 ) -> (DeviceVal, Option<VocalSynthOptions>) {
     let mut dev = eval_device_value(mod_key, expr, eval, diagnostics);
     if let Err(msg) = eval.check_device_role(&dev, crate::eval::DeviceRole::Instrument) {
-        diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
+        diagnostics.push(eval.error_diagnostic(DiagCode::E0351, mod_key, expr.span, msg));
     }
     let vocal_opt = dev.vocal_opts.take();
     (dev, vocal_opt)
@@ -1875,7 +1890,7 @@ fn eval_device_value(
             DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
         }
         Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
             let spec = eval.builtins["synth.studio"].clone();
             let param_values = spec
                 .params
@@ -1931,7 +1946,7 @@ fn eval_or_report(
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(v) => Some(v),
         Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
             None
         }
     }
@@ -1953,11 +1968,11 @@ fn eval_fader_db(
             dim: DimHint::Db | DimHint::None,
         }) if (value as f32).is_finite() => return value as f32,
         Ok(_) => (
-            "E0309",
+            DiagCode::E0309,
             "fader after `@` must evaluate to a finite level in dB".to_owned(),
         ),
         Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
             return 0.0;
         }
     };
@@ -1989,7 +2004,7 @@ fn eval_fader_pan(
     match pan {
         Ok(pan) => pan,
         Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
             0.0
         }
     }
@@ -2007,12 +2022,17 @@ fn eval_fx_chain_values(
             collect_fx_values(v, &mut out);
             for dev in &out {
                 if let Err(msg) = eval.check_device_role(dev, crate::eval::DeviceRole::Effect) {
-                    diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
+                    diagnostics.push(eval.error_diagnostic(
+                        DiagCode::E0351,
+                        mod_key,
+                        expr.span,
+                        msg,
+                    ));
                 }
             }
         }
         Err(msg) => {
-            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
         }
     }
     out

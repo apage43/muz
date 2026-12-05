@@ -8,8 +8,9 @@ use crate::cli_render::{
     emit_render_warnings, prepare_render, render_error, vocal_fallback, vocal_fallback_metric,
     vocal_fallback_parts,
 };
+use crate::errors::{check_failed, compile_failed};
 use crate::{compile_workspace, render_diagnostics};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use muz_gates::{
     AcousticCheckInput, AudioMeasurements, StaticCheckInput, StereoSignal, attach_baseline_deltas,
     evaluate_acoustic_checks, evaluate_static_checks,
@@ -75,7 +76,7 @@ pub(crate) fn run(cmd: CheckCmd) -> Result<()> {
     let (report, failed) = run_check_with_options(&cmd.path, &opts)?;
     println!("{report}");
     if failed {
-        bail!("one or more verification checks failed");
+        return Err(check_failed("one or more verification checks failed"));
     }
     Ok(())
 }
@@ -111,7 +112,7 @@ impl CheckOptions<'_> {
 pub fn run_check(path: &Path) -> Result<String> {
     let (report, failed) = run_check_with_options(path, &CheckOptions::default())?;
     if failed {
-        bail!("static verification failed");
+        return Err(check_failed("static verification failed"));
     }
     Ok(report)
 }
@@ -184,7 +185,10 @@ fn performance_warnings(
     }
     if !errors.is_empty() {
         eprintln!("{}", render_diagnostics(&errors));
-        bail!("performance failed with {} diagnostic(s)", errors.len());
+        return Err(compile_failed(format!(
+            "performance failed with {} diagnostic(s)",
+            errors.len()
+        )));
     }
     Ok(warnings)
 }
@@ -303,12 +307,18 @@ fn run_check_render(
                 DEFAULT_SAMPLE_RATE,
             ) {
                 Ok((output, warnings)) => {
-                    fallback_parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+                    fallback_parts = vocal_fallback_parts(warnings.iter().map(|w| w.code));
                     Some(output)
                 }
                 Err(error) => match error.as_failed_check(section_id.as_deref()) {
                     Some(metric) => {
-                        eprintln!("error[{}]: {error}", error.code());
+                        eprintln!(
+                            "{}",
+                            render_diagnostics(&[Diagnostic::unplaced(
+                                error.code(),
+                                error.to_string()
+                            )])
+                        );
                         metrics.push(metric);
                         None
                     }
@@ -325,7 +335,13 @@ fn run_check_render(
                 Ok(output) => Some(output),
                 Err(error) => match error.as_failed_check(section_id.as_deref()) {
                     Some(metric) => {
-                        eprintln!("error[{}]: {error}", error.code());
+                        eprintln!(
+                            "{}",
+                            render_diagnostics(&[Diagnostic::unplaced(
+                                error.code(),
+                                error.to_string()
+                            )])
+                        );
                         metrics.push(metric);
                         None
                     }
@@ -374,7 +390,7 @@ pub(crate) fn static_check_metrics(
 ) -> Result<Vec<GateMetric>> {
     // The score rules judge the parts as performed, `with` modifiers included.
     let performed = muz_gates::performed_parts(ws, &topo.spine)
-        .map_err(|e| anyhow::anyhow!("error[{}]: {e}", e.code()))?;
+        .map_err(|e| compile_failed(format!("error[{}]: {e}", e.code())))?;
     Ok(evaluate_static_checks(&StaticCheckInput {
         topology: topo,
         parts: &ws.parts,

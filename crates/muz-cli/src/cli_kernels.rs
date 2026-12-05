@@ -13,15 +13,16 @@
 use muz_kernels::{KernelError, instantiate_kernel};
 use muz_plugins::{PluginError, locate_device_plugin};
 use muz_score::CompiledWorkspace;
+use muz_types::DiagCode;
 use muz_types::{
     ByteSpan, DeviceInstanceSpec, Diagnostic, DiagnosticSeverity, NodeId, SessionTopology,
 };
 use std::collections::BTreeMap;
 
 /// A device that cannot be built.
-pub(crate) const KERNEL_ERROR_CODE: &str = "E0500";
+pub(crate) const KERNEL_ERROR_CODE: DiagCode = DiagCode::E0500;
 /// A device whose external asset is not on this machine.
-pub(crate) const MISSING_ASSET_CODE: &str = "W0350";
+pub(crate) const MISSING_ASSET_CODE: DiagCode = DiagCode::W0350;
 
 /// Where a track or bus was declared.
 struct RouteDecl {
@@ -321,7 +322,7 @@ mod tests {
         let diags = kernel_diagnostics(&ws, &topo, 48_000);
         assert_eq!(diags.len(), 1, "{diags:#?}");
         let d = &diags[0];
-        assert_eq!(d.code, "E0249", "{d:#?}");
+        assert_eq!(d.code, DiagCode::E0249, "{d:#?}");
         assert_eq!(
             &SRC[d.span.start as usize..d.span.end as usize],
             "delay.read(120ms, max_s = 0.5s)"

@@ -1,6 +1,7 @@
 //! `mz docs`: the bundled documentation topics.
 
-use anyhow::{Result, bail};
+use crate::errors::usage;
+use anyhow::Result;
 
 pub fn run_docs(topic: Option<&str>) -> Result<String> {
     const INDEX: &str = include_str!("../../../docs/README.md");
@@ -25,6 +26,8 @@ pub fn run_docs(topic: Option<&str>) -> Result<String> {
         "desk" | "collab" | "desk-and-collaboration" => Ok(DESK.to_owned()),
         "arch" | "architecture" => Ok(ARCH.to_owned()),
         "friction" | "composer-friction" => Ok(FRICTION.to_owned()),
-        other => bail!("unknown docs topic `{other}` (expected one of: {TOPICS})"),
+        other => Err(usage(format!(
+            "unknown docs topic `{other}` (expected one of: {TOPICS})"
+        ))),
     }
 }

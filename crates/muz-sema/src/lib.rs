@@ -11,11 +11,10 @@ pub use hash::{
     module_def_id, semantic_hash_of, structural_def_id,
 };
 pub use patch::{
-    ArgDim, ArgRange, CompiledPatch, ComputedTable, MAX_DELAY_READ_S, PATCH_DIAGNOSTIC_CODES,
-    PatchError, PatchErrorKind, PatchExternData, PatchInstance, PatchInstanceValue,
-    PatchTableValue, RangeHint, automated_compile_time_param_error, compile_patch,
-    compile_patch_instance, compile_patch_with_extern, computed_tables, expr_dotted_name,
-    patch_diagnostic_code, referenced_roots, table_lets,
+    ArgDim, ArgRange, CompiledPatch, ComputedTable, MAX_DELAY_READ_S, PatchError, PatchErrorKind,
+    PatchExternData, PatchInstance, PatchInstanceValue, PatchTableValue, RangeHint,
+    automated_compile_time_param_error, compile_patch, compile_patch_instance,
+    compile_patch_with_extern, computed_tables, expr_dotted_name, referenced_roots, table_lets,
 };
 pub use query::{
     DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb, QueryLog, RecomputedDecl,
@@ -29,6 +28,7 @@ pub use types::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muz_types::DiagCode;
     use muz_types::PatchOp;
 
     const CANONICAL_ARCH_SRC: &str = r#"piece centrifuge
@@ -161,8 +161,18 @@ automate gtr.cutoff in verse [bars 1..4]: 440Hz -> 100ms smooth
             "expected >= 4 unit diagnostics, got {:?}",
             analysis.diagnostics
         );
-        assert!(analysis.diagnostics.iter().any(|d| d.code == "E0201"));
-        assert!(analysis.diagnostics.iter().any(|d| d.code == "E0202"));
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0201)
+        );
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0202)
+        );
     }
 
     #[test]
@@ -175,7 +185,10 @@ patch illegal_let() : Instrument {
 "#;
         let analysis = QueryDb::check_source_once("bad_let_osc.mz", let_osc);
         assert!(
-            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0210),
             "expected E0210 lexical node error on `let s = osc.saw(...)`, got {:?}",
             analysis.diagnostics
         );
@@ -189,7 +202,10 @@ patch illegal_let_env() : Instrument {
 "#;
         let analysis = QueryDb::check_source_once("bad_let_env.mz", let_env);
         assert!(
-            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0210),
             "expected E0210 lexical node error on `let e = env.adsr(...)`, got {:?}",
             analysis.diagnostics
         );
@@ -202,7 +218,10 @@ patch illegal_nested_delay() : Instrument {
 "#;
         let analysis = QueryDb::check_source_once("bad_nested_delay.mz", nested_delay);
         assert!(
-            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0210),
             "expected E0210 on nested `delay.read(...)`, got {:?}",
             analysis.diagnostics
         );
@@ -214,7 +233,10 @@ patch illegal_out_delay() : Instrument {
 "#;
         let analysis = QueryDb::check_source_once("bad_out_delay.mz", out_delay);
         assert!(
-            analysis.diagnostics.iter().any(|d| d.code == "E0210"),
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0210),
             "expected E0210 on `delay.read(...)` inside `out`, got {:?}",
             analysis.diagnostics
         );
@@ -487,7 +509,10 @@ patch bad_scaled() : Instrument {
 "#,
         );
         assert!(
-            bad_scaled.diagnostics.iter().any(|d| d.code == "E0212"),
+            bad_scaled
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0212),
             "expected E0212 for `out stereo(l, r) * g`, got {:?}",
             bad_scaled.diagnostics
         );
@@ -504,7 +529,10 @@ patch bad_bound() : Instrument {
 "#,
         );
         assert!(
-            bad_bound.diagnostics.iter().any(|d| d.code == "E0212"),
+            bad_bound
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0212),
             "expected E0212 for `node s = stereo(l, r)`, got {:?}",
             bad_bound.diagnostics
         );
@@ -807,7 +835,10 @@ patch scalar_math(x: Scalar = 2.0, db: Db = -6.0dB) : Instrument {
             "patch p() : Instrument { let x = max(440Hz, 10ms)\n out stereo(0) }",
         );
         assert!(
-            bad_dim.diagnostics.iter().any(|d| d.code == "E0201"),
+            bad_dim
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0201),
             "expected E0201 for max(440Hz, 10ms), got {:?}",
             bad_dim.diagnostics
         );
@@ -823,7 +854,10 @@ patch bad_unknown() : Instrument {
 "#,
         );
         assert!(
-            bad_call.diagnostics.iter().any(|d| d.code == "E0213"),
+            bad_call
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0213),
             "expected E0213 for unknown call in patch, got {:?}",
             bad_call.diagnostics
         );

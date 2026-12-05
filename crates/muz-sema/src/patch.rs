@@ -45,6 +45,7 @@
 
 use crate::types::{DimType, check_add_sub, check_div, check_mul, normalize_unit_value};
 use muz_syntax::*;
+use muz_types::DiagCode;
 use muz_types::{
     ByteSpan, DeviceCategory, DeviceSpec, Diagnostic, DiagnosticSeverity, ParamIdx, ParamScale,
     ParamSpec, PatchOp, PatchProgram, SampleZoneSpec, WarpMode,
@@ -292,33 +293,33 @@ pub enum PatchErrorKind {
 }
 
 impl PatchErrorKind {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::Dimension { .. } | Self::ArgDimension { .. } => "E0201",
-            Self::InstanceDimension { .. } => "E0202",
-            Self::UndefinedIdent { .. } => "E0203",
-            Self::UnknownCall { .. } => "E0213",
-            Self::Unsupported { .. } => "E0230",
-            Self::UnknownField { .. } => "E0231",
-            Self::UnknownArgument { .. } => "E0232",
-            Self::DuplicateArgument { .. } => "E0233",
-            Self::TooManyArguments { .. } => "E0234",
-            Self::MissingArgument { .. } => "E0235",
-            Self::NotConstant { .. } => "E0236",
-            Self::InvalidChoice { .. } => "E0237",
-            Self::DelayTarget { .. } => "E0238",
-            Self::DelayNotWritten { .. } => "E0239",
-            Self::DelayWrittenTwice { .. } => "E0240",
-            Self::DuplicateBinding { .. } => "E0241",
-            Self::MultipleOut => "E0242",
-            Self::InvalidOversample { .. } => "E0243",
-            Self::AutomatedCompileTimeParam { .. } => "E0244",
-            Self::UnknownInstanceParam { .. } => "E0245",
-            Self::ConstDomain { .. } | Self::ArgRange { .. } => "E0246",
-            Self::ParamRange { .. } => "E0347",
-            Self::InvalidTable { .. } => "E0247",
-            Self::TableReadsSignal { .. } => "E0248",
-            Self::EngineRejected { .. } => "E0249",
+            Self::Dimension { .. } | Self::ArgDimension { .. } => DiagCode::E0201,
+            Self::InstanceDimension { .. } => DiagCode::E0202,
+            Self::UndefinedIdent { .. } => DiagCode::E0203,
+            Self::UnknownCall { .. } => DiagCode::E0213,
+            Self::Unsupported { .. } => DiagCode::E0230,
+            Self::UnknownField { .. } => DiagCode::E0231,
+            Self::UnknownArgument { .. } => DiagCode::E0232,
+            Self::DuplicateArgument { .. } => DiagCode::E0233,
+            Self::TooManyArguments { .. } => DiagCode::E0234,
+            Self::MissingArgument { .. } => DiagCode::E0235,
+            Self::NotConstant { .. } => DiagCode::E0236,
+            Self::InvalidChoice { .. } => DiagCode::E0237,
+            Self::DelayTarget { .. } => DiagCode::E0238,
+            Self::DelayNotWritten { .. } => DiagCode::E0239,
+            Self::DelayWrittenTwice { .. } => DiagCode::E0240,
+            Self::DuplicateBinding { .. } => DiagCode::E0241,
+            Self::MultipleOut => DiagCode::E0242,
+            Self::InvalidOversample { .. } => DiagCode::E0243,
+            Self::AutomatedCompileTimeParam { .. } => DiagCode::E0244,
+            Self::UnknownInstanceParam { .. } => DiagCode::E0245,
+            Self::ConstDomain { .. } | Self::ArgRange { .. } => DiagCode::E0246,
+            Self::ParamRange { .. } => DiagCode::E0347,
+            Self::InvalidTable { .. } => DiagCode::E0247,
+            Self::TableReadsSignal { .. } => DiagCode::E0248,
+            Self::EngineRejected { .. } => DiagCode::E0249,
         }
     }
 
@@ -663,7 +664,7 @@ fn compile_impl(
             };
             if !def_dim.is_compatible_with(dim) {
                 lowerer.error(
-                    "E0202",
+                    DiagCode::E0202,
                     def.span,
                     format!(
                         "patch parameter `{}` expects dimension `{dim}`, found `{def_dim}`",
@@ -780,7 +781,7 @@ fn compile_impl(
                         let expected = DimType::from_type_ref(ty);
                         if !DimType::List.is_compatible_with(expected) {
                             lowerer.error(
-                                "E0202",
+                                DiagCode::E0202,
                                 ld.value.span,
                                 format!(
                                     "binding `{}` declared as `{expected}`, found `List`",
@@ -807,7 +808,7 @@ fn compile_impl(
                     let expected = DimType::from_type_ref(ty);
                     if !dim.is_compatible_with(expected) {
                         lowerer.error(
-                            "E0202",
+                            DiagCode::E0202,
                             ld.value.span,
                             format!(
                                 "binding `{}` declared as `{expected}`, found `{dim}`",
@@ -863,7 +864,7 @@ fn compile_impl(
                 lowerer.lower_out_expr(expr)
             } else {
                 lowerer.error(
-                    "E0211",
+                    DiagCode::E0211,
                     patch.span,
                     format!("patch `{}` is missing an `out` expression", patch.name.name),
                 );
@@ -1724,7 +1725,7 @@ struct PatchLowerer<'a> {
 }
 
 impl<'a> PatchLowerer<'a> {
-    fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+    fn error(&mut self, code: DiagCode, span: ByteSpan, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             code: code.to_owned(),
             severity: DiagnosticSeverity::Error,
@@ -2471,7 +2472,7 @@ impl<'a> PatchLowerer<'a> {
                         return (l, r);
                     } else {
                         self.error(
-                            "E0212",
+                            DiagCode::E0212,
                             expr.span,
                             format!(
                                 "`stereo(...)` expects 1 (mono-to-stereo) or 2 (left, right) arguments, found {}",
@@ -2514,7 +2515,7 @@ impl<'a> PatchLowerer<'a> {
             ExprKind::Ident(name) => {
                 if self.asset_names.contains(name) {
                     self.error(
-                        "E0221",
+                        DiagCode::E0221,
                         expr.span,
                         format!("cannot reference module asset `{name}` directly inside a real-time `patch`"),
                     );
@@ -2596,7 +2597,7 @@ impl<'a> PatchLowerer<'a> {
                                 }
                                 other => {
                                     self.error(
-                                        "E0203",
+                                        DiagCode::E0203,
                                         field.span,
                                         format!("unknown `note` field `{other}`; expected freq, target_freq, vel, gate, age, brightness, pressure, expression, or tuning"),
                                     );
@@ -2615,7 +2616,7 @@ impl<'a> PatchLowerer<'a> {
                                 "sample_rate" => (self.push_op(PatchOp::SampleRate), DimType::Hz),
                                 other => {
                                     self.error(
-                                        "E0203",
+                                        DiagCode::E0203,
                                         field.span,
                                         format!("unknown `audio` field `{other}`; expected in_l, in_r, or sample_rate"),
                                     );
@@ -2630,7 +2631,7 @@ impl<'a> PatchLowerer<'a> {
                                 "tempo" => (self.push_op(PatchOp::Tempo), DimType::Bpm),
                                 other => {
                                     self.error(
-                                        "E0203",
+                                        DiagCode::E0203,
                                         field.span,
                                         format!("unknown `song` field `{other}`; expected beats, seconds, or tempo"),
                                     );
@@ -2767,14 +2768,14 @@ impl<'a> PatchLowerer<'a> {
         if path == "delay.read" {
             if ctx != StateContext::NodeTop {
                 self.error(
-                    "E0210",
+                    DiagCode::E0210,
                     span,
                     "stateful operator `delay.read` inside `patch` must be bound directly via `node <id> = delay.read(...)`",
                 );
             }
         } else if is_stateful_op(path) && !ctx.allows_stateful() {
             self.error(
-                "E0210",
+                DiagCode::E0210,
                 span,
                 format!(
                     "stateful operator `{path}` cannot appear in a `let` binding or a bare statement; use `node <id> = {path}(...)` or place it in a `node`/`out` expression"
@@ -2795,7 +2796,7 @@ impl<'a> PatchLowerer<'a> {
 
         if path == "stereo" {
             self.error(
-                "E0212",
+                DiagCode::E0212,
                 span,
                 "`stereo(...)` is only valid as the top-level expression of `out stereo(left, right)` (using `stereo(...)` inside a subexpression or `node`/`let` binding would silently drop the right channel; apply scaling or processing to each channel separately inside `out stereo(l_expr, r_expr)`)",
             );
@@ -2916,7 +2917,7 @@ impl<'a> PatchLowerer<'a> {
                     acc_dim = match check_add_sub(acc_dim, rhs_dim) {
                         Ok(d) => d,
                         Err(msg) => {
-                            self.error("E0201", span, format!("`{path}`: {msg}"));
+                            self.error(DiagCode::E0201, span, format!("`{path}`: {msg}"));
                             DimType::Any
                         }
                     };
@@ -4307,19 +4308,6 @@ fn collect_table_only_let_indices(stmts: &[Stmt], out_expr: Option<&Expr>) -> BT
     }
 
     table_let_indices
-}
-
-/// Every code the patch compiler reports, so callers can carry a patch diagnostic's code
-/// through APIs that take `&'static str`.
-pub const PATCH_DIAGNOSTIC_CODES: &[&str] = &[
-    "E0201", "E0202", "E0203", "E0210", "E0211", "E0212", "E0213", "E0221", "E0230", "E0231",
-    "E0232", "E0233", "E0234", "E0235", "E0236", "E0237", "E0238", "E0239", "E0240", "E0241",
-    "E0242", "E0243", "E0244", "E0245", "E0246", "E0247", "E0248", "E0249", "E0347",
-];
-
-/// The `&'static` form of a code from [`PATCH_DIAGNOSTIC_CODES`].
-pub fn patch_diagnostic_code(code: &str) -> Option<&'static str> {
-    PATCH_DIAGNOSTIC_CODES.iter().copied().find(|c| *c == code)
 }
 
 /// Patch-local table `let`s (bindings used only in table positions), in source order.

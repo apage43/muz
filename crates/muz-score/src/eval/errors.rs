@@ -5,10 +5,11 @@
 //! `Evaluator::take_error` / `Evaluator::take_error_span`. Message text is built
 //! here and nowhere else.
 
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
 
 /// Code of the warning raised by the `.mz` builtin `warn(message)`.
-pub const USER_WARNING_CODE: &str = "W0303";
+pub const USER_WARNING_CODE: DiagCode = DiagCode::W0303;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EvalErrorKind {
@@ -210,7 +211,7 @@ pub enum EvalErrorKind {
     },
     /// A patch compile error for one instance (a `muz-sema` patch diagnostic).
     Patch {
-        code: &'static str,
+        code: DiagCode,
         patch: String,
         message: String,
     },
@@ -220,46 +221,46 @@ pub enum EvalErrorKind {
 
 impl EvalErrorKind {
     /// Diagnostic code, or `None` for `Other` (the caller keeps its own code).
-    pub fn code(&self) -> Option<&'static str> {
+    pub fn code(&self) -> Option<DiagCode> {
         Some(match self {
-            Self::UndefinedName { .. } => "E0320",
-            Self::UnknownFunction { .. } => "E0321",
-            Self::UnknownMethod { .. } => "E0322",
-            Self::UnknownArgument { .. } => "E0323",
-            Self::DuplicateArgument { .. } => "E0324",
-            Self::TooManyArguments { .. } => "E0325",
-            Self::MissingArgument { .. } => "E0326",
-            Self::ArgumentType { .. } => "E0327",
-            Self::NotCallable { .. } => "E0328",
-            Self::IndexOutOfRange { .. } => "E0329",
-            Self::NotIndexable { .. } => "E0330",
-            Self::MissingField { .. } => "E0331",
-            Self::NoFields { .. } => "E0332",
-            Self::OperandType { .. } => "E0333",
-            Self::DivisionByZero { .. } => "E0334",
-            Self::MathDomain { .. } | Self::MathOverflow { .. } => "E0335",
-            Self::ClampBounds { .. } => "E0336",
-            Self::Failed { .. } => "E0337",
-            Self::AutomationNotCurve { .. } | Self::AutomationEndpoint { .. } => "E0338",
-            Self::AutomationEmptyCurve => "E0339",
-            Self::AutomationOutOfOrder => "E0354",
-            Self::UnknownDevice { .. } => "E0340",
-            Self::UnknownDeviceParameter { .. } => "E0341",
-            Self::DimensionMismatch { .. } => "E0342",
-            Self::AutomationUnknownSection { .. } => "E0343",
-            Self::AutomationBars { .. } => "E0344",
-            Self::PositionOutsideSection { .. } | Self::BeatOutsideBar { .. } => "E0345",
-            Self::ArgumentUnit { .. } => "E0346",
-            Self::ArgumentRange { .. } => "E0347",
-            Self::ParameterValue { .. } => "E0348",
-            Self::UnknownNoteField { .. } => "E0349",
-            Self::AnnotationMismatch { .. } => "E0350",
-            Self::DeviceRole { .. } => "E0351",
-            Self::ZoneWithoutPath { .. } => "E0352",
-            Self::NotAModifier { .. } => "E0353",
+            Self::UndefinedName { .. } => DiagCode::E0320,
+            Self::UnknownFunction { .. } => DiagCode::E0321,
+            Self::UnknownMethod { .. } => DiagCode::E0322,
+            Self::UnknownArgument { .. } => DiagCode::E0323,
+            Self::DuplicateArgument { .. } => DiagCode::E0324,
+            Self::TooManyArguments { .. } => DiagCode::E0325,
+            Self::MissingArgument { .. } => DiagCode::E0326,
+            Self::ArgumentType { .. } => DiagCode::E0327,
+            Self::NotCallable { .. } => DiagCode::E0328,
+            Self::IndexOutOfRange { .. } => DiagCode::E0329,
+            Self::NotIndexable { .. } => DiagCode::E0330,
+            Self::MissingField { .. } => DiagCode::E0331,
+            Self::NoFields { .. } => DiagCode::E0332,
+            Self::OperandType { .. } => DiagCode::E0333,
+            Self::DivisionByZero { .. } => DiagCode::E0334,
+            Self::MathDomain { .. } | Self::MathOverflow { .. } => DiagCode::E0335,
+            Self::ClampBounds { .. } => DiagCode::E0336,
+            Self::Failed { .. } => DiagCode::E0337,
+            Self::AutomationNotCurve { .. } | Self::AutomationEndpoint { .. } => DiagCode::E0338,
+            Self::AutomationEmptyCurve => DiagCode::E0339,
+            Self::AutomationOutOfOrder => DiagCode::E0354,
+            Self::UnknownDevice { .. } => DiagCode::E0340,
+            Self::UnknownDeviceParameter { .. } => DiagCode::E0341,
+            Self::DimensionMismatch { .. } => DiagCode::E0342,
+            Self::AutomationUnknownSection { .. } => DiagCode::E0343,
+            Self::AutomationBars { .. } => DiagCode::E0344,
+            Self::PositionOutsideSection { .. } | Self::BeatOutsideBar { .. } => DiagCode::E0345,
+            Self::ArgumentUnit { .. } => DiagCode::E0346,
+            Self::ArgumentRange { .. } => DiagCode::E0347,
+            Self::ParameterValue { .. } => DiagCode::E0348,
+            Self::UnknownNoteField { .. } => DiagCode::E0349,
+            Self::AnnotationMismatch { .. } => DiagCode::E0350,
+            Self::DeviceRole { .. } => DiagCode::E0351,
+            Self::ZoneWithoutPath { .. } => DiagCode::E0352,
+            Self::NotAModifier { .. } => DiagCode::E0353,
             Self::PerformFn(e) => e.code(),
-            Self::RecursionLimit { .. } => "E0357",
-            Self::Patch { code, .. } => code,
+            Self::RecursionLimit { .. } => DiagCode::E0357,
+            Self::Patch { code, .. } => *code,
             Self::Other => return None,
         })
     }
@@ -515,7 +516,7 @@ pub struct EvalError {
 }
 
 impl EvalError {
-    pub fn code(&self) -> Option<&'static str> {
+    pub fn code(&self) -> Option<DiagCode> {
         self.kind.code()
     }
 
@@ -523,7 +524,7 @@ impl EvalError {
     /// source when possible, and names the imported file otherwise.
     pub fn to_diagnostic(
         &self,
-        fallback_code: &str,
+        fallback_code: DiagCode,
         fallback_file: &str,
         fallback_span: ByteSpan,
     ) -> Diagnostic {

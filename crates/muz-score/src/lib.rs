@@ -311,6 +311,7 @@ mod tests {
         ChangeMutation, ChangeRecord, ParamOverrideOp, ScoreOverrideMode, ScoreOverrideOp,
         SketchCoordinateSpace, SketchNoteAtom,
     };
+    use muz_types::DiagCode;
     use muz_types::{
         BoundaryPolicy, CANONICAL_PPQ, ChordSpec, LensKind, LocalTonalScope, Meter, OccurrencePath,
         ParamIdx, PitchClass, SectionSpine, TempoCurve,
@@ -1469,8 +1470,8 @@ automate lead.nonexistent_fx.cutoff_hz in main [bars 1..2]: 200Hz -> 2000Hz smoo
         );
         let errs = bad_auto.expect_err("unmatched automation target must fail compilation");
         assert!(
-            errs.iter()
-                .any(|d| d.code == "E0305" && d.message.contains("lead.nonexistent_fx.cutoff_hz")),
+            errs.iter().any(|d| d.code == DiagCode::E0305
+                && d.message.contains("lead.nonexistent_fx.cutoff_hz")),
             "expected E0305 unmatched automation error, got {errs:?}"
         );
     }
@@ -1733,7 +1734,7 @@ automate t.lp.cutof_hz in main [bars 1..2]: 500Hz -> 2000Hz smooth
         );
         let errs = bad_auto_param.expect_err("misspelled automate param must fail");
         assert!(
-            errs.iter().any(|d| d.code == "E0306"
+            errs.iter().any(|d| d.code == DiagCode::E0306
                 && d.message.contains("cutof_hz")
                 && d.message.contains("cutoff_hz")),
             "expected E0306 with valid param list, got {errs:?}"
@@ -1754,7 +1755,7 @@ track t = p -> synth.studio() -> duck
         );
         let errs = bad_sc.expect_err("unresolved sidechain target must fail");
         assert!(
-            errs.iter().any(|d| d.code == "E0307"
+            errs.iter().any(|d| d.code == DiagCode::E0307
                 && d.message.contains("nonexistent_kick")
                 && d.message.contains("available tracks")),
             "expected E0307 unresolved sidechain error, got {errs:?}"
@@ -1775,7 +1776,7 @@ track t = p -> synth.studio() -> [c] -> master
         );
         let errs = bad_fx_key.expect_err("unknown fx parameter key must fail");
         assert!(
-            errs.iter().any(|d| d.code == "E0341"
+            errs.iter().any(|d| d.code == DiagCode::E0341
                 && d.message.contains("threshhold_db")
                 && d.message.contains("threshold_db")),
             "expected E0341 unknown fx key error, got {errs:?}"

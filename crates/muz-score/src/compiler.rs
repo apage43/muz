@@ -19,6 +19,7 @@ use crate::score_lower::{
 use crate::{PartScore, ScoreEvent};
 use muz_sema::{CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue};
 use muz_syntax::*;
+use muz_types::DiagCode;
 use muz_types::{
     Bar, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId, Diagnostic, DiagnosticSeverity, FormSpine,
     KeySignature, LocalTonalScope, Meter, NodeId, PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick,
@@ -1116,7 +1117,10 @@ fn report_score_issues(
     for ScoreIssue { span, kind } in issues {
         match kind {
             ScoreIssueKind::Eval(error) => {
-                push_unique(diagnostics, error.to_diagnostic("E0303", mod_key, span));
+                push_unique(
+                    diagnostics,
+                    error.to_diagnostic(DiagCode::E0303, mod_key, span),
+                );
             }
             ScoreIssueKind::Bind(issue) => report(issue, mod_key, span, diagnostics, eval),
         }
@@ -1333,7 +1337,12 @@ fn lower_part_decl(
                 .diagnostic(mod_key, pat_expr.span),
             ),
             Err(msg) => {
-                diagnostics.push(eval.error_diagnostic("E0303", mod_key, pat_expr.span, msg));
+                diagnostics.push(eval.error_diagnostic(
+                    DiagCode::E0303,
+                    mod_key,
+                    pat_expr.span,
+                    msg,
+                ));
             }
         }
         return;
@@ -1973,7 +1982,12 @@ fn evaluate_modules(
                 }
                 Err(msg) => {
                     failed.insert(key);
-                    diagnostics.push(eval.error_diagnostic("E0302", &mod_key, ld.span, msg));
+                    diagnostics.push(eval.error_diagnostic(
+                        DiagCode::E0302,
+                        &mod_key,
+                        ld.span,
+                        msg,
+                    ));
                 }
             }
             true
@@ -2404,7 +2418,7 @@ fn lower_parts(
                 }
                 Err(msg) => {
                     failed_lets.insert(key.clone());
-                    diagnostics.push(eval.error_diagnostic("E0302", &key.0, ld.span, msg));
+                    diagnostics.push(eval.error_diagnostic(DiagCode::E0302, &key.0, ld.span, msg));
                 }
             }
         }
@@ -3140,7 +3154,12 @@ fn compile_patch_template(
         }
         Err(msg) => {
             if report {
-                diagnostics.push(eval.error_diagnostic("E0302", &source.module, name.span, msg));
+                diagnostics.push(eval.error_diagnostic(
+                    DiagCode::E0302,
+                    &source.module,
+                    name.span,
+                    msg,
+                ));
             }
             None
         }
@@ -4045,7 +4064,7 @@ fn warn_lyric_mismatch(
         )
     };
     let warning = Diagnostic {
-        code: "W0302".to_owned(),
+        code: DiagCode::W0302,
         severity: DiagnosticSeverity::Warning,
         file: mod_key.to_owned(),
         span,
@@ -4070,7 +4089,7 @@ fn resolve_part_lyrics(
         return Ok(None);
     };
     let error = |message: String| Diagnostic {
-        code: "E0303".to_owned(),
+        code: DiagCode::E0303,
         severity: DiagnosticSeverity::Error,
         file: mod_key.to_owned(),
         span: expr.span,
@@ -4092,7 +4111,7 @@ fn resolve_part_lyrics(
             };
             Err(error(format!("`lyrics` expects a string, found {found}")))
         }
-        Err(msg) => Err(eval.error_diagnostic("E0303", mod_key, expr.span, msg)),
+        Err(msg) => Err(eval.error_diagnostic(DiagCode::E0303, mod_key, expr.span, msg)),
     }
 }
 
@@ -4206,7 +4225,7 @@ fn lower_part_body(
         let pat = match read {
             Ok(pat) => pat,
             Err(message) => {
-                let diag = eval.error_diagnostic("E0303", mod_key, src, message);
+                let diag = eval.error_diagnostic(DiagCode::E0303, mod_key, src, message);
                 push_unique(diagnostics, diag);
                 continue;
             }
@@ -4409,7 +4428,7 @@ fn eval_with_clause(
 /// error carries the evaluator's code and the innermost span it knows.
 fn eval_with_item(item: &Expr, mod_key: &str, eval: &mut Evaluator) -> Result<Value, Diagnostic> {
     eval.eval_with_item(mod_key, item)
-        .map_err(|msg| eval.error_diagnostic("E0359", mod_key, item.span, msg))
+        .map_err(|msg| eval.error_diagnostic(DiagCode::E0359, mod_key, item.span, msg))
 }
 
 /// Adds one evaluated `with` item to `clause`. Anything that is not a modifier, a list of
@@ -4667,7 +4686,7 @@ fn tempo_spec_to_curve(
 
 fn io_diag(path: &Path, message: String) -> Diagnostic {
     Diagnostic {
-        code: "E0300".to_owned(),
+        code: DiagCode::E0300,
         severity: DiagnosticSeverity::Error,
         file: path.to_string_lossy().to_string(),
         span: ByteSpan { start: 0, end: 0 },
@@ -5035,7 +5054,7 @@ track bass = bass -> synth.studio() -> mix.duck(key = d.nonexistent) -> master
             .expect_err("d.nonexistent should fail with E0302");
         assert!(
             err.iter()
-                .any(|d| d.code == "E0302" && d.message.contains("nonexistent")),
+                .any(|d| d.code == DiagCode::E0302 && d.message.contains("nonexistent")),
             "expected E0302 mentioning `nonexistent`, got {err:?}"
         );
     }

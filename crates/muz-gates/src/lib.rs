@@ -319,7 +319,7 @@ pub struct PartNotPerformed {
 }
 
 impl PartNotPerformed {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> muz_types::DiagCode {
         self.error.code()
     }
 }

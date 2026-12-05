@@ -16,6 +16,7 @@ use muz_plugins::PluginParamSummary;
 use muz_proto::JobWarning;
 use muz_render::{RenderOutput, RenderRequest, VocalPolicy};
 use muz_score::CompiledWorkspace;
+use muz_types::DiagCode;
 use muz_workspace::{
     AttachError, AttachScope, ClientError, DaemonChoice, DaemonMode, ErrorCode, Session,
     attach::{self, DaemonRenderError},
@@ -56,13 +57,13 @@ pub(crate) fn attach_error(error: AttachError) -> anyhow::Error {
 }
 
 impl HasCode for AttachError {
-    fn code(&self) -> &str {
+    fn code(&self) -> DiagCode {
         AttachError::code(self)
     }
 }
 
 impl HasCode for DaemonRenderError {
-    fn code(&self) -> &str {
+    fn code(&self) -> DiagCode {
         DaemonRenderError::code(self)
     }
 }
@@ -87,9 +88,11 @@ pub(crate) fn attach_render(
     attach::attach(choice, AttachScope::Render(path), &label(command)).map_err(attach_error)
 }
 
+/// Prints a daemon render's warnings on stderr as diagnostics.
 fn print_warnings(warnings: &[JobWarning]) {
-    for warning in warnings {
-        eprintln!("warning[{}]: {}", warning.code, warning.message);
+    if !warnings.is_empty() {
+        let diagnostics: Vec<_> = warnings.iter().map(JobWarning::to_diagnostic).collect();
+        eprintln!("{}", render_diagnostics(&diagnostics));
     }
 }
 

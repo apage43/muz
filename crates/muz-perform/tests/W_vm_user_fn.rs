@@ -47,7 +47,7 @@ fn diagnostics(src: &str) -> Vec<(String, String)> {
         .map(|d| {
             let span = d.span;
             (
-                d.code.clone(),
+                d.code.to_string(),
                 src[span.start as usize..span.end as usize].to_owned(),
             )
         })

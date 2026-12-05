@@ -15,11 +15,12 @@
 use crate::ast::SourceFile;
 use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::parser::{ParseOutput, parse};
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
 use serde_json::Value;
 
 /// Diagnostic code for a formatter refusal (the source is left unchanged).
-pub const FMT_REFUSAL_CODE: &str = "E0149";
+pub const FMT_REFUSAL_CODE: DiagCode = DiagCode::E0149;
 
 /// Formats `.mz` source code canonically.
 ///

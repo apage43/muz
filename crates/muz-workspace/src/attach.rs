@@ -27,6 +27,7 @@ use muz_render::{
     Selection, StemCaching, VocalFallback, VocalPolicy,
 };
 use muz_score::CompiledWorkspace;
+use muz_types::DiagCode;
 use muz_types::GateMetric;
 use sha2::{Digest, Sha256};
 use std::{
@@ -125,18 +126,18 @@ pub enum AttachError {
     },
 }
 impl AttachError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::NotRunning { .. } => "E0540",
-            Self::OtherProject { .. } => "E0541",
-            Self::LeaseBypass { .. } => "E0542",
-            Self::InProcessOnly { .. } => "E0543",
-            Self::SourcesChanged { .. } => "E0544",
-            Self::Client(_) => "E0545",
-            Self::Capture { .. } => "E0546",
-            Self::WorkingDirectory(_) => "E0547",
-            Self::Spawn { .. } => "E0548",
-            Self::SpawnedNotReady { .. } => "E0549",
+            Self::NotRunning { .. } => DiagCode::E0540,
+            Self::OtherProject { .. } => DiagCode::E0541,
+            Self::LeaseBypass { .. } => DiagCode::E0542,
+            Self::InProcessOnly { .. } => DiagCode::E0543,
+            Self::SourcesChanged { .. } => DiagCode::E0544,
+            Self::Client(_) => DiagCode::E0545,
+            Self::Capture { .. } => DiagCode::E0546,
+            Self::WorkingDirectory(_) => DiagCode::E0547,
+            Self::Spawn { .. } => DiagCode::E0548,
+            Self::SpawnedNotReady { .. } => DiagCode::E0549,
         }
     }
 }
@@ -800,11 +801,11 @@ pub enum DaemonRenderError {
 }
 impl DaemonRenderError {
     /// The diagnostic code: the render error's or the attach error's.
-    pub fn code(&self) -> &str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::Failed(failure) => &failure.code,
+            Self::Failed(failure) => failure.code,
             Self::Attach(error) => error.code(),
-            Self::Cancelled => "E0545",
+            Self::Cancelled => DiagCode::E0545,
         }
     }
     /// The `render.non_finite` failed-check row for a check of `section`, like

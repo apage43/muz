@@ -67,5 +67,5 @@ fn an_evaluator_on_an_ordinary_thread_stops_cleanly_too() {
         matches!(error.kind, EvalErrorKind::RecursionLimit { .. }),
         "{error:?}"
     );
-    assert_eq!(error.code(), Some("E0357"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0357"));
 }

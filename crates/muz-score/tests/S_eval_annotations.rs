@@ -70,7 +70,7 @@ fn function_parameter_annotations_are_enforced_at_the_call() {
 fn block_let_annotations_are_enforced() {
     let src = "fn f(t) {\n  let level: Db = t\n  level\n}\nlet x = f(3s)";
     let error = failure(src);
-    assert_eq!(error.code(), Some("E0350"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0350"));
     let span = error.span.expect("span");
     assert_eq!(&src[span.start as usize..span.end as usize], "t");
     value("fn f(t) {\n  let level: Db = t\n  level\n}\nlet x = f(-3dB)");

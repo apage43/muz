@@ -2,8 +2,8 @@
 //! `$XDG_RUNTIME_DIR/mz/daemon.sock`, `mz desk`, and `.muzdesk/` ULID event files.
 
 use muz_types::{
-    BoundaryPolicy, Diagnostic, FencedCommand, GateMetric, NodeId, OccurrencePath, ParamIdx,
-    ScoreTick, SemanticHash, TickSpan,
+    BoundaryPolicy, DiagCode, Diagnostic, FencedCommand, GateMetric, NodeId, OccurrencePath,
+    ParamIdx, ScoreTick, SemanticHash, TickSpan,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -521,8 +521,15 @@ pub enum JobExactness {
 /// A warning of the render pipeline: its code and message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobWarning {
-    pub code: String,
+    pub code: DiagCode,
     pub message: String,
+}
+
+impl JobWarning {
+    /// The warning as a diagnostic that points at no source.
+    pub fn to_diagnostic(&self) -> muz_types::Diagnostic {
+        muz_types::Diagnostic::unplaced(self.code, self.message.clone())
+    }
 }
 
 /// What a render job produced. Audio is in files inside the job's `capture_dir`.
@@ -545,8 +552,8 @@ pub struct RenderedCaptures {
 /// A render job the pipeline refused.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderFailure {
-    /// The render error's code (`E0520`-`E0539`).
-    pub code: String,
+    /// The render error's code.
+    pub code: DiagCode,
     pub message: String,
     /// Warnings raised before the failure.
     pub warnings: Vec<JobWarning>,

@@ -23,7 +23,7 @@ fn errors(src: &str) -> Vec<(String, String)> {
         .iter()
         .map(|d| {
             let at = &src[d.span.start as usize..d.span.end as usize];
-            (d.code.clone(), at.to_owned())
+            (d.code.to_string(), at.to_owned())
         })
         .collect()
 }

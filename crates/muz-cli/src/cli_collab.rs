@@ -1,6 +1,7 @@
 //! `mz note`, `mz request`, `mz stage` and `mz apply`: the `.muzdesk/`
 //! collaboration records of a project.
 
+use crate::errors::usage;
 use crate::{cli_changes, cli_daemon};
 use anyhow::{Result, bail};
 use muz_proto::{
@@ -137,7 +138,10 @@ pub(crate) fn resolve_collab_root(path: Option<&Path>) -> Result<PathBuf> {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf());
     }
-    bail!("collaboration root does not exist: {}", target.display());
+    Err(usage(format!(
+        "collaboration root does not exist: {}",
+        target.display()
+    )))
 }
 
 pub fn run_note(
@@ -201,7 +205,9 @@ pub fn run_request(
     let store = CollaborationStore::open(root)?;
     if let Some(request_ulid) = answer_for {
         if pick.is_none() && comment.is_none() {
-            bail!("an answer needs `--pick <candidate>`, `--comment <text>`, or both");
+            return Err(usage(
+                "an answer needs `--pick <candidate>`, `--comment <text>`, or both",
+            ));
         }
         let ans = AnswerRecord {
             ulid: generate_ulid(),

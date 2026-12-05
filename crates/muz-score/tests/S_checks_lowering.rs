@@ -45,7 +45,7 @@ fn errors(checks: &str) -> Vec<(String, String)> {
             assert_eq!(d.severity, DiagnosticSeverity::Error);
             assert_eq!(d.file, "checks.mz");
             let at = &src[d.span.start as usize..d.span.end as usize];
-            (d.code.clone(), at.to_owned())
+            (d.code.to_string(), at.to_owned())
         })
         .collect()
 }
@@ -661,7 +661,7 @@ fn shipped_examples_declare_only_valid_checks() {
             Err(errs) => {
                 let check_errors: Vec<_> = errs
                     .iter()
-                    .filter(|d| d.code == "E0401" || ("E0410".."E0430").contains(&d.code.as_str()))
+                    .filter(|d| d.code == "E0401" || ("E0410"..="E0423").contains(&d.code.as_str()))
                     .collect();
                 assert!(check_errors.is_empty(), "{name}: {check_errors:#?}");
             }

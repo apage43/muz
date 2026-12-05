@@ -14,7 +14,7 @@ fn a_zone_without_a_path_is_an_error_naming_its_index() {
     let src = "let z = sampler.zones([{ path: \"a.wav\", root_midi: 60 }, { root_midi: 62 }])";
     let error = failure(src);
     assert_eq!(error.kind, EvalErrorKind::ZoneWithoutPath { index: 1 });
-    assert_eq!(error.code(), Some("E0352"));
+    assert_eq!(error.code().map(|c| c.as_str()), Some("E0352"));
     // A derived table whose lookup came back empty or null.
     assert_eq!(
         code("let z = sampler.zones([{ path: \"\", root_midi: 60 }])"),

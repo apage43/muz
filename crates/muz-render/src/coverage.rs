@@ -8,6 +8,7 @@
 use muz_kernels::{EXPRESSION_LANES, InstrumentProfile, instrument_profile};
 use muz_perform::{PerformedPart, lower_part_performed, lower_performed_to_gestures};
 use muz_score::CompiledWorkspace;
+use muz_types::DiagCode;
 use muz_types::{FormSpine, GestureKind, NodeId, SessionTopology};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,11 +47,11 @@ pub enum CoverageKind {
 }
 
 impl CoverageIssue {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self.kind {
-            CoverageKind::UnconsumedLanes { .. } => "W0351",
-            CoverageKind::UnselectedKeyswitch { .. } => "W0352",
-            CoverageKind::UnansweredKeys { .. } => "W0353",
+            CoverageKind::UnconsumedLanes { .. } => DiagCode::W0351,
+            CoverageKind::UnselectedKeyswitch { .. } => DiagCode::W0352,
+            CoverageKind::UnansweredKeys { .. } => DiagCode::W0353,
         }
     }
 }

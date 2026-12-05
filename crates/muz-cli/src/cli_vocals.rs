@@ -3,6 +3,7 @@
 
 use crate::cli_render::{emit_render_warnings, render_error};
 use crate::compile_or_report;
+use crate::errors::compile_failed;
 use anyhow::Result;
 use muz_kernels::write_wav_stereo;
 use muz_perform::lower_part_performed;
@@ -77,7 +78,9 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         }
         let performed =
             lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
-                .map_err(|e| anyhow::anyhow!("lowering vocal part `{part_id}` failed: {e}"))?;
+                .map_err(|e| {
+                    compile_failed(format!("lowering vocal part `{part_id}` failed: {e}"))
+                })?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
             || !part.syllables.is_empty();
         let reqs = build_vocal_synth_requests(

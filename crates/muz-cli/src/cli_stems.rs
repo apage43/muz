@@ -205,7 +205,7 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
         Some(session) => {
             let (output, warnings) = cli_daemon::render(session, &ws, None, vocals, &request, rate)
                 .map_err(cli_daemon::render_failure)?;
-            let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+            let parts = vocal_fallback_parts(warnings.iter().map(|w| w.code));
             let RenderOutput {
                 section,
                 stems,

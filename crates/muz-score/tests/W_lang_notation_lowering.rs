@@ -16,7 +16,7 @@ fn ok(src: &str) -> CompiledWorkspace {
 fn err_codes(src: &str) -> Vec<String> {
     match compile_source_str("probe.mz", src) {
         Ok(_) => panic!("expected an error"),
-        Err(d) => d.into_iter().map(|d| d.code).collect(),
+        Err(d) => d.into_iter().map(|d| d.code.to_string()).collect(),
     }
 }
 

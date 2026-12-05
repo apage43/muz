@@ -2,6 +2,7 @@
 //! and programmatic check assertion records shared between `muz-score` and `muz-perform`.
 
 use crate::eval::{DimHint, Value};
+use muz_types::DiagCode;
 use muz_types::{ByteSpan, DefId, ScoreTick, Seconds, StrumDirection, TickSpan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,12 +212,12 @@ pub fn readable_number(value: f64) -> String {
 }
 
 impl ModifierError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::NotAModifier { .. } => "E0355",
-            Self::UnknownSynthOption { .. } => "E0356",
-            Self::OutOfRange { .. } => "E0358",
-            Self::InvalidFunction { .. } => "E0552",
+            Self::NotAModifier { .. } => DiagCode::E0355,
+            Self::UnknownSynthOption { .. } => DiagCode::E0356,
+            Self::OutOfRange { .. } => DiagCode::E0358,
+            Self::InvalidFunction { .. } => DiagCode::E0552,
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Typed render errors and warnings. Codes come from the muz-render range
-//! (E0520-E0539, W0362-W0369), plus the instrument coverage warnings
+//! (E0520-E0533, W0362-W0369), plus the instrument coverage warnings
 //! W0351-W0353 whose text `coverage.rs` builds and the clipped-file warning
 //! W0354; other message text is built here and nowhere else.
 
@@ -9,6 +9,7 @@ use muz_kernels::KernelError;
 use muz_perform::PerformError;
 use muz_plugins::vocal_runner::{VocalError, VocalFallbackReason};
 use muz_plugins::{HostError, IsolationError, PluginError};
+use muz_types::{DiagCode, Diagnostic};
 use muz_types::{GateMetric, GateSeverity, NodeId};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,22 +95,27 @@ pub enum RenderError {
 }
 
 impl RenderError {
-    pub fn code(&self) -> &'static str {
+    /// The error as a diagnostic that points at no source.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        Diagnostic::unplaced(self.code(), self.to_string())
+    }
+
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::Perform { .. } => "E0520",
-            Self::Device(_) => "E0521",
-            Self::VocalRequest { .. } | Self::Vocal { .. } => "E0522",
-            Self::Graph(_) => "E0523",
-            Self::NonFinite { .. } => "E0524",
-            Self::Render(_) => "E0525",
-            Self::UnknownSection { .. } => "E0526",
-            Self::AmbiguousSection { .. } => "E0527",
-            Self::UnknownCapture { .. } => "E0528",
-            Self::LatencyUnsettled { .. } => "E0529",
-            Self::PluginRestart { .. } => "E0530",
-            Self::Cancelled => "E0531",
-            Self::Plugin { .. } => "E0532",
-            Self::Capture { .. } => "E0533",
+            Self::Perform { .. } => DiagCode::E0520,
+            Self::Device(_) => DiagCode::E0521,
+            Self::VocalRequest { .. } | Self::Vocal { .. } => DiagCode::E0522,
+            Self::Graph(_) => DiagCode::E0523,
+            Self::NonFinite { .. } => DiagCode::E0524,
+            Self::Render(_) => DiagCode::E0525,
+            Self::UnknownSection { .. } => DiagCode::E0526,
+            Self::AmbiguousSection { .. } => DiagCode::E0527,
+            Self::UnknownCapture { .. } => DiagCode::E0528,
+            Self::LatencyUnsettled { .. } => DiagCode::E0529,
+            Self::PluginRestart { .. } => DiagCode::E0530,
+            Self::Cancelled => DiagCode::E0531,
+            Self::Plugin { .. } => DiagCode::E0532,
+            Self::Capture { .. } => DiagCode::E0533,
         }
     }
 
@@ -321,19 +327,24 @@ pub struct KeyswitchMiss {
 }
 
 impl RenderWarning {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> DiagCode {
         match self {
-            Self::PluginAutomation { .. } => "W0362",
-            Self::VocalBuiltin { .. } => "W0363",
-            Self::VocalBackendFailed { .. } => "W0364",
-            Self::AutoInstrumented { .. } => "W0365",
-            Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint(_) => "W0366",
-            Self::PartNotPerformed { .. } => "W0367",
-            Self::VocalPreviewUnavailable { .. } => "W0368",
-            Self::UnansweredNotes { .. } => "W0369",
+            Self::PluginAutomation { .. } => DiagCode::W0362,
+            Self::VocalBuiltin { .. } => DiagCode::W0363,
+            Self::VocalBackendFailed { .. } => DiagCode::W0364,
+            Self::AutoInstrumented { .. } => DiagCode::W0365,
+            Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint(_) => DiagCode::W0366,
+            Self::PartNotPerformed { .. } => DiagCode::W0367,
+            Self::VocalPreviewUnavailable { .. } => DiagCode::W0368,
+            Self::UnansweredNotes { .. } => DiagCode::W0369,
             Self::Coverage(issue) => issue.code(),
-            Self::Clipped { .. } => "W0354",
+            Self::Clipped { .. } => DiagCode::W0354,
         }
+    }
+
+    /// The warning as a diagnostic that points at no source.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        Diagnostic::unplaced(self.code(), self.to_string())
     }
 }
 

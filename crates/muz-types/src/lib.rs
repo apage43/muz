@@ -1906,18 +1906,74 @@ mod schema {
         pub gates: Vec<GateDecl>,
     }
 
+    /// A compiler, check or render diagnostic: a registered code, its
+    /// severity, where it points and its message.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Diagnostic {
-        pub code: String,
+        pub code: DiagCode,
         pub severity: DiagnosticSeverity,
+        /// The file it points into; empty when it points at no source.
         pub file: String,
         pub span: ByteSpan,
         pub message: String,
+    }
+
+    impl Diagnostic {
+        /// A diagnostic raised with its code's registered severity.
+        pub fn new(
+            code: DiagCode,
+            file: impl Into<String>,
+            span: ByteSpan,
+            message: impl Into<String>,
+        ) -> Self {
+            Self {
+                code,
+                severity: code.severity(),
+                file: file.into(),
+                span,
+                message: message.into(),
+            }
+        }
+
+        /// A diagnostic that points at no source (a render or daemon
+        /// warning, say).
+        pub fn unplaced(code: DiagCode, message: impl Into<String>) -> Self {
+            Self::new(code, String::new(), ByteSpan::default(), message)
+        }
+    }
+
+    impl DiagnosticSeverity {
+        /// The word a diagnostic of this severity is shown with.
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Error => "error",
+                Self::Warning => "warning",
+                Self::Note => "note",
+            }
+        }
+    }
+
+    /// The first line of a diagnostic: `level[code]: message`.
+    impl core::fmt::Display for Diagnostic {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(
+                f,
+                "{}[{}]: {}",
+                self.severity.label(),
+                self.code,
+                self.message
+            )
+        }
     }
 }
 
 #[cfg(feature = "alloc")]
 pub use schema::*;
+
+#[cfg(feature = "alloc")]
+pub mod diagnostic_codes;
+#[cfg(feature = "alloc")]
+pub use diagnostic_codes::{DiagCode, RETIRED_CODES};
 
 #[cfg(feature = "alloc")]
 pub mod devices;
