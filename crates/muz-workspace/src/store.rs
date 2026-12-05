@@ -1224,7 +1224,7 @@ impl CollaborationStore {
         &self,
         files: &[(PathBuf, Vec<u8>)],
         change: &ChangeRecord,
-        mut edits: BTreeMap<PathBuf, String>,
+        edits: BTreeMap<PathBuf, String>,
     ) -> Result<Vec<Update>> {
         let target = self.check_target_file(change)?;
         if let Some(rel) = &target
@@ -1237,11 +1237,102 @@ impl CollaborationStore {
                 }
             );
         }
+        let narrowed = self.track_param_files(files, target.as_ref(), change, &edits);
+        self.resolve_in(files, target.as_ref(), change, edits, narrowed.as_deref())
+    }
+
+    /// The file declaring the track each mutation edits a parameter of, when every mutation of
+    /// `change` is such an edit, the file sits beside a `spine.mz`, and it is the only file in the
+    /// tree declaring that name and one the target loads, so that it is the file the general
+    /// resolution would pick. A part file of a spine-first piece sees only the spine and its own
+    /// imports, and such an edit replaces or inserts one literal in one track declaration, which
+    /// no other part file can observe: it is resolved and validated against the spine and that
+    /// file alone (`compile_target` of the file) instead of compiling the whole piece twice. Bus
+    /// edits need every track feeding the bus, and `let`s and patches can be used anywhere, so
+    /// they never narrow.
+    fn track_param_files(
+        &self,
+        files: &[(PathBuf, Vec<u8>)],
+        target: Option<&PathBuf>,
+        change: &ChangeRecord,
+        edits: &BTreeMap<PathBuf, String>,
+    ) -> Option<Vec<PathBuf>> {
+        use muz_syntax::ast::Item;
+        let mut out = Vec::new();
+        for mutation in &change.mutations {
+            let ChangeMutation::Param(op) = mutation else {
+                return None;
+            };
+            let anchor = op.node_path.split('.').next().unwrap_or("");
+            let mut found = None;
+            for (rel, data) in files {
+                let src = match edits.get(rel) {
+                    Some(s) => s.as_str(),
+                    None => std::str::from_utf8(data).ok()?,
+                };
+                if anchor.is_empty() || !src.contains(anchor) {
+                    continue;
+                }
+                // Decide before parsing: a file without a spine beside it never narrows.
+                let dir = rel.parent().unwrap_or(Path::new(""));
+                if !self.root.join(dir).join("spine.mz").is_file() {
+                    return None;
+                }
+                let parsed = muz_syntax::parse(&rel.display().to_string(), src);
+                if !muz_score::lens::declares_anchor(&parsed.file, mutation) {
+                    continue;
+                }
+                let only_tracks = parsed.file.items.iter().all(|item| match item {
+                    Item::Bus(d) => d.name.name != anchor,
+                    Item::Patch(d) => d.name.name != anchor,
+                    Item::Let(d) => d.name.name != anchor,
+                    _ => true,
+                });
+                let clean = !parsed
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == muz_types::DiagnosticSeverity::Error);
+                if found.is_some() || !only_tracks || !clean {
+                    return None;
+                }
+                found = Some(rel);
+            }
+            let file = found?;
+            let dir = file.parent().unwrap_or(Path::new(""));
+            let loaded = match target {
+                None => true,
+                Some(t) if t.extension().is_some_and(|e| e == "mz") => {
+                    t == file
+                        || (file.file_name().is_some_and(|n| n == "spine.mz")
+                            && t.parent() == Some(dir))
+                }
+                Some(t) => t == dir,
+            };
+            if !loaded {
+                return None;
+            }
+            out.push(file.clone());
+        }
+        Some(out)
+    }
+
+    /// [`Self::resolve_over`] once the target is checked. With `narrowed` (from
+    /// [`Self::track_param_files`]) anchors resolve among those files and each compiles alone
+    /// with its spine; otherwise they resolve among the files the target loads.
+    fn resolve_in(
+        &self,
+        files: &[(PathBuf, Vec<u8>)],
+        target: Option<&PathBuf>,
+        change: &ChangeRecord,
+        mut edits: BTreeMap<PathBuf, String>,
+        narrowed: Option<&[PathBuf]>,
+    ) -> Result<Vec<Update>> {
         // Compile contexts by entry (see `entry_for`). Anchors resolve among the files the target
         // loads; older records without a target resolve across the whole tree.
         let mut contexts: BTreeMap<PathBuf, CompiledWorkspace> = BTreeMap::new();
-        let candidates: Vec<&PathBuf> = match &target {
-            Some(rel) => {
+        let candidates: Vec<&PathBuf> = match (narrowed, target) {
+            (Some(narrowed), _) => narrowed.iter().collect(),
+            (None, Some(rel)) => {
                 let ws = self.compile_entry(rel)?;
                 let loaded: Vec<&PathBuf> = files
                     .iter()
@@ -1256,7 +1347,7 @@ impl CollaborationStore {
                 contexts.insert(rel.clone(), ws);
                 loaded
             }
-            None => files.iter().map(|(p, _)| p).collect(),
+            (None, None) => files.iter().map(|(p, _)| p).collect(),
         };
         let original: BTreeMap<&PathBuf, &[u8]> =
             files.iter().map(|(p, d)| (p, d.as_slice())).collect();
@@ -1280,6 +1371,10 @@ impl CollaborationStore {
                         }
                     })?,
                 };
+                // A file that never spells the name cannot declare it; skip parsing it.
+                if !anchor.is_empty() && !src.contains(anchor.as_str()) {
+                    continue;
+                }
                 let parsed = muz_syntax::parse(&rel.display().to_string(), src);
                 if muz_score::lens::declares_anchor(&parsed.file, mutation) {
                     if parsed
@@ -1307,7 +1402,10 @@ impl CollaborationStore {
                     .into());
                 }
             };
-            let entry = self.entry_for(target.as_ref(), &file, mutation);
+            let entry = match narrowed {
+                Some(_) => file.clone(),
+                None => self.entry_for(target, &file, mutation),
+            };
             if !contexts.contains_key(&entry) {
                 let ws = self.compile_entry(&entry)?;
                 contexts.insert(entry.clone(), ws);
@@ -1461,3 +1559,8 @@ mod D_store_lens_verify;
 #[allow(non_snake_case)]
 #[path = "W_desk_store.rs"]
 mod W_desk_store;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "W_desk_apply_time.rs"]
+mod W_desk_apply_time;
