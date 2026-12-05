@@ -226,6 +226,9 @@ fn an_operator_at_the_start_of_a_line_does_not_continue_a_statement() {
     };
     assert!(matches!(&f.body[0], Stmt::Let(l) if matches!(l.value.kind, ExprKind::Ident(_))));
     assert!(matches!(fn_tail(&out, 0), ExprKind::Unary { op: UnaryOp::Neg, .. }));
+    // A signed line that is not the block's value would be silently dropped: reported.
+    let out = p("fn f(a) {\n  let x = a\n    - 1\n  x\n}\n");
+    assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
     // At top level the stray comparator is reported instead of joining the `let`.
     let out = p("let u = 5\n  < 6\n");
     assert!(!out.diagnostics.is_empty());

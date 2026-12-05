@@ -37,6 +37,7 @@ const CASES: &[(&str, &str, &str)] = &[
     ("E0137", "t.mz", "part v : Vocal(tone = \"x\") { score { | c4:w | } }\n"),
     ("E0138", "t.mz", "form a:0\n"),
     ("E0139", "t.mz", "meter 4/4, a [bar 2..3]: 3/4\n"),
+    ("E0141", "t.mz", "fn f(a) {\n  let b = a\n  -1\n  b\n}\n"),
 ];
 
 #[test]

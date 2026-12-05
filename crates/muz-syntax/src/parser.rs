@@ -1291,6 +1291,23 @@ impl<'a> Parser<'a> {
                         if !has_semi && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
                             tail = Some(Box::new(expr));
                         } else {
+                            // A line break ends a statement, so `let x = a` followed by a
+                            // line `- b` is two statements and the second value is dropped.
+                            // That is almost always a continuation written the wrong way.
+                            if let ExprKind::Unary {
+                                op: UnaryOp::Neg | UnaryOp::Pos,
+                                ..
+                            } = expr.kind
+                            {
+                                let sign = &self.src[expr.span.start as usize..][..1];
+                                self.error(
+                                    "E0141",
+                                    expr.span,
+                                    format!(
+                                        "this line is a separate statement starting with `{sign}`, and its value is discarded; to continue the previous line, end that line with the operator or wrap the expression in parentheses"
+                                    ),
+                                );
+                            }
                             stmts.push(Stmt::Expr(expr));
                         }
                     }
