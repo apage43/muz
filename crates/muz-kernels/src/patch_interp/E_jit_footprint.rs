@@ -35,7 +35,10 @@ fn a_string_owns_its_delay_slot() {
 
     let mut ops = head();
     ops.extend([string(0), string(0)]);
-    assert_eq!(validate(&program(ops, 1)), Err(PatchError::InvalidProgram));
+    assert_eq!(
+        validate(&program(ops, 1)),
+        Err(PatchError::InvalidProgram { op: Some(3) })
+    );
 
     let mut ops = head();
     ops.extend([
@@ -47,7 +50,10 @@ fn a_string_owns_its_delay_slot() {
             interp: 0,
         },
     ]);
-    assert_eq!(validate(&program(ops, 1)), Err(PatchError::InvalidProgram));
+    assert_eq!(
+        validate(&program(ops, 1)),
+        Err(PatchError::InvalidProgram { op: Some(3) })
+    );
 }
 
 // Each row of the table is checked the same way: a register read must name an
@@ -66,7 +72,10 @@ fn register_reads_must_precede_the_reader() {
         ],
         0,
     );
-    assert_eq!(validate(&forward), Err(PatchError::InvalidProgram));
+    assert_eq!(
+        validate(&forward),
+        Err(PatchError::InvalidProgram { op: Some(1) })
+    );
     let deferred = program(
         vec![
             PatchOp::Const(0.5),

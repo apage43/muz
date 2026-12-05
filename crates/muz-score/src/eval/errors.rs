@@ -206,6 +206,12 @@ pub enum EvalErrorKind {
         function: String,
         limit: usize,
     },
+    /// A patch compile error for one instance (a `muz-sema` patch diagnostic).
+    Patch {
+        code: &'static str,
+        patch: String,
+        message: String,
+    },
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -251,6 +257,7 @@ impl EvalErrorKind {
             Self::NotAModifier { .. } => "E0353",
             Self::PerformFn(e) => e.code(),
             Self::RecursionLimit { .. } => "E0357",
+            Self::Patch { code, .. } => code,
             Self::Other => return None,
         })
     }
@@ -485,6 +492,7 @@ impl EvalErrorKind {
             Self::RecursionLimit { function, limit } => format!(
                 "calling `{function}` would nest more than {limit} function calls; a recursion that never reaches its base case?"
             ),
+            Self::Patch { patch, message, .. } => format!("patch `{patch}`: {message}"),
             Self::Other => String::new(),
         }
     }

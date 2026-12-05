@@ -113,8 +113,25 @@ fn unknown_field_access_is_error() {
     expect_one(&src, "E0231", "`o` has no field `nonexistent_field`");
     let src = wrap("  out stereo(osc.saw(note.freq).level)");
     expect_one(&src, "E0231", "no field `level`");
+    // An unbound root may be an imported module the first pass cannot see; the complete
+    // compile, which is given the module's bindings, reports it.
     let src = wrap("  out stereo(nomod.thing)");
-    expect_one(&src, "E0203", "undefined identifier `nomod`");
+    assert!(diags(&src).is_empty(), "{:#?}", diags(&src));
+    let mut ds = Vec::new();
+    compile_patch_with_extern(
+        "probe.mz",
+        &patch_decl(&src, "p"),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &PatchExternData {
+            complete: true,
+            ..PatchExternData::default()
+        },
+        &mut ds,
+    );
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(ds[0].code, "E0203", "{ds:#?}");
+    assert!(ds[0].message.contains("undefined identifier `nomod`"));
 }
 
 #[test]

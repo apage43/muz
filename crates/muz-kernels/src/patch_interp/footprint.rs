@@ -224,7 +224,7 @@ pub(crate) fn footprint(op: &PatchOp, p: &PatchProgram) -> Footprint {
         } => Footprint::reads(&[delay_s])
             .delay(delay_slot)
             .node(matches!(interp, 1 | 2))
-            .when(max_s.is_finite() && max_s >= 0. && interp <= 2),
+            .when((0. ..=super::MAX_DELAY_READ_S).contains(&max_s) && interp <= 2),
         DelayWrite {
             delay_slot,
             input,

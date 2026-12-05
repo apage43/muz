@@ -26,7 +26,7 @@ fn a_refused_program_is_an_error_naming_the_stage() {
         FAIL_AT.set(Some(stage));
         let result = PatchJitKernel::new(NodeId(1), 48_000, program());
         FAIL_AT.set(None);
-        assert_eq!(result.err(), Some(PatchError::Jit(stage)));
+        assert_eq!(result.err(), Some(PatchError::Jit { stage, op: None }));
     }
     // Nothing else is wrong with the program, and a caller that wants it
     // interpreted asks for that by name.
@@ -49,7 +49,7 @@ fn an_invalid_program_never_reaches_the_code_generator() {
     p.out_left = 2;
     assert_eq!(
         PatchJitKernel::new(NodeId(1), 48_000, p).err(),
-        Some(PatchError::InvalidProgram)
+        Some(PatchError::InvalidProgram { op: None })
     );
     // Node indices that do not fit the plan's arena are refused as well.
     let p = PatchProgram {
@@ -68,11 +68,11 @@ fn an_invalid_program_never_reaches_the_code_generator() {
     };
     assert_eq!(
         Native::compile(&p, &[0, 0], 0, &[], &Assets::new(&p).unwrap()).err(),
-        Some(PatchError::InvalidProgram)
+        Some(PatchError::InvalidProgram { op: Some(1) })
     );
     assert_eq!(
         Native::compile(&p, &[0], 1, &[], &Assets::new(&p).unwrap()).err(),
-        Some(PatchError::InvalidProgram)
+        Some(PatchError::InvalidProgram { op: None })
     );
     assert!(Native::compile(&p, &[0, 0], 1, &[], &Assets::new(&p).unwrap()).is_ok());
 }

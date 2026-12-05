@@ -34,12 +34,15 @@ mod lanes;
 pub(crate) use lanes::lane_dim;
 mod lower_fn;
 mod modifiers;
+mod patch_instance;
 mod signatures;
 mod units;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use modifiers::{Arg, MODIFIER_NAMES};
 pub use modifiers::{ModifierSource, PatternScope};
+use patch_instance::CallArgSpans;
+pub use patch_instance::PatchSource;
 use signatures::Sig;
 
 /// Function calls and expression levels one evaluation may nest on an
@@ -1112,7 +1115,11 @@ pub enum Value {
     Modifier(PerformModifier),
     PatchRef {
         name: String,
+        /// The patch compiled with its declared defaults.
         compiled: Rc<CompiledPatch>,
+        /// The declaration, so that each call compiles its own instance; `None` when the
+        /// patch failed to compile (the error is already reported).
+        source: Option<Rc<PatchSource>>,
     },
 }
 
@@ -1316,6 +1323,11 @@ pub struct Evaluator {
     /// Declared dimension of each parameter of every `patch` by name; `None`
     /// when two loaded files declare patches of one name differently.
     patch_param_dims: BTreeMap<String, Option<Vec<DimHint>>>,
+    /// Argument spans of the call whose arguments `eval_args` evaluated last, for
+    /// patch-constructor diagnostics.
+    last_call_args: Option<CallArgSpans>,
+    /// Computed patch tables by (module, call span, instance parameter values).
+    computed_table_cache: BTreeMap<(String, (u32, u32), String), Value>,
 }
 
 impl Evaluator {
@@ -1347,6 +1359,8 @@ impl Evaluator {
             entry_call_sites: Vec::new(),
             builtin_modifier_first: false,
             patch_param_dims: BTreeMap::new(),
+            last_call_args: None,
+            computed_table_cache: BTreeMap::new(),
         }
     }
 
@@ -2598,7 +2612,13 @@ impl Evaluator {
     ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
         let mut pos = Vec::new();
         let mut named = BTreeMap::new();
+        let mut spans = CallArgSpans::default();
         for a in args {
+            if let Some(n) = &a.name {
+                spans.named.insert(n.name.clone(), (a.span, a.value.span));
+            } else {
+                spans.pos.push(a.value.span);
+            }
             let arg_name = a.name.as_ref().map(|n| n.name.as_str());
             let v = match &a.value.kind {
                 ExprKind::Ident(word) if symbol_word_for(callee, arg_name, pos.len(), word) => {
@@ -2617,6 +2637,7 @@ impl Evaluator {
                 pos.push(v);
             }
         }
+        self.last_call_args = Some(spans);
         Ok((pos, named))
     }
 
@@ -2827,6 +2848,7 @@ impl Evaluator {
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<Value, String> {
+        self.last_call_args = None;
         self.invoke_named("function", callee, pos, named)
     }
 
@@ -2837,6 +2859,7 @@ impl Evaluator {
         if let Value::Closure(cl) = &func {
             pos.truncate(cl.params.len());
         }
+        self.last_call_args = None;
         self.invoke_named("function", func, pos, BTreeMap::new())
     }
 
@@ -2895,14 +2918,24 @@ impl Evaluator {
                 self.depth -= 1;
                 res
             }
-            Value::PatchRef { name, compiled } => {
+            Value::PatchRef {
+                name,
+                compiled,
+                source,
+            } => {
+                let spans = self
+                    .last_call_args
+                    .take()
+                    .filter(|s| s.matches(pos.len(), &named));
                 let spec = &compiled.device_spec;
                 if pos.len() > spec.params.len() {
-                    return self.fail(EvalErrorKind::TooManyArguments {
+                    let at = spans.as_ref().map(|s| s.pos[spec.params.len()]);
+                    let r = self.fail(EvalErrorKind::TooManyArguments {
                         callee: name,
                         max: spec.params.len(),
                         found: pos.len(),
                     });
+                    return self.at_arg(r, at);
                 }
                 let mut param_values: Vec<(ParamIdx, f32)> = spec
                     .params
@@ -2911,48 +2944,68 @@ impl Evaluator {
                     .collect();
                 let mut vm = None;
                 let mut given: BTreeSet<ParamIdx> = BTreeSet::new();
+                // Call-site values by parameter id, for the instance compile.
+                let mut instance: Vec<(String, Value, Option<ByteSpan>)> = Vec::new();
                 for (idx, v) in pos.iter().enumerate() {
                     let ps = &spec.params[idx];
                     given.insert(ps.index);
-                    if let Some(f) = self.device_param(spec, ps, &ps.id, v)? {
+                    let at = spans.as_ref().map(|s| s.pos[idx]);
+                    let r = self.device_param(spec, ps, &ps.id, v);
+                    if let Some(f) = self.at_arg(r, at)? {
                         set_param(&mut param_values, ps.index, f);
+                        instance.push((ps.id.clone(), v.clone(), at));
                     }
                 }
                 for (k, v) in &named {
+                    let (arg_at, value_at) = match spans.as_ref().and_then(|s| s.named.get(k)) {
+                        Some(&(a, v)) => (Some(a), Some(v)),
+                        None => (None, None),
+                    };
                     if k == "voice_mode" {
                         vm = parse_voice_mode(v);
                         if vm.is_none() {
-                            return self.fail(EvalErrorKind::ArgumentType {
+                            let r = self.fail(EvalErrorKind::ArgumentType {
                                 callee: name,
                                 name: k.clone(),
                                 expected: "Poly, Mono, MonoLegato or PolyLegato",
                                 found: v.type_name(),
                             });
+                            return self.at_arg(r, value_at);
                         }
                         continue;
                     }
                     let Some(pidx) = resolve_param_idx(spec, k) else {
-                        return self.fail(EvalErrorKind::UnknownArgument {
+                        let r = self.fail(EvalErrorKind::UnknownArgument {
                             callee: name,
                             name: k.clone(),
                             accepted: spec.params.iter().map(|p| p.id.clone()).collect(),
                         });
+                        return self.at_arg(r, arg_at);
                     };
                     if !given.insert(pidx) {
-                        return self.fail(EvalErrorKind::DuplicateArgument {
+                        let r = self.fail(EvalErrorKind::DuplicateArgument {
                             callee: name,
                             name: k.clone(),
                         });
+                        return self.at_arg(r, arg_at);
                     }
                     let ps = spec
                         .params
                         .iter()
                         .find(|p| p.index == pidx)
                         .expect("resolved parameter exists");
-                    if let Some(f) = self.device_param(spec, ps, k, v)? {
+                    let r = self.device_param(spec, ps, k, v);
+                    if let Some(f) = self.at_arg(r, value_at)? {
                         set_param(&mut param_values, pidx, f);
+                        instance.push((ps.id.clone(), v.clone(), value_at));
                     }
                 }
+                // Each call compiles its own instance, so values read in compile-time
+                // operator slots and computed tables are this call's.
+                let compiled = match &source {
+                    Some(src) => Rc::new(self.compile_patch_call(src, &instance)?),
+                    None => compiled,
+                };
                 Ok(Value::Device(Rc::new(DeviceVal {
                     short_name: name,
                     spec: compiled.device_spec.clone(),
@@ -8154,7 +8207,7 @@ fn flatten_rack_chain(items: &[Value], out: &mut Vec<Value>) {
     for item in items {
         match item {
             Value::List(nested) => flatten_rack_chain(nested, out),
-            Value::PatchRef { name, compiled } => out.push(Value::device(
+            Value::PatchRef { name, compiled, .. } => out.push(Value::device(
                 DeviceVal::from_compiled_patch(name.clone(), (**compiled).clone()),
             )),
             other => out.push(other.clone()),
@@ -8169,7 +8222,7 @@ pub fn collect_fx_device_vals(val: &Value, out: &mut Vec<DeviceVal>) -> Result<(
             out.push((**d).clone());
             Ok(())
         }
-        Value::PatchRef { name, compiled } => {
+        Value::PatchRef { name, compiled, .. } => {
             out.push(DeviceVal::from_compiled_patch(
                 name.clone(),
                 (**compiled).clone(),
@@ -8305,6 +8358,7 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
         Value::PatchRef {
             name: pname,
             compiled,
+            ..
         } => Ok(KitPadVal {
             name: name.to_owned(),
             midi_note: default_note,
@@ -8390,6 +8444,7 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
                     Value::PatchRef {
                         name: pname,
                         compiled,
+                        ..
                     } => KitPadSourceVal::Device(Box::new(DeviceVal::from_compiled_patch(
                         pname.clone(),
                         (**compiled).clone(),

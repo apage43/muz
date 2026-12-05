@@ -1,0 +1,260 @@
+#![allow(non_snake_case)]
+//! Sample zones read by native code are bit-identical to the interpreter, on the shape of
+//! the sampler-pack patches (two channel readers over a key- and velocity-split zone table,
+//! filtered and enveloped) and on every zone option: loops, reverse, one-shot, stretch,
+//! offsets and ends, a file at another sample rate, and out-of-range pitch and speed.
+
+use muz_kernels::{PatchJitKernel, VoicePatchKernel, write_wav_stereo};
+use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob};
+use muz_sema::QueryDb;
+use muz_types::*;
+use std::path::Path;
+
+const RATE: u32 = 48_000;
+
+fn noise(i: usize) -> f32 {
+    let mut x = (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x85eb_ca6b;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2c1b_3c6d);
+    x ^= x >> 12;
+    (x as f32 / u32::MAX as f32) * 2. - 1.
+}
+
+/// Three sample files: 48 kHz, 44.1 kHz and a longer 48 kHz one.
+fn files(dir: &Path) -> Vec<String> {
+    [(3000usize, RATE), (1700, 44_100), (5000, RATE)]
+        .into_iter()
+        .enumerate()
+        .map(|(k, (len, rate))| {
+            let path = dir.join(format!("z{k}.wav"));
+            let l: Vec<f32> = (0..len).map(|i| noise(i + k * 7919)).collect();
+            let r: Vec<f32> = l.iter().map(|x| 0.3 - x * 0.7).collect();
+            write_wav_stereo(&path, rate, &l, &r).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+fn note_on(at: usize, slot: u16, tone: u64, pitch: f64, velocity: f32) -> GestureEvent {
+    GestureEvent {
+        sample_offset: at as u32,
+        kind: GestureKind::NoteOn {
+            voice_slot: slot,
+            voicing_id: DefId(tone),
+            tone_id: DefId(tone),
+            pitch_midi: pitch,
+            velocity,
+        },
+    }
+}
+
+fn note_off(at: usize, slot: u16, tone: u64) -> GestureEvent {
+    GestureEvent {
+        sample_offset: at as u32,
+        kind: GestureKind::NoteOff {
+            voice_slot: slot,
+            tone_id: DefId(tone),
+            release_velocity: 0.,
+        },
+    }
+}
+
+fn render(k: &mut dyn AudioKernel, frame: usize, n: usize, events: &[GestureEvent]) -> Vec<u32> {
+    let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
+    let z = vec![0f32; n];
+    k.process(
+        TransportSlice {
+            start_frame: frame as u64,
+            start_tick: ScoreTick(0),
+            end_tick: ScoreTick(0),
+            frames: n as u32,
+        },
+        events,
+        &mut AudioBlock {
+            inputs: &[&z, &z],
+            sidechain: &[],
+            outputs: &mut [&mut l, &mut r],
+            frames: n,
+            sample_rate: RATE,
+        },
+    );
+    l.iter().chain(&r).map(|x| x.to_bits()).collect()
+}
+
+fn snapshot<K: SnapshotBlob>(k: &K) -> Vec<u8> {
+    let mut bytes = vec![0; k.snapshot_byte_len()];
+    k.write_snapshot(RATE, &mut bytes).unwrap();
+    bytes
+}
+
+/// Plays a phrase through both backends and requires identical output and state. Halfway,
+/// each backend continues from the other's snapshot.
+fn same(name: &str, p: &PatchProgram) {
+    let mut interpreted = VoicePatchKernel::new(NodeId(1), RATE, p.clone()).unwrap();
+    let mut compiled = PatchJitKernel::new(NodeId(1), RATE, p.clone()).unwrap();
+    assert_eq!(compiled.jit_report().interpreted_ops, 0, "{name}");
+    // Velocities either side of the 89/90 layer split, rounding included.
+    let notes = [
+        (40.2, 0.5),
+        (50.0, 0.95),
+        (44.5, 89. / 127.),
+        (45.5, 89.5 / 127.),
+        (46.0, 89.49 / 127.),
+        (47.4, 90. / 127.),
+        (61.0, 0.6),
+        (66.7, 0.3),
+        (75.0, 0.8),
+        (120.0, 1.0),
+        (-3.0, 0.2),
+        (f64::from(f32::MAX), 0.7),
+    ];
+    let (mut frame, mut sounding) = (0, 0usize);
+    for block in 0..144 {
+        let n = [256, 7, 1024, 1, 129, 640][block % 6];
+        let mut events = vec![];
+        if block % 6 == 0 {
+            let (pitch, velocity) = notes[(block / 6) % notes.len()];
+            let slot = (block / 6) as u16 % 3;
+            events.push(note_on(0, slot, block as u64, pitch, velocity));
+        }
+        if block % 6 == 3 && block >= 6 {
+            let slot = ((block - 3) / 6) as u16 % 3;
+            events.push(note_off(0, slot, (block - 3) as u64));
+        }
+        let a = render(&mut interpreted, frame, n, &events);
+        let b = render(&mut compiled, frame, n, &events);
+        if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+            panic!(
+                "{name}: block {block} sample {i}: interpreted {:?}, compiled {:?}",
+                f32::from_bits(a[i]),
+                f32::from_bits(b[i])
+            );
+        }
+        sounding += a.iter().filter(|&&x| x != 0).count();
+        frame += n;
+        if block == 72 {
+            let (sa, sb) = (snapshot(&interpreted), snapshot(&compiled));
+            assert_eq!(sa, sb, "{name}: snapshots");
+            interpreted.read_snapshot(RATE, &sb).unwrap();
+            compiled.read_snapshot(RATE, &sa).unwrap();
+        }
+    }
+    assert_eq!(snapshot(&interpreted), snapshot(&compiled), "{name}: state");
+    assert!(
+        sounding > 1000,
+        "{name}: the phrase sounds ({sounding} samples)"
+    );
+}
+
+#[test]
+fn W_patch_sampler_pack_patch_reads_zones_natively() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = files(dir.path());
+    let src = format!(
+        "patch expressive(tone: Freq = 6.0kHz) : Instrument {{\n  \
+         let zones = [\n    \
+         {{ path: \"{a}\", root_midi: 40.002353, lokey: 0, hikey: 47, lovel: 0, hivel: 89, offset_s: 0.004955, gain_db: 22.3459 }},\n    \
+         {{ path: \"{b}\", root_midi: 43.996735, lokey: 0, hikey: 47, lovel: 90, hivel: 127, gain_db: 16.2637 }},\n    \
+         {{ path: \"{c}\", root_midi: 60.000794, lokey: 48, hikey: 67, offset_s: 0.029898, gain_db: 26.0151 }},\n    \
+         {{ path: \"{a}\", root_midi: 72.5, lokey: 68, hikey: 127, gain_db: 13.1672 }}\n  \
+         ]\n  \
+         node sig_l = zone_reader(zones, channel = 0, speed = 1.0)\n  \
+         node sig_r = zone_reader(zones, channel = 1, speed = 1.0)\n  \
+         node cut = clamp(tone * exp2(note.pressure * 1.2 + note.brightness * 0.8), 180Hz, 14kHz)\n  \
+         node flt_l = filter.svf_lp(sig_l, cut, q = 0.72)\n  \
+         node flt_r = filter.svf_lp(sig_r, cut, q = 0.72)\n  \
+         node env = env.adsr(25ms, 220ms, 86%, 240ms)\n  \
+         out stereo(flt_l * env * note.vel, flt_r * env * note.vel)\n}}\n",
+        a = f[0],
+        b = f[1],
+        c = f[2],
+    );
+    let a = QueryDb::check_source_once("pack.mz", &src);
+    assert!(a.diagnostics.is_empty(), "{:#?}", a.diagnostics);
+    let program = &a.patches["expressive"].program;
+    assert_eq!(program.sample_zones.len(), 8);
+    same("pack", program);
+}
+
+#[test]
+fn W_patch_every_zone_option_reads_natively() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = files(dir.path());
+    let zone = |k: usize| SampleZoneSpec {
+        path: f[k].clone(),
+        ..SampleZoneSpec::default()
+    };
+    let zones = vec![
+        SampleZoneSpec {
+            hikey: 59,
+            hivel: 89,
+            root_midi: 57.3,
+            offset_s: 0.004,
+            end_s: Some(0.03),
+            gain_db: 6.5,
+            ..zone(0)
+        },
+        SampleZoneSpec {
+            hikey: 59,
+            lovel: 90,
+            root_midi: 55.,
+            loop_bounds_s: Some((0.01, 0.03)),
+            ..zone(1)
+        },
+        SampleZoneSpec {
+            lokey: 60,
+            hikey: 64,
+            root_midi: 62.,
+            reverse: true,
+            end_s: Some(0.08),
+            ..zone(2)
+        },
+        SampleZoneSpec {
+            lokey: 65,
+            hikey: 70,
+            root_midi: 66.5,
+            one_shot: true,
+            loop_bounds_s: Some((0.02, 0.05)),
+            stretch: 1.7,
+            ..zone(2)
+        },
+        SampleZoneSpec {
+            lokey: 71,
+            root_midi: 90.,
+            reverse: true,
+            loop_bounds_s: Some((0.005, 0.02)),
+            stretch: 0.,
+            ..zone(0)
+        },
+    ];
+    for speed in [1., 0.37, 1.6, 2.9, -1., 80., f32::NAN] {
+        let p = PatchProgram {
+            state_f32_slots: 12,
+            ops: vec![
+                PatchOp::Const(speed),
+                PatchOp::ZoneReader {
+                    state_slot: 0,
+                    channel: 0,
+                    speed: 0,
+                },
+                PatchOp::ZoneReader {
+                    state_slot: 4,
+                    channel: 1,
+                    speed: 0,
+                },
+                PatchOp::ZoneReader {
+                    state_slot: 8,
+                    channel: 2,
+                    speed: 0,
+                },
+                PatchOp::Add(1, 2),
+                PatchOp::Add(4, 3),
+            ],
+            out_left: 5,
+            out_right: 3,
+            sample_zones: zones.clone(),
+            ..PatchProgram::default()
+        };
+        same(&format!("speed {speed}"), &p);
+    }
+}

@@ -8,9 +8,11 @@ pub mod types;
 
 pub use hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
 pub use patch::{
-    ArgDim, CompiledPatch, PatchError, PatchErrorKind, PatchExternData, PatchInstance,
-    PatchInstanceValue, automated_compile_time_param_error, compile_patch, compile_patch_instance,
-    compile_patch_with_extern, expr_dotted_name,
+    ArgDim, CompiledPatch, ComputedTable, MAX_DELAY_READ_S, PATCH_DIAGNOSTIC_CODES, PatchError,
+    PatchErrorKind, PatchExternData, PatchInstance, PatchInstanceValue, PatchTableValue,
+    automated_compile_time_param_error, compile_patch, compile_patch_instance,
+    compile_patch_with_extern, computed_tables, expr_dotted_name, patch_diagnostic_code,
+    referenced_roots, table_lets,
 };
 pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb};
 pub use types::{

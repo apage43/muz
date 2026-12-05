@@ -4,38 +4,42 @@
 //! arenas the interpreter snapshots, delay lines included, so the two backends
 //! exchange state freely. Each lowering mirrors the interpreter's operation
 //! order exactly; transcendental functions reach the same maths-library entry
-//! points. Wavetables and shaper tables are read natively from the same
-//! flattened arrays. Only `ZoneReader`, which streams sample data, calls back
-//! into the interpreter, and it is counted in [`JitReport`]. Delay lines are
-//! written natively after every instruction has run, in the same order as the
-//! interpreter's `finish`.
+//! points. Wavetables, shaper tables and sample zones are read natively from
+//! the same flattened arrays. No instruction calls back into the interpreter.
+//! Delay lines are written natively after every instruction has run, in the
+//! same order as the interpreter's `finish`.
 
 use crate::patch_interp::{
     Assets, BAND_SCALE, BANDS, Backend, BandSelection, DELAY_HEADER, DelayLayout, DelayWritePlan,
-    LINE, Level, NodeState, PatchError, STRING_STRIDE, StepContext, exponential_curve_scale,
+    LINE, Level, NodeState, PatchError, STRING_STRIDE, StepContext, Zone, exponential_curve_scale,
     footprint, segment_seconds, validate,
 };
 use cranelift_codegen::{
+    CodegenError,
     ir::{
-        AbiParam, BlockArg, FuncRef, InstBuilder, MemFlagsData, Type, Value,
+        AbiParam, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, SourceLoc, Type, Value,
         condcodes::{FloatCC, IntCC},
+        entities::AnyEntity,
         types,
     },
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module, default_libcall_names};
+use cranelift_module::{Linkage, Module, ModuleError, default_libcall_names};
 use muz_types::{PatchOp, PatchProgram};
 use std::{
     f32::consts::{PI, TAU},
-    ffi::c_void,
     mem::{offset_of, size_of},
+    sync::{Arc, Mutex},
 };
+
+mod cache;
 
 const F32: Type = types::F32;
 const F64: Type = types::F64;
 const I32: Type = types::I32;
+const I64: Type = types::I64;
 const NO_ARGS: &[BlockArg] = &[];
 
 /// Where native compilation of a validated program stopped.
@@ -52,7 +56,8 @@ pub enum JitStage {
 pub struct JitReport {
     /// Instructions emitted as native code, including direct maths-library calls.
     pub native_ops: usize,
-    /// Instructions that call back into the interpreter once per sample.
+    /// Instructions that call back into the interpreter once per sample. No
+    /// instruction does any more; the count is kept for callers that report it.
     pub interpreted_ops: usize,
 }
 
@@ -71,7 +76,11 @@ pub(crate) struct Frame {
     pub(crate) waves: *const [f32; 4],
     pub(crate) rows: *const [Level; BANDS],
     pub(crate) shapes: *const f64,
+    // The sample zones and their channels.
+    pub(crate) zones: *const Zone,
+    pub(crate) samples: *const f32,
     pub(crate) note: [f32; 4],
+    pub(crate) pitch: f32,
     pub(crate) target: f32,
     pub(crate) age: f32,
     pub(crate) beats: f32,
@@ -99,39 +108,36 @@ pub(crate) struct Arenas {
     pub(crate) waves: usize,
     pub(crate) rows: usize,
     pub(crate) shapes: usize,
+    pub(crate) zones: usize,
 }
 
-type Step = unsafe extern "C" fn(*mut f32, *mut c_void, *mut Frame);
+type Step = unsafe extern "C" fn(*mut f32, *mut Frame);
+
+/// A kernel's compiled program. Kernels running identical programs share one
+/// compilation (see the `cache` module).
 pub struct Native {
-    module: Option<JITModule>,
+    code: Arc<Code>,
+}
+
+// Native code for one program.
+struct Code {
+    // Only touched when the last kernel running this code drops it.
+    module: Mutex<Option<JITModule>>,
     step: Step,
     arenas: Arenas,
     report: JitReport,
 }
-impl Drop for Native {
+impl Drop for Code {
     fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // Exclusive ownership of the private entry point ends here.
+        let module = self.module.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(module) = module.take() {
+            // The last owner of the private entry point is gone.
             unsafe { module.free_memory() }
         }
     }
 }
 
-unsafe extern "C" fn run_node(
-    ctx: *mut c_void,
-    regs: *const f32,
-    index: usize,
-    frame: *mut Frame,
-) -> f32 {
-    // The private entry point receives these disjoint arenas from `step`.
-    // It only reads registers written by preceding instructions.
-    unsafe {
-        let ctx = &mut *ctx.cast::<StepContext<'_>>();
-        let value = ctx.eval(index, std::slice::from_raw_parts(regs, ctx.len()));
-        ctx.refresh(&mut *frame);
-        value
-    }
-}
+static CODE: cache::Cache<Code> = cache::Cache::new();
 
 // The interpreter reaches the platform maths library through these `f32`
 // methods. Native code calls the same entry points, which keeps transcendental
@@ -167,6 +173,14 @@ extern "C" fn math_exp2(x: f32) -> f32 {
 extern "C" fn math_log2(x: f32) -> f32 {
     x.log2()
 }
+// The sample reader's `f64` operations, through the same entry points as the
+// interpreter.
+extern "C" fn math_exp2_f64(x: f64) -> f64 {
+    x.exp2()
+}
+extern "C" fn math_rem_euclid_f64(x: f64, y: f64) -> f64 {
+    x.rem_euclid(y)
+}
 unsafe extern "C" fn math_sin_cos(x: f32, out: *mut f32) {
     let (sin, cos) = x.sin_cos();
     // `out` addresses the two scratch slots of the caller's frame.
@@ -184,19 +198,40 @@ thread_local! {
     // Forces the named stage to fail so tests can observe the reported outcome.
     pub(crate) static FAIL_AT: std::cell::Cell<Option<JitStage>> =
         const { std::cell::Cell::new(None) };
+    // Emits code the verifier refuses for the named instruction.
+    pub(crate) static BREAK_OP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn stage<T, E>(stage: JitStage, result: Result<T, E>) -> Result<T, PatchError> {
     #[cfg(test)]
     if FAIL_AT.get() == Some(stage) {
-        return Err(PatchError::Jit(stage));
+        return Err(PatchError::Jit { stage, op: None });
     }
-    result.map_err(|_| PatchError::Jit(stage))
+    result.map_err(|_| PatchError::Jit { stage, op: None })
+}
+
+// The instruction whose code the verifier refused: each instruction's code
+// carries the instruction index as its source location.
+fn refused_op(func: &Function, error: &ModuleError) -> Option<u16> {
+    let ModuleError::Compilation(CodegenError::Verifier(errors)) = error else {
+        return None;
+    };
+    errors.0.iter().find_map(|e| {
+        let inst = match e.location {
+            AnyEntity::Inst(inst) => inst,
+            AnyEntity::Value(v) => func.dfg.value_def(v).inst()?,
+            _ => return None,
+        };
+        let loc = func.srcloc(inst);
+        (!loc.is_default()).then(|| loc.bits() as u16)
+    })
 }
 
 impl Native {
     // `slots` and `nodes` are the per-instruction node indices and node count
     // of the plan the program runs under, and `writes` its delay-line writes.
+    // A program another live kernel already runs reuses that kernel's code.
     pub(crate) fn compile(
         p: &PatchProgram,
         slots: &[usize],
@@ -204,24 +239,81 @@ impl Native {
         writes: &[DelayWritePlan],
         assets: &Assets,
     ) -> Result<Self, PatchError> {
-        validate(p)?;
-        if slots.len() != p.ops.len()
-            || p.ops
-                .iter()
-                .zip(slots)
-                .any(|(op, &slot)| footprint(op, p).node && slot >= nodes)
-            || assets.waves.tables.len() != p.wavetables.len()
-            || assets.shapes.tables.len() != p.shape_tables.len()
-            || writes.iter().any(|w| {
-                w.slot >= usize::from(p.delay_line_slots)
-                    || [w.input, w.feedback, w.damping]
-                        .into_iter()
-                        .chain(w.tap)
-                        .any(|r| r >= p.ops.len())
-            })
-        {
-            return Err(PatchError::InvalidProgram);
+        check(p, slots, nodes, writes, assets)?;
+        let generate = || Code::generate(p, slots, nodes, writes, assets);
+        #[cfg(test)]
+        if FAIL_AT.get().is_some() || BREAK_OP.get().is_some() {
+            // Injected failures belong to this compilation alone.
+            return Ok(Self {
+                code: Arc::new(generate()?),
+            });
         }
+        let code = CODE.get_or_compile(cache::key(p), generate)?;
+        Ok(Self { code })
+    }
+
+    pub(crate) fn report(&self) -> JitReport {
+        self.code.report
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arenas(&self) -> Arenas {
+        self.code.arenas
+    }
+
+    /// Whether `other` runs this kernel's compiled code.
+    #[cfg(test)]
+    pub(crate) fn shares_code_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.code, &other.code)
+    }
+}
+
+// The plan and assets a program is compiled against must be the program's own.
+fn check(
+    p: &PatchProgram,
+    slots: &[usize],
+    nodes: usize,
+    writes: &[DelayWritePlan],
+    assets: &Assets,
+) -> Result<(), PatchError> {
+    validate(p)?;
+    if slots.len() != p.ops.len()
+        || assets.waves.tables.len() != p.wavetables.len()
+        || assets.shapes.tables.len() != p.shape_tables.len()
+        || assets.zones.len() != p.sample_zones.len()
+    {
+        return Err(PatchError::InvalidProgram { op: None });
+    }
+    if let Some(i) = p
+        .ops
+        .iter()
+        .zip(slots)
+        .position(|(op, &slot)| footprint(op, p).node && slot >= nodes)
+    {
+        return Err(PatchError::InvalidProgram { op: Some(i as u16) });
+    }
+    if let Some(w) = writes.iter().find(|w| {
+        w.slot >= usize::from(p.delay_line_slots)
+            || [w.input, w.feedback, w.damping]
+                .into_iter()
+                .chain(w.tap)
+                .any(|r| r >= p.ops.len())
+    }) {
+        return Err(PatchError::InvalidProgram {
+            op: u16::try_from(w.op).ok(),
+        });
+    }
+    Ok(())
+}
+
+impl Code {
+    fn generate(
+        p: &PatchProgram,
+        slots: &[usize],
+        nodes: usize,
+        writes: &[DelayWritePlan],
+        assets: &Assets,
+    ) -> Result<Self, PatchError> {
         let mut flags = settings::builder();
         for (name, value) in [
             ("use_colocated_libcalls", "false"),
@@ -237,8 +329,9 @@ impl Native {
                 .finish(settings::Flags::new(flags)),
         )?;
         let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-        builder.symbol("mz_node", run_node as *const u8);
         builder.symbol("mz_sin_cos", math_sin_cos as *const u8);
+        builder.symbol("mz_exp2_f64", math_exp2_f64 as *const u8);
+        builder.symbol("mz_rem_euclid_f64", math_rem_euclid_f64 as *const u8);
         let entries: [extern "C" fn(f32) -> f32; 7] = [
             math_tanh,
             math_sin,
@@ -254,25 +347,27 @@ impl Native {
         let mut module = JITModule::new(builder);
         let ptr = module.target_config().pointer_type();
         let mut sig = module.make_signature();
-        sig.params.extend([ptr, ptr, ptr].map(AbiParam::new));
-        let mut helper = module.make_signature();
-        helper
-            .params
-            .extend([ptr, ptr, ptr, ptr].map(AbiParam::new));
-        helper.returns.push(AbiParam::new(F32));
+        sig.params.extend([ptr, ptr].map(AbiParam::new));
         let mut unary = module.make_signature();
         unary.params.push(AbiParam::new(F32));
         unary.returns.push(AbiParam::new(F32));
         let mut pair = module.make_signature();
         pair.params.extend([F32, ptr].map(AbiParam::new));
+        let mut unary64 = module.make_signature();
+        unary64.params.push(AbiParam::new(F64));
+        unary64.returns.push(AbiParam::new(F64));
+        let mut binary64 = module.make_signature();
+        binary64.params.extend([F64, F64].map(AbiParam::new));
+        binary64.returns.push(AbiParam::new(F64));
         let mut import = |name: &str, signature| {
             stage(
                 JitStage::Declare,
                 module.declare_function(name, Linkage::Import, signature),
             )
         };
-        let callback = import("mz_node", &helper)?;
         let sin_cos = import("mz_sin_cos", &pair)?;
+        let exp2_64 = import("mz_exp2_f64", &unary64)?;
+        let rem_euclid_64 = import("mz_rem_euclid_f64", &binary64)?;
         let mut math = Vec::with_capacity(MATH.len());
         for name in MATH {
             math.push(import(name, &unary)?);
@@ -283,8 +378,9 @@ impl Native {
         )?;
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
-        let callback = module.declare_func_in_func(callback, &mut ctx.func);
         let sin_cos = module.declare_func_in_func(sin_cos, &mut ctx.func);
+        let exp2_64 = module.declare_func_in_func(exp2_64, &mut ctx.func);
+        let rem_euclid_64 = module.declare_func_in_func(rem_euclid_64, &mut ctx.func);
         let math: Vec<_> = math
             .into_iter()
             .map(|id| module.declare_func_in_func(id, &mut ctx.func))
@@ -297,7 +393,7 @@ impl Native {
         let args = b.block_params(block).to_vec();
         let mem = MemFlagsData::trusted();
         let field = |b: &mut FunctionBuilder<'_>, ty, offset: usize| {
-            b.ins().load(ty, mem, args[2], offset as i32)
+            b.ins().load(ty, mem, args[1], offset as i32)
         };
         let scalar = |b: &mut FunctionBuilder<'_>, offset: usize| field(b, F32, offset);
         let note = offset_of!(Frame, note);
@@ -308,10 +404,10 @@ impl Native {
             slots,
             math,
             sin_cos,
-            callback,
+            exp2_64,
+            rem_euclid_64,
             regs: args[0],
-            ctx: args[1],
-            frame: args[2],
+            frame: args[1],
             state: field(&mut b, ptr, offset_of!(Frame, state)),
             cursors: field(&mut b, ptr, offset_of!(Frame, cursors)),
             nodes: field(&mut b, ptr, offset_of!(Frame, nodes)),
@@ -319,6 +415,8 @@ impl Native {
             waves: field(&mut b, ptr, offset_of!(Frame, waves)),
             rows: field(&mut b, ptr, offset_of!(Frame, rows)),
             shapes: field(&mut b, ptr, offset_of!(Frame, shapes)),
+            zones: field(&mut b, ptr, offset_of!(Frame, zones)),
+            samples: field(&mut b, ptr, offset_of!(Frame, samples)),
             assets,
             params: field(&mut b, ptr, offset_of!(Frame, params)),
             expression: field(&mut b, ptr, offset_of!(Frame, expression)),
@@ -328,6 +426,7 @@ impl Native {
             velocity: scalar(&mut b, note + 4),
             gate: scalar(&mut b, note + 8),
             rate: scalar(&mut b, note + 12),
+            pitch: scalar(&mut b, offset_of!(Frame, pitch)),
             target: scalar(&mut b, offset_of!(Frame, target)),
             age: scalar(&mut b, offset_of!(Frame, age)),
             beats: scalar(&mut b, offset_of!(Frame, beats)),
@@ -344,26 +443,39 @@ impl Native {
             interpreted_ops: 0,
         };
         for (i, op) in p.ops.iter().enumerate() {
-            let value = match g.lower(i, op, &regs) {
-                Some(value) => {
-                    report.native_ops += 1;
-                    value
-                }
-                None => {
-                    report.interpreted_ops += 1;
-                    g.interpret(i)
-                }
+            g.b.set_srcloc(SourceLoc::new(i as u32));
+            let value = g.lower(i, op, &regs);
+            report.native_ops += 1;
+            #[cfg(test)]
+            let value = if BREAK_OP.get() == Some(i) && !matches!(op, PatchOp::DelayWrite { .. }) {
+                // An integer add of floats, which the verifier refuses.
+                g.b.ins().iadd(value, value)
+            } else {
+                value
             };
             g.b.ins().store(mem, value, g.regs, (i * 4) as i32);
             regs.push(value);
         }
         for write in writes {
+            g.b.set_srcloc(SourceLoc::new(write.op as u32));
             g.delay_write(write, &regs);
+            #[cfg(test)]
+            if BREAK_OP.get() == Some(write.op) {
+                let x = g.k(0.);
+                g.b.ins().iadd(x, x);
+            }
         }
+        g.b.set_srcloc(SourceLoc::default());
         g.b.ins().return_(&[]);
         g.b.seal_all_blocks();
         g.b.finalize(module.target_config());
-        stage(JitStage::Define, module.define_function(entry, &mut ctx))?;
+        stage(JitStage::Define, Ok::<(), ()>(()))?;
+        if let Err(error) = module.define_function(entry, &mut ctx) {
+            return Err(PatchError::Jit {
+                stage: JitStage::Define,
+                op: refused_op(&ctx.func, &error),
+            });
+        }
         stage(JitStage::Finalize, module.finalize_definitions())?;
         // The entry signature above uses the native C calling convention.
         let step =
@@ -372,7 +484,7 @@ impl Native {
             p.ops.iter().filter_map(index).max().map_or(0, |i| i + 1)
         };
         Ok(Self {
-            module: Some(module),
+            module: Mutex::new(Some(module)),
             step,
             arenas: Arenas {
                 regs: p.ops.len(),
@@ -414,23 +526,15 @@ impl Native {
                 waves: assets.waves.data.len(),
                 rows: assets.waves.rows.len(),
                 shapes: assets.shapes.data.len(),
+                zones: assets.zones.len(),
             },
             report,
         })
     }
-
-    pub(crate) fn report(&self) -> JitReport {
-        self.report
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arenas(&self) -> Arenas {
-        self.arenas
-    }
 }
 impl Backend for Native {
     fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>) {
-        let need = self.arenas;
+        let need = self.code.arenas;
         let have = frame.arenas(r.len());
         // The code addresses these arenas by offsets fixed at compile time.
         assert!(
@@ -442,6 +546,7 @@ impl Backend for Native {
                 && have.waves == need.waves
                 && have.rows == need.rows
                 && have.shapes == need.shapes
+                && have.zones == need.zones
                 && have.params >= need.params
                 && have.expression >= need.expression
                 && have.delays >= need.delays,
@@ -449,13 +554,7 @@ impl Backend for Native {
         );
         let mut native = frame.native_frame();
         // The code and these checked arenas belong to the same validated program.
-        unsafe {
-            (self.step)(
-                r.as_mut_ptr(),
-                (frame as *mut StepContext<'_>).cast(),
-                &mut native,
-            )
-        }
+        unsafe { (self.code.step)(r.as_mut_ptr(), &mut native) }
     }
 }
 
@@ -466,9 +565,9 @@ struct Gen<'a> {
     slots: &'a [usize],
     math: Vec<FuncRef>,
     sin_cos: FuncRef,
-    callback: FuncRef,
+    exp2_64: FuncRef,
+    rem_euclid_64: FuncRef,
     regs: Value,
-    ctx: Value,
     frame: Value,
     state: Value,
     cursors: Value,
@@ -477,6 +576,8 @@ struct Gen<'a> {
     waves: Value,
     rows: Value,
     shapes: Value,
+    zones: Value,
+    samples: Value,
     assets: &'a Assets,
     params: Value,
     expression: Value,
@@ -487,6 +588,7 @@ struct Gen<'a> {
     velocity: Value,
     gate: Value,
     rate: Value,
+    pitch: Value,
     target: Value,
     age: Value,
     beats: Value,
@@ -1704,12 +1806,238 @@ impl Gen<'_> {
         self.scale(1.0 / 2_147_483_648.0, x)
     }
 
-    // Lowers one instruction to native code, or reports that it needs the
-    // interpreter. `r` holds the values of the preceding instructions.
-    fn lower(&mut self, i: usize, op: &PatchOp, r: &[Value]) -> Option<Value> {
+    // `f32::round(x) as u8`: halves round away from zero, and the conversion
+    // saturates (a NaN becomes zero).
+    fn round_to_u8(&mut self, x: Value) -> Value {
+        let whole = self.b.ins().trunc(x);
+        let part = self.sub(x, whole);
+        let part = self.b.ins().fabs(part);
+        let half = self.k(0.5);
+        let up = self.ge(part, half);
+        let one = self.k(1.);
+        let one = self.b.ins().fcopysign(one, x);
+        let next = self.add(whole, one);
+        let x = self.sel(up, next, whole);
+        let x = self.b.ins().fcvt_to_uint_sat(I32, x);
+        let max = self.b.ins().iconst(I32, 255);
+        self.b.ins().umin(x, max)
+    }
+    // `lo <= x && x <= hi` for unsigned integers.
+    fn within(&mut self, x: Value, lo: u8, hi: u8) -> Value {
+        let above = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, x, i64::from(lo));
+        let below = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, x, i64::from(hi));
+        self.b.ins().band(above, below)
+    }
+    fn zone_field(&mut self, zone: Value, ty: Type, offset: usize) -> Value {
+        self.b.ins().load(ty, self.mem, zone, offset as i32)
+    }
+
+    // `ZoneReader` in the interpreter: the zone is chosen on the voice's first
+    // sample, then read with linear interpolation by `Zone::read`.
+    fn zone_reader(&mut self, i: usize, channel: u8, speed: Value) -> Value {
+        let speed = self.finite(speed);
+        let out = self.var(F32, speed);
+        let zero = self.k(0.);
+        self.b.def_var(out, zero);
+        let done = self.b.create_block();
+
+        // The zone index plus one, or -1 when no zone matches.
+        let chosen = self.load_node(i, 1);
+        let unset = self.is_zero(chosen);
+        let select = self.b.create_block();
+        let selected = self.b.create_block();
+        let pick = self.var(F32, chosen);
+        self.b.ins().brif(unset, select, NO_ARGS, selected, NO_ARGS);
+        self.b.switch_to_block(select);
+        let key = self.round_to_u8(self.pitch);
+        let vel = self.scale(127., self.velocity);
+        let vel = self.round_to_u8(vel);
+        let ranges: Vec<[u8; 4]> = self.assets.zones.iter().map(|z| z.ranges).collect();
+        let mut x = self.k(-1.);
+        for (j, [lokey, hikey, lovel, hivel]) in ranges.into_iter().enumerate().rev() {
+            let keys = self.within(key, lokey, hikey);
+            let vels = self.within(vel, lovel, hivel);
+            let hit = self.b.ins().band(keys, vels);
+            let index = self.k((j + 1) as f32);
+            x = self.sel(hit, index, x);
+        }
+        self.store_node(i, 1, x);
+        self.b.def_var(pick, x);
+        self.b.ins().jump(selected, NO_ARGS);
+        self.b.switch_to_block(selected);
+        let chosen = self.b.use_var(pick);
+        let index = self.b.ins().fcvt_to_uint_sat(I64, chosen);
+        let index = self.b.ins().iadd_imm_s(index, -1);
+        let count = self.assets.zones.len() as i64;
+        let known = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, index, count);
+        let read = self.b.create_block();
+        self.b.ins().brif(known, read, NO_ARGS, done, NO_ARGS);
+
+        self.b.switch_to_block(read);
+        let bytes = self.b.ins().imul_imm_u(index, size_of::<Zone>() as i64);
+        let bytes = if self.ptr == I64 {
+            bytes
+        } else {
+            self.b.ins().ireduce(self.ptr, bytes)
+        };
+        let zone = self.b.ins().iadd(self.zones, bytes);
+        let f64_at = |g: &mut Self, offset| g.zone_field(zone, F64, offset);
+        let first = f64_at(self, offset_of!(Zone, first));
+        let lo = f64_at(self, offset_of!(Zone, lo));
+        let hi = f64_at(self, offset_of!(Zone, hi));
+        let start = f64_at(self, offset_of!(Zone, start));
+        let end = f64_at(self, offset_of!(Zone, end));
+        let looped = self.zone_field(zone, I32, offset_of!(Zone, looped));
+        let reverse = self.zone_field(zone, I32, offset_of!(Zone, reverse));
+        let one_shot = self.zone_field(zone, I32, offset_of!(Zone, one_shot));
+        let position_offset =
+            (self.slots[i] * size_of::<NodeState>() + offset_of!(NodeState, position)) as i32;
+
+        // The first sample of the voice starts playback.
+        let started = self.load_node(i, 0);
+        let fresh = self.is_zero(started);
+        let begin = self.b.create_block();
+        let begun = self.b.create_block();
+        self.b.ins().brif(fresh, begin, NO_ARGS, begun, NO_ARGS);
+        self.b.switch_to_block(begin);
+        self.b
+            .ins()
+            .store(self.mem, first, self.nodes, position_offset);
+        let one = self.k(1.);
+        self.store_node(i, 0, one);
+        self.b.ins().jump(begun, NO_ARGS);
+        self.b.switch_to_block(begun);
+
+        // `looped != 0 && (held || one_shot != 0)`
+        let held = self.gt(self.gate, zero);
+        let shot = self.b.ins().icmp_imm_u(IntCC::NotEqual, one_shot, 0);
+        let either = self.b.ins().bor(held, shot);
+        let has_loop = self.b.ins().icmp_imm_u(IntCC::NotEqual, looped, 0);
+        let looping = self.b.ins().band(has_loop, either);
+        let backwards = self.b.ins().icmp_imm_u(IntCC::NotEqual, reverse, 0);
+        let pos = self
+            .b
+            .ins()
+            .load(F64, self.mem, self.nodes, position_offset);
+        let position = self.var(F64, pos);
+        let past_hi = self.ge(pos, hi);
+        let before_lo = self.lt(pos, lo);
+        let wrap_forward = self.sel(backwards, before_lo, past_hi);
+        let wrap = self.b.ins().band(looping, wrap_forward);
+        let wrapping = self.b.create_block();
+        let placed = self.b.create_block();
+        self.b.ins().brif(wrap, wrapping, NO_ARGS, placed, NO_ARGS);
+        self.b.switch_to_block(wrapping);
+        let offset = self.sub(pos, lo);
+        let span = self.sub(hi, lo);
+        let call = self.b.ins().call(self.rem_euclid_64, &[offset, span]);
+        let rem = self.b.inst_results(call)[0];
+        let wrapped = self.add(lo, rem);
+        self.b
+            .ins()
+            .store(self.mem, wrapped, self.nodes, position_offset);
+        self.b.def_var(position, wrapped);
+        self.b.ins().jump(placed, NO_ARGS);
+        self.b.switch_to_block(placed);
+        let pos = self.b.use_var(position);
+
+        // Outside the playable range the zone is silent.
+        let early = self.lt(pos, start);
+        let late = self.ge(pos, end);
+        let outside = self.b.ins().bor(early, late);
+        let play = self.b.create_block();
+        self.b.ins().brif(outside, done, NO_ARGS, play, NO_ARGS);
+        self.b.switch_to_block(play);
+        let frame = self.b.ins().fcvt_to_uint_sat(I64, pos);
+        let after = self.b.ins().iadd_imm_u(frame, 1);
+        let after_f = self.b.ins().fcvt_from_uint(F64, after);
+        let at_hi = self.ge(after_f, hi);
+        let to_lo = self.b.ins().band(looping, at_hi);
+        let last = self.zone_field(zone, I64, offset_of!(Zone, last));
+        let lo_index = self.zone_field(zone, I64, offset_of!(Zone, lo_index));
+        let ahead = self.b.ins().umin(after, last);
+        let next = self.b.ins().select(to_lo, lo_index, ahead);
+        let whole = self.b.ins().trunc(pos);
+        let fract = self.sub(pos, whole);
+        let fract = self.b.ins().fdemote(F32, fract);
+        let read = |g: &mut Self, offset: usize| {
+            let base = g.zone_field(zone, I64, offset);
+            let element = |g: &mut Self, index: Value| {
+                let index = g.b.ins().iadd(base, index);
+                let index = if g.ptr == I64 {
+                    index
+                } else {
+                    g.b.ins().ireduce(g.ptr, index)
+                };
+                let address = g.element(g.samples, index);
+                g.b.ins().load(F32, g.mem, address, 0)
+            };
+            let a = element(g, frame);
+            let b = element(g, next);
+            let x = g.sub(b, a);
+            let x = g.mul(x, fract);
+            g.add(a, x)
+        };
+        let value = match channel {
+            1 => read(self, offset_of!(Zone, left)),
+            2 => read(self, offset_of!(Zone, right)),
+            _ => {
+                let l = read(self, offset_of!(Zone, left));
+                let r = read(self, offset_of!(Zone, right));
+                let x = self.add(l, r);
+                self.scale(0.5, x)
+            }
+        };
+
+        // The playback step, in the interpreter's operation order.
+        let zone_rate = f64_at(self, offset_of!(Zone, rate));
+        let root = f64_at(self, offset_of!(Zone, root));
+        let stretch = f64_at(self, offset_of!(Zone, stretch));
+        let rate = self.b.ins().fpromote(F64, self.rate);
+        let step = self.div(zone_rate, rate);
+        let speed = self.clamp_k(speed, 0., 64.);
+        let speed = self.b.ins().fpromote(F64, speed);
+        let step = self.mul(step, speed);
+        let pitch = self.b.ins().fpromote(F64, self.pitch);
+        let x = self.sub(pitch, root);
+        let twelve = self.b.ins().f64const(12.);
+        let x = self.div(x, twelve);
+        let (min, max) = (self.b.ins().f64const(-12.), self.b.ins().f64const(12.));
+        let x = self.clamp(x, min, max);
+        let call = self.b.ins().call(self.exp2_64, &[x]);
+        let ratio = self.b.inst_results(call)[0];
+        let step = self.mul(step, ratio);
+        let step = self.div(step, stretch);
+        let back = self.neg(step);
+        let step = self.sel(backwards, back, step);
+        let moved = self.add(pos, step);
+        self.b
+            .ins()
+            .store(self.mem, moved, self.nodes, position_offset);
+        let gain = self.zone_field(zone, F32, offset_of!(Zone, gain));
+        let y = self.mul(gain, value);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(done);
+        self.b.use_var(out)
+    }
+
+    // Lowers one instruction to native code. `r` holds the values of the
+    // preceding instructions.
+    fn lower(&mut self, i: usize, op: &PatchOp, r: &[Value]) -> Value {
         use PatchOp::*;
         let at = |j: u16| r[usize::from(j)];
-        Some(match *op {
+        match *op {
             Const(x) => self.k(x),
             Param(idx) => self
                 .b
@@ -2143,31 +2471,17 @@ impl Gen<'_> {
                 self.store_state(state_slot, 0, next);
                 self.wavetable(i, usize::from(table_idx), u, dt, at(position))
             }
-            ZoneReader { .. } => return None,
-        })
-    }
-
-    // Evaluates instruction `i` through the interpreter, which may touch any
-    // arena, so the arena pointers are loaded again afterwards.
-    fn interpret(&mut self, i: usize) -> Value {
-        let index = self.b.ins().iconst(self.ptr, i as i64);
-        let call = self
-            .b
-            .ins()
-            .call(self.callback, &[self.ctx, self.regs, index, self.frame]);
-        let value = self.b.inst_results(call)[0];
-        let state = offset_of!(Frame, state) as i32;
-        let nodes = offset_of!(Frame, nodes) as i32;
-        let cursors = offset_of!(Frame, cursors) as i32;
-        self.state = self.b.ins().load(self.ptr, self.mem, self.frame, state);
-        self.cursors = self.b.ins().load(self.ptr, self.mem, self.frame, cursors);
-        let bands = offset_of!(Frame, bands) as i32;
-        self.bands = self.b.ins().load(self.ptr, self.mem, self.frame, bands);
-        self.nodes = self.b.ins().load(self.ptr, self.mem, self.frame, nodes);
-        value
+            ZoneReader { channel, speed, .. } => self.zone_reader(i, channel, at(speed)),
+        }
     }
 }
 
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_failure;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_patch_cache;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_patch_errors;

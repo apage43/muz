@@ -162,37 +162,57 @@ fn white_noise_step(slot_ref: &mut f32, state_slot: u16, voice: u16) -> f32 {
     (mix32(st) as i32) as f32 * (1.0 / 2_147_483_648.0)
 }
 
+/// The longest delay a `delay.read` may declare (`max_s`), in seconds. Each
+/// read reserves `max_s` of samples per voice at the oversampled rate, so a
+/// larger value is refused rather than allocated.
+pub const MAX_DELAY_READ_S: f32 = 10.;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchError {
-    InvalidProgram,
+    /// The program is malformed. `op` is the instruction at fault, when the
+    /// fault lies in one (the compiler maps it back to its source span).
+    InvalidProgram { op: Option<u16> },
     /// The host has no native code generator.
     UnsupportedTarget,
-    /// `sample_zones[zone]` could not be loaded (missing or unreadable file,
-    /// or an empty region).
-    ZoneLoad {
-        zone: u16,
-        kind: std::io::ErrorKind,
-    },
-    /// Native code generation stopped at the named stage.
-    Jit(JitStage),
+    /// `sample_zones[zone]` could not be loaded (missing or unreadable file).
+    ZoneLoad { zone: u16, kind: std::io::ErrorKind },
+    /// `sample_zones[zone]` selects no samples: its start (`offset_s`) is at
+    /// or past its end (`end_s`, or the end of the file).
+    EmptyZone { zone: u16 },
+    /// Native code generation stopped at the named stage; `op` is the
+    /// instruction whose code was refused, when the failure names one.
+    Jit { stage: JitStage, op: Option<u16> },
 }
+
+impl PatchError {
+    /// The instruction the error is located at, if any.
+    pub fn op(&self) -> Option<u16> {
+        match *self {
+            Self::InvalidProgram { op } | Self::Jit { op, .. } => op,
+            _ => None,
+        }
+    }
+}
+
+const fn invalid(op: usize) -> PatchError {
+    PatchError::InvalidProgram {
+        op: Some(op as u16),
+    }
+}
+
 /// Loads every sample zone in order, so zone indices in the program stay valid.
-fn load_zones(p: &PatchProgram) -> Result<Vec<Zone>, PatchError> {
+/// Every zone's channels are appended to `samples`.
+fn load_zones(p: &PatchProgram, samples: &mut Vec<f32>) -> Result<Vec<Zone>, PatchError> {
     p.sample_zones
         .iter()
         .enumerate()
-        .map(|(i, spec)| {
-            Zone::load(spec).map_err(|kind| PatchError::ZoneLoad {
-                zone: i as u16,
-                kind,
-            })
-        })
+        .map(|(i, spec)| Zone::load(spec, i as u16, samples))
         .collect()
 }
 pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     let len = p.ops.len();
     if len > 65536 || usize::from(p.out_left) >= len || usize::from(p.out_right) >= len {
-        return Err(PatchError::InvalidProgram);
+        return Err(PatchError::InvalidProgram { op: None });
     }
     // A waveguide string owns its delay slot outright.
     let mut strings = vec![0usize; usize::from(p.delay_line_slots)];
@@ -207,27 +227,23 @@ pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
             })
             && f.delay.is_none_or(|slot| slot < p.delay_line_slots);
         if !ok {
-            return Err(PatchError::InvalidProgram);
+            return Err(invalid(i));
         }
         if let Some(slot) = f.delay {
-            let users = if matches!(op, PatchOp::WaveguideString { .. }) {
-                &mut strings
+            let slot = usize::from(slot);
+            if matches!(op, PatchOp::WaveguideString { .. }) {
+                strings[slot] += 1;
             } else {
-                &mut lines
-            };
-            users[usize::from(slot)] += 1;
+                lines[slot] += 1;
+            }
+            if strings[slot] > 1 || (strings[slot] == 1 && lines[slot] > 0) {
+                return Err(invalid(i));
+            }
         }
-    }
-    if strings
-        .iter()
-        .zip(&lines)
-        .any(|(&s, &l)| s > 1 || (s == 1 && l > 0))
-    {
-        return Err(PatchError::InvalidProgram);
     }
     for &(a, b) in &p.feedback_edges {
         if usize::from(a) >= len || usize::from(b) >= len {
-            return Err(PatchError::InvalidProgram);
+            return Err(PatchError::InvalidProgram { op: None });
         }
     }
     Ok(())
@@ -287,7 +303,9 @@ pub(crate) struct DelayLayout {
 pub(crate) struct Assets {
     pub(crate) waves: Waves,
     pub(crate) shapes: Shapes,
-    zones: Vec<Zone>,
+    pub(crate) zones: Vec<Zone>,
+    // The channels of every sample zone, one after another.
+    pub(crate) samples: Vec<f32>,
 }
 // One delay-line write, performed after every instruction of a sample has run.
 #[derive(Clone, Copy)]
@@ -297,7 +315,7 @@ pub(crate) struct DelayWritePlan {
     pub(crate) feedback: usize,
     pub(crate) damping: usize,
     pub(crate) tap: Option<usize>,
-    op: usize,
+    pub(crate) op: usize,
 }
 
 struct Plan {
@@ -405,52 +423,105 @@ impl Assets {
     /// The program's tables and sample zones. A zone that cannot load is an
     /// error, never a silently missing zone.
     pub(crate) fn new(p: &PatchProgram) -> Result<Self, PatchError> {
+        let mut samples = Vec::new();
+        let zones = load_zones(p, &mut samples)?;
         Ok(Self {
             waves: Waves::new(&p.wavetables),
             shapes: Shapes::new(&p.shape_tables),
-            zones: load_zones(p)?,
+            zones,
+            samples,
         })
     }
 }
 
-struct Zone {
-    spec: SampleZoneSpec,
-    rate: f64,
-    data: [Vec<f32>; 2],
-    start: f64,
-    end: f64,
-    loop_range: Option<(f64, f64)>,
-    gain: f32,
+// One sample zone, laid out for native code as well as the interpreter.
+#[repr(C)]
+pub(crate) struct Zone {
+    // Sample rate of the file.
+    pub(crate) rate: f64,
+    // The playable range, in frames.
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+    // The loop range, in frames, when `looped` is set.
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+    // Where playback begins.
+    pub(crate) first: f64,
+    pub(crate) root: f64,
+    // `stretch.max(0.001)`
+    pub(crate) stretch: f64,
+    // Where the left and right channels begin in `Assets::samples`.
+    pub(crate) left: u64,
+    pub(crate) right: u64,
+    // The last frame an interpolation reads: `end.ceil() - 1`.
+    pub(crate) last: u64,
+    // `lo` as a frame index.
+    pub(crate) lo_index: u64,
+    pub(crate) gain: f32,
+    pub(crate) looped: u32,
+    pub(crate) reverse: u32,
+    pub(crate) one_shot: u32,
+    // Key and velocity ranges: low key, high key, low velocity, high velocity.
+    pub(crate) ranges: [u8; 4],
 }
 impl Zone {
-    fn load(spec: &SampleZoneSpec) -> Result<Self, std::io::ErrorKind> {
+    fn load(spec: &SampleZoneSpec, zone: u16, samples: &mut Vec<f32>) -> Result<Self, PatchError> {
         let (rate, left, right) =
-            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path)))
-                .map_err(|e| e.kind())?;
+            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path))).map_err(|e| {
+                PatchError::ZoneLoad {
+                    zone,
+                    kind: e.kind(),
+                }
+            })?;
         let rate = f64::from(rate);
         let limit = left.len() as f64;
         let start = (spec.offset_s * rate).clamp(0., limit);
+        if start.is_nan() {
+            return Err(PatchError::EmptyZone { zone });
+        }
         let end = (spec.end_s.unwrap_or(limit / rate) * rate).clamp(start, limit);
-        if end <= start {
-            return Err(std::io::ErrorKind::InvalidInput);
+        // `!(end > start)` also refuses a NaN bound.
+        if !(end > start) {
+            return Err(PatchError::EmptyZone { zone });
         }
         let loop_range = spec.loop_bounds_s.and_then(|(lo, hi)| {
             let lo = (lo * rate).clamp(start, end);
             let hi = (hi * rate).clamp(start, end);
             (hi > lo).then_some((lo, hi))
         });
+        let (lo, hi) = loop_range.unwrap_or((start, end));
+        let offset = samples.len() as u64;
+        let frames = left.len() as u64;
+        samples.extend(left);
+        samples.extend(right);
         Ok(Self {
-            spec: spec.clone(),
             rate,
-            data: [left, right],
             start,
             end,
-            loop_range,
+            lo,
+            hi,
+            first: if spec.reverse {
+                (end - 1.).max(start)
+            } else {
+                start
+            },
+            root: spec.root_midi,
+            stretch: spec.stretch.max(0.001),
+            left: offset,
+            right: offset + frames,
+            last: end.ceil() as u64 - 1,
+            lo_index: lo as u64,
             gain: crate::processor::db_gain(spec.gain_db),
+            looped: u32::from(loop_range.is_some()),
+            reverse: u32::from(spec.reverse),
+            one_shot: u32::from(spec.one_shot),
+            ranges: [spec.lokey, spec.hikey, spec.lovel, spec.hivel],
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
+        samples: &[f32],
         state: &mut NodeState,
         channel: u8,
         pitch: f32,
@@ -459,54 +530,49 @@ impl Zone {
         held: bool,
     ) -> f32 {
         if state.data[0] == 0. {
-            state.position = if self.spec.reverse {
-                (self.end - 1.).max(self.start)
-            } else {
-                self.start
-            };
+            state.position = self.first;
             state.data[0] = 1.;
         }
-        let loop_range = self.loop_range.filter(|_| held || self.spec.one_shot);
-        if let Some((lo, hi)) = loop_range
-            && ((!self.spec.reverse && state.position >= hi)
-                || (self.spec.reverse && state.position < lo))
+        let looping = self.looped != 0 && (held || self.one_shot != 0);
+        if looping
+            && ((self.reverse == 0 && state.position >= self.hi)
+                || (self.reverse != 0 && state.position < self.lo))
         {
-            state.position = lo + (state.position - lo).rem_euclid(hi - lo);
+            state.position = self.lo + (state.position - self.lo).rem_euclid(self.hi - self.lo);
         }
         let pos = state.position;
         if pos < self.start || pos >= self.end {
             return 0.;
         }
         let i = pos as usize;
-        let next = if let Some((lo, hi)) = loop_range
-            && (i + 1) as f64 >= hi
-        {
-            lo as usize
+        let next = if looping && (i + 1) as f64 >= self.hi {
+            self.lo_index as usize
         } else {
-            (i + 1).min(self.end.ceil() as usize - 1)
+            (i + 1).min(self.last as usize)
         };
-        let read = |ch: usize| {
-            self.data[ch][i] + (self.data[ch][next] - self.data[ch][i]) * pos.fract() as f32
+        let read = |offset: u64| {
+            let data = &samples[offset as usize..];
+            data[i] + (data[next] - data[i]) * pos.fract() as f32
         };
         let step = self.rate / f64::from(rate)
             * f64::from(speed.clamp(0., 64.))
-            * ((f64::from(pitch) - self.spec.root_midi) / 12.)
+            * ((f64::from(pitch) - self.root) / 12.)
                 .clamp(-12., 12.)
                 .exp2()
-            / self.spec.stretch.max(0.001);
-        state.position += if self.spec.reverse { -step } else { step };
+            / self.stretch;
+        state.position += if self.reverse != 0 { -step } else { step };
         self.gain
             * match channel {
-                1 => read(0),
-                2 => read(1),
-                _ => 0.5 * (read(0) + read(1)),
+                1 => read(self.left),
+                2 => read(self.right),
+                _ => 0.5 * (read(self.left) + read(self.right)),
             }
     }
     fn matches(&self, pitch: f32, velocity: f32) -> bool {
         let key = pitch.round() as u8;
         let vel = (velocity * 127.).round() as u8;
-        (self.spec.lokey..=self.spec.hikey).contains(&key)
-            && (self.spec.lovel..=self.spec.hivel).contains(&vel)
+        let [lokey, hikey, lovel, hivel] = self.ranges;
+        (lokey..=hikey).contains(&key) && (lovel..=hivel).contains(&vel)
     }
 }
 
@@ -689,12 +755,7 @@ pub(crate) struct StepContext<'a> {
 }
 
 impl StepContext<'_> {
-    pub(crate) fn len(&self) -> usize {
-        self.p.ops.len()
-    }
-
-    // Raw views of this voice for native code. Call `refresh` after any use of
-    // `self` so the arena pointers are derived again.
+    // Raw views of this voice for native code.
     pub(crate) fn native_frame(&mut self) -> Frame {
         Frame {
             state: self.s.as_mut_ptr(),
@@ -707,7 +768,10 @@ impl StepContext<'_> {
             waves: self.assets.waves.data.as_ptr(),
             rows: self.assets.waves.rows.as_ptr(),
             shapes: self.assets.shapes.data.as_ptr(),
+            zones: self.assets.zones.as_ptr(),
+            samples: self.assets.samples.as_ptr(),
             note: self.c.note,
+            pitch: self.c.pitch,
             target: self.c.target,
             age: self.c.age,
             beats: self.c.beats,
@@ -718,13 +782,6 @@ impl StepContext<'_> {
             voice: u32::from(self.c.voice),
             scratch: [0.; 2],
         }
-    }
-
-    pub(crate) fn refresh(&mut self, frame: &mut Frame) {
-        frame.state = self.s.as_mut_ptr();
-        frame.cursors = self.cursors.as_mut_ptr();
-        frame.nodes = self.nodes.as_mut_ptr();
-        frame.bands = self.bands.as_mut_ptr();
     }
 
     pub(crate) fn arenas(&self, regs: usize) -> Arenas {
@@ -745,6 +802,7 @@ impl StepContext<'_> {
             waves: self.assets.waves.data.len(),
             rows: self.assets.waves.rows.len(),
             shapes: self.assets.shapes.data.len(),
+            zones: self.assets.zones.len(),
         }
     }
 
@@ -1078,7 +1136,15 @@ impl StepContext<'_> {
                     .zones
                     .get((state.data[1] as usize).wrapping_sub(1))
                     .map_or(0., |zone| {
-                        zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
+                        zone.read(
+                            &assets.samples,
+                            state,
+                            channel,
+                            c.pitch,
+                            finite(at(speed)),
+                            rate,
+                            gate > 0.,
+                        )
                     })
             }
             Tanh(x) => at(x).tanh(),
@@ -1448,6 +1514,11 @@ impl PatchJitKernel {
     pub fn jit_report(&self) -> JitReport {
         self.0.unit.backend.report()
     }
+
+    #[cfg(test)]
+    pub(crate) fn native(&self) -> &Native {
+        &self.0.unit.backend
+    }
 }
 #[allow(private_bounds)]
 impl<B: Backend> PatchKernel<B> {
@@ -1702,7 +1773,7 @@ impl<B: Backend> Patch<B> {
             .assets
             .zones
             .iter()
-            .any(|z| z.spec.one_shot && z.matches(n.pitch.value, n.velocity));
+            .any(|z| z.one_shot != 0 && z.matches(n.pitch.value, n.velocity));
         let remaining = (self.one_shot * rate as f32 - n.age as f32 / self.factor as f32).max(0.);
         n.tail = if shot {
             u32::MAX
