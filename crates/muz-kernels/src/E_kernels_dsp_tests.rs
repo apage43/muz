@@ -121,3 +121,87 @@ fn E_kernels_dsp_inactive_stutter_with_static_tape_stop_is_a_dry_null() {
     // Nothing buffered bleeds into the silent tail.
     assert!(y[0][60_000..].iter().all(|&v| v == 0.));
 }
+
+fn subnormal(v: f32) -> bool {
+    v != 0. && v.abs() < f32::MIN_POSITIVE
+}
+
+#[test]
+fn E_kernels_dsp_reverb_keeps_stereo_input_sides() {
+    let frames = 4_800;
+    let mut impulse = vec![0.; frames];
+    impulse[0] = 1.;
+    let silent = vec![0.; frames];
+    let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+    let render_side = |left: bool| {
+        let mut k = instantiate_kernel(&device("fx.reverb", &[(2, 1.), (5, 1.)]), RATE);
+        if left {
+            render(&mut *k, &[], &impulse, &silent)
+        } else {
+            render(&mut *k, &[], &silent, &impulse)
+        }
+    };
+    let [ll, lr] = render_side(true);
+    let [rl, rr] = render_side(false);
+    // A one-sided source reaches its own side first and loudest in the first 100 ms.
+    assert!(
+        energy(&ll) > 2. * energy(&lr),
+        "{} {}",
+        energy(&ll),
+        energy(&lr)
+    );
+    assert!(
+        energy(&rr) > 2. * energy(&rl),
+        "{} {}",
+        energy(&rr),
+        energy(&rl)
+    );
+}
+
+#[test]
+fn E_kernels_dsp_reverb_tail_never_goes_subnormal_and_falls_asleep() {
+    let frames = RATE as usize * 12;
+    let mut x = vec![0.; frames];
+    x[0] = 1.;
+    let mut k = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE);
+    let y = render(&mut *k, &[], &x, &x);
+    for ch in &y {
+        assert!(ch[..RATE as usize].iter().any(|v| v.abs() > 1e-3));
+        assert!(
+            !ch.iter().copied().any(subnormal),
+            "subnormal reverb output"
+        );
+        // The silence fast path has taken over well before the end.
+        assert!(ch[frames - RATE as usize..].iter().all(|&v| v == 0.));
+    }
+    let mut blob = vec![0; k.snapshot_byte_len()];
+    k.write_snapshot(RATE, &mut blob).unwrap();
+    // A sleeping reverb wakes on new input.
+    let mut again = vec![0.; 9_600];
+    again[0] = 0.5;
+    let woke = render(&mut *k, &[], &again, &again);
+    assert!(woke[0].iter().any(|v| v.abs() > 1e-3));
+    // And a restored sleeping reverb wakes identically.
+    let mut restored = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE);
+    restored.read_snapshot(RATE, &blob).unwrap();
+    assert_eq!(render(&mut *restored, &[], &again, &again), woke);
+}
+
+#[test]
+fn E_kernels_dsp_reverb_silence_fast_path_matches_per_sample_path() {
+    let frames = RATE as usize * 8;
+    let mut x = sine(frames, 220., 0.3);
+    x[RATE as usize / 4..].fill(0.);
+    let x2: Vec<f32> = x.iter().map(|v| -0.5 * v).collect();
+    let mut fast = instantiate_kernel(&device("fx.reverb", &[(2, 0.5)]), RATE);
+    let a = render(&mut *fast, &[], &x, &x2);
+    // An event in every block forces the per-sample path throughout.
+    let events: Vec<_> = (0..frames)
+        .step_by(256)
+        .map(|i| set(i as u32, 2, 0.5))
+        .collect();
+    let mut slow = instantiate_kernel(&device("fx.reverb", &[(2, 0.5)]), RATE);
+    let b = render(&mut *slow, &events, &x, &x2);
+    assert!(a[0][frames - 256..].iter().all(|&v| v == 0.));
+    assert_eq!(a, b);
+}

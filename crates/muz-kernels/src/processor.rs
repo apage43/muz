@@ -197,3 +197,9 @@ impl<D: Dsp> AudioKernel for Processor<D> {
 pub(crate) fn db_gain(db: f32) -> f32 {
     10f32.powf(db.clamp(-160., 60.) * 0.05)
 }
+/// Flushes values far below audibility to exact zero so recursive state never decays into
+/// subnormal floats, which are slow on most CPUs. The floor stays well above `f32::MIN_POSITIVE`
+/// so products of flushed values with ordinary gains remain normal.
+pub(crate) fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < 1e-20 { 0. } else { x }
+}

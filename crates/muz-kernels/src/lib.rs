@@ -126,12 +126,12 @@ pub use fx::{AmpCrunchKernel, CompressorKernel, FilterMode, StereoBusKernel, Svf
 pub use registry::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
 pub use synth::{DrumSynthKernel, StudioSynthKernel};
 
-mod engine;
-mod patch_interp;
-mod patch_jit;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_kernels_dsp_tests;
+mod engine;
+mod patch_interp;
+mod patch_jit;
 #[cfg(test)]
 mod tests;
 pub use patch_interp::{PatchError, PatchJitKernel, VoicePatchKernel};
