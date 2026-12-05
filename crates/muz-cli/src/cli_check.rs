@@ -517,3 +517,43 @@ fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
         n => bail!("the file has {n} channels; a reference is mono or stereo"),
     }
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_cli_check_tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_numbers_survive_a_json_round_trip() {
+        let mut m = GateMetric::new(
+            "telemetry.mid_side_db",
+            "master",
+            f64::NAN,
+            GateSeverity::Info,
+        );
+        m.threshold = Some(f64::INFINITY);
+        m.baseline_delta = Some(f64::NEG_INFINITY);
+        let finite = GateMetric::new("lufs", "master", -14.5, GateSeverity::Pass);
+        let text = metrics_json_string(&[m, finite.clone()]).unwrap();
+        assert!(text.contains("\"value\": \"NaN\""), "{text}");
+        assert!(text.contains("\"threshold\": \"+inf\""), "{text}");
+        assert!(text.contains("\"baseline_delta\": \"-inf\""), "{text}");
+        let back = metrics_from_json(&text).unwrap();
+        assert!(back[0].value.is_nan());
+        assert_eq!(back[0].threshold, Some(f64::INFINITY));
+        assert_eq!(back[0].baseline_delta, Some(f64::NEG_INFINITY));
+        assert_eq!(back[1], finite);
+        assert!(metrics_from_json(r#"[{"gate_id": "x", "value": "loud"}]"#).is_err());
+    }
+
+    #[test]
+    fn values_read_in_their_units() {
+        assert_eq!(format_value(GateUnit::Lu, 6.0), "6.00 LU");
+        assert_eq!(format_value(GateUnit::Ticks, 480_000.0), "0.5 beats");
+        assert_eq!(format_value(GateUnit::MidiPitch, 61.0), "C#4 (MIDI 61)");
+        assert_eq!(format_value(GateUnit::Notes, 1.0), "1 note");
+        assert_eq!(format_value(GateUnit::Db, f64::INFINITY), "+inf dB");
+        assert_eq!(format_value(GateUnit::Db, f64::NAN), "NaN");
+        assert_eq!(format_delta(GateUnit::Lufs, -0.5), "-0.50 LU");
+    }
+}

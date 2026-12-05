@@ -117,3 +117,52 @@ pub(crate) fn locate_in(src: &str, span: ByteSpan) -> SourcePoint {
         width,
     }
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_cli_diag_tests {
+    use super::*;
+
+    fn span(start: u32, end: u32) -> ByteSpan {
+        ByteSpan { start, end }
+    }
+
+    fn rendered(src: &str, span: ByteSpan) -> String {
+        let diag = Diagnostic {
+            code: "E0000".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: "x.mz".to_owned(),
+            span,
+            message: "m".to_owned(),
+        };
+        render_diagnostics_with(&[diag], |_| Some(src.to_owned()))
+    }
+
+    #[test]
+    fn the_underline_covers_the_span_in_characters() {
+        let src = "let a = 1\nlet señal = 2\n";
+        let start = src.find("señal").unwrap() as u32;
+        let out = rendered(src, span(start, start + "señal".len() as u32));
+        assert!(out.contains("  --> x.mz:2:5"), "{out}");
+        assert!(out.ends_with("   |     ^^^^^"), "{out}");
+    }
+
+    #[test]
+    fn an_empty_span_gets_one_caret_and_a_long_span_stops_at_the_line_end() {
+        let src = "ab\ncd\n";
+        assert!(rendered(src, span(1, 1)).ends_with("   |  ^"));
+        let out = rendered(src, span(0, 5));
+        assert!(out.ends_with("   | ^^"), "{out}");
+        // Past the end of the file: the last position, not a panic.
+        assert!(rendered(src, span(99, 120)).contains("  --> x.mz:3:1"));
+    }
+
+    #[test]
+    fn tabs_keep_the_carets_aligned_and_wide_line_numbers_widen_the_gutter() {
+        let out = rendered("\tx = 1\n", span(1, 2));
+        assert!(out.ends_with("   | \t^"), "{out:?}");
+        let src = format!("{}y\n", "\n".repeat(120));
+        let out = rendered(&src, span(120, 121));
+        assert!(out.contains("\n121 | y\n    | ^"), "{out}");
+    }
+}
