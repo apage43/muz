@@ -557,6 +557,8 @@ struct Built {
     end: i64,
     /// Tone id, pitch and whether the note is tied onward.
     tones: Vec<(DefId, PitchSpec, bool)>,
+    /// Whether a later slurred note that overlaps it has taken over each tone's voice.
+    taken: Vec<bool>,
 }
 
 /// Groups placed notes into voicings and links ties and slurs.
@@ -566,8 +568,8 @@ struct Built {
 /// continues from the tone in the same position of the voicing that ends where
 /// it starts; a slurred note that overlaps the voicing before it (nothing ends
 /// where it starts) continues from the latest voicing still sounding at its
-/// onset, which it then cuts off. A tie with nothing starting where the note
-/// ends rings on.
+/// onset whose tone in that position no other slur has taken over, and cuts
+/// that tone off. A tie with nothing starting where the note ends rings on.
 fn build_events(pl: &Placement, out: &mut Placed) {
     let ids = IdScope::new(pl.part, pl.scope);
     let notes = &out.notes;
@@ -597,8 +599,8 @@ fn build_events(pl: &Placement, out: &mut Placed) {
         let dur = ScoreTick(first.dur_ticks.max(1));
         // Voicings that end where this one starts, latest first.
         let before: Vec<&Built> = built.iter().rev().filter(|b| b.end == at).collect();
-        // Otherwise the latest voicing still sounding here, which a slur joins.
-        let sounding = built.iter().rev().find(|b| b.start < at && b.end > at);
+        // Otherwise a slur joins the latest voicing still sounding here (see below).
+        let mut took: Vec<(usize, usize)> = Vec::new();
         let starting_here = |pitch: &PitchSpec| {
             notes
                 .iter()
@@ -621,13 +623,15 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                     .map(|(t, _, _)| *t)
             });
             let from = tied_into.or_else(|| {
-                if n.slur || tie_elsewhere {
-                    before
-                        .first()
-                        .copied()
-                        .or(sounding.filter(|_| n.slur))
-                        .and_then(|b| b.tones.get(k))
-                        .map(|t| t.0)
+                if let Some(b) = before.first().filter(|_| n.slur || tie_elsewhere) {
+                    b.tones.get(k).map(|t| t.0)
+                } else if n.slur && before.is_empty() {
+                    // The latest voicing sounding here whose tone `k` still sounds.
+                    let (j, b) = built.iter().enumerate().rev().find(|(_, b)| {
+                        b.start < at && b.end > at && b.taken.get(k) == Some(&false)
+                    })?;
+                    took.push((j, k));
+                    Some(b.tones[k].0)
                 } else {
                     None
                 }
@@ -673,9 +677,13 @@ fn build_events(pl: &Placement, out: &mut Placed) {
         if ring {
             out.ringing.push(voicing_id);
         }
+        for (j, k) in took {
+            built[j].taken[k] = true;
+        }
         built.push(Built {
             start: at,
             end: at + dur.0,
+            taken: vec![false; record.len()],
             tones: record,
         });
         out.events.push(ScoreEvent::Voicing {

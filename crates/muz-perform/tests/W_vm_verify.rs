@@ -30,6 +30,56 @@ fn onsets(part: &PerformedPart) -> Vec<(f64, f64)> {
     out
 }
 
+/// `(pitch, pitch of the tone it continues)` of every tone, by onset then pitch.
+fn joins(part: &PerformedPart) -> Vec<(f64, Option<f64>)> {
+    let pitch_of = |id| {
+        part.tones
+            .iter()
+            .find(|t| t.tone_id == id)
+            .map(|t| t.pitch_midi)
+    };
+    let mut tones: Vec<_> = part.tones.iter().collect();
+    tones.sort_by(|a, b| {
+        a.onset
+            .0
+            .total_cmp(&b.onset.0)
+            .then(a.pitch_midi.total_cmp(&b.pitch_midi))
+    });
+    tones
+        .iter()
+        .map(|t| (t.pitch_midi, t.tie_from.and_then(|f| pitch_of(f.prev_tone))))
+        .collect()
+}
+
+fn slurred(notes: &str) -> PerformedPart {
+    let ws = compile(&format!(
+        "{HEAD}part v in a : Poly = from_notes([{notes}], 4beats)\ntrack t = v -> synth.studio() -> master\n"
+    ));
+    perform(&ws, "v")
+}
+
+/// A slurred note that overlaps a long note takes over that note's voice and cuts it off.
+/// A second slurred note later in the long note used to join it again, although its voice
+/// had already ended with the first slur; it now joins only a voice that still sounds.
+#[test]
+fn W_vm_a_slur_joins_only_a_voice_no_other_slur_took_over() {
+    // C4 is taken over by D4 on beat 1, which ends on beat 1.5: nothing sounds on beat 2,
+    // so E4 attacks.
+    assert_eq!(
+        joins(&slurred(
+            "{at: 0beats, dur: 3beats, pitch: C4}, {at: 1beats, dur: 0.5beats, pitch: D4, slur: true}, {at: 2beats, dur: 1.5beats, pitch: E4, slur: true}"
+        )),
+        [(60.0, None), (62.0, Some(60.0)), (64.0, None)]
+    );
+    // D4 still sounds on beat 2, so E4 continues D4's voice.
+    assert_eq!(
+        joins(&slurred(
+            "{at: 0beats, dur: 3beats, pitch: C4}, {at: 1beats, dur: 1.5beats, pitch: D4, slur: true}, {at: 2beats, dur: 1.5beats, pitch: E4, slur: true}"
+        )),
+        [(60.0, None), (62.0, Some(60.0)), (64.0, Some(62.0))]
+    );
+}
+
 const REED: &str = "patch reed(air: Ratio = 0.0) : Instrument {\n  node tone = osc.saw(note.freq)\n  node env = env.adsr(5ms, 10ms, 100%, 50ms)\n  out stereo(tone * env * (1.0 + air))\n}\n";
 
 /// The automation points `(beat, value)` and smoothness of the lane `air` on track `t`.
