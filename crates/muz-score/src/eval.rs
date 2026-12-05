@@ -5799,12 +5799,11 @@ impl Evaluator {
                 valid: valid(),
             });
         }
-        // A value outside a catalogue parameter's range would be clamped by
-        // the engine, so `gain_db = 500dB` is a typo, not +24 dB. Patch
-        // parameters carry a nominal scale from their type, not a range.
-        let catalogued = self.builtins.contains_key(&spec.type_id);
+        // A value outside a parameter's range would be clamped by the engine
+        // or a host, so `gain_db = 500dB` is a typo, not +24 dB. A patch
+        // parameter's range is the scale its declared type gives it
+        // (`muz_sema::compile_patch`), checked the same way.
         let bounds = match param.scale {
-            _ if !catalogued => None,
             muz_types::ParamScale::Linear { min, max } => Some((min, max)),
             muz_types::ParamScale::LogHz { min_hz, max_hz } => Some((min_hz, max_hz)),
             muz_types::ParamScale::Decibel { min_db, max_db } => Some((min_db, max_db)),
@@ -5823,6 +5822,45 @@ impl Evaluator {
             });
         }
         Ok(Some(number as f32))
+    }
+
+    /// A stereo position written as `name` on `callee`: a plain number from
+    /// -1 (left) to 1 (right), or a percentage (`-100%`..`100%`). Another
+    /// dimension, or a position outside that range, is an error, never a clamp.
+    pub fn pan_value(&mut self, callee: &str, name: &str, value: &Value) -> Result<f32, String> {
+        const EXPECTED: &str = "a pan position from -1 to 1 (or `%`)";
+        let pan = match value {
+            Value::Num {
+                value,
+                dim: DimHint::None | DimHint::Ratio,
+            } => *value,
+            Value::Num { dim, .. } => {
+                return self.fail(EvalErrorKind::ArgumentUnit {
+                    callee: callee.to_owned(),
+                    name: name.to_owned(),
+                    expected: EXPECTED,
+                    found: dim.label(),
+                });
+            }
+            other => {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: callee.to_owned(),
+                    name: name.to_owned(),
+                    expected: EXPECTED,
+                    found: other.type_name(),
+                });
+            }
+        };
+        if !(-1.0..=1.0).contains(&pan) {
+            return self.fail(EvalErrorKind::ArgumentRange {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                value: pan,
+                min: -1.0,
+                max: 1.0,
+            });
+        }
+        Ok(pan as f32)
     }
 
     /// `value` in `unit`, for a device option that is not itself a parameter
@@ -6194,9 +6232,7 @@ impl Evaluator {
                         None => None,
                     };
                     let pan = match r.get("pan") {
-                        Some(v) => {
-                            self.option_in_unit(&callee, "pan", units::ParamUnit::Scalar, v)?
-                        }
+                        Some(v) => Some(f64::from(self.pan_value(&callee, "pan", v)?)),
                         None => None,
                     };
                     let chain = match r.get("devices").or_else(|| r.get("chain")) {
@@ -6465,6 +6501,19 @@ impl Evaluator {
         Ok(base)
     }
 
+    /// The `pan` (or `pan_bias`) of a kit pad record, checked like a track's.
+    fn check_kit_pad_pan(&mut self, pad: &str, val: &Value) -> Result<(), String> {
+        if let Value::Record(r) = val
+            && let Some((name, pan)) = r
+                .get("pan")
+                .map(|v| ("pan", v))
+                .or_else(|| r.get("pan_bias").map(|v| ("pan_bias", v)))
+        {
+            self.pan_value(&format!("kit pad {pad}"), name, pan)?;
+        }
+        Ok(())
+    }
+
     fn build_kit_device(
         &mut self,
         pos: Vec<Value>,
@@ -6483,6 +6532,7 @@ impl Evaluator {
         match src {
             Value::Record(map) => {
                 for (name, val) in map.iter() {
+                    self.check_kit_pad_pan(name, val)?;
                     pads.push(parse_kit_pad(name, val)?);
                 }
             }
@@ -6494,6 +6544,7 @@ impl Evaluator {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("voice{i}"));
+                        self.check_kit_pad_pan(&vname, val)?;
                         pads.push(parse_kit_pad(&vname, val)?);
                     } else {
                         return Err(format!(
@@ -8417,12 +8468,12 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
                 .or_else(|| r.get("gain"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0) as f32;
+            // Checked by `Evaluator::check_kit_pad_pan`.
             let pan = r
                 .get("pan")
                 .or_else(|| r.get("pan_bias"))
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .clamp(-1.0, 1.0) as f32;
+                .unwrap_or(0.0) as f32;
             let choke_group = r
                 .get("choke_group")
                 .and_then(Value::as_f64)

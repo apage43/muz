@@ -4730,13 +4730,7 @@ fn build_session_topology(
         }
 
         let send_gain_db = eval_fader_db(mk, tr.gain_db.as_ref(), eval, diagnostics);
-        let pan = tr
-            .pan
-            .as_ref()
-            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
-            .clamp(-1.0, 1.0) as f32;
+        let pan = eval_fader_pan(mk, &tr.name.name, tr.pan.as_ref(), eval, diagnostics);
 
         // Always emit a dedicated post-insert stereo fader/pan stage (`{track}.out`) so
         // `track ... pan = ...` is preserved uniformly, post-fader sends and sidechain taps
@@ -4840,13 +4834,7 @@ fn build_session_topology(
         let bus_in_nid = bus_nodes[&b.name.name];
 
         let gain_db = eval_fader_db(mk, b.gain_db.as_ref(), eval, diagnostics);
-        let pan = b
-            .pan
-            .as_ref()
-            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
-            .clamp(-1.0, 1.0) as f32;
+        let pan = eval_fader_pan(mk, &b.name.name, b.pan.as_ref(), eval, diagnostics);
 
         let mut prev_node = bus_in_nid;
         let mut insert_nodes = Vec::new();
@@ -6085,6 +6073,30 @@ fn eval_fader_db(
         message,
     });
     0.0
+}
+
+/// The `pan` of track or bus `owner`: see [`Evaluator::pan_value`]. An
+/// error is reported at the expression and the fader stays centred.
+fn eval_fader_pan(
+    mod_key: &str,
+    owner: &str,
+    expr: Option<&Expr>,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> f32 {
+    let Some(expr) = expr else {
+        return 0.0;
+    };
+    let pan = eval
+        .eval_in_module(mod_key, expr, &BTreeMap::new())
+        .and_then(|v| eval.pan_value(owner, "pan", &v));
+    match pan {
+        Ok(pan) => pan,
+        Err(msg) => {
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            0.0
+        }
+    }
 }
 
 fn eval_fx_chain_values(

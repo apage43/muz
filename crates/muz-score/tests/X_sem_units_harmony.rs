@@ -147,3 +147,87 @@ fn text_shows_time_in_beats_and_quantities_with_their_unit() {
     );
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+const ROUTED: &str = "piece r\nmeter 4/4\nform a:1\npart p { score { | c4:w | } }\n";
+
+/// The `pan` parameter of the fader node `path` (`<track>.out` or `<bus>`).
+fn fader_pan(ws: &CompiledWorkspace, path: &str) -> f32 {
+    let dev = ws
+        .topology
+        .devices
+        .iter()
+        .find(|d| d.path == path)
+        .unwrap_or_else(|| panic!("no node `{path}`"));
+    dev.param_values
+        .iter()
+        .find(|(idx, _)| idx.0 == 1)
+        .map(|(_, v)| *v)
+        .expect("a pan value")
+}
+
+#[test]
+fn pan_is_a_plain_position_from_left_to_right() {
+    for (pan, code) in [
+        ("200Hz", "E0346"),
+        ("2beats", "E0346"),
+        ("3s", "E0346"),
+        ("-6dB", "E0346"),
+        ("\"left\"", "E0327"),
+        ("1.5", "E0347"),
+        ("-2", "E0347"),
+        ("150%", "E0347"),
+    ] {
+        let src = format!("{ROUTED}track t = p -> synth.studio() -> master @ -3dB, pan = {pan}\n");
+        let d = expect_code(&src, code);
+        let at = src.find(&format!("pan = {pan}")).unwrap() + "pan = ".len();
+        assert_eq!(d.span.start as usize, at, "{pan}: {d:#?}");
+        let src = format!(
+            "{ROUTED}bus b = [] -> master @ 0dB, pan = {pan}\n\
+             track t = p -> synth.studio() -> b @ -3dB\n"
+        );
+        expect_code(&src, code);
+    }
+    let ws = ok(&format!(
+        "{ROUTED}bus b = [] -> master @ 0dB, pan = -100%\n\
+         track t = p -> synth.studio() -> b @ -3dB, pan = 0.25\n"
+    ));
+    assert_eq!(fader_pan(&ws, "t.out"), 0.25);
+    assert_eq!(fader_pan(&ws, "b"), -1.0);
+}
+
+#[test]
+fn rack_branch_and_kit_pad_pans_are_checked_like_faders() {
+    let src = format!(
+        "{ROUTED}track t = p -> synth.studio() -> rack([{{ devices: [lp(1kHz)], pan: 2 }}]) -> master\n"
+    );
+    expect_code(&src, "E0347");
+    let src = format!(
+        "{ROUTED}track t = p -> synth.studio() -> rack([{{ devices: [lp(1kHz)], pan: 3s }}]) -> master\n"
+    );
+    expect_code(&src, "E0346");
+    let src = format!(
+        "{ROUTED}track t = p -> kit({{ kick: {{ source: synth.studio(), pan: -1.5 }} }}) -> master\n"
+    );
+    expect_code(&src, "E0347");
+    ok(&format!(
+        "{ROUTED}track t = p -> kit({{ kick: {{ source: synth.studio(), pan: -50% }} }}) -> master\n"
+    ));
+}
+
+const TONE: &str = "patch tone(drive: Ratio = 0.5, cutoff: Freq = 2kHz, rate: Freq = 5Hz) : Instrument {\n\
+                    node o = filter.svf_lp(osc.saw(note.freq), cutoff)\n\
+                    out stereo(o * drive)\n}\n";
+
+#[test]
+fn patch_arguments_are_range_checked_against_their_declared_type() {
+    let src = format!("{ROUTED}{TONE}track t = p -> tone(drive = 28) -> master\n");
+    let d = expect_code(&src, "E0347");
+    assert_eq!(d.span.start as usize, src.find("28").unwrap(), "{d:#?}");
+    assert!(d.message.contains("between 0 and 1"), "{}", d.message);
+    let src = format!("{ROUTED}{TONE}track t = p -> tone(cutoff = 30kHz) -> master\n");
+    expect_code(&src, "E0347");
+    // In range, a sub-audio modulation rate included.
+    ok(&format!(
+        "{ROUTED}{TONE}track t = p -> tone(drive = 70%, cutoff = 800Hz, rate = 0.5Hz) -> master\n"
+    ));
+}

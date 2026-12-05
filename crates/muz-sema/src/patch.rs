@@ -605,9 +605,11 @@ fn compile_impl(
                 _ => 0.0,
             }
         };
+        // The declared type's range: a call-site value outside it is an error
+        // (E0347). A frequency may be a sub-audio modulation rate.
         let scale = match dim {
             DimType::Hz => ParamScale::LogHz {
-                min_hz: 20.0,
+                min_hz: 0.01,
                 max_hz: 20_000.0,
             },
             DimType::Db => ParamScale::Decibel {
