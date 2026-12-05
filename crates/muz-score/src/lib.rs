@@ -467,7 +467,7 @@ part kit in verse#1 : Drums {
 
 part gtr_rhythm in chorus : Poly {
   score {
-    | [^1 ^3 ^5 ^7]:e. [:x]:s r:e [^1 ^3 ^5]:q | * 8
+    | [^1 ^3 ^5 ^7]:e. [:x]:s r:e [^1 ^3 ^5]:q r:q. | * 8
   }
   with strum(down 4ms), gate(78%)
 }
@@ -476,7 +476,7 @@ part lead_vox in chorus#1 : Vocal(voice = "alto_warm", mode = Melody) {
   score {
     | r:q e5:q( g5:q f#5:e e5:e) | d5:h. r:q |
   }
-  lyrics "hold lied ~ ~ ~ | home"
+  lyrics "hold lied ~ ~ | home"
   with vibrato(rate = 5.4Hz, depth = 32c, delay = 220ms)
 }
 
@@ -495,7 +495,7 @@ bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> 
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-check vocal: prosody(max_phrase = 5.5s), range(G3..F5)
+check vocal: prosody(max_phrase = 5.5s), range(G3..G5)
 check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
 "#;
         let ws = compile_source_str("centrifuge.mz", src).expect("canonical piece compiles");
@@ -509,7 +509,7 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
         // Verify drums lowered to Voicings
         assert!(!ws.parts["kit"].events.is_empty());
 
-        // Verify vocal melisma SyllableSpan (`hold`, `lied ~ ~ ~` covering 3 notes, `home`)
+        // Verify vocal melisma SyllableSpan (`hold`, `lied ~ ~` covering 3 notes, `home`)
         let vox = &ws.parts["lead_vox"];
         assert_eq!(vox.syllables.len(), 3);
         assert_eq!(vox.syllables[0].nucleus_vowel, "OW1");
