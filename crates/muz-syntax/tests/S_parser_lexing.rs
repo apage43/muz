@@ -11,10 +11,10 @@ fn let_value(src: &str, name: &str) -> ExprKind {
     let parsed = parse("t.mz", src);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     for item in parsed.file.items {
-        if let Item::Let(l) = item {
-            if l.name.name == name {
-                return l.value.kind;
-            }
+        if let Item::Let(l) = item
+            && l.name.name == name
+        {
+            return l.value.kind;
         }
     }
     panic!("no let {name}");

@@ -144,6 +144,24 @@ fn a_bad_statement_in_a_block_is_one_diagnostic() {
 }
 
 #[test]
+fn a_failed_declaration_does_not_nest_later_items_in_the_cst() {
+    use muz_syntax::{SyntaxElement, SyntaxKind};
+    let src = "let x = )\npatch p(a: Freq = ) : Instrument\nlet y = 1\nfn g() = fn(a) => \nlet z = 2\n";
+    let out = p(src);
+    let top: Vec<SyntaxKind> = out
+        .cst
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            SyntaxElement::Node(n) => Some(n.kind),
+            SyntaxElement::Token(_) => None,
+        })
+        .collect();
+    let lets = top.iter().filter(|k| **k == SyntaxKind::LetDecl).count();
+    assert_eq!(lets, 3, "every `let` is a direct child of the file: {top:?}");
+}
+
+#[test]
 fn stray_top_level_tokens_are_reported_once_per_run() {
     let out = p("let a = 1\n) ) ) $ $\nlet b = 2\n");
     assert_eq!(codes(&out), vec!["E0102"], "{:?}", out.diagnostics);

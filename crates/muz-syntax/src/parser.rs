@@ -1299,17 +1299,15 @@ impl<'a> Parser<'a> {
             self.unwind_to(stack_depth);
             let failed = self.diagnostics.len() > diags_before;
             if failed || self.pos == before {
-                if !failed {
-                    if let Some((_, text, start, end)) = self.peek_normal() {
-                        self.error(
-                            "E0114",
-                            ByteSpan {
-                                start: start as u32,
-                                end: end as u32,
-                            },
-                            format!("expected a statement or expression, found `{text}`"),
-                        );
-                    }
+                if let Some((_, text, start, end)) = self.peek_normal().filter(|_| !failed) {
+                    self.error(
+                        "E0114",
+                        ByteSpan {
+                            start: start as u32,
+                            end: end as u32,
+                        },
+                        format!("expected a statement or expression, found `{text}`"),
+                    );
                 }
                 // After one failure, stay quiet until a statement parses cleanly to the end
                 // of its line: text that is not code (say, a table swallowed by a stray
@@ -1332,22 +1330,23 @@ impl<'a> Parser<'a> {
     fn parse_section_ref(&mut self) -> Option<SectionRef> {
         // `A#2` lexes as a pitch literal; in section position it is occurrence 2 of `A`.
         self.consume_trivia();
-        if let Some((SyntaxKind::PitchLit, text, start, end)) = self.scan_normal_at(self.pos) {
-            if text.len() == 3 && text.as_bytes()[1] == b'#' {
-                self.pos = end;
-                let name_tok = self.push_token(SyntaxKind::Ident, start, start + 1);
-                self.push_token(SyntaxKind::Hash, start + 1, start + 2);
-                let num_tok = self.push_token(SyntaxKind::IntLit, start + 2, end);
-                let occurrence = self.parse_count(&num_tok, "section occurrence");
-                return Some(SectionRef {
-                    name: name_tok.text,
-                    occurrence,
-                    span: ByteSpan {
-                        start: start as u32,
-                        end: end as u32,
-                    },
-                });
-            }
+        if let Some((SyntaxKind::PitchLit, text, start, end)) = self.scan_normal_at(self.pos)
+            && text.len() == 3
+            && text.as_bytes()[1] == b'#'
+        {
+            self.pos = end;
+            let name_tok = self.push_token(SyntaxKind::Ident, start, start + 1);
+            self.push_token(SyntaxKind::Hash, start + 1, start + 2);
+            let num_tok = self.push_token(SyntaxKind::IntLit, start + 2, end);
+            let occurrence = self.parse_count(&num_tok, "section occurrence");
+            return Some(SectionRef {
+                name: name_tok.text,
+                occurrence,
+                span: ByteSpan {
+                    start: start as u32,
+                    end: end as u32,
+                },
+            });
         }
         let name = self.expect_binding_name("section name")?;
         let mut end = name.span.end;
@@ -2079,10 +2078,7 @@ impl<'a> Parser<'a> {
         // First occurrence of each single-use clause, to diagnose a second one.
         let mut seen: Vec<(SyntaxKind, ByteSpan)> = Vec::new();
 
-        loop {
-            let Some((kind, text, start, end)) = self.peek_normal() else {
-                break;
-            };
+        while let Some((kind, text, start, end)) = self.peek_normal() {
             if kind == SyntaxKind::RBrace {
                 break;
             }
@@ -2145,12 +2141,12 @@ impl<'a> Parser<'a> {
                     self.bump_normal();
                     // `lyrics` takes any string expression; a plain literal is also kept as
                     // text so it can be aligned without evaluation.
-                    if let Some(expr) = self.parse_expr() {
-                        if first_of_kind {
-                            match &expr.kind {
-                                ExprKind::StringLit(s) => lyrics = Some((s.clone(), expr.span)),
-                                _ => lyrics_expr = Some(expr),
-                            }
+                    if let Some(expr) = self.parse_expr()
+                        && first_of_kind
+                    {
+                        match &expr.kind {
+                            ExprKind::StringLit(s) => lyrics = Some((s.clone(), expr.span)),
+                            _ => lyrics_expr = Some(expr),
                         }
                     }
                     self.finish_node();
@@ -3717,21 +3713,19 @@ impl<'a> Parser<'a> {
     /// One argument value; in a check-rule argument list a leading comparator makes a
     /// `PrefixCmp`.
     fn parse_arg_value(&mut self, allow_prefix_cmp: bool) -> Option<Expr> {
-        if allow_prefix_cmp {
-            if let Some(op) = prefix_cmp_op(self.peek_normal_kind()) {
-                let tok = self.bump_normal()?;
-                let rhs = self.parse_or_expr()?;
-                return Some(Expr {
-                    span: ByteSpan {
-                        start: tok.span.start,
-                        end: rhs.span.end,
-                    },
-                    kind: ExprKind::PrefixCmp {
-                        op,
-                        rhs: Box::new(rhs),
-                    },
-                });
-            }
+        if allow_prefix_cmp && let Some(op) = prefix_cmp_op(self.peek_normal_kind()) {
+            let tok = self.bump_normal()?;
+            let rhs = self.parse_or_expr()?;
+            return Some(Expr {
+                span: ByteSpan {
+                    start: tok.span.start,
+                    end: rhs.span.end,
+                },
+                kind: ExprKind::PrefixCmp {
+                    op,
+                    rhs: Box::new(rhs),
+                },
+            });
         }
         self.parse_expr()
     }
@@ -4422,8 +4416,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=b.len() {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=a.len() {
         for j in 1..=b.len() {

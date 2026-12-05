@@ -15,10 +15,10 @@ fn codes(out: &ParseOutput) -> Vec<&str> {
 
 fn let_value<'a>(out: &'a ParseOutput, name: &str) -> &'a ExprKind {
     for item in &out.file.items {
-        if let Item::Let(l) = item {
-            if l.name.name == name {
-                return &l.value.kind;
-            }
+        if let Item::Let(l) = item
+            && l.name.name == name
+        {
+            return &l.value.kind;
         }
     }
     panic!("no let {name}");
