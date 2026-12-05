@@ -3,125 +3,40 @@ use anyhow::ensure;
 use muz_gates::{
     AcousticCheckInput, StaticCheckInput, evaluate_acoustic_checks, evaluate_static_checks,
 };
-use muz_graph::GraphExecutor;
-use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
-use muz_perform::{allocate_voices, lower_part, lower_to_gestures};
-use muz_score::CompiledWorkspace;
-use muz_types::{
-    AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, NodeId, SessionTopology,
-    TrackBinding, VoiceMode,
+use muz_kernels::write_wav_stereo;
+use muz_perform::{allocate_voices, lower_part};
+use muz_render::{
+    Checkpoints, DEFAULT_SAMPLE_RATE, PrepareOptions, PreparedRender, RenderError, RenderOutput,
+    RenderRequest, RenderWarning, SectionMode, Selection, VocalFallback, VocalPolicy,
+    acoustic_bus_targets, ensure_renderable_topology,
 };
 use std::collections::BTreeMap;
-fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
-    let mut topo = ws.topology.clone();
-    if topo.tracks.is_empty() && !ws.parts.is_empty() {
-        let specs = builtin_device_specs();
-        let find_spec = |type_id: &str, cat: DeviceCategory| -> DeviceSpec {
-            specs
-                .iter()
-                .find(|s| s.type_id == type_id)
-                .cloned()
-                .unwrap_or(DeviceSpec {
-                    type_id: type_id.to_owned(),
-                    category: cat,
-                    audio_in_channels: if cat == DeviceCategory::Instrument {
-                        0
-                    } else {
-                        2
-                    },
-                    audio_out_channels: 2,
-                    sidechain_in_channels: 0,
-                    params: Vec::new(),
-                    supports_exact_checkpoint: true,
-                })
-        };
 
-        let mut next_id = topo
-            .devices
-            .iter()
-            .map(|d| d.node_id.0)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+/// Keeps the typed render error in the chain under a coded message.
+fn render_error(error: RenderError) -> anyhow::Error {
+    let message = format!("error[{}]: {error}", error.code());
+    anyhow::Error::new(error).context(message)
+}
 
-        let master_node = if let Some(b) = topo.buses.iter().find(|b| b.bus_id == "master") {
-            b.node_id
-        } else {
-            let id = NodeId(next_id);
-            next_id += 1;
-            topo.devices.push(DeviceInstanceSpec {
-                node_id: id,
-                path: "master".to_owned(),
-                spec: find_spec("bus.stereo", DeviceCategory::BusFx),
-                param_values: Vec::new(),
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            topo.buses.push(BusBinding {
-                bus_id: "master".to_owned(),
-                node_id: id,
-                insert_nodes: Vec::new(),
-                output_bus: None,
-                gain_db: 0.0,
-                pan: 0.0,
-            });
-            id
-        };
-
-        for part_id in ws.parts.keys() {
-            let inst_id = NodeId(next_id);
-            next_id += 1;
-            let is_drum = part_id.contains("drum");
-            let type_id = if is_drum {
-                "synth.drums"
-            } else {
-                "synth.studio"
-            };
-            let vm = ws
-                .part_voice_modes
-                .get(part_id)
-                .cloned()
-                .unwrap_or(VoiceMode::Poly);
-            topo.devices.push(DeviceInstanceSpec {
-                node_id: inst_id,
-                path: format!("{part_id}.inst"),
-                spec: find_spec(type_id, DeviceCategory::Instrument),
-                param_values: Vec::new(),
-                voice_mode: vm,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            topo.edges.push(AudioEdge {
-                from: inst_id,
-                to: master_node,
-                gain_db: -3.0,
-                is_sidechain: false,
-            });
-            topo.tracks.push(TrackBinding {
-                track_id: part_id.clone(),
-                part_id: Some(part_id.clone()),
-                instrument_node: Some(inst_id),
-                insert_nodes: Vec::new(),
-                output_bus: "master".to_owned(),
-                send_gain_db: -3.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                extra_sends: Vec::new(),
-            });
-        }
+/// Warnings go to the worker's stderr, which the supervisor keeps.
+fn emit_warnings(warnings: &[RenderWarning]) {
+    for warning in warnings {
+        eprintln!("warning[{}]: {warning}", warning.code());
     }
-    topo
 }
 
 pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse> {
-    const RATE: u32 = 48000;
-    let (path, section, preview) = match &req {
+    execute_with(root, req, &Checkpoints::Default)
+}
+
+/// [`execute`] with exact section renders keeping their checkpoints in
+/// `checkpoints`.
+fn execute_with(
+    root: &Path,
+    req: DaemonRequest,
+    checkpoints: &Checkpoints,
+) -> Result<DaemonResponse> {
+    let (path, section, preview, fresh) = match &req {
         DaemonRequest::ScanPlugins { search_dirs } => {
             return Ok(DaemonResponse::PluginScanCompleted {
                 discovered_count: muz_plugins::scan_plugin_paths(
@@ -134,23 +49,27 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
             path,
             section,
             preview,
+            fresh,
             ..
-        } => (path, section.as_deref(), *preview),
-        DaemonRequest::RunGates { path, section } => (path, section.as_deref(), false),
-        DaemonRequest::CheckTarget { path } => (path, None, false),
+        } => (path, section.as_deref(), *preview, *fresh),
+        DaemonRequest::RunGates { path, section } => (path, section.as_deref(), false, false),
+        DaemonRequest::CheckTarget { path } => (path, None, false, false),
         _ => anyhow::bail!("worker.request"),
     };
+    // A preview auditions one section; without one it would silently be a
+    // full exact render.
+    ensure!(!preview || section.is_some(), "render.preview_section");
     let (revision, ws) =
         crate::CollaborationStore::open(root)?.compile_snapshot(Path::new(path))?;
-    let mut topo = ensure_renderable_topology(&ws);
-    let mut parts = BTreeMap::new();
-    for (id, part) in &ws.parts {
-        let tones = lower_part(part, &topo.spine).map_err(anyhow::Error::msg)?;
-        let voices = allocate_voices(&tones);
-        parts.insert(id.clone(), (tones, voices));
-    }
+    let topo = ensure_renderable_topology(&ws);
     let gates = matches!(req, DaemonRequest::RunGates { .. });
     let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
+        let mut parts = BTreeMap::new();
+        for (id, part) in &ws.parts {
+            let tones = lower_part(part, &topo.spine).map_err(anyhow::Error::msg)?;
+            let voices = allocate_voices(&tones);
+            parts.insert(id.clone(), (tones, voices));
+        }
         evaluate_static_checks(&StaticCheckInput {
             topology: &topo,
             parts: &ws.parts,
@@ -164,156 +83,72 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
     if matches!(req, DaemonRequest::CheckTarget { .. }) {
         return Ok(DaemonResponse::GateReport { revision, metrics });
     }
-    let mut nodes = BTreeMap::new();
-    for track in &topo.tracks {
-        if !track.mute
-            && let (Some(node), Some(part)) = (
-                track.instrument_node,
-                track.part_id.as_ref().and_then(|id| parts.get(id)),
-            )
-        {
-            nodes.insert(node, part);
-        }
-    }
-    let mut plugin_host = muz_plugins::MainThreadHost::new();
-    let mut plugin_handles = BTreeMap::new();
-    let mut resolved_devices = BTreeMap::new();
-    for device in &topo.devices {
-        let resolved = muz_score::resolve_device_paths(device, &ws.root_dir);
-        let is_ext = resolved
-            .plugin_bundle_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || resolved.spec.category == DeviceCategory::ExternalPlugin;
-        if is_ext && let Ok(handle) = plugin_host.load_device(&resolved) {
-            plugin_handles.insert(device.node_id, handle);
-        }
-        resolved_devices.insert(device.node_id, resolved);
-    }
-    let _ = muz_plugins::resolve_external_automations(
-        &mut plugin_host,
-        &plugin_handles,
-        &mut topo.automations,
-    );
-    let mut kernels: BTreeMap<NodeId, Box<dyn muz_rt::AudioKernel>> = BTreeMap::new();
-    for device in &topo.devices {
-        let resolved = resolved_devices
-            .get(&device.node_id)
-            .cloned()
-            .unwrap_or_else(|| muz_score::resolve_device_paths(device, &ws.root_dir));
-        if let Some(&handle) = plugin_handles.get(&device.node_id)
-            && let Ok(mut hosted) = plugin_host.activate_in_mode(
-                handle,
-                muz_plugins::ActivationConfig {
-                    sample_rate: RATE,
-                    max_block_frames: 256,
-                    offline: true,
-                },
-                device.node_id,
-                0,
-            )
-        {
-            hosted.set_meter_map(&topo.spine);
-            kernels.insert(device.node_id, Box::new(hosted));
-            continue;
-        }
-        let mut kernel = instantiate_kernel(&resolved, RATE)?;
-        kernel.reset(RATE);
-        kernels.insert(device.node_id, kernel);
-    }
-    let mut executor = GraphExecutor::new(&topo, kernels).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let (from, start, end) = if let Some(section) = section {
-        let plan = executor
-            .graph()
-            .plan_section_render(&topo.spine, section, RATE, preview)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        (plan.render_from_frame, plan.start_frame, plan.end_frame)
+
+    // Renders and acoustic checks run the shared pipeline: performed events
+    // (modifiers and vocals included), the piece's tail, exact sections.
+    let options = PrepareOptions {
+        vocals: VocalPolicy {
+            fresh,
+            fallback: VocalFallback::from_env(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut prepared = PreparedRender::prepare(&ws, topo, &options).map_err(render_error)?;
+    emit_warnings(&prepared.warnings);
+    let mode = if preview {
+        SectionMode::Preview
     } else {
-        let tick = topo
-            .spine
-            .sections
-            .last()
-            .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-        (
-            0,
-            0,
-            ((topo.spine.ticks_to_seconds(tick).0 + 0.25) * f64::from(RATE)).ceil() as u64,
-        )
+        SectionMode::Exact
     };
-    let mut stems = BTreeMap::new();
-    // Buses named by an acoustic rule are measured under their bus ids.
-    let bus_nodes: Vec<(String, NodeId)> = if gates {
-        topo.buses
-            .iter()
-            .filter(|b| {
-                b.bus_id != "master"
-                    && topo
-                        .gates
-                        .iter()
-                        .any(|g| g.target == b.bus_id && g.rules.iter().any(|r| !r.is_static()))
-            })
-            .map(|b| {
-                let node = b.insert_nodes.last().copied().unwrap_or(b.node_id);
-                (b.bus_id.clone(), node)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut bus_captures: BTreeMap<NodeId, (Vec<f32>, Vec<f32>)> = bus_nodes
-        .iter()
-        .map(|(_, node)| (*node, (Vec::new(), Vec::new())))
-        .collect();
-    let (left, right) = {
-        let tempo = muz_perform::TempoMap::new(&topo.spine);
-        let mut render = |at, frames, capture: bool| {
-            executor.render_with_events_and_nodes(
-                &tempo,
-                RATE,
-                at,
-                frames,
-                |node, slice, out| {
-                    let (tones, voices) = nodes
-                        .get(&node)
-                        .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
-                    out.extend(lower_to_gestures(
-                        tones,
-                        voices,
-                        &topo.automations,
-                        Some(node),
-                        &topo.spine,
-                        RATE,
-                        slice.start_frame,
-                        slice.frames,
-                    ));
-                },
-                if capture { Some(&mut stems) } else { None },
-                if capture && !bus_captures.is_empty() {
-                    Some(&mut bus_captures)
-                } else {
-                    None
-                },
-            )
-        };
-        if from < start {
-            render(from, (start - from) as usize, false);
-        }
-        render(start, (end - start) as usize, gates)
-    };
-    for (bus_id, node) in &bus_nodes {
-        if let Some(buf) = bus_captures.remove(node).filter(|(l, _)| !l.is_empty()) {
-            stems.insert(bus_id.clone(), buf);
-        }
+    let mut request = match section {
+        Some(section) => RenderRequest::section(section, mode),
+        None => RenderRequest::full(),
     }
-    drop(executor);
-    for handle in plugin_handles.into_values() {
-        let _ = plugin_host.unload(handle);
-    }
+    .fresh_stem_cache(fresh)
+    .checkpoints(checkpoints.clone());
     if gates {
+        // Buses named by an acoustic rule are measured under their bus ids.
+        request = request.stems(Selection::All).buses(Selection::Only(
+            acoustic_bus_targets(&prepared.topology)
+                .into_iter()
+                .collect(),
+        ));
+    }
+    let output = match prepared.render(&request) {
+        Ok(output) => output,
+        Err(error) => {
+            // A non-finite sample in a gate render is a failed gate.
+            let section = section
+                .map(|s| muz_render::resolve_section(&prepared.topology.spine, s))
+                .transpose()
+                .map_err(render_error)?;
+            match error.as_failed_check(section).filter(|_| gates) {
+                Some(metric) => {
+                    eprintln!("error[{}]: {error}", error.code());
+                    metrics.push(metric);
+                    return Ok(DaemonResponse::GateReport { revision, metrics });
+                }
+                None => return Err(render_error(error)),
+            }
+        }
+    };
+    emit_warnings(&output.warnings);
+    let topo = prepared.topology.clone();
+    drop(prepared);
+    let RenderOutput {
+        section,
+        master: (left, right),
+        mut stems,
+        buses,
+        ..
+    } = output;
+    if gates {
+        stems.extend(buses);
         metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
             topology: &topo,
-            section,
-            sample_rate: RATE,
+            section: section.as_deref(),
+            sample_rate: DEFAULT_SAMPLE_RATE,
             master: (&left, &right),
             stems: &stems,
             references: &BTreeMap::new(),
@@ -332,8 +167,8 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
         std::fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension(format!("{}.tmp", crate::generate_ulid()));
-    let result =
-        write_wav_stereo(&temp, RATE, &left, &right).and_then(|_| std::fs::rename(&temp, &path));
+    let result = write_wav_stereo(&temp, DEFAULT_SAMPLE_RATE, &left, &right)
+        .and_then(|_| std::fs::rename(&temp, &path));
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
     }
@@ -341,7 +176,7 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
     Ok(DaemonResponse::RenderCompleted {
         out_path: path.to_string_lossy().into_owned(),
         frames: left.len() as u64,
-        sample_rate: RATE,
+        sample_rate: DEFAULT_SAMPLE_RATE,
     })
 }
 
@@ -358,6 +193,7 @@ mod tests {
         )?;
         let path = file.to_string_lossy().into_owned();
         let section = Some("section_a#1".to_owned());
+        let store = Checkpoints::Dir(dir.path().join("checkpoints"));
         assert!(matches!(
             execute(
                 dir.path(),
@@ -366,10 +202,10 @@ mod tests {
             DaemonResponse::GateReport { .. }
         ));
         assert!(
-            matches!(execute(dir.path(),DaemonRequest::RunGates{path:path.clone(),section:section.clone()})?,DaemonResponse::GateReport{metrics,..} if !metrics.is_empty())
+            matches!(execute_with(dir.path(),DaemonRequest::RunGates{path:path.clone(),section:section.clone()},&store)?,DaemonResponse::GateReport{metrics,..} if !metrics.is_empty())
         );
         let wav = dir.path().join("out.wav");
-        let response = execute(
+        let response = execute_with(
             dir.path(),
             DaemonRequest::RenderTarget {
                 path,
@@ -378,15 +214,21 @@ mod tests {
                 preview: false,
                 fresh: true,
             },
+            &store,
         )?;
-        assert!(matches!(
-            response,
-            DaemonResponse::RenderCompleted {
-                frames: 96000,
-                sample_rate: 48000,
-                ..
-            }
-        ));
+        // The section ends the form, so it takes the piece's tail (until
+        // silent, at most 4.5 s) after its 96 000 frames.
+        assert!(
+            matches!(
+                response,
+                DaemonResponse::RenderCompleted {
+                    frames: 96_001..=312_000,
+                    sample_rate: 48000,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
         let bytes = std::fs::read(wav)?;
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
@@ -499,3 +341,8 @@ check sub_bus: true_peak(< -100dBTP), true_peak(> -100dBTP)
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "W_render_worker_tests.rs"]
+mod W_render_worker_tests;

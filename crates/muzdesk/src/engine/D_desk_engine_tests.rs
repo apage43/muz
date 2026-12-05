@@ -1,10 +1,9 @@
 //! Engine regression tests for the desk lane: output-ring fill target, de-zippered live
-//! parameter moves, reported part-lowering failures, external-automation resolution order
-//! and the engine side of the blind A/B/X assignment. Silent sinks only.
+//! parameter moves, reported part-lowering failures and the engine side of the blind
+//! A/B/X assignment. Silent sinks only.
 
 use super::*;
 use muz_score::PitchSpec;
-use muz_types::UNRESOLVED_EXTERNAL_PARAM;
 
 const TWO_PART_PIECE: &str = r#"piece desk_engine_probe
 meter 4/4
@@ -209,22 +208,6 @@ fn D_desk_live_param_moves_glide_continuous_params_and_step_discrete_ones() {
 #[test]
 fn D_desk_unlowerable_part_is_reported_by_offline_renders() {
     let ws = workspace_with_unlowerable_bass();
-    let topo = ensure_renderable_topology(&ws);
-
-    let lowered = lower_desk_parts(&ws, &topo);
-    assert_eq!(lowered.failures.len(), 1, "{:?}", lowered.failures);
-    let PartLoweringFailure {
-        part_id,
-        track_id,
-        reason,
-    } = &lowered.failures[0];
-    assert_eq!((part_id.as_str(), track_id.as_str()), ("bass", "bass_trk"));
-    assert!(reason.contains("no active chord at tick"), "{reason}");
-    assert_eq!(
-        lowered.lowered_nodes().count(),
-        1,
-        "the other part still lowers"
-    );
 
     let span = TickSpan {
         start: ScoreTick::ZERO,
@@ -232,14 +215,16 @@ fn D_desk_unlowerable_part_is_reported_by_offline_renders() {
     };
     let err = render_workspace_span_clip("probe", &ws, span, DEFAULT_SAMPLE_RATE)
         .expect_err("a render missing a whole part must not be handed back as the piece");
-    assert_eq!(
-        err.downcast_ref::<PartLoweringFailure>()
-            .map(|f| f.part_id.as_str()),
-        Some("bass")
+    assert!(
+        matches!(
+            err.downcast_ref::<RenderError>(),
+            Some(RenderError::Perform { part, .. }) if part == "bass"
+        ),
+        "{err:#}"
     );
     assert_eq!(
         err.to_string(),
-        "lowering part `bass` failed: no active chord at tick"
+        "error[E0520]: performing part `bass` failed: no active chord at tick"
     );
 
     let cancel = AtomicBool::new(false);
@@ -273,72 +258,12 @@ fn D_desk_unlowerable_part_raises_an_error_on_live_load() {
     engine.shutdown();
     assert_eq!(
         error.as_deref(),
-        Some("lowering part `bass` failed: no active chord at tick")
+        Some("performing part `bass` failed: no active chord at tick; track `bass_trk` is silent")
     );
 }
 
-// ---------------------------------------------------------------- external automation order
-
-#[test]
-fn D_desk_external_automation_params_are_resolved_before_scheduling() {
-    let ws = probe_workspace();
-    let mut topo = ensure_renderable_topology(&ws);
-    let node = topo.tracks[0].instrument_node.expect("instrument node");
-    // What the compiler emits for `automate <track>.<external plugin>.<param> = ...`.
-    topo.automations.push(AutomationSegment {
-        target_node: node,
-        node_path: "bass_trk.plug.Breath".into(),
-        param: UNRESOLVED_EXTERNAL_PARAM,
-        span: TickSpan {
-            start: ScoreTick::ZERO,
-            end: ScoreTick(CANONICAL_PPQ * 4),
-        },
-        from_value: 0.0,
-        to_value: 1.0,
-        smooth: false,
-        waypoints: Vec::new(),
-    });
-    let lowered = lower_desk_parts(&ws, &topo);
-    let mut warnings = Vec::new();
-    let schedule = schedule_desk_gestures(
-        &mut topo,
-        &lowered,
-        DEFAULT_SAMPLE_RATE,
-        |automations| {
-            // Stand-in for the plugin host's key lookup on a loaded plugin.
-            for seg in automations.iter_mut() {
-                if seg.param == UNRESOLVED_EXTERNAL_PARAM {
-                    assert_eq!(seg.node_path.rsplit('.').next(), Some("Breath"));
-                    seg.param = ParamIdx(7);
-                }
-            }
-            vec!["resolver warning".to_owned()]
-        },
-        &mut warnings,
-    );
-    assert_eq!(
-        warnings,
-        ["resolver warning"],
-        "resolver warnings reach the load report"
-    );
-
-    let mut events = Vec::new();
-    schedule.events_for_block(node, 0, DEFAULT_SAMPLE_RATE * 4, &mut events);
-    let automated: Vec<ParamIdx> = events
-        .iter()
-        .filter_map(|e| match e.kind {
-            GestureKind::ParamSet { param, .. } | GestureKind::ParamLinearRamp { param, .. } => {
-                Some(param)
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(!automated.is_empty(), "the automation segment is scheduled");
-    assert!(
-        automated.iter().all(|p| *p == ParamIdx(7)),
-        "scheduled automation carries the resolved parameter, never the placeholder: {automated:?}"
-    );
-}
+// External-automation resolution order is guarded where it now lives:
+// muz-render's `external_automation_resolves_against_the_loaded_plugin_before_scheduling`.
 
 // ---------------------------------------------------------------- A/B/X engine side
 

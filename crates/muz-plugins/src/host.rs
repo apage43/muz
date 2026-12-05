@@ -2236,6 +2236,13 @@ impl HostedPluginKernel {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
+
+    /// The flag behind [`Self::restart_requested`], for a graph owner that
+    /// polls it after the kernel has been boxed into a graph. Reactivation
+    /// keeps the same flag.
+    pub fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        self.restart.clone()
+    }
 }
 
 impl SnapshotBlob for HostedPluginKernel {

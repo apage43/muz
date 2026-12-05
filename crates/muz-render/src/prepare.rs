@@ -1,0 +1,717 @@
+//! Building a render: performed events, kernels (external plugins, vocals,
+//! built-in devices), source digests and the executor.
+
+use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
+use crate::{
+    PluginSubstitute, RenderError, RenderWarning, asset_source_digest, total_piece_frames,
+};
+use muz_graph::{AuditionCache, GraphExecutor};
+use muz_kernels::{GainKernel, StudioSynthKernel, instantiate_kernel};
+use muz_perform::{GestureSchedule, PerformedPart, lower_part_performed};
+use muz_plugins::vocal_runner::{
+    VocalFallbackPolicy, VocalRenderOutput, mix_vocal_renders, synthesize_vocals_builtin,
+    synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_for_piece,
+};
+use muz_plugins::{
+    ActivationConfig, MainThreadHost, PluginController, PluginHandle, RenderMode, VocalAudioBuffer,
+    VocalPlaybackKernel, plugin_input_fingerprint, resolve_external_automations,
+};
+use muz_proto::VocalSynthRequest;
+use muz_rt::AudioKernel;
+use muz_score::CompiledWorkspace;
+use muz_types::{
+    DeviceCategory, DeviceInstanceSpec, FormSpine, NodeId, SessionTopology, TrackBinding,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// What happens when the external vocal backend fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VocalFallback {
+    /// The failure fails the render.
+    #[default]
+    Error,
+    /// The built-in formant voice sings instead, with a warning.
+    AllowBuiltin,
+    /// Every vocal part is sung by the built-in voice; no backend is asked.
+    ForceBuiltin,
+}
+
+impl VocalFallback {
+    /// [`Self::AllowBuiltin`] when `MZ_VOCAL_ALLOW_FALLBACK` allows it.
+    pub fn from_env() -> Self {
+        if VocalFallbackPolicy::from_env().allows_builtin() {
+            Self::AllowBuiltin
+        } else {
+            Self::Error
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VocalPolicy {
+    /// Re-synthesize every phrase instead of reading the vocal cache.
+    pub fresh: bool,
+    pub fallback: VocalFallback,
+    /// Play cached phrases and a quick preview of the rest instead of
+    /// waiting for the backend (live playback). A preview that cannot be
+    /// built is [`RenderWarning::VocalPreviewUnavailable`] and the built-in
+    /// vocal synth plays the part.
+    pub preview: bool,
+}
+
+/// What preparing does with a part that cannot be performed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PerformFailures {
+    /// [`RenderError::Perform`].
+    #[default]
+    Fail,
+    /// The part stays silent and is reported as
+    /// [`RenderWarning::PartNotPerformed`] (live playback keeps the rest of
+    /// the piece sounding).
+    Skip,
+}
+
+/// Supplies the controller of an external plugin device instead of loading
+/// its module from disk (a plugin built into the host, or a test double).
+/// `None` loads the device normally.
+pub type PluginLoader = fn(&DeviceInstanceSpec) -> Option<Box<dyn PluginController>>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct PrepareOptions {
+    pub sample_rate: u32,
+    /// Activate hosted plugins in their offline (non-real-time) mode.
+    pub offline: bool,
+    pub vocals: VocalPolicy,
+    /// Attach an audition cache (live playback and profiling).
+    pub audition: bool,
+    pub perform_failures: PerformFailures,
+    pub plugin_loader: Option<PluginLoader>,
+}
+
+impl Default for PrepareOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: crate::DEFAULT_SAMPLE_RATE,
+            offline: true,
+            vocals: VocalPolicy::default(),
+            audition: false,
+            perform_failures: PerformFailures::default(),
+            plugin_loader: None,
+        }
+    }
+}
+
+/// Hosted plugins of a render. Dropped after the executor, whose kernels
+/// hold the plugins' processors.
+pub(crate) struct PluginSession {
+    pub(crate) host: MainThreadHost,
+    pub(crate) handles: BTreeMap<NodeId, PluginHandle>,
+}
+
+impl Drop for PluginSession {
+    fn drop(&mut self) {
+        for (_, handle) in std::mem::take(&mut self.handles) {
+            let _ = self.host.unload(handle);
+        }
+    }
+}
+
+impl PluginSession {
+    /// Nodes whose plugin asked to be restarted since its latest activation.
+    fn pending(&mut self) -> Result<Vec<NodeId>, RenderError> {
+        if self.handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pending = self
+            .host
+            .pending_restarts()
+            .map_err(|e| RenderError::PluginRestart {
+                node: "host".to_owned(),
+                message: e.to_string(),
+            })?;
+        Ok(self
+            .handles
+            .iter()
+            .filter(|(_, handle)| pending.contains(handle))
+            .map(|(&node, _)| node)
+            .collect())
+    }
+
+    /// Drops `old` (the kernel holding `node`'s processor) and reactivates
+    /// the plugin, returning its new kernel with a fresh `latency_frames`.
+    fn reactivate(
+        &mut self,
+        node: NodeId,
+        old: Box<dyn AudioKernel>,
+        spine: &FormSpine,
+        path: &str,
+    ) -> Result<Box<dyn AudioKernel>, RenderError> {
+        let failed = |message: String| RenderError::PluginRestart {
+            node: path.to_owned(),
+            message,
+        };
+        let handle = *self
+            .handles
+            .get(&node)
+            .ok_or_else(|| failed("not a hosted plugin".to_owned()))?;
+        drop(old);
+        let mut hosted = self
+            .host
+            .reactivate(handle)
+            .map_err(|e| failed(e.to_string()))?;
+        hosted.set_meter_map(spine);
+        Ok(Box::new(hosted))
+    }
+}
+
+/// A piece ready to render.
+pub struct PreparedRender {
+    // Field order is drop order: the executor owns hosted plugin processors
+    // and must go before the session deactivates their controllers.
+    pub executor: GraphExecutor,
+    pub(crate) plugins: PluginSession,
+    pub topology: SessionTopology,
+    pub schedule: GestureSchedule,
+    pub audition: Option<AuditionCache>,
+    pub sample_rate: u32,
+    /// Problems met while preparing that did not stop it.
+    pub warnings: Vec<RenderWarning>,
+    /// Render mode each hosted plugin accepted.
+    pub plugin_modes: Vec<(NodeId, Option<RenderMode>)>,
+    /// Plugin reference (bundle id or path) of each external plugin node.
+    pub(crate) plugin_labels: BTreeMap<NodeId, String>,
+    /// Restart request flag of each active hosted plugin.
+    pub(crate) restart_signals: BTreeMap<NodeId, Arc<AtomicBool>>,
+    /// Nodes playing synthesized (or previewed) vocals.
+    pub vocal_nodes: BTreeSet<NodeId>,
+}
+
+pub(crate) fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
+    dev.plugin_bundle_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || dev.spec.category == DeviceCategory::ExternalPlugin
+        || dev.spec.type_id.starts_with("plugin.")
+        || dev.spec.type_id == "plugin"
+}
+
+fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
+    dev.plugin_bundle_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| dev.asset_path.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or(&dev.spec.type_id)
+}
+
+pub(crate) fn combine_digest(a: u64, b: u64) -> u64 {
+    let mut h = a ^ 0x9e37_79b9_7f4a_7c15;
+    h ^= b.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Synthesizes one part's vocal requests and mixes them to `total_frames`
+/// at `sample_rate`, following `policy`.
+pub fn synthesize_vocal_part(
+    part_id: &str,
+    piece_root: Option<&Path>,
+    requests: &[VocalSynthRequest],
+    has_lyrics: bool,
+    policy: &VocalPolicy,
+    sample_rate: u32,
+    total_frames: u64,
+) -> Result<(VocalRenderOutput, Vec<RenderWarning>), RenderError> {
+    let mut warnings = Vec::new();
+    let mut outputs = Vec::with_capacity(requests.len());
+    let mut resolution = None;
+    let vocal_error = |error| RenderError::Vocal {
+        part: part_id.to_owned(),
+        error,
+    };
+    for req in requests {
+        if policy.fallback == VocalFallback::ForceBuiltin {
+            outputs.push(synthesize_vocals_builtin(req, None, policy.fresh).map_err(vocal_error)?);
+            continue;
+        }
+        let allow = if policy.fallback == VocalFallback::AllowBuiltin {
+            VocalFallbackPolicy::AllowBuiltin
+        } else {
+            VocalFallbackPolicy::Error
+        };
+        let outcome = synthesize_vocals_for_piece(req, piece_root, None, policy.fresh, allow)
+            .map_err(vocal_error)?;
+        if let Some(failure) = outcome.backend_failure {
+            if !warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::VocalBackendFailed { .. }))
+            {
+                warnings.push(RenderWarning::VocalBackendFailed {
+                    part: part_id.to_owned(),
+                    message: failure.to_string(),
+                });
+            }
+        } else {
+            resolution = Some(outcome.resolution);
+        }
+        outputs.push(outcome.output);
+    }
+    let mixed = mix_vocal_renders(outputs, sample_rate, total_frames);
+    let reason = match (&policy.fallback, &resolution) {
+        (VocalFallback::ForceBuiltin, _) => {
+            has_lyrics.then_some(muz_plugins::vocal_runner::VocalFallbackReason::ExplicitBuiltin)
+        }
+        _ if !warnings.is_empty() => None,
+        (_, Some(resolution)) => resolution.builtin_fallback_reason(&mixed, has_lyrics),
+        (_, None) => None,
+    };
+    if let Some(reason) = reason {
+        warnings.push(RenderWarning::VocalBuiltin {
+            part: part_id.to_owned(),
+            reason,
+        });
+    }
+    Ok((mixed, warnings))
+}
+
+impl PreparedRender {
+    /// Performs every unmuted part of `topology` (a topology from
+    /// [`crate::ensure_renderable_topology`], possibly adjusted by the
+    /// caller), builds every kernel and compiles the graph.
+    pub fn prepare(
+        ws: &CompiledWorkspace,
+        mut topology: SessionTopology,
+        options: &PrepareOptions,
+    ) -> Result<Self, RenderError> {
+        let rate = options.sample_rate;
+        let mut warnings = Vec::new();
+        if ws.topology.tracks.is_empty() && !ws.parts.is_empty() {
+            warnings.push(RenderWarning::AutoInstrumented {
+                parts: ws.parts.keys().cloned().collect(),
+            });
+        }
+
+        let mut performed: BTreeMap<NodeId, PerformedPart> = BTreeMap::new();
+        for tr in topology.tracks.iter().filter(|tr| !tr.mute) {
+            if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
+                && let Some(part) = ws.parts.get(part_id)
+            {
+                match lower_part_performed(part, ws.part_performance.get(part_id), &topology.spine)
+                {
+                    Ok(part_performed) => {
+                        performed.insert(node, part_performed);
+                    }
+                    Err(error) if options.perform_failures == PerformFailures::Skip => {
+                        warnings.push(RenderWarning::PartNotPerformed {
+                            part: part_id.clone(),
+                            track: tr.track_id.clone(),
+                            error,
+                        });
+                    }
+                    Err(error) => {
+                        return Err(RenderError::Perform {
+                            part: part_id.clone(),
+                            error,
+                        });
+                    }
+                }
+            }
+        }
+
+        let instrument_nodes: BTreeSet<NodeId> = topology
+            .tracks
+            .iter()
+            .filter_map(|t| t.instrument_node)
+            .collect();
+        let substitute_for = |dev: &DeviceInstanceSpec| {
+            if instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0 {
+                PluginSubstitute::BuiltinSynth
+            } else {
+                PluginSubstitute::Passthrough
+            }
+        };
+
+        let mut plugins = PluginSession {
+            host: MainThreadHost::new(),
+            handles: BTreeMap::new(),
+        };
+        let mut plugin_labels = BTreeMap::new();
+        let mut resolved_devs: BTreeMap<NodeId, DeviceInstanceSpec> = BTreeMap::new();
+        // External plugins load first so their parameter tables exist before
+        // automation targets on them are resolved.
+        for dev in &topology.devices {
+            let resolved = muz_score::resolve_device_paths(dev, &ws.root_dir);
+            if is_external_plugin_device(&resolved) {
+                plugin_labels.insert(dev.node_id, plugin_reference_label(&resolved).to_owned());
+                let loaded = match options.plugin_loader.and_then(|load| load(&resolved)) {
+                    Some(controller) => plugins.host.attach(controller).map_err(|e| e.to_string()),
+                    None => plugins
+                        .host
+                        .load_device(&resolved)
+                        .map_err(|e| e.to_string()),
+                };
+                match loaded {
+                    Ok(handle) => {
+                        plugins.handles.insert(dev.node_id, handle);
+                    }
+                    Err(message) => warnings.push(RenderWarning::PluginUnavailable {
+                        node: dev.path.clone(),
+                        reference: plugin_reference_label(dev).to_owned(),
+                        message,
+                        substitute: substitute_for(dev),
+                    }),
+                }
+            }
+            resolved_devs.insert(dev.node_id, resolved);
+        }
+        for message in resolve_external_automations(
+            &mut plugins.host,
+            &plugins.handles,
+            &mut topology.automations,
+        ) {
+            warnings.push(RenderWarning::PluginAutomation { message });
+        }
+
+        let mut schedule = GestureSchedule::new(&topology.automations, &topology.spine, rate);
+        for (&node, part) in &performed {
+            schedule.add_part(node, part);
+        }
+
+        // Per-node source digests: scheduled events, plus the identity of
+        // the plugin binary and settings or of the asset files read.
+        let mut source_digests: BTreeMap<NodeId, u64> = BTreeMap::new();
+        for dev in &topology.devices {
+            let mut digest = schedule.node_event_digest(dev.node_id);
+            if let Some(resolved) = resolved_devs.get(&dev.node_id) {
+                let extra = if is_external_plugin_device(resolved) {
+                    plugin_input_fingerprint(resolved, rate, options.offline)
+                } else {
+                    asset_source_digest(resolved)
+                };
+                if extra != 0 {
+                    digest = combine_digest(digest, extra);
+                }
+            }
+            source_digests.insert(dev.node_id, digest);
+        }
+
+        let track_by_inst: BTreeMap<NodeId, &TrackBinding> = topology
+            .tracks
+            .iter()
+            .filter_map(|t| t.instrument_node.map(|n| (n, t)))
+            .collect();
+        let vocal_total_frames = vocal_piece_frames(&topology, CANONICAL_VOCAL_SAMPLE_RATE);
+        let mut plugin_modes = Vec::new();
+        let mut restart_signals = BTreeMap::new();
+        let mut vocal_nodes = BTreeSet::new();
+        let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+        for dev in &topology.devices {
+            let resolved = &resolved_devs[&dev.node_id];
+            if is_external_plugin_device(resolved) {
+                if let Some(&handle) = plugins.handles.get(&dev.node_id) {
+                    let config = ActivationConfig {
+                        sample_rate: rate,
+                        max_block_frames: 256,
+                        offline: options.offline,
+                    };
+                    match plugins
+                        .host
+                        .activate_in_mode(handle, config, dev.node_id, 0)
+                    {
+                        Ok(mut hosted) => {
+                            plugin_modes.push((
+                                dev.node_id,
+                                plugins.host.render_mode(handle).ok().flatten(),
+                            ));
+                            hosted.set_meter_map(&topology.spine);
+                            if let Some(flag) = hosted.restart_signal() {
+                                restart_signals.insert(dev.node_id, flag);
+                            }
+                            kernels.insert(dev.node_id, Box::new(hosted));
+                            continue;
+                        }
+                        Err(err) => warnings.push(RenderWarning::PluginActivation {
+                            node: dev.path.clone(),
+                            reference: plugin_reference_label(dev).to_owned(),
+                            message: err.to_string(),
+                            substitute: substitute_for(dev),
+                        }),
+                    }
+                    // A plugin that failed to activate is not kept loaded.
+                    if let Some(handle) = plugins.handles.remove(&dev.node_id) {
+                        let _ = plugins.host.unload(handle);
+                    }
+                }
+                let mut substitute: Box<dyn AudioKernel> = match substitute_for(dev) {
+                    PluginSubstitute::BuiltinSynth => {
+                        Box::new(StudioSynthKernel::new(dev.node_id, rate))
+                    }
+                    PluginSubstitute::Passthrough => Box::new(GainKernel::new(dev.node_id, 1.0)),
+                };
+                substitute.reset(rate);
+                kernels.insert(dev.node_id, substitute);
+                continue;
+            }
+
+            if (dev.spec.type_id == "vocal.synth"
+                || dev.spec.category == DeviceCategory::VocalSynth)
+                && let Some(tr) = track_by_inst.get(&dev.node_id)
+                && let Some(part_id) = tr.part_id.as_deref()
+                && let Some(part) = performed.get(&dev.node_id)
+                && !part.tones.is_empty()
+            {
+                let has_lyrics = part.tones.iter().any(|t| !t.lyric.trim().is_empty())
+                    || ws
+                        .parts
+                        .get(part_id)
+                        .is_some_and(|p| !p.syllables.is_empty());
+                let requests = build_vocal_synth_requests(
+                    ws,
+                    part_id,
+                    Some(dev),
+                    &part.tones,
+                    CANONICAL_VOCAL_SAMPLE_RATE,
+                    vocal_total_frames,
+                )
+                .map_err(|e| RenderError::VocalRequest {
+                    part: part_id.to_owned(),
+                    message: format!("{e:#}"),
+                });
+                let output = if options.vocals.preview {
+                    match requests.and_then(|requests| {
+                        preview_vocal_part(
+                            part_id,
+                            Some(&ws.root_dir),
+                            &requests,
+                            vocal_total_frames,
+                            rate,
+                        )
+                    }) {
+                        Ok(buffer) => Some(buffer),
+                        Err(error) => {
+                            warnings.push(RenderWarning::VocalPreviewUnavailable {
+                                part: part_id.to_owned(),
+                                message: error.to_string(),
+                            });
+                            None
+                        }
+                    }
+                } else {
+                    let (output, vocal_warnings) = synthesize_vocal_part(
+                        part_id,
+                        Some(&ws.root_dir),
+                        &requests?,
+                        has_lyrics,
+                        &options.vocals,
+                        CANONICAL_VOCAL_SAMPLE_RATE,
+                        vocal_total_frames,
+                    )?;
+                    warnings.extend(vocal_warnings);
+                    Some(
+                        VocalAudioBuffer::from_render_resampled(output, rate).map_err(|error| {
+                            RenderError::Vocal {
+                                part: part_id.to_owned(),
+                                error,
+                            }
+                        })?,
+                    )
+                };
+                if let Some(buffer) = output {
+                    let mut kernel =
+                        Box::new(VocalPlaybackKernel::new(dev.node_id, Arc::new(buffer)));
+                    kernel.reset(rate);
+                    // Stems and checkpoints downstream must change with the audio.
+                    let source = source_digests.entry(dev.node_id).or_default();
+                    *source = combine_digest(*source, kernel.content_id());
+                    kernels.insert(dev.node_id, kernel);
+                    vocal_nodes.insert(dev.node_id);
+                    continue;
+                }
+            }
+
+            let mut kernel = instantiate_kernel(resolved, rate)?;
+            kernel.reset(rate);
+            kernels.insert(dev.node_id, kernel);
+        }
+
+        let audition = options.audition.then(|| {
+            AuditionCache::attach(
+                &topology,
+                &mut kernels,
+                &schedule,
+                total_piece_frames(&topology, rate) as usize,
+            )
+        });
+        let mut executor = GraphExecutor::with_source_digests(&topology, kernels, &source_digests)
+            .map_err(RenderError::Graph)?;
+        executor.reserve_gestures(&schedule);
+        Ok(Self {
+            executor,
+            plugins,
+            topology,
+            schedule,
+            audition,
+            sample_rate: rate,
+            warnings,
+            plugin_modes,
+            plugin_labels,
+            restart_signals,
+            vocal_nodes,
+        })
+    }
+
+    /// Device path of `node`, or its number when it has none.
+    pub fn node_path(&self, node: NodeId) -> String {
+        self.topology
+            .devices
+            .iter()
+            .find(|d| d.node_id == node)
+            .map_or_else(|| format!("node {}", node.0), |d| d.path.clone())
+    }
+
+    /// Whether a hosted plugin has asked to be restarted (a lock-free check).
+    pub fn restart_requested(&self) -> bool {
+        self.restart_signals
+            .values()
+            .any(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Reactivates every hosted plugin that asked to be restarted and
+    /// recompensates the graph for its new latency. Returns the nodes
+    /// restarted. [`Self::render`] calls this whenever it sees a request.
+    pub fn restart_pending_plugins(&mut self) -> Result<Vec<NodeId>, RenderError> {
+        let pending = self.plugins.pending()?;
+        for &node in &pending {
+            let path = self.node_path(node);
+            let failed = |message: String| RenderError::PluginRestart {
+                node: path.clone(),
+                message,
+            };
+            // The old kernel holds the processor: swap in a placeholder; the
+            // session drops it before reactivating the plugin.
+            let old = self
+                .executor
+                .replace_kernel(node, Box::new(GainKernel::new(node, 1.0)))
+                .map_err(|e| failed(format!("{e:?}")))?;
+            let new = self
+                .plugins
+                .reactivate(node, old, &self.topology.spine, &path)?;
+            self.executor
+                .replace_kernel(node, new)
+                .map_err(|e| failed(format!("{e:?}")))?;
+        }
+        if !pending.is_empty() {
+            self.executor.refresh_latency();
+        }
+        Ok(pending)
+    }
+
+    /// Splits the render for a real-time block loop on another thread: the
+    /// executor and its schedule move; the hosted plugins stay with the
+    /// returned [`LivePlugins`] on this thread.
+    pub fn into_live(self) -> (LiveRender, LivePlugins) {
+        let paths = self
+            .topology
+            .devices
+            .iter()
+            .filter(|d| self.plugins.handles.contains_key(&d.node_id))
+            .map(|d| (d.node_id, d.path.clone()))
+            .collect();
+        let restart_signals = self.restart_signals.into_iter().collect();
+        let plugins = LivePlugins {
+            spine: self.topology.spine.clone(),
+            paths,
+            session: self.plugins,
+        };
+        (
+            LiveRender {
+                executor: self.executor,
+                topology: self.topology,
+                schedule: self.schedule,
+                audition: self.audition,
+                sample_rate: self.sample_rate,
+                warnings: self.warnings,
+                restart_signals,
+                vocal_nodes: self.vocal_nodes,
+            },
+            plugins,
+        )
+    }
+}
+
+/// Cached phrases and a quick preview of the rest, mixed and resampled.
+fn preview_vocal_part(
+    part_id: &str,
+    piece_root: Option<&Path>,
+    requests: &[VocalSynthRequest],
+    total_frames: u64,
+    sample_rate: u32,
+) -> Result<VocalAudioBuffer, RenderError> {
+    let vocal_error = |error| RenderError::Vocal {
+        part: part_id.to_owned(),
+        error,
+    };
+    let outputs = requests
+        .iter()
+        .map(|req| synthesize_vocals_cached_or_preview_for_piece(req, piece_root, None))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(vocal_error)?;
+    let mixed = mix_vocal_renders(outputs, CANONICAL_VOCAL_SAMPLE_RATE, total_frames);
+    VocalAudioBuffer::from_render_resampled(mixed, sample_rate).map_err(vocal_error)
+}
+
+/// A prepared render for a real-time block loop (see
+/// [`PreparedRender::into_live`]). Everything here may move to the audio
+/// thread.
+pub struct LiveRender {
+    pub executor: GraphExecutor,
+    pub topology: SessionTopology,
+    pub schedule: GestureSchedule,
+    pub audition: Option<AuditionCache>,
+    pub sample_rate: u32,
+    pub warnings: Vec<RenderWarning>,
+    /// Each hosted plugin's restart request flag. Poll these (lock-free) at
+    /// block boundaries; for a raised flag take the node's kernel out of the
+    /// graph, hand it to [`LivePlugins::restart`] on the plugins' thread, put
+    /// the returned kernel back and call `GraphExecutor::refresh_latency`.
+    pub restart_signals: Vec<(NodeId, Arc<AtomicBool>)>,
+    pub vocal_nodes: BTreeSet<NodeId>,
+}
+
+/// The hosted plugins of a [`LiveRender`]. Plugin main-thread calls are
+/// checked, so this stays on the thread that prepared it; drop it only after
+/// the executor holding the plugins' kernels.
+pub struct LivePlugins {
+    session: PluginSession,
+    spine: FormSpine,
+    paths: BTreeMap<NodeId, String>,
+}
+
+impl LivePlugins {
+    pub fn is_empty(&self) -> bool {
+        self.session.handles.is_empty()
+    }
+
+    /// Restarts `node`'s plugin. `old` is the kernel the block loop took out
+    /// of the graph for it. When the host confirms the plugin's request
+    /// (`MainThreadHost::pending_restarts`), `old` is dropped and the plugin
+    /// reactivated, and the new kernel (with its new `latency_frames`) is
+    /// returned; otherwise `old` comes back unchanged.
+    pub fn restart(
+        &mut self,
+        node: NodeId,
+        old: Box<dyn AudioKernel>,
+    ) -> Result<Box<dyn AudioKernel>, RenderError> {
+        if !self.session.pending()?.contains(&node) {
+            return Ok(old);
+        }
+        let path = self
+            .paths
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(|| format!("node {}", node.0));
+        self.session.reactivate(node, old, &self.spine, &path)
+    }
+}

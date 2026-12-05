@@ -44,6 +44,8 @@ pub(super) struct Program {
     pub cc: [Option<f32>; 128],
     pub labels: BTreeMap<u8, String>,
     pub curves: BTreeMap<u16, Vec<f32>>,
+    /// Every SFZ source file read from disk (the program and its includes).
+    pub files: Vec<PathBuf>,
 }
 impl Default for Program {
     fn default() -> Self {
@@ -54,6 +56,7 @@ impl Default for Program {
             cc,
             labels: BTreeMap::new(),
             curves: BTreeMap::new(),
+            files: Vec::new(),
         }
     }
 }
@@ -406,8 +409,12 @@ impl Parser<'_> {
         }
         let text = match self.overlay(&p) {
             Some(src) => src.clone(),
-            None => std::fs::read_to_string(&p)
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?,
+            None => {
+                let text = std::fs::read_to_string(&p)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
+                self.program.files.push(p.clone());
+                text
+            }
         };
         let outer = (
             self.file.replace(p.clone()),

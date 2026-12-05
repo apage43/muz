@@ -2264,6 +2264,7 @@ dependencies = [
  "muz-perform",
  "muz-plugins",
  "muz-proto",
+ "muz-render",
  "muz-rt",
  "muz-score",
  "muz-sema",
@@ -2404,6 +2405,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "muz-render"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "muz-graph",
+ "muz-kernels",
+ "muz-perform",
+ "muz-plugins",
+ "muz-proto",
+ "muz-rt",
+ "muz-score",
+ "muz-types",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "muz-rt"
 version = "0.2.0"
 dependencies = [
@@ -2474,6 +2493,7 @@ dependencies = [
  "muz-perform",
  "muz-plugins",
  "muz-proto",
+ "muz-render",
  "muz-rt",
  "muz-score",
  "muz-sema",
@@ -2503,6 +2523,7 @@ dependencies = [
  "muz-perform",
  "muz-plugins",
  "muz-proto",
+ "muz-render",
  "muz-rt",
  "muz-score",
  "muz-sema",

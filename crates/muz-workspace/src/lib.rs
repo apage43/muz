@@ -3,8 +3,10 @@ pub mod daemon;
 pub mod paths;
 pub mod shm;
 pub mod store;
-pub mod vocals;
 pub mod worker;
+
+/// Vocal request construction lives with the render pipeline.
+pub use muz_render::vocals;
 
 pub use client::{ClientConfig, ClientError, DaemonClient, Fallback, Session};
 pub use daemon::{

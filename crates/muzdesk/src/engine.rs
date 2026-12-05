@@ -15,28 +15,25 @@ use crate::state::AbxSide;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
-use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
-use muz_perform::{GestureSchedule, PerformedPart, PerformedTone, lower_part_performed};
-use muz_plugins::vocal_runner::{
-    VocalBackendResolution, VocalFallbackReason, mix_vocal_renders, synthesize_vocals_builtin,
-    synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_resolved_for_piece,
-};
-use muz_plugins::{
-    ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
-    VocalRenderOutput, resolve_external_automations,
-};
+use muz_kernels::GainKernel;
+use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
 use muz_proto::{ShmTelemetrySnapshot, VocalSynthRequest};
+pub use muz_render::ensure_renderable_topology;
+use muz_render::{
+    LivePlugins, PerformFailures, PluginLoader, PrepareOptions, PreparedRender, RenderError,
+    RenderProgress, RenderRequest, RenderScope, RenderWarning, SectionMode, Selection,
+    VocalFallback, VocalPolicy, explicit_tail_seconds, synthesize_vocal_part,
+};
 use muz_rt::{AudioBlock, AudioKernel, PcmRingCursors, SnapshotBlob, SnapshotError};
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str, compile_target};
 use muz_types::{
-    AudioEdge, AutomationSegment, BusBinding, CANONICAL_PPQ, DefId, DeviceCategory,
-    DeviceInstanceSpec, DeviceSpec, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx,
-    ParamScale, RenderHorizon, ScoreTick, Seconds, SessionTopology, TickSpan, TrackBinding,
-    TransportSlice, VoiceMode,
+    CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, FormSpine, GestureEvent, GestureKind,
+    NodeId, ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds, SessionTopology, TickSpan,
+    TransportSlice,
 };
 use muz_workspace::{
-    CANONICAL_VOCAL_SAMPLE_RATE, TelemetryShmWriter, build_vocal_synth_request,
-    build_vocal_synth_requests, vocal_piece_frames, xdg_runtime_dir,
+    CANONICAL_VOCAL_SAMPLE_RATE, TelemetryShmWriter, build_vocal_synth_requests,
+    vocal_piece_frames, xdg_runtime_dir,
 };
 #[cfg(test)]
 use muz_workspace::{DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS};
@@ -203,199 +200,10 @@ pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
         .expect("embedded examples/centrifuge_band.mz must compile cleanly")
 }
 
-/// Normalize device type names to builtin `DeviceSpec`s and ensure tracks + master bus exist.
-pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
-    let mut topo = ws.topology.clone();
-    let specs = builtin_device_specs();
-    let find_spec = |type_id: &str, cat: DeviceCategory| -> DeviceSpec {
-        let canonical = match type_id {
-            "hp" => "fx.hp",
-            "lp" => "fx.lp",
-            "bp" => "fx.bp",
-            "comp" => "fx.comp",
-            "amp.crunch" => "fx.amp_crunch",
-            "gain" => "fx.gain",
-            "reverb" => "fx.reverb",
-            "delay" => "fx.delay",
-            "eq" => "fx.eq",
-            other => other,
-        };
-        specs
-            .iter()
-            .find(|s| s.type_id == canonical || s.type_id == type_id)
-            .cloned()
-            .unwrap_or(DeviceSpec {
-                type_id: type_id.to_owned(),
-                category: cat,
-                audio_in_channels: if cat == DeviceCategory::Instrument {
-                    0
-                } else {
-                    2
-                },
-                audio_out_channels: 2,
-                sidechain_in_channels: 0,
-                params: Vec::new(),
-                supports_exact_checkpoint: true,
-            })
-    };
-
-    // Enrich any device specs whose params list is empty using builtin specs
-    for dev in &mut topo.devices {
-        if dev.spec.params.is_empty() {
-            let builtin = find_spec(&dev.spec.type_id, dev.spec.category);
-            if !builtin.params.is_empty() {
-                dev.spec.params = builtin.params;
-            }
-        }
-    }
-
-    if topo.tracks.is_empty() && !ws.parts.is_empty() {
-        let mut next_id = topo
-            .devices
-            .iter()
-            .map(|d| d.node_id.0)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-
-        let master_node = if let Some(b) = topo.buses.iter().find(|b| b.bus_id == "master") {
-            b.node_id
-        } else {
-            let id = NodeId(next_id);
-            next_id += 1;
-            topo.devices.push(DeviceInstanceSpec {
-                node_id: id,
-                path: "master".to_owned(),
-                spec: find_spec("bus.stereo", DeviceCategory::BusFx),
-                param_values: Vec::new(),
-                voice_mode: VoiceMode::Poly,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            topo.buses.push(BusBinding {
-                bus_id: "master".to_owned(),
-                node_id: id,
-                insert_nodes: Vec::new(),
-                output_bus: None,
-                gain_db: 0.0,
-                pan: 0.0,
-            });
-            id
-        };
-
-        for part_id in ws.parts.keys() {
-            let inst_id = NodeId(next_id);
-            next_id += 1;
-            let is_drum = part_id.contains("drum") || part_id.contains("kit");
-            let type_id = if is_drum {
-                "synth.drums"
-            } else {
-                "synth.studio"
-            };
-            let vm = ws
-                .part_voice_modes
-                .get(part_id)
-                .cloned()
-                .unwrap_or(VoiceMode::Poly);
-            topo.devices.push(DeviceInstanceSpec {
-                node_id: inst_id,
-                path: format!("{part_id}.inst"),
-                spec: find_spec(type_id, DeviceCategory::Instrument),
-                param_values: Vec::new(),
-                voice_mode: vm,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-            });
-            topo.edges.push(AudioEdge {
-                from: inst_id,
-                to: master_node,
-                gain_db: -3.0,
-                is_sidechain: false,
-            });
-            topo.tracks.push(TrackBinding {
-                track_id: part_id.clone(),
-                part_id: Some(part_id.clone()),
-                instrument_node: Some(inst_id),
-                insert_nodes: Vec::new(),
-                output_bus: "master".to_owned(),
-                send_gain_db: -3.0,
-                pan: 0.0,
-                mute: false,
-                solo: false,
-                extra_sends: Vec::new(),
-            });
-        }
-    }
-
-    apply_extra_sends_and_bus_pan(&mut topo);
-    topo
-}
-
-fn apply_extra_sends_and_bus_pan(topo: &mut SessionTopology) {
-    let bus_nodes: BTreeMap<String, NodeId> = topo
-        .buses
-        .iter()
-        .map(|b| (b.bus_id.clone(), b.node_id))
-        .collect();
-    for tr in &topo.tracks {
-        let Some(from_node) = tr.insert_nodes.last().copied().or(tr.instrument_node) else {
-            continue;
-        };
-        for send in &tr.extra_sends {
-            let Some(&target_bus_node) = bus_nodes.get(&send.bus_id) else {
-                continue;
-            };
-            let send_dev_path = format!("{}.send.{}", tr.track_id, send.bus_id);
-            let already_present = topo
-                .edges
-                .iter()
-                .any(|e| !e.is_sidechain && e.from == from_node && e.to == target_bus_node)
-                || topo.devices.iter().any(|d| d.path == send_dev_path);
-            if !already_present {
-                let effective_gain_db = if send.pre_fader {
-                    send.gain_db
-                } else {
-                    send.gain_db + tr.send_gain_db
-                };
-                topo.edges.push(AudioEdge {
-                    from: from_node,
-                    to: target_bus_node,
-                    gain_db: effective_gain_db,
-                    is_sidechain: false,
-                });
-            }
-        }
-    }
-
-    for bus in &topo.buses {
-        let pan_node = bus.insert_nodes.last().copied().unwrap_or(bus.node_id);
-        if bus.pan.is_finite()
-            && bus.pan.abs() > 1e-6
-            && let Some(dev) = topo.devices.iter_mut().find(|d| d.node_id == pan_node)
-            && dev.spec.type_id == "bus.stereo"
-        {
-            let clamped = bus.pan.clamp(-1.0, 1.0);
-            if let Some((_, val)) = dev
-                .param_values
-                .iter_mut()
-                .find(|(idx, _)| *idx == ParamIdx(1))
-            {
-                *val = clamped;
-            } else {
-                dev.param_values.push((ParamIdx(1), clamped));
-            }
-        }
-    }
-}
-
 /// Real-time adapter around `VocalPlaybackKernel` that silences output while
 /// `mz desk` transport is paused (e.g. during live QWERTY auditioning on a fixed frame).
 struct DeskVocalKernel {
-    inner: VocalPlaybackKernel,
+    inner: Box<dyn AudioKernel>,
     playing: Arc<AtomicBool>,
 }
 
@@ -443,23 +251,6 @@ impl AudioKernel for DeskVocalKernel {
     }
 }
 
-fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
-    dev.plugin_bundle_id
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-        || dev.spec.category == DeviceCategory::ExternalPlugin
-        || dev.spec.type_id.starts_with("plugin.")
-        || dev.spec.type_id == "plugin"
-}
-
-fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
-    dev.plugin_bundle_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| dev.asset_path.as_deref().filter(|s| !s.is_empty()))
-        .unwrap_or(&dev.spec.type_id)
-}
-
 /// Minimum ring-out window past score end before silence-detection sleeps live playback.
 const LIVE_TAIL_MIN_SECS: f64 = 0.25;
 /// Continuous quiet duration below `LIVE_TAIL_SILENCE_PEAK` required to auto-stop live ring-out.
@@ -468,14 +259,6 @@ const LIVE_TAIL_SILENCE_HOLD_SECS: f64 = 0.60;
 const LIVE_TAIL_SILENCE_PEAK: f32 = 1e-4;
 /// Safety cap so infinite-feedback effects eventually sleep (extended if declared `tail` is longer).
 const LIVE_TAIL_MAX_SECS: f64 = 30.0;
-/// Default offline tail ceiling for Render & Play / Freeze when a piece does not declare `tail`.
-const OFFLINE_DEFAULT_TAIL_SECS: f64 = 4.5;
-const OFFLINE_TAIL_SILENCE_SECS: f64 = 0.5;
-const OFFLINE_TAIL_SILENCE_PEAK: f32 = 0.000_031_622_777; // -90 dBFS
-
-fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
-    topo.spine.tail_s.filter(|t| t.is_finite() && *t >= 0.0)
-}
 
 pub(crate) fn build_vocal_synth_requests_for_track(
     ws: &CompiledWorkspace,
@@ -487,26 +270,6 @@ pub(crate) fn build_vocal_synth_requests_for_track(
 ) -> Result<Vec<VocalSynthRequest>> {
     let total_frames = vocal_piece_frames(topo, CANONICAL_VOCAL_SAMPLE_RATE);
     build_vocal_synth_requests(
-        ws,
-        part_id,
-        dev,
-        tones,
-        CANONICAL_VOCAL_SAMPLE_RATE,
-        total_frames,
-    )
-}
-
-#[allow(dead_code)]
-pub(crate) fn build_vocal_synth_request_for_track(
-    ws: &CompiledWorkspace,
-    part_id: &str,
-    dev: Option<&DeviceInstanceSpec>,
-    tones: &[PerformedTone],
-    _sample_rate: u32,
-    topo: &SessionTopology,
-) -> Result<VocalSynthRequest> {
-    let total_frames = vocal_piece_frames(topo, CANONICAL_VOCAL_SAMPLE_RATE);
-    build_vocal_synth_request(
         ws,
         part_id,
         dev,
@@ -557,242 +320,76 @@ pub fn synthesize_workspace_vocals_offline(
         )?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
             || !part.syllables.is_empty();
-        let mut dummy_warnings = Vec::new();
-        let _ = synthesize_desk_vocal_requests(
+        let policy = VocalPolicy {
+            fresh,
+            fallback: VocalFallback::Error,
+            ..Default::default()
+        };
+        let (_, warnings) = synthesize_vocal_part(
             part_id,
             Some(&ws.root_dir),
             &reqs,
             has_lyrics,
-            fresh,
+            &policy,
             CANONICAL_VOCAL_SAMPLE_RATE,
             total_frames,
-            false,
-            &mut dummy_warnings,
-        )?;
+        )
+        .map_err(render_error)?;
+        report_warnings(&warnings);
         synthesized_tracks += 1;
     }
     Ok(synthesized_tracks)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn synthesize_desk_vocal_requests(
-    part_id: &str,
-    piece_root: Option<&Path>,
-    requests: &[VocalSynthRequest],
-    has_lyrics: bool,
-    fresh: bool,
-    sample_rate: u32,
-    total_frames: u64,
-    fallback_to_builtin_on_err: bool,
-    warnings: &mut Vec<String>,
-) -> Result<VocalRenderOutput> {
-    let mut outputs = Vec::with_capacity(requests.len());
-    let mut last_resolution: Option<VocalBackendResolution> = None;
-    let mut fell_back_on_error = false;
-    for req in requests {
-        match synthesize_vocals_resolved_for_piece(req, piece_root, None, fresh) {
-            Ok((out, res)) => {
-                last_resolution = Some(res);
-                outputs.push(out);
-            }
-            Err(err) if fallback_to_builtin_on_err && err.is_backend_failure() => {
-                if !fell_back_on_error {
-                    let msg = format!(
-                        "external vocal backend failed for `{part_id}` ({err}); falling back to built-in formant synth"
-                    );
-                    eprintln!("warning[desk:vocal]: {msg}");
-                    warnings.push(msg);
-                    fell_back_on_error = true;
-                }
-                let out = synthesize_vocals_builtin(req, None, fresh)
-                    .map_err(|e| anyhow::anyhow!("built-in vocal fallback failed: {e}"))?;
-                outputs.push(out);
-            }
-            Err(err) => return Err(anyhow::anyhow!("vocal synthesis failed: {err}")),
-        }
-    }
-    let mixed = mix_vocal_renders(outputs, sample_rate, total_frames);
-    if !fell_back_on_error
-        && let Some(res) = last_resolution.as_ref()
-        && let Some(VocalFallbackReason::UnconfiguredBackend { checked_config }) =
-            res.builtin_fallback_reason(&mixed, has_lyrics)
-    {
-        let checked = checked_config
-            .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.config/mz/vocals.json".to_owned());
-        let msg = format!(
-            "part `{part_id}` fell back to built-in formant synth (no external vocal backend configured; checked `{checked}`) — set $MZ_VOCAL_BACKEND or configure ~/.config/mz/vocals.json"
-        );
-        eprintln!("warning[desk:vocal]: {msg}");
-        warnings.push(msg);
-    }
-    Ok(mixed)
+/// Reports a render failure with its code, keeping the typed error in the chain.
+fn render_error(error: RenderError) -> anyhow::Error {
+    let message = format!("error[{}]: {error}", error.code());
+    anyhow::Error::new(error).context(message)
 }
 
-fn load_desk_vocal_requests_cached_or_preview(
-    piece_root: Option<&Path>,
-    requests: &[VocalSynthRequest],
-    sample_rate: u32,
-    total_frames: u64,
-) -> Result<VocalRenderOutput> {
-    let mut outputs = Vec::with_capacity(requests.len());
-    for req in requests {
-        let out = synthesize_vocals_cached_or_preview_for_piece(req, piece_root, None)
-            .map_err(|e| anyhow::anyhow!("cached vocal preview failed: {e}"))?;
-        outputs.push(out);
-    }
-    Ok(mix_vocal_renders(outputs, sample_rate, total_frames))
+/// Problems that did not stop a render, on stderr; returns their text for the desk.
+fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|warning| {
+            eprintln!("warning[{}]: {warning}", warning.code());
+            warning.to_string()
+        })
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn instantiate_desk_kernels(
-    ws: &CompiledWorkspace,
-    topo: &SessionTopology,
-    lowered_by_inst: &BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
-    sample_rate: u32,
-    offline_render: bool,
-    playing_flag: Option<Arc<AtomicBool>>,
-    plugin_host: &mut MainThreadHost,
-    plugin_handles: &mut BTreeMap<NodeId, PluginHandle>,
-    warnings: &mut Vec<String>,
-) -> Result<BTreeMap<NodeId, Box<dyn AudioKernel>>> {
-    let instrument_nodes: BTreeSet<NodeId> = topo
-        .tracks
-        .iter()
-        .filter_map(|t| t.instrument_node)
-        .collect();
-    let track_by_inst: BTreeMap<NodeId, &TrackBinding> = topo
-        .tracks
-        .iter()
-        .filter_map(|t| t.instrument_node.map(|n| (n, t)))
-        .collect();
-    let total_vocal_frames = vocal_piece_frames(topo, CANONICAL_VOCAL_SAMPLE_RATE);
+/// Prepares `ws` for an offline desk render (A/B clips, freeze, Render & Play, CPU
+/// profile) through the shared render pipeline: the same topology, performed events,
+/// vocals and plugins as `mz render`. These are auditions, so a failing external
+/// vocal backend does not stop them: the built-in voice sings and the render reports
+/// it ([`RenderWarning::VocalBackendFailed`]); `mz render` and the desk's explicit
+/// vocal synthesis keep failing instead.
+fn prepare_offline(ws: &CompiledWorkspace, sample_rate: u32) -> Result<PreparedRender> {
+    let options = PrepareOptions {
+        sample_rate,
+        vocals: VocalPolicy {
+            fallback: VocalFallback::AllowBuiltin,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = PreparedRender::prepare(ws, ensure_renderable_topology(ws), &options)
+        .map_err(render_error)?;
+    report_warnings(&prepared.warnings);
+    Ok(prepared)
+}
 
-    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-    for dev in &topo.devices {
-        let resolved_dev = muz_score::resolve_device_paths(dev, &ws.root_dir);
-        if is_external_plugin_device(&resolved_dev) {
-            let is_inst =
-                instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0;
-            let cfg = ActivationConfig {
-                sample_rate,
-                max_block_frames: ENGINE_BLOCK_FRAMES as u32,
-                offline: offline_render,
-            };
-            match plugin_host.load_device(&resolved_dev) {
-                Ok(handle) => match plugin_host.activate_in_mode(handle, cfg, dev.node_id, 0) {
-                    Ok(mut hosted) => {
-                        hosted.set_meter_map(&topo.spine);
-                        hosted.reset(sample_rate);
-                        plugin_handles.insert(dev.node_id, handle);
-                        kernels.insert(dev.node_id, Box::new(hosted));
-                        continue;
-                    }
-                    Err(err) => {
-                        let _ = plugin_host.unload(handle);
-                        let msg = format!(
-                            "external plugin `{}` on `{}` failed to activate ({err}); using fallback",
-                            plugin_reference_label(dev),
-                            dev.path
-                        );
-                        eprintln!("warning[desk:plugin]: {msg}");
-                        warnings.push(msg);
-                    }
-                },
-                Err(err) => {
-                    let msg = format!(
-                        "external plugin `{}` on `{}` unavailable ({err}); using fallback",
-                        plugin_reference_label(dev),
-                        dev.path
-                    );
-                    eprintln!("warning[desk:plugin]: {msg}");
-                    warnings.push(msg);
-                }
-            }
-            let mut fallback: Box<dyn AudioKernel> = if is_inst {
-                Box::new(StudioSynthKernel::new(dev.node_id, sample_rate))
-            } else {
-                Box::new(GainKernel::new(dev.node_id, 1.0))
-            };
-            fallback.reset(sample_rate);
-            kernels.insert(dev.node_id, fallback);
-            continue;
-        }
-
-        if (dev.spec.type_id == "vocal.synth" || dev.spec.category == DeviceCategory::VocalSynth)
-            && let Some(tr) = track_by_inst.get(&dev.node_id)
-            && let Some(part_id) = tr.part_id.as_deref()
-            && let Some((tones, _)) = lowered_by_inst.get(&dev.node_id)
-            && !tones.is_empty()
-        {
-            let has_lyrics = tones.iter().any(|t| !t.lyric.trim().is_empty())
-                || ws
-                    .parts
-                    .get(part_id)
-                    .is_some_and(|p| !p.syllables.is_empty());
-            match build_vocal_synth_requests(
-                ws,
-                part_id,
-                Some(dev),
-                tones,
-                CANONICAL_VOCAL_SAMPLE_RATE,
-                total_vocal_frames,
-            )
-            .and_then(|reqs| {
-                if offline_render {
-                    synthesize_desk_vocal_requests(
-                        part_id,
-                        Some(&ws.root_dir),
-                        &reqs,
-                        has_lyrics,
-                        false,
-                        CANONICAL_VOCAL_SAMPLE_RATE,
-                        total_vocal_frames,
-                        muz_plugins::vocal_runner::VocalFallbackPolicy::from_env().allows_builtin(),
-                        warnings,
-                    )
-                } else {
-                    load_desk_vocal_requests_cached_or_preview(
-                        Some(&ws.root_dir),
-                        &reqs,
-                        CANONICAL_VOCAL_SAMPLE_RATE,
-                        total_vocal_frames,
-                    )
-                }
-            })
-            .and_then(|out| {
-                VocalAudioBuffer::from_render_resampled(out, sample_rate)
-                    .map_err(|e| anyhow::anyhow!("vocal buffer failed: {e}"))
-            }) {
-                Ok(buf) => {
-                    let inner = VocalPlaybackKernel::new(dev.node_id, Arc::new(buf));
-                    let mut kernel: Box<dyn AudioKernel> = match &playing_flag {
-                        Some(flag) => Box::new(DeskVocalKernel {
-                            inner,
-                            playing: flag.clone(),
-                        }),
-                        None => Box::new(inner),
-                    };
-                    kernel.reset(sample_rate);
-                    kernels.insert(dev.node_id, kernel);
-                    continue;
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "vocal synthesis unavailable for `{part_id}` ({err}); using builtin synth"
-                    );
-                    eprintln!("warning[desk:vocal]: {msg}");
-                    warnings.push(msg);
-                }
-            }
-        }
-
-        let mut k = instantiate_kernel(&resolved_dev, sample_rate)?;
-        k.reset(sample_rate);
-        kernels.insert(dev.node_id, k);
+/// A progress monitor for a cancellable background render: stores the percentage
+/// done (2..=99) in `progress_pct` and stops when `cancel` is set.
+fn background_monitor<'a>(
+    cancel: &'a AtomicBool,
+    progress_pct: &'a AtomicU8,
+) -> impl Fn(RenderProgress) -> bool + 'a {
+    move |progress| {
+        let pct = (progress.fraction() * 98.0).clamp(2.0, 99.0) as u8;
+        progress_pct.store(pct, Ordering::Relaxed);
+        !cancel.load(Ordering::Relaxed)
     }
-    Ok(kernels)
 }
 
 /// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start
@@ -825,214 +422,38 @@ pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
     tick
 }
 
-/// A part that could not be lowered to performed tones for playback.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PartLoweringFailure {
-    pub part_id: String,
-    pub track_id: String,
-    pub reason: String,
-}
-
-impl std::fmt::Display for PartLoweringFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "lowering part `{}` failed: {}",
-            self.part_id, self.reason
-        )
-    }
-}
-
-impl std::error::Error for PartLoweringFailure {}
-
-/// What to do when a part cannot be lowered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoweringFailures {
-    /// Offline renders (bounce, freeze, A/B clips, CPU profile): fail the render.
-    Abort,
-    /// Live playback: keep the rest of the piece sounding and report every failure first
-    /// in the load warnings, which the desk raises as an error banner.
-    Report,
-}
-
-/// Performed parts per instrument node, plus the parts that failed to lower.
-#[derive(Default)]
-pub struct LoweredParts {
-    performed: Vec<(NodeId, PerformedPart)>,
-    by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
-    pub failures: Vec<PartLoweringFailure>,
-}
-
-impl LoweredParts {
-    pub fn lowered_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.performed.iter().map(|(node, _)| *node)
-    }
-}
-
-/// Lower every track's part. A part whose lowering fails is recorded in
-/// [`LoweredParts::failures`]; it is never dropped without a trace.
-pub fn lower_desk_parts(ws: &CompiledWorkspace, topo: &SessionTopology) -> LoweredParts {
-    let mut out = LoweredParts::default();
-    for tr in &topo.tracks {
-        let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node) else {
-            continue;
-        };
-        let Some(part) = ws.parts.get(part_id) else {
-            continue;
-        };
-        match lower_part_performed(part, ws.part_performance.get(part_id), &topo.spine) {
-            Ok(performed) => {
-                out.by_inst.insert(
-                    node,
-                    (performed.tones.clone(), performed.allocations.clone()),
-                );
-                out.performed.push((node, performed));
-            }
-            Err(reason) => out.failures.push(PartLoweringFailure {
-                part_id: part_id.clone(),
-                track_id: tr.track_id.clone(),
-                reason: reason.to_string(),
-            }),
-        }
-    }
-    out
-}
-
-/// Gesture schedule and kernels of one prepared desk graph.
-type DeskGraphParts = (GestureSchedule, BTreeMap<NodeId, Box<dyn AudioKernel>>);
-
-/// Build the kernels and the gesture schedule of one desk graph, in the order the
-/// offline CLI render uses: lower the parts, load and activate external plugins (handing
-/// each the meter map), resolve external-plugin automation parameters against the loaded
-/// plugins, and only then schedule automation and notes.
-#[allow(clippy::too_many_arguments)]
-fn prepare_desk_graph(
-    ws: &CompiledWorkspace,
-    topo: &mut SessionTopology,
-    sample_rate: u32,
-    offline_render: bool,
-    playing_flag: Option<Arc<AtomicBool>>,
-    plugin_host: &mut MainThreadHost,
-    plugin_handles: &mut Vec<PluginHandle>,
-    warnings: &mut Vec<String>,
-    on_lowering_failure: LoweringFailures,
-) -> Result<DeskGraphParts> {
-    let lowered = lower_desk_parts(ws, topo);
-    match on_lowering_failure {
-        LoweringFailures::Abort => {
-            if let Some(first) = lowered.failures.first() {
-                return Err(first.clone().into());
-            }
-        }
-        LoweringFailures::Report => {
-            for failure in &lowered.failures {
-                eprintln!("error[desk:part]: {failure}");
-                warnings.push(failure.to_string());
-            }
-        }
-    }
-    let mut handles_by_node = BTreeMap::new();
-    let kernels = instantiate_desk_kernels(
-        ws,
-        topo,
-        &lowered.by_inst,
-        sample_rate,
-        offline_render,
-        playing_flag,
-        plugin_host,
-        &mut handles_by_node,
-        warnings,
-    )?;
-    let schedule = schedule_desk_gestures(
-        topo,
-        &lowered,
-        sample_rate,
-        |automations| resolve_external_automations(plugin_host, &handles_by_node, automations),
-        warnings,
-    );
-    plugin_handles.extend(handles_by_node.into_values());
-    Ok((schedule, kernels))
-}
-
-/// Resolve external-plugin automation parameters in `topo.automations`, then build the
-/// gesture schedule. The order matters: the schedule copies each segment's parameter
-/// index, so a segment still carrying the compile-time placeholder would never reach its
-/// plugin parameter.
-fn schedule_desk_gestures(
-    topo: &mut SessionTopology,
-    lowered: &LoweredParts,
-    sample_rate: u32,
-    resolve_external: impl FnOnce(&mut [AutomationSegment]) -> Vec<String>,
-    warnings: &mut Vec<String>,
-) -> GestureSchedule {
-    for warn in resolve_external(&mut topo.automations) {
-        eprintln!("warning[desk:plugin]: {warn}");
-        warnings.push(warn);
-    }
-    let mut schedule = GestureSchedule::new(&topo.automations, &topo.spine, sample_rate);
-    for (node, performed) in &lowered.performed {
-        schedule.add_part(*node, performed);
-    }
-    schedule
-}
-
-/// Render a `TickSpan` of a `CompiledWorkspace` offline into a `BounceClip` (for live-vs-staged A/B/X).
+/// Render a `TickSpan` of a `CompiledWorkspace` offline into a `BounceClip` (for
+/// live-vs-staged A/B/X). The span is rendered exactly: notes struck before it that
+/// sound into it are heard, as in the full render.
 pub fn render_workspace_span_clip(
     label: impl Into<String>,
     ws: &CompiledWorkspace,
     span: TickSpan,
     sample_rate: u32,
 ) -> Result<BounceClip> {
-    let mut topo = ensure_renderable_topology(ws);
-    let mut plugin_host = MainThreadHost::new();
-    let mut plugin_handles = Vec::new();
-    let mut warnings = Vec::new();
-    let (schedule, kernels) = prepare_desk_graph(
-        ws,
-        &mut topo,
-        sample_rate,
-        true,
-        None,
-        &mut plugin_host,
-        &mut plugin_handles,
-        &mut warnings,
-        LoweringFailures::Abort,
-    )?;
-    let exec_res = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
-    let mut exec = match exec_res {
-        Ok(exec) => exec,
-        Err(err) => {
-            for handle in plugin_handles.drain(..) {
-                let _ = plugin_host.unload(handle);
-            }
-            return Err(err);
-        }
-    };
-    exec.reserve_gestures(&schedule);
-    let start_sec = topo.spine.ticks_to_seconds(span.start).0;
-    let end_sec = topo.spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
+    let mut prepared = prepare_offline(ws, sample_rate)?;
+    let spine = &prepared.topology.spine;
+    let start_sec = spine.ticks_to_seconds(span.start).0;
+    let end_sec = spine.ticks_to_seconds(span.end).0.max(start_sec + 0.5);
     let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
-    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as usize)
-        .clamp(256, sample_rate as usize * 30);
-    let (l, r) = exec.render_with_events(
-        &schedule.tempo,
-        sample_rate,
-        start_frame,
-        frames,
-        schedule.render_events(),
-        None,
-    );
-    drop(exec);
-    for handle in plugin_handles.drain(..) {
-        let _ = plugin_host.unload(handle);
-    }
+    let frames = (((end_sec - start_sec) * sample_rate as f64).ceil() as u64)
+        .clamp(256, u64::from(sample_rate) * 30);
+    let request = RenderRequest {
+        scope: RenderScope::Span {
+            frames: start_frame..start_frame + frames,
+            mode: SectionMode::Exact,
+        },
+        ..RenderRequest::full()
+    };
+    let output = prepared.render(&request).map_err(render_error)?;
+    report_warnings(&output.warnings);
+    let (l, r) = output.master;
     Ok(BounceClip::from_planar(label, &l, &r, sample_rate))
 }
 
-/// Offline-render a single track's stereo stem (from frame 0 through piece end) so
-/// [`EngineCmd::SetFrozenStem`] can substitute cached PCM while keeping downstream
-/// fader, pan, sends, M/S, and meters completely live.
+/// Offline-render a single track's stereo stem (from frame 0 through the piece's
+/// tail) so [`EngineCmd::SetFrozenStem`] can substitute cached PCM while keeping
+/// downstream fader, pan, sends, M/S, and meters completely live.
 pub fn render_track_stem_offline(
     ws: &CompiledWorkspace,
     track_id: &str,
@@ -1041,93 +462,19 @@ pub fn render_track_stem_offline(
     progress_pct: &AtomicU8,
 ) -> Result<Arc<(Vec<f32>, Vec<f32>)>> {
     progress_pct.store(2, Ordering::Relaxed);
-    let mut topo = ensure_renderable_topology(ws);
-    let mut plugin_host = MainThreadHost::new();
-    let mut plugin_handles = Vec::new();
-    let mut warnings = Vec::new();
-    let (schedule, kernels) = prepare_desk_graph(
-        ws,
-        &mut topo,
-        sample_rate,
-        true,
-        None,
-        &mut plugin_host,
-        &mut plugin_handles,
-        &mut warnings,
-        LoweringFailures::Abort,
-    )?;
-    let exec_res = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("freeze graph compilation failed: {e:?}"));
-    let mut exec = match exec_res {
-        Ok(exec) => exec,
-        Err(err) => {
-            for handle in plugin_handles.drain(..) {
-                let _ = plugin_host.unload(handle);
-            }
-            return Err(err);
-        }
-    };
-    exec.reserve_gestures(&schedule);
-
-    let end_tick = topo
-        .spine
-        .sections
-        .last()
-        .map(|s| s.span.end)
-        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
-    let tail_s = explicit_tail_seconds(&topo).unwrap_or(OFFLINE_DEFAULT_TAIL_SECS);
-    let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5) + tail_s;
-    let total_frames =
-        ((total_secs * sample_rate as f64).ceil() as usize).clamp(256, sample_rate as usize * 600);
-    let chunk_frames = (sample_rate as usize / 2).max(4096); // ~0.5s chunks for responsive progress/cancel
-
-    let mut out_l = Vec::with_capacity(total_frames);
-    let mut out_r = Vec::with_capacity(total_frames);
-    let mut done = 0usize;
-    while done < total_frames {
-        if cancel.load(Ordering::Relaxed) {
-            drop(exec);
-            for handle in plugin_handles.drain(..) {
-                let _ = plugin_host.unload(handle);
-            }
-            anyhow::bail!("freeze cancelled");
-        }
-        let n = (total_frames - done).min(chunk_frames);
-        let mut stems = BTreeMap::new();
-        stems.insert(
-            track_id.to_owned(),
-            (Vec::with_capacity(n), Vec::with_capacity(n)),
-        );
-        let _ = exec.render_with_events(
-            &schedule.tempo,
-            sample_rate,
-            done as u64,
-            n,
-            schedule.render_events(),
-            Some(&mut stems),
-        );
-        if let Some((sl, sr)) = stems.remove(track_id) {
-            out_l.extend_from_slice(&sl);
-            out_r.extend_from_slice(&sr);
-        } else {
-            out_l.resize(out_l.len() + n, 0.0);
-            out_r.resize(out_r.len() + n, 0.0);
-        }
-        done += n;
-        let pct = ((done as f64 / total_frames as f64) * 98.0).clamp(2.0, 99.0) as u8;
-        progress_pct.store(pct, Ordering::Relaxed);
-    }
-
-    drop(exec);
-    for handle in plugin_handles.drain(..) {
-        let _ = plugin_host.unload(handle);
-    }
+    let mut prepared = prepare_offline(ws, sample_rate)?;
+    let request = RenderRequest::full().stems(Selection::Only([track_id.to_owned()].into()));
+    let mut output = prepared
+        .render_monitored(&request, &background_monitor(cancel, progress_pct))
+        .map_err(render_error)?;
+    report_warnings(&output.warnings);
+    let stem = output.stems.remove(track_id).unwrap_or_default();
     progress_pct.store(100, Ordering::Relaxed);
-    Ok(Arc::new((out_l, out_r)))
+    Ok(Arc::new(stem))
 }
 
-/// Offline-render the entire piece (or active span) in chunks for glitch-free
-/// "Render & Play" playback with progress reporting and cancellation.
+/// Offline-render the entire piece and its tail for glitch-free "Render & Play"
+/// playback, with progress reporting and cancellation.
 pub fn render_piece_bounce_offline(
     label: impl Into<String>,
     ws: &CompiledWorkspace,
@@ -1136,172 +483,46 @@ pub fn render_piece_bounce_offline(
     progress_pct: &AtomicU8,
 ) -> Result<BounceClip> {
     progress_pct.store(2, Ordering::Relaxed);
-    let mut topo = ensure_renderable_topology(ws);
-    let mut plugin_host = MainThreadHost::new();
-    let mut plugin_handles = Vec::new();
-    let mut warnings = Vec::new();
-    let (schedule, kernels) = prepare_desk_graph(
-        ws,
-        &mut topo,
-        sample_rate,
-        true,
-        None,
-        &mut plugin_host,
-        &mut plugin_handles,
-        &mut warnings,
-        LoweringFailures::Abort,
-    )?;
-    let exec_res = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
-    let mut exec = match exec_res {
-        Ok(exec) => exec,
-        Err(err) => {
-            for handle in plugin_handles.drain(..) {
-                let _ = plugin_host.unload(handle);
-            }
-            return Err(err);
-        }
-    };
-    exec.reserve_gestures(&schedule);
-
-    let end_tick = topo
-        .spine
-        .sections
-        .last()
-        .map(|s| s.span.end)
-        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
-    let score_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
-    let score_frames =
-        ((score_secs * sample_rate as f64).ceil() as usize).clamp(256, sample_rate as usize * 600);
-    let explicit_tail = explicit_tail_seconds(&topo);
-    let max_tail_frames =
-        (explicit_tail.unwrap_or(OFFLINE_DEFAULT_TAIL_SECS) * sample_rate as f64).round() as usize;
-    let total_frames = score_frames
-        .saturating_add(max_tail_frames)
-        .clamp(256, sample_rate as usize * 600);
-    let quiet_start = schedule
-        .last_event_frame()
-        .map_or(score_frames as u64, |last| {
-            (score_frames as u64).max(last.saturating_add(1))
-        });
-    let quiet_target = (OFFLINE_TAIL_SILENCE_SECS * sample_rate as f64) as usize;
-    let chunk_frames = (sample_rate as usize / 2).max(4096);
-
-    let mut out_l = Vec::with_capacity(total_frames);
-    let mut out_r = Vec::with_capacity(total_frames);
-    let mut done = 0usize;
-    let mut quiet = 0usize;
-    while done < total_frames {
-        if cancel.load(Ordering::Relaxed) {
-            drop(exec);
-            for handle in plugin_handles.drain(..) {
-                let _ = plugin_host.unload(handle);
-            }
-            anyhow::bail!("render cancelled");
-        }
-        let n = (total_frames - done).min(chunk_frames);
-        let (sl, sr) = exec.render_with_events(
-            &schedule.tempo,
-            sample_rate,
-            done as u64,
-            n,
-            schedule.render_events(),
-            None,
-        );
-        let mut keep = n;
-        if explicit_tail.is_none() && done + n > score_frames {
-            for i in 0..n {
-                let frame = (done + i) as u64;
-                if frame < quiet_start {
-                    continue;
-                }
-                if sl[i].abs() < OFFLINE_TAIL_SILENCE_PEAK
-                    && sr[i].abs() < OFFLINE_TAIL_SILENCE_PEAK
-                {
-                    quiet += 1;
-                } else {
-                    quiet = 0;
-                }
-                if quiet >= quiet_target {
-                    keep = i + 1;
-                    break;
-                }
-            }
-        }
-        out_l.extend_from_slice(&sl[..keep]);
-        out_r.extend_from_slice(&sr[..keep]);
-        done += keep;
-        let pct = ((done as f64 / total_frames as f64) * 98.0).clamp(2.0, 99.0) as u8;
-        progress_pct.store(pct, Ordering::Relaxed);
-        if explicit_tail.is_none() && (keep < n || quiet >= quiet_target) {
-            break;
-        }
-    }
-
-    drop(exec);
-    for handle in plugin_handles.drain(..) {
-        let _ = plugin_host.unload(handle);
-    }
+    let mut prepared = prepare_offline(ws, sample_rate)?;
+    let output = prepared
+        .render_monitored(
+            &RenderRequest::full(),
+            &background_monitor(cancel, progress_pct),
+        )
+        .map_err(render_error)?;
+    report_warnings(&output.warnings);
+    let (l, r) = output.master;
     progress_pct.store(100, Ordering::Relaxed);
-    Ok(BounceClip::from_planar(label, &out_l, &out_r, sample_rate))
+    Ok(BounceClip::from_planar(label, &l, &r, sample_rate))
 }
 
-/// Offline CPU profiling pass measuring per-node CPU % across a representative 1.5s slice.
+/// Offline CPU profiling pass measuring per-node CPU % across a representative slice
+/// of 64 engine blocks from the first sounding note.
 pub fn measure_piece_cpu_offline(
     ws: &CompiledWorkspace,
     sample_rate: u32,
 ) -> Result<BTreeMap<NodeId, f32>> {
-    let mut topo = ensure_renderable_topology(ws);
-    let mut plugin_host = MainThreadHost::new();
-    let mut plugin_handles = Vec::new();
-    let mut warnings = Vec::new();
-    let (schedule, kernels) = prepare_desk_graph(
-        ws,
-        &mut topo,
-        sample_rate,
-        true,
-        None,
-        &mut plugin_host,
-        &mut plugin_handles,
-        &mut warnings,
-        LoweringFailures::Abort,
-    )?;
-    let exec_res = GraphExecutor::new(&topo, kernels)
-        .map_err(|e| anyhow::anyhow!("CPU profile graph compilation failed: {e:?}"));
-    let mut exec = match exec_res {
-        Ok(exec) => exec,
-        Err(err) => {
-            for handle in plugin_handles.drain(..) {
-                let _ = plugin_host.unload(handle);
-            }
-            return Err(err);
-        }
-    };
-    exec.reserve_gestures(&schedule);
-    exec.set_node_profiling(true);
-
+    let mut prepared = prepare_offline(ws, sample_rate)?;
+    prepared.executor.set_node_profiling(true);
     let start_tick = first_sounding_tick(ws);
-    let start_sec = topo.spine.ticks_to_seconds(start_tick).0;
+    let start_sec = prepared.topology.spine.ticks_to_seconds(start_tick).0;
     let start_frame = (start_sec * sample_rate as f64).round().max(0.0) as u64;
     let blocks = 64usize;
     let block_budget_us = (ENGINE_BLOCK_FRAMES as f64 / sample_rate as f64) * 1_000_000.0;
     let mut totals: BTreeMap<NodeId, f64> = BTreeMap::new();
     for b in 0..blocks {
-        let _ = exec.render_with_events(
-            &schedule.tempo,
-            sample_rate,
-            start_frame + (b * ENGINE_BLOCK_FRAMES) as u64,
-            ENGINE_BLOCK_FRAMES,
-            schedule.render_events(),
-            None,
-        );
-        for &(nid, us) in exec.node_micros() {
+        prepared
+            .executor
+            .try_render_scheduled(
+                &prepared.schedule,
+                sample_rate,
+                start_frame + (b * ENGINE_BLOCK_FRAMES) as u64,
+                ENGINE_BLOCK_FRAMES,
+            )
+            .map_err(|e| anyhow::anyhow!("CPU profile render failed: {e:?}"))?;
+        for &(nid, us) in prepared.executor.node_micros() {
             *totals.entry(nid).or_insert(0.0) += us as f64;
         }
-    }
-    drop(exec);
-    for handle in plugin_handles.drain(..) {
-        let _ = plugin_host.unload(handle);
     }
     let out = totals
         .into_iter()
@@ -1325,7 +546,9 @@ pub struct PreparedRevision {
     seek_to: Option<ScoreTick>,
     topo: SessionTopology,
     executor: Option<GraphExecutor>,
-    plugin_handles: Vec<PluginHandle>,
+    /// The loader's plugin session for this revision, if it hosts plugins.
+    plugins: Option<u64>,
+    restart_slots: Vec<RestartSlot>,
     schedule: GestureSchedule,
     audition_cache: AuditionCache,
     strip_nodes: Vec<NodeId>,
@@ -1347,7 +570,7 @@ impl std::fmt::Debug for PreparedRevision {
 /// hot-swapping mid-playback has zero dropout and zero click, then retired off-thread.
 struct FadingRevision {
     executor: Option<GraphExecutor>,
-    plugin_handles: Vec<PluginHandle>,
+    plugins: Option<u64>,
     schedule: GestureSchedule,
     audition_cache: AuditionCache,
     xfade_pos: usize,
@@ -1363,9 +586,50 @@ enum LoaderMsg {
     },
     Retire {
         executor: Option<GraphExecutor>,
-        plugin_handles: Vec<PluginHandle>,
+        plugins: Option<u64>,
+    },
+    /// A hosted plugin asked to be restarted: `old` is its kernel, taken out of the
+    /// live graph at a block boundary.
+    RestartPlugin {
+        session: u64,
+        node: NodeId,
+        old: Box<dyn AudioKernel>,
+    },
+    /// A restarted kernel reached the block loop; `leftover` (a kernel for a revision
+    /// already retired) is dropped here, next to its plugin.
+    RestartSettled {
+        session: u64,
+        leftover: Option<Box<dyn AudioKernel>>,
     },
     Shutdown,
+}
+
+/// One hosted plugin of the active revision, polled at block boundaries.
+struct RestartSlot {
+    node: NodeId,
+    /// The plugin's restart request flag (lock-free).
+    flag: Arc<AtomicBool>,
+    /// Passthrough kernel that stands in while the plugin is reactivated.
+    spare: Option<Box<dyn AudioKernel>>,
+    in_flight: bool,
+}
+
+/// A plugin kernel reactivated by the loader for the block loop.
+#[doc(hidden)]
+pub struct RestartedPlugin {
+    session: u64,
+    node: NodeId,
+    result: Result<Box<dyn AudioKernel>, String>,
+}
+
+impl std::fmt::Debug for RestartedPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestartedPlugin")
+            .field("session", &self.session)
+            .field("node", &self.node)
+            .field("ok", &self.result.is_ok())
+            .finish()
+    }
 }
 
 /// Commands sent from the UI thread (or headless test harness) to `DeskAudioEngine`.
@@ -1411,6 +675,8 @@ pub enum EngineCmd {
     LoadWorkspace(Box<CompiledWorkspace>),
     #[doc(hidden)]
     SwapPrepared(Box<PreparedRevision>),
+    #[doc(hidden)]
+    PluginRestarted(Box<RestartedPlugin>),
     LoadAbxClips {
         clips: Vec<BounceClip>,
         offset_secs: f64,
@@ -1704,6 +970,18 @@ impl EngineHandle {
         fast_null_sink: bool,
         waker: Option<Waker>,
     ) -> Result<Self> {
+        Self::start_with(ws, initial_tick, silent, fast_null_sink, waker, None)
+    }
+
+    /// [`Self::start`], loading external plugins through `plugin_loader` first.
+    fn start_with(
+        ws: CompiledWorkspace,
+        initial_tick: ScoreTick,
+        silent: bool,
+        fast_null_sink: bool,
+        waker: Option<Waker>,
+        plugin_loader: Option<PluginLoader>,
+    ) -> Result<Self> {
         let (producer, consumer) = rtrb::RingBuffer::<[f32; 2]>::new(RING_CAPACITY_FRAMES);
         let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1755,7 +1033,14 @@ impl EngineHandle {
                     ));
                     *telemetry.output_label.lock().unwrap() = "silent (fallback)".into();
                     // Re-create ring for fallback null sink since consumer was moved into attempt
-                    return Self::start(ws, initial_tick, true, fast_null_sink, waker);
+                    return Self::start_with(
+                        ws,
+                        initial_tick,
+                        true,
+                        fast_null_sink,
+                        waker,
+                        plugin_loader,
+                    );
                 }
             }
         };
@@ -1784,6 +1069,7 @@ impl EngineHandle {
                     out_rate,
                     loader_vocal_flag,
                     loader_stop,
+                    plugin_loader,
                 );
             })
             .context("spawning mz-desk-loader background thread")?;
@@ -2006,11 +1292,13 @@ fn open_cpal_sink(
     Ok((stream, out_rate, dev_name))
 }
 
-/// Dedicated background loader & reaper thread owning `MainThreadHost`.
+/// Dedicated background loader & reaper thread owning every revision's hosted plugins.
 ///
-/// Builds new revisions (topology, gesture schedules, SFZ/FLAC sample decoding,
-/// DSP/CLAP kernel instantiation, `GraphExecutor`) and retires old revisions
-/// (`GraphExecutor` drop + `plugin_host.unload`) completely off the audio producer thread.
+/// Builds new revisions through the shared render pipeline (topology, performed events,
+/// SFZ/FLAC sample decoding, DSP/CLAP kernel instantiation, `GraphExecutor`), reactivates
+/// plugins that asked for a restart, and retires old revisions (`GraphExecutor` drop,
+/// then the plugins) completely off the audio producer thread.
+#[allow(clippy::too_many_arguments)]
 fn run_loader_reaper_thread(
     loader_rx: mpsc::Receiver<LoaderMsg>,
     cmd_tx: mpsc::Sender<EngineCmd>,
@@ -2018,8 +1306,13 @@ fn run_loader_reaper_thread(
     sample_rate: u32,
     vocal_playing_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    plugin_loader: Option<PluginLoader>,
 ) {
-    let mut plugin_host = MainThreadHost::new();
+    // Plugin sessions by revision. A retired session whose restarted kernel is still on
+    // its way to the block loop is kept until that kernel settles.
+    let mut sessions: BTreeMap<u64, LivePlugins> = BTreeMap::new();
+    let mut in_flight: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut retired: BTreeSet<u64> = BTreeSet::new();
     while let Ok(msg) = loader_rx.recv() {
         match msg {
             LoaderMsg::Prepare {
@@ -2034,28 +1327,83 @@ fn run_loader_reaper_thread(
                 {
                     continue;
                 }
-                let mut topo = ensure_renderable_topology(&ws);
-                let mut warnings = Vec::new();
-                let mut plugin_handles = Vec::new();
-                let (schedule, mut kernels, kernels_ok) = match prepare_desk_graph(
-                    &ws,
-                    &mut topo,
+                let topology = ensure_renderable_topology(&ws);
+                let options = PrepareOptions {
                     sample_rate,
-                    false,
-                    Some(vocal_playing_flag.clone()),
-                    &mut plugin_host,
-                    &mut plugin_handles,
-                    &mut warnings,
-                    LoweringFailures::Report,
-                ) {
-                    Ok((schedule, kernels)) => (schedule, kernels, true),
+                    offline: false,
+                    vocals: VocalPolicy {
+                        preview: true,
+                        ..Default::default()
+                    },
+                    audition: true,
+                    perform_failures: PerformFailures::Skip,
+                    plugin_loader,
+                };
+                // A device that cannot be instantiated leaves no executor; its error is
+                // the revision's first warning.
+                let (
+                    topo,
+                    mut executor,
+                    schedule,
+                    audition_cache,
+                    restart_slots,
+                    plugins,
+                    warnings,
+                ) = match PreparedRender::prepare(&ws, topology.clone(), &options) {
+                    Ok(prepared) => {
+                        let (mut live, plugins) = prepared.into_live();
+                        // Vocal playback follows the transport.
+                        for &node in &live.vocal_nodes {
+                            if let Ok(inner) = live
+                                .executor
+                                .replace_kernel(node, Box::new(GainKernel::new(node, 1.0)))
+                            {
+                                let gated = Box::new(DeskVocalKernel {
+                                    inner,
+                                    playing: vocal_playing_flag.clone(),
+                                });
+                                let _ = live.executor.replace_kernel(node, gated);
+                            }
+                        }
+                        let slots = live
+                            .restart_signals
+                            .iter()
+                            .map(|(node, flag)| RestartSlot {
+                                node: *node,
+                                flag: flag.clone(),
+                                spare: Some(Box::new(GainKernel::new(*node, 1.0))),
+                                in_flight: false,
+                            })
+                            .collect();
+                        let warnings = report_warnings(&live.warnings);
+                        (
+                            live.topology,
+                            Some(live.executor),
+                            live.schedule,
+                            live.audition.unwrap_or_default(),
+                            slots,
+                            (!plugins.is_empty()).then_some(plugins),
+                            warnings,
+                        )
+                    }
                     Err(err) => {
-                        let msg = format!("{err:#}");
-                        eprintln!("error[desk:device]: {msg}");
-                        warnings.push(msg);
-                        (GestureSchedule::default(), BTreeMap::new(), false)
+                        let msg = err.to_string();
+                        eprintln!("error[{}]: {msg}", err.code());
+                        (
+                            topology,
+                            None,
+                            GestureSchedule::default(),
+                            AuditionCache::default(),
+                            Vec::new(),
+                            None,
+                            vec![msg],
+                        )
                     }
                 };
+                if let Some(exec) = &mut executor {
+                    // The mixer's per-node CPU meters read `node_micros`.
+                    exec.set_node_profiling(true);
+                }
                 let end_tick = topo
                     .spine
                     .sections
@@ -2064,31 +1412,13 @@ fn run_loader_reaper_thread(
                     .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
                 let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
                 let total_frames = ((total_secs * sample_rate as f64).ceil() as u64).max(256);
-                let cache_tail_secs = explicit_tail_seconds(&topo).unwrap_or(5.0).max(5.0);
-                let cache_frames = total_frames
-                    .saturating_add((cache_tail_secs * sample_rate as f64).ceil() as u64);
-                let audition_cache =
-                    AuditionCache::attach(&topo, &mut kernels, &schedule, cache_frames as usize);
-                // A device that cannot be instantiated leaves no executor; its error is in `warnings`.
-                let mut executor = if kernels_ok {
-                    GraphExecutor::new(&topo, kernels).ok()
-                } else {
-                    None
-                };
-                if let Some(exec) = &mut executor {
-                    exec.reserve_gestures(&schedule);
-                    // The mixer's per-node CPU meters read `node_micros`.
-                    exec.set_node_profiling(true);
-                }
 
                 // Check again after building: if a newer save superseded us, retire immediately!
                 if !is_initial
                     && (stop_flag.load(Ordering::Relaxed) || load_seq.load(Ordering::Acquire) > seq)
                 {
                     drop(executor);
-                    for handle in plugin_handles.drain(..) {
-                        let _ = plugin_host.unload(handle);
-                    }
+                    drop(plugins);
                     continue;
                 }
 
@@ -2105,13 +1435,18 @@ fn run_loader_reaper_thread(
                 }
                 strip_nodes.truncate(64);
 
+                let session = plugins.map(|plugins| {
+                    sessions.insert(seq, plugins);
+                    seq
+                });
                 let prep = Box::new(PreparedRevision {
                     seq,
                     is_initial,
                     seek_to,
                     topo,
                     executor,
-                    plugin_handles,
+                    plugins: session,
+                    restart_slots,
                     schedule,
                     audition_cache,
                     strip_nodes,
@@ -2122,15 +1457,49 @@ fn run_loader_reaper_thread(
                     break;
                 }
             }
-            LoaderMsg::Retire {
-                executor,
-                mut plugin_handles,
-            } => {
-                // Drop executor (and HostedPluginKernel audio processors) BEFORE unloading
-                // main-thread plugin controllers on `plugin_host`.
+            LoaderMsg::Retire { executor, plugins } => {
+                // Drop executor (and HostedPluginKernel audio processors) BEFORE the
+                // plugins' main-thread controllers.
                 drop(executor);
-                for handle in plugin_handles.drain(..) {
-                    let _ = plugin_host.unload(handle);
+                if let Some(session) = plugins {
+                    if in_flight.get(&session).is_some_and(|n| *n > 0) {
+                        retired.insert(session);
+                    } else {
+                        sessions.remove(&session);
+                    }
+                }
+            }
+            LoaderMsg::RestartPlugin { session, node, old } => {
+                let result = match sessions.get_mut(&session) {
+                    Some(plugins) => plugins.restart(node, old).map_err(|err| {
+                        let msg = err.to_string();
+                        eprintln!("error[{}]: {msg}", err.code());
+                        msg
+                    }),
+                    None => {
+                        drop(old);
+                        Err(format!("node {} has no plugin session", node.0))
+                    }
+                };
+                *in_flight.entry(session).or_default() += 1;
+                let done = Box::new(RestartedPlugin {
+                    session,
+                    node,
+                    result,
+                });
+                if cmd_tx.send(EngineCmd::PluginRestarted(done)).is_err() {
+                    break;
+                }
+            }
+            LoaderMsg::RestartSettled { session, leftover } => {
+                drop(leftover);
+                let count = in_flight.entry(session).or_default();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    in_flight.remove(&session);
+                    if retired.remove(&session) {
+                        sessions.remove(&session);
+                    }
                 }
             }
             LoaderMsg::Shutdown => break,
@@ -2168,7 +1537,8 @@ struct EngineWorker {
     topo: SessionTopology,
     // Active revision (retired off-thread via `loader_tx`, never dropped on audio thread)
     executor: Option<GraphExecutor>,
-    plugin_handles: Vec<PluginHandle>,
+    plugins: Option<u64>,
+    restart_slots: Vec<RestartSlot>,
     fading_out: Option<FadingRevision>,
     active_load_seq: u64,
     user_seeked: bool,
@@ -2239,7 +1609,8 @@ impl EngineWorker {
         Self {
             topo: SessionTopology::default(),
             executor: None,
-            plugin_handles: Vec::new(),
+            plugins: None,
+            restart_slots: Vec::new(),
             fading_out: None,
             active_load_seq: 0,
             user_seeked: false,
@@ -2290,25 +1661,80 @@ impl EngineWorker {
         }
     }
 
-    fn retire_off_thread(
-        &self,
-        executor: Option<GraphExecutor>,
-        plugin_handles: Vec<PluginHandle>,
-    ) {
-        if executor.is_none() && plugin_handles.is_empty() {
+    fn retire_off_thread(&self, executor: Option<GraphExecutor>, plugins: Option<u64>) {
+        if executor.is_none() && plugins.is_none() {
             return;
         }
-        let _ = self.loader_tx.send(LoaderMsg::Retire {
-            executor,
-            plugin_handles,
-        });
+        let _ = self.loader_tx.send(LoaderMsg::Retire { executor, plugins });
+    }
+
+    /// Block-boundary poll of the active revision's hosted plugins: a plugin that asked
+    /// to be restarted has its kernel swapped for a passthrough and sent to the loader,
+    /// which reactivates the plugin and sends the new kernel back.
+    fn poll_plugin_restarts(&mut self) {
+        let (Some(session), Some(exec)) = (self.plugins, self.executor.as_mut()) else {
+            return;
+        };
+        for slot in &mut self.restart_slots {
+            if slot.in_flight || !slot.flag.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(spare) = slot.spare.take() else {
+                continue;
+            };
+            if let Ok(old) = exec.replace_kernel(slot.node, spare) {
+                slot.in_flight = true;
+                let _ = self.loader_tx.send(LoaderMsg::RestartPlugin {
+                    session,
+                    node: slot.node,
+                    old,
+                });
+            }
+        }
+    }
+
+    /// Puts a reactivated plugin kernel back into the graph and recompensates latency.
+    fn install_restarted_plugin(&mut self, done: RestartedPlugin) {
+        let RestartedPlugin {
+            session,
+            node,
+            result,
+        } = done;
+        let mut leftover = None;
+        let slot = self.restart_slots.iter_mut().find(|s| s.node == node);
+        match (
+            result,
+            self.plugins == Some(session),
+            self.executor.as_mut(),
+            slot,
+        ) {
+            (Ok(kernel), true, Some(exec), Some(slot)) => match exec.replace_kernel(node, kernel) {
+                Ok(placeholder) => {
+                    slot.spare = Some(placeholder);
+                    slot.in_flight = false;
+                    exec.refresh_latency();
+                }
+                Err(err) => {
+                    let mut error = self.telemetry.audio_error.lock().unwrap();
+                    *error = Some(format!("restarting plugin node {} failed: {err:?}", node.0));
+                }
+            },
+            (Ok(kernel), ..) => leftover = Some(kernel),
+            // The passthrough stays in place; the error goes to the status line.
+            (Err(message), ..) => {
+                *self.telemetry.audio_error.lock().unwrap() = Some(message);
+            }
+        }
+        let _ = self
+            .loader_tx
+            .send(LoaderMsg::RestartSettled { session, leftover });
     }
 
     /// Seamlessly swap in a background-prepared revision with ZERO blocking on the audio
     /// producer thread, using a ~10.67 ms equal-power crossfade when playing the same piece.
     fn swap_prepared(&mut self, prep: PreparedRevision) {
         if prep.seq < self.active_load_seq {
-            self.retire_off_thread(prep.executor, prep.plugin_handles);
+            self.retire_off_thread(prep.executor, prep.plugins);
             return;
         }
         self.active_load_seq = prep.seq;
@@ -2322,7 +1748,7 @@ impl EngineWorker {
 
         // Flush any already-fading previous revision off-thread before starting a new crossfade
         if let Some(old_fade) = self.fading_out.take() {
-            self.retire_off_thread(old_fade.executor, old_fade.plugin_handles);
+            self.retire_off_thread(old_fade.executor, old_fade.plugins);
         }
 
         let same_piece = !prep.is_initial
@@ -2335,21 +1761,21 @@ impl EngineWorker {
             && !self.render_player.enabled;
 
         let old_executor = self.executor.take();
-        let old_handles = std::mem::take(&mut self.plugin_handles);
+        let old_plugins = self.plugins.take();
         let old_schedule = std::mem::replace(&mut self.schedule, prep.schedule);
         let old_cache = std::mem::replace(&mut self.audition_cache, prep.audition_cache);
 
         if should_crossfade {
             self.fading_out = Some(FadingRevision {
                 executor: old_executor,
-                plugin_handles: old_handles,
+                plugins: old_plugins,
                 schedule: old_schedule,
                 audition_cache: old_cache,
                 xfade_pos: 0,
                 xfade_len: REVISION_CROSSFADE_FRAMES,
             });
         } else {
-            self.retire_off_thread(old_executor, old_handles);
+            self.retire_off_thread(old_executor, old_plugins);
         }
 
         self.topo = prep.topo;
@@ -2359,7 +1785,8 @@ impl EngineWorker {
         if let Some(exec) = self.executor.as_mut() {
             exec.set_muted_edges(&self.muted_edges);
         }
-        self.plugin_handles = prep.plugin_handles;
+        self.plugins = prep.plugins;
+        self.restart_slots = prep.restart_slots;
         self.strip_nodes = prep.strip_nodes;
         self.chase = true;
         self.update_loop_frames();
@@ -2667,7 +2094,7 @@ impl EngineWorker {
                 self.user_seeked = true;
                 self.tail_quiet_frames = 0;
                 if let Some(old_fade) = self.fading_out.take() {
-                    self.retire_off_thread(old_fade.executor, old_fade.plugin_handles);
+                    self.retire_off_thread(old_fade.executor, old_fade.plugins);
                 }
                 let secs = self.topo.spine.ticks_to_seconds(tick).0;
                 self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
@@ -2947,6 +2374,9 @@ impl EngineWorker {
             EngineCmd::SwapPrepared(prep) => {
                 self.swap_prepared(*prep);
             }
+            EngineCmd::PluginRestarted(done) => {
+                self.install_restarted_plugin(*done);
+            }
             EngineCmd::LoadAbxClips {
                 clips,
                 offset_secs,
@@ -3002,6 +2432,7 @@ impl EngineWorker {
 
     fn render_one_block(&mut self) {
         let t_start = Instant::now();
+        self.poll_plugin_restarts();
         let mut n = ENGINE_BLOCK_FRAMES;
         if self.playing && !self.bounce_player.enabled && self.looping {
             let end = self.loop_frames.map_or(self.total_frames, |(_, end)| end);
@@ -3184,7 +2615,7 @@ impl EngineWorker {
                     }
                     old.xfade_pos = old.xfade_pos.saturating_add(n);
                     if old.xfade_pos >= old.xfade_len {
-                        self.retire_off_thread(old.executor, old.plugin_handles);
+                        self.retire_off_thread(old.executor, old.plugins);
                     } else {
                         self.fading_out = Some(old);
                     }
@@ -3386,15 +2817,15 @@ impl Drop for EngineWorker {
         if let Some(old_fade) = self.fading_out.take() {
             let _ = self.loader_tx.send(LoaderMsg::Retire {
                 executor: old_fade.executor,
-                plugin_handles: old_fade.plugin_handles,
+                plugins: old_fade.plugins,
             });
         }
         let exec = self.executor.take();
-        let handles = std::mem::take(&mut self.plugin_handles);
-        if exec.is_some() || !handles.is_empty() {
+        let plugins = self.plugins.take();
+        if exec.is_some() || plugins.is_some() {
             let _ = self.loader_tx.send(LoaderMsg::Retire {
                 executor: exec,
-                plugin_handles: handles,
+                plugins,
             });
         }
     }
@@ -3433,9 +2864,15 @@ pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
 mod D_desk_engine_tests;
 
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod W_render_desk_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use muz_types::{DeviceExtraSpec, SendRoute};
+    use muz_kernels::builtin_device_specs;
+    use muz_plugins::{VocalAudioBuffer, VocalPlaybackKernel};
+    use muz_types::{AudioEdge, BusBinding, DeviceExtraSpec, SendRoute, VoiceMode};
 
     #[test]
     fn desk_engine_wires_vocal_playback_external_plugin_fallback_and_bus_pan() {
@@ -3544,7 +2981,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
         let playing = Arc::new(AtomicBool::new(false));
         let buf = Arc::new(VocalAudioBuffer::new(48_000, vec![0.5; 256], vec![-0.5; 256]).unwrap());
         let mut vk = DeskVocalKernel {
-            inner: VocalPlaybackKernel::new(NodeId(42), buf),
+            inner: Box::new(VocalPlaybackKernel::new(NodeId(42), buf)),
             playing: playing.clone(),
         };
         vk.reset(48_000);

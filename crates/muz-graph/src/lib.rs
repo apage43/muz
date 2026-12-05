@@ -91,6 +91,8 @@ pub enum GraphError {
         start: u64,
         end: u64,
     },
+    /// A range render's progress callback asked it to stop.
+    Cancelled,
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {
