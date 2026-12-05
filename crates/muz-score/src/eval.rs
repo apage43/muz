@@ -5056,138 +5056,263 @@ impl Evaluator {
             .cloned()
             .unwrap_or_else(|| Value::list(Vec::new()));
 
+        // Branches: a device, a chain of devices, or a record with a chain and
+        // its own level and pan. Anything else, and an instrument in a
+        // branch, is an error instead of an empty or dropped branch.
         let mut branches = Vec::new();
         let mut sub_node_id = 1u32;
-        if let Value::List(bs) = branches_val {
-            for (bi, b) in bs.iter().enumerate() {
-                match b {
-                    Value::Device(d) => {
-                        let nid = NodeId(sub_node_id);
-                        sub_node_id += 1;
-                        let (inst, _) = (**d).clone().into_instance(nid, format!("rack.b{bi}.d0"));
-                        branches.push(RackBranchSpec {
-                            devices: vec![inst],
-                            gain_db: 0.0,
-                            pan: 0.0,
+        let Value::List(bs) = branches_val else {
+            return self.fail(EvalErrorKind::ArgumentType {
+                callee: "fx.rack".to_owned(),
+                name: "branches".to_owned(),
+                expected: "a list of branches",
+                found: branches_val.type_name(),
+            });
+        };
+        for (bi, b) in bs.iter().enumerate() {
+            let (chain, gain_db, pan) = match b {
+                Value::Device(_) => (vec![b.clone()], 0.0, 0.0),
+                Value::List(chain) => (chain.as_slice().to_vec(), 0.0, 0.0),
+                Value::Record(r) => {
+                    const BRANCH_FIELDS: &[&str] = &["devices", "chain", "gain_db", "gain", "pan"];
+                    if let Some(key) = r.keys().find(|k| !BRANCH_FIELDS.contains(&k.as_str())) {
+                        return self.fail(EvalErrorKind::UnknownArgument {
+                            callee: format!("fx.rack branch {bi}"),
+                            name: key.clone(),
+                            accepted: BRANCH_FIELDS.iter().map(|s| (*s).to_owned()).collect(),
                         });
                     }
-                    Value::List(chain) => {
-                        let devs = flatten_device_values(chain, bi, &mut sub_node_id);
-                        branches.push(RackBranchSpec {
-                            devices: devs,
-                            gain_db: 0.0,
-                            pan: 0.0,
-                        });
-                    }
-                    Value::Record(r) => {
-                        let gain_db = r
-                            .get("gain_db")
-                            .or_else(|| r.get("gain"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as f32;
-                        let pan = r.get("pan").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                        let chain = match r.get("devices").or_else(|| r.get("chain")) {
-                            Some(Value::List(xs)) => xs.as_slice().to_vec(),
-                            Some(d @ Value::Device(_)) => vec![d.clone()],
-                            _ => Vec::new(),
-                        };
-                        let devs = flatten_device_values(&chain, bi, &mut sub_node_id);
-                        branches.push(RackBranchSpec {
-                            devices: devs,
-                            gain_db,
-                            pan,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut modulations = Vec::new();
-        if let Value::List(ms) = mods_val {
-            for m in ms.iter() {
-                if let Value::Record(r) = m {
-                    let source = match r
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .unwrap_or("lfo_sine")
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "lfo_triangle" | "triangle" | "tri" => RackModSource::LfoTriangle,
-                        "lfo_saw" | "saw" => RackModSource::LfoSaw,
-                        "lfo_square" | "square" => RackModSource::LfoSquare,
-                        "envelope_follower" | "env" | "follower" => RackModSource::EnvelopeFollower,
-                        _ => RackModSource::LfoSine,
+                    let callee = format!("fx.rack branch {bi}");
+                    let gain_db = match r.get("gain_db").or_else(|| r.get("gain")) {
+                        Some(v) => self.option_in_unit(&callee, "gain_db", units::ParamUnit::Db, v)?,
+                        None => None,
                     };
-                    let (branch_index, device_index, param_id) = match r.get("target") {
-                        Some(Value::Str(s)) => {
-                            let parts: Vec<&str> = s.split('.').collect();
-                            if parts.len() >= 3 {
-                                (
-                                    parts[0].parse::<u16>().unwrap_or(0),
-                                    parts[1].parse::<u16>().unwrap_or(0),
-                                    parts[2..].join("."),
-                                )
-                            } else {
-                                (0, 0, s.clone())
-                            }
+                    let pan = match r.get("pan") {
+                        Some(v) => self.option_in_unit(&callee, "pan", units::ParamUnit::Scalar, v)?,
+                        None => None,
+                    };
+                    let chain = match r.get("devices").or_else(|| r.get("chain")) {
+                        Some(Value::List(xs)) => xs.as_slice().to_vec(),
+                        Some(d @ Value::Device(_)) => vec![d.clone()],
+                        other => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee,
+                                name: "devices".to_owned(),
+                                expected: "a device or a list of devices",
+                                found: other.map_or("nothing", Value::type_name),
+                            });
                         }
-                        Some(Value::Record(tr)) => (
-                            tr.get("branch").and_then(Value::as_f64).unwrap_or(0.0) as u16,
-                            tr.get("device").and_then(Value::as_f64).unwrap_or(0.0) as u16,
-                            tr.get("param")
-                                .and_then(Value::as_str)
-                                .unwrap_or("gain_db")
-                                .to_owned(),
-                        ),
-                        _ => (0, 0, String::new()),
                     };
-                    let param = branches
-                        .get(branch_index as usize)
-                        .and_then(|br| br.devices.get(device_index as usize))
-                        .and_then(|dev| resolve_param_idx(&dev.spec, &param_id))
-                        .unwrap_or(ParamIdx(0));
-                    let base_value = r
-                        .get("base")
-                        .or_else(|| r.get("base_value"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    let rate_hz = r
-                        .get("rate_hz")
-                        .or_else(|| r.get("rate"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(1.0) as f32;
-                    let depth = r.get("depth").and_then(Value::as_f64).unwrap_or(0.5) as f32;
-                    let phase = r.get("phase").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                    let ms = units::ParamUnit::Millis;
-                    let attack_ms = match r.get("attack_ms").or_else(|| r.get("attack")) {
-                        Some(v) => self.option_in_unit("fx.rack mod", "attack_ms", ms, v)?,
-                        None => None,
-                    }
-                    .unwrap_or(10.0) as f32;
-                    let release_ms = match r.get("release_ms").or_else(|| r.get("release")) {
-                        Some(v) => self.option_in_unit("fx.rack mod", "release_ms", ms, v)?,
-                        None => None,
-                    }
-                    .unwrap_or(80.0) as f32;
-                    modulations.push(RackModSpec {
-                        source,
-                        target: RackModTarget {
-                            branch_index,
-                            device_index,
-                            param,
-                            param_id,
-                        },
-                        base_value,
-                        rate_hz,
-                        depth,
-                        phase,
-                        attack_ms,
-                        release_ms,
+                    (chain, gain_db.unwrap_or(0.0) as f32, pan.unwrap_or(0.0) as f32)
+                }
+                other => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: "fx.rack".to_owned(),
+                        name: format!("branches[{bi}]"),
+                        expected: "a device, a list of devices or a branch record",
+                        found: other.type_name(),
                     });
                 }
+            };
+            let mut flat = Vec::new();
+            flatten_rack_chain(&chain, &mut flat);
+            let mut devices = Vec::with_capacity(flat.len());
+            for (di, item) in flat.into_iter().enumerate() {
+                let Value::Device(d) = item else {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: format!("fx.rack branch {bi}"),
+                        name: format!("device {di}"),
+                        expected: "a device",
+                        found: item.type_name(),
+                    });
+                };
+                self.check_device_role(&d, DeviceRole::Effect)?;
+                let nid = NodeId(sub_node_id);
+                sub_node_id += 1;
+                let (inst, _) = (*d).clone().into_instance(nid, format!("rack.b{bi}.d{di}"));
+                devices.push(inst);
             }
+            branches.push(RackBranchSpec {
+                devices,
+                gain_db,
+                pan,
+            });
+        }
+
+        // Modulations: the source must be a known shape and the target an
+        // existing parameter of an existing branch device.
+        let mut modulations = Vec::new();
+        let Value::List(ms) = mods_val else {
+            return self.fail(EvalErrorKind::ArgumentType {
+                callee: "fx.rack".to_owned(),
+                name: "mods".to_owned(),
+                expected: "a list of modulation records",
+                found: mods_val.type_name(),
+            });
+        };
+        const MOD_FIELDS: &[&str] = &[
+            "source",
+            "target",
+            "base",
+            "base_value",
+            "rate_hz",
+            "rate",
+            "depth",
+            "phase",
+            "attack_ms",
+            "attack",
+            "release_ms",
+            "release",
+        ];
+        const SOURCES: &[(&str, RackModSource)] = &[
+            ("lfo_sine", RackModSource::LfoSine),
+            ("sine", RackModSource::LfoSine),
+            ("lfo_triangle", RackModSource::LfoTriangle),
+            ("triangle", RackModSource::LfoTriangle),
+            ("tri", RackModSource::LfoTriangle),
+            ("lfo_saw", RackModSource::LfoSaw),
+            ("saw", RackModSource::LfoSaw),
+            ("lfo_square", RackModSource::LfoSquare),
+            ("square", RackModSource::LfoSquare),
+            ("envelope_follower", RackModSource::EnvelopeFollower),
+            ("env", RackModSource::EnvelopeFollower),
+            ("follower", RackModSource::EnvelopeFollower),
+        ];
+        for (mi, m) in ms.iter().enumerate() {
+            let callee = format!("fx.rack mod {mi}");
+            let Value::Record(r) = m else {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: "fx.rack".to_owned(),
+                    name: format!("mods[{mi}]"),
+                    expected: "a modulation record",
+                    found: m.type_name(),
+                });
+            };
+            if let Some(key) = r.keys().find(|k| !MOD_FIELDS.contains(&k.as_str())) {
+                return self.fail(EvalErrorKind::UnknownArgument {
+                    callee,
+                    name: key.clone(),
+                    accepted: MOD_FIELDS.iter().map(|s| (*s).to_owned()).collect(),
+                });
+            }
+            let source = match r.get("source") {
+                None | Some(Value::Null) => RackModSource::LfoSine,
+                Some(Value::Str(s)) => match SOURCES.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)) {
+                    Some((_, src)) => *src,
+                    None => {
+                        return self.fail(EvalErrorKind::ParameterValue {
+                            device: callee,
+                            name: "source".to_owned(),
+                            found: format!("\"{s}\""),
+                            valid: SOURCES.iter().map(|(n, _)| (*n).to_owned()).collect(),
+                        });
+                    }
+                },
+                Some(other) => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee,
+                        name: "source".to_owned(),
+                        expected: "a modulation source name",
+                        found: other.type_name(),
+                    });
+                }
+            };
+            let target = match r.get("target") {
+                Some(Value::Str(s)) => {
+                    let parts: Vec<&str> = s.splitn(3, '.').collect();
+                    match parts.as_slice() {
+                        [b, d, p] => match (b.parse::<u16>(), d.parse::<u16>()) {
+                            (Ok(b), Ok(d)) => Some((b, d, (*p).to_owned())),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                Some(Value::Record(tr)) => {
+                    match (
+                        tr.get("branch").and_then(Value::as_f64),
+                        tr.get("device").and_then(Value::as_f64),
+                        tr.get("param").and_then(Value::as_str),
+                    ) {
+                        (Some(b), Some(d), Some(p)) if b >= 0.0 && d >= 0.0 => {
+                            Some((b as u16, d as u16, p.to_owned()))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            // The parameter, its canonical id (the kernel matches ids, not
+            // aliases) and the unit its base and depth are written in. Device
+            // index 65535 addresses the branch's own mix controls.
+            let resolved = target.as_ref().and_then(|(b, d, p)| {
+                let branch = branches.get(usize::from(*b))?;
+                if *d == u16::MAX {
+                    let i = ["gain_db", "pan", "mute", "invert"].iter().position(|n| n == p)?;
+                    let unit = if i == 0 {
+                        units::ParamUnit::Db
+                    } else {
+                        units::ParamUnit::Scalar
+                    };
+                    return Some((ParamIdx(i as u16), p.clone(), unit));
+                }
+                let dev = branch.devices.get(usize::from(*d))?;
+                let idx = resolve_param_idx(&dev.spec, p)?;
+                let ps = dev.spec.params.iter().find(|x| x.index == idx)?;
+                Some((idx, ps.id.clone(), self.param_unit(&dev.spec, ps)))
+            });
+            let (Some((branch_index, device_index, _)), Some((param, param_id, target_unit))) =
+                (target, resolved)
+            else {
+                let valid = branches
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(b, br)| {
+                        br.devices.iter().enumerate().flat_map(move |(d, dev)| {
+                            dev.spec.params.iter().map(move |p| format!("{b}.{d}.{}", p.id))
+                        })
+                    })
+                    .collect();
+                let found = match r.get("target") {
+                    Some(Value::Str(s)) => format!("\"{s}\""),
+                    Some(other) => format!("a {}", other.type_name()),
+                    None => "nothing".to_owned(),
+                };
+                return self.fail(EvalErrorKind::ParameterValue {
+                    device: callee,
+                    name: "target".to_owned(),
+                    found,
+                    valid,
+                });
+            };
+            let scalar = units::ParamUnit::Scalar;
+            let read = |me: &mut Self, names: [&str; 2], unit: units::ParamUnit, default: f64| -> Result<f32, String> {
+                match r.get(names[0]).or_else(|| r.get(names[1])) {
+                    Some(v) => Ok(me.option_in_unit(&callee, names[0], unit, v)?.unwrap_or(default) as f32),
+                    None => Ok(default as f32),
+                }
+            };
+            let base_value = read(self, ["base", "base_value"], target_unit, 0.0)?;
+            let rate_hz = read(self, ["rate_hz", "rate"], units::ParamUnit::Hz, 1.0)?;
+            let depth = read(self, ["depth", "depth"], target_unit, 0.5)?;
+            let phase = read(self, ["phase", "phase"], scalar, 0.0)?;
+            let attack_ms = read(self, ["attack_ms", "attack"], units::ParamUnit::Millis, 10.0)?;
+            let release_ms = read(self, ["release_ms", "release"], units::ParamUnit::Millis, 80.0)?;
+            modulations.push(RackModSpec {
+                source,
+                target: RackModTarget {
+                    branch_index,
+                    device_index,
+                    param,
+                    param_id,
+                },
+                base_value,
+                rate_hz,
+                depth,
+                phase,
+                attack_ms,
+                release_ms,
+            });
         }
 
         base.extra
@@ -6268,28 +6393,20 @@ fn parse_voice_mode(v: &Value) -> Option<VoiceMode> {
     }
 }
 
-fn flatten_device_values(
-    items: &[Value],
-    branch_idx: usize,
-    next_id: &mut u32,
-) -> Vec<DeviceInstanceSpec> {
-    let mut out = Vec::new();
+/// The devices of a rack branch chain in order, nested lists flattened and a
+/// bare patch taken with its defaults. Other values are kept for the caller
+/// to reject.
+fn flatten_rack_chain(items: &[Value], out: &mut Vec<Value>) {
     for item in items {
         match item {
-            Value::Device(d) => {
-                let nid = NodeId(*next_id);
-                *next_id += 1;
-                let di = out.len();
-                let (inst, _) = (**d).clone().into_instance(nid, format!("rack.b{branch_idx}.d{di}"));
-                out.push(inst);
-            }
-            Value::List(nested) => {
-                out.extend(flatten_device_values(nested, branch_idx, next_id));
-            }
-            _ => {}
+            Value::List(nested) => flatten_rack_chain(nested, out),
+            Value::PatchRef { name, compiled } => out.push(Value::device(DeviceVal::from_compiled_patch(
+                name.clone(),
+                (**compiled).clone(),
+            ))),
+            other => out.push(other.clone()),
         }
     }
-    out
 }
 
 pub fn collect_fx_device_vals(val: &Value, out: &mut Vec<DeviceVal>) -> Result<(), String> {
