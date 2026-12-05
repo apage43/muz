@@ -206,12 +206,30 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
     assert!(peaks_l[0] < 1e-6);
     assert!((peaks_r[0] - 0.5).abs() < 1e-5);
 
-    // Muted
+    // Muted: the strip fades out over the fader glide, then stays silent.
     ov.insert(NodeId(1), LiveMixOverride::from_db_delta(0.0, 0.0, false));
+    let glide = (FADER_RAMP_SECONDS * 48_000.) as u64;
+    let mut start = 256;
+    while start < 256 + glide {
+        exec.render_block_live(
+            &spine,
+            48_000,
+            start,
+            256,
+            |_, _, _| {},
+            &ov,
+            &[NodeId(1)],
+            &mut out_l,
+            &mut out_r,
+            &mut peaks_l,
+            &mut peaks_r,
+        );
+        start += 256;
+    }
     let (ml2, mr2) = exec.render_block_live(
         &spine,
         48_000,
-        256,
+        start,
         256,
         |_, _, _| {},
         &ov,
