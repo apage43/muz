@@ -408,7 +408,7 @@ fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
         "vocal.synth",
         "sampler.clean_strat",
     ] {
-        assert_lane_data_matches(type_id, &|| instantiate_kernel(&device(type_id, &[]), RATE));
+        assert_lane_data_matches(type_id, &|| instantiate_kernel(&device(type_id, &[]), RATE).unwrap());
     }
     for spec in builtin_device_specs() {
         assert!(
@@ -435,7 +435,7 @@ fn E_kernels_dsp_waveguide_lanes_scale_the_note_velocity() {
         }
         let mut all = vec![on];
         all.extend_from_slice(events);
-        let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE);
+        let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE).unwrap();
         play(&mut *k, 4_800, &all)
     };
     let peak = |y: &[f32]| y.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -446,7 +446,7 @@ fn E_kernels_dsp_waveguide_lanes_scale_the_note_velocity() {
     let both = soft(&[lane(0, 0, 0, 0.5), lane(0, 0, 4, 0.5)]);
     assert!((peak(&both) / peak(&base) - 0.25).abs() < 1e-3, "{}", peak(&both) / peak(&base));
     // A later note on the same slot starts with neutral lanes again.
-    let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE);
+    let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE).unwrap();
     let mut second = note_on(4_800, 0, 57.);
     if let GestureKind::NoteOn { velocity, .. } = &mut second.kind {
         *velocity = 0.5;
@@ -528,7 +528,7 @@ fn legato_samplers(dir: &Path, mode: VoiceMode) -> Vec<(&'static str, Box<dyn Au
                 SfzKernel::from_path_with_voice_mode(NodeId(1), RATE, &sfz, None, mode).unwrap(),
             ),
         ),
-        ("sampler.zones", instantiate_kernel(&zones, RATE)),
+        ("sampler.zones", instantiate_kernel(&zones, RATE).unwrap()),
     ]
 }
 

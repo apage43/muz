@@ -96,7 +96,7 @@ pub(crate) fn tone_level(x: &[f32], hz: f64) -> f64 {
 #[test]
 fn E_kernels_dsp_inactive_stutter_with_static_tape_stop_is_a_dry_null() {
     // Static tape_stop 0.85 and mix 1, active automated on for one short window only.
-    let mut k = instantiate_kernel(&device("fx.stutter", &[(4, 0.85), (6, 1.)]), RATE);
+    let mut k = instantiate_kernel(&device("fx.stutter", &[(4, 0.85), (6, 1.)]), RATE).unwrap();
     let x = sine(48_000, 110., 0.5);
     let y = render(&mut *k, &[], &x, &x);
     for ch in &y {
@@ -106,7 +106,7 @@ fn E_kernels_dsp_inactive_stutter_with_static_tape_stop_is_a_dry_null() {
         );
     }
 
-    let mut k = instantiate_kernel(&device("fx.stutter", &[(4, 0.85), (6, 1.)]), RATE);
+    let mut k = instantiate_kernel(&device("fx.stutter", &[(4, 0.85), (6, 1.)]), RATE).unwrap();
     let mut x = sine(96_000, 110., 0.5);
     x[60_000..].fill(0.);
     let y = render(&mut *k, &[set(20_000, 0, 1.), set(24_000, 0, 0.)], &x, &x);
@@ -134,7 +134,7 @@ fn E_kernels_dsp_reverb_keeps_stereo_input_sides() {
     let silent = vec![0.; frames];
     let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
     let render_side = |left: bool| {
-        let mut k = instantiate_kernel(&device("fx.reverb", &[(2, 1.), (5, 1.)]), RATE);
+        let mut k = instantiate_kernel(&device("fx.reverb", &[(2, 1.), (5, 1.)]), RATE).unwrap();
         if left {
             render(&mut *k, &[], &impulse, &silent)
         } else {
@@ -163,7 +163,7 @@ fn E_kernels_dsp_reverb_tail_never_goes_subnormal_and_falls_asleep() {
     let frames = RATE as usize * 12;
     let mut x = vec![0.; frames];
     x[0] = 1.;
-    let mut k = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE);
+    let mut k = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE).unwrap();
     let y = render(&mut *k, &[], &x, &x);
     for ch in &y {
         assert!(ch[..RATE as usize].iter().any(|v| v.abs() > 1e-3));
@@ -182,7 +182,7 @@ fn E_kernels_dsp_reverb_tail_never_goes_subnormal_and_falls_asleep() {
     let woke = render(&mut *k, &[], &again, &again);
     assert!(woke[0].iter().any(|v| v.abs() > 1e-3));
     // And a restored sleeping reverb wakes identically.
-    let mut restored = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE);
+    let mut restored = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE).unwrap();
     restored.read_snapshot(RATE, &blob).unwrap();
     assert_eq!(render(&mut *restored, &[], &again, &again), woke);
 }
@@ -193,14 +193,14 @@ fn E_kernels_dsp_reverb_silence_fast_path_matches_per_sample_path() {
     let mut x = sine(frames, 220., 0.3);
     x[RATE as usize / 4..].fill(0.);
     let x2: Vec<f32> = x.iter().map(|v| -0.5 * v).collect();
-    let mut fast = instantiate_kernel(&device("fx.reverb", &[(2, 0.5)]), RATE);
+    let mut fast = instantiate_kernel(&device("fx.reverb", &[(2, 0.5)]), RATE).unwrap();
     let a = render(&mut *fast, &[], &x, &x2);
     // An event in every block forces the per-sample path throughout.
     let events: Vec<_> = (0..frames)
         .step_by(256)
         .map(|i| set(i as u32, 2, 0.5))
         .collect();
-    let mut slow = instantiate_kernel(&device("fx.reverb", &[(2, 0.5)]), RATE);
+    let mut slow = instantiate_kernel(&device("fx.reverb", &[(2, 0.5)]), RATE).unwrap();
     let b = render(&mut *slow, &events, &x, &x2);
     assert!(a[0][frames - 256..].iter().all(|&v| v == 0.));
     assert_eq!(a, b);
@@ -241,7 +241,7 @@ fn E_kernels_dsp_amp_crunch_oversampling_rejects_aliases() {
     let mut k = instantiate_kernel(
         &device("fx.amp_crunch", &[(0, drive), (1, tone_hz), (2, 0.)]),
         RATE,
-    );
+    ).unwrap();
     let [y, _] = render(&mut *k, &[], &x, &x);
     let settled = &y[1_024..];
     let legacy = legacy_crunch(&x, drive, tone_hz);
@@ -263,7 +263,7 @@ fn E_kernels_dsp_amp_crunch_reports_its_filter_latency() {
     let mut k = instantiate_kernel(
         &device("fx.amp_crunch", &[(0, 0.1), (1, 20_000.), (2, 0.)]),
         RATE,
-    );
+    ).unwrap();
     let mut x = vec![0.; 256];
     x[0] = 1.;
     let [y, _] = render(&mut *k, &[], &x, &x);
@@ -285,13 +285,13 @@ fn E_kernels_dsp_amp_crunch_reports_its_filter_latency() {
 fn E_kernels_dsp_inactive_stutter_ignores_every_shaping_parameter() {
     // Reversed, negative-rate, fully stopped, with feedback and a partial mix: still dry.
     let params = [(2, -2.), (3, 1.), (4, 1.), (5, 0.9), (6, 0.6)];
-    let mut k = instantiate_kernel(&device("fx.stutter", &params), RATE);
+    let mut k = instantiate_kernel(&device("fx.stutter", &params), RATE).unwrap();
     let mut x = sine(72_000, 330., 0.5);
     let x2: Vec<f32> = x.iter().map(|v| -0.25 * v).collect();
     let y = render(&mut *k, &[], &x, &x2);
     assert_eq!(y, [x.clone(), x2.clone()]);
     // A held slice released under a full tape stop fades into dry, then nothing replays.
-    let mut k = instantiate_kernel(&device("fx.stutter", &params), RATE);
+    let mut k = instantiate_kernel(&device("fx.stutter", &params), RATE).unwrap();
     x[40_000..].fill(0.);
     let y = render(&mut *k, &[set(10_000, 0, 1.), set(20_000, 0, 0.)], &x, &x);
     let fade = (0.004 * RATE as f32) as usize + 1;
