@@ -640,3 +640,92 @@ fn a_graph_with_an_opaque_plugin_renders_from_the_start() {
     }
     assert_eq!(store.total_bytes().unwrap(), 0);
 }
+
+#[test]
+fn frozen_stems_are_part_of_the_checkpoint_identity() {
+    let piece = piece(false);
+    // Freeze the pad's last insert with its own captured output.
+    let mut captures = BTreeMap::from([(NodeId(7), StereoBuffer::default())]);
+    executor(&piece)
+        .render_exact(
+            &piece.schedule,
+            RATE,
+            RangeRequest::new(0..END).node_captures(&mut captures),
+            None,
+        )
+        .unwrap();
+    let stem = std::sync::Arc::new(captures.remove(&NodeId(7)).unwrap());
+    let frozen = |stem: &std::sync::Arc<StereoBuffer>| {
+        let mut exec = executor(&piece);
+        exec.set_frozen_stem(NodeId(7), stem.clone());
+        assert!(!exec.is_slot_needed(NodeId(5)), "the pad's chain is pruned");
+        exec
+    };
+    let full = frozen(&stem)
+        .try_render_scheduled(&piece.schedule, RATE, 0, END as usize)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::open(dir.path(), 1 << 30).unwrap();
+    for expected in [RangeStart::Beginning, RangeStart::Checkpoint { frame: B }] {
+        let render = frozen(&stem)
+            .render_exact(
+                &piece.schedule,
+                RATE,
+                RangeRequest::new(B..END),
+                Some(&store),
+            )
+            .unwrap();
+        assert_eq!(render.start, expected);
+        assert!(render.issues.is_empty(), "{:?}", render.issues);
+        assert_identical(&render.master, &slice(&full, B..END), "frozen pad");
+    }
+    // Other frozen audio is another graph state.
+    let quieter = std::sync::Arc::new((
+        stem.0.iter().map(|x| x * 0.5).collect(),
+        stem.1.iter().map(|x| x * 0.5).collect(),
+    ));
+    let render = frozen(&quieter)
+        .render_exact(
+            &piece.schedule,
+            RATE,
+            RangeRequest::new(B..END),
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(render.start, RangeStart::Beginning);
+    // And so is the same graph un-frozen.
+    let render = executor(&piece)
+        .render_exact(
+            &piece.schedule,
+            RATE,
+            RangeRequest::new(B..END),
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(render.start, RangeStart::Beginning);
+}
+
+#[test]
+fn the_last_section_ends_on_the_full_renders_last_frame() {
+    let mut piece = piece(false);
+    for section in &mut piece.topo.spine.sections {
+        section.tempo = TempoCurve::ConstantBpm(121.);
+    }
+    let exec = executor(&piece);
+    let spine = &piece.topo.spine;
+    let a = exec
+        .graph()
+        .plan_section_render(spine, "a", RATE, false)
+        .unwrap();
+    let b = exec
+        .graph()
+        .plan_section_render(spine, "b", RATE, false)
+        .unwrap();
+    // 16 beats at 121 bpm are 380,826.45 frames.
+    let exact = 16. * 60. / 121. * f64::from(RATE);
+    assert!(!a.ends_form);
+    assert_eq!(a.end_frame, (exact / 2.).round() as u64);
+    assert_eq!(b.start_frame, a.end_frame);
+    assert!(b.ends_form);
+    assert_eq!(b.end_frame, 380_827);
+}

@@ -1,6 +1,7 @@
 //! Layer `G` (`muz-graph`): audio/modulation DAG topology, topological wave
-//! scheduling, latency-compensation alignment, and four-tier `RenderHorizon`
-//! section/stem planning.
+//! scheduling, latency-compensation alignment, four-tier `RenderHorizon`
+//! section/stem planning, and exact range renders restored from a bounded
+//! on-disk [`CheckpointStore`].
 //!
 //! Latency model. Every node has an *arrival* latency (the largest latency
 //! accumulated on any path into it) and an *output* latency (arrival plus its
@@ -112,10 +113,21 @@ pub struct CompiledGraph {
     // Nodes whose horizon digest is derived from the propagated input digest.
     derived_horizons: std::collections::BTreeSet<NodeId>,
 }
+/// Frames and per-node horizons of one section. To render it, pass
+/// `start_frame..end_frame` to [`GraphExecutor::render_exact`] (with the full
+/// render's tail policy when `ends_form`), or to
+/// [`GraphExecutor::render_preview`] for an approximate audition. The
+/// per-node fields describe each horizon's requirement; the exact render
+/// does not start at `render_from_frame`, which only bounds how far back a
+/// cold start would have to begin for nodes with finite history.
 #[derive(Debug, Default)]
 pub struct SectionRenderPlan {
     pub start_frame: u64,
+    /// Rounded like `start_frame`, except that the section ending the form
+    /// ends on the full render's last frame (`ceil` of the form's length).
     pub end_frame: u64,
+    /// Whether this section ends the form, so its render takes the tail.
+    pub ends_form: bool,
     pub render_from_frame: u64,
     pub node_start_frames: BTreeMap<NodeId, u64>,
     pub checkpoints: BTreeMap<NodeId, (u64, u64)>,
@@ -414,11 +426,19 @@ impl CompiledGraph {
             .iter()
             .find(|s| s.id == section_id)
             .ok_or(GraphError::UnknownSection)?;
-        let frame = |tick| (spine.ticks_to_seconds(tick).0 * sample_rate as f64).round() as u64;
+        let seconds = |tick| spine.ticks_to_seconds(tick).0 * sample_rate as f64;
+        let frame = |tick| seconds(tick).round() as u64;
         let start_frame = frame(section.span.start);
+        let form_end = spine.sections.iter().map(|s| s.span.end).max();
+        let ends_form = form_end.is_none_or(|end| section.span.end >= end);
         let mut plan = SectionRenderPlan {
             start_frame,
-            end_frame: frame(section.span.end),
+            end_frame: if ends_form {
+                seconds(section.span.end).ceil() as u64
+            } else {
+                frame(section.span.end)
+            },
+            ends_form,
             render_from_frame: start_frame,
             ..Default::default()
         };
