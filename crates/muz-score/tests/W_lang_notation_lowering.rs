@@ -394,3 +394,28 @@ fn a_fermata_factor_must_be_a_number_of_at_least_one() {
         ["E0376"]
     );
 }
+
+#[test]
+fn a_grace_note_sings_the_syllable_of_the_note_it_leads_into() {
+    let src = "piece p\nform a:1\npart vox : Vocal(voice = \"alto\", mode = Melody) {\n\
+               score { | c5:h b4:g c5:h | }\n lyrics \"one two\" }\n";
+    let ws = ok(src);
+    assert!(
+        ws.warnings.iter().all(|w| w.code != "W0302"),
+        "{:#?}",
+        ws.warnings
+    );
+    let sung: Vec<(f64, f64, &str)> = ws.parts["vox"]
+        .syllables
+        .iter()
+        .map(|s| {
+            (
+                s.span.start.0 as f64 / BEAT,
+                s.span.end.0 as f64 / BEAT,
+                s.text.as_str(),
+            )
+        })
+        .collect();
+    // "two" starts with the grace on beat 3 and lasts to the end of its note.
+    assert_eq!(sung, [(0.0, 2.0, "one"), (2.0, 4.0, "two")]);
+}

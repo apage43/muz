@@ -3576,7 +3576,31 @@ fn lower_part_body(
             report(issue, mod_key, *span, diagnostics, eval);
         }
         let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
-        let (syllables, mismatch) = align_lyrics(lyr, &events, &bars);
+        // A grace note takes no syllable of its own: it sings the syllable of
+        // the note it leads into.
+        let is_grace = |ev: &ScoreEvent| {
+            let ScoreEvent::Voicing { tones, .. } = ev;
+            !tones.is_empty()
+                && tones.iter().all(|t| {
+                    perf.tone_meta
+                        .get(&t.id)
+                        .is_some_and(|m| m.tags.iter().any(|g| g == crate::eval::GRACE_TAG))
+                })
+        };
+        let sung: Vec<ScoreEvent> = events.iter().filter(|e| !is_grace(e)).cloned().collect();
+        let (mut syllables, mismatch) = align_lyrics(lyr, &sung, &bars);
+        for grace in events.iter().filter(|e| is_grace(e)) {
+            let ScoreEvent::Voicing { at, .. } = grace;
+            let led = sung.iter().find_map(|e| {
+                let ScoreEvent::Voicing { at: m, .. } = e;
+                (m >= at).then_some(*m)
+            });
+            if let Some(led) = led
+                && let Some(syl) = syllables.iter_mut().find(|s| s.span.start == led)
+            {
+                syl.span.start = syl.span.start.min(*at);
+            }
+        }
         if let Some(mismatch) = mismatch {
             let lowered = TickSpan {
                 start: section_start,
