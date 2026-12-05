@@ -88,7 +88,7 @@ fn build(limiter: bool, master_limiter: bool) -> (SessionTopology, GraphExecutor
     });
     let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
     for d in &topo.devices {
-        let mut k = instantiate_kernel(d, RATE);
+        let mut k = instantiate_kernel(d, RATE).expect("kernel");
         k.reset(RATE);
         kernels.insert(d.node_id, k);
     }

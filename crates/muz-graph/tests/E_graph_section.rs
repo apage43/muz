@@ -182,7 +182,7 @@ fn piece(variant: bool) -> Piece {
 fn executor(piece: &Piece) -> GraphExecutor {
     let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
     for d in &piece.topo.devices {
-        let mut k = instantiate_kernel(d, RATE);
+        let mut k = instantiate_kernel(d, RATE).expect("kernel");
         k.reset(RATE);
         kernels.insert(d.node_id, k);
     }
@@ -609,7 +609,7 @@ fn a_graph_with_an_opaque_plugin_renders_from_the_start() {
         let k: Box<dyn AudioKernel> = if d.node_id == NodeId(3) {
             Box::new(Opaque(d.node_id, 0.))
         } else {
-            let mut k = instantiate_kernel(d, RATE);
+            let mut k = instantiate_kernel(d, RATE).expect("kernel");
             k.reset(RATE);
             k
         };
