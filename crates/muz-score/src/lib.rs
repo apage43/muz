@@ -115,6 +115,33 @@ pub struct SyllableSpan {
     pub text: String,
     pub onset_consonants: Vec<String>,
     pub nucleus_vowel: String,
+    /// Consonants closing this syllable.
+    pub coda_consonants: Vec<String>,
+    /// Further syllables of the same word sung within this span, when a word
+    /// of several syllables has one note (`rhythm`: `R IH1`, then `DH AH0 M`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub following: Vec<SyllablePhones>,
+}
+
+impl SyllableSpan {
+    /// Every phone after the nucleus, in order: the coda, then each following
+    /// syllable's onset, nucleus and coda.
+    pub fn release_phones(&self) -> Vec<String> {
+        let mut out = self.coda_consonants.clone();
+        for s in &self.following {
+            out.extend(s.onset_consonants.iter().cloned());
+            out.push(s.nucleus_vowel.clone());
+            out.extend(s.coda_consonants.iter().cloned());
+        }
+        out
+    }
+}
+
+/// The phones of one syllable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyllablePhones {
+    pub onset_consonants: Vec<String>,
+    pub nucleus_vowel: String,
     pub coda_consonants: Vec<String>,
 }
 

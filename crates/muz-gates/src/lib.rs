@@ -461,6 +461,7 @@ mod tests {
                 onset_consonants: vec!["L".into()],
                 nucleus_vowel: "AY1".into(),
                 coda_consonants: vec!["D".into()],
+                following: Vec::new(),
             }],
         };
 

@@ -232,6 +232,53 @@ fn a_bad_pickup_is_an_error() {
     expect_code("piece p\npickup 1beats\nform pickup:1 a:1\n", "E0387");
 }
 
+// ------------------------------------------------------------ lyrics
+
+const VOX: &str = "piece p\nform a:2\n";
+
+#[test]
+fn an_override_without_lyrics_takes_the_old_words_with_it() {
+    let ws = ok(&format!(
+        "{VOX}part vox : Vocal(voice = \"alto\", mode = Melody) {{\n score {{ | c5:q d5 e5 f5 | g5:q a5 b5 c6 | }}\n lyrics \"one two three four | five six se- ven\" }}\n\
+         override a / vox [bars 2..3] {{ score {{ | g5:w | }} }}\n"
+    ));
+    let sung: Vec<(f64, &str)> = ws.parts["vox"]
+        .syllables
+        .iter()
+        .map(|s| (beats(s.span.start), s.text.as_str()))
+        .collect();
+    assert_eq!(sung, [(0.0, "one"), (1.0, "two"), (2.0, "three"), (3.0, "four")]);
+}
+
+#[test]
+fn a_lyric_word_outside_english_spelling_is_reported() {
+    let ws = ok(&format!(
+        "{VOX}part vox : Vocal(voice = \"alto\", mode = Melody) {{\n score {{ | c5:h d5 | e5:w | }}\n lyrics \"caf\u{e9} na\u{ef}ve | \u{4f60}\u{597d}\" }}\n"
+    ));
+    let found: Vec<&str> = ws
+        .warnings
+        .iter()
+        .filter(|w| w.code == "W0315")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(found.len(), 3, "{:#?}", ws.warnings);
+    assert!(found[0].contains("sung as `caf`"), "{found:?}");
+    assert!(found[2].contains("no English letters"), "{found:?}");
+}
+
+#[test]
+fn a_word_of_several_syllables_on_one_note_keeps_its_vowels_out_of_the_coda() {
+    let ws = ok(&format!(
+        "{VOX}part vox : Vocal(voice = \"alto\", mode = Melody) {{\n score {{ | c5:w | d5:w | }}\n lyrics \"rhythm | go\" }}\n"
+    ));
+    let s = &ws.parts["vox"].syllables[0];
+    assert_eq!(s.nucleus_vowel, "IH1");
+    assert!(s.coda_consonants.is_empty(), "{:?}", s.coda_consonants);
+    assert_eq!(s.following.len(), 1);
+    assert_eq!(s.following[0].nucleus_vowel, "AH0");
+    assert_eq!(s.release_phones(), ["DH", "AH0", "M"]);
+}
+
 // ------------------------------------------------------------ the bar table
 
 /// A form whose second section changes meter at its third bar: its bars are

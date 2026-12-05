@@ -10,7 +10,7 @@ use crate::binding::{
     BindIssue, Binding, DeclKind, DepGraph, FreeVars, ModuleInput, Needs, NodeKey, PartRole,
     Scopes, UseEdge, nearest, value_kind,
 };
-use crate::lyrics::{LyricMismatch, align_lyrics};
+use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
@@ -1323,12 +1323,12 @@ fn apply_override(
         .entry(ov.part.name.clone())
         .or_default()
         .extend(lowered.ringing);
-    if !lowered.syllables.is_empty() {
-        entry
-            .syllables
-            .retain(|s| s.span.start < win_start || s.span.start >= win_end);
-        entry.syllables.extend(lowered.syllables);
-    }
+    // The words sung in the window go with the notes it replaces, whether or
+    // not the override brings words of its own.
+    entry
+        .syllables
+        .retain(|s| s.span.start < win_start || s.span.start >= win_end);
+    entry.syllables.extend(lowered.syllables);
     let pv_entry = state.part_patterns.entry(ov.part.name.clone()).or_default();
     pv_entry
         .notes
@@ -3300,6 +3300,10 @@ fn lower_part_body(
     *written_end = (*written_end).max(body_end);
 
     let syllables = if let Some((lyr, span)) = &body.lyrics {
+        for (word, kept) in foreign_lyric_words(lyr) {
+            let issue = BindIssue::LyricNotEnglish { word, kept };
+            report(issue, mod_key, *span, diagnostics, eval);
+        }
         let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
         let (syllables, mismatch) = align_lyrics(lyr, &events, &bars);
         if let Some(mismatch) = mismatch {

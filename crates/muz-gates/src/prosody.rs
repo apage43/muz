@@ -160,6 +160,7 @@ pub fn check_part_prosody(
         sung[start..end].fill(true);
         let mut coda_valid = true;
         let mut release = f64::NEG_INFINITY;
+        let release_phones = syllable.release_phones();
         for (index, tone) in covered.iter().enumerate() {
             release = release.max(tone.release.0);
             let nucleus = tone
@@ -173,7 +174,7 @@ pub fn check_part_prosody(
                     &[]
                 },
                 if index + 1 == covered.len() {
-                    syllable.coda_consonants.as_slice()
+                    release_phones.as_slice()
                 } else {
                     &[]
                 },
