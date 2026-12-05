@@ -917,7 +917,8 @@ fn form_end(spine: &FormSpine) -> i64 {
 /// ends where the form ends may hold its last notes on into the tail: when
 /// everything written past the end is a note struck before the end and still
 /// sounding, the music ends at the end of the form and the notes keep their
-/// length. Anything else past the end counts.
+/// length. Anything else past the end counts, and so does a note held past the
+/// end of the tail, which the render would cut off.
 fn written_within_form(
     placed_notes: &[PatternNote],
     written: i64,
@@ -932,7 +933,11 @@ fn written_within_form(
     let held = placed_notes.iter().any(|n| {
         n.at_ticks < span.end.0 && n.at_ticks + n.dur_ticks >= span.start.0 + written - TOLERANCE
     });
-    if written > place_len && ends_the_form && held {
+    let tail_end = spine.tail_end_tick().0;
+    let within_tail = placed_notes
+        .iter()
+        .all(|n| n.at_ticks + n.dur_ticks <= tail_end + TOLERANCE);
+    if written > place_len && ends_the_form && held && within_tail {
         place_len
     } else {
         written
