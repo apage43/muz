@@ -169,7 +169,9 @@ impl fmt::Display for AttachError {
             Self::SourcesChanged { path, detail } => {
                 write!(
                     f,
-                    "the sources of `{path}` changed during the render: {detail}"
+                    "the daemon's worker compiled other sources for `{path}` than this process \
+                     (a file changed during the render, or the daemon resolves library modules \
+                     elsewhere): {detail}"
                 )
             }
             Self::Client(error) => write!(f, "daemon: {error}"),

@@ -141,11 +141,16 @@ pub(crate) fn devices_inspect(
     alias_or_path: &str,
     json: bool,
 ) -> Result<String> {
-    let session = attach::attach(choice, AttachScope::Any, &label("devices inspect"))
-        .map_err(attach_error)?;
     let builtin = builtin_device_specs()
         .iter()
         .any(|spec| spec.type_id == alias_or_path);
+    // A built-in device loads nothing, so it does not look for a daemon unless `--daemon`
+    // requires one.
+    if builtin && choice.mode != DaemonMode::Require {
+        return crate::run_devices_inspect(alias_or_path, json);
+    }
+    let session = attach::attach(choice, AttachScope::Any, &label("devices inspect"))
+        .map_err(attach_error)?;
     let Some(mut session) = session.filter(|_| !builtin) else {
         return crate::run_devices_inspect(alias_or_path, json);
     };

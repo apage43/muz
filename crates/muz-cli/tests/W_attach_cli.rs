@@ -6,7 +6,8 @@
 //! Custom harness: this binary is also the daemon's supervised worker (`--worker`). The worker
 //! appends a line to `$MZ_W_ATTACH_JOB_LOG` for every job, so a test can see that a command
 //! really ran in the daemon (the variable reaches the worker only because the client forwards
-//! its `MZ_*` environment), and aborts when `$MZ_W_ATTACH_CRASH` is set.
+//! its `MZ_*` environment), aborts when `$MZ_W_ATTACH_CRASH` is set, and appends a comment to
+//! the file `$MZ_W_ATTACH_TOUCH` names before it runs the job (an edit racing the render).
 #![allow(non_snake_case)]
 
 use anyhow::{Context, Result, bail, ensure};
@@ -60,6 +61,10 @@ fn main() {
             render_failures_read_the_same_through_the_daemon,
         ),
         (
+            "W_attach_an_edit_racing_a_daemon_render_is_refused",
+            an_edit_racing_a_daemon_render_is_refused,
+        ),
+        (
             "W_attach_static_check_ignores_an_unusable_daemon",
             static_check_ignores_an_unusable_daemon,
         ),
@@ -98,6 +103,13 @@ fn worker() {
             .open(log)
             .expect("job log");
         writeln!(file, "job").expect("job log");
+    }
+    if let Some(path) = std::env::var_os("MZ_W_ATTACH_TOUCH") {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("touched file");
+        writeln!(file, "// edited during the render").expect("touched file");
     }
     if std::env::var_os("MZ_W_ATTACH_CRASH").is_some() {
         let none = libc::rlimit {
@@ -190,7 +202,8 @@ impl Project {
             .env("XDG_RUNTIME_DIR", self.xdg("run"))
             .env("MZ_W_ATTACH_JOB_LOG", self.job_log())
             .env_remove("MZ_PROFILE")
-            .env_remove("MZ_W_ATTACH_CRASH");
+            .env_remove("MZ_W_ATTACH_CRASH")
+            .env_remove("MZ_W_ATTACH_TOUCH");
         for (name, value) in env {
             command.env(name, value);
         }
@@ -692,6 +705,13 @@ fn static_check_ignores_an_unusable_daemon() -> Result<()> {
     ensure!(run.ok, "{}", run.all());
     let run = p.mz(&["check", "p.mz", "--json"], &[])?;
     ensure!(run.ok, "{}", run.all());
+    // Nor does describing a built-in device, which loads nothing.
+    let run = p.mz(&["devices", "inspect", "synth.studio"], &[])?;
+    ensure!(
+        run.ok && run.stdout.contains("synth.studio"),
+        "{}",
+        run.all()
+    );
     // A render in auto mode does not fall back silently: the daemon is reported.
     let run = p.mz(&["render", "p.mz", "-o", "x.wav"], &[])?;
     ensure!(
@@ -702,5 +722,29 @@ fn static_check_ignores_an_unusable_daemon() -> Result<()> {
     ensure!(!p.root.join("x.wav").exists());
     // `--no-daemon` is not affected.
     p.ok(&["render", "p.mz", "-o", "x.wav", "--no-daemon"], &[])?;
+    Ok(())
+}
+
+fn an_edit_racing_a_daemon_render_is_refused() -> Result<()> {
+    let p = Project::new()?;
+    let _daemon = p.daemon()?;
+    let piece = p.root.join("p.mz");
+    let run = p.mz(
+        &["render", "p.mz", "-o", "r.wav", "--daemon"],
+        &[("MZ_W_ATTACH_TOUCH", &piece)],
+    )?;
+    ensure!(p.jobs() == 1, "not rendered in the daemon");
+    ensure!(
+        !run.ok && run.stderr.contains("error[E0544]") && run.stderr.contains("`p.mz`"),
+        "{}",
+        run.all()
+    );
+    ensure!(
+        !p.root.join("r.wav").exists(),
+        "a render of other sources was written"
+    );
+    // The next render compiles the edited file on both sides and goes through.
+    p.ok(&["render", "p.mz", "-o", "r.wav", "--daemon"], &[])?;
+    ensure!(p.root.join("r.wav").exists());
     Ok(())
 }
