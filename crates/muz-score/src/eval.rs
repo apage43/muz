@@ -35,6 +35,7 @@ mod units;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use modifiers::{Arg, MODIFIER_NAMES};
+pub use modifiers::{ModifierSource, PatternScope};
 use signatures::Sig;
 
 const MAX_EVAL_DEPTH: usize = 128;
@@ -375,6 +376,9 @@ pub struct PatternNote {
     pub bend: Option<f32>,
     pub ks: Option<u8>,
     pub voicing_group: u64,
+    /// The innermost [`PatternScope`] of its pattern whose modifiers reach this note;
+    /// `None` when only the pattern's own `modifiers` do.
+    pub scope: Option<u32>,
 }
 
 impl PatternNote {
@@ -530,6 +534,7 @@ impl PatternNote {
             bend: None,
             ks: None,
             voicing_group: 0,
+            scope: None,
         });
         if let Some(field) = rec.keys().find(|k| !NOTE_FIELDS.contains(&k.as_str())) {
             return Err(EvalErrorKind::UnknownNoteField {
@@ -729,7 +734,11 @@ pub struct PatternVal {
     pub notes: Vec<PatternNote>,
     pub span_ticks: i64,
     pub gestures: Vec<ScoreGesture>,
+    /// Modifiers that reach every note, after any [`PatternScope`] of the note.
     pub modifiers: Vec<PerformModifier>,
+    /// Modifiers that reach only some notes: those of a pattern combined into this one
+    /// (`seq`, `stack`, a splice, a part's declarations), each kept to its own notes.
+    pub scopes: Vec<PatternScope>,
 }
 
 impl PatternVal {
@@ -2929,6 +2938,7 @@ impl Evaluator {
                         span_ticks: len,
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
+                        scopes: p_rc.scopes.clone(),
                     }))
                 }
                 "shift" | "at" => {
@@ -4364,10 +4374,12 @@ impl Evaluator {
                         bend: None,
                         ks: None,
                         voicing_group: vg,
+                        scope: None,
                     }],
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "rest" => {
@@ -4377,6 +4389,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "chord" => {
@@ -4410,6 +4423,7 @@ impl Evaluator {
                         bend: None,
                         ks: None,
                         voicing_group: vg,
+                        scope: None,
                     })
                     .collect();
                 return Ok(Value::pattern(PatternVal {
@@ -4417,6 +4431,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "seq" => {
@@ -4427,14 +4442,15 @@ impl Evaluator {
                 let mut cursor: i64 = 0;
                 let mut notes = Vec::new();
                 let mut gestures = Vec::new();
-                let mut modifiers = Vec::new();
+                // Each item's modifiers stay with its own notes.
+                let mut scopes = Vec::new();
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
                     let base_group = self.alloc_group();
-                    for mut n in p.notes.iter().cloned() {
+                    for mut n in p.notes_scoped_into(&mut scopes, None) {
                         n.at_ticks += cursor;
                         n.voicing_group = base_group.wrapping_add(n.voicing_group);
                         notes.push(n);
@@ -4443,14 +4459,14 @@ impl Evaluator {
                         shift_gesture_mut(&mut g, cursor);
                         gestures.push(g);
                     }
-                    modifiers.extend(p.modifiers.iter().cloned());
                     cursor += p.span_ticks;
                 }
                 return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: cursor,
                     gestures,
-                    modifiers,
+                    modifiers: Vec::new(),
+                    scopes,
                 }));
             }
             "stack" => {
@@ -4461,23 +4477,24 @@ impl Evaluator {
                 let mut max_span: i64 = 0;
                 let mut notes = Vec::new();
                 let mut gestures = Vec::new();
-                let mut modifiers = Vec::new();
+                // Each item's modifiers stay with its own notes.
+                let mut scopes = Vec::new();
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
                     max_span = max_span.max(p.span_ticks);
-                    notes.extend(p.notes.iter().cloned());
+                    notes.extend(p.notes_scoped_into(&mut scopes, None));
                     gestures.extend(p.gestures.iter().cloned());
-                    modifiers.extend(p.modifiers.iter().cloned());
                 }
                 notes.sort_by_key(|n| n.at_ticks);
                 return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: max_span,
                     gestures,
-                    modifiers,
+                    modifiers: Vec::new(),
+                    scopes,
                 }));
             }
             "drums" => {
@@ -4555,6 +4572,7 @@ impl Evaluator {
                                 bend: None,
                                 ks: None,
                                 voicing_group: vg,
+                                scope: None,
                             });
                         }
                     }
@@ -4565,6 +4583,7 @@ impl Evaluator {
                     span_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "cc_event" => {
@@ -4593,6 +4612,7 @@ impl Evaluator {
                         value,
                     }],
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "cc_pattern" => {
@@ -4637,6 +4657,7 @@ impl Evaluator {
                     span_ticks,
                     gestures,
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "bend_event" => {
@@ -4658,6 +4679,7 @@ impl Evaluator {
                         semitones,
                     }],
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "ks_event" => {
@@ -4681,6 +4703,7 @@ impl Evaluator {
                         key,
                     }],
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "section" => {
@@ -4988,6 +5011,7 @@ impl Evaluator {
                         .unwrap_or(0),
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 };
                 p.recompute_span();
                 return Ok(Value::pattern(p));
@@ -6558,6 +6582,8 @@ impl Evaluator {
         let mut current_vel: f32 = 0.80;
         let mut notes: Vec<PatternNote> = Vec::new();
         let mut gestures: Vec<ScoreGesture> = Vec::new();
+        // A spliced pattern's modifiers stay with its own notes.
+        let mut scopes = Vec::new();
         let mut in_slur = false;
 
         let mut bar_number = 0usize;
@@ -6664,7 +6690,7 @@ impl Evaluator {
                                 };
                                 if let Value::Pattern(p) = val {
                                     let base_vg = self.alloc_group();
-                                    for mut n in p.notes.iter().cloned() {
+                                    for mut n in p.notes_scoped_into(&mut scopes, None) {
                                         n.at_ticks += cursor;
                                         n.voicing_group = base_vg.wrapping_add(n.voicing_group);
                                         notes.push(n);
@@ -6695,6 +6721,7 @@ impl Evaluator {
                                             bend: None,
                                             ks: None,
                                             voicing_group: vg,
+                                            scope: None,
                                         });
                                     }
                                     cursor += current_dur;
@@ -6740,6 +6767,7 @@ impl Evaluator {
             span_ticks: cursor,
             gestures,
             modifiers: Vec::new(),
+            scopes,
         })
     }
 
@@ -6837,6 +6865,7 @@ impl Evaluator {
                             bend: None,
                             ks: None,
                             voicing_group: vg,
+                            scope: None,
                         });
                     }
                 }
@@ -6849,6 +6878,7 @@ impl Evaluator {
             span_ticks: cursor,
             gestures: Vec::new(),
             modifiers: Vec::new(),
+            scopes: Vec::new(),
         })
     }
 
@@ -7042,6 +7072,7 @@ impl Evaluator {
             bend: ann.bend,
             ks: ann.ks,
             voicing_group: vg,
+            scope: None,
         };
         if pitches.iter().any(|p| p.to.is_some()) {
             let half = (dur / 2).max(1);
@@ -7325,6 +7356,7 @@ fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
         span_ticks: p.span_ticks * n as i64,
         gestures,
         modifiers: p.modifiers.clone(),
+        scopes: p.scopes.clone(),
     }
 }
 

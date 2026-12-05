@@ -1401,8 +1401,9 @@ const PART_WIDE_ORDINAL: u64 = 1 << 32;
 /// CC, PitchBend, Keyswitch, and MPE expression gestures.
 ///
 /// Each [`muz_score::ModifierScope`] is lowered to one [`PerformProgram`] and run once, in
-/// written order, over the tones of the declaration it was written on; `perf.modifiers`
-/// then run over every tone of the part.
+/// written order, over the tones of the declaration it was written on; a nested scope's
+/// parent then runs over what it produced together with the parent's own tones.
+/// `perf.modifiers` then run over every tone of the part.
 pub fn apply_part_performance(
     tones: &mut Vec<PerformedTone>,
     perf: &PartPerformanceData,
@@ -1423,12 +1424,24 @@ pub fn apply_part_performance(
         program.execute_located(tones, &clock, &mut outcome, scope)
     };
 
+    // Tones no scope has taken yet, and the tones each scope has produced so far (in scope
+    // order). A nested scope's output goes on to its parent, with the parent's own tones.
     let mut pending = std::mem::take(tones);
+    let mut produced: Vec<(Option<usize>, PerformedTone)> = Vec::new();
     for (index, scope) in perf.scopes.iter().enumerate() {
-        let (mut scoped, rest): (Vec<_>, Vec<_>) = pending
+        let (from_children, rest): (Vec<_>, Vec<_>) = produced
+            .into_iter()
+            .partition(|(parent, _)| *parent == Some(index));
+        produced = rest;
+        let (own, rest): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|t| scope.tones.contains(&t.tone_id));
         pending = rest;
+        let mut scoped: Vec<PerformedTone> = from_children
+            .into_iter()
+            .map(|(_, t)| t)
+            .chain(own)
+            .collect();
         perform(&mut scoped, &scope.modifiers, 0, Some(index)).map_err(|(modifier, error)| {
             PerformError::InClause {
                 scope: index,
@@ -1436,8 +1449,9 @@ pub fn apply_part_performance(
                 error: Box::new(error),
             }
         })?;
-        tones.append(&mut scoped);
+        produced.extend(scoped.into_iter().map(|t| (scope.parent, t)));
     }
+    tones.extend(produced.into_iter().map(|(_, t)| t));
     tones.append(&mut pending);
     perform(tones, &perf.modifiers, PART_WIDE_ORDINAL, None).map_err(|(_, e)| e)?;
 

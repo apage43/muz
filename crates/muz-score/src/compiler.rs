@@ -8,7 +8,7 @@ use crate::binding::{
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
     ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
+    ModifierSource, PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
@@ -1011,7 +1011,7 @@ fn lower_part_decl(
                     ));
                 }
                 let mut sec_opts = VocalSynthOptions::default();
-                for m in &pat.modifiers {
+                for m in pat.all_modifiers() {
                     if let PerformModifier::Vibrato {
                         rate_hz,
                         depth_cents,
@@ -1035,10 +1035,13 @@ fn lower_part_decl(
                         },
                     );
                 }
-                // The modifiers came from the pattern expression's `.with(...)` calls;
-                // each placement's notes take them exactly once.
-                let item_spans = vec![pat_expr.span; pat.modifiers.len()];
-                let mut first_place = true;
+                // The pattern's own modifiers came from the expression's `.with(...)`
+                // calls; each placement's notes take them, and every scope of the
+                // pattern, exactly once.
+                let source = ModifierSource {
+                    file: mod_key.to_owned(),
+                    item_spans: vec![pat_expr.span; pat.modifiers.len()],
+                };
                 for (span, place, scope) in places {
                     let placement = Placement {
                         part: &p.name.name,
@@ -1066,6 +1069,7 @@ fn lower_part_decl(
                         events,
                         metas,
                         ringing: rings,
+                        tone_scopes,
                         ..
                     } = placed;
                     let events: Vec<ScoreEvent> = events
@@ -1075,12 +1079,14 @@ fn lower_part_decl(
                             !outranked(*at)
                         })
                         .collect();
-                    perf_entry.push_scope(
+                    perf_entry.push_placed_scopes(
                         span,
                         &events,
+                        &tone_scopes,
+                        &pat.scopes,
                         pat.modifiers.clone(),
-                        mod_key,
-                        item_spans.clone(),
+                        source.clone(),
+                        (mod_key, pat_expr.span),
                     );
                     perf_entry.push_source(mod_key, p.name.span, &events);
                     entry.events.extend(events);
@@ -1098,14 +1104,15 @@ fn lower_part_decl(
                             .collect(),
                         span_ticks: filled,
                         gestures,
-                        modifiers: if first_place {
-                            pat.modifiers.clone()
-                        } else {
-                            Vec::new()
-                        },
+                        modifiers: pat.modifiers.clone(),
+                        scopes: pat.scopes.clone(),
                     };
-                    first_place = false;
-                    merge_part_pattern(&mut state.part_patterns, &p.name.name, chunk);
+                    merge_part_pattern(
+                        &mut state.part_patterns,
+                        &p.name.name,
+                        chunk,
+                        Some(source.clone()),
+                    );
                 }
             }
             Ok(other) => push_unique(
@@ -1211,12 +1218,18 @@ fn lower_part_decl(
                 !outranked(*at)
             })
             .collect();
-        perf_entry.push_scope(
+        let clause_source = ModifierSource {
+            file: mod_key.to_owned(),
+            item_spans: clause_spans.clone(),
+        };
+        perf_entry.push_placed_scopes(
             span,
             &events,
+            &lowered.tone_scopes,
+            &lowered.pattern.scopes,
             lowered.perf.modifiers,
-            mod_key,
-            clause_spans.clone(),
+            clause_source.clone(),
+            (mod_key, p.name.span),
         );
         perf_entry.push_source(mod_key, p.name.span, &events);
         entry.events.extend(events);
@@ -1233,7 +1246,12 @@ fn lower_part_decl(
         pat_chunk
             .notes
             .retain(|n| !outranked(ScoreTick(n.at_ticks)));
-        merge_part_pattern(&mut state.part_patterns, &p.name.name, pat_chunk);
+        merge_part_pattern(
+            &mut state.part_patterns,
+            &p.name.name,
+            pat_chunk,
+            Some(clause_source),
+        );
     }
 }
 
@@ -1340,15 +1358,21 @@ fn apply_override(
             },
         );
     }
-    perf_entry.push_scope(
+    let clause_source = ModifierSource {
+        file: mod_key.to_owned(),
+        item_spans: clause.spans,
+    };
+    perf_entry.push_placed_scopes(
         TickSpan {
             start: win_start,
             end: win_end,
         },
         &lowered.events,
+        &lowered.tone_scopes,
+        &lowered.pattern.scopes,
         lowered.perf.modifiers,
-        mod_key,
-        clause.spans,
+        clause_source.clone(),
+        (mod_key, ov.part.span),
     );
     perf_entry.push_source(mod_key, ov.part.span, &lowered.events);
     entry.events.extend(lowered.events);
@@ -1369,7 +1393,10 @@ fn apply_override(
     pv_entry
         .notes
         .retain(|n| n.at_ticks < win_start.0 || n.at_ticks >= win_end.0);
-    pv_entry.notes.extend(lowered.pattern.notes);
+    let notes = lowered
+        .pattern
+        .notes_scoped_into(&mut pv_entry.scopes, Some(clause_source));
+    pv_entry.notes.extend(notes);
     pv_entry.notes.sort_by_key(|n| n.at_ticks);
     pv_entry.gestures.extend(lowered.pattern.gestures);
     pv_entry.recompute_span();
@@ -2580,20 +2607,20 @@ fn try_as_sample_zones(xs: &[Value]) -> Option<Vec<muz_types::SampleZoneSpec>> {
     if zones.is_empty() { None } else { Some(zones) }
 }
 
-fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk: PatternVal) {
+/// Adds one declaration's notes in one place to the part's pattern value. The chunk's
+/// modifiers (written at `source`) stay a scope of their own, reaching only its notes, so
+/// a part used as a pattern performs each declaration's clause on that declaration's notes
+/// once per place, as the part itself does.
+fn merge_part_pattern(
+    map: &mut BTreeMap<String, PatternVal>,
+    name: &str,
+    chunk: PatternVal,
+    source: Option<ModifierSource>,
+) {
     let entry = map.entry(name.to_owned()).or_default();
-    entry.notes.extend(chunk.notes);
+    let notes = chunk.notes_scoped_into(&mut entry.scopes, source);
+    entry.notes.extend(notes);
     entry.gestures.extend(chunk.gestures);
-    // Every occurrence of one declaration brings the same clause; the part's pattern value
-    // carries it once. A clause written twice in a row stays as written.
-    let already = !chunk.modifiers.is_empty()
-        && entry
-            .modifiers
-            .windows(chunk.modifiers.len())
-            .any(|w| w == chunk.modifiers.as_slice());
-    if !already {
-        entry.modifiers.extend(chunk.modifiers);
-    }
     entry.span_ticks = entry.span_ticks.max(chunk.span_ticks);
     entry.recompute_span();
 }
@@ -3325,6 +3352,9 @@ struct BodyLowering {
     perf: PartPerformanceData,
     /// The placed notes, published as the part's pattern value.
     pattern: PatternVal,
+    /// The innermost scope of `pattern` that reaches each tone, for tones a spliced
+    /// pattern with modifiers of its own brought.
+    tone_scopes: BTreeMap<DefId, u32>,
     vocal_opts: VocalSynthOptions,
     /// Voicings that ring on past their written length.
     ringing: Vec<DefId>,
@@ -3352,6 +3382,8 @@ fn lower_part_body(
     let mut events = Vec::new();
     let mut perf = PartPerformanceData::default();
     let mut pat_notes: Vec<PatternNote> = Vec::new();
+    let mut scopes = Vec::new();
+    let mut tone_scopes = BTreeMap::new();
     let mut vocal_opts = VocalSynthOptions::default();
     let mut ringing = Vec::new();
 
@@ -3434,7 +3466,15 @@ fn lower_part_body(
         events.extend(placed.events);
         perf.tone_meta.extend(placed.metas);
         perf.gestures.extend(placed.gestures);
-        pat_notes.extend(placed.notes);
+        // Each block's scopes (from spliced patterns) join the body's.
+        let base = scopes.len() as u32;
+        tone_scopes.extend(placed.tone_scopes.iter().map(|(t, s)| (*t, s + base)));
+        let block = PatternVal {
+            notes: placed.notes,
+            scopes: pat.scopes,
+            ..PatternVal::default()
+        };
+        pat_notes.extend(block.notes_scoped_into(&mut scopes, None));
         ringing.extend(placed.ringing);
     }
     eval.current_module = prev_module;
@@ -3505,6 +3545,7 @@ fn lower_part_body(
         },
         gestures: perf.gestures.clone(),
         modifiers: perf.modifiers.clone(),
+        scopes,
     };
     pattern.recompute_span();
 
@@ -3513,6 +3554,7 @@ fn lower_part_body(
         syllables,
         perf,
         pattern,
+        tone_scopes,
         vocal_opts,
         ringing,
     }

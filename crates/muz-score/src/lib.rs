@@ -2533,6 +2533,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             bend: None,
             ks,
             voicing_group: (at + 1) as u64,
+            scope: None,
         };
         let pat = PatternVal {
             notes: vec![
@@ -2551,6 +2552,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             span_ticks: 11 * CANONICAL_PPQ,
             gestures: Vec::new(),
             modifiers: Vec::new(),
+            scopes: Vec::new(),
         };
         assert_eq!(extract_part_lyrics(&pat), "don't every ~ ~ farther away");
     }

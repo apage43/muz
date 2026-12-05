@@ -241,11 +241,20 @@ fn a_part_used_as_a_pattern_carries_its_clause_once_as_written() {
     );
     let ws = compile(&src);
     let echo = &ws.part_performance["echo"];
-    assert_eq!(echo.scopes.len(), 1);
-    assert_eq!(
-        echo.scopes[0].modifiers,
-        vec![PerformModifier::Displace { offset_s: 0.005 }; 2]
-    );
+    // One scope per occurrence of `lead`, as `lead` itself performs it, each reaching only
+    // the notes of that occurrence and reported at `lead`'s clause.
+    assert_eq!(echo.scopes.len(), 2);
+    for scope in &echo.scopes {
+        assert_eq!(
+            scope.modifiers,
+            vec![PerformModifier::Displace { offset_s: 0.005 }; 2]
+        );
+        assert_eq!(scope.tones.len(), 4);
+        assert_eq!(scope.parent, None);
+        let at = scope.item_spans[0];
+        assert_eq!(&src[at.start as usize..at.end as usize], "displace(5ms)");
+    }
+    assert!(echo.scopes[0].tones.is_disjoint(&echo.scopes[1].tones));
 }
 
 #[test]

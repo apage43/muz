@@ -63,6 +63,68 @@ impl Arg {
     }
 }
 
+/// Where the modifiers of a [`PatternScope`] are written: the module, and the span of the
+/// `with` item each modifier came from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModifierSource {
+    pub file: String,
+    pub item_spans: Vec<muz_types::ByteSpan>,
+}
+
+/// Modifiers of a pattern that reach only some of its notes: the notes whose
+/// [`PatternNote::scope`](super::PatternNote::scope) is this scope or one nested in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PatternScope {
+    pub modifiers: Vec<PerformModifier>,
+    /// The scope around this one, whose modifiers run after these; `None` when the
+    /// pattern's own `modifiers` are next. Always a later scope of the same pattern.
+    pub parent: Option<u32>,
+    /// Where the modifiers are written, when that is known.
+    pub source: Option<ModifierSource>,
+}
+
+impl super::PatternVal {
+    /// This pattern's notes, ready to join a pattern whose scopes are `scopes`. Its scopes
+    /// are appended to `scopes`, and its own `modifiers`, if any, become one more scope
+    /// around all of its notes (located at `source`), so that they reach no other notes.
+    pub fn notes_scoped_into(
+        &self,
+        scopes: &mut Vec<PatternScope>,
+        source: Option<ModifierSource>,
+    ) -> Vec<super::PatternNote> {
+        let base = scopes.len() as u32;
+        let wrap = (!self.modifiers.is_empty()).then(|| base + self.scopes.len() as u32);
+        for s in &self.scopes {
+            scopes.push(PatternScope {
+                parent: s.parent.map(|p| p + base).or(wrap),
+                ..s.clone()
+            });
+        }
+        if wrap.is_some() {
+            scopes.push(PatternScope {
+                modifiers: self.modifiers.clone(),
+                parent: None,
+                source,
+            });
+        }
+        self.notes
+            .iter()
+            .map(|n| super::PatternNote {
+                scope: n.scope.map(|s| s + base).or(wrap),
+                ..n.clone()
+            })
+            .collect()
+    }
+
+    /// Every modifier of the pattern, scoped ones first.
+    pub fn all_modifiers(&self) -> impl Iterator<Item = &PerformModifier> {
+        self.scopes
+            .iter()
+            .flat_map(|s| s.modifiers.iter())
+            .chain(&self.modifiers)
+    }
+}
+
 /// Whether `expr` is a call written with the name of a built-in modifier (`flam(30ms)`).
 pub(super) fn is_builtin_modifier_call(expr: &muz_syntax::ast::Expr) -> bool {
     use muz_syntax::ast::ExprKind;

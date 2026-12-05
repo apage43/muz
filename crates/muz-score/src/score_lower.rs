@@ -483,6 +483,8 @@ pub(crate) struct Placed {
     pub dropped_notes: bool,
     /// Onsets of degree notes placed where no chord is active.
     pub chordless: Vec<ScoreTick>,
+    /// The [`PatternNote::scope`] of every tone whose note has one.
+    pub tone_scopes: BTreeMap<DefId, u32>,
 }
 
 /// Places `pat` with its tick 0 at `pl.start`.
@@ -631,6 +633,9 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                 }),
             });
             record.push((id, n.pitch.clone(), n.tie));
+            if let Some(scope) = n.scope {
+                out.tone_scopes.insert(id, scope);
+            }
             if !n.articulation.is_empty()
                 || !n.tag.is_empty()
                 || !n.tags.is_empty()

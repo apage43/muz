@@ -335,6 +335,10 @@ pub fn value_kind(value: &Value) -> &'static str {
 /// The modifiers of one `with` clause, bound to the notes it was written on: one part
 /// declaration (or override) in one section occurrence. A clause never reaches the same
 /// part's other declarations or occurrences, and is applied to its notes exactly once.
+///
+/// Scopes nest when a part is placed from a pattern combined of patterns with their own
+/// modifiers: a scope with a `parent` runs first, and its parent then runs over the tones
+/// it produced together with the parent's own `tones`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModifierScope {
     /// The span the declaration covers in this occurrence: a section occurrence, an
@@ -351,6 +355,10 @@ pub struct ModifierScope {
     /// that a modifier the performance layer refuses is reported where it is written.
     #[serde(default)]
     pub item_spans: Vec<ByteSpan>,
+    /// The scope around this one, an index into [`PartPerformanceData::scopes`]; always a
+    /// later scope.
+    #[serde(default)]
+    pub parent: Option<usize>,
 }
 
 /// Where some of a part's notes are written: one part declaration or override, in one
@@ -427,6 +435,84 @@ impl PartPerformanceData {
         });
     }
 
+    /// Binds the modifiers of a placed pattern to its tones in `events`, across `span`:
+    /// one scope for each pattern scope that reaches a tone (`tone_scopes` gives each
+    /// tone's innermost one), nested as in the pattern, and around them `outer` (the
+    /// pattern's own modifiers, or the clause of the declaration that placed it), which
+    /// reaches every tone. `outer` is written at `outer_source`; a pattern scope with no
+    /// source of its own is reported at `fallback`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_placed_scopes(
+        &mut self,
+        span: TickSpan,
+        events: &[crate::ScoreEvent],
+        tone_scopes: &BTreeMap<DefId, u32>,
+        scopes: &[crate::eval::PatternScope],
+        outer: Vec<PerformModifier>,
+        outer_source: crate::eval::ModifierSource,
+        fallback: (&str, ByteSpan),
+    ) {
+        let tones = event_tones(events);
+        let mut direct: Vec<BTreeSet<DefId>> = vec![BTreeSet::new(); scopes.len()];
+        let mut unscoped = BTreeSet::new();
+        for tone in tones {
+            match tone_scopes.get(&tone) {
+                Some(&k) if (k as usize) < scopes.len() => {
+                    direct[k as usize].insert(tone);
+                }
+                _ => {
+                    unscoped.insert(tone);
+                }
+            }
+        }
+        // A parent always comes after its children, so one pass upward finds every scope
+        // that reaches a tone.
+        let mut reaches: Vec<bool> = direct.iter().map(|d| !d.is_empty()).collect();
+        for k in 0..scopes.len() {
+            if reaches[k]
+                && let Some(p) = scopes[k].parent
+                && let Some(r) = reaches.get_mut(p as usize)
+            {
+                *r = true;
+            }
+        }
+        let mut index = vec![None; scopes.len()];
+        let mut next = self.scopes.len();
+        for k in (0..scopes.len()).filter(|&k| reaches[k]) {
+            index[k] = Some(next);
+            next += 1;
+        }
+        let outer_index = (!outer.is_empty()).then_some(next);
+        for k in (0..scopes.len()).filter(|&k| reaches[k]) {
+            let s = &scopes[k];
+            let (file, item_spans) = match &s.source {
+                Some(src) => (src.file.clone(), src.item_spans.clone()),
+                None => (fallback.0.to_owned(), vec![fallback.1; s.modifiers.len()]),
+            };
+            self.scopes.push(ModifierScope {
+                span,
+                tones: std::mem::take(&mut direct[k]),
+                modifiers: s.modifiers.clone(),
+                file,
+                item_spans,
+                parent: match s.parent {
+                    Some(p) => index.get(p as usize).copied().flatten(),
+                    None => outer_index,
+                },
+            });
+        }
+        if outer_index.is_some() {
+            self.scopes.push(ModifierScope {
+                span,
+                tones: unscoped,
+                modifiers: outer,
+                file: outer_source.file,
+                item_spans: outer_source.item_spans,
+                parent: None,
+            });
+        }
+    }
+
     /// The source that wrote `tone`, if it is a written note. A later source wins, as an
     /// override replaces earlier notes.
     pub fn source_of(&self, tone: DefId) -> Option<&NoteSource> {
@@ -454,6 +540,7 @@ impl PartPerformanceData {
             modifiers,
             file: file.to_owned(),
             item_spans,
+            parent: None,
         });
     }
 
