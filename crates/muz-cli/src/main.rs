@@ -2119,7 +2119,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
     match res {
         Ok(report) => {
             let non_exact = report.non_exact();
-            for issue in &non_exact {
+            for &issue in &non_exact {
                 print_issue(issue);
             }
             for issue in &report.outside_format {
@@ -2139,7 +2139,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
         }
         Err(InterchangeError::StrictFidelityRejected(report)) => {
             let non_exact = report.non_exact();
-            for issue in &non_exact {
+            for &issue in &non_exact {
                 print_issue(issue);
             }
             bail!(

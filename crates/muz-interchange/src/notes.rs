@@ -82,6 +82,10 @@ impl<'a> TickMapper<'a> {
 
     /// Registers a written position as an exact candidate.
     pub fn add(&mut self, tick: ScoreTick) {
+        // Past the form the spine's clock stops, so those times are ambiguous.
+        if form_end_seconds(self.spine).is_some_and(|(end, _)| tick > end) {
+            return;
+        }
         let seconds = self.spine.ticks_to_seconds(tick);
         self.exact.entry(seconds.0.to_bits()).or_insert(tick);
     }
