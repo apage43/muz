@@ -242,7 +242,9 @@ mod S_eval_tests {
         let bytes = wav(3, 64, &[0u8; 64]);
         let info = parse_wav(&bytes, false).expect("header metadata is still readable");
         assert_eq!(info.info.frames, 8);
-        let err = parse_wav(&bytes, true).err().expect("samples cannot be decoded");
+        let err = parse_wav(&bytes, true)
+            .err()
+            .expect("samples cannot be decoded");
         assert!(err.contains("unsupported WAV sample encoding"), "{err}");
 
         // A supported encoding still decodes.

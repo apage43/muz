@@ -300,7 +300,10 @@ impl EvalErrorKind {
             Self::AutomationUnknownSection {
                 section,
                 candidates,
-            } => format!("`automate` names unknown section `{section}`{}", hint(candidates)),
+            } => format!(
+                "`automate` names unknown section `{section}`{}",
+                hint(candidates)
+            ),
             Self::AutomationBars {
                 start,
                 end,
@@ -400,7 +403,11 @@ pub fn nearest_names<'a>(name: &str, pool: impl IntoIterator<Item = &'a str>) ->
         .collect();
     scored.sort();
     scored.dedup();
-    scored.into_iter().take(3).map(|(_, c)| c.to_owned()).collect()
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, c)| c.to_owned())
+        .collect()
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {

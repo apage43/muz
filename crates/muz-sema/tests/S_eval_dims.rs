@@ -36,7 +36,10 @@ fn a_real_dimension_mismatch_is_still_reported() {
         "let a = 2beats - 3Hz\n",
     ] {
         let found = codes(bad);
-        assert!(found.iter().any(|c| c.starts_with("E0201")), "{bad}: {found:?}");
+        assert!(
+            found.iter().any(|c| c.starts_with("E0201")),
+            "{bad}: {found:?}"
+        );
     }
 }
 

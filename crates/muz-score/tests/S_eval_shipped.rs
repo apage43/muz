@@ -33,7 +33,11 @@ fn describe(diagnostics: &[Diagnostic]) -> String {
             let line = std::fs::read_to_string(&d.file)
                 .map(|src| {
                     let end = (d.span.start as usize).min(src.len());
-                    src.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() + 1
+                    src.as_bytes()[..end]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count()
+                        + 1
                 })
                 .unwrap_or(0);
             format!("\n  {}:{line}: {} {}", d.file, d.code, d.message)
@@ -54,10 +58,17 @@ fn every_example_compiles() {
     dirs.sort();
     for dir in dirs {
         // The whole piece, then each part file on its own beside the shared spine.
-        targets.extend(mz_files(&dir).into_iter().filter(|p| !p.ends_with("spine.mz")));
+        targets.extend(
+            mz_files(&dir)
+                .into_iter()
+                .filter(|p| !p.ends_with("spine.mz")),
+        );
         targets.push(dir);
     }
-    assert!(targets.len() >= 4, "expected the shipped examples, found {targets:?}");
+    assert!(
+        targets.len() >= 4,
+        "expected the shipped examples, found {targets:?}"
+    );
 
     let failures: Vec<String> = targets
         .iter()
@@ -66,7 +77,11 @@ fn every_example_compiles() {
             Some(format!("{}:{}", target.display(), describe(&errors)))
         })
         .collect();
-    assert!(failures.is_empty(), "examples that do not compile:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "examples that do not compile:\n{}",
+        failures.join("\n")
+    );
 }
 
 /// The `with` preset helpers of `std/perform.mz` and `std/vocals.mz` only run
@@ -180,7 +195,10 @@ fn every_std_and_packs_function_evaluates_with_sample_arguments() {
     let mut probed = 0;
     for library in ["std", "packs"] {
         for module in mz_files(&root.join(library)) {
-            let name = module.file_name().and_then(|n| n.to_str()).expect("module name");
+            let name = module
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("module name");
             let src = std::fs::read_to_string(&module).expect("read module");
             let parsed = muz_syntax::parse(name, &src);
             let mut calls = Vec::new();
@@ -230,13 +248,23 @@ fn every_std_and_packs_function_evaluates_with_sample_arguments() {
                         .matches('\n')
                         .count();
                     let call = src.lines().nth(line).unwrap_or("");
-                    failures.push(format!("{library}/{name}: `{call}`: {} {}", d.code, d.message));
+                    failures.push(format!(
+                        "{library}/{name}: `{call}`: {} {}",
+                        d.code, d.message
+                    ));
                 }
             }
         }
     }
-    assert!(probed >= 200, "expected to probe the shipped library, probed {probed}");
-    assert!(failures.is_empty(), "library functions that fail:\n{}", failures.join("\n"));
+    assert!(
+        probed >= 200,
+        "expected to probe the shipped library, probed {probed}"
+    );
+    assert!(
+        failures.is_empty(),
+        "library functions that fail:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -248,7 +276,10 @@ fn every_std_and_packs_module_imports() {
     for library in ["std", "packs"] {
         for module in mz_files(&root.join(library)) {
             count += 1;
-            let name = module.file_name().and_then(|n| n.to_str()).expect("module name");
+            let name = module
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("module name");
             let piece = tmp.path().join(format!("import_{library}_{name}"));
             std::fs::write(
                 &piece,
@@ -260,13 +291,22 @@ fn every_std_and_packs_module_imports() {
             .expect("write probe piece");
             match compile_target(&piece) {
                 Ok(ws) => assert!(
-                    ws.loaded_files.iter().any(|f| f.ends_with(format!("{library}/{name}"))),
+                    ws.loaded_files
+                        .iter()
+                        .any(|f| f.ends_with(format!("{library}/{name}"))),
                     "{library}/{name} was not loaded"
                 ),
                 Err(errors) => failures.push(format!("{library}/{name}:{}", describe(&errors))),
             }
         }
     }
-    assert!(count >= 20, "expected the shipped std and packs modules, found {count}");
-    assert!(failures.is_empty(), "modules that do not import:\n{}", failures.join("\n"));
+    assert!(
+        count >= 20,
+        "expected the shipped std and packs modules, found {count}"
+    );
+    assert!(
+        failures.is_empty(),
+        "modules that do not import:\n{}",
+        failures.join("\n")
+    );
 }
