@@ -803,6 +803,16 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     c
 }
 
+/// Lines of generated source the "Source changes" card shows.
+const SOURCE_PREVIEW_LINES: usize = 12;
+
+/// The first `max` lines of `src`, and how many lines follow them.
+fn source_preview_lines(src: &str, max: usize) -> (Vec<&str>, usize) {
+    let mut lines = src.lines();
+    let shown = lines.by_ref().take(max).collect();
+    (shown, lines.count())
+}
+
 fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
     let preview_src = s.sketch.preview_mz_override();
     let mut code_lines = col()
@@ -813,13 +823,21 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
         .fill(theme::well())
         .border(1.0, theme::line());
 
-    for line in preview_src.lines().take(12) {
+    let (shown, hidden) = source_preview_lines(&preview_src, SOURCE_PREVIEW_LINES);
+    for line in shown {
         code_lines = code_lines.child(
             styled_text(line, theme::type_code(), mz_line_color(line))
                 .wrap()
                 .w_full()
                 .min_w(0.0),
         );
+    }
+    if hidden > 0 {
+        // The preview is a cut of exact text: say so rather than end mid-edit.
+        code_lines = code_lines.child(meta_text(
+            format!("… {hidden} more line{}", if hidden == 1 { "" } else { "s" }),
+            theme::faint(),
+        ));
     }
 
     col()
@@ -873,4 +891,22 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                     }),
                 ),
         )
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_desk_source_preview_tests {
+    use super::*;
+
+    #[test]
+    fn X_desk_source_changes_preview_counts_the_lines_it_leaves_out() {
+        let src: String = (1..=15).map(|i| format!("line {i}\n")).collect();
+        let (shown, hidden) = source_preview_lines(&src, SOURCE_PREVIEW_LINES);
+        assert_eq!(shown.len(), SOURCE_PREVIEW_LINES);
+        assert_eq!(shown.last(), Some(&"line 12"));
+        assert_eq!(hidden, 3);
+
+        let (shown, hidden) = source_preview_lines("a\nb", SOURCE_PREVIEW_LINES);
+        assert_eq!((shown, hidden), (vec!["a", "b"], 0));
+    }
 }
