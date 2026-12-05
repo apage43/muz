@@ -19,8 +19,7 @@ use crate::score_lower::{
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
-    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue,
-    builtin_device_specs,
+    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue, builtin_device_specs,
 };
 use muz_syntax::*;
 use muz_types::{

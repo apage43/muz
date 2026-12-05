@@ -1,6 +1,6 @@
 mod denormal;
-mod kernel_swap;
 mod dezipper;
+mod kernel_swap;
 mod offline;
 mod section;
 use super::*;

@@ -232,7 +232,15 @@ fn patch_reads_hash(
             .hash(&mut h);
     }
     for (name, v) in &instance.values {
-        (name, v.value.to_bits(), v.dim, &v.file, v.span.start, v.span.end).hash(&mut h);
+        (
+            name,
+            v.value.to_bits(),
+            v.dim,
+            &v.file,
+            v.span.start,
+            v.span.end,
+        )
+            .hash(&mut h);
     }
     h.finish()
 }

@@ -119,9 +119,17 @@ fn W_query_session_whitespace_inside_a_patch_relowers_only_that_patch() {
         shown(&compile_source_str("probe.mz", &edited))
     );
     let r = s.last_report();
-    let analysed: Vec<_> = r.analysis_recomputed.iter().map(|d| d.name.as_str()).collect();
+    let analysed: Vec<_> = r
+        .analysis_recomputed
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
     assert_eq!(analysed, vec!["lead_tone"], "{r:?}");
-    let lowered: Vec<_> = r.patches_recomputed.iter().map(|p| p.name.as_str()).collect();
+    let lowered: Vec<_> = r
+        .patches_recomputed
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
     assert_eq!(lowered, vec!["lead_tone"], "{r:?}");
     assert!(r.part_bodies_recomputed.is_empty(), "{r:?}");
 }
