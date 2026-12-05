@@ -99,9 +99,16 @@ fn X_cli_the_judge_flags_warnings_and_failing_rules() {
 /// Runs `mz check --audio` on one example and requires every rule to pass.
 /// `expected` names stderr diagnostics the example is known to raise.
 fn acoustic(example: &str, expected: &[&str]) {
+    acoustic_with(example, &[], expected);
+}
+
+/// [`acoustic`] with `extra` flags after `--audio`.
+fn acoustic_with(example: &str, extra: &[&str], expected: &[&str]) {
     let target = repo_root().join("examples").join(example);
     let p = Project::new();
-    if let Some(why) = check_problems(&p, &target, &["--audio"], expected) {
+    let mut args = vec!["--audio"];
+    args.extend_from_slice(extra);
+    if let Some(why) = check_problems(&p, &target, &args, expected) {
         panic!("`mz check --audio examples/{example}` fails:\n    {why}");
     }
 }
@@ -123,10 +130,15 @@ fn X_cli_acoustic_polyrhythm_etude() {
     acoustic("polyrhythm_etude", &[]);
 }
 
-/// The test's XDG config has no vocal backend, so the vocal part is sung by the
-/// built-in voice (W0363 on stderr is expected, the report rows must pass).
+/// The test's XDG config has no vocal backend, so `--allow-vocal-fallback` has
+/// the built-in voice sing the vocal part (W0363 on stderr and the
+/// `render.vocal_fallback` row are expected, the other report rows must pass).
 #[test]
 #[ignore = "examples/centrifuge_band.mz with the built-in voice fails its own master lufs and true_peak checks until its mix is fixed"]
 fn X_cli_acoustic_centrifuge_band() {
-    acoustic("centrifuge_band.mz", &["W0363"]);
+    acoustic_with(
+        "centrifuge_band.mz",
+        &["--allow-vocal-fallback"],
+        &["W0363", "render.vocal_fallback"],
+    );
 }

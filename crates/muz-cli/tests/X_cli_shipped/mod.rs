@@ -80,7 +80,8 @@ pub fn check_problems(
         Ok(serde_json::Value::Array(rows)) => {
             for row in rows {
                 let severity = row["severity"].as_str().unwrap_or("<none>");
-                if !matches!(severity, "Pass" | "Info") {
+                let gate = row["gate_id"].as_str().unwrap_or("?");
+                if !matches!(severity, "Pass" | "Info") && !expected.contains(&gate) {
                     problems.push(format!(
                         "{severity} {} on `{}`: value {}, threshold {}, detail {}",
                         row["gate_id"].as_str().unwrap_or("?"),
