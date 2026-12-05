@@ -1,9 +1,9 @@
 ---
 name: mz-request
-description: Create loudness-matched A/B listening checkpoints in `.muzdesk/requests/<ulid>.toml` via `mz request`, and read user decisions from `.muzdesk/answers/<ulid>.toml`.
+description: Create A/B listening checkpoints in `.muzdesk/requests/<ulid>.toml` via `mz request`, and read user decisions from `.muzdesk/answers/<ulid>.toml`.
 ---
 
-# `mz-request` — Loudness-Matched A/B Listening Checkpoints
+# `mz-request` — A/B Listening Checkpoints
 
 Use this skill when a musical, timbral, or mix decision has two or more defensible options and needs human listening review in `mz desk` or via CLI, or when reading back decisions from `.muzdesk/answers/<ulid>.toml`.
 
@@ -42,7 +42,7 @@ Requests and answers are stored as immutable ULID TOML records under `.muzdesk/`
 
 ### 1. Render Candidate Sections Deterministically
 
-Render only the focused section (`--section <sec#k>`) for each candidate so comparisons are tight (typically 4–16 bars) and fast via `RenderHorizon` checkpoints/LRU stem caches:
+Render only the focused section (`--section <sec#k>`) for each candidate so comparisons are tight (typically 4–16 bars) and sample-identical to the corresponding frames of the full render via `$XDG_CACHE_HOME/mz/checkpoints/`:
 
 ```bash
 mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_A.wav
@@ -50,40 +50,46 @@ mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_A.wav
 mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_B.wav
 ```
 
-- Pass `--fresh` if an external CLAP/VST3 plugin state changed outside the cache key and you want to bypass `$XDG_CACHE_HOME/mz/stems/`.
-- **Never** use `--preview` (`ApproximateAudition`) when rendering A/B listening candidates; pre-roll approximations can distort reverb tails and compressor release envelopes.
+- Pass `--fresh` if an external CLAP/VST3 plugin state or vocal render should bypass `$XDG_CACHE_HOME/mz/stems/` and vocal caches.
+- **Never** use `--preview` (`RenderHorizon::ApproximateAudition`) when rendering A/B listening candidates: it starts cold one second before the section, re-attacks earlier held notes, and omits earlier reverb/compressor tails.
 
-### 2. Loudness-Match Every Candidate Before Asking
+### 2. Align Loudness and Section Bounds Before Asking
 
-Louder renders bias human preference. Before publishing a request:
+Louder renders bias human preference:
 
 1. Run `mz check --audio <piece_dir> --section <sec#k>` on each candidate and check integrated LUFS (`lufs`) and true peak (`true_peak`).
-2. Trim candidate output gain so all candidates sit within `±0.2 LUFS` of each other while staying below `-1.0 dBTP`.
-3. Confirm identical start/end `ScoreTick` bounds so `mz desk`'s A/B/X switcher can toggle seamlessly mid-playback without phase or timing jumps.
+2. `mz desk`'s A/B/X player automatically applies BS.1770 loudness-matching gain relative to the quietest loaded clip and hides X's loudness until reveal. For standalone listening outside `mz desk` as well, trim candidate output gain so all candidates sit within `±0.2 LUFS` of each other while staying below `-1.0 dBTP`.
+3. Render every candidate with the exact same `--section <sec#k>` bounds so `mz desk`'s A/B/X player crossfades cleanly at the same timeline position without timing jumps.
 
-### 3. Create the Request
+### 3. Create or Inspect the Request
 
-Create or inspect listening checkpoints via `mz request`:
+Create a listening checkpoint with `--prompt` and repeatable `--candidate id:label[:audio_path][:recommended]` specs (avoid `:` inside labels and paths), or list existing requests and answers:
 
 ```bash
+mz request <piece_dir> \
+  --prompt "Chorus 2 guitar tone: tighter crunch vs warmer open midrange?" \
+  --candidate "A:Tight crunch (gain 42%, HP 95 Hz):.muzdesk/auditions/req_A.wav:recommended" \
+  --candidate "B:Open mid warmth (gain 34%, HP 75 Hz):.muzdesk/auditions/req_B.wav"
+
 mz request <piece_dir>
+mz request <piece_dir> --json
 ```
 
 Provide:
-- A single, concrete musical question in `prompt` (what to listen for and which bars/instruments differ).
-- 2–3 distinct candidates (`A`, `B`, optionally `C`) with concise technical labels and one `recommended = true` candidate when you have a clear engineering preference.
-- Relative `audio_path` entries kept outside git (`.muzdesk/auditions/` is ignored by VCS).
+- A single, concrete musical question in `--prompt` (what to listen for and which bars/instruments differ).
+- 2–3 distinct candidates (`A`, `B`, optionally `C`) with concise technical labels and `:recommended` on the preferred option when you have a clear engineering recommendation.
+- Relative `audio_path` entries kept outside git (`.muzdesk/auditions/` stays untracked).
 
 ### 4. Read Answers and Apply the Winner
 
-Inspect `.muzdesk/answers/*.toml` matching `request_ulid`:
+Inspect recorded answers via `mz request <piece_dir> --json` or by reading `.muzdesk/answers/*.toml` matching `request_ulid` (a human listener can answer either in `mz desk` or via `mz request <piece_dir> --answer <request_ulid> --pick <candidate> --comment "<text>"`, where `--answer` requires `--pick`, `--comment`, or both):
 
 1. Read `chosen_candidate_id` and any `comment` nuance.
-2. Promote the winning candidate into the `.mz` source (or apply its staged `ChangeRecord` with `mz apply <ulid>`).
-3. Re-run `mz check --audio` and `mz fmt --check` on the updated piece to verify no regressions were introduced.
+2. Promote the winning candidate into the `.mz` source (or apply its staged `ChangeRecord` with `mz apply <ulid> --path <piece_dir>`).
+3. Re-run `mz check --audio <piece_dir>` and `mz fmt --check <piece_dir>` on the updated piece to verify no regressions were introduced.
 
 ## Rules
 
 - Never fabricate an `AnswerRecord`; only the human listener writes answers.
-- Always loudness-match candidates (`±0.2 LUFS`) and align exact section lengths.
+- Always render candidates with identical `--section` bounds and avoid `--preview`.
 - Keep audition audio files out of git history.

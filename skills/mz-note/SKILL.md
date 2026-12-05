@@ -1,6 +1,6 @@
 ---
 name: mz-note
-description: Read, triage, and resolve composer and mix notes stored in `.muzdesk/notes/<ulid>.toml` using `mz note`, `mz check`, `mz render --section`, and CAS-guarded `mz apply`.
+description: Read, triage, and resolve composer and mix notes stored in `.muzdesk/notes/<ulid>.toml` using `mz note`, `mz changes`, `mz check`, `mz render --section`, and CAS-guarded `mz apply`.
 ---
 
 # `mz-note` — Reading, Triaging, and Answering Studio Notes
@@ -26,17 +26,19 @@ end = 30720000
 
 - `section` / `span` (`ScoreTick` at `960,000` PPQ) anchor the note to an exact bar/beat region on `FormSpine`.
 - `part_id` scopes the note to a single part when present.
-- `attached_changes` references staged `.muzdesk/changes/<ulid>.toml` records (`ChangeRecord`) that can be previewed or applied via CAS-guarded `mz apply`.
+- `attached_changes` references staged `.muzdesk/changes/<ulid>.toml` records (`ChangeRecord`) that can be listed, rebased, discarded, or applied via CAS-guarded `mz apply`.
 
 ## Workflow
 
-### 1. Inspect Open Notes
+### 1. Inspect or Record Notes
 
-List or inspect notes from the piece directory:
+List notes from the piece directory (pass `--json` for structured output), or record a new note with `--add`:
 
 ```bash
 mz note
 mz note <piece_or_dir>
+mz note <piece_or_dir> --json
+mz note <piece_or_dir> --add "<note text>" --section chorus#2 --part gtr_rhythm
 ```
 
 You can also read `.muzdesk/notes/*.toml` directly to inspect `base_revision`, `section`, `part_id`, `span`, and `attached_changes`.
@@ -46,16 +48,30 @@ You can also read `.muzdesk/notes/*.toml` directly to inspect `base_revision`, `
 Group notes before editing `.mz` source files:
 
 1. **Attached `ChangeRecord` (`attached_changes` non-empty):**
-   - Inspect `.muzdesk/changes/<change_ulid>.toml` to see the exact `ParamOverrideOp` or `ScoreOverrideOp` mutations and `base_tree_digest`.
-   - Verify the target `.mz` file is clean, then apply with CAS protection:
+   - Inspect staged records and staleness against the current `.mz` tree, or read `.muzdesk/changes/<change_ulid>.toml` directly for `ParamOverrideOp` / `ScoreOverrideOp` mutations, `target_file`, `acknowledged_shared_buses`, and `base_tree_digest` (which covers the `.mz` files the target piece loads):
      ```bash
-     mz apply <change_ulid>
+     mz changes list <piece_dir>
+     mz changes list <piece_dir> --all --json
      ```
-   - `mz apply` refuses with `FenceError::ActiveAgentLease` if another client holds an edit lease, or `FenceError::DirtySourceTreeMismatch` if `.mz` files changed since `base_tree_digest` (rebase or re-stage before retrying).
+     Staged records live in `.muzdesk/changes/`; once acted on, the immutable file moves to `changes/applied/`, `changes/superseded/`, or `changes/discarded/`.
+   - Apply with CAS protection (`mz apply` attaches to a running `mz-daemon` serving the project automatically, or runs in-process otherwise; pass `--daemon` to require one or `--no-daemon` to forbid it):
+     ```bash
+     mz apply <change_ulid> --path <piece_dir>
+     ```
+   - Handle `mz apply` refusals according to their cause:
+     - **Lease / fence refusals (`FenceError` / daemon wire codes):**
+       - `FenceError::ActiveAgentLease` (`fence.active_agent_lease`): another client holds the daemon's edit lease (the refusal names the holder, e.g. `mz desk (pid N)`). Passing `--no-daemon` while a daemon serves the project is refused with `E0542`. Reusing a fenced `op_id` for a different command is refused with `fence.op_id_reused`.
+       - `FenceError::DirtySourceTreeMismatch` (`fence.dirty_source_tree_mismatch`) or `FenceError::StaleRevision` (`fence.stale_revision`): the target `.mz` files changed since `base_tree_digest` or the store revision advanced. Re-stage stale records against the current tree with `mz changes rebase <piece_dir>`, or withdraw a record with `mz changes discard <change_ulid> --path <piece_dir>`.
+     - **Store & lens refusals (`StoreError` / `LensEditError` / `LensError`):**
+       - `store.not_staged`, `store.superseded`, `store.discarded`: the record is no longer staged.
+       - `store.param_anchor` (`LensEditError`): e.g. `StaleFromValue` (source value differs from staged `from_value`), `ParamNotLiteral` (a fader, pan, or parameter is a computed expression rather than a literal or plain reference to a literal — edit by hand), `ParamNotInvertible`, `ParamNotInsertable`, `NodeNotFound` / `DeviceNotFound` / `ParamNotFound`, or `LensError::SharedOwnerConflict` (bus fed by more than one track without `--acknowledge-bus <bus>`).
+       - `store.score_anchor` (`LensEditError`): e.g. `LensError::CrossingSustainAmbiguity` (notes sustain into the edited bars when the change forbids crossing sustains), `OpaquePreconditionFailed` (a hydrated source event no longer matches its `SemanticHash`), `SpanNotBarAligned`, `OverlappingNotes`, or `MeterChangeInSpan`.
+       - `store.base_compile` / `store.edited_compile`: the piece does not compile before or after the edit (nothing is written).
+       - `store.hard_linked` / `store.xattr`: the target file has multiple hard links or its xattrs could not be preserved (nothing is written).
    - Check the resulting lens grade:
-     - `Iso`: in-place CST token splice preserving all comments and formatting.
+     - `Iso`: in-place CST token splice preserving comments and formatting (including editing a literal referenced by a plain `let` or record field).
      - `Proj`: scoped `override <section>#<k> / <part> [bars a..b]` block inserted or updated.
-     - `Opaque`: `SemanticHash`-guarded override flagged `needs_generalize` when a generative rule cannot invert directly.
+     - `Opaque`: `SemanticHash`-guarded override flagged `needs_generalize` when a generative rule cannot invert directly (verified at apply time without inserting comment markers into `.mz` source).
 
 2. **Prose Note Targeting a Single Part (`part_id` set):**
    - Thanks to spine-first modularity, edit only the relevant part file (or `override` block) and verify in isolation:
@@ -65,7 +81,11 @@ Group notes before editing `.mz` source files:
      ```
 
 3. **Arrangement, Harmony, or Mix-Bus Note (`part_id` absent or shared bus):**
-   - Check `ControlOwner` before modifying shared buses (`band_bus`, `drums_bus`, `master`) so unrelated tracks are not disturbed unexpectedly.
+   - Check `ControlOwner` before modifying shared buses (`band_bus`, `drums_bus`, `master`) so unrelated tracks are not disturbed unexpectedly. When staging a parameter edit on a shared bus via `mz stage`, pass `--acknowledge-bus <bus>` explicitly:
+     ```bash
+     mz stage <piece_dir> --summary "<summary>" --node <bus> --param gain_db \
+       --from -1.0 --to -2.0 --acknowledge-bus <bus>
+     ```
    - Run full piece static and acoustic verification after edits:
      ```bash
      mz check <piece_dir>
@@ -74,16 +94,16 @@ Group notes before editing `.mz` source files:
 
 ### 3. Verify and Close the Loop
 
-1. Render the affected section (never use `--preview` for acoustic check verification):
+1. Render the affected section (exact mode, never `--preview`):
    ```bash
    mz render <piece_dir> --section <section> -o /tmp/verify_<section>.wav
    ```
 2. Run `mz check --audio <piece_dir> --section <section>` and confirm all loudness, true-peak, prosody, monophonic, and balance checks pass.
-3. If the change involves a subjective creative trade-off (such as voicings, tone balance, or vocal phrasing), create a loudness-matched A/B checkpoint via `mz-request` rather than guessing.
-4. Record a concise response note or summarize the applied revision, affected sections, and check deltas back to the composer.
+3. If the change involves a subjective creative trade-off (such as voicings, tone balance, or vocal phrasing), create an A/B listening checkpoint via `mz-request` rather than guessing.
+4. Record a concise response note (`mz note <piece_dir> --add "<summary>" [--section <section>] [--part <part>]`) or summarize the applied revision, affected sections, and check deltas back to the composer.
 
 ## Rules
 
-- Never hand-edit or delete immutable `.muzdesk/notes/<ulid>.toml` history files; append new notes or apply changes through `mz apply`.
-- Keep `.mz` edits idiomatic (`std/` policies and `override` blocks rather than sprawling copy-paste scores).
+- Never hand-edit or delete immutable `.muzdesk/notes/<ulid>.toml` or `.muzdesk/changes/*.toml` files; use `mz note`, `mz stage`, `mz changes rebase|discard`, and `mz apply`.
+- Keep `.mz` edits idiomatic (`std/` policies and `override` blocks rather than copy-paste scores).
 - Never commit generated WAV/PNG verification artifacts into the repository.

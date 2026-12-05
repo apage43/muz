@@ -1,10 +1,21 @@
 # `.mz` Language Reference
 
-`.mz` is a statically typed, unit-checked musical score, performance, synthesis, and routing language built on a lossless concrete syntax tree (CST). Comments (`// ...`) and formatting trivia are preserved by `mz fmt` and excluded from semantic hashes (`SourceSpanTable`), so comment edits trigger zero semantic re-evaluations.
+`.mz` is a dimension-checked, unit-enforced musical score, performance, synthesis, and routing language built on a lossless concrete syntax tree (CST). Comments (`// ...`, `/* ... */`) and formatting trivia are preserved by `mz fmt` and excluded from declaration semantic hashes (`SourceSpanTable`), so comment or whitespace edits outside patch bodies trigger zero semantic re-evaluations in a long-lived `CompileSession` (`mz-daemon` and `mz desk`).
 
 ---
 
-## 1. Module Structure, Qualified Imports, & Pure Evaluator
+## 1. Lexical Rules, Names, & Module Structure
+
+### Syntax, Line Breaks, Numbers, & Strings
+
+- **Line breaks and statement continuation:** In statement context (top level, `{ }` blocks, and `part` bodies), a line break ends an expression. Continue an expression across lines by ending the line with an operator, wrapping it in parentheses, or starting the next line with `.` or `->`. Starting a line with any other binary operator is `E0141`. Line breaks inside `(...)`, `[...]`, and `{...}` are insignificant. Writing two statements on one line inside a block requires `;` (`E0142`).
+- **Numbers, scientific notation, and `%`:** Decimal literals, underscores (`1_000`), and scientific notation (`1e3`, `2.5E-4`, `1e3Hz`) are supported. `%` directly followed by an operand (`16%n`, `10%3`, `a%(b+1)`) is the modulo operator; `50%` and `68% smooth` are percentages.
+- **Strings:** Ordinary string literals must close on one line (`E0130`). A string literal written directly after `lyrics` may span multiple lines.
+- **Reserved words:** `let`, `fn`, `if`, `else`, `return`, `true`, `false`, `node`, `in`, `with`, and `as` cannot be used as names (`E0133`). All other keywords (`piece`, `use`, `asset`, `part`, `track`, `bus`, `meter`, `tempo`, `key`, `form`, `harmony`, `score`, `drums`, `lyrics`, `out`, `check`, `mute`, `automate`, `override`, `pickup`, `tail`, `patch`) are contextual and valid as names outside declaration headers.
+- **Pitch-shaped names:** Lexing is binding-aware. An uppercase pitch-shaped word made only of identifier characters (such as `F1`, `Bb3`, `Dbb4`) may be bound as a name (`let F1 = ...`, parameter, part, or section); every occurrence of that word in the file's expressions—and in `mz eval FILE EXPR`—reads as that name, while any unbound pitch-shaped word reads as a pitch literal. Pitch spellings containing `#` (such as `F#4`, `C##4`) cannot be binding, section, or part names (`E0132`, which suggests a valid spelling such as `fs4`), though any pitch-shaped word is accepted as a record key, field name, or named argument. Uppercase pitch literals have no negative octave in expression mode (`A-1` is subtraction); `score` blocks keep `c-1`.
+- **Visibility:** Every top-level declaration is visible to importers. `pub` is not part of the language (`E0371`).
+
+### Modules, Multi-File Projects, & Imports
 
 A piece can live in a single `.mz` file or a spine-first directory (`spine.mz` plus independent part files such as `drums.mz`, `bass.mz`, `lead.mz`).
 
@@ -23,85 +34,223 @@ asset kit_sfz = "virtuosity-drums/assets/Programs/02-full-kit.sfz"
 | `use "<path>" [as <alias>]` | Imports definitions from `std/`, `packs/`, or sibling modules (`alias.sym` or bare). |
 | `asset <ident> = "<path>"` | Module-header asset binding resolved relative to the project or `$XDG_DATA_HOME/mz/packs/`. |
 | `let <ident> [: <Type>] = <expr>` | Pure value binding (constants, records, arrays, patterns, curves, FX chains, devices). |
-| `fn <ident>(<params>) [: <Type>] = <expr>` / `{ ... }` | Reusable helper function supporting default and named args, lambdas `fn(x) => expr`, and pure evaluation. |
+| `fn <ident>(<params>) [: <Type>] = <expr>` / `{ ... }` | Reusable function supporting default and named arguments, lambdas `fn(x) => expr`, and pure evaluation. |
 
-Pure `.mz` expressions support records (`{ k: v }`, `r.k`, `r[k]`, `{ ...a, k: v }`, `merge`, `keys`, `values`, `has`), arrays (`[a, b]`, `xs[i]`, `xs[a..b]`, `[...xs, y]`, `len`, `map`, `fold`, `filter`, `flat_map`, `range`, `sort_by`, `group_by`, `index_by`, `flatten`, `concat`, `zip`, `enumerate`), conditionals (`if ... { ... } else { ... }`), math/musical builtins (`min`, `max`, `abs`, `clamp`, `sin`, `cos`, `tan`, `atan`, `atan2`, `tanh`, `exp`, `exp2`, `log`, `ln`, `log2`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `midi_to_hz`, `hz_to_midi`, `db_to_lin`/`gain_of`, `lin_to_db`/`db_of`, `detune`), JSON and vocal-score helpers (`json_encode`, `part_lyrics`), continuous `curve([[pos, val], ...], "linear"|"smooth"|"step")`, procedural IR builders (`plate_body_ir`, `modal_ir`, `minphase_ir`), and audio analysis builtins (`audio_info`, `audio_onsets`).
-
-When compiling a single part file inside a directory containing `spine.mz`, `mz check <part>.mz` and `mz render <part>.mz` load only `spine.mz`, `<part>.mz`, and their `use` imports—ignoring unrelated sibling part files even if those siblings currently contain errors.
-
----
-
-## 2. Dimensional Units & Types
-
-Numeric literals carry physical or musical dimensions and **never** coerce implicitly across dimensions:
-
-| Dimension / Type | Literal Suffixes | Notes |
-| --- | --- | --- |
-| `Freq` (`Hz`) | `Hz`, `kHz` | `1.8kHz == 1800Hz` |
-| `Time` (`Seconds`) | `s`, `ms` | `250ms == 0.25s` |
-| `Db` | `dB`, `dBTP`, `LUFS`, `LU` | Gain, loudness, true-peak ceiling, LRA |
-| `Ratio` | `%` | `65% == 0.65` |
-| `Bpm` | `bpm` | Tempo and tempo curves |
-| `Semitones` | `st`, `c` | Pitch offsets and cent detune (`+4c`, `-12st`) |
-| `ScoreTick` | `ticks`, `beats` | Exact rational time at `CANONICAL_PPQ = 960,000` ticks/quarter |
-| First-Class Roles | `Pattern`, `Instrument`, `Fx`, `Rack`, `Kit`, `Curve`, `Chain` | Composable values returned by `let`/`fn` and spliced into parts/tracks |
+- **Namespace and import rules:**
+  - `spine.mz` shares its own `let`, `fn`, `patch`, and `asset` declarations with every project file in both directory and single-file compiles, without re-exporting its own imports. Redeclaring a spine name in another file is `E0367`.
+  - A bare `use "m.mz"` imports only `m`'s own top-level declarations. Referencing a name supplied by two bare imports is `E0368`.
+  - Parts share one project-wide namespace with `let`, `fn`, `patch`, and `asset` names (`E0367` on clash, `E0368` against a bare import).
+  - Import cycles are `E0369`; dependency cycles among bindings are `E0372`.
+- **Library resolution (`std/` and `packs/`):** Resolved in order from `$MZ_STD_DIR`, the running `mz` executable's ancestor directories, `$XDG_DATA_HOME/mz` (default `~/.local/share/mz`), the embedded library copy extracted to `$XDG_CACHE_HOME/mz/library/<digest>/`, and finally the project directory and working directory ancestors. A project file at the same relative path as a library module is `E0370`.
+- **Single-part compilation:** Running `mz check <part>.mz` or `mz render <part>.mz` inside a directory containing `spine.mz` loads only `spine.mz`, `<part>.mz`, and their `use` imports—ignoring unrelated sibling part files even if those siblings currently contain errors.
+- **Expression probing (`mz eval <path> <expr>`):** Compiles `<path>` and evaluates `<expr>` in the target module's scope, with access to every binding the file sees (including lowered parts and pitch-shaped names bound by the file).
 
 ---
 
-## 3. `FormSpine` Declarations
+## 2. Expressions, Builtins, & Methods
 
-`FormSpine` establishes the piece-wide timeline, pickup/anacrusis, optional export tail ring-out duration, meter map (including mid-section changes), tempo map (constant, linear ramp, or multi-point `curve(...)`), key signature, and harmonic progression:
+### Evaluation Semantics
+
+- **Names:** A bare identifier resolves only if it is bound (`let`, `fn`, parameter, `part`, `track`, `bus`, `asset`, `patch`, imported module) or names a declared routing symbol (`master`, track, bus, part, or kit pad path such as `drums.kick`). Forward references to tracks, buses, and parts declared later or in another loaded file are resolved by pre-scanning declarations. Enum-like words (`Poly`, `PolyLegato`, `Mono`, `Melody`, `up`, `down`, `linear`, `smooth`, `step`, `ring`, `clip`, `full`, `section`, `any`) are accepted only in their specific syntactic argument positions. Any other unbound identifier is `E0320` (with nearest candidates).
+- **Calls:** Unknown functions (`E0321`), unknown methods (`E0322`), unknown named arguments (`E0323`), duplicate arguments (`E0324`), surplus positional arguments (`E0325`), missing required arguments (`E0326`), wrong argument types (`E0327`), and non-callable values (`E0328`) are errors. Parameter and return type annotations on `fn` (`fn f(x: Freq): Freq = ...`) are checked at evaluation time (`E0350`).
+- **Records:** `{ key: val, ... }` is always parsed as a record literal, including as the body of `fn f() { a: 1 }`. Numeric keys must be quoted (`E0134`). Spread syntax `{ ...a, k: v }` merges fields. Accessing a missing field (`r.k`) is `E0331`; field access on a value without fields is `E0332`.
+- **Lists & indexing:** `[a, b]`, spread `[...xs, y]`, negative single indices counting from the end (`xs[-1]`), and half-open slices `xs[a..b]` requiring `0 <= a <= b <= len` and whole indices. Out-of-range indices are `E0329`; non-indexable values or fractional indices are `E0330`. `take` and `drop` remain lenient; `get(x, key, default)` and `has(x, key)` are the lenient field/index forms across records, lists, modules, curves, and patterns. `null` is a valid literal for optional arguments.
+- **Conditions:** `if ... { ... } else { ... }`, `!`, `&&`, `||`, and the predicates of `filter`, `any`, `all`, `find`, and `filter_notes` require `true` or `false` (no truthy/falsy coercion).
+- **Arithmetic & limits:** Division or modulo by zero (`E0334`), invalid math domains such as `sqrt` of a negative or `log` of a non-positive (`E0335`), reversed `clamp` bounds `lo > hi` (`E0336`), expression nesting depth (`E0140`), operator chains deeper than 1000 (`E0150`), and runaway recursion (`E0357`) are errors.
+
+### Built-In Functions
+
+| Category | Functions |
+| --- | --- |
+| **Collections** | `len(x)`, `range(end)` / `range(start, end[, step])` (whole plain numbers, max 65,536 elements), `map(xs, f)`, `flat_map(xs, f)`, `filter(xs, f)`, `fold(xs, init, f)`, `reduce(xs, init, f)`, `sort_by(xs, f)`, `group_by(xs, f)` (returns list of groups in first-seen key order), `index_by(xs, f)` (returns record), `flatten(xs)`, `concat(...xs)`, `zip(a, b)`, `enumerate(xs)`, `reverse(xs)`, `take(xs, n)`, `drop(xs, n)`, `slice(xs[, start, end])`, `any(xs, f)`, `all(xs, f)`, `find(xs, f)`, `sum(xs)`, `join(xs[, sep])`, `memo(x)` |
+| **Records & lookup** | `merge(...recs)`, `keys(rec)`, `values(rec)`, `has(x, key)`, `get(x, key[, default])` |
+| **Conversion & text** | `str(x)`, `int(x)`, `float(x)`, `num(x)`, `format(template, ...args)` |
+| **Diagnostics & RNG** | `warn(msg)` (emits `W0303`), `fail(msg)` (emits `E0337`), `rand(seed, ...)` |
+| **Math** | `min(a, b, ...)`, `max(a, b, ...)`, `abs(x)`, `clamp(x, lo, hi)`, `sin(x)`, `cos(x)`, `tan(x)`, `atan(x)`, `atan2(y, x)`, `tanh(x)`, `exp(x)`, `exp2(x)`, `log(x)`, `ln(x)`, `log2(x)`, `sqrt(x)`, `pow(base, exp)`, `floor(x)`, `ceil(x)`, `round(x)`, `mod(a, b)` |
+| **Pitch & gain** | `midi_to_hz(p)`, `hz_to_midi(hz)`, `db_to_lin(db)` / `gain_of(db)`, `lin_to_db(g)` / `db_of(g)`, `detune(interval)`, `pitch_to_midi(p)`, `midi_to_pitch(m)` |
+| **Curves** | `curve(points[, interp = "linear"\|"smooth"\|"step"])`, `curve_value(c, x)`, `curve_integral(c, from, to)`, `curve_map(c, f)`, `curve_add(c, other)`, `curve_mul(c, other)` |
+| **IRs & audio analysis** | `plate_body_ir(opts)`, `modal_ir(modes[, taps, direct])`, `minphase_ir(points[, taps])`, `audio_info(path)`, `audio_onsets(path[, threshold, min_gap_s, max_slices])` |
+| **Patterns & gestures** | `note(pitch[, dur, velocity, gate, tag, articulation, express, slur])`, `rest([dur])`, `chord(pitches[, dur, velocity, gate])`, `seq(...pats)`, `stack(...pats)`, `drums(lanes[, span, voices])`, `cc_event(cc, value[, at])`, `cc_pattern(events[, span])`, `bend_event(semitones[, at])`, `ks_event(key[, at])`, `lane(name, curve)`, `span(pat)`, `notes(pat)`, `from_notes(xs[, span])`, `disjoint(a, b)`, `no_notes_in(pat, start, end)` |
+| **Timeline & vocals** | `section(name)`, `sections()`, `at(section[, bar, beat])`, `harmony(section[, octave])`, `window(start, end[, ramp, floor_db])`, `json_encode(val)`, `part_lyrics(part)` |
+
+- `sin`, `cos`, `tan`, `atan`, `atan2`, `tanh`, `exp`, `exp2`, `log`, `ln`, `log2`, `sqrt`, `pow`, and `lin_to_db`/`db_of` take plain numbers or ratios. `midi_to_hz` takes a pitch or plain MIDI number; `hz_to_midi` takes `Hz` or plain; `db_to_lin`/`gain_of` takes `dB` or plain; `detune` takes an interval (`st`, `c`) or plain cents. `floor`, `ceil`, and `round` preserve the input dimension (rounding score time in beats).
+- Pattern function forms: `gate`, `slice`, `transpose`, `repeat`, `express`, `tag`, `map_notes`, `flat_map_notes`, and `filter_notes` can also be called as free functions with the pattern as first argument.
+
+### Methods
+
+| Receiver | Methods |
+| --- | --- |
+| **Pattern** | `.gate(ratio)`, `.express(record_or_named)`, `.tag(str)`, `.transpose(semitones)`, `.repeat(n)`, `.slice(start[, end])`, `.shift(beats)`, `.at(beats)`, `.lane(name, curve)`, `.scale_vel(factor)`, `.vel(v)` / `.velocity(v)`, `.map_notes(fn)`, `.flat_map_notes(fn)`, `.filter_notes(fn)`, `.with(...modifiers)`, `.span()`, `.notes()` |
+| **Curve** | `.value(x)`, `.at(x)`, `.integral(from, to)`, `.map(fn)` |
+| **String** | `.len()`, `.contains(text)`, `.starts_with(text)`, `.ends_with(text)`, `.split([sep])`, `.replace(from, to)`, `.trim()`, `.to_lower()`, `.to_upper()` |
+| **Device** | `.id(name)`, `.with(param = val, ...)` |
+
+---
+
+## 3. Dimensional Units & Types
+
+Numeric literals carry physical or musical dimensions. Static analysis checks dimensional arithmetic and patch graphs (`E0201`), and compile-time evaluation enforces type annotations (`E0350`; unknown type names are `E0250`), unit conversions (`E0346`), and parameter/modifier/check domains (`E0347`).
+
+| Dimension | Literal Suffixes | Accepted Type Names | Notes |
+| --- | --- | --- | --- |
+| Frequency | `Hz`, `kHz` | `Freq`, `Hz` | `1.8kHz == 1800Hz` |
+| Time | `s`, `ms` | `Seconds`, `Time`, `Duration` | `250ms == 0.25s` |
+| Level / Loudness | `dB`, `dBTP`, `LUFS`, `LU` | `Db`, `Gain`, `Level` | Shared decibel dimension; check rules enforce specific suffixes |
+| Ratio | `%` | `Ratio`, `Percent` | `65% == 0.65` |
+| Tempo | `bpm` | `Bpm`, `Tempo` | Constant tempo and tempo curves |
+| Pitch interval | `st`, `c` | `Semitones`, `Cents`, `Interval` | Pitch offsets and cent detune (`+4c`, `-12st`) |
+| Score time | `ticks`, `beats` | `ScoreTick`, `Ticks`, `Beats` | Exact rational time at `CANONICAL_PPQ = 960,000` ticks/quarter |
+| Scalar | *(none)* | `Float`, `Int`, `Number`, `Scalar` | Dimensionless numbers |
+| Other types | — | `Pitch`, `Bool`, `String`, `Signal`, `Audio`, `Stereo`, `Instrument`, `Fx`, `Device`, `Modifier`, `FxChain`, `List`, `Array`, `Record`, `Map`, `Pattern`, `Curve`, `Fn`, `Any` | Role and collection annotations |
+
+### Dimensional Rules
+
+- **No cross-dimension coercion (`E0201` / `E0342`):**
+  - Addition/subtraction (`+`, `-`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), and `min`/`max`/`clamp` require matching dimensions—including rejecting a dimensioned quantity compared or combined with a plain number (for example `1kHz == 1000`, `1s + 1`, `min(1s, 2)`), as well as mismatched elements inside lists or records.
+  - Same-dimension arithmetic keeps the dimension (`1s + 500ms == 1.5s`). `Hz * s` and `d / d` yield a plain scalar (`1kHz * 2s == 2000`, `1s / 500ms == 2`). A ratio or plain scalar scales any dimension (`100Hz * 50% == 50Hz`).
+  - A pitch used as a number is its MIDI note number as a plain number (`C4 == 60`, `A4 - C4 == 9`). Adding or subtracting an interval (`st`, `c`) transposes a pitch (`C4 + 7st`).
+  - `float(x)` and `int(x)` strip the dimension, returning beats for score time (`float(2beats) == 2`).
+  - `str(x)` and `format(...)` preserve units and structural summaries (`1beats`, `[1beats, "a"]`, `<pattern: 4 notes over 4beats>`, `<device fx.reverb>`).
+- **Pan:** `pan` (and `pan_bias` on `fx.rack` branches) on tracks, buses, rack branches, and kit pads accepts a plain number in `-1..1` or a percentage (`-100%..100%`). Wrong dimensions (`E0346`), wrong types (`E0327`), or out-of-range values (`E0347`) are errors, never clamped.
+
+---
+
+## 4. `FormSpine` Declarations
+
+`FormSpine` establishes the piece-wide timeline, pickup/anacrusis, optional export tail ring-out duration, meter map (including mid-section changes), tempo map (constant, `let` bpm expression, exact linear `ramp(...)`, or `curve(...)`), key signature (piece default and per-section overrides), form, and harmonic progression:
 
 ```mz
+piece form_spine_demo
+
 pickup 1beats
 tail   3.5s
 meter  4/4, bridge#1: 7/8, verse#1 [bar 3]: 5/4
 tempo  124bpm, outro#1: ramp(124bpm -> 98bpm)
-key    E minor
+key    E minor, bridge: G major
 form   intro:4 verse:8 chorus:8 bridge:4 chorus:8 outro:4
 
 harmony verse  = | Em7 | Cmaj7 | G | D/F# | * 2
 harmony chorus = | Cmaj7 | D6 | Em9 | Bm7 | * 2
 ```
 
-- **Key modes (`KeyMode`):** `major`, `minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`.
-- **Occurrence indexing:** Repeated form sections are addressed as `verse#1`, `verse#2`, `chorus#2`, etc.
-- **Harmony bars:** Structured `ChordSpec` symbols support triads, extended chords, slash bass (`D/F#`), bar repeat multipliers (`* 2`), and `#{expr}` interpolation.
-- **Read-only `FormSpine` reflection:** Pure `.mz` expressions in any module can query the compiled piece timeline and harmony without duplicating bar math:
+- **Pickup (`pickup Nbeats`):** Adds a `pickup#1` section at bar 0 before bar 1 (`E0386` for invalid duration; `E0387` if `form` also declares a section named `pickup`). Whole-form parts without `in` start in `pickup#1`; write pickup material explicitly with `part x in pickup { ... }`. Writing a full bar into a shorter pickup raises `W0301`.
+- **Meter (`meter`):** Mid-section changes (`verse#1 [bar 3]: 5/4`) govern section length, harmony placement, override and automation `[bars]` windows, lyric barlines, drum bars, and `section()`/`at()` reflection. A meter change off a barline or past its section is `E0385`.
+- **Tempo (`tempo`):** Accepts a bpm literal, a bpm expression (such as a `let`), `ramp(a -> b)` (an exact linear ramp in beats, equal to a two-point linear curve), or a `curve(...)`. A piece-level `tempo ramp(...)` spans the whole form once.
+- **Key (`key`):** Supports per-section overrides (`key E minor, bridge: G major`). Accepted `KeyMode` names (case-insensitive): `major` (`maj`, `ionian`), `minor` (`min`, `aeolian`), `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`.
+- **Form (`form`) & occurrences:** Repeated sections are addressed as `verse#1`, `verse#2`, `chorus#2`, or `A#2` (occurrence 2 of section `A`). A piece without `form` takes its length from its longest part. Duplicate spine declarations are `E0384`.
+- **Harmony (`harmony`):** Structured `ChordSpec` symbols (`E0106` / `E0382` if malformed) support triads, extended chords, parenthesized tension groups (`Xm(add9)`, `X7(b9,#11)`, `C(6/9)`, `Cm(maj7)`), `C69` (`C6/9`), slash bass (`D/F#`), `%` (repeat previous chord), `NC` or `-` (no chord—ends the active chord; a part-local harmony starting with `NC` masks the section chord), bar repeat multipliers (`* 2`), and `#{expr}` interpolation.
+- **Degree notation frame:** `^n` counts from the active chord root, selecting the chord member of that interval class first and falling back to the section key's scale step above the root. Accidentals alter the result and `_o` sets the octave (`^7` over a triad is the key's seventh, never the octave). Using a degree note where no chord is active (including inside `NC`) is `E0383`.
+- **Read-only `FormSpine` reflection:**
   - `section(name)` -> `{ name, id, start, end, span, bars, start_bar, end_bar, beats_per_bar, bpm }` (`start`, `end`, `span` are typed `Beats`; unknown section names fail compilation listing valid sections).
   - `sections()` -> list of section records in `form` order.
-  - `at(section_name, bar = 1, beat = 1)` -> typed `Beats` position (`section.start + (bar - 1) * beats_per_bar + (beat - 1)`), supporting positional (`at("chorus", 2, 3)`) or named arguments.
-  - `harmony(section_name, octave = 4)` -> list of `{ at, local_at, dur, symbol, root, bass, tones }` chord records extracted directly from `harmony <section_name> = | ... |`.
+  - `at(section, bar = 1, beat = 1)` -> typed `Beats` position (`section.start + (bar - 1) * beats_per_bar + (beat - 1)`), supporting positional or named arguments. `bar` must be a whole number and `beat` must satisfy `1 <= beat < beats_per_bar + 1` (the section end `bar = bars + 1, beat = 1` is allowed); out-of-range positions are `E0345`, wrong units `E0346`, invalid values `E0347`.
+  - `harmony(section, octave = 4)` -> list of `{ at, local_at, dur, symbol, root, bass, tones }` records (`null` chord fields inside `NC`).
 
 ---
 
-## 4. First-Class `Pattern` Values, `score`, `drums`, `lyrics`, & `override`
+## 5. `Pattern` Values, `score`, `drums`, `lyrics`, `part`, `with`, & `override`
 
-Both `score { | ... | }` and `drums { | ... | }` are first-class `Pattern` expressions usable directly inside `part` blocks OR inside `let`/`fn` helpers, and spliceable via `#{expr}`:
+Both `score { | ... | }` and `drums { | ... | }` use one shared score lowering and are first-class `Pattern` expressions usable inside `part` blocks or inside `let`/`fn` helpers, and spliceable via `#{expr}` (`E0375` if wrong type):
 
 ```mz
+piece arp_demo
 use "std/voicings.mz" as voicings
 use "std/patterns.mz" as pat
 
-let motif = score { | [^1 ^3 ^5 ^7]:h | }
+key E minor
+form main:2
+harmony main = | Em7 | Cmaj7 |
+
+let motif = score { | [^1 ^3 ^5 ^7]:w | }
 let arp_line = pat.arpeggiate(voicings.drop2(motif), [0, 2, 1, 3], 0.5beats)
   .express({ brightness: [[0.0, 0.3], [1.0, 0.85]] })
 
-part lead_arp : Poly = arp_line
+patch bright_pluck() : Instrument {
+  node tone = filter.svf_lp(osc.saw(note.freq), 600Hz + note.brightness * 3200Hz, q = 0.8)
+  out stereo(tone * env.adsr(5ms, 180ms, 40%, 120ms) * note.vel * 0.4)
+}
+
+part lead_arp in main : Poly = arp_line.repeat(2)
+track lead = lead_arp -> bright_pluck() -> master @ -6dB
 ```
 
-- **Programmatic builders & combinators:** `note(pitch, dur, velocity = ...)`, `rest(dur)`, `chord(pitches, dur, ...)`, `seq([...])`, `stack([...])`, `drums(lanes, span = ..., voices = ...)`, `.gate(ratio)`, `.express({ brightness, pressure, expression, tuning })`, `.tag(...)`, `.transpose(st)`, `.repeat(n)`, `.slice(start, end)`, `.shift(beats)`, `.map_notes(fn(n) => ...)`, `.flat_map_notes(...)`, `.filter_notes(...)`, `.with(...)`, `span(pat)`, `notes(pat)`, `from_notes(xs, span)`, `disjoint(a, b)`, `no_notes_in(pat, start, end)`.
-- **Bar lengths:** each bar of a `score` block should fill one bar of the meter. A shorter bar is padded with silence and a longer one pushes the rest of the block late; both raise warning `W0301`. A single note, chord or rest may be held for several whole bars. A bar containing a `#{...}` splice may also span any whole number of bars, and is not checked in a piece that uses more than one meter. In a `score` value outside a part block, a longer bar matching another declared meter is accepted.
-- **Lyrics:** syllables of `lyrics "..."` are handed to notes in order. `~` (or `_`) gives the previous syllable one more note, and `|` moves on to the next bar. A tied or slurred note with no syllable left for it (at the end, or before a `|`) continues the previous one. Any other difference between the counts raises warning `W0302`. Write `|` at every barline to have the warning name the exact bar; without them it can only name where the notes or syllables ran out. Pattern-built vocals (`vocals.sing`) are not checked.
-- **Voice modes:** `Poly`, `Mono`, `MonoLegato`, `PolyLegato`, `Drums`, `Vocal(voice = "...", mode = Melody|Rap|Spoken|Choir)`.
-- **Articulations & gestures:** Ties/glides (`e4~>f#4`, `@glide(38ms)`), slurs `(...)`, dynamics (`@pp`..`@ff`, `@vel(80%)`), `@palm_mute`, `@staccato`, `@pizz`, `@slur`, `@ks(key)`, `@cc(cc, val)`, `@bend(st)`, and performance modifiers via `with humanize/swing/groove/displace/rubato/flam/roll/dynamics/pedal/releases/vibrato/slur`.
-- **Scoped overrides:** `override chorus#2 / gtr_rhythm [bars 7..9] { score { ... } }` serves as both a concise arrangement edit and the canonical target for `Proj`/`Opaque` `mz desk` surface lenses.
+### Part Declarations, Coverage, & Voice Modes
+
+- **Voice modes:** `Poly`, `Mono`, `MonoLegato`, `PolyLegato`, `Drums`, `Vocal(voice = "...", mode = Melody|Rap|Spoken|Choir)` (`E0108`/`E0137` if malformed; conflicting voice modes across declarations of one part are `E0366`).
+- **Coverage:** A block-form `part` without `in <section>` covers the whole form (starting in `pickup#1` if declared). `part x in sec { ... }` or `part x in sec = <pattern>` places the music at the start of every occurrence of `sec`. A specific `in sec#k` declaration replaces the general `in sec` declaration for that occurrence. Two declarations of the same part at the same specificity for one section warn `W0316` (both sound).
+- **Bounds & routing:** Music extending past its section, override window, or form is `E0365` when notes are lost and `W0311` when only rests are lost. Binding a part to a non-pattern value is `E0373`. A part routed to no track warns `W0312`.
+- **Bar lengths:** Each bar of a `score` block should fill one bar of its host meter; a shorter bar is padded with silence and a longer one shifts later bars (`W0301`; misaligned pattern bars warn `W0317`). A single note, chord, or rest may span several whole bars. A bar containing a `#{...}` splice may span any whole number of bars. In a standalone pattern value (`let m = score { ... }`), bars matching another declared meter are not padded to the default meter.
+
+### `score` & `drums` Notation
+
+- **Pitches:** Scientific pitches (`c4`, `f#4`, `eb3`, `c##4`, `dbb4`) and chord degrees (`^1`, `^b3`, `^#4_5`). `b#` and `cb` cross the octave boundary (`b#4 == 72`, `cb4 == 59`). Pitches must lie in `c-1..g9` (MIDI `0..127`, else `E0143`).
+- **Durations:** `:w` (4 beats), `:h` (2), `:q` (1), `:e` (1/2), `:s` (1/4), `:t` (1/8), numeric fractions (`:1/3`, `:3/4`), dots (`.` = `3/2`, `..` = `7/4`), and tuplet divisors (`/3`, `/5`). Zero or out-of-range counts, denominators, or degree octaves are `E0138`.
+- **Grace notes:** `:g` marks a grace note or grace chord taking no bar time; it sounds at the onset of the following note or chord (a grace note leading into nothing is `E0145`, and a hairpin cannot start or end on one `E0147`).
+- **Muted notes:** `x:q` or `:x` preceded by whitespace, a barline, or an opening bracket (`[ :x ]:s`). A `:x` glued to the preceding item (`c4:x`, `c4:q:x`) is `E0110`.
+- **Ties, glides, & slurs:** `~` ties to the next matching note (a tie leading nowhere lets the note ring until the part's next note, or through the export tail, without extending pattern span), `~>` glides (`e4~>f#4`), and `(...)` marks slurs.
+- **Repeats & endings (voltas):** Segment repeats `| ... | * N` support repeat endings glued to the opening barline: `|1`, `|2`, `|1,3`. Bars from an ending marker to the next ending marker or the end of the segment play only on the listed 1-based passes. An ending whose pass never plays is `E0146`.
+- **Annotations (`@name`):** Unknown annotations are `E0377`; wrong argument types are `E0376`.
+  - **Dynamics:** `@ppp`, `@pp`, `@p`, `@mp`, `@mf`, `@f`, `@ff`, `@fff`, `@vel(v)` / `@velocity(v)` (`0..1` or `%`, else `E0378`), hairpins `@<` (crescendo) and `@>` (decrescendo) interpolating to a later dynamic or `@vel(...)`.
+  - **Articulations:** `@accent`, `@staccato` (`@stacc`), `@spiccato` (`@spicc`), `@tenuto`, `@marcato`, `@palm_mute` (`@pm`), `@pizz` (`@pizzicato`), `@slur`, `@legato`, `@fermata` (default 2x) / `@fermata(factor)`.
+  - **Control & pitch:** `@glide(time)`, `@ks(key)` / `@keyswitch(key)`, `@cc(cc, val)`, `@bend(st)`.
+- **`drums { ... }` blocks:** Lanes (`kick`/`bd`/`bass_drum`, `rim`/`sidestick`/`rimshot`, `snare`/`sd`, `clap`/`handclap`, `low_tom`/`floor_tom`/`ftom`, `hat`/`hh`/`chh`/`closed_hat`/`hihat`, `mid_tom`/`tom2`, `open_hat`/`ohh`/`open_hihat`, `high_tom`/`tom1`, `crash`/`crash1`, `ride`/`ride1`, `bell`/`ride_bell`, `splash`, `cowbell`; unknown lane is `E0379`) take step symbols `x` (hit), `X` (accent), `o`/`O` (open), `g`/`G` (ghost), `.`/`-` (rest), barlines `|`, and `* N` repeats. Individual steps accept glued dynamics (`x@pp`), `@vel(...)`/`@velocity(...)`, and `@flam`. Mismatched bar counts across lanes in a group are `E0148`; duplicate lanes warn `W0313`; uneven step divisions warn `W0314`.
+
+### Lyrics & Typed Note Fields
+
+- **`lyrics`:** Takes any string expression (a shared `let`, concatenation, or a literal directly after `lyrics`, which may span multiple lines). Syllables are assigned to notes in order; grace notes consume no syllable. `~` or `_` extends the previous syllable across one more note; `|` advances to the next bar. A tied or slurred note with no syllable left continues the previous syllable. Any other count mismatch warns `W0302` (include `|` at barlines for exact bar reporting). Words outside English pronunciation spelling warn `W0315`. An `override` drops existing lyrics in its window. Pattern-built vocals via `std/vocals.mz` `sing(...)` check syllable counts (skipping grace notes) and warn `W0303` on mismatch.
+- **Programmatic builders & note records:** `note(pitch, dur, velocity = ...)`, `chord(pitches, dur, ...)`, and `rest(dur)` take `dur` in `beats` or plain beats (seconds are an error; `note` requires `dur > 0`, `rest` requires `dur >= 0`), `velocity` in `0..1`, and `gate` in `0.01..2` (`1%..200%`). `.transpose` takes semitones; `.shift`/`.at` take beats; `.gate` takes `0.01..2`; `.vel` takes `0..1`; `.scale_vel` takes `0..100`; `.repeat(n)` and `pattern * n` take whole `n` in `0..100000`; `.slice(start, end)` rejects `end < start`.
+- **Note record fields (`notes(pat)`, `map_notes`, `from_notes`):**
+  - Readable and writable: `at`, `dur`, `pitch`, `velocity` (`vel`), `gate`, `lyric`, `style` *(typed field; not yet consumed by vocal backends)*, `prompt`, `control` (`"score"` or `"melody"`), `seed` (whole number `>= 0`), `tags` (list of strings), `articulation`, `glide_s` (`glide`), `slur`, `tie`, `express`, `cc`, `bend`, `ks`, `group`.
+  - Write-only convenience: `tag` appends one string to `tags` and is never read as a lyric; `n.tag` is not readable (use `n.tags`). Unknown note fields are `E0349`.
+
+### Performance Modifiers (`with` & `.with(...)`)
+
+A `with` clause on a `part` or `override` applies only to the notes of that declaration, once per section occurrence, in written order. Built-in modifier names in `with` position resolve to the built-in constructors first (so bare imports never shadow them), and `up`/`down` in `strum(up 4ms)` are parsed as syntax words. Any `with` item that is not a modifier, modifier list, vocal-option record, or lowerable pure function is `E0353`. Modifier arguments are validated without silent clamping (`E0323`-`E0327`, `E0346`, `E0347`, and `E0358` in the performance layer).
+
+| Modifier | Parameters & Ranges | Behavior |
+| --- | --- | --- |
+| `gate(ratio)` | `ratio`: `1%..200%` (default `92%`) | Scales note sounding duration; runs in written order and stacks multiplicatively |
+| `strum([dir] [step])` | `direction`/`dir`: `up`\|`down` (default `down`); `step`/`time`: `>= 0s` (default `4ms`) | Staggers simultaneous chord tones in written order (duplicate or repeated alias is `E0324`) |
+| `humanize(timing, velocity, seed)` | `timing`/`time` `>= 0s` (`8ms`), `velocity`/`vel` `0..1` (`6%`), `seed` whole `>= 0` (`1`) | Deterministic structural-ID jitter (narrowed near time 0) |
+| `swing(ratio, grid)` | `ratio`/`amount` `0..1` (`60%`), `grid` `>= 1tick` (`0.5beats`) | Delays off-grid subdivisions |
+| `groove(timing, velocities, grid)` | `timing`/`offsets` list of times, `velocities`/`vel` list of `0..2`, `grid` `>= 1tick` (`0.25beats`) | Step-cyclic timing and velocity template |
+| `displace(offset)` / `pocket(offset)` | `offset` time (`0s`) | Shifts note onsets ahead or behind the beat |
+| `rubato(amount, period)` | `amount` time (`25ms`), `period` `>= 1tick` (`8beats`) | Periodic expressive tempo ebb and flow |
+| `flam(offset, velocity)` | `offset` `>= 0s` (`25ms`), `velocity`/`vel` `0..2` (`55%`) | Adds a grace strike before each note |
+| `roll(subdivisions, start, end)` | `subdivisions`/`count` whole `2..64` (`4`), `start`/`end` `0..2` (`50%`, `100%`) | Subdivides notes into a ramped roll |
+| `dynamics(start, end)` | `start`/`from` (or `start .. end`), `end`/`to` `0..2` (`70%`, `100%`) | Scales velocity linearly across the scope |
+| `pedal(gap, level, cc = 64)` | `gap` `>= 0s` (`40ms`), `level`/`depth` `0..1` (`100%`), `cc` whole `0..127` (`64`) | Generates sustain/half-pedal CC lifts and presses |
+| `releases(offset, velocity, dur)` | `offset` semitones (`0st`), `velocity`/`vel` `0..2` (`45%`), `dur`/`duration` `>= 1ms` (`80ms`) | Emits release triggers after note-offs |
+| `vibrato(rate, depth, delay)` | `rate` `>= 0.01Hz` (`5.5Hz`), `depth` `>= 0c` (`25c`), `delay` `>= 0s` (`180ms`) | Adds delayed pitch-vibrato modulation |
+| `slur(glide)` | `glide` `>= 0s` (`35ms`) | Applies legato glide time across slurred notes |
+| `accent_bar_start(boost)` | `boost` `-1..1` (`12%`) | Boosts velocity on bar downbeats |
+| `smooth_velocity(weight)` | `weight` `0..1` (`50%`) | Blends each note's velocity toward its neighbors |
+
+- **User-defined modifier functions:** A pure `.mz` function passed in `with` position is lowered to the register-bytecode performance VM when its neighbor accesses are statically bounded (`E0550`-`E0555` if it exceeds step limits, reads out-of-bounds neighbors, or cannot lower).
+- **`std/perform.mz`:** Provides pattern helpers (`scale_gate`, `shift_by`, `spread`, `voice_top`, `release_notes`) and `with` preset builders (`humanize_tight`, `humanize_live`, `pocket_groove`, `groove_swing`, `strum_down`, `strum_up`, `legato_feel`, `accent_meter`) wrapping the built-in modifiers.
+- **Timing & polyphony guards:** A timing modifier pushing an onset before `0s` is clamped with `W0358` up to `50ms` and fails with `E0518` beyond `50ms`. Non-finite or `> 24h` performed times are `E0519`. Voice allocation keeps up to 16 LRU voices per part (`W0359` on steal). Note and voicing IDs are derived from structure (part, section occurrence, position, override index), so editing one part does not alter another part's humanization.
+
+### Scoped `override` & Boundary Policy
+
+```mz fragment
+override chorus#2 / gtr_rhythm [bars 7..9] {
+  score { | [^1 ^3 ^5]:h. r:q | * 2 }
+}
+
+override verse#1 / lead [bars 2..4, incoming = clip] {
+  score { | d4:w | e4:w | }
+}
+```
+
+- `[bars a..b]` is half-open and counted within the target section's own bar table (`E0363` if reversed or out of bounds; `E0364` on overlapping overrides; `E0360`/`E0361`/`E0362` for unknown section, occurrence, or part).
+- Overrides targeting `sec#k` apply on top of overrides targeting `sec`.
+- **Incoming sustains policy:** `[bars a..b, incoming = ring]` (the default) lets notes held from before the window keep ringing; `[bars a..b, incoming = clip]` (or `[incoming = clip]`) clips incoming sustains at the start of the override window. Any other attribute is `E0144`.
 
 ---
 
-## 5. Lexical-`node` Synthesis & Custom FX (`patch : Instrument` / `: Fx`)
+## 6. Lexical-`node` Synthesis & Custom FX (`patch : Instrument` / `: Fx`)
 
-`patch` defines polyphonic instruments (`: Instrument`) or stereo audio effects (`: Fx`, reading `audio.in_l` / `audio.in_r`) lowered to `PatchProgram` for both `VoicePatchKernel` and Cranelift `patch_jit`, with exact `SnapshotBlob` checkpoints and optional `oversample(2)` / `oversample(4)`:
+`patch` defines polyphonic instruments (`: Instrument`) or stereo audio effects (`: Fx`, reading `audio.in_l` / `audio.in_r`) lowered to `PatchProgram` and executed bit-identically by `VoicePatchKernel` and the Cranelift `patch_jit`, with interchangeable `SnapshotBlob` checkpoints and optional `oversample(2)` / `oversample(4)` (`E0243` for other factors):
 
 ```mz
 patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
@@ -115,61 +264,116 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
 }
 ```
 
-- **Context signals:** `audio.in_l`, `audio.in_r`, `note.freq`, `note.target_freq`, `note.vel`, `note.gate`, `note.age`, `note.brightness`, `note.pressure`, `note.expression`, `note.tuning`, `note.expr(slot)`, `song.beats`, `song.seconds`, `tempo`, `sample_rate`, `keys_held(gap = 50ms)`.
-- **Stateful `node` operators:** `osc.sine/saw/square/triangle`, `osc(wave, freq, duty, fm, phase)`, `noise.white`, `wavetable(frames, freq, position, warp_mode, warp)`, `shape(src, points, adaa = true)`, `bow_junction(...)`, `resonator(input, freq, decay)`, `waveguide.string(...)`, arbitrary feedback closure `delay.read(...)` + `delay.write(dl, input, ...)`, `filter.svf_lp/hp/bp`, `filter.one_pole_lp/hp`, `filter.allpass1`, `filter.notch`, `env.adsr`, `env.mseg`, `slew`, `hold`, `zone_reader`.
-- **Tempo-synced LFO & pure math:** `lfo.sync(rate_beats, wave = "sine"|"saw"|"square"|"triangle", phase = 0.0)`, `sin`, `cos`, `pi`/`tau`, `clamp`, `abs`, `recip`, `exp2`, `log2`, `sqrt`, `tanh`, `clip`, `detune`.
+- **Stateful operator placement:** Stateful operators (`osc`, `osc.*`, `noise.*`, `filter.*`, `waveguide.*`, `env.*`, `wavetable`, `shape`, `bow_junction`, `resonator`, `slew`, `hold`, `zone_reader`, `delay.read`, `delay.write`) may appear anywhere inside the right-hand side of a `node` or inside the `out` expression (including inline and nested). They are forbidden in `let` bindings and bare statements (`E0210`), except bare `delay.write(...)`. `delay.read(...)` must be the entire right-hand side of a `node` and must be written by exactly one `delay.write` (`E0238`-`E0240`).
+- **Parameter ranges & compile-time slots:**
+  - Patch parameter defaults and call-site values are checked against their declared type domain (`E0347`): `Ratio` `0..1`, `Freq` and `Time` `>= 0`, `Db` and untyped unbounded (the nominal knob scale is not a hard limit).
+  - Compile-time operator arguments (`env.adsr` times, `detune` cents, `clip` bounds, `delay.read` `max_s`, `keys_held` gap, `note.expr` slot, `bow_junction` friction constants, `zone_reader` channel, `oversample`, `delay.write` `damping` as a `0..1` retain fraction, `q`, `duty`, etc.) are range-checked as `E0246`. A patch parameter read in a compile-time slot or computed table is a compile-time parameter; automating it is `E0244`. Computed tables may not read patch signals (`E0248`) and must evaluate to valid tables (`E0247`).
+  - A patch program rejected by the engine or JIT is an error (`E0249`), never a silent fallback.
+- **Context signals:** `audio.in_l` (`audio.left`), `audio.in_r` (`audio.right`), `audio.sample_rate`, `note.freq`, `note.target_freq`, `note.vel` (`note.velocity`), `note.gate`, `note.age`, `note.brightness`, `note.pressure`, `note.expression`, `note.tuning`, `note.expr(slot)`, `song.beats`, `song.seconds`, `song.tempo`, `tempo`, `sample_rate`, `keys_held(gap = 50ms)`.
+- **Stateful operators:** `osc(wave, freq, duty, fm, phase)`, `osc.sine`, `osc.saw`, `osc.square`, `osc.triangle`/`osc.tri`, `noise.white`, `wavetable(frames, freq, position, warp_mode, warp)`, `shape(src, points, adaa = true)`, `bow_junction(...)`, `resonator(input, freq, decay)`, `waveguide.string(...)`, `delay.read(...)` + `delay.write(dl, input, ...)`, `filter.svf_lp`/`svf_hp`/`svf_bp`, `filter.notch`, `filter.one_pole_lp`/`one_pole_hp`, `filter.allpass1`, `env.adsr`, `env.mseg`, `slew`, `hold`, `zone_reader`.
+- **Phase functions & pure math:** `lfo.sync(rate_beats, wave = "sine"|"saw"|"square"|"triangle", phase = 0.0)`, `sin`, `cos`, `tanh`, `pi`/`PI`, `tau`/`TAU`, `min`, `max`, `clamp`, `clip`, `abs`, `recip`, `pow`, `exp`, `exp2`, `log`, `ln`, `log2`, `sqrt`, `db_to_lin`/`gain_of`, `lin_to_db`/`db_of`, `midi_to_hz`, `hz_to_midi`, `detune`.
 
 ---
 
-## 6. Routing, Automation, 40 Built-In Devices, & `check` Rules
+## 7. Routing, Automation, 42 Built-In Devices, & `check` Rules
 
 ```mz
+piece mix_and_checks_demo
 use "std/mix.mz" as mix
 
-let gtr_chain = [mix.hp(85Hz), amp.crunch(gain = 42%), mix.widen(1.25)]
+key E minor
+form verse:4 bridge:4 chorus:8 outro:4
 
-track gtr   = gtr_rhythm -> sampler.sfz("unreal/...", { max_voices: 256 })
-                         -> gtr_chain -> band_bus @ -4.5dB, pan = -0.35, sends = { verb_aux: -12dB }
-bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> master @ -1.0dB
+part bass_part : Mono {
+  score { | e2:w | * 20 }
+}
+part gtr_rhythm : Poly {
+  score { | [e3 b3 e4]:w | * 20 }
+}
+part lead_part in verse : Poly {
+  score { | g4:h a4:h | * 4 }
+}
+part lead_part in chorus : Poly {
+  score { | b4:h d5:h | * 8 }
+}
 
-automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
-automate verb_aux.gain = curve([[0beats, -96], [16beats, -12], [20beats, -96]], "step")
-mute [band_bus, verb_aux] during (at("chorus#2", 8, 4), at("outro", 1, 1))
-mute [band_bus] during window(at("bridge", 4, 4), at("chorus#2", 1, 1), ramp = 0.08beats, floor_db = -76dB)
+let gtr_chain = [mix.hp(85Hz), amp.crunch(drive = 42%).id("amp"), mix.widen(1.25)]
 
-check bass:   monophonic(1/32beats), range(Eb1..Eb2)
-check vocal:  prosody(max_phrase = 5.5s), range(G3..F5)
-check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
-check disjoint(verse_lead, chorus_lead)
+bus verb_aux = [fx.reverb(mix = 100%, size = 0.7)] -> master @ -12dB
+bus band_bus = [comp(threshold_db = -14dB, ratio = 2.0, sidechain = lead_trk @ -6dB)] -> master @ -1.0dB
+bus master   = [mix.hp(28Hz), fx.limiter(ceiling_db = -1.0dB)]
+
+track bass     = bass_part  -> synth.studio() -> band_bus @ -6.0dB
+track lead_trk = lead_part  -> synth.studio() -> band_bus @ -5.0dB
+track gtr      = gtr_rhythm -> synth.studio() -> gtr_chain
+                            -> band_bus @ -4.5dB, pan = -0.35, sends = { verb_aux: -12dB }
+
+automate gtr.amp.drive in chorus#1 [bars 1..9]: 42% -> 68% smooth
+automate verb_aux.gain_db = curve([[0beats, -96], [16beats, -12], [20beats, -96]], "step")
+mute [band_bus, verb_aux] during (at("chorus#1", 8, 4), at("outro", 1, 1))
+mute [band_bus] during window(at("bridge", 4, 4), at("chorus#1", 1, 1), ramp = 0.08beats, floor_db = -76dB)
+
+check bass:   monophonic(1/32beats), range(E1..E3)
+check lead_trk: range(G3..F5)
+check master: lufs(-14.0LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
+check disjoint(lead_part, rest(1beats)), "lead pattern check"
 ```
 
-### Multi-Pad `kit(...)` Routing, Sidechains, & Beat-Synced Time FX
+### Routing & Topology
 
-- **Per-pad `kit(...)` chains:** Each pad in `kit({ pad_name: { source, midi_note, gain_db, pan, choke_group, fx, sends } })` accepts any instrument source (`patch()`, `sampler.zones(...)`, `sampler.sfz(...)`, `synth.*`, or a sample path), optional per-pad `fx:` insert chains, and post-fader per-pad `sends:`.
-  - Simple patch/sample kits without per-pad FX, sends, zone sources, or per-pad taps stay on the single-kernel `synth.kit` fast path.
-  - Kits with per-pad FX, sends, non-patch sources, or `<track>.<pad>` taps compile cleanly to per-pad chains summing into `<track>.kit_sum` with deterministic cross-pad `choke_group` note truncation, per-pad sidechain taps (`sidechain: drums.kick`, `mix.duck(key = drums.kick)`), and per-pad automation (`drums.kick.eq.gain_db`, `drums.kick.gain_db`, `drums.snare.send.room`).
-- **Shared blackout / mute windows:** `mute [target_a, target_b, ...] during (start, end)` or `during window(start, end, ramp = 0.08beats, floor_db = -76dB)` splices a click-free unity mute stage ahead of each target's fader, composing orthogonally with existing `automate target.gain_db` curves. Pure curve-level composition is also available via `std/automation.mz` (`window`, `blackout`).
-- **Beat-synced FX parameters:** `fx.delay` (`time` / `time_s`) and `fx.stutter` (`slice` / `slice_s`) accept typed `beats` durations (e.g. `0.75beats`, `1/4beats`) automatically converted to seconds from the piece tempo, while raw seconds (`0.25s`, `250ms`) remain supported.
-- **External CLAP/VST3 plugins (`plugin(...)` / `clap(...)` / `vst3(...)`):** Accept `{ state, state_nih_json, offline, params, bend_range, keyswitch_mode, legato_notes, sidechain }`.
-  - `params` accepts both numeric CLAP IDs (`p<u32>`) and human parameter names resolved at load time (`MainThreadHost::resolve_param`).
-  - `state_nih_json` automatically frames a UTF-8 JSON document with the 8-byte little-endian `u64` length prefix required by `nih-plug` CLAP plugins (e.g. `json_encode(...)` + `part_lyrics(part)`).
-  - `automate <track>.<plugin>.<ParamName_or_pID>` resolves parameter names and `p<u32>` keys against the loaded plugin descriptor at runtime.
-  - Per-note `.express({ volume, pan, expression, tuning, vibrato, brightness, pressure })` lowers to per-note `CLAP_EVENT_NOTE_EXPRESSION` events, while `legato_notes: true` lowers slurred `NoteGlide` transitions to overlapping legato `NoteOn`/`NoteOff` pairs for sequential-syllable or monophonic legato synths.
+- **Track and bus outputs:** Every `track` and `bus` output (`-> <target>`) must name `master` or a declared `bus` (`E0320` with candidates if undeclared; `E0374` on duplicate track or bus name). `sends = { aux: -12dB }` targeting an undeclared bus creates an implicit bus routed to `master`.
+- **Master bus inserts:** Declaring `bus master = [ ... ]` installs an insert chain on the master bus.
+- **Multi-pad `kit(...)` chains:** Each pad in `kit({ pad_name: { source, midi_note, gain_db, pan, choke_group, fx, sends } })` accepts any instrument source (`patch()`, `sampler.zones(...)`, `sampler.sfz(...)`, `synth.*`, or a sample path), optional per-pad `fx:` insert chains, and post-fader per-pad `sends:`. Simple patch/sample kits stay on the single-kernel `synth.kit` fast path; kits with per-pad FX, sends, non-patch sources, or `<track>.<pad>` taps compile to per-pad chains summing into `<track>.kit_sum` with cross-pad `choke_group` truncation, per-pad sidechain taps (`sidechain: drums.kick`), and per-pad automation (`drums.kick.eq.gain_db`, `drums.kick.gain_db`, `drums.snare.send.room`).
+- **Shared mute windows:** `mute [target_a, target_b, ...] during (start, end)` or `during window(start, end, ramp = 0.08beats, floor_db = -76dB)` splices a click-free unity mute stage ahead of each target's fader (`E0308` for invalid windows), composing orthogonally with `automate target.gain_db`. Pure curve helpers live in `std/automation.mz` (`window`, `blackout`).
 
-### Canonical 40 Built-In Devices
+### Automation & Curve Shapes
 
-> **Experimental:** the physically modeled orchestral instruments (`synth.bowed_string`, orchestral `synth.waveguide` voices, `std/strings.mz`, `std/woodwinds.mz`) do not yet sound convincing. Do not use them in compositions; use sampled orchestral instruments (`packs/sonatina.mz`, `packs/vsco2.mz`).
+- **Ramps:** `automate <target> [in <section> [bars a..b]]: a -> b [linear|smooth|step]`
+  - `linear` (or omitted): straight line across the span.
+  - `smooth`: ease-in-out (smoothstep) ramp across the span.
+  - `step`: holds `a` across the span and jumps to `b` at the end.
+- **Curves:** `automate <target> = curve([[pos, val], ...], "linear"|"smooth"|"step")` (interpolation mode is case-sensitive). Positions are in `beats` (or plain beats) and must be in non-decreasing time order (`E0354`). Values share one dimension (`E0342`) and are read in the target parameter's unit. Non-curve values or bad ramp endpoints are `E0338`, empty curves `E0339`, unknown sections `E0343`, and invalid bar ranges `E0344`.
+- **Scope, tail, & timing:** An `automate` line without `in` covers the whole form (its `[bars a..b]` counts from bar 1 after any pickup). Automation breakpoints, mute windows, and `song.beats` continue through the export tail at the final tempo. When two `automate` lines on one parameter meet at a boundary, the later ramp wins regardless of declaration order. Scheduled automation (including `step` curves) is applied exactly at its frame; live parameter moves (desk gestures, live overrides, `Muz2.clap` host events) glide over `20ms`.
+- **`fx.rack` inner automation:** `automate <track>.<name>.<param>` or `<track>.<rack>.<name>.<param>` reaches devices inside an `fx.rack`. If more than one inner device shares `<name>`, the compiler reports `E0305` (give each device an explicit `.id("...")`).
 
-- **Instruments & Samplers (8):** `synth.studio`, `synth.drums`, `synth.waveguide`, `synth.kit` (`kit(...)`), `sampler.clean_strat`, `sampler.sfz` (`sampler.sfz(...)`), `sampler.dir`, `sampler.zones` (`sampler.zones(...)`), plus `vocal.synth` and hosted `plugin(...)`.
-- **Mix, Dynamics, & Routing (12):** `bus.stereo`, `fx.gain` (`gain_db`, `invert`), `fx.hp`, `fx.lp`, `fx.bp`, `fx.eq` (`bell`/`low_shelf`/`high_shelf`/`notch`), `fx.dynamic_eq`, `fx.comp` (downward + upward compression, `knee_db`, `mix`), `fx.limiter` (lookahead true-peak), `fx.gate`, `fx.transient`, `fx.rack` (`rack(branches, mods = [...])`).
-- **Time, Space, Modulation, & Color (19):** `fx.delay`, `fx.reverb`, `fx.convolution` (file or `plate_body_ir`/`modal_ir`/`minphase_ir`), `fx.spring`, `fx.chorus`, `fx.allpass`, `fx.pitch_shift`, `fx.freq_shift`, `fx.sympathetic`, `fx.granular`, `fx.stereo`, `fx.rotary`, `fx.amp_crunch`, `fx.drive`, `fx.tape`, `fx.bitcrusher`, `fx.envelope_filter`, `fx.morph_filter`, `fx.stutter`.
+### Device Constructors, Options, & External Plugins
+
+- **Validation:** Built-in device parameters are validated against their `DeviceSpec` unit (`E0346`), range (`E0347`, never clamped), and enum values (`E0348`). Unknown devices are `E0340`, unknown parameters `E0341`, and using an FX as an instrument (or vice versa) is `E0351`. `fx("<type_id>", ...)` constructs any registered device by canonical ID.
+- **Beat-synced FX parameters:** `fx.delay` (`time` / `time_s`) and `fx.stutter` (`slice` / `slice_s`) accept typed `beats` durations automatically converted from the piece tempo, alongside seconds (`0.25s`, `250ms`).
+- **`sampler.sfz`:** Takes one `.sfz` path and an optional record supporting `defines`, `source_overlays` (`overlays`), `articulations`, `default_articulation`, `max_voices`, `gain_db`, `release_s` (`release`), and `attack_ms` (`attack`). Negative `release_s`/`attack_ms` (default `-1`) preserve the SFZ program's envelope; positive values override every region's `ampeg_release`/`ampeg_attack` at load time (not automatable).
+- **External CLAP/VST3 plugins (`plugin(...)` / `clap(...)` / `vst3(...)`):** Require a bundle ID string and accept only `id`, `alias`, `state`, `state_nih_json`, `offline`, `legato_notes`, `glide_mode`, `bend_range` (`{ up, down }` or number), `keyswitch_mode`, `params`, `voice_mode`, `sidechain`, and `p<u32>` CLAP parameter keys. `params` and `automate <track>.<plugin>.<ParamName_or_pID>` accept both numeric `p<u32>` IDs and human parameter names resolved against the plugin descriptor. `state_nih_json` frames UTF-8 JSON with the 8-byte little-endian `u64` length prefix required by `nih-plug` CLAP plugins. Per-note `.express({ volume, pan, expression, tuning, vibrato, brightness, pressure })` lowers to `CLAP_EVENT_NOTE_EXPRESSION`; `legato_notes: true` lowers slurred glides to overlapping legato notes.
+- **Static coverage warnings (`mz check`):** `W0350` (external sample pack or plugin not installed on this machine), `W0351` (per-note expression lane ignored by the instrument), `W0352` (keyswitch selecting nothing), `W0353` (notes no sampler zone or kit pad answers), `W0357` (notes starting past the explicit tail).
+
+### Canonical 42 Built-In Devices
+
+Run `mz devices list` for the full parameter table and `mz devices inspect <id>` for scales and defaults.
+
+> **Experimental:** the physically modeled orchestral instruments (`synth.bowed_string`, orchestral `synth.waveguide` voices, `std/strings.mz`, `std/woodwinds.mz`) do not yet sound convincing. Prefer sampled orchestral instruments (`packs/sonatina.mz`, `packs/vsco2.mz`).
+
+- **Instruments, Samplers, & Vocal (10):** `synth.studio` (aliases `synth`, `studio_synth`), `synth.drums` (`drums.kit`, `drum_synth`), `synth.waveguide` (`waveguide`), `synth.bowed_string` (`bowed_string`), `synth.kit` (`kit(...)`), `sampler.clean_strat`, `sampler.sfz`, `sampler.dir`, `sampler.zones`, `vocal.synth` — plus hosted `plugin(...)` / `clap(...)` / `vst3(...)`.
+- **Mix, Dynamics, & Routing (12):** `bus.stereo`, `fx.gain` (`gain`), `fx.hp` (`hp`, `filter.hp`), `fx.lp` (`lp`, `filter.lp`), `fx.bp` (`bp`, `filter.bp`), `fx.eq` (`eq`: `bell`/`low_shelf`/`high_shelf`/`notch`), `fx.dynamic_eq` (`dynamic_eq`, sidechain-capable), `fx.comp` (`comp`: downward + upward compression, `knee_db`, `mix`, sidechain-capable), `fx.limiter` (`limiter`: lookahead true-peak), `fx.gate` (`noise_gate`), `fx.transient` (`transient`), `fx.rack` (`rack(branches, mods = [...])`).
+- **Time, Space, Modulation, & Color (20):** `fx.delay` (`delay`), `fx.reverb` (`reverb`), `fx.stage` (`stage` — scoring-stage acoustics insert: seating coordinates `stage_x`/`stage_y` scaled by `room_size`, virtual spot / Decca tree / outrigger mic array `spot_mix`/`tree_mix`/`outrigger_mix` with distance delays and air absorption, early reflections `early_mix`, and a late hall FDN `hall_mix`/`rt60_s`/`damping`/`width`/`gain_db`; `hall_mix = 0` keeps per-track positioning, `hall_mix = 1` feeds a shared hall), `fx.convolution` (`conv`, `convolution` — file or `plate_body_ir`/`modal_ir`/`minphase_ir`), `fx.spring` (`spring`), `fx.chorus` (`chorus`, `flanger`), `fx.allpass` (`allpass`), `fx.pitch_shift` (`pitch_shift`), `fx.freq_shift` (`freq_shift`), `fx.sympathetic` (`sympathetic`), `fx.granular` (`granular`), `fx.stereo` (`stereo`), `fx.rotary` (`rotary`), `fx.amp_crunch` (`amp`, `amp.crunch`), `fx.drive` (`drive`), `fx.tape` (`tape`), `fx.bitcrusher` (`bitcrusher`), `fx.envelope_filter` (`envelope_filter`), `fx.morph_filter` (`morph_filter`), `fx.stutter` (`stutter`).
+
+### `check` Rules & Boolean Assertions
+
+- **Targets (`check <target>: ...`):** `<target>` must be a `part`, `track`, declared or implicit `bus`, or `master` (`E0419` for unknown target). Score rules require a `part` or `track` (`E0420`).
+- **Comparators & bounds:** Every numeric bound honors the written comparator: `< x` / `<= x` (ceiling), `> x` / `>= x` (floor), or `a .. b` (inclusive window). Prefix comparators (`< x`, `> x`) are valid only as check-rule arguments (`E0135`). Writing a bare scalar where a bound is required is `E0415`. Bare scalars are accepted only for `prosody` `max_phrase`, `monophonic` `tolerance`, and `sub_mono_corr` `cutoff` (which also accepts `< x`). A bare number is read in the rule's own unit; wrong units are `E0414`, empty/out-of-range bounds `E0418`.
+- **Score rules** (evaluated on performed tones after `with` modifiers; `monophonic` overlap is measured in performed seconds):
+  - `prosody([max_phrase = 5.5s])` — maximum unbroken vocal phrase duration in seconds.
+  - `range(<bound Pitch>)` — performed pitch floor, ceiling, or window.
+  - `monophonic([tolerance = 0beats])` — maximum simultaneous note overlap (tolerance in beats).
+  - `overrun` / `sample_overrun` — checks held notes against `sampler.zones` WAV/FLAC recording lengths (warns on other instrument types).
+  - `zone_coverage` — verifies every note is covered by a zone of its `sampler.zones` instrument.
+- **Acoustic rules** (accept `scope = full | section | any | "section" | "section#k"`, default `any`; invalid scope or unknown section is `E0421`):
+  - `lufs(<bound LUFS>)`, `lra(<bound LU|dB>)`, `true_peak(<bound dBTP|dB>)`, `crest(<bound dB>)`, `ltas(lo..hi Hz, <bound dB>)`, `ms_ratio(<bound dB>)`, `sub_mono_corr(cutoff Hz | < cutoff Hz, <bound -1..1>)`, `stem_null(<bound dB>)` (compares against a reference WAV supplied via `mz check --audio --reference <target>=<file.wav>`).
+- **Boolean assertions (`check <expr> [, <message_expr>]`):** `<expr>` must evaluate to a boolean (`E0422`), and the optional message may be any expression evaluating to a string (`E0423`). A false assertion fails `mz check` (exit 1) while allowing `mz eval` and `mz render` to run. Rule lowering errors use `E0410`-`E0423` (evaluation errors in assertions report the evaluator's own diagnostic code, or `E0401` as fallback).
 
 ---
 
-## 7. Legacy Guard Diagnostics
+## 8. Legacy Guard Diagnostics
 
-Legacy `.muz` files and superseded constructs emit clear migration diagnostics:
+Legacy `.muz` files and superseded constructs emit migration diagnostics:
 
 - `E0001`: `.muz` file extension detected — migrate source files to `.mz`.
-- `E0002`: Legacy `phrase("...")` or `drum_grid("...")` detected — replace with typed `score { | ... | }` or `drums { | ... | }` blocks.
+- `E0002`: Legacy `phrase("...")` or `drum_grid("...")` call detected — replace with typed `score { | ... | }` or `drums { | ... | }` blocks (does not fire if the file defines its own `phrase` or `drum_grid`).
 - `E0120`: Legacy `gate <target>:` verification declaration detected — migrate to `check <target>:` (`gate` is reserved for DSP `note.gate`, note-duration `gate(...)`, and `fx.gate`).

@@ -1,39 +1,39 @@
-# `muz2` (`mz`) Clean-Sheet Architecture Specification
+# `muz2` (`mz`) Architecture Specification
 
-`muz2` is a typed musical score, performance, synthesis, and studio collaboration toolchain built around `.mz` source files and the `mz` CLI and `mz desk` companion UI.
+`muz2` is a typed musical score, performance, synthesis, and studio collaboration toolchain built around `.mz` source files, the `mz` CLI, and the `mz desk` companion UI.
 
 ---
 
 ## 1. `.mz` Concrete Syntax & Spine-First Modularity
 
-`.mz` promotes compact bar-delimited musical notation (`score { | ... | }`, `drums { | ... | }`, `harmony { ... }`) to first-class lossless CST syntax with `#{expr}` interpolation. Every note, chord bracket `[...]`, harmonic degree `^n`, tie `~>`, slur `(...)`, dynamic, and barline `|` is a typed syntax node with a stable `DefId` and `SourceSpanTable` entry.
+`.mz` promotes compact bar-delimited musical notation (`score { | ... | }`, `drums { | ... | }`, and bar-delimited `harmony` progressions) to first-class lossless CST syntax with `#{expr}` interpolation. Declarations carry structural `DefId` identities whose byte spans live in a separate `SourceSpanTable`, while compiled voicings and tones derive their `DefId`s structurally by hashing part name, placement scope (section occurrence or override), relative onset, voicing ordinal, and tone index rather than using a global counter—so editing one part does not perturb another part's identity or seeded humanization.
 
 ### Spine-First Multi-File Pieces
 
-A multi-file piece anchors its shared musical structure in `spine.mz` (or a single-file `piece.mz` header). Individual part files (`drums.mz`, `bass.mz`, `guitars.mz`, `vocals.mz`) bind automatically to that `FormSpine`, allowing `mz check bass.mz` or `mz render bass.mz` to succeed in isolation even while sibling part files have syntax or type errors.
+A multi-file piece anchors its shared musical structure in `spine.mz` (or a single-file `piece.mz` header). Individual part files (`drums.mz`, `bass.mz`, `guitars.mz`, `vocals.mz`) bind automatically to that `FormSpine` and share `spine.mz`'s own top-level `let`, `fn`, `patch`, and `asset` declarations, allowing `mz check bass.mz` or `mz render bass.mz` to succeed in isolation even while sibling part files have syntax or type errors.
 
 ```mz
 piece centrifuge
 
 meter 4/4, bridge#1: 7/8
 tempo 124bpm, outro#1: ramp(124bpm -> 98bpm)
-key   E minor
-form  intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4
+key E minor
+form intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4
 
-harmony verse  = | Em7 | Cmaj7 | G | D/F# | * 2
+harmony verse = | Em7 | Cmaj7 | G | D/F# | * 2
 harmony chorus = | Cmaj7 | D6 | Em9 | Bm7 | * 2
 
 patch glass_lead(cutoff: Freq = 1.8kHz, drive: Ratio = 25%) : Instrument {
-  node lfo  = osc.sine(5.2Hz)
+  node lfo = osc.sine(5.2Hz)
   node osc1 = osc.saw(note.freq * detune(+4c))
   node osc2 = osc.saw(note.freq * detune(-4c))
-  node flt  = filter.svf_lp((osc1 + osc2) * 0.5, cutoff + lfo * 180Hz, q = 0.8)
+  node flt = filter.svf_lp((osc1 + osc2) * 0.5, cutoff + lfo * 180Hz, q = 0.8)
   out stereo(tanh(flt * (1 + drive * 3)) * env.adsr(8ms, 180ms, 65%, 240ms))
 }
 
 part gtr_rhythm in chorus : Poly {
   score {
-    | [^1 ^3 ^5 ^7]:e. [:x]:s r:e [^1 ^3 ^5]:q | * 8
+    | [^1 ^3 ^5 ^7]:e. [:x]:s r:e [^1 ^3 ^5]:q r:q. | * 8
   }
   with strum(down 4ms), gate(78%)
 }
@@ -42,7 +42,7 @@ part lead_vox in chorus#1 : Vocal(voice = "alto_warm", mode = Melody) {
   score {
     | r:q e5:q( g5:q f#5:e e5:e) | d5:h. r:q |
   }
-  lyrics "hold lied ~ ~ ~ | home"
+  lyrics "hold on ~ ~ | home"
   with vibrato(rate = 5.4Hz, depth = 32c, delay = 220ms)
 }
 
@@ -52,61 +52,66 @@ override chorus#2 / gtr_rhythm [bars 7..9] {
   }
 }
 
-track gtr   = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
-                         -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB
-track vocal = lead_vox   -> vocal.synth()
-                         -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
+track gtr = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
+  -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB
+track vocal = lead_vox -> vocal.synth()
+  -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
 bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> master @ -1.0dB
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 
-check vocal:  prosody(max_phrase = 5.5s), range(G3..F5)
+check vocal: prosody(max_phrase = 5.5s), range(G3..G5)
 check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)
 ```
 
-### Static Units, Effects, & Two-Stage `patch` Semantics
+### Static Units, Effects, & `patch` Semantics
 
-1. **Dimensional Numerics:** `ScoreTick` (`CANONICAL_PPQ = 960_000`), `BarPos`, `Seconds`, `SongTime`, `Hz`, `Db`, `Ratio`, `Bpm`, and `Semitones` never coerce implicitly across dimensions. `TransportSlice` guarantees 1:1 unity between `ScoreTick` and quarter-beat positions.
-2. **Lexical `node` State Identity:** Inside `patch`, stateful operators require the `node` keyword, creating an explicit lexical handle and preserving referential transparency for pure `.mz` values and helper functions.
-3. **Static Effects & Bytecode Lowering:** Functions carry inferred effects (`pure`, module-header `asset`, or structural-ID-keyed `seed`) and lower to register bytecode over columnar score tables with statically bounded neighbor radius `r`.
+1. **Dimensional Numerics:** `ScoreTick` (`CANONICAL_PPQ = 960_000`), `BarPos`, `Seconds`, `SongTime`, `Hz`, `Db`, `Ratio`, `Bpm`, and `Semitones` never coerce implicitly across dimensions (cross-dimension arithmetic, comparisons, and `min`/`max`/`clamp` are errors). `TransportSlice` maps exact `ScoreTick` bounds (`start_tick`, `end_tick`) and quarter-beat positions to audio frames.
+2. **Lexical `node` State Identity:** Inside `patch`, stateful operators (`osc.*`, `noise.*`, `filter.*`, `waveguide.*`, `env.*`, `wavetable`, `shape`, `bow_junction`, `resonator`, `slew`, `hold`, `zone_reader`, `delay.read`, `delay.write`) may appear anywhere in the right-hand side of a `node` binding or inside the `out` expression (each call site allocates its own lexical state slot in left-to-right post-order). They are forbidden in `let` bindings and bare statements (`E0210`), except `delay.write(...)` as a bare statement. `delay.read(...)` must be the direct right-hand side of a `node` binding so `delay.write` can name it (`E0210`/`E0238`), and each such delay must be written once. Stateless phase functions (`sin`, `cos`, `lfo.sync`) are allowed everywhere.
+3. **Static Effects & Performance Bytecode Lowering:** Declarations and functions carry inferred effects (`pure`, `asset`, `seed` in `EffectSet`). In `muz-perform`, written voicing timing, built-in `with` modifiers (including `gate` and `strum`, in written order), and pure `.mz` modifier functions lower to register bytecode (`PerformProgram`) over a columnar `ToneTable` with statically bounded neighbour radius (`MAX_RADIUS = 8`; functions that cannot lower or read unbounded neighbours report `E0552`/`E0553`).
 
 ---
 
 ## 2. Three-Layer Semantic Core (`S → P → G`)
 
 1. **Layer `S` (`muz-score` — Symbolic Score & `FormSpine`):**
-   - `FormSpine` defines global sections, meters, tempo curves, and structured `ChordSpec` maps with optional lexical `(section_id, part_id)` `LocalTonalScope` overrides for polymetric and polychordal passages sharing the master `ScoreTick` clock.
-   - Score events preserve three orthogonal relationships:
-     - `VoicingId`: simultaneous chord onset group (including staggered `strum` attacks) so `PolyLegato` voice allocation never steals or glides between sibling chord tones.
+   - `FormSpine` defines global sections, meters (including mid-section meter changes), tempo curves, piece and per-section keys, optional `pickup` bars, and structured `ChordSpec` maps (including `NC`/`-`), with optional lexical `(section_id, part_id)` `LocalTonalScope` overrides for polymetric and polychordal passages sharing the master `ScoreTick` clock.
+   - Compiled score events (`ScoreEvent::Voicing`) preserve three orthogonal relationships:
+     - `voicing_id: DefId`: structural onset-group identity (including staggered `strum` attacks) so `PolyLegato` voice allocation never steals or glides between sibling chord tones.
      - `TieFrom { prev_tone, glide }`: explicit per-tone/per-string continuation edge supporting both monophonic slurs and multi-string chord-to-chord slides.
-     - `SyllableSpan`: independent prosodic span (`onset_consonants`, `nucleus_vowel`, `coda_consonants`), placing coda consonants on the final covered tone regardless of slurs or rearticulations.
+     - `SyllableSpan`: independent prosodic span (`onset_consonants`, `nucleus_vowel`, `coda_consonants`, plus `following` for multi-syllable words sung on one note, returned in order by `release_phones()`), placing coda and following syllables on the final covered tone regardless of slurs or rearticulations.
 2. **Layer `P` (`muz-perform` — Continuous Gesture Stream):**
-   - Lowers `S` into continuous `PerformedTone` and sample-accurate `GestureEvent` streams indexed by dense `ParamIdx(u16)` and structural `DefId`s. MIDI 1.0 (`u8` velocity/CC) is strictly an edge export/legacy-plugin adapter in `muz-interchange`.
-3. **Layer `G` (`muz-graph`, `muz-rt`, `muz-kernels`, `muz-plugins`):**
-   - One `DeviceSpec` schema registry drives `.mz` typechecking, runtime `ParamIdx` tables, `DeviceState`, `DAWProject`, `Muz2.clap`, and `mz desk` UI controls.
+   - Lowers `S` through its register bytecode VM (`PerformProgram` over `ToneTable`) into continuous `PerformedTone` and sample-accurate `GestureEvent` streams indexed by dense `ParamIdx(u16)` and structural `DefId`s, with deterministic least-recently-used voice allocation (up to 16 voices per part). MIDI 1.0 (`u8` velocity/CC) is strictly an edge export and plugin adapter in `muz-interchange` and `muz-plugins`.
+   - Scheduled automation (`linear`, `smooth`, `step`) is exact at its target frame with no smoothing; live parameter moves (`mz desk` knobs/faders, live overrides, and `Muz2.clap` host parameter events) share a single 20 ms glide policy (`LIVE_PARAM_RAMP_SECONDS` in `muz-types`).
+3. **Layer `G` (`muz-render`, `muz-graph`, `muz-rt`, `muz-kernels`, `muz-plugins`):**
+   - One `DeviceSpec` catalogue (`muz_types::BUILTIN_DEVICES`, 42 built-in devices) drives `.mz` typechecking (`muz-sema`/`muz-score`), kernel instantiation (`muz-kernels`), `DeviceState`/`DAWProject` (`muz-interchange`), `Muz2.clap` (`muz-clap`), `mz devices`, and `mz desk` UI controls.
+   - `muz-render` owns the single offline render pipeline (`CompiledWorkspace` → renderable topology → performed events and vocal requests → `muz-graph` executor via fallible `try_*` APIs → latency-aligned master, track stems, bus outputs, and node captures) shared by `mz render`, `mz stems`, `mz check --audio`, the `mz-daemon` worker, and `mz desk`'s offline renders. The desk's live playback engine keeps its own real-time block loop while building topology and events through `muz-render`.
 
 ---
 
 ## 3. Bidirectional Surface Lenses & Unified `Change`
 
-- **Three Static Invertibility Grades (`put`):**
-  1. `Iso`: direct CST token splice preserving formatting and comments (`GetPut` holds).
-  2. `Proj`: inserts or updates a scoped `override section#k / part [bars a..b]` block (`PutGet` holds), guarded by `BoundaryPolicy` (`CrossingSustainAmbiguity`) and `ControlOwner` (`SharedOwnerConflict`). Quantized sketches write `score` overrides by default; unquantized live takes bind module-header `.mid`/`.wv` `asset` files.
-  3. `Opaque`: pins an override against `SemanticHash` preconditions and flags `needs_generalize` for optional observational-equivalence-checked agentic folding.
-- **Unified Collaboration Store:** `.muzdesk/{notes,requests,answers,changes}/<ulid>.toml` stores immutable ULID records. Live `mz desk` playback, offline A/B bounces, and CAS-guarded `< 5 ms` `mz apply` evaluate the exact same `ChangeRecord`.
+- **Three Static Invertibility Grades (`LensKind` in `muz-score::lens`):**
+  1. `Iso`: direct CST token splice for literal track/bus levels (`gain_db`/`pan`) or device parameters, preserving formatting and comments (`GetPut` holds). A fader or pan written as a plain reference to a literal (`let` or record field in the same file) is edited at that literal; any other computed expression is refused (`ParamNotLiteral`) rather than replaced. Editing a bus fed by more than one track requires explicit bus acknowledgement (`ControlOwner::SharedBus` / `LensError::SharedOwnerConflict`).
+  2. `Proj`: inserts or updates a scoped `override section#k / part [bars a..b]` block (`PutGet` holds) for quantized score edits (`ScoreOverrideMode::QuantizedScore`; recorded audio/MIDI takes cannot be written back to source and are refused with `AssetTakeUnsupported`). Guarded by `BoundaryPolicy`: the language default lets incoming sustains keep ringing (`incoming = ring`); `ForbidCrossingSustains` refuses edits when tones sustain across the edit start (`LensError::CrossingSustainAmbiguity`), while `ClipIncomingSustainsAtStart` writes `[bars a..b, incoming = clip]` so incoming sustains stop at the boundary.
+  3. `Opaque`: pins a scoped override against the compiled event's `SemanticHash` precondition (checked at apply time; refused with `OpaquePreconditionFailed` if the source changed) and sets `needs_generalize` for optional equivalence-checked refactoring.
+- **Unified Collaboration Store:** `.muzdesk/{notes,requests,answers,changes}/<ulid>.toml` stores immutable ULID records (staged changes move to `changes/{applied,superseded,discarded}/` as their lifecycle progresses). A `ChangeRecord`'s `base_tree_digest` covers only the `.mz` files its target piece loads. Live `mz desk` audition, offline A/B renders, and CAS-guarded `mz apply` evaluate the exact same `ChangeRecord`; `mz apply` recompiles the edited piece before committing atomically (on a 32-part, 8-section, 16,384-note piece in a release build, single-part edits apply in roughly 18 ms and spine edits in roughly 160–200 ms).
 
 ---
 
-## 4. `#![no_std]` Real-Time Safety & Four-Tier Sub-Linear Rendering
+## 4. `#![no_std]` Real-Time Safety, Caching, & Isolation
 
-1. **Compile-Time Zero-Allocation Core (`muz-rt`):** `muz-rt` compiles under `#![no_std]` and `#![forbid(unsafe_code)]` without `alloc`, providing fixed-word `FadeMask<WORDS>` bitsets (256+ strips without bitshift overflow), `SnapshotBlob` flat arena checkpoints, and `PcmRingCursors` decoupling hardware callbacks by 1 period from worker threads.
-2. **Line-Shift-Invariant Query DB:** Byte spans reside solely in `SourceSpanTable`, so editing comments or whitespace above a declaration never invalidates `SemanticHash` memoization.
+1. **Compile-Time Zero-Allocation Core (`muz-rt`):** `muz-rt` compiles under `#![no_std]` and `#![forbid(unsafe_code)]` with no `alloc`, defining `AudioKernel`, `SnapshotBlob` (with `SnapshotReader`/`SnapshotWriter`), `ProcessStatus { tail: Tail::Sounding | Tail::Silent, latency_changed }`, stereo planar `AudioBlock` (no `sample_rate` field; sample rate comes solely from `AudioKernel::reset(sample_rate)` and constructors, while block size is configured at runtime via `GraphExecutor::set_block_frames`), and wait-free `PcmRingCursors` decoupling hardware callbacks by one period from worker threads.
+2. **Line-Shift-Invariant Query DB & `CompileSession`:** `QueryDb` (`muz-sema`) separates byte spans (`SourceSpanTable`) from span-free `SemanticHash` keys and memoizes declaration analysis across compiles, rebasing relative diagnostics onto shifted positions so editing comments or whitespace above a declaration recomputes nothing. `CompileSession` (`muz-score`) combines `QueryDb` with pure patch and part-body lowering memos; `mz-daemon` (up to 8 piece sessions), `mz desk`, and the collaboration store keep long-lived sessions per project, while one-shot CLI commands compile fresh.
 3. **Four-Tier Frame-Bounded `RenderHorizon`:**
-   - `ExactFiniteHistory { frames }`: exact window replay from `max(0, start - frames)`.
-   - `ExactCheckpoint { prefix_digest, max_interval_frames }`: exact restore from flat `SnapshotBlob` checkpoints on native synths, `voice_patch` interpreter/JIT, native FX, and native SFZ.
-   - `OpaqueCachedStem { input_digest }`: automatic bounded WavPack LRU stem memoization in `$XDG_CACHE_HOME/mz/stems/` for external CLAP/VST3 subgraphs (`--fresh` bypasses).
-   - `ApproximateAudition { pre_roll_frames, noise_floor_db }`: explicit `--preview` mode only, never used for master exports or `mz check --audio`.
-4. **Multi-Client Fenced Daemon (`muz-workspace`):** One `mz-daemon` serves `mz desk` and concurrent CLI invocations over `muz-proto`, fencing state changes with `(client_id, lease_epoch, expected_revision, op_id)` and running offline renders and plugin scans in supervised out-of-process workers.
+   - `ExactFiniteHistory { frames }`: exact window replay from `max(0, start - frames)` (FIR convolution and vocal playback).
+   - `ExactCheckpoint { prefix_digest, max_interval_frames }`: exact restore from flat `SnapshotBlob` checkpoints stored in a bounded LRU cache under `$XDG_CACHE_HOME/mz/checkpoints/` (1 GiB default budget, 8 s spacing, keyed by graph/event/source digests and build identity) across native synths, `voice_patch` interpreter and bit-identical Cranelift `patch_jit`, native FX, and native SFZ/samplers.
+   - `OpaqueCachedStem { input_digest }`: bounded WavPack LRU stem cache in `$XDG_CACHE_HOME/mz/stems/` (implemented in `muz-plugins`) for external CLAP/VST3 subgraphs (`--fresh` bypasses).
+   - `ApproximateAudition { pre_roll_frames, noise_floor_db }`: explicit `--preview` mode only (cold start 1 s before the section, re-attacking earlier notes and omitting earlier tails), never used for full renders or `mz check --audio`.
+4. **Multi-Client Fenced Daemon & Plugin Crash Isolation:**
+   - One `mz-daemon` (`crates/muz-workspace/src/bin/mz-daemon.rs`) serves `mz desk` and concurrent CLI commands over `$XDG_RUNTIME_DIR/mz/daemon.sock` (protocol v2), fencing collaboration mutations with independent edit and transport leases and `(client_id, lease_epoch, expected_revision, op_id)` (`FencedCommand`).
+   - Offline renders (`mz render`, `mz stems`, `mz check --audio`, `mz dawproject --stems`, external `mz devices inspect`, and `mz desk`'s saved-piece offline renders) run in supervised worker processes when attached to `mz-daemon` (a crashing plugin kills only the worker and reports `E0545` / `worker.crashed`). Without a daemon, offline CLI commands host external CLAP/VST3 plugins in an isolated child `mz plugin-host` process (reporting `E0532` on crash).
+   - Known limitation: `mz desk`'s live real-time playback engine (and in-process renders of unsaved edits) hosts external plugins inside the desk process, so a plugin crash during live playback can take the desk down. Missing or failing external plugins never substitute a built-in synth (`W0350` at static `mz check`, `E0532` at render).
 
 ---
 
@@ -114,19 +119,20 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
 
 | Crate | Layer / Responsibility | Key Contracts |
 | --- | --- | --- |
-| `muz-types` | Spine: dimensional units, `ScoreTick` (`960,000` PPQ), `FormSpine`, `DeviceSpec`, `RenderHorizon`, typed `GateMetric` / `FidelityIssue` | `#![no_std]` core + `alloc` schemas |
-| `muz-rt` | Spine: `#![no_std]` zero-alloc `AudioKernel`, `SnapshotBlob`, `FadeMask`, 1-period `PcmRingCursors` | Zero `std`, zero `alloc`, `#![forbid(unsafe_code)]` |
-| `muz-proto` | Spine: unified wire & `.muzdesk/<kind>/<ulid>.toml` schemas (`ChangeRecord`, `FencedCommand`) | Single protocol in-process & over `daemon.sock` |
-| `muz-syntax` | Lossless CST, modal `score` / `drums` / `harmony` lexer, `mz fmt` | Preserves trivia; rejects legacy `.muz` idioms cleanly |
-| `muz-sema` | Static unit/type/effect (`pure`, `asset`, `seed`) checker & line-shift-invariant query DB | `SourceSpanTable` separated from `SemanticHash` |
-| `muz-score` | Layer `S`: spine-first part binding, `VoicingId × TieFrom × SyllableSpan`, `Iso`/`Proj`/`Opaque` `put` lenses | Isolated single-part `mz check <part>.mz` |
-| `muz-perform` | Layer `P`: bounded-radius bytecode VM, continuous `PerformedTone` & `GestureEvent` lowering, polyphonic voice allocation | Enforces locality radius `r` |
-| `muz-graph` | Layer `G`: topological wave routing, latency compensation, `RenderHorizon` section/stem planner | Frame-bounded causal horizons |
-| `muz-kernels` | Native synths (`StudioSynth`, `Sampler`, 12k-region SFZ, lexical-`node` `voice_patch` + Cranelift `patch_jit`), waveguides, convolution, FX, `WavPack` | Implements `AudioKernel` + `SnapshotBlob` |
-| `muz-plugins` | Dedicated `main_thread` CLAP & VST3 host, dense `ParamIdx` queues, X11/Wayland editor bridge | Zero string lookups on audio threads |
-| `muz-gates` | Embedded CMUdict prosody/slur aligner, variable-speed `sample.overrun` integral, BS.1770 LUFS/LRA, 4x true-peak, LTAS, M/S, stem-null | Emits `Vec<GateMetric>` (`< 10 ms` static prosody) |
-| `muz-interchange` | Single-source `DeviceState`, `DAWProject` bundle exporter, SMF loss-reporting adapter | `--strict` gates strictly on `Approximated`/`Dropped` |
-| `muz-workspace` | Multi-client lease-fenced `mz-daemon`, shm ring, out-of-process render/scan workers, bounded LRU `~/.cache/mz/{stems,vocals}`, anchor `rebase` | Supervised worker crash isolation |
-| `muz-clap` | `Muz2.clap` (`com.plausiblyreliable.muz2.{instrument,fx}`) | Shares `muz-kernels` + `muz-rt` directly |
-| `muz-sketch` / `muz-kb` / `muzdesk` | Native `rune` + `wgpu` studio companion (`mz desk`), `FormSpine` sketch roll, virtual keyboard, A/B/X comparator | Headless `--check-render` verification |
-| `muz-cli` | Single `mz` binary (`check`, `eval`, `fmt`, `render`, `stems`, `dawproject`, `vocals`, `devices`, `desk`, `note`, `request`, `stage`, `apply`, `docs`) | In-process or daemon-attached execution |
+| `muz-types` | Spine: dimensional units, `ScoreTick` (`960,000` PPQ), `FormSpine`, `BUILTIN_DEVICES` (42 `DeviceSpec`s), `RenderHorizon`, `LIVE_PARAM_RAMP_SECONDS`, `DiagCode` registry, `GateMetric` / `FidelityIssue` | `#![no_std]` core + `alloc` schemas |
+| `muz-rt` | Spine: `#![no_std]` zero-alloc `AudioKernel`, `SnapshotBlob`, `ProcessStatus`/`Tail`, stereo `AudioBlock`, 1-period `PcmRingCursors` | Zero `std`, zero `alloc`, `#![forbid(unsafe_code)]` |
+| `muz-proto` | Spine: unified wire (`DaemonRequest`/`DaemonResponse`, protocol v2) & `.muzdesk/<kind>/<ulid>.toml` schemas (`ChangeRecord`, `FencedCommand`, `ShmTelemetrySnapshot`) | Single protocol in-process & over `daemon.sock` |
+| `muz-syntax` | Lossless CST, modal `score` / `drums` / `harmony` lexer & parser, `mz fmt` | Token-and-comment-verified formatting; rejects legacy `.muz` idioms |
+| `muz-sema` | Static unit/type/effect (`pure`, `asset`, `seed`) checker, lexical-`node` `patch` lowering, line-shift-invariant `QueryDb` | `SourceSpanTable` separated from `SemanticHash` |
+| `muz-score` | Layer `S`: spine-first part binding, `CompileSession`, structural `DefId`s, `ScoreEvent::Voicing` × `TieFrom` × `SyllableSpan`, `Iso`/`Proj`/`Opaque` `put` lenses | Isolated single-part `mz check <part>.mz`; embedded `std/`/`packs/` fallback |
+| `muz-perform` | Layer `P`: register bytecode VM (`PerformProgram` over `ToneTable`, `MAX_RADIUS = 8`), built-in & pure `.mz` modifiers in written order, `PerformedTone` & `GestureEvent` lowering, LRU voice allocation | Statically bounded neighbour radius; deterministic voice stealing |
+| `muz-render` | Unified offline render pipeline: score → renderable topology → performed events & vocals → fallible `muz-graph` execution → latency-aligned captures | Shared by `render`, `stems`, `check --audio`, daemon workers, and desk offline renders |
+| `muz-graph` | Layer `G`: topological wave routing, runtime block sizing (`set_block_frames`), latency compensation, `RenderHorizon` planner, bounded on-disk `CheckpointStore` | Fallible `try_*` executor API; frame-bounded causal horizons |
+| `muz-kernels` | Native synths (`StudioSynth`, `Sampler`, native SFZ, `synth.bowed_string`, `voice_patch` interpreter & bit-identical Cranelift `patch_jit`), waveguides, convolution, `fx.stage`, FX, WavPack | Implements `AudioKernel` + `SnapshotBlob` |
+| `muz-plugins` | Dedicated `main_thread` CLAP & VST3 host, child-process `mz plugin-host` isolation (`IsolatedPluginKernel`), dense `ParamIdx` queues, X11/Wayland editor bridge, bounded LRU caches (`$XDG_CACHE_HOME/mz/{stems,vocals}`), JSON-stdio vocal runner | Zero string lookups on audio threads; owns stem & vocal LRU caches |
+| `muz-gates` | Embedded CMUdict prosody/slur aligner, variable-speed `sample.overrun` integral, `zone_coverage`, BS.1770 LUFS/LRA, 4x true-peak, 1/3-octave LTAS, M/S, `stem_null` | Emits typed `Vec<GateMetric>` with source locations & details |
+| `muz-interchange` | Single-source `DeviceState`, `DAWProject` exporter, SMF exporter & `mz import midi` reader/part writer | Graded `Exact`/`Approximated`/`Dropped` `FidelityReport`; `--strict` gates on non-`Exact` |
+| `muz-workspace` | Multi-client lease-fenced `mz-daemon` binary, journalled `.muzdesk/` store, OFD-locked `telemetry.shm`, supervised worker pool, anchor `rebase` | Supervised crash isolation for daemon renders/scans |
+| `muz-clap` | `Muz2.clap` (`com.plausiblyreliable.muz2.{instrument,fx}`) | Shares `muz-kernels`, `muz-rt`, and 20 ms live-ramp policy |
+| `muz-sketch` / `muz-kb` / `muzdesk` | Native `rune` + `wgpu` studio companion (`mz desk`), `FormSpine` sketch roll, virtual & ALSA MIDI keyboard, honest A/B/X comparator | Headless `--check-render` (GPU required) & `--check-engine` |
+| `muz-cli` | Single `mz` binary (`check`, `eval`, `fmt`, `render`, `stems`, `dawproject`, `import`, `vocals`, `devices`, `desk`, `note`, `request`, `stage`, `apply`, `changes`, `docs`) | Auto-attaches to `mz-daemon` or runs in-process (isolated plugins via `mz plugin-host`) |

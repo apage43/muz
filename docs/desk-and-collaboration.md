@@ -1,21 +1,25 @@
 # `mz desk` & Multi-Client Collaboration Reference
 
-`mz desk` is a native GPU studio companion (`rune` + `wgpu`) that edits `.mz` pieces non-destructively through bidirectional lenses, shares a single lease-fenced `mz-daemon` with CLI invocations, and persists studio collaboration records in `.muzdesk/`.
+`mz desk` is a native GPU studio companion (`rune` + `wgpu`) that edits `.mz` pieces non-destructively through bidirectional lenses, attaches to a per-project lease-fenced `mz-daemon` shared with `mz` CLI invocations, and persists studio collaboration records in `.muzdesk/`.
 
 ---
 
 ## 1. `mz desk` Workspace Layout
 
-1. **Top Transport & Revision Bar:**
-   - Displays `piece_name`, `bar:beat` + `Seconds` readout, active `Meter` & `Tempo` badge, workspace revision / lease epoch, `silent (no audio)` indicator when launched with `--silent`, and the A/B/X blind listening switcher.
-2. **Main Center Workspace:**
-   - **`FormSpine` Arrangement Timeline:** Section markers, chord ruler (`ChordSpec`), per-track lanes, and real-time peak meters read lock-free from `ShmTelemetrySnapshot`.
-   - **Harmonic Sketch Roll (`muz-sketch`):** Switchable `Chromatic`, `ScaleDegree`, and `ChordDegree` coordinate spaces resolved directly from `FormSpine::key` and `FormSpine::chord_at`, with `ScoreTick` grid snapping and incoming-sustain boundary indicators.
-   - **Signal-Flow & Channel-Strip Mixer Dock:** Generated directly from `DeviceSpec` (`ParamScale`, `automatable`, `per_voice`), showing per-strip M/S/Pan faders and `RenderHorizon` badges (`ExactCheckpoint`, `OpaqueCachedStem`).
-3. **Right Collaboration & CST Inspector Rail:**
-   - Displays active `.muzdesk/{notes,requests,changes}` cards, lens grade badges (`Iso`, `Proj`, `Opaque`), and live CST diff previews before applying.
-4. **Bottom Virtual Keyboard Strip (`muz-kb`):**
-   - Embedded QWERTY/isomorphic & piano controller with `BaseOctave`, velocity layers, sustain latch, and chord-degree mode.
+1. **Top Transport & Workspace Bar:**
+   - Piece/library switcher (additional library roots can be configured via `MUZ_LIBRARY`), transport controls (`Play`/`Pause`, `Loop`, `Follow`), `bar:beat` + `Seconds` readout, active section/chord/meter/tempo context readout, live stereo master meter, playhead lyric readout when vocal parts carry lyrics, the A/B/X render-comparison pill when comparing rendered clips, and workspace tabs (`Mix`, `Flow`, `Sketch`, `Keys`, `Source`, `Review`).
+2. **Center Stage & Bottom Dock:**
+   - **Arrangement (`Timeline`) or `Source` Stage:** `FormSpine` section markers, chord ruler (`ChordSpec`), and per-track lanes with live peak meters, or a full-stage `.mz` source browser (`This piece`, `Project modules`, `Standard library`) with pending-edit diff previews.
+   - **Bottom Dock (one at a time, resizable):**
+     - **`Mix`:** Channel strips built from `DeviceSpec` (`ParamScale`, `automatable`, `per_voice`) with relative-drag faders, pans, M/S toggles, a pinned Master strip, and `Render & Play`. Strip faders and pans stage `gain_db`/`pan` on the track or bus; device knobs stage `DeviceSpec` parameter IDs on `<track>.instrument`, `<track>.<insert>`, or `<bus>.<insert>`.
+     - **`Flow`:** Hierarchical signal-flow `List` and `Graph` views (`Piece → Bus → Track Chain`), per-node CPU % (sampled 1 block in 8 during live playback), and background `Freeze`/`Unfreeze`.
+     - **`Sketch` (`muz-sketch`):** Switchable `Chromatic`, `ScaleDegree`, and `ChordDegree` coordinate spaces resolved from `FormSpine::key` and `FormSpine::chord_at`, with exact `ScoreTick` grid snapping and incoming-sustain boundary indicators.
+3. **Right Rail (`Review` or `Inspector`):**
+   - **`Review`:** Lists all listening requests (`To answer`), `Notes`, and pending `Edits` from `.muzdesk/` with plain-language edit classifications (`Value edit`, `Passage rewrite`, `Pinned` — corresponding internally to `Iso`, `Proj`, `Opaque`), live `.mz` diff previews, per-card or batch **Apply all** (rebasing remaining edits between applies and reporting any edit that cannot apply), **Discard**, and loudness-matched A/B/X comparison (missing candidate audio disables Compare; X is drawn randomly from A or B per trial with X's loudness hidden until reveal).
+   - **`Inspector`:** Device parameter controls and state for the selected track or bus device.
+4. **Optional Bottom Virtual Keyboard Strip (`muz-kb`) & Persistent Status Bar:**
+   - Embedded QWERTY/isomorphic & piano controller with `BaseOctave`, velocity layers, sustain latch, and scale/chord guides. Hardware MIDI input can be attached with `mz desk --midi-in [SOURCE]` (notes and sustain play the selected track; unsupported messages such as pitch bend are reported).
+   - Persistent status bar showing background job progress, daemon/telemetry status, `No audio output` when launched with `--silent`, the store's `Revision N` (`0` before any apply), `Auto-reload`, and live CPU / sample rate / underrun readout.
 
 ### Headless Visual Verification
 
@@ -25,47 +29,59 @@ Automated checks never open desktop windows or hardware audio devices:
 mz desk <piece_dir> --silent --check-render /tmp/desk_check.png
 ```
 
+`--check-render` renders on `wgpu` with no software fallback (exiting non-zero without writing a file if GPU rendering or PNG output fails). Valid `--scene <name>` values are `default`, `auto-lanes`, `playing-meters`, `mix-view`, `signal-flow`, `signal-flow-graph`, `sketch-keys`, `review-abx`, `source-view`, and `switcher`.
+
+### Live Engine, Telemetry, & Plugin Isolation Scope
+
+- **Offline vs. live plugin hosting:** On start, `mz desk` attaches to the project's `mz-daemon`, spawning one if none is running (`$MZ_DAEMON`, sibling `mz-daemon`, or `mz-daemon` on `PATH`; `--no-daemon` keeps renders in-process). Offline renders of the saved piece (`Freeze`, `Render & Play`, and the A side of A/B) run in supervised `mz-daemon` workers, so a crashing plugin ends only the worker. Renders of unsaved edits (including the B side of A/B) and the live real-time playback engine run inside the desk process: external CLAP/VST3 plugins hosted during live playback can crash the desk process (known limitation).
+- **Live playback behavior:** Continuous live parameter moves (desk knobs and faders) glide over 20 ms (`LIVE_PARAM_RAMP_SECONDS`), while scheduled automation is exact at its frame. Live seeks continue held notes from checkpoints except in pieces with hosted external plugins. Per-node CPU meters sample 1 block in 8.
+- **Meter telemetry:** Inside `mz desk`, the audio producer thread publishes meter frames to the UI through a mutex-guarded `SharedTelemetry` snapshot. For cross-process monitoring, the desk creates `$XDG_RUNTIME_DIR/mz` (mode `0700`) and acquires an exclusive OFD lock on `$XDG_RUNTIME_DIR/mz/telemetry.shm` to publish `ShmTelemetrySnapshot` frames (`mz-daemon` publishes idle frames only when no engine holds the lock; `mz-daemon --status` reports `Live`, `Idle`, or `Stale`). Daemon offline render workers publish progress in a per-job `progress.shm` file in their capture directory, which the desk reads for its status bar.
+
 ---
 
 ## 2. Unified `.muzdesk/` Collaboration Store
 
 All collaboration artifacts are immutable ULID TOML records under `.muzdesk/` matching `muz-proto`:
 
-| Directory | Record Type | Role |
+| Path | Record Type | Role |
 | --- | --- | --- |
 | `.muzdesk/notes/<ulid>.toml` | `NoteRecord` | Composer or mix notes anchored to `base_revision`, `section`, `span`, `part_id`, and optional `attached_changes`. |
 | `.muzdesk/requests/<ulid>.toml` | `RequestRecord` | Loudness-matched A/B listening checkpoints with `RequestCandidate` audio paths and recommendation flags. |
 | `.muzdesk/answers/<ulid>.toml` | `AnswerRecord` | Human listener decision referencing `request_ulid`, `chosen_candidate_id`, and optional comment. |
-| `.muzdesk/changes/<ulid>.toml` | `ChangeRecord` | Staged `ParamOverrideOp` and `ScoreOverrideOp` mutations pinned to `base_revision` and `base_tree_digest`. |
+| `.muzdesk/changes/<ulid>.toml` | `ChangeRecord` | Staged `ParamOverrideOp` and `ScoreOverrideOp` mutations pinned to `base_revision`, `base_tree_digest` (covering only the `.mz` files loaded by `target_file`), optional `target_file`, and `acknowledged_shared_buses`. |
+| `.muzdesk/changes/{applied,superseded,discarded}/<ulid>.toml` | `ChangeRecord` | Immutable records moved out of `changes/` once applied, superseded by a newer edit to the same control (`replace`), or withdrawn (`discard`). |
 
-Live audition in `mz desk`, offline A/B renders, and `mz apply <ulid>` all evaluate the exact same `ChangeRecord` through the compiler pipeline.
+`state.toml` tracks the workspace revision counter and lifecycle sets, `pending.json` journals in-flight commits, and `tmp/` holds atomic-write staging files.
+
+Live audition in `mz desk`, offline A/B renders, and `mz apply <ulid>` all evaluate the exact same `ChangeRecord` through the compiler pipeline. A repeated move on one control stages a new record and marks the previous one superseded; moving a control back to its source value or clicking Discard withdraws the pending record into `changes/discarded/`. From the CLI, `mz stage` validates anchors, `--from` values, and `--acknowledge-bus` before writing; `mz changes list [--all]` inspects records and tree freshness; `mz changes rebase` re-stages stale records; `mz changes discard <ulid>` withdraws one; and `mz apply <ulid>` commits it. `mz desk` rescans `.muzdesk/` on a background thread and keeps one `CompileSession` per piece.
 
 ---
 
 ## 3. Bidirectional Lenses (`Iso`, `Proj`, `Opaque`)
 
-When `mz apply` writes a `ChangeRecord` back to `.mz` source files, the lens engine classifies every edit statically:
+When `mz apply` (or the desk's apply action) writes a `ChangeRecord` back to `.mz` source files, the lens engine classifies every edit statically, recompiles the edited piece to verify that it compiles and produces the staged value, and commits atomically (preserving permissions/ownership/xattrs and refusing hard-linked targets):
 
-1. **`Iso` (Isomorphic CST Splice):** Direct literal token update (such as a track gain or parameter value) preserving all comments and whitespace (`GetPut` holds).
-2. **`Proj` (Scoped Projection Override):** Inserts or updates an `override <section>#<k> / <part> [bars a..b]` block (`PutGet` holds).
-   - Guarded by `BoundaryPolicy`: defaults to `ForbidCrossingSustains` (`LensError::CrossingSustainAmbiguity`) unless explicitly clipped (`ClipIncomingSustainsAtStart`).
-   - Guarded by `ControlOwner`: rejects unacknowledged edits on shared buses (`LensError::SharedOwnerConflict`).
-   - Quantized sketches emit `score { ... }` overrides (`QuantizedScore`); unquantized live takes bind module-header `.mid`/`.wv` `asset` declarations (`AssetMidiTake` / `AssetAudioTake`).
-3. **`Opaque` (Pinned Override):** Pins a `SemanticHash`-checked override when a generative rule cannot invert automatically, marking `needs_generalize` for optional equivalence-checked refactoring.
+1. **`Iso` (Isomorphic CST Splice):** Direct literal token update for track/bus `gain_db`/`pan` or device parameters (inserting a named argument when omitted), preserving all comments and whitespace (`GetPut` holds). A fader or pan whose level is a plain reference to a literal (`let` or record field in the same file) is edited at that literal; any other computed expression is refused (`ParamNotLiteral`), never replaced with a literal.
+   - Guarded by `ControlOwner`: editing a bus fed by more than one track is refused (`LensError::SharedOwnerConflict`) unless acknowledged (`--acknowledge-bus <bus>` on `mz stage`, or via bus-strip editing in `mz desk`).
+2. **`Proj` (Scoped Projection Override):** Inserts or updates an `override <section>#<k> / <part> [bars a..b]` block (`PutGet` holds) for quantized score edits (`ScoreOverrideMode::QuantizedScore`; recorded MIDI/audio takes cannot be bound to a part in `.mz` and are refused with `AssetTakeUnsupported`).
+   - Guarded by `BoundaryPolicy`: the `.mz` language default lets incoming sustains keep ringing (`incoming = ring`). A change record requesting `BoundaryPolicy::ForbidCrossingSustains` is refused (`LensError::CrossingSustainAmbiguity`) if notes sustain across the edit start boundary. A record requesting `BoundaryPolicy::ClipIncomingSustainsAtStart` (the default set by `mz desk`'s sketch roll, toggleable per window) writes `[bars a..b, incoming = clip]` on the override so incoming sustains stop at the window start.
+3. **`Opaque` (Pinned Override):** Verifies the compiled event's `SemanticHash` precondition at apply time (refusing with `OpaquePreconditionFailed` if the source event changed) and flags `needs_generalize` for optional equivalence-checked refactoring.
 
 ---
 
 ## 4. Multi-Client `mz-daemon` & CAS Fencing
 
-A single `mz-daemon` process serves `mz desk` and concurrent `mz` CLI commands over `$XDG_RUNTIME_DIR/mz/daemon.sock`, isolating offline renders and plugin scans in supervised out-of-process workers.
+A single `mz-daemon` process per project root serves `mz desk` and concurrent `mz` CLI commands (`apply`, `render`, `check --audio`, `stems`, external `devices inspect`, `changes rebase`) over `$XDG_RUNTIME_DIR/mz/daemon.sock` (protocol v2; lock file `$XDG_RUNTIME_DIR/mz/daemon.lock`), isolating offline renders and plugin inspections in supervised out-of-process workers.
 
-Every mutating or transport command carries a `FencedCommand`:
+- **Attach behavior:** Supported CLI commands attach automatically when a daemon serves the project and run in-process otherwise. `--daemon` requires a matching daemon (`E0540` when absent, `E0541` when serving another project); `--no-daemon` forbids attaching (`mz apply --no-daemon` fails with `E0542` if a daemon serves the project, so edit leases cannot be bypassed). Static `mz check` and built-in device inspection never contact a daemon unless `--daemon` is passed.
+- **Supervised worker errors:** A crashing worker kills only itself and reports `E0545` (`worker.crashed` with stderr tail); timeouts, panics, protocol errors, spawn failures, and client disconnects report typed codes (`worker.timeout`, `worker.panicked`, `worker.protocol`, `worker.spawn`, `worker.cancelled`).
+- **Leases & `FencedCommand`:** Client IDs bind to their socket connection via `Hello` (with a client label such as `mz desk (pid N)`); closing the connection releases all of its leases. Edit and transport leases have independent epochs. `StageChange`, `ApplyChange`, and `RebaseChanges` require the edit lease and carry:
 
 ```text
 (client_id, lease_epoch, expected_revision, op_id)
 ```
 
-- **Idempotency:** Retried commands with an already-retired `op_id` return `FenceVerdict::IdempotentDuplicateIgnored`.
-- **Lease & Revision Checks:** Stale `lease_epoch` or `expected_revision` values fail cleanly (`FenceError::StaleLeaseEpoch`, `FenceError::StaleRevision`).
-- **CAS Protection on `mz apply`:** Refuses writes when another client holds an active edit lease (`FenceError::ActiveAgentLease`) or when target `.mz` files changed since `base_tree_digest` (`FenceError::DirtySourceTreeMismatch`), allowing safe `rebase` before retrying.
-- **Shared Vocal Cache & Piece-Local `vocals.json`:** `mz desk` shares the exact same 48 kHz vocal request builder, `<piece_root>/vocals.json` discovery, and `$MZ_VOCAL_CACHE_DIR` / `$XDG_CACHE_HOME/mz/vocals/` phrase cache as `mz vocals` and `mz render`. On live piece open, `mz desk` immediately assembles any cached external phrases (resampling in memory if hardware audio runs at another sample rate) and uses fast formant previews only for uncached phrases without blocking load or evicting external phrases.
+- **Idempotency & Reuse Guard:** Retried commands with an already-retired `op_id` return `FenceVerdict::IdempotentDuplicateIgnored`; reusing an `op_id` for a different command is refused (`fence.op_id_reused`).
+- **Lease & Revision Checks:** Stale `lease_epoch` or `expected_revision` values fail cleanly (`FenceError::StaleLeaseEpoch`, `FenceError::StaleRevision`). Notes, requests, and answers are unfenced immutable ULID records.
+- **CAS Protection on `mz apply`:** Refuses writes when another client holds an active edit lease (`FenceError::ActiveAgentLease`, naming the holder) or when target `.mz` files changed since `base_tree_digest` (`FenceError::DirtySourceTreeMismatch`), allowing safe `mz changes rebase` before retrying.
+- **Shared Vocal Cache & Piece-Local `vocals.json`:** `mz desk` shares the same 48 kHz vocal request builder, `<piece_root>/vocals.json` discovery, and `$MZ_VOCAL_CACHE_DIR` / `$XDG_CACHE_HOME/mz/vocals/` phrase cache as `mz vocals` and `mz render`. On live piece open, `mz desk` assembles any cached external phrases immediately (resampling in memory if hardware audio runs at another sample rate) and uses fast formant previews only for uncached phrases without blocking load or evicting external phrases.

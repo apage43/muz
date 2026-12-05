@@ -14,8 +14,6 @@
 #   CARGO_PROFILE_DEV_DEBUG  default: 0
 #   CHECK_NICE               niceness for every step, default: 10
 #   CHECK_BASE               ref that --quick diffs against, default: main
-#   MZ_DOCS_TESTS            1 (default) checks the ```mz blocks of the docs;
-#                            0 skips them
 #
 # Every step runs headless with a private XDG_RUNTIME_DIR and XDG_CACHE_HOME,
 # so the check never touches the user's daemon sockets, shared memory or
@@ -136,9 +134,7 @@ step "cargo build"
 run cargo build --workspace --all-targets
 
 step "cargo test"
-# The docs harness (```mz blocks of README.md and docs/) is on by default;
-# MZ_DOCS_TESTS=0 skips it while the docs are being rewritten.
-run env MZ_DOCS_TESTS="${MZ_DOCS_TESTS:-1}" cargo test --workspace --no-fail-fast
+run cargo test --workspace --no-fail-fast
 
 step "python vocal worker tests"
 run python3 scripts/test_mz_vocal_worker.py

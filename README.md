@@ -54,15 +54,15 @@ Larger pieces split cleanly across multiple files around a shared `spine.mz` (ho
 ## Why code-first (and why pair it with agents & `mz desk`)
 
 - **One source of truth from notes to master.** Composition, performance shaping, custom synthesis patches, SFZ/multi-zone samplers, hosted CLAP/VST3 state, bus/sidechain routing, automation, and vocal lyrics all live in `.mz` files that diff cleanly in Git.
-- **Fast, deterministic verification.** `mz check` validates syntax, dimensional units (`Hz`, `dB`, `ms`, `bpm`, `LUFS`), voice/range/monophony rules, sample tail overruns, and English lyric prosody (embedded CMUdict) in milliseconds without rendering audio. `mz check --audio` renders and measures ITU-R BS.1770 loudness, loudness range, 4x true peak, crest factor, spectral band energy (LTAS), mid/side ratio, sub-bass phase correlation, and stem-null diffs.
-- **Sub-linear section renders and caching.** Native tracks checkpoint state bit-accurately and external plugin tracks cache content-addressed WavPack stems under `$XDG_CACHE_HOME/mz/stems/`, so `mz render --section chorus#2` iterates quickly without re-rendering from bar 1.
+- **Fast, deterministic verification.** `mz check` validates syntax, dimensional units (`Hz`, `dB`, `ms`, `bpm`, `LUFS`), voice/range/monophony rules, sampler zone coverage and sample tail overruns, and English lyric prosody (embedded CMUdict) without rendering audio. `mz check --audio` renders and measures ITU-R BS.1770 loudness, loudness range, 4x true peak, crest factor, spectral band energy (LTAS), mid/side ratio, sub-bass phase correlation, and `stem_null` diffs against `--reference` WAVs.
+- **Exact section renders and caching.** Native tracks checkpoint `SnapshotBlob` state under `$XDG_CACHE_HOME/mz/checkpoints/` and external plugin tracks cache content-addressed WavPack stems under `$XDG_CACHE_HOME/mz/stems/`, so `mz render --section chorus#2` produces output sample-identical to the full render without re-rendering from bar 1 when cached.
 - **Human-in-the-loop studio companion (`mz desk`).** A native GPU UI (`rune` + `wgpu`) provides live transport, an arrangement timeline, a chromatic/scale-degree/chord-degree sketch roll, a channel-strip mixer, a virtual keyboard, and loudness-matched A/B listening checkpoints stored in `.muzdesk/`. Parameter tweaks and sketches staged in `mz desk` can be written back to `.mz` source non-destructively via `mz apply` without losing comments or formatting.
-- **Editable standard library & offline docs.** Physical-modeling instruments, wavetables, loop slicing, voicings, pattern combinators, mix chains, and check presets live in readable `.mz` files under [`std/`](std/)—use them directly or copy and modify them per piece. Bundled guides are also readable offline via `mz docs`.
+- **Bundled, editable standard library & offline docs.** Physical-modeling instruments, wavetables, loop slicing, voicings, pattern combinators, mix chains, and check presets live in readable `.mz` files under [`std/`](std/) and are also embedded in the `mz` binary, so pieces resolve `std/` anywhere on disk. Bundled guides are readable offline via `mz docs`.
 
 ### Honest expectations before you try it
 
 - **Your ears still decide.** Text-only coding agents cannot hear audio, and audio-capable models typically hear downmixed mono with limited high-frequency detail. Agents are great at structure, counterpoint, harmony, arrangement, prosody checks, and spectral/loudness metrics; human listening remains essential for tone, stereo image, and taste.
-- **Heavy plugins take time to render.** Native DSP, physical models, and JIT-compiled synth patches render quickly; external amp sims and modeled instruments (CLAP/VST3) are heavier, so workflows lean on `--section` renders and stem caching.
+- **Heavy plugins take time to render.** Native DSP, physical models, and custom `patch` instruments/effects (tiled interpreter and Cranelift JIT) render quickly; external amp sims and modeled instruments (CLAP/VST3) are heavier, so workflows lean on `--section` renders and stem caching.
 - **Linux-first and experimental.** Live audio, GPU UI (`mz desk`), and plugin hosting are exercised on Linux. `muz2` is not a general-purpose live audio recording/comping DAW, and file-format or render-output compatibility across versions is not guaranteed.
 
 ## What you can build
@@ -71,11 +71,11 @@ Larger pieces split cleanly across multiple files around a shared `spine.mz` (ho
 | --- | --- | --- |
 | **Compose & arrange** | Typed `.mz` language with dimensional units, exact rational time, mixed meters, tempo ramps, shared `spine.mz` harmony/form, chord-degree & drum notation, reusable combinators | [Language reference](docs/language-reference.md), [`std/`](std/README.md) |
 | **Shape a performance** | Articulations, strums, glides, humanization, swing/groove, sustain/half-pedal helpers, MPE expression curves, deterministic static playability checks | [Language reference](docs/language-reference.md), [`std/perform.mz`](std/perform.mz) |
-| **Synthesize & model** | Custom `patch` synths & effects (Cranelift JIT), experimental orchestral physical models (waveguides, woodwinds, bowed/plucked strings), procedural wavetables, 40 built-in DSP devices | [`std/physical.mz`](std/physical.mz), [`std/strings.mz`](std/strings.mz), [`std/woodwinds.mz`](std/woodwinds.mz) |
+| **Synthesize & model** | Custom `patch` synths & effects (tiled interpreter & Cranelift JIT), experimental orchestral physical models (waveguides, woodwinds, bowed/plucked strings), procedural wavetables, 42 built-in DSP devices | [`std/physical.mz`](std/physical.mz), [`std/strings.mz`](std/strings.mz), [`std/woodwinds.mz`](std/woodwinds.mz) |
 | **Sample & host plugins** | Multi-zone samplers (WAV/FLAC/WavPack), native SFZ playback, onset/grid loop slicing, CLAP/VST3 instruments & effects (`mz devices`) | [`packs/`](packs/README.md), [`std/slicer.mz`](std/slicer.mz) |
 | **Sing with lyrics** | First-class vocal parts with syllable/slur alignment, static CMUdict prosody checks, and pluggable JSON-stdio singing-voice synthesis (`mz vocals`) | [`std/vocals.mz`](std/vocals.mz), [`scripts/`](scripts/README.md) |
 | **Mix, verify & iterate** | Buses, sidechains, automation, `mz check --audio`, `mz render --section`, `mz stems`, `mz desk` live companion, `.muzdesk/` notes & A/B checkpoints | [CLI & verification](docs/cli-and-gates.md), [`mz desk` guide](docs/desk-and-collaboration.md) |
-| **Hand off to a DAW** | Strict `DAWProject` export with fidelity reporting (`mz dawproject --strict`), Standard MIDI export, and native `Muz2.clap` instrument/FX plugin | [CLI & interchange](docs/cli-and-gates.md), [`crates/muz-clap/`](crates/muz-clap/) |
+| **Hand off to a DAW** | `DAWProject` export with per-item fidelity reporting (`Exact` / `Approximated` / `Dropped`; `--strict` rejects non-exact items; `--stems` embeds rendered track stems), Standard MIDI export and import (`mz import midi`), and native `Muz2.clap` instrument/FX plugins | [CLI & interchange](docs/cli-and-gates.md), [`crates/muz-clap/`](crates/muz-clap/) |
 
 ## Quick start
 
@@ -87,18 +87,21 @@ cargo install --path crates/muz-cli
 
 (Or run directly from the repo with `cargo run --release -p muz-cli -- <command>`.)
 
-The pieces in [`examples/`](examples/README.md) are completely self-contained—they use built-in synthesis and physical modeling and need no external sample packs, plugins, or running audio daemon:
+The pieces in [`examples/`](examples/README.md) are self-contained—they use built-in synthesis and physical modeling and need no external sample packs, plugins, or running audio daemon (all four pass `mz check --audio`; pass `--allow-vocal-fallback` for `examples/centrifuge_band.mz` without a working external vocal backend):
 
 ```sh
 # Fast static check (syntax, types, units, ranges, prosody)
 mz check examples/chamber_miniature.mz
 
-# Render to WAV (or render just one section)
+# Render to WAV (or render one section, sample-identical to the full render)
 mz render examples/chamber_miniature.mz -o /tmp/chamber_miniature.wav
 mz render examples/chamber_miniature.mz --section theme#1 -o /tmp/theme.wav
 
-# Run acoustic checks (LUFS, true peak, crest, spectral balance)
+# Run acoustic checks (LUFS, LRA, true peak, crest, sub-bass correlation)
 mz check --audio examples/midnight_arpeggio.mz
+mz check --audio examples/chamber_miniature.mz
+mz check --audio examples/polyrhythm_etude
+mz check --audio --allow-vocal-fallback examples/centrifuge_band.mz
 
 # Check a single part of a multi-file piece against its shared spine.mz
 mz check examples/polyrhythm_etude/bass.mz
@@ -118,19 +121,19 @@ Every `.mz` piece compiles through three explicit, lossless layers (detailed in 
 
 1. **Score (`muz-score`):** An exact rational timeline (`960,000` PPQ) anchored to a shared `FormSpine` (`form`, `meter`, `tempo`, `key`, `harmony`, with local polymetric/polychordal overrides), preserving source provenance so edits in `mz desk` can map back to `.mz` syntax via bidirectional lenses.
 2. **Performance (`muz-perform`):** Continuous micro-timed gesture streams lowered through bounded-radius performance functions (humanization, strums, slurs, expression curves) while retaining full provenance to the score.
-3. **Signal Graph (`muz-graph`, `muz-kernels`, `muz-plugins`, `muz-rt`):** Sample-accurate audio routing across native DSP, JIT patches, and hosted CLAP/VST3 plugins, executed on an allocator-free `#![no_std]` real-time audio core (`muz-rt`) with frame-bounded checkpointing for fast section renders.
+3. **Signal Graph & Render Pipeline (`muz-render`, `muz-graph`, `muz-kernels`, `muz-plugins`, `muz-rt`):** Sample-accurate audio routing across native DSP, `patch` synths/effects, and hosted CLAP/VST3 plugins, executed on an allocator-free `#![no_std]` real-time audio core (`muz-rt`) with exact checkpointed section renders.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| [`crates/`](crates/) | Rust workspace (`muz-cli`, `muz-syntax`, `muz-sema`, `muz-score`, `muz-perform`, `muz-graph`, `muz-kernels`, `muz-rt`, `muz-plugins`, `muz-gates`, `muz-interchange`, `muz-clap`, `muzdesk`, etc.) |
+| [`crates/`](crates/) | Rust workspace (`muz-types`, `muz-rt`, `muz-proto`, `muz-syntax`, `muz-sema`, `muz-score`, `muz-perform`, `muz-render`, `muz-graph`, `muz-kernels`, `muz-plugins`, `muz-gates`, `muz-interchange`, `muz-workspace`, `muz-clap`, `muz-sketch`, `muz-kb`, `muzdesk`, `muz-cli`) |
 | [`std/`](std/README.md) | Bundled, editable `.mz` standard library (physical models, strings, woodwinds, synths, wavetables, slicer, voicings, patterns, mixing, vocals, checks) |
 | [`examples/`](examples/README.md) | Self-contained single-file and multi-file `.mz` example pieces |
 | [`packs/`](packs/README.md) | Calibrated `.mz` wrapper definitions for optional external sample packs and studio plugins (no sample binaries committed) |
 | [`docs/`](docs/README.md) | Architecture, language, CLI, `mz desk`, and composer friction reference documentation |
 | [`skills/`](skills/README.md) | Reusable agent workflow skills for `.muzdesk/` notes, A/B requests, verification, and visualizers |
-| [`scripts/`](scripts/README.md) | Optional Python helpers for singing-voice synthesis workers and plugin `.state` preset inspection |
+| [`scripts/`](scripts/README.md) | Local check gate (`check.sh`), git hook installer, optional Python singing-voice synthesis worker, `Muz2.clap` packager, and plugin `.state` helpers |
 
 Personal compositions, generated renders, and external sample binaries stay out of this repository; projects can live anywhere on disk.
 

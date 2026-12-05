@@ -5,9 +5,6 @@
 //! A block that only shows part of a file opts out with the info string
 //! ```` ```mz fragment ````. Any other word after `mz` is refused, so a typo
 //! cannot silently skip a block.
-//!
-//! The compile test runs only with `MZ_DOCS_TESTS=1` while the docs are being
-//! rewritten; the fence parsing test always runs.
 
 #![allow(non_snake_case)]
 
@@ -134,10 +131,6 @@ fn X_cli_doc_fences_are_well_formed() {
 
 #[test]
 fn X_cli_doc_blocks_pass_static_check() {
-    if std::env::var_os("MZ_DOCS_TESTS").is_none_or(|v| v != "1") {
-        eprintln!("skipped: set MZ_DOCS_TESTS=1 to check the ```mz blocks of README.md and docs/");
-        return;
-    }
     let root = repo_root();
     let p = Project::new();
     let mut checked = 0;

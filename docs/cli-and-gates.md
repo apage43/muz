@@ -1,93 +1,232 @@
 # `mz` CLI, Rendering, Verification (`mz check`), & Interchange Reference
 
-The single `mz` binary drives static and acoustic verification (`mz check`), formatting, checkpointed rendering, stem export, session interchange, plugin inspection, and studio collaboration.
+The single `mz` binary drives static and acoustic verification (`mz check`), expression and score inspection (`mz eval`), formatting (`mz fmt`), checkpointed rendering (`mz render`), stem export (`mz stems`), session interchange (`mz dawproject`, `mz import midi`), vocal synthesis (`mz vocals`), device and plugin inspection (`mz devices`), studio collaboration (`mz desk`, `mz note`, `mz request`, `mz stage`, `mz apply`, `mz changes`), and bundled offline documentation (`mz docs`).
 
 ---
 
 ## 1. Command Reference
 
-| Command | Summary | Key Flags |
+Every public subcommand and option matches `mz <command> --help`:
+
+| Command | Summary | Flags & Defaults |
 | --- | --- | --- |
-| `mz check <path>` | Parse CST, check units/effects/lexical `node` rules, bind `FormSpine`, and run static `check` rules (`prosody`, `range`, `monophonic`, `overrun`, boolean `check <expr>`). | `--audio` (run acoustic rendered checks), `--section <sec#k>` |
-| `mz eval <path>` | Inspect resolved `FormSpine` sections, harmony timelines, `PartScore` counts, `SessionTopology`, and (with `--json`) `part_performance`, second-resolved `timeline`, and lowered `performed` events/gestures. | `--json` |
-| `mz fmt [paths...]` | Canonical lossless CST formatter preserving all comments. | `--check` exits non-zero if formatting differs. |
-| `mz render <path>` | Offline audio render using `RenderHorizon` planning. | `-o/--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` |
-| `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus output stems) and warm bounded WavPack stem caches. | `-o/--out-dir <dir>`, `--buses` |
-| `mz dawproject <path> -o <file>` | Export a single-source `DAWProject` session bundle. | `--strict` fails on any `Approximated` or `Dropped` fidelity issue. |
-| `mz vocals <path>` | Synthesize or warm cached vocal parts via configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `-o/--out-dir <dir>`, `--fresh` re-synthesizes cached phrases |
-| `mz desk [path]` | Launch the `mz desk` GPU companion UI. | `--silent`, `--scene <name>`, `--check-render <out.png>`, `--check-engine` |
-| `mz note [path]` | List, inspect, or append `.muzdesk/notes/<ulid>.toml` entries. | — |
-| `mz request [path]` | Create or inspect `.muzdesk/requests/<ulid>.toml` A/B checkpoints. | — |
-| `mz apply <change_ulid>` | Apply a staged `.muzdesk/changes/<ulid>.toml` record via CAS guard (`< 5 ms`). | — |
-| `mz docs [topic]` | Print bundled language, CLI, and collaboration documentation. | `language`, `cli`, `desk`, `architecture` |
+| `mz check <path>` | Compile, perform, check devices, and run static rules and assertions; render and run acoustic rules with `--audio` (or any flag that implies it). | `--audio`, `--section <sec#k>` (implies `--audio`), `--baseline <path>` (implies `--audio`), `--save-baseline <path>` (implies `--audio`), `--json`, `--reference <TARGET=WAV>` (repeatable; implies `--audio`), `--allow-vocal-fallback`, `--daemon`, `--no-daemon` |
+| `mz eval <path> [expr]` | Inspect resolved `FormSpine` sections, harmony timelines, `PartScore` counts, `SessionTopology`, and (with `--json`) `part_performance`, second-resolved `timeline`, lowered `performed` events/gestures, and `failing_checks`; or evaluate `[expr]` in `<path>`. Exits `0` even when checks fail (`mz check` is the gate). | `--json` |
+| `mz fmt [paths...]` | Canonical CST formatter preserving all tokens and comments (normalizes whitespace and indentation; refuses with `E0149` if reformatted output would not re-lex and re-parse equivalently). | `--check` (exits `1` if formatting differs) |
+| `mz render <path>` | Offline audio render to WAV (default `<piece_name>.wav`). | `-o`/`--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` (requires `--section`), `--tail <seconds>`, `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
+| `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus stems) to a directory (default `<piece_root>/stems`). | `-o`/`--out-dir <dir>`, `--buses` (conflicts with `--only`), `--only <ids>` (comma-separated or repeated track/bus ids), `--section <sec#k>`, `--format wav\|wavpack\|both` (default `both`), `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
+| `mz dawproject <path> -o <file>` | Export a `.dawproject` session bundle—or a Standard MIDI File when `<file>` ends in `.mid`/`.midi`—with a per-item fidelity report. | `-o`/`--out <file>` (required), `--strict` (exits `1` on any `Approximated` or `Dropped` issue), `--stems` (render every track and embed stems as muted audio tracks; invalid with `.mid`/`.midi`) |
+| `mz import midi <file.mid> --part <name>` | Write one track and MIDI channel of a Standard MIDI File as a `.mz` part file for a piece (prints to stdout unless `-o` is given). | `--part <name>` (required), `--piece <path>` (default `.`), `--track <n>` (0-based; default: only track with notes), `--channel <1..=16>` (default: only channel with notes), `-o`/`--out <path>` (never overwrites an existing file) |
+| `mz vocals <path>` | Synthesize or warm cached vocal parts to WAV (default `<piece_root>/vocals`) via the configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `-o`/`--out-dir <dir>`, `--fresh` |
+| `mz devices list` | List all 42 built-in devices with categories, I/O layouts, and parameter names. | `--json` |
+| `mz devices inspect <alias_or_path>` | Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path. | `--json`, `--daemon`, `--no-daemon` |
+| `mz devices state <alias_or_path> -o <file>` | Load an external CLAP/VST3 plugin headlessly and write its saved state (`clap.state` or VST3 `MZV3` frame) for a project `state = "..."` file. | `-o`/`--out <file>` (required), `--class <id>`, `--load <file>` (load and re-save through the plugin) |
+| `mz desk [path]` | Launch the `mz desk` GPU companion UI, or run headless verification. | `--check-render <out.png>` (GPU-only, no software fallback), `--scene <name>`, `--check-engine`, `--size <WxH>` (default `1680x980`), `--silent`, `--midi-in [SOURCE]` (refused with `--silent`, `--check-render`, `--check-engine`), `--no-daemon` |
+| `mz note [path]` | List, inspect, or append `.muzdesk/notes/<ulid>.toml` entries. | `--add <text>`, `--section <sec>`, `--part <part>`, `--json` |
+| `mz request [path]` | List, create, or answer `.muzdesk/requests/<ulid>.toml` A/B listening checkpoints. | `--prompt <text>`, `--candidate <id:label[:audio_path][:recommended]>`, `--answer <id>`, `--pick <candidate>` (requires `--answer`), `--comment <text>` (requires `--answer`), `--json` |
+| `mz stage <path>` | Stage a `.muzdesk/changes/<ulid>.toml` parameter override against the current `.mz` tree (resolves node, parameter, `--from`, and shared-bus rules before staging). | `--summary <text>`, `--node <node>`, `--param <param>`, `--from <val>`, `--to <val>` (all required), `--param-idx <idx>` (default `0`), `--acknowledge-bus <bus>` (repeatable; required to edit a bus fed by more than one track) |
+| `mz apply <change_ulid>` | Apply a staged `.muzdesk/changes/<ulid>.toml` record via CAS guard and full target-piece recompile verification. | `--path <path>`, `--daemon`, `--no-daemon` |
+| `mz changes list [path]` | List staged `.muzdesk/changes/` records and whether each still matches the current `.mz` tree and store revision. | `--all` (also list applied, superseded, and discarded records), `--json` |
+| `mz changes rebase [path]` | Re-stage every stale staged record that still resolves against the current `.mz` tree. | `--daemon`, `--no-daemon` |
+| `mz changes discard <change_ulid>` | Withdraw a staged record without applying it (moved to `.muzdesk/changes/discarded/`). | `--path <path>` |
+| `mz docs [topic]` | Print bundled offline documentation. With no topic, prints the index and topic list. | Topics: `index`, `lang`, `check`, `desk`, `architecture`, `friction`, `std`, `packs` |
+
+### Staging, Lenses, & Measured `mz apply` Timings
+
+- **Computed-level lens policy:** A fader or pan whose level is a plain reference to a literal (a `let` binding or record field) is edited at that literal; any other computed expression is refused (`ParamNotLiteral`) rather than overwritten with a literal.
+- **Change base digest:** A change record's base digest covers only the `.mz` files loaded by the target piece.
+- **Measured `mz apply` latency:** Because `mz apply` recompiles the edited piece before committing, apply time scales with compilation scope. Measured on a release build against a generated 32-part-file, 8-section, 16,384-note spine piece (whose cold whole-piece compile takes about 110 ms):
+  - Track fader or score override targeting one part file: ~18 ms.
+  - Spine edits (bus fader, `let`, patch default) or a whole-piece score override: ~160–180 ms.
+  - One-shot bus-fader `mz apply` without a running daemon (opening the store fresh): ~200 ms.
 
 ---
 
-## 2. Four-Tier `RenderHorizon` & Caching
+## 2. Exit Statuses & Diagnostic Format
 
-Section renders (`mz render --section chorus#2`) avoid re-rendering from bar 1 whenever the audio graph supports causal frame bounds:
+Every `mz` invocation exits with one of five status codes:
+
+| Exit Status | Meaning | Examples |
+| --- | --- | --- |
+| `0` | Success | Command completed (`mz eval` exits `0` even when `failing_checks` is non-empty; `mz check` is the gate). |
+| `1` | Check failed | `mz check` rules or assertions failed; `mz fmt --check` found unformatted files; `mz dawproject --strict` rejected `Approximated` or `Dropped` fidelity issues. |
+| `2` | Usage error | Unknown command or flag; malformed or out-of-range CLI arguments; semantic usage errors such as `--preview` without `--section`, an invalid `--tail`, a bad `--size`, a malformed or duplicate `--reference`, `--stems` with a `.mid`/`.midi` output, an unknown `mz docs` topic, a missing collaboration root, `mz request --answer` with neither `--pick` nor `--comment`, or a non-existent `mz fmt` path. |
+| `3` | Compile error | Parse, semantic analysis, patch compilation, evaluation, check-rule lowering, or performance errors. |
+| `4` | Runtime failure | Rendering, I/O, daemon, external plugin, vocal backend, or other runtime errors. |
+
+Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followed by a `--> file:line:col` location and source excerpt whenever a source span exists. Compile, performance, and device warnings never fail a command by themselves; only errors and failing check rules change the exit status.
+
+---
+
+## 3. Daemon Attach & Plugin Crash Isolation
+
+### Daemon Attach (`--daemon` / `--no-daemon`)
+
+`mz apply`, `mz changes rebase`, `mz render`, `mz check --audio`, `mz stems`, and `mz devices inspect` (for external plugins) automatically attach to a running `mz-daemon` serving the project on `$XDG_RUNTIME_DIR/mz/daemon.sock` and run in-process when no daemon is up:
+
+- `--daemon` requires a running `mz-daemon` serving the project (`E0540` when none is running, `E0541` when it serves another project, `E0543` when combined with `MZ_PROFILE`).
+- `--no-daemon` forces in-process execution (`E0542` if an in-process `apply` would bypass a running daemon's edit lease).
+- Static `mz check` and built-in `mz devices inspect` never contact a daemon unless `--daemon` is passed.
+- `mz desk` attaches on start and spawns `mz-daemon` if none is running (locating `$MZ_DAEMON`, then `mz-daemon` next to the `mz` executable, then on `PATH`); `mz desk --no-daemon` keeps offline plugin renders in the desk process.
+- Daemon attach diagnostics use codes `E0540`–`E0549` (including `E0544` when worker sources differ from the client, `E0545` for daemon/worker failures, `E0546` for capture read failures, `E0548`/`E0549` when starting the daemon fails).
+
+### Plugin Crash Isolation & No Substitution
+
+- **Offline renders are isolated:** Offline `mz render`, `mz stems`, `mz check --audio`, and `mz dawproject --stems` host external CLAP/VST3 plugins out-of-process in a child `mz plugin-host` process (an internal hidden subcommand of the same `mz` binary). A crashing plugin fails the command with `E0532` (exit `4`) instead of taking `mz` down. When attached to `mz-daemon`, those commands and `mz devices inspect` run inside supervised daemon workers (reporting `E0545` / `worker.crashed` with the worker's stderr tail).
+- **Live desk playback limitation:** `mz desk`'s live real-time playback engine hosts external plugins inside the desk process, so a plugin crash during live playback can take the desk down. The desk's offline renders of saved source (Freeze, Render & Play, and the A side of A/B) run in the daemon.
+- **No plugin substitution:** External plugins are never silently replaced by a built-in synth. A missing or uninstalled external plugin raises warning `W0350` at static `mz check` and fails with `E0532` at render time.
+
+---
+
+## 4. Rendering, Section Exactness, Output Formats, & Caching
+
+### Four-Tier `RenderHorizon`, Checkpoints, & Section Renders
 
 | Tier (`RenderHorizon`) | Behavior | Used For |
 | --- | --- | --- |
-| `ExactFiniteHistory { frames }` | Replays exact window from `max(0, start - frames)` | FIR convolution (`plate_body_ir`, `modal_ir`, `minphase_ir`), pure delays, unlooped samples |
-| `ExactCheckpoint { prefix_digest, max_interval_frames }` | Restores flat `SnapshotBlob` arena state bit-accurately | Native synths, `patch` / `patch_jit`, all 40 native FX/racks/kits, native SFZ & `sampler.zones` |
-| `OpaqueCachedStem { input_digest }` | Reuses bounded LRU stems in `$XDG_CACHE_HOME/mz/stems/` (hashing scheduled gestures, synthesized vocal audio, `.state` / `state_nih_json` bytes, and resolved plugin metadata/params). On cold `--section` renders, pre-rolls from frame 0 to preserve stateful/sequential-syllable alignment and warms the cache. | External CLAP/VST3 plugins (`--fresh` bypasses cache; offline mode sets `CLAP_RENDER_OFFLINE`) |
-| `ApproximateAudition { pre_roll_frames, noise_floor_db }` | Fast pre-roll approximation | Explicit `--preview` only — **forbidden** for final masters and `mz check --audio` |
+| `ExactFiniteHistory { frames }` | Replays exact window from `max(0, start - frames)` | FIR convolution (`fx.convolution`) and vocal playback (`vocal.synth` playing from the vocal phrase cache) |
+| `ExactCheckpoint { prefix_digest, max_interval_frames }` | Restores flat `SnapshotBlob` arena state bit-accurately from `$XDG_CACHE_HOME/mz/checkpoints/` | Native synths, `patch` / `patch_jit`, all other built-in effects, racks, kits, and native SFZ / `sampler.zones` samplers |
+| `OpaqueCachedStem { input_digest }` | Reuses bounded LRU WavPack stems in `$XDG_CACHE_HOME/mz/stems/` (keyed by gestures, vocal audio, plugin state, and resolved metadata/params). Offline renders set `CLAP_RENDER_OFFLINE`; `--fresh` bypasses the cache. | External CLAP/VST3 plugins |
+| `ApproximateAudition { pre_roll_frames, noise_floor_db }` | Cold start 1 s before the section | Explicit `--preview` only — never used by `mz check --audio` |
+
+- **Exact section renders (`--section <sec#k>` or unique section name):** Output is sample-identical to the same frames of the full render. Kernel state is restored from `SnapshotBlob` checkpoints under `$XDG_CACHE_HOME/mz/checkpoints/` keyed by the prefix digest (folding in topology, device config, events, frozen stems, and SFZ/sample/IR source digests; invalidated on binary rebuild). When no valid checkpoint exists (or when the graph contains un-frozen external plugins), the prefix renders from frame 0 and writes checkpoints. Notes struck before the section that sustain into it, reverb/delay tails, and pickups are heard. The final section includes the piece's tail.
+- **Approximate preview (`--preview`):** Explicit fast audition mode that starts cold 1 second before the section: earlier notes sounding across the boundary are re-attacked and earlier tails are missing. `--preview` requires `--section` (otherwise exit `2`), states that it is approximate in its output, and is never used by `mz check --audio`.
+- **Latency alignment:** Offline master, track stem, bus stem, and section renders trim total graph latency (plugins, inserts, instruments, lookahead limiters) from the start and extend the render end by the same amount, so stems sum to master and a beat-0 transient lands on sample 0.
+- **Automation vs. live parameter smoothing:** Scheduled automation (`linear`, `smooth`, `step`) is applied at its exact frame with no de-zipping. Live parameter moves (desk knobs/faders, live overrides, and `Muz2.clap` host parameter events) glide over 20 ms using one shared policy.
+
+### Output Formats (`mz render` & `mz stems`)
+
+- `--sample-rate <Hz>`: `8000`–`384000` Hz (default `48000`).
+- `--bit-depth 16|24|32`: WAV sample format — `16` (dithered integer), `24` (integer), or `32` (32-bit float, default). Any clipping when writing integer WAV raises `W0354`.
+- `mz stems`: `--format wav|wavpack|both` (default `both`). WavPack stems are always 32-bit float. `--buses` writes `bus_<id>` stems alongside track stems (conflicts with `--only`); `--only <ids>` restricts output to named tracks and buses. Stem files stream through `.partial` files and rename atomically on completion.
+
+### Vocal Synthesis Phrases, Config, Cache, & Fallback
+
+An external vocal backend renders a track one phrase at a time at 48 kHz. A phrase ends at a rest of at least `phrase_gap_s` (default `0.5 s`). A phrase longer than 22 s splits at its longest rest of at least 50 ms that keeps the first half within the limit (ties break to the latest rest; without such a rest, the cut falls at the latest note that fits). Slurs and hyphenated words are never split.
+
+`mz vocals`, `mz render`, `mz stems`, `mz check --audio`, and `mz desk` share one request builder, one resolution order, and one phrase cache:
+
+- **Backend resolution:** `$MZ_VOCAL_BACKEND` -> `$MZ_VOCAL_CONFIG` (if it declares `default_backend` or `backends`) -> `<piece_root>/vocals.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` (`~/.config/mz/vocals.json`) -> built-in formant voice when no backend is configured. Relative command paths in `vocals.json` resolve against the directory containing that file.
+- **Voice profile resolution:** `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json` -> `<piece_root>/voices.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` -> `$XDG_CONFIG_HOME/mz/voices.json`. Voice defaults (`prompt_wav`, `prompt_text`, `control`, `cfg`, `steps`, `seed`, `phrase_gap_s`) fill in unset `.mz` options; `<piece_root>/vocals.json` is forwarded as `MZ_VOCAL_CONFIG` to spawned workers when `$MZ_VOCAL_CONFIG` is unset. A `vocals.json` voice profile missing a required field is an error naming that field.
+- **Shared phrase cache:** External renders cache per phrase under `$MZ_VOCAL_CACHE_DIR` (default `$XDG_CACHE_HOME/mz/vocals`, default budget 8 GiB, overridable via `$MZ_VOCAL_CACHE_MAX_BYTES`). Built-in formant previews live in an isolated `builtin/` subdirectory (256 MiB cap) so previews never evict external renders.
+- **Vocal fallback behavior:**
+  - **No backend configured** (no `$MZ_VOCAL_BACKEND` and no `vocals.json` backend) or `MZ_VOCAL_BACKEND=builtin`: vocal parts are sung by the built-in formant voice and emit warning `W0363` (lyrics are not intelligible).
+  - **Configured backend fails** (missing worker, crash, missing prompt WAV, bad output): `mz render`, `mz stems`, and `mz check --audio` fail with `E0522` (exit `4`) unless `--allow-vocal-fallback` is given. With `--allow-vocal-fallback`, the built-in voice sings the failed parts, warning `W0364` is emitted, `mz render` and `mz stems` print a fallback notice, and `mz check --audio` adds a `WARN` row `render.vocal_fallback` on `master`.
+  - `mz dawproject --stems` and `mz vocals` never fall back on backend failure (`E0522`).
 
 ---
 
-### Vocal Synthesis Phrases, Config & Cache
+## 5. Unified Deterministic Verification (`mz check`)
 
-An external vocal backend renders a track one phrase at a time at a canonical 48 kHz sample rate. A phrase ends at a rest of at least `phrase_gap_s` (default 0.5 s). A phrase that would sing for more than 22 s is divided at its longest rest (of 50 ms or more) among those leaving the first part within the limit; equal rests resolve to the latest, and with no such rest the cut falls at the latest note that fits. Slurs and hyphenated words are never divided.
+`muz-gates` evaluates declared `check <target>: ...` rules and programmatic `check <bool_expr>` assertions, returning typed `GateMetric` records (`Pass`, `Info`, `Warn`, `Fail`) with optional source `location` and typed `detail` fields in `--json` output.
 
-Both `mz` CLI commands (`mz vocals`, `mz render`, `mz stems`) and `mz desk` share one request builder, one configuration resolution order, and one phrase cache:
+- **Static `mz check <path>`** compiles the piece, lowers performed tones, verifies devices/patches, and runs static rules without rendering audio. On a desktop machine (debug-optimised build), the shipped examples check in roughly 10–50 ms.
+- **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
+- **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` `INFO` rows. `--save-baseline <path>` writes metrics JSON; `--baseline <path>` attaches per-metric `Delta` values.
 
-- **Backend resolution:** `$MZ_VOCAL_BACKEND` -> `$MZ_VOCAL_CONFIG` (if it declares `default_backend` or `backends`) -> `<piece_root>/vocals.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` (`~/.config/mz/vocals.json`) -> built-in formant fallback. Relative command paths in a `vocals.json` file resolve against the directory containing that file.
-- **Voice profile resolution:** `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json` -> `<piece_root>/voices.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` -> `$XDG_CONFIG_HOME/mz/voices.json`. Voice defaults (`prompt_wav`, `prompt_text`, `control`, `cfg`, `steps`, `seed`, `phrase_gap_s`) populate the synthesis request whenever not explicitly overridden in `.mz`, and `<piece_root>/vocals.json` is forwarded as `MZ_VOCAL_CONFIG` to the spawned worker when `$MZ_VOCAL_CONFIG` is unset.
-- **Shared phrase cache:** External audio is cached per phrase under `$MZ_VOCAL_CACHE_DIR` (default `$XDG_CACHE_HOME/mz/vocals`, default budget 8 GiB, overridable via `$MZ_VOCAL_CACHE_MAX_BYTES`), and every command assembles tracks from those entries (resampling in memory if live audio hardware runs at another sample rate). Built-in formant previews live in an isolated `builtin/` subdirectory (256 MiB cap) so formant fallbacks never evict external vocal renders. Without a backend, cached external phrases are preferred over the formant voice; `mz desk` loads cached external phrases immediately without blocking on GPU synthesis and offers an on-demand synthesize button for any uncached phrases.
+### Targets, Comparators, Units, & `scope`
 
----
+- **Valid targets:** A declared part, track, bus (explicit or implicit), or `master` (unknown target is `E0419`). Score rules (`prosody`, `range`, `monophonic`, `overrun`/`sample_overrun`, `zone_coverage`) require a part or track (`E0420` on a bus or `master`) and judge **performed tones** (after `with` modifiers). Acoustic rules resolve to `master`, a track or bus stem, or the stem of the single track playing a part; an unrendered target or a part routed to multiple tracks fails as `target.unresolved`.
+- **Comparators:** Every numeric bound rule honours its written comparator: `< x` or `<= x` (ceiling), `> x` or `>= x` (floor), or `a .. b` (inclusive window). Passing a bare scalar to a bound rule is `E0415`. Bare scalars are accepted only for `prosody(max_phrase)`, `monophonic(tolerance)`, and the `sub_mono_corr` cutoff (which also accepts `< x`).
+- **Units:** Bare numbers are read in the rule's own unit (seconds for `prosody`, quarter-note beats for `monophonic`, MIDI note numbers for `range`, Hz for `ltas` and `sub_mono_corr` cutoffs, and `LUFS`/`LU`/`dBTP`/`dB`/correlation respectively). Mismatched dimensions or suffixes are `E0414` (`lufs` requires `LUFS`; `lra` accepts `LU` or `dB`; `true_peak` accepts `dBTP` or `dB`).
+- **Acoustic `scope`:** Every acoustic rule accepts an optional named argument `scope = full | section | any | "<section>" | "<section#k>"` (default `any`). Invalid scopes or unknown section names are `E0421`.
+- **Non-finite audio & silence:** Non-finite audio stops the render as a failed `render.non_finite` check (and any non-finite measurement fails). Silence fails `lufs`, `lra`, `crest`, `ms_ratio`, `ltas`, and `sub_mono_corr`; `true_peak` of silence reads the `-240 dB` floor.
+- **Check-rule diagnostics:** Malformed declarations fail compilation (exit `3`) with `E0410`–`E0423` (unknown rule, argument count, unknown/duplicate argument, wrong unit, unsupported comparator form, non-numeric argument, argument eval error, invalid bound, unknown target, score rule on bus/master, invalid scope/section, non-boolean assertion, non-string assertion message) or `E0401` (assertion evaluation error without a specific evaluator code).
 
-## 3. Unified Deterministic Verification (`mz check`)
+### Rule Reference
 
-`muz-gates` evaluates declared `check <target>:` blocks and programmatic `check <bool_expr>` assertions, returning typed `CheckMetric` (`GateMetric`) records (`Pass`, `Info`, `Warn`, `Fail`).
-
-- **`mz check <path>`** runs fast static checks (`< 10 ms`) without rendering audio.
-- **Compile warnings** do not fail any command. `mz` commands that compile a target print them (`mz desk` does not): `W0301` (a `score` bar that does not match the meter) and `W0302` (`lyrics` syllables that do not match the notes). `mz check --json` also lists them as `compile.<code>` rows targeting `<file>:<line>`.
-- **`mz check --audio <path> [--section <sec#k>]`** renders the target (or section) through the exact `RenderHorizon` graph and evaluates both static and acoustic checks.
-
-| Rule | Phase | Description |
-| --- | --- | --- |
-| `check <bool_expr>` | Static (`< 10 ms`) | Programmatic assertion over pure `.mz` expressions (e.g. `check disjoint(a, b)`, `check span(bass) == 64beats`). |
-| `monophonic(<tol>)` | Static (`< 10 ms`) | Ensures no two notes in the target part overlap by more than `<tol>` (e.g. `1/32beats`). |
-| `prosody(max_phrase = <Time>)` | Static (`< 10 ms`) | Embedded CMUdict phoneme/syllable/slur alignment and max breath phrase duration. |
-| `range(<lo>..<hi>)` | Static | Verifies every note in the target part stays within the declared pitch compass (e.g. `G3..F5`). |
-| `overrun` | Static | Integrates variable-speed pitch-ratio playback over note duration to catch sample tail run-outs. |
-| `lufs(<min>..<max>)` | Acoustic (`--audio`) | ITU-R BS.1770-4 integrated loudness window (`LUFS`). |
-| `lra(< <max>)` | Acoustic (`--audio`) | Loudness range ceiling (`LU`). |
-| `true_peak(< <max>)` | Acoustic (`--audio`) | 4x oversampled inter-sample true peak ceiling (`dBTP`). |
-| `crest(> <min>)` | Acoustic (`--audio`) | Minimum peak-to-RMS dynamic crest factor (`dB`). |
-| `ltas(<lo>..<hi>, <min>..<max>)` | Acoustic (`--audio`) | Long-term average spectrum energy within a frequency band (`dB`). |
-| `ms_ratio(<min>..<max>)` | Acoustic (`--audio`) | Mid/side energy ratio bounds (`dB`). |
-| `sub_mono_corr(< <Hz>, > <corr>)` | Acoustic (`--audio`) | Sub-bass stereo phase correlation floor (e.g., `< 150Hz, > 0.95`). |
-| `stem_null(< <dB>)` | Acoustic (`--audio`) | Residual null depth comparing two renders or export roundtrips. |
-
----
-
-## 4. Session Interchange (`DAWProject` & `Muz2.clap`)
-
-- **`mz dawproject <path> -o session.dawproject --strict`:** Serializes `FormSpine`, `SessionTopology`, tracks, buses, automation, and `DeviceState` from the single 40-device `DeviceSpec` registry. `--strict` fails the command whenever any `FidelityIssue` is `Approximated` or `Dropped`.
-- **`Muz2.clap`:** Ships native CLAP plugins (`com.plausiblyreliable.muz2.instrument` and `com.plausiblyreliable.muz2.fx`) backed directly by `muz-kernels` and `muz-rt`, guaranteeing stem-null parity with offline `mz render`.
+| Rule | Phase | Arguments & Accepted Forms | Description |
+| --- | --- | --- | --- |
+| `check <bool_expr> [, <msg>]` | Static | Boolean expression; optional string message | Programmatic assertion over pure `.mz` expressions. A false assertion fails `mz check` as an `assert` metric (showing evaluated comparison operands) without blocking `mz eval` or `mz render`. |
+| `prosody([max_phrase =] <Time>)` | Static | Optional scalar `s`/`ms` (default `5.5s`), positional or named `max_phrase` | Embedded CMUdict syllable/slur/stress/consonant-cluster/coda alignment and maximum breath phrase duration on performed tones. |
+| `range(<bound Pitch>)` | Static | Bound (`< x`, `<= x`, `> x`, `>= x`, `lo..hi`) in pitch or MIDI | Verifies every performed note pitch stays within the declared bound (e.g. `G3..F5`). |
+| `monophonic([<Beats>])` | Static | Optional scalar in `beats`/`ticks` (default `0`) | Verifies no two simultaneous performed notes overlap by more than the tolerance, measured in performed seconds (ties continuing a note are excluded). |
+| `overrun` (alias `sample_overrun`) | Static | None | Integrates variable-speed pitch-ratio playback (across glides and ties) against `sampler.zones` WAV/FLAC lengths. Warns if the target has no `sampler.zones` instrument or an unreadable sample. |
+| `zone_coverage` | Static | None | Fails when performed notes have no matching zone in the target's `sampler.zones` instrument. Even without a declaration, `mz check` warns on uncovered notes for `sampler.zones` tracks. |
+| `lufs(<bound LUFS> [, scope = ...])` | Acoustic | Bound in `LUFS`; optional `scope` | ITU-R BS.1770-4 integrated loudness. |
+| `lra(<bound LU> [, scope = ...])` | Acoustic | Bound in `LU` or `dB`; optional `scope` | ITU-R BS.1770 loudness range. |
+| `true_peak(<bound dBTP> [, scope = ...])` | Acoustic | Bound in `dBTP` or `dB`; optional `scope` | 4x oversampled inter-sample true peak. |
+| `crest(<bound dB> [, scope = ...])` | Acoustic | Bound in `dB`; optional `scope` | Peak-to-RMS dynamic crest factor. |
+| `ltas(<lo>..<hi>, <bound dB> [, scope = ...])` | Acoustic | `Hz` window `lo..hi`, then `dB` bound; optional `scope` | Long-term average spectrum energy in a frequency band. |
+| `ms_ratio(<bound dB> [, scope = ...])` | Acoustic | Bound in `dB`; optional `scope` | Mid/side energy ratio. |
+| `sub_mono_corr(<cutoff>, <bound corr> [, scope = ...])` | Acoustic | `Hz` scalar or `< x` cutoff, then `-1..1` bound; optional `scope` | Sub-bass stereo phase correlation below cutoff (e.g. `< 150Hz, > 0.95`). |
+| `stem_null(<bound dB> [, scope = ...])` | Acoustic | Bound in `dB`; optional `scope` | Residual null depth against a WAV supplied via `--reference <TARGET=WAV>`. Warns if no reference is passed; fails if rendered and reference frame counts differ. |
 
 ---
 
-## 5. Filesystem Layout (XDG Directories)
+## 6. Session Interchange (`DAWProject`, SMF, `mz import midi`, & `Muz2.clap`)
+
+### DAWProject & Standard MIDI Export (`mz dawproject`)
+
+`mz dawproject <path> -o <file>` is export-only (there is no DAWProject import). Export is not full fidelity across all `.mz` constructs; instead, every item is audited and every loss is reported as a `FidelityIssue` graded `Exact`, `Approximated`, or `Dropped`:
+
+- `--strict` refuses the export (exit `1`, writing nothing) whenever any `FidelityIssue` is `Approximated` or `Dropped`.
+- Serializes `FormSpine`, `SessionTopology`, tracks, buses, automation, and `DeviceState` from the 42-device `BUILTIN_DEVICES` catalogue.
+- Native devices and `patch` devices travel as `Muz2.clap` instances (`Exact` / `device.muz2_state`), except `patch` devices referencing external sample files (`Approximated` / `device.asset_external`) and devices carrying rack/kit/zone/IR specs (`Approximated` / `device.unhosted_spec`).
+- Track `Mute` is always written `false`; sends and bus pan come from `.mz` topology only.
+- Scheduled automation that a host delivers as smoothed parameter changes is reported as `automation.host_smoothed` (`Approximated`); automation targeting devices inside an `fx.rack` is reported as `automation.unmapped_param` (`Dropped`).
+- `--stems` renders every track at 48 kHz (without vocal fallback) and embeds the stems as muted audio tracks inside the `.dawproject` archive.
+- Writing to a `.mid` or `.midi` path exports a Standard MIDI File (30,000 ticks per beat) with its own fidelity and outside-format report (`--stems` is refused with exit `2`).
+
+### Standard MIDI Import (`mz import midi`)
+
+`mz import midi <file.mid> --part <name> [--piece <path>] [--track <n>] [--channel <1..=16>] [-o <out.mz>]` writes one track and MIDI channel of a Standard MIDI File as a `.mz` part file bound to the target piece's form and bars:
+
+- Refuses to merge notes from multiple tracks or channels (require `--track` / `--channel` when more than one has notes).
+- Never overwrites an existing `--out` file.
+- Reports non-imported or adjusted items (controllers, pitch bends, tempo/meter mismatches, rounded velocities, notes trimmed at section ends) to stderr.
+
+### `Muz2.clap`
+
+`crates/muz-clap` builds native CLAP plugins (`com.plausiblyreliable.muz2.instrument` and `com.plausiblyreliable.muz2.fx`) directly from `muz-kernels` and `muz-rt`.
+
+What the test suite establishes for `Muz2.clap`:
+- Replaying a strict `DAWProject` export—covering a custom `patch` instrument, a built-in instrument, built-in and `patch` insert FX, track faders (gain and pan), a bus with inserts, and a master chain—through `Muz2.clap` at both 48 kHz and 44.1 kHz host sample rates nulls against `mz render`'s track stems, bus outputs, and master (bit-exact on engine-aligned block sizes over the form, and below `-120 dBFS` across irregular block sizes and summed buses/master).
+- Subnormal inputs flush to zero identically to the engine, and host parameter changes (in-block and flushed) glide using the same 20 ms live parameter policy as `mz desk`.
+
+Parity is not established for external third-party plugins or for device configurations exported as `Approximated` or `Dropped`.
+
+---
+
+## 7. Filesystem Layout, Library Resolution, & Environment Variables
+
+### Library Resolution (`use "std/..."` & `use "packs/..."`)
+
+Imports starting with `std/` or `packs/` resolve in this order:
+
+1. `$MZ_STD_DIR`
+2. Ancestor directories of the running `mz` executable
+3. `$XDG_DATA_HOME/mz` (default `~/.local/share/mz`)
+4. The copy of `std/` and `packs/*.mz` embedded inside the `mz` binary (extracted once to `$XDG_CACHE_HOME/mz/library/<digest>/`)
+5. The project directory, then the working directory and its ancestors
+
+An installed `mz` binary with no source checkout still compiles pieces that import `std/` or `packs/`. A project file placed at the same relative path as a library module is `E0370`; import cycles are `E0369`. Projects can live anywhere on disk.
+
+### XDG Directories
 
 `muz2` keeps user data, configuration, caches, and runtime sockets outside git repositories:
 
 | Purpose | Path |
 | --- | --- |
 | Installed sample packs (SFZ & multi-samples) | `$XDG_DATA_HOME/mz/packs/` (`~/.local/share/mz/packs/`) |
-| User configuration, `plugins.json`, `vocals.json`, & `voices.json` | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) |
-| Bounded LRU WavPack stem & vocal caches (`$MZ_VOCAL_CACHE_DIR` overrides vocals) | `$XDG_CACHE_HOME/mz/{stems,vocals}/` (`~/.cache/mz/`) |
-| Daemon IPC socket & telemetry shared memory | `$XDG_RUNTIME_DIR/mz/` |
+| User configuration (`plugins.json`, `vocals.json`, `voices.json`) | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) — when `$MZ_PLUGIN_CONFIG` is unset, legacy `~/.config/muz/plugins.json` is also read after `plugins.json` |
+| Bounded LRU external-plugin WavPack stem cache | `$XDG_CACHE_HOME/mz/stems/` (`~/.cache/mz/stems/`) |
+| Shared vocal phrase cache (`builtin/` holds built-in formant previews) | `$XDG_CACHE_HOME/mz/vocals/` (`~/.cache/mz/vocals/`; `$MZ_VOCAL_CACHE_DIR` overrides) |
+| Section-render `SnapshotBlob` checkpoints (keyed by prefix digest) | `$XDG_CACHE_HOME/mz/checkpoints/` (`~/.cache/mz/checkpoints/`) |
+| Extracted copy of embedded `std/` and `packs/*.mz` | `$XDG_CACHE_HOME/mz/library/<digest>/` |
+| Temporary daemon worker capture files (deleted after delivery) | `$XDG_CACHE_HOME/mz/daemon-captures/` |
+| Daemon IPC socket, lock file, & meter telemetry shared memory (mode `0700`) | `$XDG_RUNTIME_DIR/mz/` (`daemon.sock`, `daemon.lock`, `telemetry.shm`) |
+
+### Environment Variables
+
+| Variable | Effect |
+| --- | --- |
+| `MZ_STD_DIR` | Directory searched first for `std/` and `packs/` imports. |
+| `MZ_PLUGIN_CONFIG` | Explicit path to the only plugin alias JSON file read (overrides `~/.config/mz/plugins.json`). |
+| `MZ_VOCAL_BACKEND` | External vocal backend command, or `builtin` to select the built-in formant voice explicitly. |
+| `MZ_VOCAL_CONFIG` | Path to a `vocals.json` backend/voice configuration file (takes priority over piece and XDG files). |
+| `MZ_VOCAL_CACHE_DIR` | Override directory for the shared vocal phrase cache. |
+| `MZ_VOCAL_CACHE_MAX_BYTES` | Maximum size in bytes of the external vocal phrase cache (default 8 GiB). |
+| `MZ_DAEMON` | Path to the `mz-daemon` executable that `mz desk` starts (default: `mz-daemon` next to `mz`, else on `PATH`). |
+| `MZ_PROFILE` | Enable render profiling output (`1`, `full`, `audition`, or `offline`). Incompatible with `--daemon` (`E0543`). |
+| `MUZ_LIBRARY` | Colon-separated extra piece-library root directories scanned by `mz desk`. |

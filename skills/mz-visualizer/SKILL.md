@@ -1,6 +1,6 @@
 ---
 name: mz-visualizer
-description: Build title-free, branding-free musical performance visualizers driven strictly by `FormSpine` structure, chord progressions, and per-track audio stems from `mz`.
+description: Build title-free, branding-free musical performance visualizers driven strictly by `FormSpine` structure, chord progressions, and per-track/bus audio stems from `mz`.
 ---
 
 # `mz-visualizer` — FormSpine- and Stem-Driven Performance Visualizers
@@ -14,9 +14,9 @@ Use this skill when generating offline audio-reactive visualizations or animated
    - Do **not** overlay song titles, artist/composer names, logos, tool watermarks, or promotional text banners on the visual frame.
 2. **Structure-First (`FormSpine`) + Audio-Reactive (Stems):**
    - Drive macro composition shifts (camera pacing, palette temperature, geometric density, symmetry) from `FormSpine` section boundaries, meter changes, tempo ramps, and `ChordSpec` harmonic tension.
-   - Drive micro motion (pulses, filaments, particle impulses, luminance) from isolated per-track stems (`drums`, `bass`, `guitars`, `keys`, `vocals`) rather than a single squashed master bus.
+   - Drive micro motion (pulses, filaments, particle impulses, luminance) from isolated per-track and bus stems (`drums`, `bass`, `guitars`, `keys`, `vocals`, FX buses) rather than a single squashed master bus.
 3. **Headless & Deterministic:**
-   - Render frames offline at a fixed frame rate (for example, `60 fps` or `30 fps`) indexed directly from `FormSpine::ticks_to_seconds` and sample frame counts.
+   - Render frames offline at a fixed frame rate (for example, `60 fps` or `30 fps`) indexed directly from `FormSpine::ticks_to_seconds` (`mz eval --json` timestamps) and sample frame counts.
    - Never open desktop GUI windows or play hardware audio during automated visualizer rendering.
 
 ## Workflow
@@ -28,19 +28,19 @@ Inspect resolved piece structure, lowered performance events/lyrics/gestures, an
 ```bash
 mz check <piece_dir>
 mz eval --json <piece_dir> > /tmp/vis_eval.json
-mz stems --buses <piece_dir> -o /tmp/vis_stems
+mz stems --buses --format wav <piece_dir> -o /tmp/vis_stems
 mz render <piece_dir> -o /tmp/vis_master.wav
 ```
 
-Map the following musical signals into visualizer control envelopes:
+Map the following musical signals from `/tmp/vis_eval.json` and `/tmp/vis_stems` into visualizer control envelopes:
 - **Section & Form Transitions (`timeline.sections`):** Smooth crossfades or scene state transitions at exact resolved `start_s`/`end_s` times (`Seconds`).
-- **Beat, Meter & Automation Grid (`Meter`, `TempoCurve`, `timeline.automations`):** Exact downbeat pulses, polymetric accents (`ScoreTick` at `960,000` PPQ), and macro automation waypoints (`time_s`) without beat-tracker drift.
-- **Harmonic Tension (`timeline.sections[*].harmony`):** Color hue or interval geometry mapped from chord root pitch class, quality (`intervals_semitones`), and `at_s`.
-- **Performed Notes, Lyrics & Gestures (`performed.<part>` & `part_performance`):** Sample-accurate `onset_s`/`release_s`, MIDI pitch, velocity, resolved syllable `lyric`/`tags`/`slur`, and `gestures` (`pitch_bend`, `control_change`, `keyswitch` with `time_s`) for lyric choreography, vocal tract animation, and expressive accents.
+- **Beat, Meter & Automation Grid (`timeline.sections[*].meter`, `meter_changes`, `tempo`, and `timeline.automations`):** Exact downbeat pulses, polymetric accents (`ScoreTick` at `960,000` PPQ), and macro automation waypoints (`waypoints[*].time_s`, continuing through the export tail) without beat-tracker drift.
+- **Harmonic Tension (`timeline.sections[*].harmony`):** Color hue or interval geometry mapped from chord `root`, `intervals_semitones`, and `at_s` (note that `NC`/`-` spans emit `null` chord fields).
+- **Performed Notes, Lyrics & Gestures (`performed.<part>.tones` & `performed.<part>.gestures`):** Sample-accurate `onset_s`/`release_s`/`dur_s`, `pitch_midi`, `velocity`, resolved syllable `lyric`/`phones`/`tags`/`slur`/`vocal`, and `gestures` (`time_s` with `kind` `"pitch_bend"`, `"control_change"`, `"keyswitch"`, or `"other"`) for lyric choreography, vocal tract animation, and expressive accents.
 - **Per-Track & Bus Stem Envelopes (`<track>.wav` and `bus_<id>.wav`):**
-  - Drum track / `bus_drum_bus` / `bus_kick_bus` stems (sub-150 Hz band + transient flux) → radial impulse / impact scale.
-  - `bass` stem (RMS envelope, 40–160 Hz) → low-frequency field depth / slow warp.
-  - Wet amp/harmony/guitar/keys stems (e.g. `bus_amp_*`, `bus_hall`, `bus_echo`, spectral centroid & stereo width) → texture spread and shimmer.
+  - Drum track / drum bus stems (sub-150 Hz band + transient flux) → radial impulse / impact scale.
+  - Bass stem (RMS envelope, 40–160 Hz) → low-frequency field depth / slow warp.
+  - Wet amp/harmony/guitar/keys/FX bus stems (spectral centroid & stereo width) → texture spread and shimmer.
   - Lead / vocal stems (pitch contour & mid-band energy, 300 Hz–4 kHz) → focal trajectory / ribbon luminance.
 
 ### 2. Enforce Smooth Visual Ergonomics
@@ -51,7 +51,7 @@ Map the following musical signals into visualizer control envelopes:
 
 ### 3. Verify Headlessly
 
-1. Render a short single-section verification clip first (`mz render --section <sec#k>`) to confirm sync on downbeats, meter changes, and tempo ramps.
+1. Render a short single-section verification clip first (`mz render <piece_dir> --section <sec#k> -o /tmp/vis_sec.wav`, never `--preview`) to confirm sync on downbeats, meter changes, and tempo ramps.
 2. Spot-check representative PNG keyframes (intro, chorus peak, bridge meter change, outro decay) with an image reader to confirm:
    - Zero titles, captions, logos, or watermarks.
    - Balanced contrast and legibility across dynamic range (quiet intro vs full chorus).
