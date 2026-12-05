@@ -8,6 +8,7 @@ use crate::{
     sfz_parse::{self, Opcodes, Program, SfzParseErrorKind},
 };
 use dsp::{RegionDsp, VoiceDsp};
+use muz_types::devices::param::{sampler_clean_strat, sampler_dir, sampler_sfz};
 use muz_types::*;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -227,6 +228,11 @@ pub(crate) enum Layout {
     /// rest of the studio voicing (envelope, filter, drive, vibrato, gain) shapes each voice.
     CleanStrat,
 }
+const _: () = assert!(
+    sampler_sfz::GAIN_DB == sampler_dir::GAIN_DB
+        && sampler_sfz::GAIN_DB == sampler_clean_strat::GAIN_DB,
+    "every SFZ layout reads `gain_db` from one slot"
+);
 /// The studio voicing parameters, read once per frame.
 #[derive(Clone, Copy)]
 struct Voicing {
@@ -1569,12 +1575,11 @@ impl Unit for Sfz {
                 v.active = false
             }
         }
-        let out = out.map(|v| v * crate::processor::db_gain(p[0]));
+        // Every layout keeps `gain_db` in the same slot (asserted beside `Layout`).
+        let out = out.map(|v| v * crate::processor::db_gain(p[sampler_sfz::GAIN_DB]));
         match self.layout {
             Layout::Sfz => {
-                let pan = crate::expression_lanes::pan_gains(
-                    p[muz_types::devices::param::sampler_sfz::PAN],
-                );
+                let pan = crate::expression_lanes::pan_gains(p[sampler_sfz::PAN]);
                 [out[0] * pan[0], out[1] * pan[1]]
             }
             Layout::GainOnly | Layout::CleanStrat => out,

@@ -16,6 +16,7 @@ use crate::{
 };
 use muz_rt::{SnapshotError, SnapshotReader, SnapshotWriter};
 use muz_types::NodeId;
+use muz_types::devices::param::fx_stage;
 use std::f64::consts::TAU;
 
 /// 4096-sample ring buffers for TOA mic array & early reflections (~85 ms @ 48 kHz, ~29 m path).
@@ -194,11 +195,11 @@ impl Stage {
     }
 
     fn ensure_geom(&mut self, p: &[f32], rate: f32) {
-        let sx = p[0].clamp(-1.0, 1.0);
-        let sy = p[1].clamp(0.0, 1.0);
-        let size = p[2].clamp(0.5, 2.0);
-        let rt60 = p[8].clamp(0.4, 6.0);
-        let damp = p[9].clamp(0.0, 1.0);
+        let sx = p[fx_stage::STAGE_X].clamp(-1.0, 1.0);
+        let sy = p[fx_stage::STAGE_Y].clamp(0.0, 1.0);
+        let size = p[fx_stage::ROOM_SIZE].clamp(0.5, 2.0);
+        let rt60 = p[fx_stage::RT60_S].clamp(0.4, 6.0);
+        let damp = p[fx_stage::DAMPING].clamp(0.0, 1.0);
         let key = [
             (sx * 1000.0).round() as i32 as u32,
             (sy * 1000.0).round() as i32 as u32,
@@ -360,14 +361,14 @@ impl Unit for Stage {
         let rate = rate.max(8000.0);
         self.ensure_geom(p, rate);
 
-        let sx = p[0].clamp(-1.0, 1.0);
-        let spot_mix = p[3].clamp(0.0, 1.0);
-        let tree_mix = p[4].clamp(0.0, 1.0);
-        let out_mix = p[5].clamp(0.0, 1.0);
-        let early_mix = p[6].clamp(0.0, 1.0);
-        let hall_mix = p[7].clamp(0.0, 1.0);
-        let width = p[10].clamp(0.0, 1.5);
-        let gain = db_gain(p[11]);
+        let sx = p[fx_stage::STAGE_X].clamp(-1.0, 1.0);
+        let spot_mix = p[fx_stage::SPOT_MIX].clamp(0.0, 1.0);
+        let tree_mix = p[fx_stage::TREE_MIX].clamp(0.0, 1.0);
+        let out_mix = p[fx_stage::OUTRIGGER_MIX].clamp(0.0, 1.0);
+        let early_mix = p[fx_stage::EARLY_MIX].clamp(0.0, 1.0);
+        let hall_mix = p[fx_stage::HALL_MIX].clamp(0.0, 1.0);
+        let width = p[fx_stage::WIDTH].clamp(0.0, 1.5);
+        let gain = db_gain(p[fx_stage::GAIN_DB]);
 
         let g = self.geom.0;
 

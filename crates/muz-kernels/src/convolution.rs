@@ -3,6 +3,7 @@ use crate::{
     state::State,
 };
 use muz_rt::{SnapshotError, SnapshotReader, SnapshotWriter};
+use muz_types::devices::param::fx_convolution;
 use muz_types::{NodeId, ProceduralIrSpec, RenderHorizon};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32 as C};
 use std::sync::Arc;
@@ -158,8 +159,8 @@ impl Unit for Convolution {
     fn tick(&mut self, p: &[f32], _: f32, x: [f32; 2]) -> [f32; 2] {
         std::array::from_fn(|i| {
             let y = self.channels[i].tick(x[i], &*self.forward, &*self.inverse)
-                * crate::processor::db_gain(p[1]);
-            x[i] + p[0].clamp(0., 1.) * (y - x[i])
+                * crate::processor::db_gain(p[fx_convolution::GAIN_DB]);
+            x[i] + p[fx_convolution::MIX].clamp(0., 1.) * (y - x[i])
         })
     }
 }

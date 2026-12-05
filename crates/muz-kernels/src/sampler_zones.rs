@@ -7,6 +7,7 @@ use crate::{
     samples, warp,
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_types::devices::param::sampler_zones;
 use muz_types::*;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -634,8 +635,8 @@ impl Unit for Zones {
     }
     fn tick(&mut self, p: &[f32], rate: f32, _: [f32; 2]) -> [f32; 2] {
         let mut out = [0.; 2];
-        let attack = 1. / (p[4].clamp(0., 500.) * rate / 1000.).max(1.);
-        let tracking = p[3].clamp(0., 2.);
+        let attack = 1. / (p[sampler_zones::ATTACK_MS].clamp(0., 500.) * rate / 1000.).max(1.);
+        let tracking = p[sampler_zones::VELOCITY_TRACK].clamp(0., 2.);
         for &i in &self.timeline {
             let z = &self.zones[i];
             let elapsed =
@@ -674,7 +675,7 @@ impl Unit for Zones {
             }
             v.level = match v.stage {
                 1 => (v.level + attack).min(1.),
-                2 => v.level - 1. / (p[2].clamp(0., 20.) * rate).max(1.),
+                2 => v.level - 1. / (p[sampler_zones::RELEASE_S].clamp(0., 20.) * rate).max(1.),
                 _ => v.level - 1. / (0.006 * rate).max(1.),
             };
             if v.level <= 0. {
@@ -711,8 +712,8 @@ impl Unit for Zones {
             v.pos += if z.spec.reverse { -v.step } else { v.step };
             v.pitch.advance();
         }
-        let gain = db_gain(p[0]);
-        let pan = p[1].clamp(-1., 1.);
+        let gain = db_gain(p[sampler_zones::GAIN_DB]);
+        let pan = p[sampler_zones::PAN].clamp(-1., 1.);
         [
             out[0] * gain * (1. - pan).sqrt(),
             out[1] * gain * (1. + pan).sqrt(),

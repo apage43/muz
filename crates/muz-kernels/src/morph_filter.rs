@@ -1,3 +1,4 @@
+use muz_types::devices::param::fx_morph_filter;
 use std::f64::consts::PI;
 
 const STAGES: usize = 3;
@@ -277,15 +278,15 @@ state!(
 
 impl ZPlane {
     pub(crate) fn tick(&mut self, p: &[f32], rate: f32, input: [f32; 2]) -> [f32; 2] {
-        self.preset = (p[5].round() as u32).min((PRESETS.len() - 1) as u32);
+        self.preset = (p[fx_morph_filter::PRESET].round() as u32).min((PRESETS.len() - 1) as u32);
         let rate = f64::from(rate);
         let target = [
-            p[0].clamp(40., 16_000.),
-            p[1].clamp(0., 1.),
-            p[2].clamp(0., 1.),
-            p[3].clamp(0., 24.),
-            p[4].clamp(0., 1.),
-            p[6].clamp(-0.5, 0.5),
+            p[fx_morph_filter::CUTOFF_HZ].clamp(40., 16_000.),
+            p[fx_morph_filter::Q].clamp(0., 1.),
+            p[fx_morph_filter::MORPH].clamp(0., 1.),
+            p[fx_morph_filter::DRIVE].clamp(0., 24.),
+            p[fx_morph_filter::MIX].clamp(0., 1.),
+            p[fx_morph_filter::STEREO_OFFSET].clamp(-0.5, 0.5),
         ]
         .map(f64::from);
         if !self.initialized {

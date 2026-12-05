@@ -22,6 +22,7 @@ use crate::{
     state::{Derived, State},
 };
 use muz_rt::{SnapshotError, SnapshotReader, SnapshotWriter};
+use muz_types::devices::param::synth_bowed_string;
 use muz_types::{GestureKind, NodeId};
 use std::f64::consts::TAU;
 
@@ -620,14 +621,16 @@ impl BowedString {
         if p.len() < 18 {
             return;
         }
-        self.last_family = (p[1].round() as i32).clamp(0, 3) as u32;
-        self.last_articulation = (p[2].round() as i32).clamp(0, 5) as u32;
-        self.last_ensemble_size = (p[11].round() as i32).clamp(1, MAX_ENSEMBLE as i32) as u32;
-        self.last_spread = p[12].clamp(0.0, 1.0);
-        self.last_detune_cents = p[13].clamp(0.0, 30.0);
-        self.last_timing_ms = p[14].clamp(0.0, 50.0);
-        self.last_seed = p[16].round().max(0.0) as u32;
-        self.last_glide_ms = p[17].clamp(0.0, 500.0);
+        self.last_family = (p[synth_bowed_string::FAMILY].round() as i32).clamp(0, 3) as u32;
+        self.last_articulation =
+            (p[synth_bowed_string::ARTICULATION].round() as i32).clamp(0, 5) as u32;
+        self.last_ensemble_size = (p[synth_bowed_string::ENSEMBLE_SIZE].round() as i32)
+            .clamp(1, MAX_ENSEMBLE as i32) as u32;
+        self.last_spread = p[synth_bowed_string::ENSEMBLE_SPREAD].clamp(0.0, 1.0);
+        self.last_detune_cents = p[synth_bowed_string::ENSEMBLE_DETUNE].clamp(0.0, 30.0);
+        self.last_timing_ms = p[synth_bowed_string::ENSEMBLE_TIMING_MS].clamp(0.0, 50.0);
+        self.last_seed = p[synth_bowed_string::SEED].round().max(0.0) as u32;
+        self.last_glide_ms = p[synth_bowed_string::GLIDE_MS].clamp(0.0, 500.0);
     }
 
     #[inline]
@@ -1252,17 +1255,17 @@ impl Unit for BowedString {
         let fam_idx = self.last_family as usize;
         let fam = &FAMILIES[fam_idx];
 
-        let master_gain = db_gain(p[0]) * fam.family_gain;
-        let p_force = f64::from(p[3].clamp(0.0, 2.0));
-        let p_speed = f64::from(p[4].clamp(0.0, 2.0));
-        let p_beta = f64::from(p[5].clamp(0.04, 0.28));
-        let p_rosin = f64::from(p[6].clamp(0.0, 1.0));
-        let p_bright = f64::from(p[7].clamp(600.0, 16_000.0));
-        let p_vib_depth = f64::from(p[8].clamp(0.0, 1.2));
-        let p_vib_rate = f64::from(p[9].clamp(2.0, 9.0));
-        let p_mute = p[10].clamp(0.0, 1.0);
+        let master_gain = db_gain(p[synth_bowed_string::GAIN_DB]) * fam.family_gain;
+        let p_force = f64::from(p[synth_bowed_string::BOW_FORCE].clamp(0.0, 2.0));
+        let p_speed = f64::from(p[synth_bowed_string::BOW_SPEED].clamp(0.0, 2.0));
+        let p_beta = f64::from(p[synth_bowed_string::BOW_POS].clamp(0.04, 0.28));
+        let p_rosin = f64::from(p[synth_bowed_string::ROSIN].clamp(0.0, 1.0));
+        let p_bright = f64::from(p[synth_bowed_string::BRIGHTNESS].clamp(600.0, 16_000.0));
+        let p_vib_depth = f64::from(p[synth_bowed_string::VIBRATO_DEPTH].clamp(0.0, 1.2));
+        let p_vib_rate = f64::from(p[synth_bowed_string::VIBRATO_RATE].clamp(2.0, 9.0));
+        let p_mute = p[synth_bowed_string::MUTE].clamp(0.0, 1.0);
         let ens_size = self.last_ensemble_size.max(1) as f32;
-        let p_body_mix = p[15].clamp(0.0, 1.0);
+        let p_body_mix = p[synth_bowed_string::BODY_MIX].clamp(0.0, 1.0);
 
         // Energy-conserving ensemble gain normalization (`1 / sqrt(N)` with slight fullness boost).
         let ens_norm = 1.0 / ens_size.powf(0.52);

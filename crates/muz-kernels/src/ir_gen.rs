@@ -214,14 +214,14 @@ impl Curve {
         let mut points: Vec<_> = points
             .iter()
             .copied()
-            .filter(|p| p[0] >= 0. && p.iter().all(|v| v.is_finite()))
+            .filter(|point| point[0] >= 0. && point.iter().all(|v| v.is_finite()))
             .collect();
         points.sort_by(|a, b| a[0].total_cmp(&b[0]));
         points.dedup_by(|a, b| a[0] == b[0]);
         Self(points)
     }
     fn at(&self, freq: f32, default: f32) -> f32 {
-        let next = self.0.partition_point(|p| p[0] <= freq);
+        let next = self.0.partition_point(|point| point[0] <= freq);
         match (
             next.checked_sub(1).and_then(|i| self.0.get(i)),
             self.0.get(next),
@@ -234,7 +234,7 @@ impl Curve {
                 };
                 a[1] + t * (b[1] - a[1])
             }
-            (Some(p), None) | (None, Some(p)) => p[1],
+            (Some(point), None) | (None, Some(point)) => point[1],
             (None, None) => default,
         }
     }

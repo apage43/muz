@@ -4,6 +4,7 @@ use crate::{
     state::State,
 };
 use muz_rt::*;
+use muz_types::devices::param::fx_rack;
 use muz_types::*;
 
 const TILE: usize = 256;
@@ -313,7 +314,7 @@ impl AudioKernel for RackKernel {
         if self.branches.is_empty()
             && events.is_empty()
             && self.params.iter().all(|ramp| ramp.remaining == 0)
-            && self.params[1].value == 0.
+            && self.params[fx_rack::GAIN_DB].value == 0.
         {
             for (ch, out) in a.outputs.iter_mut().enumerate() {
                 if let Some(input) = a.inputs.get(ch % 2).or(a.inputs.first()) {
@@ -441,8 +442,8 @@ impl AudioKernel for RackKernel {
                 && self.params.iter().all(|r| r.remaining == 0)
                 && self.align[last].is_empty()
             {
-                let gain = db_gain(self.params[1].value);
-                let mix = self.params[0].value.clamp(0., 1.);
+                let gain = db_gain(self.params[fx_rack::GAIN_DB].value);
+                let mix = self.params[fx_rack::MIX].value.clamp(0., 1.);
                 for (ch, out) in a.outputs.iter_mut().enumerate() {
                     let c = ch % 2;
                     for i in 0..n {
@@ -478,14 +479,15 @@ impl AudioKernel for RackKernel {
                     &mut self.cursors[last],
                     [dry[0][i], dry[1][i]],
                 );
-                let gain = db_gain(self.params[1].value);
+                let gain = db_gain(self.params[fx_rack::GAIN_DB].value);
                 for (ch, out) in a.outputs.iter_mut().enumerate() {
                     let c = ch % 2;
                     out[start + i] = gain
                         * if last == 0 {
                             x[c]
                         } else {
-                            x[c] + self.params[0].value.clamp(0., 1.) * (sum[c][i] - x[c])
+                            x[c] + self.params[fx_rack::MIX].value.clamp(0., 1.)
+                                * (sum[c][i] - x[c])
                         };
                 }
                 for ramp in &mut self.params {

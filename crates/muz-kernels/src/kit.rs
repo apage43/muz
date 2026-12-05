@@ -6,6 +6,7 @@ use crate::{
     state::State,
 };
 use muz_rt::*;
+use muz_types::devices::param::synth_kit;
 use muz_types::*;
 
 struct Pad {
@@ -249,8 +250,8 @@ impl AudioKernel for KitKernel {
                     sum[ch] += y[ch];
                 }
             }
-            let gain = db_gain(self.params[0].value);
-            let sum = balance(sum.map(|v| v * gain), self.params[1].value);
+            let gain = db_gain(self.params[synth_kit::GAIN_DB].value);
+            let sum = balance(sum.map(|v| v * gain), self.params[synth_kit::PAN].value);
             for (ch, out) in audio.outputs.iter_mut().enumerate() {
                 out[i] = sum[ch % 2];
             }

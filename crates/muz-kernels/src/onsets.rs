@@ -111,8 +111,8 @@ pub fn detect_onsets(
     let start_rms: f64 = audio
         .iter()
         .take(hop * 2)
-        .map(|p| {
-            let m = 0.5 * (f64::from(p[0]) + f64::from(p[1]));
+        .map(|frame| {
+            let m = 0.5 * (f64::from(frame[0]) + f64::from(frame[1]));
             m * m
         })
         .sum::<f64>()
