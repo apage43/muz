@@ -281,3 +281,24 @@ fn D_desk_scanner_rereads_promptly_after_a_scan_that_raced_a_local_mutation() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn D_desk_check_render_to_an_unwritable_path_fails_before_rendering() {
+    use crate::headless::render_check_png_with;
+    use crate::state::DeskLaunchOptions;
+    let tmp = tempfile::tempdir().unwrap();
+    // The output path is a directory: the image cannot be written there.
+    let out = tmp.path().join("shot.png");
+    std::fs::create_dir(&out).unwrap();
+    let state = DeskState::demo_session(true);
+    let opts = DeskLaunchOptions::check_render(out.to_string_lossy(), 320, 200);
+    let mut rasterised = false;
+    let err = render_check_png_with(&state, &opts, |_, _, _, _| {
+        rasterised = true;
+        Ok(())
+    })
+    .expect_err("an output path that cannot hold the image fails the check");
+    assert!(!rasterised);
+    assert!(format!("{err:#}").contains("shot.png"), "{err:#}");
+    assert!(out.is_dir(), "nothing at the output path is replaced");
+}
