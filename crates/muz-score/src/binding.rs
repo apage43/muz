@@ -66,6 +66,13 @@ pub enum BindIssue {
         /// The meter the value's bars were laid out in.
         written_in: Meter,
     },
+    /// A bar of a pattern value that fitted the meter it was written in but
+    /// is longer than the bar of the place it lands on.
+    PatternBarOverfull {
+        part: String,
+        place: String,
+        bar: crate::eval::OverfullBar,
+    },
     /// One part is declared with two different voice modes.
     ConflictingVoiceModes {
         part: String,
@@ -239,6 +246,7 @@ impl BindIssue {
             Self::AutomationValue { .. } => "E0388",
             Self::DuplicatePartPlacement { .. } => "W0316",
             Self::PatternBarsMisaligned { .. } => "W0317",
+            Self::PatternBarOverfull { .. } => "W0301",
         }
     }
 
@@ -335,6 +343,17 @@ impl BindIssue {
                 "part `{part}`: the pattern was written in {}/{} bars and its bar {bar} no longer starts on a bar of {place}, whose meter differs; place the pattern before changing its timing, or write it for that meter",
                 written_in.beats, written_in.unit
             ),
+            Self::PatternBarOverfull { part, place, bar } => {
+                let beats = |ticks: i64| beats_text(ticks as f64 / CANONICAL_PPQ as f64);
+                format!(
+                    "part `{part}`: bar {} of the pattern lasts {} quarter-note beats but the {}/{} bar of {place} it lands on holds {}; everything after it starts late",
+                    bar.bar,
+                    beats(bar.length),
+                    bar.meter.beats,
+                    bar.meter.unit,
+                    beats(bar.holds),
+                )
+            }
             Self::ConflictingVoiceModes {
                 part,
                 first,

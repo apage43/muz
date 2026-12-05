@@ -1176,7 +1176,17 @@ fn lower_part_decl(
                     // A notation value takes the meters of the bars it is placed in.
                     let written_bars = pat.notation.bars().map(<[_]>::len);
                     let relaid = match eval.relayout_at(&pat, spine, &p.name.name, span.start) {
-                        Relayout::Relaid(relaid) => Some(relaid),
+                        Relayout::Relaid { pattern, overfull } => {
+                            if let Some(bar) = overfull {
+                                let issue = BindIssue::PatternBarOverfull {
+                                    part: p.name.name.clone(),
+                                    place: place.clone(),
+                                    bar,
+                                };
+                                report(issue, mod_key, pat_expr.span, diagnostics, eval);
+                            }
+                            Some(pattern)
+                        }
                         Relayout::Same => None,
                         Relayout::Misaligned { bar } => {
                             let issue = BindIssue::PatternBarsMisaligned {
@@ -3824,7 +3834,8 @@ fn estimate_part_bars(p: &PartDecl) -> u32 {
 /// of the table, and the chords in it share that bar evenly. The written bars
 /// repeat `repeat` times or until the table runs out. An `NC` / `-` atom is a
 /// `None` change: no chord is active from there until the next chord, and `%`
-/// after it repeats the silence.
+/// after it repeats the silence. A part-local harmony replaces the section's
+/// from its first bar, so its leading `NC` is a change too.
 fn lower_harmony_for_bars(
     bars: &[HarmonyBar],
     repeat: u32,
@@ -3904,8 +3915,9 @@ fn lower_harmony_for_bars(
             let count = expanded.len().max(1) as i64;
             let step = slot.ticks() / count;
             for (i, ch) in expanded.into_iter().enumerate() {
-                // `NC` where no chord is active already changes nothing.
-                if ch.is_none() && out.last().is_none_or(|(_, prev)| prev.is_none()) {
+                // `NC` right after `NC` changes nothing. A leading `NC` is kept:
+                // in a part's own `harmony` it covers the section's chord.
+                if ch.is_none() && out.last().is_some_and(|(_, prev)| prev.is_none()) {
                     continue;
                 }
                 out.push((ScoreTick(slot.start.0 + i as i64 * step), ch));

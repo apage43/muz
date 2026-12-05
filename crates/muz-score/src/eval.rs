@@ -197,6 +197,25 @@ pub(crate) fn comparable_dim(a: DimHint, b: DimHint) -> Option<DimHint> {
     }
 }
 
+/// The dimensions of the first two numbers at one place in `a` and `b` (the
+/// values themselves, or the items or fields of two lists or records) that
+/// may not meet; see [`comparable_dim`].
+fn incomparable_dims(a: &Value, b: &Value) -> Option<(DimHint, DimHint)> {
+    match (a, b) {
+        (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) => {
+            comparable_dim(*da, *db).is_none().then_some((*da, *db))
+        }
+        (Value::List(xs), Value::List(ys)) => xs
+            .iter()
+            .zip(ys.iter())
+            .find_map(|(x, y)| incomparable_dims(x, y)),
+        (Value::Record(xs), Value::Record(ys)) => xs
+            .iter()
+            .find_map(|(k, x)| ys.get(k).and_then(|y| incomparable_dims(x, y))),
+        _ => None,
+    }
+}
+
 /// The operands of `lhs <op> rhs` with a plain number beside score time read
 /// as beats, as a range reads it: `1beats + 2` is three beats, never three
 /// raw ticks.
@@ -1042,12 +1061,29 @@ pub enum Relayout {
     /// Its bars already line up with the bars of the place, or it was not
     /// written in bars.
     Same,
-    /// The value laid out in the bars of the place.
-    Relaid(PatternVal),
+    /// The value laid out in the bars of the place. `overfull` is the first
+    /// bar whose music fitted the meter it was written in but is longer than
+    /// the bar of the place it lands on, so what follows it starts late.
+    Relaid {
+        pattern: PatternVal,
+        overfull: Option<OverfullBar>,
+    },
     /// Its bars do not line up with the place from bar `bar` (counted from 1)
     /// on, and its notes changed too much since they were written to lay it out
     /// again.
     Misaligned { bar: u32 },
+}
+
+/// A bar of a pattern value longer than the bar of the place it lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverfullBar {
+    /// The bar of the value, counted from 1.
+    pub bar: u32,
+    /// The length of its music, in ticks.
+    pub length: i64,
+    /// The meter and length of the bar of the place.
+    pub meter: Meter,
+    pub holds: i64,
 }
 
 impl PatternVal {
@@ -2509,7 +2545,7 @@ impl Evaluator {
             });
         }
         // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`,
-        // `1kHz == 1000`) is an error; see `comparable_dim`.
+        // `1kHz == 1000`, `[1s] == [1]`) is an error; see `comparable_dim`.
         if matches!(
             op,
             BinaryOp::Eq
@@ -2518,27 +2554,25 @@ impl Evaluator {
                 | BinaryOp::LtEq
                 | BinaryOp::Gt
                 | BinaryOp::GtEq
-        ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
+        ) && let Some((da, db)) = incomparable_dims(&lv, &rv)
         {
-            if comparable_dim(*da, *db).is_none() {
-                let function = match op {
-                    BinaryOp::Eq => "==",
-                    BinaryOp::NotEq => "!=",
-                    _ => symbol,
-                };
-                return self.fail(EvalErrorKind::DimensionMismatch {
-                    function,
-                    lhs: da.label(),
-                    rhs: db.label(),
-                });
-            }
+            let function = match op {
+                BinaryOp::Eq => "==",
+                BinaryOp::NotEq => "!=",
+                _ => symbol,
+            };
+            return self.fail(EvalErrorKind::DimensionMismatch {
+                function,
+                lhs: da.label(),
+                rhs: db.label(),
+            });
         }
         let (lv, rv) = plain_as_beats(op, lv, rv);
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
                 (Value::Str(a), n @ Value::Num { .. }) => {
-                    Ok(Value::Str(format!("{a}{}", value_to_key(&n))))
+                    Ok(Value::Str(format!("{a}{}", value_text(&n))))
                 }
                 (Value::List(mut a), Value::List(b)) => {
                     Rc::make_mut(&mut a).extend(b.iter().cloned());
@@ -4158,23 +4192,26 @@ impl Evaluator {
                 return Ok(val);
             }
             "str" => {
-                let s = pos.first().map(value_to_key).unwrap_or_default();
+                let s = pos.first().map(value_text).unwrap_or_default();
                 return Ok(Value::Str(s));
             }
-            "int" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).trunc(),
-                ));
-            }
-            "float" | "num" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(0.0),
-                ));
+            // The magnitude in the unit the value is written in: score time
+            // in beats, never raw ticks.
+            "int" | "float" | "num" => {
+                let magnitude = match pos.first() {
+                    Some(Value::Num { value, dim }) => written_number(*value, *dim).0,
+                    other => other.and_then(Value::as_f64).unwrap_or(0.0),
+                };
+                return Ok(Value::num(if name == "int" {
+                    magnitude.trunc()
+                } else {
+                    magnitude
+                }));
             }
             "join" => {
                 let sep = pos.get(1).and_then(Value::as_str).unwrap_or("");
                 let parts: Vec<String> = match pos.first() {
-                    Some(Value::List(xs)) => xs.iter().map(value_to_key).collect(),
+                    Some(Value::List(xs)) => xs.iter().map(value_text).collect(),
                     _ => Vec::new(),
                 };
                 return Ok(Value::Str(parts.join(sep)));
@@ -5946,12 +5983,14 @@ impl Evaluator {
             && min <= max
             && !(f64::from(min) - 1e-6..=f64::from(max) + 1e-6).contains(&number)
         {
+            // The bounds as written in the scale (`0.0005`), not their f32 expansion.
+            let decimal = |x: f32| x.to_string().parse().unwrap_or(f64::from(x));
             return self.fail(EvalErrorKind::ArgumentRange {
                 callee,
                 name: written.to_owned(),
                 value: number,
-                min: f64::from(min),
-                max: f64::from(max),
+                min: decimal(min),
+                max: decimal(max),
             });
         }
         Ok(Some(number as f32))
@@ -6634,15 +6673,14 @@ impl Evaluator {
         Ok(base)
     }
 
-    /// The `pan` (or `pan_bias`) of a kit pad record, checked like a track's.
+    /// The `pan` and `pan_bias` of a kit pad record, each checked like a track's.
     fn check_kit_pad_pan(&mut self, pad: &str, val: &Value) -> Result<(), String> {
-        if let Value::Record(r) = val
-            && let Some((name, pan)) = r
-                .get("pan")
-                .map(|v| ("pan", v))
-                .or_else(|| r.get("pan_bias").map(|v| ("pan_bias", v)))
-        {
-            self.pan_value(&format!("kit pad {pad}"), name, pan)?;
+        if let Value::Record(r) = val {
+            for name in ["pan", "pan_bias"] {
+                if let Some(pan) = r.get(name) {
+                    self.pan_value(&format!("kit pad {pad}"), name, pan)?;
+                }
+            }
         }
         Ok(())
     }
@@ -7474,8 +7512,13 @@ impl Evaluator {
         let mut placed = Vec::with_capacity(bars.len());
         let mut at = 0;
         let mut first_moved = None;
+        // A bar already too long for the meter it was written in was reported
+        // where the value was written.
+        const TOLERANCE: i64 = 64;
+        let written_bar = self.default_meter.bar_ticks().0;
+        let mut overfull = None;
         for (k, &(default_start, len)) in bars.iter().enumerate() {
-            let (_, bar_ticks) = grid.bar_at(at, self.default_meter);
+            let (meter, bar_ticks) = grid.bar_at(at, self.default_meter);
             let moved = if drums {
                 bar_ticks != len
             } else {
@@ -7483,6 +7526,18 @@ impl Evaluator {
             };
             if moved && first_moved.is_none() {
                 first_moved = Some(k);
+            }
+            if !drums
+                && overfull.is_none()
+                && len > bar_ticks + TOLERANCE
+                && len <= written_bar + TOLERANCE
+            {
+                overfull = Some(OverfullBar {
+                    bar: k as u32 + 1,
+                    length: len,
+                    meter,
+                    holds: bar_ticks,
+                });
             }
             placed.push(at);
             at += if drums { bar_ticks } else { len.max(bar_ticks) };
@@ -7494,7 +7549,14 @@ impl Evaluator {
             .map_or(pat.span_ticks, |n| n.span_ticks);
         let end_moved = !bars.is_empty() && at != written_span;
         let Some(first) = first_moved.or(end_moved.then_some(bars.len().saturating_sub(1))) else {
-            return Relayout::Same;
+            // Every bar starts where it was written, but one runs over its bar.
+            return match overfull {
+                Some(_) => Relayout::Relaid {
+                    pattern: pat.clone(),
+                    overfull,
+                },
+                None => Relayout::Same,
+            };
         };
         let misaligned = Relayout::Misaligned {
             bar: first as u32 + 1,
@@ -7517,7 +7579,10 @@ impl Evaluator {
             }
             out.span_ticks = at;
             out.notation = NotationSource::default();
-            return Relayout::Relaid(out);
+            return Relayout::Relaid {
+                pattern: out,
+                overfull,
+            };
         }
         // The blocks are read again without the modifier scopes of combined values.
         if !pat.scopes.is_empty() {
@@ -7548,14 +7613,17 @@ impl Evaluator {
             }));
             offset += read.span_ticks;
         }
-        Relayout::Relaid(PatternVal {
-            notes,
-            span_ticks: offset,
-            gestures: pat.gestures.clone(),
-            modifiers: pat.modifiers.clone(),
-            scopes: Vec::new(),
-            notation: NotationSource::default(),
-        })
+        Relayout::Relaid {
+            pattern: PatternVal {
+                notes,
+                span_ticks: offset,
+                gestures: pat.gestures.clone(),
+                modifiers: pat.modifiers.clone(),
+                scopes: Vec::new(),
+                notation: NotationSource::default(),
+            },
+            overfull: None,
+        }
     }
 
     /// Reads `drums { ... }` notation into a pattern; the drum counterpart of
@@ -8270,7 +8338,7 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                 };
                 used += 1;
                 if spec.is_empty() {
-                    out.push_str(&value_to_key(arg));
+                    out.push_str(&value_text(arg));
                 } else {
                     let digits = spec
                         .strip_prefix(":.")
@@ -8936,19 +9004,84 @@ fn number_text(value: f64) -> String {
     }
 }
 
-/// The text of `v` as `str`, `format`, `join`, string `+` and the keys of
-/// `group_by`/`index_by` show it: a quantity carries its unit, and score time
-/// reads in beats (`1beats`), never raw ticks.
+/// The text of `v` as the keys of `group_by`/`index_by` show it: see
+/// [`value_text`]. A value with no data form keeps its full description, so
+/// that two different devices or functions never share one key.
 fn value_to_key(v: &Value) -> String {
     match v {
-        Value::Str(s) => s.clone(),
+        Value::Null
+        | Value::Bool(_)
+        | Value::Num { .. }
+        | Value::Str(_)
+        | Value::List(_)
+        | Value::Record(_)
+        | Value::Range { .. } => value_text(v),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The text of `v` as `str`, `format`, `join` and string `+` show it: a
+/// quantity carries its unit and score time reads in beats (`1beats`), never
+/// raw ticks, inside lists and records too.
+fn value_text(v: &Value) -> String {
+    let mut out = String::new();
+    write_value_text(v, false, &mut out);
+    out
+}
+
+/// Writes the text of `v`: a string as written at the top and quoted inside a
+/// list or record, numbers with their unit, and a short `<kind>` for a value
+/// with no data form.
+fn write_value_text(v: &Value, nested: bool, out: &mut String) {
+    match v {
+        Value::Str(s) if nested => out.push_str(&format!("{s:?}")),
+        Value::Str(s) => out.push_str(s),
         Value::Num { value, dim } => {
             let (value, unit) = written_number(*value, *dim);
-            format!("{}{unit}", number_text(value))
+            out.push_str(&number_text(value));
+            out.push_str(unit);
         }
-        Value::Bool(b) => b.to_string(),
-        Value::Null => "null".to_owned(),
-        _ => format!("{v:?}"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.push_str("null"),
+        Value::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_value_text(item, true, out);
+            }
+            out.push(']');
+        }
+        Value::Record(fields) => {
+            out.push('{');
+            for (i, (key, item)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(key);
+                out.push_str(": ");
+                write_value_text(item, true, out);
+            }
+            out.push('}');
+        }
+        Value::Range { start, end, dim } => {
+            let (start, unit) = written_number(*start, *dim);
+            let (end, _) = written_number(*end, *dim);
+            out.push_str(&format!(
+                "{}{unit} .. {}{unit}",
+                number_text(start),
+                number_text(end)
+            ));
+        }
+        Value::Pattern(p) => out.push_str(&format!(
+            "<pattern: {} notes over {}beats>",
+            p.notes.len(),
+            number_text(p.span_ticks as f64 / CANONICAL_PPQ as f64)
+        )),
+        Value::Device(d) => out.push_str(&format!("<device {}>", d.spec.type_id)),
+        Value::PatchRef { name, .. } => out.push_str(&format!("<patch {name}>")),
+        other => out.push_str(&format!("<{}>", other.type_name())),
     }
 }
 
@@ -8956,7 +9089,7 @@ fn value_to_key(v: &Value) -> String {
 fn sfz_define_text(v: &Value) -> String {
     match v {
         Value::Num { value, .. } => number_text(*value),
-        other => value_to_key(other),
+        other => value_text(other),
     }
 }
 
