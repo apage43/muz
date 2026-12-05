@@ -29,6 +29,19 @@
 //! [`compile_patch_instance`] uses the value written at the instance's call site. Such a
 //! parameter is listed in [`CompiledPatch::compile_time_params`]; automating it is an error
 //! ([`automated_compile_time_param_error`]).
+//!
+//! # Table arguments
+//!
+//! `shape` points, `wavetable` frames and `zone_reader` zones take a list literal, a
+//! patch-local table `let`, a module table (`name`, `alias.name`, `alias.record.field`)
+//! or a computed table: a call such as `ph.bernoulli_points(0.4)` written as the table
+//! argument or as the value of a table `let` ([`computed_tables`]). `env.mseg` segments
+//! take only a list literal or a table `let` of one. The caller supplies module and
+//! computed tables in [`PatchExternData`]; computed tables are evaluated for each instance,
+//! so the parameters they read are compile-time parameters, and they may not read a patch
+//! signal (E0248). The hint-only first pass cannot see these tables and accepts them; a
+//! complete compile ([`PatchExternData::complete`]) reports any that it was not given or
+//! that is not a valid table of its kind (E0203, E0247), never substituting a default.
 
 use crate::types::{DimType, check_add_sub, check_div, check_mul, normalize_unit_value};
 use muz_syntax::*;
@@ -59,9 +72,46 @@ impl CompiledPatch {
 /// patches that reference module-level `let`/`fn`-computed shape tables, wavetables, or zones.
 #[derive(Clone, Debug, Default)]
 pub struct PatchExternData {
+    /// Module tables by name (`name` or `alias.name`, also `alias.record.field`).
     pub shape_tables: BTreeMap<String, Vec<[f32; 2]>>,
     pub wavetables: BTreeMap<String, Vec<Vec<f32>>>,
     pub sample_zones: BTreeMap<String, Vec<SampleZoneSpec>>,
+    /// Computed tables (see [`computed_tables`]) evaluated by the caller for this compile,
+    /// keyed by the span (`start`, `end`) of the call.
+    pub computed_tables: BTreeMap<(u32, u32), PatchTableValue>,
+    /// True when the caller supplied every table it could resolve: a table argument that
+    /// names a module table, an `alias.name` or a computed table that is not supplied
+    /// above is then an error. False for the hint-only first pass, which cannot see them.
+    pub complete: bool,
+}
+
+/// One evaluated table value, read as each table kind it is a valid form of.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PatchTableValue {
+    /// A list of at least 2 `[x, y]` points.
+    pub shape: Option<Vec<[f32; 2]>>,
+    /// A non-empty list of non-empty frames of samples.
+    pub frames: Option<Vec<Vec<f32>>>,
+    /// A non-empty list of zone records with a `path`.
+    pub zones: Option<Vec<SampleZoneSpec>>,
+}
+
+/// A call in a table position that the caller evaluates before compiling (a computed
+/// table): the value of a patch-local table `let` (`let t = ph.bernoulli_points(0.4)`)
+/// or a call written directly as a table argument (`shape(x, edge_points(0.2, 1.3))`).
+#[derive(Clone, Debug)]
+pub struct ComputedTable<'a> {
+    /// The call expression; its span keys [`PatchExternData::computed_tables`].
+    pub expr: &'a Expr,
+    /// The patch-local `let` it is the value of, if any.
+    pub let_name: Option<&'a str>,
+    /// Patch parameters the call reads; they are fixed when the patch is compiled.
+    pub params: BTreeSet<String>,
+    /// Patch-local table `let`s the call reads, by name.
+    pub tables: BTreeSet<String>,
+    /// Patch-local signals (`node`s and non-table `let`s) the call reads. A table cannot
+    /// depend on a signal (E0248), so the caller should not evaluate such a call.
+    pub signals: Vec<(String, ByteSpan)>,
 }
 
 /// Constructor values written at one instance's call site (`p(rel = 2s)`).
@@ -166,6 +216,8 @@ pub enum PatchErrorKind {
         arg: String,
         detail: String,
     },
+    /// E0248: a computed table reads a patch-local signal.
+    TableReadsSignal { name: String },
 }
 
 impl PatchErrorKind {
@@ -193,6 +245,7 @@ impl PatchErrorKind {
             Self::UnknownInstanceParam { .. } => "E0245",
             Self::ConstDomain { .. } => "E0246",
             Self::InvalidTable { .. } => "E0247",
+            Self::TableReadsSignal { .. } => "E0248",
         }
     }
 
@@ -289,6 +342,9 @@ impl PatchErrorKind {
             ),
             Self::ConstDomain { op, detail } => format!("`{op}`: {detail}"),
             Self::InvalidTable { op, arg, detail } => format!("`{op}` argument `{arg}`: {detail}"),
+            Self::TableReadsSignal { name } => format!(
+                "a computed table reads signal `{name}`; tables are fixed when the patch is compiled"
+            ),
         }
     }
 }
@@ -424,6 +480,14 @@ fn compile_impl(
         node_delay_refs: BTreeMap::new(),
         delay_writes: BTreeMap::new(),
         local_table_exprs: BTreeMap::new(),
+        computed_info: computed_tables(patch)
+            .into_iter()
+            .map(|ct| {
+                let key = (ct.expr.span.start, ct.expr.span.end);
+                (key, (ct.params, ct.signals))
+            })
+            .collect(),
+        computed_reported: BTreeSet::new(),
     };
 
     if let Some(inst) = instance {
@@ -1421,6 +1485,10 @@ struct PatchLowerer<'a> {
     /// Spans of the `delay.write` calls per delay slot.
     delay_writes: BTreeMap<u16, Vec<ByteSpan>>,
     local_table_exprs: BTreeMap<String, Expr>,
+    /// Computed tables of this patch by call span: (parameters read, signals read).
+    computed_info: BTreeMap<(u32, u32), (BTreeSet<String>, Vec<(String, ByteSpan)>)>,
+    /// Computed tables already reported as reading a signal.
+    computed_reported: BTreeSet<(u32, u32)>,
 }
 
 impl<'a> PatchLowerer<'a> {
@@ -2173,6 +2241,15 @@ impl<'a> PatchLowerer<'a> {
                     return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
                 }
                 if let Some(&(val, dim)) = self.global_consts.get(name) {
+                    if dim == DimType::List && self.extern_data.complete {
+                        self.report(
+                            PatchErrorKind::Unsupported {
+                                what: format!("using module table `{name}` as a signal"),
+                            },
+                            expr.span,
+                        );
+                        return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
+                    }
                     let idx = self.push_op(PatchOp::Const(val as f32));
                     return (idx, dim);
                 }
@@ -3147,15 +3224,19 @@ impl<'a> PatchLowerer<'a> {
 
     /// Resolves a table argument of `op` (already following patch-local table `let`s) to
     /// the list literal to read. Returns `None` when there is nothing to read here: an
-    /// error was reported, or the table is a module table, an imported name or a computed
-    /// table that this compile cannot see (`module_tables` false makes those an error).
+    /// error was reported, or (in the first pass, `extern_data.complete == false`) the
+    /// table is a module table, an imported name or a computed table that this compile
+    /// cannot see. `module_tables` false makes those an error in every pass. `form`
+    /// describes the valid table form, for errors.
     fn table_list(
         &mut self,
         op: &str,
         arg: &str,
         resolved: &Expr,
         module_tables: bool,
+        form: &str,
     ) -> Option<Vec<Expr>> {
+        let complete = self.extern_data.complete;
         let expected = if module_tables {
             "a table (a list literal, a table `let` or a module table)"
         } else {
@@ -3171,6 +3252,12 @@ impl<'a> PatchLowerer<'a> {
                 } else {
                     match self.global_consts.get(name) {
                         Some(_) if !module_tables => format!("module binding `{name}`"),
+                        // A module table the caller could not read as this kind of table.
+                        Some(&(_, DimType::List | DimType::Any)) if complete => {
+                            let detail = format!("module table `{name}` is not {form}");
+                            self.table_entry_error(op, arg, &detail, resolved.span);
+                            return None;
+                        }
                         // A module list, or a binding whose type this compile does not know.
                         Some(&(_, DimType::List | DimType::Any)) => return None,
                         Some(&(_, d)) => format!("`{name}` of type `{d}`"),
@@ -3184,9 +3271,27 @@ impl<'a> PatchLowerer<'a> {
                     }
                 }
             }
-            // `alias.table` or a computed table: the caller's extern data supplies it when it
-            // can (see the `not known in this compile` note on `compile_patch`).
-            ExprKind::Field { .. } | ExprKind::Call { .. } if module_tables => return None,
+            ExprKind::Field { .. } if module_tables => {
+                // `alias.table` / `alias.record.table`: the caller's extern data supplies it.
+                if !complete {
+                    return None;
+                }
+                let name = expr_dotted_name(resolved).unwrap_or_default();
+                match self.global_consts.get(&name) {
+                    Some(&(_, DimType::List | DimType::Any)) => {
+                        let detail = format!("module table `{name}` is not {form}");
+                        self.table_entry_error(op, arg, &detail, resolved.span);
+                        return None;
+                    }
+                    Some(&(_, d)) => format!("`{name}` of type `{d}`"),
+                    None => {
+                        self.report(PatchErrorKind::UndefinedIdent { name }, resolved.span);
+                        return None;
+                    }
+                }
+            }
+            // A computed table is resolved by `computed_table` before this point.
+            ExprKind::Call { .. } if module_tables => return None,
             ExprKind::Field { .. } => "a module table".to_owned(),
             ExprKind::Call { .. } => "a computed table".to_owned(),
             other => expr_kind_label(other).to_owned(),
@@ -3199,6 +3304,30 @@ impl<'a> PatchLowerer<'a> {
             },
             resolved.span,
         );
+        None
+    }
+
+    /// The caller-evaluated value of the computed table `call` (see [`computed_tables`]).
+    /// The parameters it reads become compile-time parameters. `None` when it reads a
+    /// signal (E0248), or in the first pass, where computed tables are not evaluated.
+    fn computed_table(&mut self, op: &str, arg: &str, call: &Expr) -> Option<PatchTableValue> {
+        let key = (call.span.start, call.span.end);
+        let (params, signals) = self.computed_info.get(&key).cloned().unwrap_or_default();
+        self.compile_time_params.extend(params);
+        if !signals.is_empty() {
+            if self.computed_reported.insert(key) {
+                for (name, span) in signals {
+                    self.report(PatchErrorKind::TableReadsSignal { name }, span);
+                }
+            }
+            return None;
+        }
+        if let Some(v) = self.extern_data.computed_tables.get(&key) {
+            return Some(v.clone());
+        }
+        if self.extern_data.complete {
+            self.table_entry_error(op, arg, "this computed table was not evaluated", call.span);
+        }
         None
     }
 
@@ -3216,12 +3345,25 @@ impl<'a> PatchLowerer<'a> {
     fn extract_shape_points(&mut self, expr: &Expr) -> Vec<[f32; 2]> {
         let default = vec![[-1.0, -1.0], [1.0, 1.0]];
         let resolved = self.resolve_local_table_expr(expr);
+        const FORM: &str = "a list of at least 2 `[x, y]` points";
         if let Some(name) = expr_dotted_name(&resolved)
             && let Some(tbl) = self.extern_data.shape_tables.get(&name)
         {
             return tbl.clone();
         }
-        let Some(items) = self.table_list("shape", "points", &resolved, true) else {
+        if matches!(resolved.kind, ExprKind::Call { .. }) {
+            let value = self.computed_table("shape", "points", &resolved);
+            return match value.map(|v| v.shape) {
+                Some(Some(points)) => points,
+                Some(None) => {
+                    let detail = format!("the computed table is not {FORM}");
+                    self.table_entry_error("shape", "points", &detail, resolved.span);
+                    default
+                }
+                None => default,
+            };
+        }
+        let Some(items) = self.table_list("shape", "points", &resolved, true, FORM) else {
             return default;
         };
         let mut pts = Vec::with_capacity(items.len());
@@ -3254,12 +3396,25 @@ impl<'a> PatchLowerer<'a> {
     fn extract_wavetable_frames(&mut self, expr: &Expr) -> Vec<Vec<f32>> {
         let default = vec![vec![0.0, 1.0, 0.0, -1.0]];
         let resolved = self.resolve_local_table_expr(expr);
+        const FORM: &str = "a non-empty list of non-empty frames";
         if let Some(name) = expr_dotted_name(&resolved)
             && let Some(tbl) = self.extern_data.wavetables.get(&name)
         {
             return tbl.clone();
         }
-        let Some(frames) = self.table_list("wavetable", "frames", &resolved, true) else {
+        if matches!(resolved.kind, ExprKind::Call { .. }) {
+            let value = self.computed_table("wavetable", "frames", &resolved);
+            return match value.map(|v| v.frames) {
+                Some(Some(frames)) => frames,
+                Some(None) => {
+                    let detail = format!("the computed table is not {FORM}");
+                    self.table_entry_error("wavetable", "frames", &detail, resolved.span);
+                    default
+                }
+                None => default,
+            };
+        }
+        let Some(frames) = self.table_list("wavetable", "frames", &resolved, true, FORM) else {
             return default;
         };
         let mut out = Vec::with_capacity(frames.len());
@@ -3299,7 +3454,8 @@ impl<'a> PatchLowerer<'a> {
         const SEGMENT: &str = "each segment must be `[time, level]` or `[time, level, curve]`";
         let resolved = self.resolve_local_table_expr(expr);
         // Segments are never supplied as extern data, so they must be visible here.
-        let Some(items) = self.table_list("env.mseg", arg, &resolved, false) else {
+        let Some(items) = self.table_list("env.mseg", arg, &resolved, false, "a segment list")
+        else {
             return Vec::new();
         };
         let mut segs = Vec::new();
@@ -3373,12 +3529,25 @@ impl<'a> PatchLowerer<'a> {
             "song_seconds",
         ];
         let resolved = self.resolve_local_table_expr(expr);
+        const FORM: &str = "a non-empty list of zone records with a `path`";
         if let Some(name) = expr_dotted_name(&resolved)
             && let Some(zones) = self.extern_data.sample_zones.get(&name)
         {
             return zones.clone();
         }
-        let Some(items) = self.table_list("zone_reader", "zones", &resolved, true) else {
+        if matches!(resolved.kind, ExprKind::Call { .. }) {
+            let value = self.computed_table("zone_reader", "zones", &resolved);
+            return match value.map(|v| v.zones) {
+                Some(Some(zones)) => zones,
+                Some(None) => {
+                    let detail = format!("the computed table is not {FORM}");
+                    self.table_entry_error("zone_reader", "zones", &detail, resolved.span);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+        }
+        let Some(items) = self.table_list("zone_reader", "zones", &resolved, true, FORM) else {
             return Vec::new();
         };
         if items.is_empty() {
@@ -3783,4 +3952,287 @@ fn collect_table_only_let_indices(stmts: &[Stmt], out_expr: Option<&Expr>) -> BT
     }
 
     table_let_indices
+}
+
+/// Every code the patch compiler reports, so callers can carry a patch diagnostic's code
+/// through APIs that take `&'static str`.
+pub const PATCH_DIAGNOSTIC_CODES: &[&str] = &[
+    "E0201", "E0202", "E0203", "E0210", "E0211", "E0212", "E0213", "E0221", "E0230", "E0231",
+    "E0232", "E0233", "E0234", "E0235", "E0236", "E0237", "E0238", "E0239", "E0240", "E0241",
+    "E0242", "E0243", "E0244", "E0245", "E0246", "E0247", "E0248",
+];
+
+/// The `&'static` form of a code from [`PATCH_DIAGNOSTIC_CODES`].
+pub fn patch_diagnostic_code(code: &str) -> Option<&'static str> {
+    PATCH_DIAGNOSTIC_CODES.iter().copied().find(|c| *c == code)
+}
+
+/// Patch-local table `let`s (bindings used only in table positions), in source order.
+pub fn table_lets(patch: &PatchDecl) -> Vec<&LetDecl> {
+    let indices = collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
+    patch
+        .stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            Stmt::Let(ld) if indices.contains(&i) => Some(ld),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The computed tables of `patch`, in source order: each patch-local table `let` whose
+/// value is a call, then each call written directly as the table argument of `shape`,
+/// `wavetable` or `zone_reader`. The caller evaluates them for one instance (with the
+/// instance's parameter values and the earlier table `let`s in scope) and supplies the
+/// results in [`PatchExternData::computed_tables`].
+pub fn computed_tables(patch: &PatchDecl) -> Vec<ComputedTable<'_>> {
+    let indices = collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
+    let params: BTreeSet<&str> = patch.params.iter().map(|p| p.name.name.as_str()).collect();
+    let mut tables: BTreeSet<&str> = BTreeSet::new();
+    let mut signals: BTreeSet<&str> = BTreeSet::new();
+    for (i, stmt) in patch.stmts.iter().enumerate() {
+        match stmt {
+            Stmt::Let(ld) if indices.contains(&i) => {
+                tables.insert(ld.name.name.as_str());
+            }
+            Stmt::Let(ld) => {
+                signals.insert(ld.name.name.as_str());
+            }
+            Stmt::Node(ns) => {
+                signals.insert(ns.name.name.as_str());
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (i, stmt) in patch.stmts.iter().enumerate() {
+        if let Stmt::Let(ld) = stmt
+            && indices.contains(&i)
+            && matches!(ld.value.kind, ExprKind::Call { .. })
+        {
+            out.push(describe_computed(
+                &ld.value,
+                Some(ld.name.name.as_str()),
+                &params,
+                &tables,
+                &signals,
+            ));
+        }
+    }
+    let mut inline = Vec::new();
+    for stmt in &patch.stmts {
+        match stmt {
+            Stmt::Let(ld) => collect_inline_table_calls(&ld.value, &mut inline),
+            Stmt::Node(ns) => collect_inline_table_calls(&ns.value, &mut inline),
+            Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => {
+                collect_inline_table_calls(e, &mut inline);
+            }
+            Stmt::Return(None, _) => {}
+        }
+    }
+    if let Some(e) = &patch.out_expr {
+        collect_inline_table_calls(e, &mut inline);
+    }
+    out.extend(
+        inline
+            .into_iter()
+            .map(|e| describe_computed(e, None, &params, &tables, &signals)),
+    );
+    out
+}
+
+/// Names `patch` reads that it does not bind itself: module bindings, imported module
+/// aliases (the root of `alias.name`) and built-in names. The caller resolves these, and
+/// only these, from the module environment.
+pub fn referenced_roots(patch: &PatchDecl) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut add = |name: &str, _: ByteSpan| {
+        out.insert(name.to_owned());
+    };
+    for p in &patch.params {
+        if let Some(d) = &p.default {
+            walk_free_idents(d, &mut Vec::new(), &mut add);
+        }
+    }
+    let mut bound: Vec<String> = patch.params.iter().map(|p| p.name.name.clone()).collect();
+    for stmt in &patch.stmts {
+        walk_stmt_free_idents(stmt, &mut bound, &mut add);
+    }
+    if let Some(e) = &patch.out_expr {
+        walk_free_idents(e, &mut bound, &mut add);
+    }
+    for p in &patch.params {
+        out.remove(&p.name.name);
+    }
+    out
+}
+
+/// Calls written directly in a table position of `shape`, `wavetable` or `zone_reader`.
+fn collect_inline_table_calls<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let ExprKind::Call { callee, args } = &expr.kind {
+        let path = expr_dotted_name(callee).unwrap_or_default();
+        let table_op = matches!(path.as_str(), "shape" | "wavetable" | "zone_reader");
+        let mut pos_idx = 0usize;
+        for arg in args {
+            let this_pos = if arg.name.is_none() {
+                pos_idx += 1;
+                Some(pos_idx - 1)
+            } else {
+                None
+            };
+            let arg_name = arg.name.as_ref().map(|n| n.name.as_str());
+            if table_op
+                && is_table_arg(&path, this_pos, arg_name)
+                && matches!(arg.value.kind, ExprKind::Call { .. })
+            {
+                out.push(&arg.value);
+                continue;
+            }
+            collect_inline_table_calls(&arg.value, out);
+        }
+        return;
+    }
+    for_each_child(expr, &mut |child| collect_inline_table_calls(child, out));
+}
+
+/// Applies `f` to each direct sub-expression of `expr` (statements of a block included).
+fn for_each_child<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    match &expr.kind {
+        ExprKind::Field { base, .. } => f(base),
+        ExprKind::Index { base, index } => {
+            f(base);
+            f(index);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Spread(inner)
+        | ExprKind::PrefixCmp { rhs: inner, .. } => f(inner),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            f(lhs);
+            f(rhs);
+        }
+        ExprKind::Call { callee, args } => {
+            f(callee);
+            for a in args {
+                f(&a.value);
+            }
+        }
+        ExprKind::List(items) => items.iter().for_each(f),
+        ExprKind::Record(entries) => {
+            for entry in entries {
+                match entry {
+                    RecordEntry::Field { value, .. } => f(value),
+                    RecordEntry::Spread { expr: e, .. } => f(e),
+                }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            f(cond);
+            f(then_branch);
+            if let Some(e) = else_branch {
+                f(e);
+            }
+        }
+        ExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                match s {
+                    Stmt::Let(ld) => f(&ld.value),
+                    Stmt::Node(ns) => f(&ns.value),
+                    Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => f(e),
+                    Stmt::Return(None, _) => {}
+                }
+            }
+            if let Some(t) = tail {
+                f(t);
+            }
+        }
+        ExprKind::Lambda { body, .. } => f(body),
+        ExprKind::Number { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::PitchLit { .. }
+        | ExprKind::Ident(_)
+        | ExprKind::Score(_)
+        | ExprKind::Drums(_) => {}
+    }
+}
+
+/// Calls `f` for each identifier `expr` reads that is not bound inside it (lambda
+/// parameters and block `let`s are bound; `bound` holds the names bound around it).
+fn walk_free_idents(expr: &Expr, bound: &mut Vec<String>, f: &mut impl FnMut(&str, ByteSpan)) {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
+            if !bound.iter().any(|b| b == name) {
+                f(name, expr.span);
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            let mark = bound.len();
+            for p in params {
+                if let Some(d) = &p.default {
+                    walk_free_idents(d, bound, f);
+                }
+            }
+            bound.extend(params.iter().map(|p| p.name.name.clone()));
+            walk_free_idents(body, bound, f);
+            bound.truncate(mark);
+        }
+        ExprKind::Block { stmts, tail } => {
+            let mark = bound.len();
+            for s in stmts {
+                walk_stmt_free_idents(s, bound, f);
+            }
+            if let Some(t) = tail {
+                walk_free_idents(t, bound, f);
+            }
+            bound.truncate(mark);
+        }
+        _ => for_each_child(expr, &mut |child| walk_free_idents(child, bound, f)),
+    }
+}
+
+/// [`walk_free_idents`] for a statement; a `let`/`node` name is bound after its value.
+fn walk_stmt_free_idents(stmt: &Stmt, bound: &mut Vec<String>, f: &mut impl FnMut(&str, ByteSpan)) {
+    match stmt {
+        Stmt::Let(ld) => {
+            walk_free_idents(&ld.value, bound, f);
+            bound.push(ld.name.name.clone());
+        }
+        Stmt::Node(ns) => {
+            walk_free_idents(&ns.value, bound, f);
+            bound.push(ns.name.name.clone());
+        }
+        Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => walk_free_idents(e, bound, f),
+        Stmt::Return(None, _) => {}
+    }
+}
+
+fn describe_computed<'a>(
+    expr: &'a Expr,
+    let_name: Option<&'a str>,
+    params: &BTreeSet<&str>,
+    tables: &BTreeSet<&str>,
+    signals: &BTreeSet<&str>,
+) -> ComputedTable<'a> {
+    let mut ct = ComputedTable {
+        expr,
+        let_name,
+        params: BTreeSet::new(),
+        tables: BTreeSet::new(),
+        signals: Vec::new(),
+    };
+    walk_free_idents(expr, &mut Vec::new(), &mut |name, span| {
+        if params.contains(name) {
+            ct.params.insert(name.to_owned());
+        } else if tables.contains(name) {
+            ct.tables.insert(name.to_owned());
+        } else if signals.contains(name) {
+            ct.signals.push((name.to_owned(), span));
+        }
+    });
+    ct
 }

@@ -196,6 +196,12 @@ pub enum EvalErrorKind {
     NotAModifier {
         found: &'static str,
     },
+    /// A patch compile error for one instance (a `muz-sema` patch diagnostic).
+    Patch {
+        code: &'static str,
+        patch: String,
+        message: String,
+    },
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -239,6 +245,7 @@ impl EvalErrorKind {
             Self::DeviceRole { .. } => "E0351",
             Self::ZoneWithoutPath { .. } => "E0352",
             Self::NotAModifier { .. } => "E0353",
+            Self::Patch { code, .. } => code,
             Self::Other => return None,
         })
     }
@@ -465,6 +472,7 @@ impl EvalErrorKind {
             Self::NotAModifier { found } => {
                 format!("`with` expects a modifier, found a {found} value")
             }
+            Self::Patch { patch, message, .. } => format!("patch `{patch}`: {message}"),
             Self::Other => String::new(),
         }
     }

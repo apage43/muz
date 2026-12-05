@@ -8,7 +8,7 @@ use crate::binding::{
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
     ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
+    PatchSource, PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
@@ -17,8 +17,8 @@ use crate::score_lower::{
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
-    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, QueryDb, builtin_device_specs,
-    compile_patch_with_extern, normalize_unit_value,
+    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue, QueryDb,
+    builtin_device_specs, normalize_unit_value,
 };
 use muz_syntax::*;
 use muz_types::{
@@ -1709,21 +1709,34 @@ fn compile_pass(
             }
         }
 
-        // Pre-bind preliminary patches from `analysis` so forward references work, then
-        // evaluate `let` and `patch` declarations in source order so `patch` sees earlier
-        // `let` extern tables/zones AND later `let`s (like `kit({ kick: kick_patch() })`)
-        // see compiled `patch`es in the same file!
-        for (pname, compiled) in &analysis.patches {
-            eval.module_env_mut(&mod_key).insert(
-                pname.clone(),
-                Value::PatchRef {
-                    name: pname.clone(),
-                    compiled: Rc::new(compiled.clone()),
-                },
-            );
+        // Pre-bind every patch (with its first-pass compile) so forward references work,
+        // then evaluate `let` and `patch` declarations in source order: a `patch` is
+        // compiled against the `let`s declared before it, and later `let`s (like
+        // `kit({ kick: kick_patch() })`) see the compiled `patch`. Each call of a patch
+        // compiles its own instance from the declaration (`PatchSource`).
+        let patch_source = |pd: &PatchDecl| {
+            Rc::new(PatchSource {
+                module: mod_key.clone(),
+                decl: pd.clone(),
+                asset_names: mod_asset_names.clone(),
+            })
+        };
+        let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
+        for item in &analysis.ast.items {
+            if let Item::Patch(pd) = item
+                && let Some(compiled) = analysis.patches.get(&pd.name.name)
+            {
+                eval.module_env_mut(&mod_key).insert(
+                    pd.name.name.clone(),
+                    Value::PatchRef {
+                        name: pd.name.name.clone(),
+                        compiled: Rc::new(compiled.clone()),
+                        source: Some(patch_source(pd)),
+                    },
+                );
+            }
         }
 
-        let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
         // A `let` is evaluated once every `let` of this module it reads has a
         // value, so one that reads a later one waits for it and one that
         // fails holds back only the bindings that read it.
@@ -1778,37 +1791,18 @@ fn compile_pass(
                     }
                 }
                 Item::Patch(pd) => {
-                    let (mod_consts, mod_extern) =
-                        extract_patch_extern_data(eval.modules.get(&mod_key), &BTreeMap::new());
-                    let mut patch_diags = Vec::new();
-                    let compiled = compile_patch_with_extern(
-                        &mod_key,
-                        pd,
-                        &mod_asset_names,
-                        &mod_consts,
-                        &mod_extern,
-                        &mut patch_diags,
-                    );
-                    if !patch_diags.is_empty() {
+                    // A patch that reads a `let` evaluated later (one that waits for a
+                    // later binding) is compiled again once that `let` has its value.
+                    if !compile_patch_template(
+                        &mut eval,
+                        patch_source(pd),
+                        analysis.patches.get(&pd.name.name),
+                        false,
+                        &mut patches,
+                        &mut diagnostics,
+                    ) {
                         deferred_patches.push(pd);
                     }
-                    let final_patch = if patch_diags.is_empty() {
-                        compiled
-                    } else {
-                        analysis
-                            .patches
-                            .get(&pd.name.name)
-                            .cloned()
-                            .unwrap_or(compiled)
-                    };
-                    patches.insert(pd.name.name.clone(), final_patch.clone());
-                    eval.module_env_mut(&mod_key).insert(
-                        pd.name.name.clone(),
-                        Value::PatchRef {
-                            name: pd.name.name.clone(),
-                            compiled: Rc::new(final_patch),
-                        },
-                    );
                 }
                 Item::Pickup(_)
                 | Item::Tail(_)
@@ -1858,38 +1852,15 @@ fn compile_pass(
             }
         }
 
-        // Recompile any `patch` that referenced a `let` declared later in the same module.
-        if !deferred_patches.is_empty() {
-            let (mod_consts, mod_extern) =
-                extract_patch_extern_data(eval.modules.get(&mod_key), &BTreeMap::new());
-            for pd in deferred_patches {
-                let mut patch_diags = Vec::new();
-                let compiled = compile_patch_with_extern(
-                    &mod_key,
-                    pd,
-                    &mod_asset_names,
-                    &mod_consts,
-                    &mod_extern,
-                    &mut patch_diags,
-                );
-                let final_patch = if patch_diags.is_empty() {
-                    compiled
-                } else {
-                    analysis
-                        .patches
-                        .get(&pd.name.name)
-                        .cloned()
-                        .unwrap_or(compiled)
-                };
-                patches.insert(pd.name.name.clone(), final_patch.clone());
-                eval.module_env_mut(&mod_key).insert(
-                    pd.name.name.clone(),
-                    Value::PatchRef {
-                        name: pd.name.name.clone(),
-                        compiled: Rc::new(final_patch),
-                    },
-                );
-            }
+        for pd in deferred_patches {
+            compile_patch_template(
+                &mut eval,
+                patch_source(pd),
+                analysis.patches.get(&pd.name.name),
+                true,
+                &mut patches,
+                &mut diagnostics,
+            );
         }
 
         // Export declared `track` and `bus` names as symbolic routing strings so
@@ -2457,62 +2428,161 @@ fn compile_pass(
     })))
 }
 
-fn extract_patch_extern_data(
+/// Compiles the patch of `source` with its declared defaults (the value its bare name
+/// stands for) and binds it in its module. Returns false when the compile failed; its
+/// diagnostics are reported only when `report` is set (the last attempt). A failed patch
+/// stays bound to its first-pass compile `first_pass`, without a source, so later uses do
+/// not cascade into further errors; the compile has failed in any case.
+fn compile_patch_template(
+    eval: &mut Evaluator,
+    source: Rc<PatchSource>,
+    first_pass: Option<&CompiledPatch>,
+    report: bool,
+    patches: &mut BTreeMap<String, CompiledPatch>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let name = source.decl.name.clone();
+    let module = source.module.clone();
+    let compiled = match eval.compile_patch_source(&source, &[]) {
+        Ok((compiled, patch_diags)) if patch_diags.is_empty() => Some(compiled),
+        Ok((_, patch_diags)) => {
+            if report {
+                diagnostics.extend(patch_diags);
+            }
+            None
+        }
+        Err(msg) => {
+            if report {
+                diagnostics.push(eval.error_diagnostic("E0302", &source.module, name.span, msg));
+            }
+            None
+        }
+    };
+    let ok = compiled.is_some();
+    if !ok && !report {
+        // Leave the forward binding in place until the last attempt.
+        return false;
+    }
+    let (compiled, source) = match compiled {
+        Some(c) => (c, Some(source)),
+        None => match first_pass {
+            Some(c) => (c.clone(), None),
+            None => return false,
+        },
+    };
+    patches.insert(name.name.clone(), compiled.clone());
+    eval.module_env_mut(&module).insert(
+        name.name.clone(),
+        Value::PatchRef {
+            name: name.name,
+            compiled: Rc::new(compiled),
+            source,
+        },
+    );
+    ok
+}
+
+/// Module constants and tables a patch reads, from its module environment `mod_env`.
+/// Only the bindings named in `roots` (see `muz_sema::referenced_roots`) are read, with
+/// everything below them: an imported module's bindings (`alias.name`) and record fields
+/// (`alias.record.field`). A list is recorded as a constant of type `List` as well as each
+/// table kind it is a valid form of, so the patch compiler can tell a module table that is
+/// not a valid table from an undefined name.
+pub(crate) fn extract_patch_extern_data(
     mod_env: Option<&BTreeMap<String, Value>>,
-    _extra: &BTreeMap<String, Value>,
+    roots: &BTreeSet<String>,
 ) -> (BTreeMap<String, (f64, DimType)>, PatchExternData) {
     let mut consts = BTreeMap::new();
     let mut extern_data = PatchExternData::default();
     let Some(env) = mod_env else {
         return (consts, extern_data);
     };
-    collect_extern_map("", env, &mut consts, &mut extern_data);
+    for root in roots {
+        if let Some(v) = env.get(root) {
+            collect_extern_value(root, v, 0, &mut consts, &mut extern_data);
+        }
+    }
     (consts, extern_data)
 }
 
+/// Records `v`, bound at the dotted path `full`, and everything below it.
+fn collect_extern_value(
+    full: &str,
+    v: &Value,
+    depth: usize,
+    consts: &mut BTreeMap<String, (f64, DimType)>,
+    extern_data: &mut PatchExternData,
+) {
+    // Imported modules and records nest; a bound keeps a pathological value finite.
+    const MAX_DEPTH: usize = 8;
+    match v {
+        Value::Num { value, dim } => {
+            consts.insert(full.to_owned(), (*value, dim_type_of(*dim)));
+        }
+        Value::List(xs) => {
+            consts.insert(full.to_owned(), (f64::NAN, DimType::List));
+            let table = table_value_of_list(xs);
+            if let Some(pts) = table.shape {
+                extern_data.shape_tables.insert(full.to_owned(), pts);
+            }
+            if let Some(frames) = table.frames {
+                extern_data.wavetables.insert(full.to_owned(), frames);
+            }
+            if let Some(zones) = table.zones {
+                extern_data.sample_zones.insert(full.to_owned(), zones);
+            }
+        }
+        Value::Module(sub) if depth < MAX_DEPTH => {
+            collect_extern_map(full, sub, depth + 1, consts, extern_data);
+        }
+        Value::Record(fields) if depth < MAX_DEPTH => {
+            collect_extern_map(full, fields, depth + 1, consts, extern_data);
+        }
+        _ => {}
+    }
+}
+
+/// Records every binding of `env` (a module or record) below the dotted path `prefix`.
 fn collect_extern_map(
     prefix: &str,
     env: &BTreeMap<String, Value>,
+    depth: usize,
     consts: &mut BTreeMap<String, (f64, DimType)>,
     extern_data: &mut PatchExternData,
 ) {
     for (k, v) in env {
-        let full = if prefix.is_empty() {
-            k.clone()
-        } else {
-            format!("{prefix}.{k}")
-        };
-        match v {
-            Value::Num { value, dim } => {
-                let dt = match dim {
-                    DimHint::None => DimType::Scalar,
-                    DimHint::Ticks => DimType::ScoreTick,
-                    DimHint::Seconds => DimType::Seconds,
-                    DimHint::Hz => DimType::Hz,
-                    DimHint::Db => DimType::Db,
-                    DimHint::Ratio => DimType::Ratio,
-                    DimHint::Bpm => DimType::Bpm,
-                    DimHint::Semitones => DimType::Semitones,
-                    DimHint::Pitch => DimType::Pitch,
-                };
-                consts.insert(full, (*value, dt));
-            }
-            Value::List(xs) => {
-                if let Some(pts) = try_as_shape_points(xs) {
-                    extern_data.shape_tables.insert(full.clone(), pts);
-                }
-                if let Some(frames) = try_as_wavetable(xs) {
-                    extern_data.wavetables.insert(full.clone(), frames);
-                }
-                if let Some(zones) = try_as_sample_zones(xs) {
-                    extern_data.sample_zones.insert(full, zones);
-                }
-            }
-            Value::Module(sub) if prefix.is_empty() => {
-                collect_extern_map(&full, sub, consts, extern_data);
-            }
-            _ => {}
-        }
+        collect_extern_value(&format!("{prefix}.{k}"), v, depth, consts, extern_data);
+    }
+}
+
+/// The patch-compiler dimension of an evaluator value's dimension.
+pub(crate) fn dim_type_of(dim: DimHint) -> DimType {
+    match dim {
+        DimHint::None => DimType::Scalar,
+        DimHint::Ticks => DimType::ScoreTick,
+        DimHint::Seconds => DimType::Seconds,
+        DimHint::Hz => DimType::Hz,
+        DimHint::Db => DimType::Db,
+        DimHint::Ratio => DimType::Ratio,
+        DimHint::Bpm => DimType::Bpm,
+        DimHint::Semitones => DimType::Semitones,
+        DimHint::Pitch => DimType::Pitch,
+    }
+}
+
+/// An evaluated table value read as each table kind it is a valid form of.
+pub(crate) fn table_value_of(v: &Value) -> PatchTableValue {
+    match v {
+        Value::List(xs) => table_value_of_list(xs),
+        _ => PatchTableValue::default(),
+    }
+}
+
+fn table_value_of_list(xs: &[Value]) -> PatchTableValue {
+    PatchTableValue {
+        shape: try_as_shape_points(xs),
+        frames: try_as_wavetable(xs),
+        zones: try_as_sample_zones(xs),
     }
 }
 
@@ -4750,6 +4820,24 @@ fn build_session_topology(
             });
             continue;
         };
+        // A patch parameter read in a compile-time operator slot (or a computed table)
+        // is fixed when the instance is compiled; automating it would do nothing.
+        if let Some(patch) = dev.spec.type_id.strip_prefix("patch.")
+            && let Some(ps) = dev.spec.params.iter().find(|p| p.index == pidx)
+            && !ps.automatable
+        {
+            let span = match (auto.target_path.first(), auto.target_path.last()) {
+                (Some(a), Some(b)) => ByteSpan {
+                    start: a.span.start,
+                    end: b.span.end,
+                },
+                _ => auto.span,
+            };
+            diagnostics.push(muz_sema::automated_compile_time_param_error(
+                mk, span, patch, &ps.id,
+            ));
+            continue;
+        }
         let (target_node, param) = (dev.node_id, pidx);
         let alias = alias.map(|(_, a)| a);
 
@@ -5489,7 +5577,7 @@ fn eval_device_value(
 ) -> DeviceVal {
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(Value::Device(d)) => Rc::unwrap_or_clone(d),
-        Ok(Value::PatchRef { name, compiled }) => {
+        Ok(Value::PatchRef { name, compiled, .. }) => {
             DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
         }
         Err(msg) => {
@@ -5618,7 +5706,7 @@ fn eval_fx_chain_values(
 fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) {
     match val {
         Value::Device(d) => out.push(Rc::unwrap_or_clone(d)),
-        Value::PatchRef { name, compiled } => {
+        Value::PatchRef { name, compiled, .. } => {
             out.push(DeviceVal::from_compiled_patch(
                 name,
                 Rc::unwrap_or_clone(compiled),
