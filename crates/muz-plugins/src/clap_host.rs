@@ -220,7 +220,7 @@ impl Descriptor {
 struct HostShared {
     host: clap_host,
     main_thread: ThreadId,
-    restart_requested: AtomicBool,
+    restart_requested: Arc<AtomicBool>,
     process_requested: AtomicBool,
     callback_requested: AtomicBool,
     state_dirty: AtomicBool,
@@ -243,7 +243,7 @@ impl HostShared {
                 request_callback: Some(host_request_callback),
             },
             main_thread: thread::current().id(),
-            restart_requested: AtomicBool::new(false),
+            restart_requested: Arc::new(AtomicBool::new(false)),
             process_requested: AtomicBool::new(false),
             callback_requested: AtomicBool::new(false),
             state_dirty: AtomicBool::new(false),
@@ -825,10 +825,6 @@ impl PluginController for ClapController {
         check_port_layout(&inputs)?;
         check_port_layout(&outputs)?;
         let notes = note_port(&self.instance, self.instrument);
-        self.instance
-            .shared
-            .restart_requested
-            .store(false, Ordering::Release);
         // Set while inactive so plugins that configure at activation see it.
         self.render_mode = apply_render_mode(&self.instance, config.offline);
         if plugin_call!(
@@ -842,6 +838,13 @@ impl PluginController for ClapController {
             return Err(HostError::ActivateFailed);
         }
         self.instance.active.store(true, Ordering::Release);
+        // Cleared after `activate` returns: a plugin announces its latency
+        // through `latency.changed` during activation, which the read below
+        // already honours, so it is no request to restart again.
+        self.instance
+            .shared
+            .restart_requested
+            .store(false, Ordering::Release);
         // SAFETY: the extension id matches the vtable type.
         let latency_frames = unsafe {
             self.instance
@@ -875,6 +878,10 @@ impl PluginController for ClapController {
 
     fn processor_attached(&self) -> bool {
         self.attached.load(Ordering::Acquire)
+    }
+
+    fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.instance.shared.restart_requested.clone())
     }
 
     fn deactivate(&mut self) -> Result<(), HostError> {

@@ -29,13 +29,13 @@ Supports both `muz2` wire protocols over stdin -> stdout:
        ]
      }
    stdout:
-     {"ok": true, "audio_path": "<cache_dir>/<request_digest>.wav"}
+     {"ok": true, "protocol": 3, "audio_path": "<cache_dir>/<request_digest>.wav"}
 
-2. **Phrase-Batched Request (Protocol v2):**
+2. **Phrase-Batched Request (Protocol v3):**
    stdin:
      {
-       "protocol": 2,
-       "backend": "soulx",
+       "protocol": 3,
+       "backend": "<backend name from vocals.json>",
        "sample_rate": 48000,
        "phrases": [
          {
@@ -50,7 +50,10 @@ Supports both `muz2` wire protocols over stdin -> stdout:
        ]
      }
    stdout:
-     {"ok": true, "rendered": ["..."]}
+     {"ok": true, "protocol": 3, "rendered": ["..."]}
+
+Every response, including `{"ok": false, "error": "..."}`, carries
+`"protocol": 3`. A batched request naming a newer protocol is refused.
 
 Environment variables:
   - `MZ_SOULX_DIR` (or `MUZ_SOULX_DIR`): Path to SoulX-Singer checkout.
@@ -122,6 +125,9 @@ def _vocal_cache_dir() -> Path:
 
 
 SOULX_DIR = _default_soulx_dir()
+# Version of the `mz` worker protocol this script speaks. Every response
+# carries it as `protocol`; `mz` rejects a response with any other value.
+PROTOCOL_VERSION = 3
 SOULX_SR = 24000
 SOULX_HOP = 480
 FRAME_S = SOULX_HOP / SOULX_SR
@@ -1205,7 +1211,7 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
     raw_notes = list(req.get("notes") or [])
     if not raw_notes:
         return (
-            {"protocol": 2, "backend": "soulx", "sample_rate": sample_rate, "phrases": []},
+            {"protocol": PROTOCOL_VERSION, "backend": "soulx", "sample_rate": sample_rate, "phrases": []},
             [],
             out_wav,
             sample_rate,
@@ -1281,7 +1287,7 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
     last_end_frames = max(int(math.ceil((orig + dur) * sample_rate)) for _, orig, dur in placements)
     final_frames = max(1, total_frames, last_end_frames)
     v2_req = {
-        "protocol": 2,
+        "protocol": PROTOCOL_VERSION,
         "backend": "soulx",
         "sample_rate": sample_rate,
         "phrases": phrases_v2,
@@ -1622,19 +1628,33 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
     return rendered
 
 
-def main() -> None:
+def respond(payload: Dict[str, Any]) -> None:
+    """Writes one response line, tagged with the protocol version."""
+    print(json.dumps({"protocol": PROTOCOL_VERSION, **payload}), flush=True)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", default=None, help="override backend name (default: soulx)")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--backend",
+        default=None,
+        help="backend name to log (default: the request's `backend`, the name configured in vocals.json)",
+    )
+    args = parser.parse_args(argv)
 
     try:
         req = json.load(sys.stdin)
         if "phrases" in req:
-            backend = args.backend or req.get("backend", "soulx")
-            if backend != "soulx":
-                raise ValueError(f"unsupported backend '{backend}'")
+            protocol = int(req.get("protocol", 2))
+            if protocol > PROTOCOL_VERSION:
+                raise ValueError(
+                    f"unsupported protocol {protocol}; this worker speaks protocol {PROTOCOL_VERSION}"
+                )
+            backend = args.backend or req.get("backend")
+            if backend:
+                log(f"backend '{backend}', protocol {protocol}")
             rendered = run_soulx(req)
-            print(json.dumps({"ok": True, "rendered": rendered}), flush=True)
+            respond({"ok": True, "rendered": rendered})
         else:
             v2_req, placements, out_wav, sample_rate, total_frames = adapt_muz2_request(req)
             if v2_req["phrases"]:
@@ -1642,11 +1662,11 @@ def main() -> None:
                 stitch_phrases(placements, out_wav, sample_rate, total_frames)
             else:
                 _write_wav(str(out_wav), np.zeros(total_frames, dtype=np.float32), sample_rate)
-            print(json.dumps({"ok": True, "audio_path": str(out_wav)}), flush=True)
+            respond({"ok": True, "audio_path": str(out_wav)})
     except Exception as exc:
         import traceback
         traceback.print_exc(file=sys.stderr)
-        print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
+        respond({"ok": False, "error": str(exc)})
         sys.exit(1)
 
 

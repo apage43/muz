@@ -730,6 +730,13 @@ pub trait PluginController {
     fn render_mode(&self) -> Option<RenderMode> {
         None
     }
+    /// Raised by the plugin when it must be deactivated and activated again
+    /// (CLAP `request_restart`, `latency.changed` or a parameter info rescan;
+    /// VST3 `restartComponent` for latency, I/O or reload); cleared by
+    /// `activate`. `None` when the plugin cannot ask.
+    fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 // ============================================================================
@@ -749,6 +756,8 @@ struct HostedSlot {
     ui_edits: Vec<ParamEvent>,
     active: bool,
     settings: Settings,
+    /// Arguments of the latest activation, reused by `reactivate`.
+    last_activation: Option<(ActivationConfig, NodeId, u64)>,
 }
 
 /// Resolved `PluginDeviceOptions` kept for each activation.
@@ -977,6 +986,7 @@ impl MainThreadHost {
                 ui_edits: Vec::new(),
                 active: false,
                 settings: Settings::default(),
+                last_activation: None,
             },
         );
         Ok(handle)
@@ -991,6 +1001,11 @@ impl MainThreadHost {
 
     pub fn spec(&mut self, handle: PluginHandle) -> Result<DeviceSpec, HostError> {
         Ok(self.slot(handle)?.controller.spec().clone())
+    }
+
+    /// The load-time record behind each `ParamIdx`.
+    pub fn param_slots(&mut self, handle: PluginHandle) -> Result<Arc<[ParamSlot]>, HostError> {
+        Ok(self.slot(handle)?.slots.clone())
     }
 
     /// Activates the plugin and returns its audio-thread kernel.
@@ -1020,6 +1035,7 @@ impl MainThreadHost {
             return Err(HostError::AlreadyActive);
         }
         let activation = slot.controller.activate(config)?;
+        slot.last_activation = Some((config, node_id, input_digest));
         let (to_audio, params_in) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         let (params_out, from_audio) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         slot.to_audio = Some(to_audio);
@@ -1036,6 +1052,7 @@ impl MainThreadHost {
             (params_in, params_out),
         );
         kernel.translator.set_current(&current);
+        kernel.restart = slot.controller.restart_signal();
         kernel.set_bend_range(slot.settings.bend_range);
         kernel.set_keyswitch_mode(slot.settings.keyswitch_mode);
         kernel.set_legato_notes(slot.settings.legato_notes);
@@ -1048,6 +1065,44 @@ impl MainThreadHost {
             }
         }
         Ok(kernel)
+    }
+
+    /// Active plugins that asked to be restarted since their latest
+    /// activation, most often because their latency changed. For each, the
+    /// graph owner drops the plugin's kernel, calls [`Self::reactivate`] and
+    /// recompensates the graph with the new kernel's `latency_frames`. The
+    /// same request is visible lock-free on the kernel as
+    /// [`HostedPluginKernel::restart_requested`].
+    pub fn pending_restarts(&mut self) -> Result<Vec<PluginHandle>, HostError> {
+        self.guard.check()?;
+        Ok(self
+            .plugins
+            .iter()
+            .filter(|(_, slot)| {
+                slot.active
+                    && slot
+                        .controller
+                        .restart_signal()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+            })
+            .map(|(&handle, _)| handle)
+            .collect())
+    }
+
+    /// Deactivates the plugin and activates it again with the arguments of
+    /// its latest activation, returning the new kernel, whose
+    /// `latency_frames` is read afresh. The previous kernel must have been
+    /// dropped first ([`HostError::KernelAttached`] otherwise), so the plugin
+    /// is never reconfigured while it processes. Kernel settings applied after
+    /// `activate` (initial parameters, meter map, input digest) must be applied
+    /// again.
+    pub fn reactivate(&mut self, handle: PluginHandle) -> Result<HostedPluginKernel, HostError> {
+        let slot = self.slot(handle)?;
+        let (config, node_id, input_digest) = slot.last_activation.ok_or(HostError::NotActive)?;
+        if slot.active {
+            self.deactivate(handle)?;
+        }
+        self.activate_in_mode(handle, config, node_id, input_digest)
     }
 
     pub fn deactivate(&mut self, handle: PluginHandle) -> Result<(), HostError> {
@@ -1219,12 +1274,7 @@ pub fn resolve_external_automations(
         if seg.param != muz_types::UNRESOLVED_EXTERNAL_PARAM {
             continue;
         }
-        let key = seg
-            .node_path
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let key = seg.node_path.rsplit('.').next().unwrap_or("").trim();
         if key.is_empty() {
             warnings.push(format!(
                 "automation target `{}` is missing a parameter name",
@@ -1298,7 +1348,13 @@ pub fn plugin_input_fingerprint(
             mix_str(&mut h, pid);
         }
         let options = PluginDeviceOptions::from_instance(instance, &resolved);
-        mix(&mut h, &[u8::from(options.offline_render), u8::from(options.legato_notes)]);
+        mix(
+            &mut h,
+            &[
+                u8::from(options.offline_render),
+                u8::from(options.legato_notes),
+            ],
+        );
         mix(&mut h, &options.bend_range.up.to_bits().to_le_bytes());
         mix(&mut h, &options.bend_range.down.to_bits().to_le_bytes());
         mix(&mut h, &[options.keyswitch_mode as u8]);
@@ -2028,6 +2084,8 @@ pub struct HostedPluginKernel {
     initial: Box<[(ParamIdx, f64)]>,
     apply_initial: bool,
     meters: Box<[MeterSpan]>,
+    /// The controller's restart request flag.
+    restart: Option<Arc<AtomicBool>>,
 }
 
 impl HostedPluginKernel {
@@ -2055,6 +2113,7 @@ impl HostedPluginKernel {
             initial: Box::default(),
             apply_initial: false,
             meters: Box::default(),
+            restart: None,
         }
     }
 
@@ -2104,9 +2163,17 @@ impl HostedPluginKernel {
         let mut raw: Vec<(f64, u16, u16)> = Vec::new();
         for sec in &spine.sections {
             let s_beat = sec.span.start.to_beats().0;
-            raw.push((s_beat, u16::from(sec.meter.beats), u16::from(sec.meter.unit)));
+            raw.push((
+                s_beat,
+                u16::from(sec.meter.beats),
+                u16::from(sec.meter.unit),
+            ));
             for &(tick, meter) in &sec.meter_changes {
-                raw.push((tick.to_beats().0, u16::from(meter.beats), u16::from(meter.unit)));
+                raw.push((
+                    tick.to_beats().0,
+                    u16::from(meter.beats),
+                    u16::from(meter.unit),
+                ));
             }
         }
         raw.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2123,9 +2190,9 @@ impl HostedPluginKernel {
                     prev.bar_beats = bar_beats;
                     continue;
                 }
-                let elapsed_bars =
-                    ((start_beat - prev.start_beat).max(0.0) / prev.bar_beats.max(1e-6)).round()
-                        as i32;
+                let elapsed_bars = ((start_beat - prev.start_beat).max(0.0)
+                    / prev.bar_beats.max(1e-6))
+                .round() as i32;
                 bar_cursor = prev.start_bar.saturating_add(elapsed_bars);
             }
             spans.push(MeterSpan {
@@ -2157,6 +2224,17 @@ impl HostedPluginKernel {
     /// then renders silence until the plugin is reactivated.
     pub fn sample_rate_matches(&self) -> bool {
         self.rate_matches
+    }
+
+    /// Whether the plugin asked to be restarted (for example because its
+    /// latency changed) since this kernel's activation. A lock-free load, safe
+    /// on the audio thread. The plugin keeps processing with its old
+    /// configuration until the graph owner drops this kernel and calls
+    /// [`MainThreadHost::reactivate`].
+    pub fn restart_requested(&self) -> bool {
+        self.restart
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 

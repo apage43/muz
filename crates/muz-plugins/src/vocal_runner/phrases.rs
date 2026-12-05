@@ -3,8 +3,9 @@
 use crate::lru::key_digest;
 use muz_proto::{VocalNoteSegment, VocalSynthRequest};
 use serde::Serialize;
-use std::path::Path;
-use std::time::UNIX_EPOCH;
+use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 /// Rest that separates two phrases when a request names none.
 pub const DEFAULT_PHRASE_GAP_S: f64 = 0.5;
@@ -14,9 +15,9 @@ pub const MAX_PHRASE_SECONDS: f64 = 22.0;
 pub const PHRASE_PAD_LEAD_S: f64 = 0.30;
 /// Silence requested after a phrase's last note.
 pub const PHRASE_PAD_TAIL_S: f64 = 0.35;
-/// Version of the batched `phrases` worker protocol.
-pub const WORKER_PROTOCOL_VERSION: u32 = 2;
-const WORKER_BACKEND: &str = "soulx";
+/// Version of the batched `phrases` worker protocol. A worker echoes it as
+/// `protocol` in every response; any other value is rejected.
+pub const WORKER_PROTOCOL_VERSION: u32 = 3;
 /// Absorbs floating-point error when comparing a rest against the gap.
 const GAP_TOLERANCE_S: f64 = 1e-9;
 /// Shorter silences between notes are articulation, not places to cut a long
@@ -34,38 +35,83 @@ pub struct VocalPhrase {
     pub request: VocalSynthRequest,
 }
 
-/// Size and modification time of the voice prompt and of its sidecar metadata,
-/// so that replacing either file invalidates cached audio.
-fn prompt_revision(request: &VocalSynthRequest) -> Vec<u8> {
-    let Some(prompt) = request.prompt_wav.as_deref() else {
-        return Vec::new();
-    };
-    let prompt = Path::new(prompt);
-    let mut revision = Vec::new();
-    for path in [prompt.to_path_buf(), prompt.with_extension("meta.json")] {
-        match std::fs::metadata(path) {
-            Ok(meta) => {
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
-                revision.push(1);
-                revision.extend_from_slice(&meta.len().to_le_bytes());
-                revision.extend_from_slice(&modified.to_le_bytes());
-            }
-            Err(_) => revision.push(0),
-        }
-    }
-    revision
+/// A file whose bytes could not be read while hashing it into a cache key.
+#[derive(Debug)]
+pub(crate) struct UnreadableFile {
+    pub(crate) path: PathBuf,
+    pub(crate) source: io::Error,
 }
 
-/// SHA-256 over every field of `request` and the prompt files it names.
-pub(crate) fn content_digest(domain: &str, request: &VocalSynthRequest) -> String {
+/// SHA-256 of a file's bytes, `None` when it does not exist.
+pub(crate) fn file_digest(path: &Path) -> Result<Option<[u8; 32]>, UnreadableFile> {
+    let unreadable = |source| UnreadableFile {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0_u8; 1 << 16];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(unreadable(e)),
+        }
+    }
+    Ok(Some(hasher.finalize().into()))
+}
+
+/// The bytes of the voice prompt and of its sidecar metadata, by content: the
+/// same recording under another path shares cached audio, and a replaced
+/// recording does not, whatever its size or modification time.
+pub(crate) fn prompt_fingerprint(request: &VocalSynthRequest) -> Result<Vec<u8>, UnreadableFile> {
+    let Some(prompt) = request.prompt_wav.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let prompt = Path::new(prompt);
+    let mut fingerprint = Vec::with_capacity(66);
+    for path in [prompt.to_path_buf(), prompt.with_extension("meta.json")] {
+        match file_digest(&path)? {
+            Some(digest) => {
+                fingerprint.push(1);
+                fingerprint.extend_from_slice(&digest);
+            }
+            None => fingerprint.push(0),
+        }
+    }
+    Ok(fingerprint)
+}
+
+/// What a phrase key depends on besides the phrase's own fields: the identity
+/// of the engine that renders it and the content of the voice prompt.
+pub(crate) struct KeyContext<'a> {
+    pub(crate) backend: &'a str,
+    pub(crate) prompt: Vec<u8>,
+}
+
+/// SHA-256 over every field of `request` except the prompt's path, plus the
+/// prompt files' content and the backend identity.
+pub(crate) fn content_digest(
+    domain: &str,
+    request: &VocalSynthRequest,
+    context: &KeyContext<'_>,
+) -> String {
     // Serialization covers all fields, including ones added to the protocol.
     // It cannot fail: the type holds only strings, numbers and lists.
-    let body = serde_json::to_vec(request).unwrap_or_default();
-    key_digest(&[domain.as_bytes(), &body, &prompt_revision(request)])
+    let mut keyed = request.clone();
+    keyed.prompt_wav = None;
+    let body = serde_json::to_vec(&keyed).unwrap_or_default();
+    key_digest(&[
+        domain.as_bytes(),
+        &body,
+        &context.prompt,
+        context.backend.as_bytes(),
+    ])
 }
 
 /// Rounds to 0.1 ms so a phrase keeps its digest when moved within the song.
@@ -148,7 +194,7 @@ fn cut_point(phrase: &[&VocalNoteSegment]) -> Option<usize> {
 
 /// Plans the phrases of a validated request. Phrases starting at or after the
 /// end of the song are omitted.
-pub(crate) fn plan(request: &VocalSynthRequest) -> Vec<VocalPhrase> {
+pub(crate) fn plan(request: &VocalSynthRequest, context: &KeyContext<'_>) -> Vec<VocalPhrase> {
     let rate = f64::from(request.sample_rate);
     let gap = request.phrase_gap_s.unwrap_or(DEFAULT_PHRASE_GAP_S);
     group(&request.notes, gap)
@@ -188,7 +234,7 @@ pub(crate) fn plan(request: &VocalSynthRequest) -> Vec<VocalPhrase> {
                 seed: request.seed,
                 phrase_gap_s: request.phrase_gap_s,
             };
-            phrase.request_digest = content_digest("mz-vocal-phrase-1", &phrase);
+            phrase.request_digest = content_digest("mz-vocal-phrase-2", &phrase, context);
             Some(VocalPhrase {
                 start_frame,
                 request: phrase,
@@ -199,13 +245,14 @@ pub(crate) fn plan(request: &VocalSynthRequest) -> Vec<VocalPhrase> {
 
 /// One line of worker input. The flattened top level is a complete
 /// [`VocalSynthRequest`] for the first pending phrase; `phrases` describes every
-/// pending phrase in the batched SoulX-Singer worker form.
+/// pending phrase in the batched worker form; `backend` is the configured
+/// backend name.
 #[derive(Serialize)]
 pub(crate) struct WorkerPayload<'a> {
     #[serde(flatten)]
     request: &'a VocalSynthRequest,
     protocol: u32,
-    backend: &'static str,
+    backend: &'a str,
     phrases: Vec<WorkerPhrase<'a>>,
 }
 
@@ -303,7 +350,7 @@ pub(crate) struct Pending<'a> {
 }
 
 /// `None` when nothing is pending.
-pub(crate) fn payload<'a>(pending: &[Pending<'a>]) -> Option<WorkerPayload<'a>> {
+pub(crate) fn payload<'a>(pending: &[Pending<'a>], backend: &'a str) -> Option<WorkerPayload<'a>> {
     let phrases = pending
         .iter()
         .map(|p| {
@@ -333,7 +380,7 @@ pub(crate) fn payload<'a>(pending: &[Pending<'a>]) -> Option<WorkerPayload<'a>> 
     Some(WorkerPayload {
         request: pending.first()?.request,
         protocol: WORKER_PROTOCOL_VERSION,
-        backend: WORKER_BACKEND,
+        backend,
         phrases,
     })
 }

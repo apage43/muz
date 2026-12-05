@@ -1,9 +1,12 @@
 //! CLAP C ABI over [`Muz2ClapInstance`].
 //!
 //! Threading: `Main` is touched only by main-thread callbacks. The device is
-//! shared through `busy`; the audio thread only ever *tries* to take it (and
-//! emits silence on the rare collision with a state swap), so it never blocks.
-//! Parameter values are mirrored in atomics for lock-free main-thread reads.
+//! shared through `busy`; the audio thread only ever *tries* to take it, so it
+//! never blocks. On the rare collision with a state swap it emits one silent
+//! block and keeps that block's events, resets and parameter flushes in
+//! `Deferred`, which only the thread running the audio callbacks touches, to
+//! apply them at the start of its next block. Parameter values are mirrored in
+//! atomics for lock-free main-thread reads; latency and tail likewise.
 //!
 //! `state.save` writes the `DeviceState` chunk alone: snapshotting a live
 //! kernel from the main thread would race the audio thread and revive voices on
@@ -17,7 +20,7 @@ use clap_sys::{
     audio_buffer::clap_audio_buffer,
     entry::clap_plugin_entry,
     events::*,
-    ext::{audio_ports::*, note_ports::*, params::*, state::*},
+    ext::{audio_ports::*, latency::*, note_ports::*, params::*, state::*, tail::*},
     factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory},
     fixedpoint::CLAP_BEATTIME_FACTOR,
     host::clap_host,
@@ -35,13 +38,15 @@ use std::{
     ffi::{CStr, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 const DEFAULT_RATE: u32 = 48_000;
 /// Parameter slots mirrored for the main thread; native devices use at most 12.
 const MIRRORED_PARAMS: usize = 128;
 const MAX_STATE_BYTES: usize = 16 << 20;
+/// Events kept across blocks in which the device was busy.
+const DEFERRED_EVENTS: usize = 4096;
 
 /// Panics must not unwind into (or abort) the host.
 fn guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
@@ -178,7 +183,15 @@ unsafe extern "C" fn factory_create(
             kind,
             host,
             values: std::array::from_fn(|_| AtomicU32::new(0)),
+            latency: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            tail_changed: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            deferred: UnsafeCell::new(Deferred {
+                events: Vec::with_capacity(DEFERRED_EVENTS),
+                reset: false,
+            }),
+            dropped_events: AtomicU64::new(0),
             audio: UnsafeCell::new(Audio {
                 instance,
                 sidechain_latched: false,
@@ -251,11 +264,30 @@ struct Audio {
     sidechain_latched: bool,
 }
 
+/// Work that arrived while the device was busy, applied before the next block.
+struct Deferred {
+    /// Host events in arrival order; replayed at offset 0.
+    events: Vec<Muz2Event>,
+    reset: bool,
+}
+
 struct Shared {
     kind: Muz2PluginKind,
     host: *const clap_host,
     values: [AtomicU32; MIRRORED_PARAMS],
+    /// Latency of the installed device as last reported to the host.
+    latency: AtomicU32,
+    /// Measured tail of the installed device.
+    tail: AtomicU32,
+    /// The tail changed and the host has not been told (an audio-thread call).
+    tail_changed: AtomicBool,
     busy: AtomicBool,
+    /// Touched only by the thread running `process`, `reset` and active
+    /// `params.flush`, which CLAP serializes, or by the main thread while
+    /// deactivated.
+    deferred: UnsafeCell<Deferred>,
+    /// Events lost because `deferred` was full.
+    dropped_events: AtomicU64,
     audio: UnsafeCell<Audio>,
     main: UnsafeCell<Main>,
 }
@@ -356,6 +388,70 @@ impl Shared {
             std::mem::replace(&mut audio.instance, instance)
         });
         drop(old);
+    }
+
+    /// Keeps an event the busy device could not take.
+    ///
+    /// # Safety
+    /// Only from the thread that owns `deferred` (see its field).
+    unsafe fn defer(&self, event: Muz2Event) {
+        // SAFETY: per the function contract.
+        let deferred = unsafe { &mut *self.deferred.get() };
+        if deferred.events.len() < DEFERRED_EVENTS {
+            deferred.events.push(event);
+        } else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Applies deferred work to the device before the current block's events.
+    ///
+    /// # Safety
+    /// Only from the thread that owns `deferred` (see its field).
+    unsafe fn replay_deferred(&self, audio: &mut Audio, frames: u32) {
+        // SAFETY: per the function contract.
+        let deferred = unsafe { &mut *self.deferred.get() };
+        if std::mem::take(&mut deferred.reset) {
+            audio.instance.reset();
+            audio.sidechain_latched = false;
+        }
+        for event in deferred.events.drain(..) {
+            let event = Muz2Event { offset: 0, ..event };
+            if frames == 0 {
+                if let Muz2EventKind::ParamValue { param, value } = event.kind {
+                    audio.instance.queue_param(param, value);
+                }
+            } else {
+                audio.instance.push_event(event, frames);
+            }
+            if let Muz2EventKind::ParamValue { param, .. } = event.kind
+                && let Some(value) = audio.instance.param(param)
+            {
+                self.store(param.0, value);
+            }
+        }
+    }
+
+    /// Measures the latency and tail of a device about to be installed; see
+    /// [`Muz2ClapInstance::measure_tail_frames`]. Returns its latency.
+    fn measure(&self, instance: &mut Muz2ClapInstance) -> u32 {
+        let tail = instance.measure_tail_frames();
+        if self.tail.swap(tail, Ordering::AcqRel) != tail {
+            self.tail_changed.store(true, Ordering::Release);
+        }
+        instance.latency_frames()
+    }
+
+    /// A host extension vtable, if the host offers it.
+    ///
+    /// # Safety
+    /// `T` must be the vtable type of extension `id`.
+    unsafe fn host_extension<T>(&self, id: &CStr) -> Option<&T> {
+        // SAFETY: the host outlives the plugin; per the function contract.
+        unsafe {
+            let get_extension = (*self.host).get_extension?;
+            get_extension(self.host, id.as_ptr()).cast::<T>().as_ref()
+        }
     }
 
     fn rescan(&self, flags: clap_param_rescan_flags) {
@@ -463,14 +559,33 @@ unsafe extern "C" fn plugin_activate(
         else {
             return false;
         };
+        // Measured before a snapshot is restored: measuring resets the device.
+        let latency = shared.measure(&mut instance);
         if let Some(snapshot) = main.snapshot.take() {
             // A snapshot from another rate cannot resume; the state still stands.
             let _ = instance.restore_snapshot(&snapshot);
         }
         shared.install(instance);
+        // SAFETY: the audio callbacks do not run while deactivated.
+        unsafe {
+            let deferred = &mut *shared.deferred.get();
+            deferred.events.clear();
+            deferred.reset = false;
+        }
         main.document = state;
         main.sample_rate = rate;
         main.active = true;
+        // Latency may change only during activation, and the host is told.
+        if shared.latency.swap(latency, Ordering::AcqRel) != latency {
+            // SAFETY: the extension id matches the vtable type.
+            if let Some(changed) =
+                unsafe { shared.host_extension::<clap_host_latency>(CLAP_EXT_LATENCY) }
+                    .and_then(|ext| ext.changed)
+            {
+                // SAFETY: called during activation, as the extension requires.
+                unsafe { changed(shared.host) };
+            }
+        }
         true
     })
 }
@@ -503,10 +618,17 @@ unsafe extern "C" fn plugin_reset(plugin: *const clap_plugin) {
     guard((), || {
         // SAFETY: host-provided plugin pointer.
         if let Some(shared) = unsafe { shared(plugin) } {
-            shared.try_audio(|audio| {
+            let done = shared.try_audio(|audio| {
                 audio.instance.reset();
                 audio.sidechain_latched = false;
             });
+            if done.is_none() {
+                // SAFETY: audio-thread callback, the owner of `deferred`.
+                let deferred = unsafe { &mut *shared.deferred.get() };
+                // Events queued before the reset die with it.
+                deferred.events.clear();
+                deferred.reset = true;
+            }
         }
     });
 }
@@ -682,8 +804,10 @@ unsafe extern "C" fn plugin_process(
                 })
             });
             audio.instance.set_transport(transport);
-            // SAFETY: `in_events` is the host's event list for this block.
+            // SAFETY: `process` owns `deferred`; `in_events` is the host's
+            // event list for this block.
             unsafe {
+                shared.replay_deferred(audio, process.frames_count);
                 for_each_event(process.in_events, |event| {
                     audio.instance.push_event(event, process.frames_count);
                     if let Muz2EventKind::ParamValue { param, .. } = event.kind
@@ -737,6 +861,18 @@ unsafe extern "C" fn plugin_process(
                 // SAFETY: each output channel holds `frames` samples.
                 unsafe { ptr::write_bytes(data, 0, frames) };
             }
+            // SAFETY: `process` owns `deferred`; `in_events` is the host's
+            // event list for this block.
+            unsafe { for_each_event(process.in_events, |event| shared.defer(event)) };
+        }
+        if shared.tail_changed.swap(false, Ordering::AcqRel) {
+            // SAFETY: the extension id matches the vtable type.
+            if let Some(changed) = unsafe { shared.host_extension::<clap_host_tail>(CLAP_EXT_TAIL) }
+                .and_then(|ext| ext.changed)
+            {
+                // SAFETY: an audio-thread call, as the extension requires.
+                unsafe { changed(shared.host) };
+            }
         }
         CLAP_PROCESS_CONTINUE
     })
@@ -766,6 +902,22 @@ static STATE: clap_plugin_state = clap_plugin_state {
     save: Some(state_save),
     load: Some(state_load),
 };
+static LATENCY: clap_plugin_latency = clap_plugin_latency {
+    get: Some(latency_get),
+};
+static TAIL: clap_plugin_tail = clap_plugin_tail {
+    get: Some(tail_get),
+};
+
+unsafe extern "C" fn latency_get(plugin: *const clap_plugin) -> u32 {
+    // SAFETY: host-provided plugin pointer.
+    unsafe { shared(plugin) }.map_or(0, |s| s.latency.load(Ordering::Acquire))
+}
+
+unsafe extern "C" fn tail_get(plugin: *const clap_plugin) -> u32 {
+    // SAFETY: host-provided plugin pointer.
+    unsafe { shared(plugin) }.map_or(0, |s| s.tail.load(Ordering::Acquire))
+}
 
 unsafe extern "C" fn plugin_extension(
     plugin: *const clap_plugin,
@@ -788,6 +940,10 @@ unsafe extern "C" fn plugin_extension(
         ptr::from_ref(&PARAMS).cast()
     } else if id == CLAP_EXT_STATE {
         ptr::from_ref(&STATE).cast()
+    } else if id == CLAP_EXT_LATENCY {
+        ptr::from_ref(&LATENCY).cast()
+    } else if id == CLAP_EXT_TAIL {
+        ptr::from_ref(&TAIL).cast()
     } else {
         ptr::null()
     }
@@ -1016,7 +1172,8 @@ unsafe extern "C" fn params_flush(
         // SAFETY: host-provided pointers, valid for this call.
         unsafe {
             let Some(shared) = shared(plugin) else { return };
-            shared.try_audio(|audio| {
+            let done = shared.try_audio(|audio| {
+                shared.replay_deferred(audio, 0);
                 for_each_event(input, |event| {
                     if let Muz2EventKind::ParamValue { param, value } = event.kind {
                         audio.instance.queue_param(param, value);
@@ -1026,6 +1183,13 @@ unsafe extern "C" fn params_flush(
                     }
                 });
             });
+            if done.is_none() {
+                for_each_event(input, |event| {
+                    if matches!(event.kind, Muz2EventKind::ParamValue { .. }) {
+                        shared.defer(event);
+                    }
+                });
+            }
         }
     });
 }
@@ -1094,6 +1258,7 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
             else {
                 return false;
             };
+            let latency = shared.measure(&mut instance);
             main.snapshot = None;
             if let Some(section) = snapshot {
                 if !main.active {
@@ -1115,7 +1280,8 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
             main.document = state;
             main.params = params;
             let mut flags = CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT;
-            let mut restart = false;
+            // A new latency is reported, and announced, at the next activation.
+            let mut restart = main.active && latency != shared.latency.load(Ordering::Acquire);
             if layout_changed {
                 if main.active {
                     // A full rescan is only legal while deactivated.
@@ -1139,3 +1305,7 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
         true
     })
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod P_plugins_clap;

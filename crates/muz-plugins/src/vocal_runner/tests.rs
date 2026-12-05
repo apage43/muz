@@ -229,10 +229,23 @@ const ANSWER: &str = r#"read -r line
 printf '%s' "$line" > request.json
 echo run >> calls
 echo 'loading model'
-printf '{"ok":true,"audio_path":"%s/voice.wav","error":null}\n' "$PWD""#;
+printf '{"ok":true,"protocol":3,"audio_path":"%s/voice.wav","error":null}\n' "$PWD""#;
 
 fn calls(dir: &Path) -> usize {
     fs::read_to_string(dir.join("calls")).map_or(0, |s| s.lines().count())
+}
+
+/// The phrases of `request` keyed as `backend` caches them.
+fn plan(
+    request: &VocalSynthRequest,
+    backend: &VocalBackend,
+) -> Result<Vec<VocalPhrase>, VocalError> {
+    plan_vocal_phrases_for(request, &backend.identity(&request.voice_id, None)?)
+}
+
+/// Phrase layout does not depend on the backend.
+fn layout(request: &VocalSynthRequest) -> Result<Vec<VocalPhrase>, VocalError> {
+    plan(request, &VocalBackend::Builtin)
 }
 
 #[test]
@@ -251,7 +264,7 @@ fn external_backend_round_trip_and_memoization() {
     assert_eq!(first.left[..4], [0.5, -0.5, 0.25, 0.0]);
     assert_eq!(first.left, first.right);
     let sent = fs::read(dir.path().join("request.json")).unwrap();
-    let planned = plan_vocal_phrases(&phrase()).unwrap();
+    let planned = plan(&phrase(), &backend).unwrap();
     assert_eq!(
         serde_json::from_slice::<VocalSynthRequest>(&sent).unwrap(),
         planned[0].request
@@ -261,10 +274,10 @@ fn external_backend_round_trip_and_memoization() {
     assert_eq!(calls(dir.path()), 1);
     assert!(!run(&backend, true).cache_hit);
     assert_eq!(calls(dir.path()), 2);
-    // Finished external renders are reused when no backend is configured.
+    // The built-in voice never plays what an external backend rendered.
     let offline = run(&VocalBackend::Builtin, false);
-    assert!(offline.cache_hit);
-    assert_eq!(offline.source, VocalSource::ExternalBackend);
+    assert_eq!(offline.source, VocalSource::BuiltinFormant);
+    assert_eq!(offline.left, builtin(&phrase()));
 }
 
 #[test]
@@ -276,7 +289,7 @@ fn backend_failures_are_typed_and_never_cached() {
     };
     let refused = mock_backend(
         dir.path(),
-        r#"echo '{"ok":false,"audio_path":null,"error":"no model"}'"#,
+        r#"echo '{"ok":false,"protocol":3,"audio_path":null,"error":"no model"}'"#,
     );
     assert!(matches!(
         run(&refused),
@@ -290,7 +303,7 @@ fn backend_failures_are_typed_and_never_cached() {
     ));
     let pathless = mock_backend(
         dir.path(),
-        r#"echo '{"ok":true,"audio_path":null,"error":null}'"#,
+        r#"echo '{"ok":true,"protocol":3,"audio_path":null,"error":null}'"#,
     );
     assert!(matches!(run(&pathless), VocalError::MissingAudioPath));
     let mut hung = mock_backend(dir.path(), "exec sleep 30");
@@ -408,7 +421,7 @@ fn song() -> VocalSynthRequest {
 
 #[test]
 fn phrases_split_at_rests_but_not_inside_words_or_slurs() {
-    let phrases = plan_vocal_phrases(&song()).unwrap();
+    let phrases = layout(&song()).unwrap();
     let shape: Vec<_> = phrases
         .iter()
         .map(|p| (p.start_frame, p.request.total_frames, p.request.notes.len()))
@@ -422,7 +435,7 @@ fn phrases_split_at_rests_but_not_inside_words_or_slurs() {
     assert_eq!(second.phrase_gap_s, Some(0.5));
     assert_ne!(phrases[0].request.request_digest, second.request_digest);
 
-    let count = |request: &VocalSynthRequest| plan_vocal_phrases(request).unwrap().len();
+    let count = |request: &VocalSynthRequest| layout(request).unwrap().len();
     let pair = |rest: f64, gap| {
         let mut r = request(
             "pair",
@@ -449,21 +462,17 @@ fn phrases_split_at_rests_but_not_inside_words_or_slurs() {
             .collect(),
     );
     long.total_frames = u64::from(RATE) * 30;
-    let phrases = plan_vocal_phrases(&long).unwrap();
+    let phrases = layout(&long).unwrap();
     assert_eq!(phrases.len(), 2);
     assert_eq!(phrases[0].request.notes.len(), 22);
 
     // Nothing past the end of the song is requested.
     let mut short = song();
     short.total_frames = u64::from(RATE);
-    let phrases = plan_vocal_phrases(&short).unwrap();
+    let phrases = layout(&short).unwrap();
     assert_eq!(phrases.len(), 1);
     assert_eq!(phrases[0].request.total_frames, 55_200);
-    assert!(
-        plan_vocal_phrases(&request("empty", Vec::new()))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(layout(&request("empty", Vec::new())).unwrap().is_empty());
 }
 
 #[test]
@@ -488,11 +497,9 @@ fn a_fresh_synthesis_is_what_every_later_render_plays() {
     writer.finalize().unwrap();
     assert_eq!(run(&longer, &backend, true).left[9_600], 0.25);
 
-    for backend in [&backend, &VocalBackend::Builtin] {
-        let output = run(&song(), backend, false);
-        assert_eq!(output.left[9_600], 0.25);
-        assert!(output.cache_hit);
-    }
+    let output = run(&song(), &backend, false);
+    assert_eq!(output.left[9_600], 0.25);
+    assert!(output.cache_hit);
 }
 
 #[test]
@@ -511,7 +518,7 @@ fn long_phrases_are_divided_at_their_longest_rest() {
         }
         let mut long = request("long", notes);
         long.total_frames = u64::from(RATE) * 40;
-        plan_vocal_phrases(&long)
+        layout(&long)
             .unwrap()
             .iter()
             .map(|p| p.request.notes.len())
@@ -532,7 +539,7 @@ fn long_phrases_are_divided_at_their_longest_rest() {
 const NATIVE: &str = r#"read -r line
 echo run >> calls
 printf '%s' "$line" > "request-$(wc -l < calls | tr -d ' ').json"
-printf '{"ok":true,"audio_path":"%s/voice.wav","error":null}\n' "$PWD""#;
+printf '{"ok":true,"protocol":3,"audio_path":"%s/voice.wav","error":null}\n' "$PWD""#;
 
 /// Writes every listed phrase to its output path, like the SoulX worker.
 const BATCHED: &str = r#"line=$(cat)
@@ -543,7 +550,7 @@ while read -r out; do cp voice.wav "$out"; done
 ids=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 |
     sed 's/.*/"&"/' | paste -sd, -)
 echo 'progress'
-printf '{"ok":true,"rendered":[%s]}\n' "$ids""#;
+printf '{"ok":true,"protocol":3,"rendered":[%s]}\n' "$ids""#;
 
 fn sent(dir: &Path, call: usize) -> serde_json::Value {
     let bytes = fs::read(dir.join(format!("request-{call}.json"))).unwrap();
@@ -562,7 +569,7 @@ fn native_workers_render_one_phrase_per_run_and_only_when_changed() {
     let run = |request: &VocalSynthRequest, fresh| {
         synthesize_vocals_with(request, &cache, &backend, fresh).unwrap()
     };
-    let planned = plan_vocal_phrases(&song()).unwrap();
+    let planned = plan(&song(), &backend).unwrap();
     let first = run(&song(), false);
     assert_eq!(calls(dir.path()), 2);
     for (i, phrase) in planned.iter().enumerate() {
@@ -593,12 +600,12 @@ fn native_workers_render_one_phrase_per_run_and_only_when_changed() {
     assert_eq!(sent(dir.path(), 3)["notes"][0]["lyric"], "two");
     placed_at(&second.left, 9_600);
 
-    // Dropping a phrase needs no synthesis, with or without a backend.
+    // Dropping a phrase needs no synthesis.
     let mut fewer = edited.clone();
     fewer.notes.retain(|n| n.onset_s < 2.0);
-    let offline = synthesize_vocals_with(&fewer, &cache, &VocalBackend::Builtin, false).unwrap();
-    assert_eq!(offline.source, VocalSource::ExternalBackend);
-    assert!(offline.cache_hit);
+    let fewer = run(&fewer, false);
+    assert_eq!(fewer.source, VocalSource::ExternalBackend);
+    assert!(fewer.cache_hit);
     assert_eq!(calls(dir.path()), 3);
 
     assert!(!run(&song(), true).cache_hit);
@@ -634,12 +641,13 @@ fn batching_workers_receive_the_soulx_form_once() {
     placed_at(&output.left, 110_400);
 
     let sent = sent(dir.path(), 1);
-    assert_eq!(sent["protocol"], 2);
-    assert_eq!(sent["backend"], "soulx");
+    assert_eq!(sent["protocol"], WORKER_PROTOCOL_VERSION);
+    // An unnamed command is named after its program.
+    assert_eq!(sent["backend"], "sh");
     assert_eq!(sent["sample_rate"], RATE);
     // The top level stays a complete request for the first phrase.
     let top: VocalSynthRequest = serde_json::from_value(sent.clone()).unwrap();
-    assert_eq!(top, plan_vocal_phrases(&request).unwrap()[0].request);
+    assert_eq!(top, plan(&request, &backend).unwrap()[0].request);
 
     let phrases = sent["phrases"].as_array().unwrap();
     assert_eq!(phrases.len(), 2);
@@ -726,7 +734,7 @@ fn finished_phrases_survive_a_failed_batch() {
         r#"line=$(cat)
 out=$(printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | head -n1 | cut -d'"' -f4)
 cp voice.wav "$out"
-echo '{"ok":false,"error":"out of memory"}'
+echo '{"ok":false,"protocol":3,"error":"out of memory"}'
 exit 1"#,
     );
     assert!(matches!(
@@ -739,7 +747,10 @@ exit 1"#,
     assert!(output.phrases[0].cache_hit && !output.phrases[1].cache_hit);
 
     // A batch claiming nothing is an error, not a loop.
-    let idle = mock_backend(dir.path(), r#"echo '{"ok":true,"rendered":[]}'"#);
+    let idle = mock_backend(
+        dir.path(),
+        r#"echo '{"ok":true,"protocol":3,"rendered":[]}'"#,
+    );
     assert!(matches!(
         synthesize_vocals_with(&song(), &cache, &idle, true),
         Err(VocalError::MissingAudioPath)
@@ -759,10 +770,7 @@ fn every_request_field_changes_the_cache_keys() {
     let keys = |request: &VocalSynthRequest| {
         (
             VocalCache::key(request),
-            plan_vocal_phrases(request).unwrap()[0]
-                .request
-                .request_digest
-                .clone(),
+            layout(request).unwrap()[0].request.request_digest.clone(),
         )
     };
     let original = keys(&base);
@@ -822,7 +830,8 @@ fn every_request_field_changes_the_cache_keys() {
     let before = keys(&prompted);
     fs::write(&prompt, b"longer").unwrap();
     let replaced = keys(&prompted);
-    assert_ne!(replaced.0, before.0);
+    // The built-in voice ignores the recording; the phrase key follows it.
+    assert_eq!(replaced.0, before.0);
     assert_ne!(replaced.1, before.1);
     fs::write(dir.path().join("prompt.meta.json"), b"{}").unwrap();
     assert_ne!(keys(&prompted).1, replaced.1);
@@ -842,10 +851,7 @@ fn new_fields_are_validated() {
     for edit in edits {
         let mut request = phrase();
         edit(&mut request);
-        assert!(matches!(
-            plan_vocal_phrases(&request),
-            Err(VocalError::InvalidRequest)
-        ));
+        assert!(matches!(layout(&request), Err(VocalError::InvalidRequest)));
     }
 }
 
@@ -892,6 +898,7 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
     fs::write(
         &vocals_json,
         r#"{
+            "default_backend": "soulx",
             "backends": {
                 "other": { "command": ["~/bin/other-worker", "--flag"] },
                 "soulx": {
@@ -906,7 +913,7 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
     )
     .unwrap();
 
-    // 1. Unset MZ_VOCAL_BACKEND loads `soulx` from vocals.json and expands `~/`
+    // 1. Unset MZ_VOCAL_BACKEND loads the default backend from vocals.json and expands `~/`
     let res = VocalBackend::resolve_from_env_with(|k| match k {
         "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
         "HOME" => Some(home.as_os_str().to_os_string()),
@@ -968,9 +975,64 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
         }
     );
 
+    // 3b. Several backends and no default_backend: no name is preferred.
+    fs::write(
+        &vocals_json,
+        r#"{ "backends": {
+            "other": { "command": ["~/bin/other-worker"] },
+            "soulx": { "command": ["~/venv/bin/python"] }
+        } }"#,
+    )
+    .unwrap();
+    let env = |k: &str| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+        "HOME" => Some(home.as_os_str().to_os_string()),
+        _ => None,
+    };
+    assert!(matches!(
+        VocalBackend::try_resolve_for_piece_with(None, env),
+        Err(VocalError::Config {
+            problem: VocalConfigProblem::AmbiguousBackend { available },
+            ..
+        }) if available == ["other", "soulx"]
+    ));
+    fs::write(
+        &vocals_json,
+        r#"{ "default_backend": "missing", "backends": { "other": { "command": ["x"] } } }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        VocalBackend::try_resolve_for_piece_with(None, env),
+        Err(VocalError::Config {
+            problem: VocalConfigProblem::UnknownDefaultBackend { name, .. },
+            ..
+        }) if name == "missing"
+    ));
+    fs::write(&vocals_json, "{ not json").unwrap();
+    assert!(matches!(
+        VocalBackend::try_resolve_for_piece_with(None, env),
+        Err(VocalError::Config {
+            problem: VocalConfigProblem::Parse { .. },
+            ..
+        })
+    ));
+    fs::write(
+        &vocals_json,
+        r#"{ "default_backend": "other", "backends": {
+            "other": { "command": ["~/bin/other-worker", "--flag"] }
+        } }"#,
+    )
+    .unwrap();
+
     // 4. MZ_VOCAL_BACKEND=builtin overrides vocals.json and flags ExplicitBuiltin
-    assert_eq!(VocalBackend::parse(OsStr::new("builtin")), VocalBackend::Builtin);
-    assert_eq!(VocalBackend::parse(OsStr::new("BUILTIN")), VocalBackend::Builtin);
+    assert_eq!(
+        VocalBackend::parse(OsStr::new("builtin")),
+        VocalBackend::Builtin
+    );
+    assert_eq!(
+        VocalBackend::parse(OsStr::new("BUILTIN")),
+        VocalBackend::Builtin
+    );
     let res_builtin = VocalBackend::resolve_from_env_with(|k| match k {
         VOCAL_BACKEND_ENV => Some(OsString::from("builtin")),
         "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
@@ -1023,7 +1085,10 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
     assert_eq!(
         resolved_tenor,
         Some((
-            mz_cfg.join("prompts/tenor.wav").to_string_lossy().into_owned(),
+            mz_cfg
+                .join("prompts/tenor.wav")
+                .to_string_lossy()
+                .into_owned(),
             Some("shine".to_owned()),
         ))
     );
@@ -1272,11 +1337,17 @@ fn builtin_cache_is_isolated_from_external_phrases_and_preview_is_non_blocking()
         r.total_frames = u64::from(RATE) * 4;
         let out = synthesize_vocals_with(&r, &cache, &VocalBackend::Builtin, false).unwrap();
         assert_eq!(out.source, VocalSource::BuiltinFormant);
-        assert!(out.audio_path.unwrap().starts_with(cache.root().join("builtin")));
+        assert!(
+            out.audio_path
+                .unwrap()
+                .starts_with(cache.root().join("builtin"))
+        );
     }
 
     // 3. Cached-or-preview returns 100% external hit without invoking the backend.
-    let preview_hit = synthesize_vocals_cached_or_preview_with(&song(), &cache).unwrap();
+    let identity = backend.identity("tenor", None).unwrap();
+    let preview_hit =
+        synthesize_vocals_cached_or_preview_as(&song(), &cache, Some(&identity)).unwrap();
     assert_eq!(preview_hit.source, VocalSource::ExternalBackend);
     assert!(preview_hit.cache_hit);
     assert_eq!(calls(dir.path()), 1);
@@ -1285,11 +1356,15 @@ fn builtin_cache_is_isolated_from_external_phrases_and_preview_is_non_blocking()
     //    in-memory formant preview, and the external backend is NEVER spawned.
     let mut edited = song();
     edited.notes[0].lyric = "edited".into();
-    let partial = synthesize_vocals_cached_or_preview_with(&edited, &cache).unwrap();
+    let partial = synthesize_vocals_cached_or_preview_as(&edited, &cache, Some(&identity)).unwrap();
     assert_eq!(partial.source, VocalSource::ExternalBackend);
     assert!(!partial.cache_hit);
     assert_eq!(
-        partial.phrases.iter().map(|p| p.cache_hit).collect::<Vec<_>>(),
+        partial
+            .phrases
+            .iter()
+            .map(|p| p.cache_hit)
+            .collect::<Vec<_>>(),
         vec![true, false]
     );
     assert_eq!(calls(dir.path()), 1);
@@ -1312,12 +1387,12 @@ printf 'CACHE=%s\nCONFIG=%s\nROOT=%s\n' "$MZ_VOCAL_CACHE_DIR" "$MZ_VOCAL_CONFIG"
 out=$(printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | head -n1 | cut -d'"' -f4)
 cp voice.wav "$out"
 id=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | head -n1 | cut -d'"' -f4)
-printf '{{"ok":true,"rendered":["%s"]}}\n' "$id""#,
+printf '{{"ok":true,"protocol":3,"rendered":["%s"]}}\n' "$id""#,
         env_dump.display()
     );
     let backend = mock_backend(dir.path(), &script_body);
-    let out = synthesize_vocals_with_piece(&phrase(), &cache, &backend, Some(&piece), false)
-        .unwrap();
+    let out =
+        synthesize_vocals_with_piece(&phrase(), &cache, &backend, Some(&piece), false).unwrap();
     assert_eq!(out.source, VocalSource::ExternalBackend);
     let dumped = fs::read_to_string(&env_dump).unwrap();
     assert!(

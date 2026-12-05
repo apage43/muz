@@ -14,6 +14,8 @@ thread_local! {
     static QUIET: Cell<bool> = const { Cell::new(false) };
     /// Whether the controller maps the pitch wheel.
     static MAP_BEND: Cell<bool> = const { Cell::new(true) };
+    /// What `getLatencySamples` reports.
+    static LATENCY_SAMPLES: Cell<u32> = const { Cell::new(32) };
 }
 
 fn log(line: impl FnOnce() -> String) {
@@ -163,7 +165,7 @@ impl IAudioProcessorTrait for Plugin {
         kResultOk
     }
     unsafe fn getLatencySamples(&self) -> uint32 {
-        32
+        LATENCY_SAMPLES.get()
     }
     unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
         let setup = unsafe { &*setup };
@@ -852,3 +854,6 @@ fn state_files_in_every_encoding_and_parameter_summaries() {
         Err(HostError::LegacyPresetState)
     );
 }
+
+#[allow(non_snake_case)]
+mod P_plugins_restart;

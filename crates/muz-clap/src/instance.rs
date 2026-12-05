@@ -815,3 +815,96 @@ impl Muz2ClapInstance {
         );
     }
 }
+
+/// [`Muz2ClapInstance::measure_tail_frames`] for a device still ringing after
+/// [`TAIL_LIMIT_SECONDS`]; CLAP reads any value from `i32::MAX` up as infinite.
+pub const MUZ2_TAIL_INFINITE: u32 = u32::MAX;
+/// Longest tail measured before it is reported as infinite.
+const TAIL_LIMIT_SECONDS: u32 = 20;
+/// Output this long below [`TAIL_FLOOR`] ends a tail.
+const TAIL_SILENCE_SECONDS: f64 = 0.25;
+/// -96 dBFS.
+const TAIL_FLOOR: f32 = 1.6e-5;
+/// How long the probe note of an instrument is held.
+const TAIL_NOTE_SECONDS: f64 = 0.1;
+
+impl Muz2ClapInstance {
+    /// Frames the device delays its output by.
+    pub fn latency_frames(&self) -> u32 {
+        self.kernel.latency_frames()
+    }
+
+    /// Frames of output that follow the end of the input: after a unit
+    /// impulse for an effect, after the release of a short middle-C note for
+    /// an instrument, until the output stays below -96 dBFS for a quarter of a
+    /// second. [`MUZ2_TAIL_INFINITE`] when it is still sounding after twenty
+    /// seconds. Runs the device, so it is reset before and after.
+    pub fn measure_tail_frames(&mut self) -> u32 {
+        self.reset();
+        let rate = f64::from(self.sample_rate);
+        let instrument = self.kind == Muz2PluginKind::Instrument;
+        // The frame from which output counts as tail.
+        let excitation_end = if instrument {
+            (rate * TAIL_NOTE_SECONDS).round() as usize
+        } else {
+            1
+        };
+        let silence = (rate * TAIL_SILENCE_SECONDS).round() as usize;
+        let limit = self.sample_rate as usize * TAIL_LIMIT_SECONDS as usize + excitation_end;
+        let note = NoteAddress {
+            note_id: -1,
+            port: 0,
+            channel: 0,
+            key: 60,
+        };
+        let mut input = [0.0_f32; MUZ2_BLOCK_FRAMES];
+        let (mut left, mut right) = ([0.0_f32; MUZ2_BLOCK_FRAMES], [0.0_f32; MUZ2_BLOCK_FRAMES]);
+        let mut quiet_from = 0_usize;
+        let mut frame = 0_usize;
+        let tail = loop {
+            if frame >= limit {
+                break MUZ2_TAIL_INFINITE;
+            }
+            let block = MUZ2_BLOCK_FRAMES;
+            let mut events = [None, None];
+            if instrument {
+                if frame == 0 {
+                    events[0] = Some(Muz2Event {
+                        offset: 0,
+                        kind: Muz2EventKind::NoteOn {
+                            note,
+                            velocity: 0.8,
+                        },
+                    });
+                }
+                if (frame..frame + block).contains(&excitation_end) {
+                    events[1] = Some(Muz2Event {
+                        offset: (excitation_end - frame) as u32,
+                        kind: Muz2EventKind::NoteOff {
+                            note,
+                            velocity: 0.0,
+                        },
+                    });
+                }
+            } else {
+                input[0] = if frame == 0 { 1.0 } else { 0.0 };
+            }
+            let events: Vec<Muz2Event> = events.into_iter().flatten().collect();
+            let source = (!instrument).then_some([&input[..], &input[..]]);
+            self.process(&events, source, None, [&mut left, &mut right]);
+            for (i, (l, r)) in left.iter().zip(&right).enumerate() {
+                // A non-finite sample counts as sound: it never decays.
+                if !(l.abs() <= TAIL_FLOOR && r.abs() <= TAIL_FLOOR) {
+                    quiet_from = frame + i + 1;
+                }
+            }
+            frame += block;
+            let tail_start = quiet_from.max(excitation_end);
+            if frame >= tail_start + silence {
+                break u32::try_from(tail_start - excitation_end).unwrap_or(MUZ2_TAIL_INFINITE);
+            }
+        };
+        self.reset();
+        tail
+    }
+}
