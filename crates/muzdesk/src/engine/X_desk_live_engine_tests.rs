@@ -1,0 +1,453 @@
+//! The desk's live engine driven block by block on the test thread: latency-compensated
+//! automation, exact seeks that keep held notes, failures reported instead of panicking,
+//! sampled CPU meters and real-time setup of the DSP threads. Nothing reaches a device.
+
+use super::*;
+
+const HELD_PIECE: &str = r#"piece desk_live_held
+meter 4/4
+tempo 120bpm
+key C major
+form main:4
+
+part pad in main : Poly {
+  score {
+    | c4:16 |
+  }
+}
+
+part bass in main : Mono {
+  score {
+    | c2:h g2:h | c2:h g2:h | c2:h g2:h | c2:h g2:h |
+  }
+}
+
+track pad_trk = pad -> synth.studio() -> master @ -6.0dB
+track bass_trk = bass -> synth.studio() -> master @ -6.0dB
+"#;
+
+/// A step on an automated gain after `inserts`.
+fn gain_step_piece(name: &str, inserts: &str) -> String {
+    format!(
+        r#"piece {name}
+meter 4/4
+tempo 120bpm
+key C major
+form a:1
+tail 0.05s
+
+patch hold() : Instrument {{
+  node env = env.adsr(0ms, 1ms, 100%, 5ms)
+  out stereo(osc.sine(note.freq) * env * note.vel * 0.2)
+}}
+part pa in a : Mono {{
+  score {{ | c5:w | }}
+}}
+track ta = pa -> hold() -> [{inserts}fx("fx.gain", {{ gain_db: 0dB, invert: false }})] -> master @ 0dB
+automate ta.gain.gain_db = curve([[0beats, -60], [1beats, 0]], "step")
+"#
+    )
+}
+
+struct Harness {
+    worker: EngineWorker,
+    consumer: rtrb::Consumer<[f32; 2]>,
+    _loader: mpsc::Receiver<LoaderMsg>,
+}
+
+fn harness() -> Harness {
+    let (producer, consumer) = rtrb::RingBuffer::new(RING_CAPACITY_FRAMES);
+    let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
+    let telemetry = Arc::new(SharedTelemetry::new(Default::default(), String::new()));
+    let (loader_tx, loader_rx) = mpsc::channel();
+    let worker = EngineWorker::new(
+        DEFAULT_SAMPLE_RATE,
+        producer,
+        cursors,
+        telemetry,
+        None,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        loader_tx,
+    );
+    Harness {
+        worker,
+        consumer,
+        _loader: loader_rx,
+    }
+}
+
+fn compile(name: &str, src: &str) -> CompiledWorkspace {
+    compile_source_str(&format!("{name}.mz"), src).expect("test piece compiles")
+}
+
+fn prepared(h: &Harness, ws: &CompiledWorkspace, seq: u64) -> PreparedRevision {
+    let built = build_revision(
+        ws,
+        DEFAULT_SAMPLE_RATE,
+        &h.worker.vocal_playing_flag,
+        None,
+        None,
+    );
+    assert!(built.plugins.is_none());
+    assert!(built.executor.is_some(), "{:?}", built.warnings);
+    PreparedRevision {
+        seq,
+        is_initial: seq == 1,
+        // Only the first revision of a session places the playhead.
+        seek_to: (seq == 1).then_some(ScoreTick::ZERO),
+        topo: built.topo,
+        executor: built.executor,
+        plugins: None,
+        restart_slots: built.restart_slots,
+        schedule: built.schedule,
+        audition_cache: built.audition_cache,
+        strip_nodes: built.strip_nodes,
+        total_frames: built.total_frames,
+        warnings: built.warnings,
+    }
+}
+
+fn loaded(ws: &CompiledWorkspace) -> Harness {
+    let mut h = harness();
+    let prep = prepared(&h, ws, 1);
+    h.worker.swap_prepared(prep);
+    h
+}
+
+/// Renders until `frames` frames were pushed and returns their left channel.
+fn take(h: &mut Harness, frames: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(frames);
+    for _ in 0..frames * 4 / ENGINE_BLOCK_FRAMES + 64 {
+        if out.len() >= frames {
+            break;
+        }
+        h.worker.render_one_block();
+        while let Ok([l, _]) = h.consumer.pop() {
+            out.push(l);
+        }
+    }
+    assert!(out.len() >= frames, "only {} of {frames} frames", out.len());
+    out.truncate(frames);
+    out
+}
+
+fn first_above(x: &[f32], level: f32) -> usize {
+    x.iter()
+        .position(|v| v.abs() > level)
+        .expect("signal rises")
+}
+
+// ---------------------------------------------------------------- L3
+
+#[test]
+fn X_desk_live_automation_behind_a_latent_insert_follows_its_audio() {
+    let dry = compile("au_dry", &gain_step_piece("au_dry", ""));
+    let limited = compile(
+        "au_lim",
+        &gain_step_piece(
+            "au_lim",
+            r#"fx("fx.limiter", { ceiling_db: 0dB, release_ms: 60ms, lookahead_ms: 5ms, gain_db: 0dB }), "#,
+        ),
+    );
+    let mut a = loaded(&dry);
+    let mut b = loaded(&limited);
+    let latency = b.worker.executor.as_ref().unwrap().total_latency_frames() as usize;
+    assert!(latency > 0, "the limiter looks ahead");
+    a.worker.handle_cmd(EngineCmd::Play);
+    b.worker.handle_cmd(EngineCmd::Play);
+    let a = take(&mut a, 30_000);
+    let b = take(&mut b, 30_000);
+    let (dry_rise, limited_rise) = (first_above(&a, 0.02), first_above(&b, 0.02));
+    assert!(dry_rise >= 24_000, "the step is at beat 1 ({dry_rise})");
+    assert_eq!(
+        limited_rise,
+        dry_rise + latency,
+        "the gain step reaches the gain with the audio it belongs to"
+    );
+    for i in dry_rise..dry_rise + 2_000 {
+        assert!((a[i] - b[i + latency]).abs() < 1e-3, "frame {i}");
+    }
+}
+
+// ---------------------------------------------------------------- held-note seek chase
+
+#[test]
+fn X_desk_a_seek_continues_held_notes_instead_of_restriking() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut reference = loaded(&ws);
+    reference.worker.handle_cmd(EngineCmd::Play);
+    let continuous = take(&mut reference, 200_000);
+
+    let mut seeker = loaded(&ws);
+    // Into the second bar: the pad's tied note has been sounding for two seconds.
+    let tick = ScoreTick(CANONICAL_PPQ * 4 + CANONICAL_PPQ / 3);
+    seeker.worker.handle_cmd(EngineCmd::SeekTick(tick));
+    let at = seeker.worker.current_frame as usize;
+    assert!(at > 96_000 && at + 20_000 < continuous.len(), "{at}");
+    assert!(
+        continuous[at..at + 2_000].iter().any(|x| x.abs() > 1e-3),
+        "the pad sounds at the seek point"
+    );
+    seeker.worker.handle_cmd(EngineCmd::Play);
+    let resumed = take(&mut seeker, 20_000);
+    assert_eq!(seeker.worker.live.last_start, Some(0), "nothing saved yet");
+    let worst = resumed
+        .iter()
+        .zip(&continuous[at..])
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        worst < 1e-6,
+        "a seek sounds what playing from the start sounds there (worst {worst})"
+    );
+}
+
+#[test]
+fn X_desk_seeking_back_restores_a_checkpoint_and_resuming_is_exact() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut reference = loaded(&ws);
+    reference.worker.handle_cmd(EngineCmd::Play);
+    let continuous = take(&mut reference, 160_000);
+
+    let mut h = loaded(&ws);
+    h.worker.live.interval = ENGINE_BLOCK_FRAMES as u64 * 64;
+    h.worker.handle_cmd(EngineCmd::Play);
+    take(&mut h, 150_000);
+    assert!(h.worker.live.checkpoint_frames().count() > 4);
+
+    let tick = ScoreTick(CANONICAL_PPQ * 4 + CANONICAL_PPQ / 5);
+    h.worker.handle_cmd(EngineCmd::SeekTick(tick));
+    let at = h.worker.current_frame as usize;
+    let resumed = take(&mut h, 4_000);
+    let start = h.worker.live.last_start.expect("caught up");
+    assert!(
+        start > 0 && start as usize <= at && at - start as usize <= 64 * ENGINE_BLOCK_FRAMES,
+        "restored from the checkpoint before {at}, not frame zero ({start})"
+    );
+    assert_eq!(resumed[..], continuous[at..at + 4_000]);
+
+    // Pause keeps the stream as a checkpoint; resuming continues it exactly.
+    h.worker.handle_cmd(EngineCmd::Pause);
+    let paused_at = h.worker.current_frame as usize;
+    h.worker.handle_cmd(EngineCmd::Play);
+    let resumed = take(&mut h, 2_000);
+    assert_eq!(h.worker.live.last_start, Some(paused_at as u64));
+    assert_eq!(resumed[..], continuous[paused_at..paused_at + 2_000]);
+}
+
+#[test]
+fn X_desk_a_reload_mid_playback_is_staged_until_it_reaches_the_playhead() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut h = loaded(&ws);
+    h.worker.handle_cmd(EngineCmd::Play);
+    take(&mut h, 50_000);
+    let generation = h.worker.telemetry.loaded_generation();
+    let next = prepared(&h, &ws, 2);
+    h.worker.swap_prepared(next);
+    assert!(h.worker.staged.is_some(), "the old revision keeps playing");
+    assert_eq!(h.worker.telemetry.loaded_generation(), generation);
+    while h.worker.staged.is_some() {
+        assert!(h.worker.staged_step(Duration::from_millis(50)));
+    }
+    assert_eq!(h.worker.telemetry.loaded_generation(), generation + 1);
+    assert!(h.worker.fading_out.is_some(), "crossfaded in");
+    assert!(h.worker.live.is_exact_at(h.worker.current_frame));
+    take(&mut h, 2_000);
+}
+
+// ---------------------------------------------------------------- L6
+
+/// Panics on its first block, as a broken kernel would.
+struct Exploding(NodeId);
+impl SnapshotBlob for Exploding {
+    fn snapshot_byte_len(&self) -> usize {
+        0
+    }
+    fn write_snapshot(&self, _: u32, _: &mut [u8]) -> Result<usize, SnapshotError> {
+        Ok(0)
+    }
+    fn read_snapshot(&mut self, _: u32, _: &[u8]) -> Result<(), SnapshotError> {
+        Ok(())
+    }
+}
+impl AudioKernel for Exploding {
+    fn node_id(&self) -> NodeId {
+        self.0
+    }
+    fn horizon(&self) -> RenderHorizon {
+        RenderHorizon::ExactFiniteHistory { frames: 0 }
+    }
+    fn reset(&mut self, _: u32) {}
+    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+        panic!("synthetic kernel failure");
+    }
+}
+
+/// Busy for a measurable time every block.
+struct Busy(NodeId);
+impl SnapshotBlob for Busy {
+    fn snapshot_byte_len(&self) -> usize {
+        0
+    }
+    fn write_snapshot(&self, _: u32, _: &mut [u8]) -> Result<usize, SnapshotError> {
+        Ok(0)
+    }
+    fn read_snapshot(&mut self, _: u32, _: &[u8]) -> Result<(), SnapshotError> {
+        Ok(())
+    }
+}
+impl AudioKernel for Busy {
+    fn node_id(&self) -> NodeId {
+        self.0
+    }
+    fn horizon(&self) -> RenderHorizon {
+        RenderHorizon::ExactFiniteHistory { frames: 0 }
+    }
+    fn reset(&mut self, _: u32) {}
+    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+        let until = Instant::now() + Duration::from_micros(300);
+        while Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn instrument_of(h: &Harness, track: &str) -> NodeId {
+    h.worker
+        .topo
+        .tracks
+        .iter()
+        .find(|t| t.track_id == track)
+        .and_then(|t| t.instrument_node)
+        .expect("track instrument")
+}
+
+#[test]
+fn X_desk_a_kernel_panic_in_live_playback_is_reported_not_fatal() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut h = loaded(&ws);
+    let node = instrument_of(&h, "pad_trk");
+    let path = h
+        .worker
+        .topo
+        .devices
+        .iter()
+        .find(|d| d.node_id == node)
+        .unwrap()
+        .path
+        .clone();
+    let exec = h.worker.executor.as_mut().unwrap();
+    let _ = exec.replace_kernel(node, Box::new(Exploding(node)));
+    h.worker.handle_cmd(EngineCmd::Play);
+    for _ in 0..4 {
+        h.worker.render_one_block();
+    }
+    assert!(
+        h.worker.executor.is_none(),
+        "the failed revision is retired"
+    );
+    assert!(!h.worker.playing);
+    let error = h.worker.telemetry.take_error().expect("reported");
+    assert!(
+        error.contains("panicked") && error.contains(&path),
+        "{error}"
+    );
+}
+
+#[test]
+fn X_desk_node_cpu_meters_are_sampled_not_timed_every_block() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut h = loaded(&ws);
+    let node = instrument_of(&h, "bass_trk");
+    let exec = h.worker.executor.as_mut().unwrap();
+    let _ = exec.replace_kernel(node, Box::new(Busy(node)));
+    h.worker.handle_cmd(EngineCmd::Play);
+    // The first block catches up to frame zero and renders; it is a sampled block.
+    h.worker.render_one_block();
+    let sampled = h.worker.smooth_node_cpu[&node];
+    assert!(sampled > 0.0, "the sampled block measured the busy node");
+    for block in 1..NODE_CPU_SAMPLE_BLOCKS {
+        h.worker.render_one_block();
+        assert_eq!(
+            h.worker.smooth_node_cpu[&node], sampled,
+            "block {block} ran without node clocks"
+        );
+        assert!(
+            h.worker
+                .executor
+                .as_ref()
+                .unwrap()
+                .node_micros()
+                .iter()
+                .all(|&(_, us)| us == 0)
+        );
+    }
+    h.worker.render_one_block();
+    assert_ne!(h.worker.smooth_node_cpu[&node], sampled, "sampled again");
+}
+
+#[test]
+fn X_desk_dsp_workers_ask_for_the_producers_scheduling() {
+    // Four tracks, so the graph runs chains on workers on a multi-core machine.
+    let src = r#"piece desk_live_wide
+meter 4/4
+tempo 120bpm
+key C major
+form main:1
+
+part a in main : Mono { score { | c3:w | } }
+part b in main : Mono { score { | e3:w | } }
+part c in main : Mono { score { | g3:w | } }
+part d in main : Mono { score { | c4:w | } }
+
+track ta = a -> synth.studio() -> master @ -6.0dB
+track tb = b -> synth.studio() -> master @ -6.0dB
+track tc = c -> synth.studio() -> master @ -6.0dB
+track td = d -> synth.studio() -> master @ -6.0dB
+"#;
+    let ws = compile("desk_live_wide", src);
+    let telemetry = Arc::new(SharedTelemetry::new(Default::default(), String::new()));
+    let setup = dsp_worker_setup(telemetry.clone());
+    let flag = Arc::new(AtomicBool::new(false));
+    let built = build_revision(&ws, DEFAULT_SAMPLE_RATE, &flag, None, Some(&setup));
+    assert!(built.executor.is_some());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    while cores > 1
+        && telemetry.dsp_realtime() == RealtimeScheduling::NotRequested
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match telemetry.dsp_realtime() {
+        RealtimeScheduling::Fifo { priority } => assert!(priority > 0),
+        RealtimeScheduling::Denied { errno, .. } => {
+            assert!(
+                errno == libc::EPERM || errno == libc::EINVAL,
+                "errno {errno}"
+            );
+        }
+        RealtimeScheduling::Unsupported => {
+            #[cfg(target_os = "linux")]
+            panic!("Linux has SCHED_FIFO");
+        }
+        RealtimeScheduling::NotRequested => {
+            assert_eq!(cores, 1, "every DSP worker was asked to promote itself");
+        }
+    }
+    drop(built);
+
+    // The producer thread flushes subnormals for its whole life; silent sessions never
+    // ask for real-time scheduling.
+    let (sched, flushing) = std::thread::spawn(|| {
+        let sched = engine_thread_setup(true);
+        (sched, muz_graph::denormal_flush_enabled())
+    })
+    .join()
+    .unwrap();
+    assert_eq!(sched, RealtimeScheduling::NotRequested);
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert!(flushing);
+    }
+}

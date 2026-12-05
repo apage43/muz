@@ -35,6 +35,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 loader_vocal,
                 loader_stop,
                 None,
+                None,
             );
         })?;
     let _ = loader_tx.send(LoaderMsg::Prepare {
@@ -86,6 +87,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     };
     let exec = worker.executor.as_mut().unwrap();
     exec.start_wave_profile();
+    worker.profile_nodes = true;
     let devices: BTreeMap<_, _> = worker
         .topo
         .devices

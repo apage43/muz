@@ -6,7 +6,10 @@
 //! - When `silent == true`: runs [`NullSink`] draining 480-frame blocks at real-time
 //!   48kHz pace without ever touching `cpal` or `/dev/snd`.
 
+mod live_chase;
 mod profile;
+use live_chase::{ChaseContext, LiveChase, catch_up, score_events};
+pub use live_chase::{LIVE_CHECKPOINT_BUDGET_BYTES, LIVE_CHECKPOINT_INTERVAL_SECS};
 pub use profile::{DeskBlockProfile, profile_workspace};
 
 use crate::daemon_link::{ShmPublisher, TelemetryRegion};
@@ -15,7 +18,7 @@ use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use crate::state::AbxSide;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
+use muz_graph::{AuditionCache, GraphError, GraphExecutor, LiveMixOverride, WorkerSetup};
 use muz_kernels::GainKernel;
 use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
 use muz_proto::{ShmTelemetrySnapshot, VocalSynthRequest};
@@ -48,6 +51,11 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 pub const ENGINE_BLOCK_FRAMES: usize = 256;
 pub const RING_CAPACITY_FRAMES: usize = 4096;
+/// Live blocks between per-node CPU measurements: the mixer's meters are sampled, so the
+/// node clocks do not run on every block.
+pub const NODE_CPU_SAMPLE_BLOCKS: u64 = 8;
+/// Longest stretch of seek catch-up rendering between two looks at the command queue.
+const CATCH_UP_SLICE: Duration = Duration::from_millis(4);
 
 /// Frames the producer keeps queued beyond one output callback, so a callback that arrives
 /// a little early still finds its audio.
@@ -713,6 +721,10 @@ pub struct SharedTelemetry {
     sink_callback_frames: AtomicU32,
     /// Scheduling the `mz-desk-engine` producer thread obtained when it started.
     realtime: Mutex<RealtimeScheduling>,
+    /// Scheduling of the live graph's DSP workers: the first refusal, else the last grant.
+    dsp_realtime: Mutex<RealtimeScheduling>,
+    /// A seek is rendering the score up to the playhead; nothing is heard until it lands.
+    catching_up: AtomicBool,
     /// How the engine uses the shared telemetry region (written by its [`ShmPublisher`]).
     region: Arc<Mutex<TelemetryRegion>>,
 }
@@ -732,6 +744,8 @@ impl SharedTelemetry {
             output_label: Mutex::new(output_label),
             sink_callback_frames: AtomicU32::new(0),
             realtime: Mutex::new(RealtimeScheduling::NotRequested),
+            dsp_realtime: Mutex::new(RealtimeScheduling::NotRequested),
+            catching_up: AtomicBool::new(false),
             region: Arc::new(Mutex::new(TelemetryRegion::Off)),
         }
     }
@@ -824,6 +838,29 @@ impl SharedTelemetry {
 
     fn realtime(&self) -> RealtimeScheduling {
         *self.realtime.lock().unwrap()
+    }
+
+    fn note_dsp_realtime(&self, sched: RealtimeScheduling) {
+        let mut seen = self.dsp_realtime.lock().unwrap();
+        if !matches!(
+            *seen,
+            RealtimeScheduling::Denied { .. } | RealtimeScheduling::Unsupported
+        ) {
+            *seen = sched;
+        }
+    }
+
+    pub fn dsp_realtime(&self) -> RealtimeScheduling {
+        *self.dsp_realtime.lock().unwrap()
+    }
+
+    pub fn is_catching_up(&self) -> bool {
+        self.catching_up.load(Ordering::Relaxed)
+    }
+
+    /// Reports a live engine failure in the status line.
+    fn report(&self, message: String) {
+        *self.audio_error.lock().unwrap() = Some(message);
     }
 
     fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
@@ -1066,6 +1103,8 @@ impl EngineHandle {
         let loader_seq = load_seq.clone();
         let loader_vocal_flag = vocal_playing_flag.clone();
         let loader_stop = stop_flag.clone();
+        // Live sessions give the graph's DSP workers the producer's scheduling.
+        let worker_setup = (!silent).then(|| dsp_worker_setup(telemetry.clone()));
         let loader = std::thread::Builder::new()
             .name("mz-desk-loader".into())
             .spawn(move || {
@@ -1077,6 +1116,7 @@ impl EngineHandle {
                     loader_vocal_flag,
                     loader_stop,
                     plugin_loader,
+                    worker_setup,
                 );
             })
             .context("spawning mz-desk-loader background thread")?;
@@ -1096,13 +1136,7 @@ impl EngineHandle {
         let worker = std::thread::Builder::new()
             .name("mz-desk-engine".into())
             .spawn(move || {
-                // Best effort, live sessions only: a refusal leaves normal scheduling and
-                // is reported through the telemetry, never retried in a loop.
-                worker_tel.set_realtime(if silent {
-                    RealtimeScheduling::NotRequested
-                } else {
-                    promote_current_thread()
-                });
+                worker_tel.set_realtime(engine_thread_setup(silent));
                 let mut rt = EngineWorker::new(
                     out_rate,
                     producer,
@@ -1244,6 +1278,17 @@ impl EngineHandle {
         self.inner.silent
     }
 
+    /// Scheduling the live graph's DSP worker threads obtained (`NotRequested` in silent
+    /// sessions and for graphs that run on the producer thread alone).
+    pub fn dsp_realtime_scheduling(&self) -> RealtimeScheduling {
+        self.inner.telemetry.dsp_realtime()
+    }
+
+    /// A seek or resume is rendering the score up to the playhead.
+    pub fn is_catching_up(&self) -> bool {
+        self.inner.telemetry.is_catching_up()
+    }
+
     /// Scheduling the audio producer thread obtained (`NotRequested` until it has started,
     /// and always in a silent session).
     pub fn realtime_scheduling(&self) -> RealtimeScheduling {
@@ -1316,6 +1361,154 @@ fn open_cpal_sink(
 /// plugins that asked for a restart, and retires old revisions (`GraphExecutor` drop,
 /// then the plugins) completely off the audio producer thread.
 #[allow(clippy::too_many_arguments)]
+/// A revision built for the live engine, before the loader files its plugin session.
+struct BuiltRevision {
+    topo: SessionTopology,
+    executor: Option<GraphExecutor>,
+    schedule: GestureSchedule,
+    audition_cache: AuditionCache,
+    restart_slots: Vec<RestartSlot>,
+    plugins: Option<LivePlugins>,
+    warnings: Vec<String>,
+    strip_nodes: Vec<NodeId>,
+    total_frames: u64,
+}
+
+/// The producer thread's setup: subnormal flushing for its whole life, and in live
+/// sessions a best-effort real-time promotion (a refusal leaves normal scheduling and is
+/// reported through the telemetry, never retried in a loop).
+fn engine_thread_setup(silent: bool) -> RealtimeScheduling {
+    muz_graph::enable_denormal_flush_for_thread();
+    if silent {
+        RealtimeScheduling::NotRequested
+    } else {
+        promote_current_thread()
+    }
+}
+
+/// Runs on every DSP worker of a live graph: the producer waits on these threads each
+/// block, so they ask for the same real-time scheduling.
+fn dsp_worker_setup(telemetry: Arc<SharedTelemetry>) -> WorkerSetup {
+    Arc::new(move || telemetry.note_dsp_realtime(promote_current_thread()))
+}
+
+/// Builds a revision's live graph through the shared render pipeline. Live executors
+/// hand each node the events of the audio it is processing (latency compensation), and
+/// `worker_setup` runs on their DSP workers.
+fn build_revision(
+    ws: &CompiledWorkspace,
+    sample_rate: u32,
+    vocal_playing_flag: &Arc<AtomicBool>,
+    plugin_loader: Option<PluginLoader>,
+    worker_setup: Option<&WorkerSetup>,
+) -> BuiltRevision {
+    let topology = ensure_renderable_topology(ws);
+    let options = PrepareOptions {
+        sample_rate,
+        offline: false,
+        vocals: VocalPolicy {
+            preview: true,
+            ..Default::default()
+        },
+        audition: true,
+        perform_failures: PerformFailures::Skip,
+        plugin_loader,
+    };
+    // A device that cannot be instantiated leaves no executor; its error is
+    // the revision's first warning.
+    let (topo, mut executor, schedule, audition_cache, restart_slots, plugins, warnings) =
+        match PreparedRender::prepare(ws, topology.clone(), &options) {
+            Ok(prepared) => {
+                let (mut live, plugins) = prepared.into_live();
+                // Vocal playback follows the transport.
+                for &node in &live.vocal_nodes {
+                    if let Ok(inner) = live
+                        .executor
+                        .replace_kernel(node, Box::new(GainKernel::new(node, 1.0)))
+                    {
+                        let gated = Box::new(DeskVocalKernel {
+                            inner,
+                            playing: vocal_playing_flag.clone(),
+                        });
+                        let _ = live.executor.replace_kernel(node, gated);
+                    }
+                }
+                let slots = live
+                    .restart_signals
+                    .iter()
+                    .map(|(node, flag)| RestartSlot {
+                        node: *node,
+                        flag: flag.clone(),
+                        spare: Some(Box::new(GainKernel::new(*node, 1.0))),
+                        in_flight: false,
+                    })
+                    .collect();
+                let warnings = report_warnings(&live.warnings);
+                (
+                    live.topology,
+                    Some(live.executor),
+                    live.schedule,
+                    live.audition.unwrap_or_default(),
+                    slots,
+                    (!plugins.is_empty()).then_some(plugins),
+                    warnings,
+                )
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!("error[{}]: {msg}", err.code());
+                (
+                    topology,
+                    None,
+                    GestureSchedule::default(),
+                    AuditionCache::default(),
+                    Vec::new(),
+                    None,
+                    vec![msg],
+                )
+            }
+        };
+    if let Some(exec) = &mut executor {
+        exec.set_live_event_compensation(true);
+        if let Some(setup) = worker_setup {
+            exec.setup_dsp_workers(setup.clone());
+        }
+    }
+    let end_tick = topo
+        .spine
+        .sections
+        .last()
+        .map(|s| s.span.end)
+        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
+    let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
+    let total_frames = ((total_secs * sample_rate as f64).ceil() as u64).max(256);
+
+    let mut strip_nodes = Vec::new();
+    for tr in &topo.tracks {
+        if let Some(nid) = tr.insert_nodes.last().copied().or(tr.instrument_node) {
+            strip_nodes.push(nid);
+        }
+    }
+    for bus in &topo.buses {
+        if bus.bus_id != "master" {
+            strip_nodes.push(bus.insert_nodes.last().copied().unwrap_or(bus.node_id));
+        }
+    }
+    strip_nodes.truncate(64);
+    BuiltRevision {
+        topo,
+        executor,
+        schedule,
+        audition_cache,
+        restart_slots,
+        plugins,
+        warnings,
+        strip_nodes,
+        total_frames,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_loader_reaper_thread(
     loader_rx: mpsc::Receiver<LoaderMsg>,
     cmd_tx: mpsc::Sender<EngineCmd>,
@@ -1324,6 +1517,7 @@ fn run_loader_reaper_thread(
     vocal_playing_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     plugin_loader: Option<PluginLoader>,
+    worker_setup: Option<WorkerSetup>,
 ) {
     // Plugin sessions by revision. A retired session whose restarted kernel is still on
     // its way to the block loop is kept until that kernel settles.
@@ -1344,91 +1538,23 @@ fn run_loader_reaper_thread(
                 {
                     continue;
                 }
-                let topology = ensure_renderable_topology(&ws);
-                let options = PrepareOptions {
-                    sample_rate,
-                    offline: false,
-                    vocals: VocalPolicy {
-                        preview: true,
-                        ..Default::default()
-                    },
-                    audition: true,
-                    perform_failures: PerformFailures::Skip,
-                    plugin_loader,
-                };
-                // A device that cannot be instantiated leaves no executor; its error is
-                // the revision's first warning.
-                let (
+                let BuiltRevision {
                     topo,
-                    mut executor,
+                    executor,
                     schedule,
                     audition_cache,
                     restart_slots,
                     plugins,
                     warnings,
-                ) = match PreparedRender::prepare(&ws, topology.clone(), &options) {
-                    Ok(prepared) => {
-                        let (mut live, plugins) = prepared.into_live();
-                        // Vocal playback follows the transport.
-                        for &node in &live.vocal_nodes {
-                            if let Ok(inner) = live
-                                .executor
-                                .replace_kernel(node, Box::new(GainKernel::new(node, 1.0)))
-                            {
-                                let gated = Box::new(DeskVocalKernel {
-                                    inner,
-                                    playing: vocal_playing_flag.clone(),
-                                });
-                                let _ = live.executor.replace_kernel(node, gated);
-                            }
-                        }
-                        let slots = live
-                            .restart_signals
-                            .iter()
-                            .map(|(node, flag)| RestartSlot {
-                                node: *node,
-                                flag: flag.clone(),
-                                spare: Some(Box::new(GainKernel::new(*node, 1.0))),
-                                in_flight: false,
-                            })
-                            .collect();
-                        let warnings = report_warnings(&live.warnings);
-                        (
-                            live.topology,
-                            Some(live.executor),
-                            live.schedule,
-                            live.audition.unwrap_or_default(),
-                            slots,
-                            (!plugins.is_empty()).then_some(plugins),
-                            warnings,
-                        )
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        eprintln!("error[{}]: {msg}", err.code());
-                        (
-                            topology,
-                            None,
-                            GestureSchedule::default(),
-                            AuditionCache::default(),
-                            Vec::new(),
-                            None,
-                            vec![msg],
-                        )
-                    }
-                };
-                if let Some(exec) = &mut executor {
-                    // The mixer's per-node CPU meters read `node_micros`.
-                    exec.set_node_profiling(true);
-                }
-                let end_tick = topo
-                    .spine
-                    .sections
-                    .last()
-                    .map(|s| s.span.end)
-                    .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
-                let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
-                let total_frames = ((total_secs * sample_rate as f64).ceil() as u64).max(256);
+                    strip_nodes,
+                    total_frames,
+                } = build_revision(
+                    &ws,
+                    sample_rate,
+                    &vocal_playing_flag,
+                    plugin_loader,
+                    worker_setup.as_ref(),
+                );
 
                 // Check again after building: if a newer save superseded us, retire immediately!
                 if !is_initial
@@ -1438,19 +1564,6 @@ fn run_loader_reaper_thread(
                     drop(plugins);
                     continue;
                 }
-
-                let mut strip_nodes = Vec::new();
-                for tr in &topo.tracks {
-                    if let Some(nid) = tr.insert_nodes.last().copied().or(tr.instrument_node) {
-                        strip_nodes.push(nid);
-                    }
-                }
-                for bus in &topo.buses {
-                    if bus.bus_id != "master" {
-                        strip_nodes.push(bus.insert_nodes.last().copied().unwrap_or(bus.node_id));
-                    }
-                }
-                strip_nodes.truncate(64);
 
                 let session = plugins.map(|plugins| {
                     sessions.insert(seq, plugins);
@@ -1562,7 +1675,16 @@ struct EngineWorker {
     loader_tx: mpsc::Sender<LoaderMsg>,
     vocal_playing_flag: Arc<AtomicBool>,
     schedule: GestureSchedule,
-    chase: bool,
+    /// How the active executor's state relates to the score (see [`live_chase`]).
+    live: LiveChase,
+    /// A revision that arrived mid-playback, catching up to the playhead in spare time
+    /// while the active one keeps playing; it is crossfaded in once it stands there.
+    staged: Option<(Box<PreparedRevision>, LiveChase)>,
+    /// Live blocks rendered through the executor, for sampling the node CPU meters.
+    blocks_rendered: u64,
+    /// Time every node of every block (the headless profiler), not one block in
+    /// [`NODE_CPU_SAMPLE_BLOCKS`].
+    profile_nodes: bool,
     audition_cache: AuditionCache,
     warm_next: Option<u64>,
     warm_completed: Option<u64>,
@@ -1632,7 +1754,10 @@ impl EngineWorker {
             loader_tx,
             vocal_playing_flag,
             schedule: GestureSchedule::default(),
-            chase: true,
+            live: LiveChase::new(sample_rate.max(8_000)),
+            staged: None,
+            blocks_rendered: 0,
+            profile_nodes: false,
             audition_cache: AuditionCache::default(),
             warm_next: None,
             warm_completed: None,
@@ -1745,15 +1870,39 @@ impl EngineWorker {
             .send(LoaderMsg::RestartSettled { session, leftover });
     }
 
-    /// Seamlessly swap in a background-prepared revision with ZERO blocking on the audio
-    /// producer thread, using a ~10.67 ms equal-power crossfade when playing the same piece.
+    /// Takes a background-prepared revision. Mid-playback of the same piece it is staged:
+    /// the active revision keeps playing while the new one renders its score up to the
+    /// playhead in spare time, then [`Self::install_prepared`] crossfades it in. Otherwise
+    /// it is installed at once and catches up before it is heard.
     fn swap_prepared(&mut self, prep: PreparedRevision) {
         if prep.seq < self.active_load_seq {
             self.retire_off_thread(prep.executor, prep.plugins);
             return;
         }
         self.active_load_seq = prep.seq;
+        if let Some((superseded, _)) = self.staged.take() {
+            self.retire_off_thread(superseded.executor, superseded.plugins);
+        }
+        let same_piece = !prep.is_initial
+            && !self.topo.piece_name.is_empty()
+            && self.topo.piece_name == prep.topo.piece_name;
+        if self.playing
+            && same_piece
+            && prep.seek_to.is_none()
+            && self.executor.is_some()
+            && prep.executor.is_some()
+            && !self.bounce_player.enabled
+            && !self.render_player.enabled
+        {
+            self.staged = Some((Box::new(prep), LiveChase::new(self.sample_rate)));
+            return;
+        }
+        self.install_prepared(prep, LiveChase::new(self.sample_rate));
+    }
 
+    /// Installs a revision, crossfading from the active one (~10.67 ms, equal power) when
+    /// playing the same piece. `live` describes the new executor's state.
+    fn install_prepared(&mut self, prep: PreparedRevision, live: LiveChase) {
         if let Some(first_warn) = prep.warnings.first() {
             let mut slot = self.telemetry.audio_error.lock().unwrap();
             if slot.is_none() {
@@ -1803,7 +1952,7 @@ impl EngineWorker {
         self.plugins = prep.plugins;
         self.restart_slots = prep.restart_slots;
         self.strip_nodes = prep.strip_nodes;
-        self.chase = true;
+        self.live = live;
         self.update_loop_frames();
 
         self.smooth_node_cpu = self
@@ -1845,21 +1994,16 @@ impl EngineWorker {
         }
     }
 
+    /// Stops warming. The executor has moved past the playhead; the next start catches
+    /// up to it again.
     fn finish_warming(&mut self) {
-        if self
-            .warm_next
-            .take()
-            .is_some_and(|frame| frame != self.current_frame)
-            && let Some(exec) = &mut self.executor
-        {
-            exec.reset_all(self.sample_rate);
-            self.chase = true;
-        }
+        self.warm_next = None;
     }
 
-    // Render one idle block at a time so a transport command can interrupt warmup.
+    // Render one idle block at a time so a transport command can interrupt warmup. Warming
+    // continues the exact stream from the playhead, so it never re-strikes held notes.
     fn warm_one(&mut self) -> bool {
-        let (Some(frame), Some(exec)) = (self.warm_next, self.executor.as_mut()) else {
+        let Some(frame) = self.warm_next else {
             return false;
         };
         let frames = self
@@ -1871,42 +2015,154 @@ impl EngineWorker {
             self.finish_warming();
             return false;
         }
+        if self.live.position() != Some(frame) {
+            // Reach the playhead first (idle catch-up), or give up if something else moved
+            // the executor.
+            if frame != self.current_frame {
+                self.finish_warming();
+                return false;
+            }
+            return self.catch_up_slice(self.current_frame);
+        }
+        let Some(exec) = self.executor.as_mut() else {
+            return false;
+        };
         self.vocal_playing_flag.store(true, Ordering::Relaxed);
-        let score_muted = &self.score_muted_nodes;
-        exec.render_block_live(
-            &self.schedule.tempo,
+        let (schedule, score_muted) = (&self.schedule, &self.score_muted_nodes);
+        let result = exec.try_render_block_live(
+            &schedule.tempo,
             self.sample_rate,
             frame,
             frames,
-            |id, slice, events| {
-                let muted_score = score_muted.contains(&id);
-                let start_len = events.len();
-                if frame == self.current_frame {
-                    self.schedule.append_initial_state(id, frame, events);
-                }
-                self.schedule
-                    .events_for_block(id, frame, slice.frames, events);
-                if muted_score {
-                    let mut keep = start_len;
-                    for idx in start_len..events.len() {
-                        if !is_score_note_gesture(&events[idx].kind) {
-                            events.swap(keep, idx);
-                            keep += 1;
-                        }
-                    }
-                    events.truncate(keep);
-                }
-            },
+            |id, slice, events| score_events(schedule, score_muted, id, slice, events),
             &self.mix_overrides,
             &[],
-            &mut self.out_l,
-            &mut self.out_r,
+            &mut self.out_l[..frames],
+            &mut self.out_r[..frames],
             &mut [],
             &mut [],
         );
         self.vocal_playing_flag.store(false, Ordering::Relaxed);
+        if let Err(error) = result {
+            self.live_render_failed(error);
+            return false;
+        }
+        self.live.advanced(frame, frames);
+        if self.live.due(frame, frames) {
+            self.live
+                .checkpoint(exec, self.sample_rate, frame + frames as u64);
+        }
         self.warm_next = Some(frame + frames as u64);
         true
+    }
+
+    /// Renders up to [`CATCH_UP_SLICE`] of the active executor's catch-up to `target`.
+    /// Returns whether there was catch-up work to do.
+    fn catch_up_slice(&mut self, target: u64) -> bool {
+        let Some(exec) = self.executor.as_mut() else {
+            return false;
+        };
+        if self.live.is_exact_at(target) {
+            self.telemetry.catching_up.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.telemetry.catching_up.store(true, Ordering::Relaxed);
+        self.vocal_playing_flag.store(true, Ordering::Relaxed);
+        self.audition_cache.set_transport_active(true);
+        let cx = ChaseContext {
+            schedule: &self.schedule,
+            score_muted: &self.score_muted_nodes,
+            mix: &self.mix_overrides,
+            sample_rate: self.sample_rate,
+        };
+        let result = catch_up(
+            exec,
+            &mut self.live,
+            &cx,
+            target,
+            Some(Instant::now() + CATCH_UP_SLICE),
+        );
+        self.vocal_playing_flag
+            .store(self.playing, Ordering::Relaxed);
+        match result {
+            Ok(done) => {
+                if done {
+                    self.telemetry.catching_up.store(false, Ordering::Relaxed);
+                }
+            }
+            Err(error) => self.live_render_failed(error),
+        }
+        true
+    }
+
+    /// Idle work while nothing is heard: catch the executor up to the playhead, so a
+    /// start is immediate, then warm the audition cache. Returns whether work was done.
+    fn idle_step(&mut self) -> bool {
+        if self.executor.is_none() {
+            return false;
+        }
+        if self.warm_next.is_some() {
+            return self.warm_one();
+        }
+        if self.current_frame < self.total_frames {
+            return self.catch_up_slice(self.current_frame);
+        }
+        false
+    }
+
+    /// Spare-time catch-up of a staged revision to the playhead; crossfades it in once it
+    /// stands there. Returns whether work was done.
+    fn staged_step(&mut self, budget: Duration) -> bool {
+        let Some((prep, live)) = self.staged.as_mut() else {
+            return false;
+        };
+        let target = self.current_frame;
+        let result = match prep.executor.as_mut() {
+            Some(exec) => {
+                prep.audition_cache.set_transport_active(true);
+                let cx = ChaseContext {
+                    schedule: &prep.schedule,
+                    score_muted: &self.score_muted_nodes,
+                    mix: &self.mix_overrides,
+                    sample_rate: self.sample_rate,
+                };
+                catch_up(exec, live, &cx, target, Some(Instant::now() + budget))
+            }
+            None => Ok(true),
+        };
+        match result {
+            Ok(true) => {
+                if let Some((prep, live)) = self.staged.take() {
+                    self.install_prepared(*prep, live);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if let Some((prep, _)) = self.staged.take() {
+                    self.retire_off_thread(prep.executor, prep.plugins);
+                }
+                self.telemetry
+                    .report(live_fault_message(&error, &self.topo));
+            }
+        }
+        true
+    }
+
+    /// The active executor failed (a kernel panicked or a worker was lost): it refuses all
+    /// further work. Report it, stop the transport and retire the revision, so the loop
+    /// renders silence until the next revision instead of taking the engine down.
+    fn live_render_failed(&mut self, error: GraphError) {
+        self.telemetry
+            .report(live_fault_message(&error, &self.topo));
+        self.playing = false;
+        self.warm_next = None;
+        self.telemetry.catching_up.store(false, Ordering::Relaxed);
+        self.live.lose_position();
+        self.restart_slots.clear();
+        let executor = self.executor.take();
+        let plugins = self.plugins.take();
+        self.retire_off_thread(executor, plugins);
+        self.publish_snapshot(0);
     }
 
     fn run(&mut self, cmd_rx: mpsc::Receiver<EngineCmd>, stop_flag: Arc<AtomicBool>) {
@@ -1938,8 +2194,13 @@ impl EngineWorker {
                 || self.noodle_replay.is_some();
             let active = self.playing || audition_active;
 
+            if !self.playing
+                && let Some((prep, live)) = self.staged.take()
+            {
+                self.install_prepared(*prep, live);
+            }
             if !active {
-                if self.warm_one() {
+                if self.idle_step() {
                     continue;
                 }
                 // Smoothly decay meters to 0 when paused & idle
@@ -1988,7 +2249,10 @@ impl EngineWorker {
             let free = self.producer.slots();
             let queued = RING_CAPACITY_FRAMES.saturating_sub(free);
             if free < ENGINE_BLOCK_FRAMES || queued >= self.telemetry.ring_target_frames() {
-                std::thread::sleep(Duration::from_millis(1));
+                // Spare time goes to a staged revision's catch-up.
+                if !self.staged_step(Duration::from_millis(1)) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 continue;
             }
 
@@ -2046,11 +2310,14 @@ impl EngineWorker {
             EngineCmd::SetFrozenStem(id, stem) => {
                 self.audition_cache.invalidate(id, true);
                 if let Some(exec) = &mut self.executor {
+                    // Saved states carry the frozen routing they were taken with.
+                    self.live.invalidate();
                     match stem {
                         Some(pcm) => exec.set_frozen_stem(id, pcm),
                         None => {
+                            // The thawed kernel restarts from silence: catch it up.
                             exec.clear_frozen_stem(id);
-                            self.chase = true;
+                            self.live.lose_position();
                         }
                     }
                 }
@@ -2062,7 +2329,7 @@ impl EngineWorker {
                     self.render_player.seek_secs(0.0);
                     if let Some(exec) = self.executor.as_mut() {
                         exec.reset_all(self.sample_rate);
-                        self.chase = true;
+                        self.live.lose_position();
                     }
                 }
                 self.tail_quiet_frames = 0;
@@ -2075,10 +2342,7 @@ impl EngineWorker {
                 if self.current_frame > self.total_frames {
                     self.current_frame = self.total_frames;
                 }
-                if let Some(exec) = self.executor.as_mut() {
-                    exec.reset_all(self.sample_rate);
-                    self.chase = true;
-                }
+                self.stop_stream();
                 self.publish_snapshot(0);
             }
             EngineCmd::Toggle => {
@@ -2091,17 +2355,14 @@ impl EngineWorker {
                         self.render_player.seek_secs(0.0);
                         if let Some(exec) = self.executor.as_mut() {
                             exec.reset_all(self.sample_rate);
-                            self.chase = true;
+                            self.live.lose_position();
                         }
                     }
                 } else {
                     if self.current_frame > self.total_frames {
                         self.current_frame = self.total_frames;
                     }
-                    if let Some(exec) = self.executor.as_mut() {
-                        exec.reset_all(self.sample_rate);
-                        self.chase = true;
-                    }
+                    self.stop_stream();
                 }
                 self.publish_snapshot(0);
             }
@@ -2118,7 +2379,7 @@ impl EngineWorker {
                 self.render_player.seek_secs(secs);
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
-                    self.chase = true;
+                    self.live.lose_position();
                 }
                 self.start_warming();
                 self.publish_snapshot(0);
@@ -2272,6 +2533,8 @@ impl EngineWorker {
                         }
                     }
                     self.score_muted_nodes = nodes;
+                    // The score the saved states were rendered from changed.
+                    self.live.invalidate();
                 }
             }
             EngineCmd::PlayNoodleReplay {
@@ -2424,7 +2687,7 @@ impl EngineWorker {
                 }
                 None => {
                     self.render_player.clear();
-                    self.chase = true;
+                    self.live.lose_position();
                     self.publish_snapshot(0);
                 }
             },
@@ -2434,6 +2697,17 @@ impl EngineWorker {
             self.start_warming();
         }
         false
+    }
+
+    /// Stops the stream at the playhead: its state is kept as a checkpoint (so the next
+    /// start resumes it exactly) and the kernels are silenced.
+    fn stop_stream(&mut self) {
+        if let Some(exec) = self.executor.as_mut() {
+            self.live
+                .checkpoint(exec, self.sample_rate, self.current_frame);
+            exec.reset_all(self.sample_rate);
+            self.live.lose_position();
+        }
     }
 
     fn apply_abx_side(&mut self) {
@@ -2457,238 +2731,279 @@ impl EngineWorker {
         self.vocal_playing_flag
             .store(self.playing, Ordering::Relaxed);
 
-        let (master_l, master_r) =
-            if self.playing && self.bounce_player.enabled && self.bounce_player.has_clips() {
-                let (ml, mr) = self.bounce_player.render_block(
-                    sample_rate,
-                    &mut self.out_l[..n],
-                    &mut self.out_r[..n],
-                    self.looping,
-                );
-                let piece_secs = self.bounce_player.offset_secs + self.bounce_player.pos_secs;
-                self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
-                self.strip_peaks_l.fill(0.0);
-                self.strip_peaks_r.fill(0.0);
-                (ml, mr)
-            } else if self.playing && self.render_player.enabled && self.render_player.has_clips() {
-                let (ml, mr) = self.render_player.render_block(
-                    sample_rate,
-                    &mut self.out_l[..n],
-                    &mut self.out_r[..n],
-                    self.looping,
-                );
-                let piece_secs = self.render_player.offset_secs + self.render_player.pos_secs;
-                self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
-                if !self.looping && self.render_player.pos_secs >= self.render_player.span_secs() {
-                    self.playing = false;
+        let (master_l, master_r) = if self.playing
+            && self.bounce_player.enabled
+            && self.bounce_player.has_clips()
+        {
+            let (ml, mr) = self.bounce_player.render_block(
+                sample_rate,
+                &mut self.out_l[..n],
+                &mut self.out_r[..n],
+                self.looping,
+            );
+            let piece_secs = self.bounce_player.offset_secs + self.bounce_player.pos_secs;
+            self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
+            self.strip_peaks_l.fill(0.0);
+            self.strip_peaks_r.fill(0.0);
+            (ml, mr)
+        } else if self.playing && self.render_player.enabled && self.render_player.has_clips() {
+            let (ml, mr) = self.render_player.render_block(
+                sample_rate,
+                &mut self.out_l[..n],
+                &mut self.out_r[..n],
+                self.looping,
+            );
+            let piece_secs = self.render_player.offset_secs + self.render_player.pos_secs;
+            self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
+            if !self.looping && self.render_player.pos_secs >= self.render_player.span_secs() {
+                self.playing = false;
+            }
+            self.strip_peaks_l.fill(0.0);
+            self.strip_peaks_r.fill(0.0);
+            (ml, mr)
+        } else if self.executor.is_some() {
+            let playing = self.playing;
+            if playing && self.live.position() != Some(self.current_frame) {
+                // A seek, resume or loop start: the executor first renders the score
+                // up to the playhead, so held notes continue instead of re-sounding.
+                // Nothing is pushed until it stands there.
+                self.catch_up_slice(self.current_frame);
+                if self.live.position() != Some(self.current_frame) {
+                    self.publish_snapshot(0);
+                    return;
                 }
-                self.strip_peaks_l.fill(0.0);
-                self.strip_peaks_r.fill(0.0);
-                (ml, mr)
-            } else if let Some(exec) = self.executor.as_mut() {
-                let playing = self.playing;
-                self.audition_cache.set_transport_active(playing);
-                let frame_pos = self.current_frame;
-                let schedule = &self.schedule;
-                let chase = playing && std::mem::take(&mut self.chase);
-                let pending = &self.pending_gestures;
-                let score_muted = &self.score_muted_nodes;
-                let replay_ref = self.noodle_replay.as_ref();
+            }
+            if !playing && self.live.position().is_some() {
+                // An audition while stopped must not hear the score state a catch-up
+                // or warm-up left in the kernels.
+                if let Some(exec) = self.executor.as_mut() {
+                    exec.reset_all(sample_rate);
+                }
+                self.live.lose_position();
+            }
+            let Some(exec) = self.executor.as_mut() else {
+                return;
+            };
+            self.audition_cache.set_transport_active(playing);
+            let frame_pos = self.current_frame;
+            if playing
+                && self.looping
+                && let Some((loop_start, _)) = self.loop_frames
+                && (frame_pos..frame_pos + n as u64).contains(&loop_start)
+            {
+                // Every wrap restores this, a block or less before the loop start.
+                self.live.checkpoint(exec, sample_rate, frame_pos);
+            }
+            let schedule = &self.schedule;
+            let pending = &self.pending_gestures;
+            let score_muted = &self.score_muted_nodes;
+            let replay_ref = self.noodle_replay.as_ref();
+            let sample_cpu =
+                self.profile_nodes || self.blocks_rendered.is_multiple_of(NODE_CPU_SAMPLE_BLOCKS);
+            self.blocks_rendered += 1;
+            if sample_cpu && !self.profile_nodes {
+                exec.set_node_profiling(true);
+            }
 
-                let (mut ml, mut mr) = exec.render_block_live(
-                    &schedule.tempo,
-                    sample_rate,
-                    frame_pos,
-                    n,
-                    |node_id, slice, out_events| {
-                        if playing {
-                            let muted_score = score_muted.contains(&node_id);
-                            if chase && slice.start_frame == frame_pos {
-                                let start_len = out_events.len();
-                                schedule.append_initial_state(node_id, frame_pos, out_events);
-                                if muted_score {
-                                    let mut keep = start_len;
-                                    for idx in start_len..out_events.len() {
-                                        if !is_score_note_gesture(&out_events[idx].kind) {
-                                            out_events.swap(keep, idx);
-                                            keep += 1;
-                                        }
-                                    }
-                                    out_events.truncate(keep);
-                                }
+            let rendered = exec.try_render_block_live(
+                &schedule.tempo,
+                sample_rate,
+                frame_pos,
+                n,
+                |node_id, slice, out_events| {
+                    if playing {
+                        score_events(schedule, score_muted, node_id, slice, out_events);
+                    }
+                    // Live input is played now, in whatever slice the node is on.
+                    let last = slice.frames.saturating_sub(1) as u64;
+                    if let Some(replay) = replay_ref
+                        && replay.node_id == node_id
+                    {
+                        let r_start = replay.frame;
+                        let r_end = r_start.saturating_add(n as u64);
+                        for ev in &replay.events[replay.cursor..] {
+                            if ev.frame >= r_end {
+                                break;
                             }
-                            let before_len = out_events.len();
-                            schedule.events_for_block(
-                                node_id,
-                                slice.start_frame,
-                                slice.frames,
-                                out_events,
-                            );
-                            if muted_score {
-                                let mut keep = before_len;
-                                for idx in before_len..out_events.len() {
-                                    if !is_score_note_gesture(&out_events[idx].kind) {
-                                        out_events.swap(keep, idx);
-                                        keep += 1;
-                                    }
-                                }
-                                out_events.truncate(keep);
-                            }
-                        }
-                        if let Some(replay) = replay_ref
-                            && replay.node_id == node_id
-                        {
-                            let r_start = replay.frame;
-                            let r_end = r_start.saturating_add(n as u64);
-                            for ev in &replay.events[replay.cursor..] {
-                                if ev.frame >= r_end {
-                                    break;
-                                }
-                                if ev.frame >= r_start {
-                                    let sample_offset = (ev.frame - r_start)
-                                        .min(slice.frames.saturating_sub(1) as u64)
-                                        as u32;
-                                    let ge = GestureEvent {
-                                        sample_offset,
-                                        kind: ev.kind,
-                                    };
-                                    let at = out_events
-                                        .partition_point(|e| e.sample_offset <= ge.sample_offset);
-                                    out_events.insert(at, ge);
-                                }
-                            }
-                        }
-                        for &(target_node, ev) in pending {
-                            if target_node == node_id {
+                            if ev.frame >= r_start {
+                                let ge = GestureEvent {
+                                    sample_offset: (ev.frame - r_start).min(last) as u32,
+                                    kind: ev.kind,
+                                };
                                 let at = out_events
-                                    .partition_point(|e| e.sample_offset <= ev.sample_offset);
-                                out_events.insert(at, ev);
+                                    .partition_point(|e| e.sample_offset <= ge.sample_offset);
+                                out_events.insert(at, ge);
                             }
                         }
-                    },
-                    &self.mix_overrides,
-                    &self.strip_nodes,
-                    &mut self.out_l[..n],
-                    &mut self.out_r[..n],
-                    &mut self.strip_peaks_l[..self.strip_nodes.len()],
-                    &mut self.strip_peaks_r[..self.strip_nodes.len()],
-                );
+                    }
+                    for &(target_node, ev) in pending {
+                        if target_node == node_id {
+                            let ev = GestureEvent {
+                                sample_offset: ev.sample_offset.min(last as u32),
+                                ..ev
+                            };
+                            let at =
+                                out_events.partition_point(|e| e.sample_offset <= ev.sample_offset);
+                            out_events.insert(at, ev);
+                        }
+                    }
+                },
+                &self.mix_overrides,
+                &self.strip_nodes,
+                &mut self.out_l[..n],
+                &mut self.out_r[..n],
+                &mut self.strip_peaks_l[..self.strip_nodes.len()],
+                &mut self.strip_peaks_r[..self.strip_nodes.len()],
+            );
+            let (mut ml, mut mr) = match rendered {
+                Ok(peaks) => peaks,
+                Err(error) => {
+                    self.live_render_failed(error);
+                    return;
+                }
+            };
+            if sample_cpu {
                 let block_budget = ((n as f64 / sample_rate as f64) * 1_000_000.0).max(1.0);
                 for &(nid, us) in exec.node_micros() {
                     let pct = ((us as f64 / block_budget) * 100.0).clamp(0.0, 999.0) as f32;
                     if let Some(entry) = self.smooth_node_cpu.get_mut(&nid) {
-                        *entry = *entry * 0.75 + pct * 0.25;
+                        *entry = *entry * 0.5 + pct * 0.5;
                     }
+                }
+                if !self.profile_nodes {
+                    exec.set_node_profiling(false);
                 }
                 self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
-                self.pending_gestures.clear();
-
-                // Equal-power crossfade from retiring revision -> freshly swapped revision (~10.67 ms)
-                if let Some(mut old) = self.fading_out.take() {
-                    if let Some(old_exec) = old.executor.as_mut() {
-                        old.audition_cache.set_transport_active(playing);
-                        let old_sched = &old.schedule;
-                        old_exec.render_block_live(
-                            &old_sched.tempo,
-                            sample_rate,
-                            frame_pos,
-                            n,
-                            |node_id, slice, out_events| {
-                                if playing {
-                                    old_sched.events_for_block(
-                                        node_id,
-                                        slice.start_frame,
-                                        slice.frames,
-                                        out_events,
-                                    );
-                                }
-                            },
-                            &self.mix_overrides,
-                            &[],
-                            &mut self.xfade_l[..n],
-                            &mut self.xfade_r[..n],
-                            &mut [],
-                            &mut [],
-                        );
-                        let mut peak_l = 0.0_f32;
-                        let mut peak_r = 0.0_f32;
-                        for i in 0..n {
-                            let pos = old.xfade_pos + i;
-                            if pos < old.xfade_len {
-                                let t = (pos as f32 + 0.5) / old.xfade_len as f32;
-                                let angle = t * std::f32::consts::FRAC_PI_2;
-                                let g_old = angle.cos();
-                                let g_new = angle.sin();
-                                self.out_l[i] = self.xfade_l[i] * g_old + self.out_l[i] * g_new;
-                                self.out_r[i] = self.xfade_r[i] * g_old + self.out_r[i] * g_new;
-                            }
-                            peak_l = peak_l.max(self.out_l[i].abs());
-                            peak_r = peak_r.max(self.out_r[i].abs());
-                        }
-                        ml = peak_l;
-                        mr = peak_r;
-                    }
-                    old.xfade_pos = old.xfade_pos.saturating_add(n);
-                    if old.xfade_pos >= old.xfade_len {
-                        self.retire_off_thread(old.executor, old.plugins);
-                    } else {
-                        self.fading_out = Some(old);
-                    }
+            }
+            if playing {
+                self.live.advanced(frame_pos, n);
+                if !self.pending_gestures.is_empty() || self.noodle_replay.is_some() {
+                    self.live.mark_inexact();
                 }
-
-                if playing {
-                    self.advance_playhead(n as u64, ml.max(mr));
+                if self.live.due(frame_pos, n) {
+                    self.live
+                        .checkpoint(exec, sample_rate, frame_pos + n as u64);
                 }
-                // Advance active noodle replay audition clock & track active slots
-                if let Some(replay) = self.noodle_replay.as_mut() {
-                    let r_end = replay.frame.saturating_add(n as u64);
-                    while replay.cursor < replay.events.len()
-                        && replay.events[replay.cursor].frame < r_end
-                    {
-                        match replay.events[replay.cursor].kind {
-                            GestureKind::NoteOn {
-                                voice_slot,
-                                tone_id,
-                                ..
-                            } => {
-                                replay.active_slots.insert((voice_slot, tone_id.0));
-                            }
-                            GestureKind::NoteOff {
-                                voice_slot,
-                                tone_id,
-                                ..
-                            } => {
-                                replay.active_slots.remove(&(voice_slot, tone_id.0));
-                            }
-                            _ => {}
-                        }
-                        replay.cursor += 1;
-                    }
-                    replay.frame = r_end;
-                    let prog =
-                        (replay.frame as f32 / replay.end_frame.max(1) as f32).clamp(0.0, 1.0);
-                    self.telemetry.set_noodle_replay_progress(Some(prog));
-                    if replay.frame >= replay.end_frame && replay.cursor >= replay.events.len() {
-                        self.noodle_replay = None;
-                        self.telemetry.set_noodle_replay_progress(None);
-                        self.audition_tail_frames = self.sample_rate as usize;
-                    }
-                }
-                if self.active_live_voices.is_empty()
-                    && self.noodle_replay.is_none()
-                    && self.audition_tail_frames > 0
-                {
-                    self.audition_tail_frames = self.audition_tail_frames.saturating_sub(n);
-                }
-                (ml, mr)
             } else {
-                self.out_l[..n].fill(0.0);
-                self.out_r[..n].fill(0.0);
-                if self.playing {
-                    self.advance_playhead(n as u64, 0.0);
+                self.live.lose_position();
+            }
+            self.pending_gestures.clear();
+
+            // Equal-power crossfade from retiring revision -> freshly swapped revision (~10.67 ms)
+            if let Some(mut old) = self.fading_out.take() {
+                if let Some(old_exec) = old.executor.as_mut() {
+                    old.audition_cache.set_transport_active(playing);
+                    let old_sched = &old.schedule;
+                    let faded = old_exec.try_render_block_live(
+                        &old_sched.tempo,
+                        sample_rate,
+                        frame_pos,
+                        n,
+                        |node_id, slice, out_events| {
+                            if playing {
+                                old_sched.events_for_block(
+                                    node_id,
+                                    slice.start_frame,
+                                    slice.frames,
+                                    out_events,
+                                );
+                            }
+                        },
+                        &self.mix_overrides,
+                        &[],
+                        &mut self.xfade_l[..n],
+                        &mut self.xfade_r[..n],
+                        &mut [],
+                        &mut [],
+                    );
+                    match faded {
+                        Ok(_) => {
+                            let mut peak_l = 0.0_f32;
+                            let mut peak_r = 0.0_f32;
+                            for i in 0..n {
+                                let pos = old.xfade_pos + i;
+                                if pos < old.xfade_len {
+                                    let t = (pos as f32 + 0.5) / old.xfade_len as f32;
+                                    let angle = t * std::f32::consts::FRAC_PI_2;
+                                    let g_old = angle.cos();
+                                    let g_new = angle.sin();
+                                    self.out_l[i] = self.xfade_l[i] * g_old + self.out_l[i] * g_new;
+                                    self.out_r[i] = self.xfade_r[i] * g_old + self.out_r[i] * g_new;
+                                }
+                                peak_l = peak_l.max(self.out_l[i].abs());
+                                peak_r = peak_r.max(self.out_r[i].abs());
+                            }
+                            ml = peak_l;
+                            mr = peak_r;
+                        }
+                        // The outgoing revision broke; the new one carries on alone.
+                        Err(error) => {
+                            self.telemetry
+                                .report(live_fault_message(&error, &self.topo));
+                            old.xfade_pos = old.xfade_len;
+                        }
+                    }
                 }
-                (0.0, 0.0)
-            };
+                old.xfade_pos = old.xfade_pos.saturating_add(n);
+                if old.xfade_pos >= old.xfade_len {
+                    self.retire_off_thread(old.executor, old.plugins);
+                } else {
+                    self.fading_out = Some(old);
+                }
+            }
+
+            if playing {
+                self.advance_playhead(n as u64, ml.max(mr));
+            }
+            // Advance active noodle replay audition clock & track active slots
+            if let Some(replay) = self.noodle_replay.as_mut() {
+                let r_end = replay.frame.saturating_add(n as u64);
+                while replay.cursor < replay.events.len()
+                    && replay.events[replay.cursor].frame < r_end
+                {
+                    match replay.events[replay.cursor].kind {
+                        GestureKind::NoteOn {
+                            voice_slot,
+                            tone_id,
+                            ..
+                        } => {
+                            replay.active_slots.insert((voice_slot, tone_id.0));
+                        }
+                        GestureKind::NoteOff {
+                            voice_slot,
+                            tone_id,
+                            ..
+                        } => {
+                            replay.active_slots.remove(&(voice_slot, tone_id.0));
+                        }
+                        _ => {}
+                    }
+                    replay.cursor += 1;
+                }
+                replay.frame = r_end;
+                let prog = (replay.frame as f32 / replay.end_frame.max(1) as f32).clamp(0.0, 1.0);
+                self.telemetry.set_noodle_replay_progress(Some(prog));
+                if replay.frame >= replay.end_frame && replay.cursor >= replay.events.len() {
+                    self.noodle_replay = None;
+                    self.telemetry.set_noodle_replay_progress(None);
+                    self.audition_tail_frames = self.sample_rate as usize;
+                }
+            }
+            if self.active_live_voices.is_empty()
+                && self.noodle_replay.is_none()
+                && self.audition_tail_frames > 0
+            {
+                self.audition_tail_frames = self.audition_tail_frames.saturating_sub(n);
+            }
+            (ml, mr)
+        } else {
+            self.out_l[..n].fill(0.0);
+            self.out_r[..n].fill(0.0);
+            if self.playing {
+                self.advance_playhead(n as u64, 0.0);
+            }
+            (0.0, 0.0)
+        };
 
         // Push stereo block into SPSC ring buffer
         let mut written = 0u64;
@@ -2738,7 +3053,7 @@ impl EngineWorker {
             self.tail_quiet_frames = 0;
             if let Some(exec) = self.executor.as_mut() {
                 exec.reset_all(self.sample_rate);
-                self.chase = true;
+                self.live.lose_position();
             }
             return;
         }
@@ -2748,7 +3063,7 @@ impl EngineWorker {
                 self.tail_quiet_frames = 0;
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
-                    self.chase = true;
+                    self.live.lose_position();
                 }
             } else {
                 // Keep rendering past score end so reverbs, delays, and natural note
@@ -2779,7 +3094,7 @@ impl EngineWorker {
                     self.tail_quiet_frames = 0;
                     if let Some(exec) = self.executor.as_mut() {
                         exec.reset_all(self.sample_rate);
-                        self.chase = true;
+                        self.live.lose_position();
                     }
                 } else {
                     self.current_frame = next;
@@ -2846,6 +3161,23 @@ impl Drop for EngineWorker {
     }
 }
 
+/// Status-line text for a live executor failure, naming the device.
+fn live_fault_message(error: &GraphError, topo: &SessionTopology) -> String {
+    let path = |node: NodeId| {
+        topo.devices
+            .iter()
+            .find(|d| d.node_id == node)
+            .map_or_else(|| format!("node {}", node.0), |d| d.path.clone())
+    };
+    match error {
+        GraphError::KernelPanicked { node } => {
+            format!("Live playback stopped: `{}` panicked", path(*node))
+        }
+        GraphError::WorkerLost => "Live playback stopped: a DSP worker thread was lost".into(),
+        other => format!("Live playback stopped: {other:?}"),
+    }
+}
+
 /// Invert `FormSpine::ticks_to_seconds` monotonically via binary search so telemetry
 /// `current_tick` matches exact tempo curves (including `LinearRamp`).
 pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
@@ -2881,6 +3213,10 @@ mod D_desk_engine_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod W_render_desk_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_desk_live_engine_tests;
 
 #[cfg(test)]
 mod tests {
