@@ -8,7 +8,7 @@ pub use dezipper::FADER_RAMP_SECONDS;
 use dezipper::Level;
 use muz_perform::{TempoMap, TransportClock};
 use muz_rt::{AudioBlock, Tail};
-use muz_types::{GestureEvent, ParamIdx, TransportSlice};
+use muz_types::{GestureEvent, TransportSlice};
 pub use section::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -170,8 +170,6 @@ struct NodeBlock {
     mix_level: [Level; 2],
     /// Jump to the next override instead of gliding: the live stream (re)starts.
     snap_mix: bool,
-    /// `gain_db` and `pan` parameters, whose steps the executor turns into glides.
-    fader_params: Vec<ParamIdx>,
     frozen: Option<Arc<StereoBuffer>>,
     needs_reset: bool,
     profile: bool,
@@ -704,7 +702,6 @@ impl GraphExecutor {
                             mix: None,
                             mix_level: [Level::new(1.); 2],
                             snap_mix: false,
-                            fader_params: dezipper::fader_params(&graph.nodes[&id].spec),
                             frozen: None,
                             needs_reset: false,
                             profile: false,
@@ -1070,15 +1067,6 @@ impl GraphExecutor {
             plan.apply(node, arrival, slot.finish);
             if node.lead < frames {
                 events(node.id, node.slice, &mut node.events);
-                if !node.fader_params.is_empty() {
-                    dezipper::glide_fader_steps(
-                        &mut node.events,
-                        &node.fader_params,
-                        self.ramp_frames,
-                        node.slice.start_frame,
-                        self.origin,
-                    );
-                }
             }
         }
         // Start the longest dependency paths first, by measured cost when

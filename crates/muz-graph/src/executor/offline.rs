@@ -371,15 +371,6 @@ fn run_chain(
                 plan.apply(node, slot.arrival, slot.finish);
                 if node.lead < n {
                     emit(node.id, node.slice, &mut node.events);
-                    if !node.fader_params.is_empty() {
-                        dezipper::glide_fader_steps(
-                            &mut node.events,
-                            &node.fader_params,
-                            dezipper::ramp_frames(rate),
-                            node.slice.start_frame,
-                            origin,
-                        );
-                    }
                 }
                 at.set(Some(node.id));
                 node.process(n, rate);
