@@ -128,6 +128,9 @@ pub use synth::{DrumSynthKernel, StudioSynthKernel};
 
 #[cfg(test)]
 #[allow(non_snake_case)]
+mod E_kernels_dsp_sampler_tests;
+#[cfg(test)]
+#[allow(non_snake_case)]
 mod E_kernels_dsp_tests;
 mod engine;
 mod patch_interp;

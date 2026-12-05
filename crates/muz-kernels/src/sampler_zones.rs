@@ -204,9 +204,11 @@ struct Zone {
     fade: f64,
 }
 impl Zone {
-    fn sample(&self, pos: f64, looping: bool) -> [f32; 2] {
+    fn sample(&self, pos: f64, step: f64, looping: bool) -> [f32; 2] {
         let taps = self.loops.filter(|&(a, b)| looping && pos >= a && pos < b);
-        let y = samples::interpolate(pos, self.audio.len(), taps, |i| self.audio[i]);
+        let wrap = taps.map(|(a, b)| samples::LoopWrap::both(a, b));
+        let audio = &*self.audio;
+        let y = samples::resample(pos, step, audio.len(), taps, wrap, |i| audio[i]);
         std::array::from_fn(|c| y[c] * self.gain * self.pan[c])
     }
     fn step(&self, rate: f32, pitch: f64) -> f64 {
@@ -582,7 +584,7 @@ impl Unit for Zones {
                     z.start + elapsed
                 };
                 if (z.start..z.end).contains(&pos) {
-                    let y = z.sample(pos, false);
+                    let y = z.sample(pos, z.rate / rate as f64, false);
                     for ch in 0..2 {
                         out[ch] += y[ch]
                     }
@@ -615,7 +617,7 @@ impl Unit for Zones {
                 v.stage = 0;
                 continue;
             }
-            let y = z.sample(v.pos, looping);
+            let y = z.sample(v.pos, v.step, looping);
             let edge = if z.fade > 1. {
                 let t = ((v.pos - z.start).min(z.end - 1. - v.pos) / z.fade).clamp(0., 1.);
                 (0.5 - 0.5 * (std::f64::consts::PI * t).cos()) as f32

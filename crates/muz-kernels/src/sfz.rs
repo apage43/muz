@@ -1202,8 +1202,15 @@ impl Unit for Sfz {
             let (sr, l, right) = &self.samples[r.sample];
             let loop_bounds = (looping && (v.looped || v.cursor >= b as f64 - 2.))
                 .then_some((a as f64, b as f64));
-            let input =
-                samples::interpolate(v.cursor, l.len(), loop_bounds, |idx| [l[idx], right[idx]]);
+            let wrap = looping.then_some(samples::LoopWrap {
+                start: a as f64,
+                end: b as f64,
+                below: v.looped,
+                above: true,
+            });
+            let input = samples::resample(v.cursor, v.step, l.len(), loop_bounds, wrap, |idx| {
+                [l[idx], right[idx]]
+            });
 
             let dsp = &mut self.dsp[i];
             let cents = dsp.pitch_cents_with_generation(&r.dsp, &self.cc, self.generation);
