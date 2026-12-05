@@ -2084,10 +2084,18 @@ impl<'a> Parser<'a> {
             PatchKind::Instrument
         };
         let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
-        let (stmts, tail) = self.parse_block_contents();
+        let (mut stmts, tail) = self.parse_block_contents();
         // `out_expr` is the block's trailing expression only; `out` statements stay in
         // `stmts`, so a trailing expression after an `out` reaches sema as a second output.
-        let out_expr = tail.map(|b| *b);
+        // A statement call (`oversample(2)`, `delay.write(d, x)`) on the last line is a
+        // statement like anywhere else in the body, not the output.
+        let out_expr = match tail {
+            Some(t) if t.is_patch_statement_call() => {
+                stmts.push(Stmt::Expr(*t));
+                None
+            }
+            t => t.map(|b| *b),
+        };
         self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(PatchDecl {

@@ -777,3 +777,20 @@ pub struct Expr {
     pub kind: ExprKind,
     pub span: ByteSpan,
 }
+
+impl Expr {
+    /// A call that is a statement in a `patch` body and never its output value:
+    /// `oversample(n)` or `delay.write(d, x)`.
+    pub fn is_patch_statement_call(&self) -> bool {
+        let ExprKind::Call { callee, .. } = &self.kind else {
+            return false;
+        };
+        match &callee.kind {
+            ExprKind::Ident(name) => name == "oversample",
+            ExprKind::Field { base, field } => {
+                field.name == "write" && matches!(&base.kind, ExprKind::Ident(b) if b == "delay")
+            }
+            _ => false,
+        }
+    }
+}
