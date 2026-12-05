@@ -1408,7 +1408,9 @@ fn carries_kernel_spec(extra: &DeviceExtraSpec) -> bool {
         || extra.kit.is_some()
 }
 
-/// Same definition as the renderer's plugin host dispatch.
+/// Exactly the renderer's test for a device it hosts as an external plugin
+/// (`muz_render::is_external_plugin_device`): any other device, whatever its
+/// type id says, is a native kernel there and a `Muz2.clap` device here.
 fn is_external(device: &DeviceInstanceSpec) -> bool {
     device.spec.category == DeviceCategory::ExternalPlugin
         || device
@@ -1417,7 +1419,6 @@ fn is_external(device: &DeviceInstanceSpec) -> bool {
             .is_some_and(|s| !s.is_empty())
         || device.spec.type_id == "plugin"
         || device.spec.type_id.starts_with("plugin.")
-        || device.spec.type_id.starts_with("vst3")
 }
 
 /// A state file wrapped in one of mz's own containers (the `MZV3` frame or
