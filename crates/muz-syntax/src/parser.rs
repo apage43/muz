@@ -129,6 +129,10 @@ struct Parser<'a> {
     nl_ends_expr: bool,
     /// Current expression nesting depth, bounded by `MAX_EXPR_DEPTH`.
     expr_depth: u32,
+    /// Depth of the expression tree parsed most recently, counted from its root; the
+    /// chain loops use it to bound the depth a long flat chain (`1 + 1 + ...`,
+    /// `a.f().g()...`) gives the AST, which nesting alone does not.
+    tree_depth: u32,
     /// Set once the nesting limit is hit: further diagnostics are suppressed until the
     /// top level resynchronises, so one runaway nest reports once.
     too_deep: bool,
@@ -155,6 +159,11 @@ const MODAL_ERROR_LIMIT: u32 = 3;
 /// the parser or in the recursive passes that walk the AST.
 const MAX_EXPR_DEPTH: u32 = 100;
 
+/// Maximum depth of one expression's syntax tree. A flat chain of binary operators or
+/// postfix calls builds a tree as deep as it is long, and every pass over the tree
+/// (formatting, hashing, analysis, evaluation) recurses on it.
+const MAX_TREE_DEPTH: u32 = 1_000;
+
 impl<'a> Parser<'a> {
     fn new(file: &'a str, src: &'a str) -> Self {
         Self {
@@ -169,6 +178,7 @@ impl<'a> Parser<'a> {
             diagnostics: Vec::new(),
             nl_ends_expr: true,
             expr_depth: 0,
+            tree_depth: 0,
             too_deep: false,
             allow_prefix_cmp: false,
             modal_errors_left: u32::MAX,
@@ -4081,10 +4091,85 @@ impl<'a> Parser<'a> {
         }
         self.expr_depth += 1;
         let stack_depth = self.stack.len();
+        let outer = std::mem::take(&mut self.tree_depth);
         let out = f(self);
+        self.tree_depth = outer.max(self.tree_depth + 1);
         self.unwind_to(stack_depth);
         self.expr_depth -= 1;
         out
+    }
+
+    /// Parses one operand of a chain and returns it with the depth of its tree.
+    fn operand(&mut self, f: impl FnOnce(&mut Self) -> Option<Expr>) -> Option<(Expr, u32)> {
+        let outer = std::mem::take(&mut self.tree_depth);
+        let out = f(self);
+        let depth = std::mem::replace(&mut self.tree_depth, outer);
+        out.map(|e| (e, depth))
+    }
+
+    /// Records that the chain being parsed has grown to `depth` levels. Past
+    /// `MAX_TREE_DEPTH` this reports E0150 once at `at` (the operator) and returns false;
+    /// the caller then stops the chain and leaves the rest to statement recovery.
+    fn chain_depth_ok(&mut self, depth: u32, at: ByteSpan) -> bool {
+        if depth <= MAX_TREE_DEPTH {
+            return true;
+        }
+        if !self.too_deep {
+            self.error(
+                "E0150",
+                at,
+                format!(
+                    "this expression chains more than {MAX_TREE_DEPTH} operators or calls; split it into several `let`s"
+                ),
+            );
+            self.too_deep = true;
+        }
+        false
+    }
+
+    /// Ends a chain whose tree is `depth` levels deep.
+    fn end_chain(&mut self, depth: u32) {
+        self.tree_depth = self.tree_depth.max(depth);
+    }
+
+    /// A left-associative chain of `operand (op operand)*`, where `op_of` maps the next
+    /// infix token to its operator.
+    fn binary_chain(
+        &mut self,
+        operand: fn(&mut Self) -> Option<Expr>,
+        op_of: fn(SyntaxKind) -> Option<BinaryOp>,
+    ) -> Option<Expr> {
+        let (mut lhs, mut depth) = self.operand(operand)?;
+        while let Some(op) = self.peek_infix_kind().and_then(op_of) {
+            let (_, _, start, end) = self.peek_normal()?;
+            let at = ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            };
+            if !self.chain_depth_ok(depth + 1, at) {
+                break;
+            }
+            self.bump_normal();
+            let Some((rhs, rhs_depth)) = self.operand(operand) else {
+                self.end_chain(depth);
+                return None;
+            };
+            depth = depth.max(rhs_depth) + 1;
+            let span = ByteSpan {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        self.end_chain(depth);
+        Some(lhs)
     }
 
     fn unwind_to(&mut self, depth: usize) {
@@ -4174,123 +4259,44 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or_expr(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_and_expr()?;
-        while self.eat_infix(SyntaxKind::PipePipe) {
-            let rhs = self.parse_and_expr()?;
-            let span = ByteSpan {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::Or,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
-        }
-        Some(lhs)
+        self.binary_chain(Self::parse_and_expr, |k| {
+            (k == SyntaxKind::PipePipe).then_some(BinaryOp::Or)
+        })
     }
 
     fn parse_and_expr(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_comparison_expr()?;
-        while self.eat_infix(SyntaxKind::AmpAmp) {
-            let rhs = self.parse_comparison_expr()?;
-            let span = ByteSpan {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::And,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
-        }
-        Some(lhs)
+        self.binary_chain(Self::parse_comparison_expr, |k| {
+            (k == SyntaxKind::AmpAmp).then_some(BinaryOp::And)
+        })
     }
 
     fn parse_comparison_expr(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_additive_expr()?;
-        while let Some(op) = match self.peek_infix_kind() {
-            Some(SyntaxKind::EqEq) => Some(BinaryOp::Eq),
-            Some(SyntaxKind::NotEq) => Some(BinaryOp::NotEq),
-            Some(SyntaxKind::Lt) => Some(BinaryOp::Lt),
-            Some(SyntaxKind::LtEq) => Some(BinaryOp::LtEq),
-            Some(SyntaxKind::Gt) => Some(BinaryOp::Gt),
-            Some(SyntaxKind::GtEq) => Some(BinaryOp::GtEq),
+        self.binary_chain(Self::parse_additive_expr, |k| match k {
+            SyntaxKind::EqEq => Some(BinaryOp::Eq),
+            SyntaxKind::NotEq => Some(BinaryOp::NotEq),
+            SyntaxKind::Lt => Some(BinaryOp::Lt),
+            SyntaxKind::LtEq => Some(BinaryOp::LtEq),
+            SyntaxKind::Gt => Some(BinaryOp::Gt),
+            SyntaxKind::GtEq => Some(BinaryOp::GtEq),
             _ => None,
-        } {
-            self.bump_normal();
-            let rhs = self.parse_additive_expr()?;
-            let span = ByteSpan {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
-        }
-        Some(lhs)
+        })
     }
 
     fn parse_additive_expr(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_mul_expr()?;
-        while let Some(op) = match self.peek_infix_kind() {
-            Some(SyntaxKind::Plus) => Some(BinaryOp::Add),
-            Some(SyntaxKind::Minus) => Some(BinaryOp::Sub),
+        self.binary_chain(Self::parse_mul_expr, |k| match k {
+            SyntaxKind::Plus => Some(BinaryOp::Add),
+            SyntaxKind::Minus => Some(BinaryOp::Sub),
             _ => None,
-        } {
-            self.bump_normal();
-            let rhs = self.parse_mul_expr()?;
-            let span = ByteSpan {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
-        }
-        Some(lhs)
+        })
     }
 
     fn parse_mul_expr(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_unary_expr()?;
-        while let Some(op) = match self.peek_infix_kind() {
-            Some(SyntaxKind::Star) => Some(BinaryOp::Mul),
-            Some(SyntaxKind::Slash) => Some(BinaryOp::Div),
-            Some(SyntaxKind::Percent) => Some(BinaryOp::Mod),
+        self.binary_chain(Self::parse_unary_expr, |k| match k {
+            SyntaxKind::Star => Some(BinaryOp::Mul),
+            SyntaxKind::Slash => Some(BinaryOp::Div),
+            SyntaxKind::Percent => Some(BinaryOp::Mod),
             _ => None,
-        } {
-            self.bump_normal();
-            let rhs = self.parse_unary_expr()?;
-            let span = ByteSpan {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
-        }
-        Some(lhs)
+        })
     }
 
     fn parse_unary_expr(&mut self) -> Option<Expr> {
@@ -4356,62 +4362,90 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix_expr(&mut self) -> Option<Expr> {
-        let mut expr = self.parse_primary_expr()?;
+        let (mut expr, mut depth) = self.operand(Self::parse_primary_expr)?;
         loop {
-            if self.eat_normal(SyntaxKind::Dot).is_some() {
-                let field = self.expect_label("field name")?;
-                let span = ByteSpan {
-                    start: expr.span.start,
-                    end: field.span.end,
-                };
-                expr = Expr {
-                    kind: ExprKind::Field {
-                        base: Box::new(expr),
-                        field,
-                    },
-                    span,
-                };
-            } else if !self.peek_is_newline_before_token()
-                && self.peek_normal_kind() == Some(SyntaxKind::LParen)
-            {
-                let args = self.parse_call_args();
-                let span = ByteSpan {
-                    start: expr.span.start,
-                    end: self.pos as u32,
-                };
-                expr = Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(expr),
-                        args,
-                    },
-                    span,
-                };
-            } else if !self.peek_is_newline_before_token()
-                && self.peek_normal_kind() == Some(SyntaxKind::LBracket)
-            {
-                let open = self.bump_normal()?; // [
-                let (index, close) = self.with_nl(false, |p| {
-                    let index = p.parse_expr();
-                    let close = p.expect_closer(SyntaxKind::RBracket, &open);
-                    (index, close)
-                });
-                let index = index?;
-                let span = ByteSpan {
-                    start: expr.span.start,
-                    end: close.map_or(self.pos as u32, |c| c.span.end),
-                };
-                expr = Expr {
-                    kind: ExprKind::Index {
-                        base: Box::new(expr),
-                        index: Box::new(index),
-                    },
-                    span,
-                };
-            } else {
+            let link = match self.peek_normal() {
+                Some((SyntaxKind::Dot, ..)) => true,
+                Some((SyntaxKind::LParen | SyntaxKind::LBracket, ..)) => {
+                    !self.peek_is_newline_before_token()
+                }
+                _ => false,
+            };
+            if !link {
                 break;
             }
+            let (_, _, start, end) = self.peek_normal()?;
+            let at = ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            };
+            if !self.chain_depth_ok(depth + 1, at) {
+                break;
+            }
+            // The arguments and the index are nested expressions; their depth comes back
+            // in `tree_depth`.
+            let outer = std::mem::take(&mut self.tree_depth);
+            let next = self.parse_postfix_link(expr);
+            let inner = std::mem::replace(&mut self.tree_depth, outer);
+            let Some(next) = next else {
+                self.end_chain(depth);
+                return None;
+            };
+            depth = depth.max(inner) + 1;
+            expr = next;
         }
+        self.end_chain(depth);
         Some(expr)
+    }
+
+    /// One `.field`, `(args)` or `[index]` applied to `expr`.
+    fn parse_postfix_link(&mut self, expr: Expr) -> Option<Expr> {
+        if self.eat_normal(SyntaxKind::Dot).is_some() {
+            let field = self.expect_label("field name")?;
+            let span = ByteSpan {
+                start: expr.span.start,
+                end: field.span.end,
+            };
+            Some(Expr {
+                kind: ExprKind::Field {
+                    base: Box::new(expr),
+                    field,
+                },
+                span,
+            })
+        } else if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
+            let args = self.parse_call_args();
+            let span = ByteSpan {
+                start: expr.span.start,
+                end: self.pos as u32,
+            };
+            Some(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(expr),
+                    args,
+                },
+                span,
+            })
+        } else {
+            let open = self.bump_normal()?; // [
+            let (index, close) = self.with_nl(false, |p| {
+                let index = p.parse_expr();
+                let close = p.expect_closer(SyntaxKind::RBracket, &open);
+                (index, close)
+            });
+            let index = index?;
+            let span = ByteSpan {
+                start: expr.span.start,
+                end: close.map_or(self.pos as u32, |c| c.span.end),
+            };
+            Some(Expr {
+                kind: ExprKind::Index {
+                    base: Box::new(expr),
+                    index: Box::new(index),
+                },
+                span,
+            })
+        }
     }
 
     fn parse_call_args(&mut self) -> Vec<CallArg> {

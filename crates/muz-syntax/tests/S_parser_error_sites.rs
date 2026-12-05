@@ -71,7 +71,8 @@ fn every_parser_error_site_has_a_negative_case() {
             );
         }
     }
-    // E0140 (nesting depth) is covered by S_parser_recovery.
+    // E0140 (nesting depth) is covered by S_parser_recovery, E0150 (tree depth of a long
+    // chain) by X_syntax_long_chains.
 }
 
 #[test]
