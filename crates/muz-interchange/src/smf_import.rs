@@ -1,7 +1,6 @@
 //! Standard MIDI File reader. Parses a metrical SMF into note, controller and
-//! pitch-bend events at canonical [`ScoreTick`] positions, as typed data the
-//! language layer can turn into a pattern (for example a desk-recorded take
-//! referenced by `asset x = "takes/....mid"`).
+//! pitch-bend events at canonical [`ScoreTick`] positions, as typed data;
+//! [`crate::import_part`] writes one track of it as a part of a piece.
 //!
 //! Reads what [`crate::export_smf`] writes: the High Resolution
 //! Velocity Prefix (CC 88) and the pitch-bend range set with RPN 0.

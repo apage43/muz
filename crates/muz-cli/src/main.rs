@@ -2,6 +2,7 @@ mod cli_check;
 mod cli_daemon;
 mod cli_diag;
 mod cli_eval;
+mod cli_import;
 mod cli_kernels;
 mod render_profile;
 use anyhow::{Context, Result, bail};
@@ -148,6 +149,11 @@ enum Command {
         /// Render every track and embed the stems as muted audio tracks
         #[arg(long)]
         stems: bool,
+    },
+    /// Import a file into a piece
+    Import {
+        #[command(subcommand)]
+        what: cli_import::ImportCommand,
     },
     /// Synthesize or warm cached vocal renders via configured JSON-stdio backend
     Vocals {
@@ -364,6 +370,7 @@ fn main() -> Result<()> {
             let msg = run_dawproject(&path, &out, strict, stems)?;
             println!("{msg}");
         }
+        Command::Import { what } => println!("{}", cli_import::run_import(&what)?),
         Command::Vocals {
             path,
             out_dir,

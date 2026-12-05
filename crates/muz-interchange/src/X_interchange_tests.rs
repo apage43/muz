@@ -12,6 +12,7 @@ use muz_types::*;
 use std::collections::BTreeMap;
 
 mod X_interchange_automation;
+mod X_interchange_import;
 mod X_interchange_verify;
 
 type Elements = Vec<(String, BTreeMap<String, String>)>;

@@ -28,6 +28,7 @@ pub mod device_state;
 mod notes;
 pub mod smf;
 pub mod smf_import;
+pub mod smf_part;
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +43,7 @@ pub use smf_import::{
     SmfControl, SmfImport, SmfMeter, SmfNote, SmfPitchBend, SmfReadError, SmfReadIssue, SmfTempo,
     SmfTrack, read_smf, read_smf_file,
 };
+pub use smf_part::{PartImport, PartImportError, PartImportIssue, PartImportOptions, import_part};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FidelityReport {

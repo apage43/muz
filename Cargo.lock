@@ -2328,6 +2328,7 @@ dependencies = [
  "muz-graph",
  "muz-kernels",
  "muz-perform",
+ "muz-proto",
  "muz-rt",
  "muz-score",
  "muz-types",
