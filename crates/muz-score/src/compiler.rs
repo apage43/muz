@@ -3,7 +3,7 @@
 
 use crate::eval::{
     ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, default_drum_midi, literal_bar_ticks, record_to_sample_zone,
+    PatternNote, PatternVal, Value, record_to_sample_zone,
     resolve_param_idx,
 };
 use crate::binding::{
@@ -11,9 +11,11 @@ use crate::binding::{
     Scopes, UseEdge, nearest, value_kind,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics};
+use crate::score_lower::{
+    self, BarGrid, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
+};
 use crate::perf_meta::{
-    CheckAssertionResult, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    articulation_effect,
+    CheckAssertionResult, PartPerformanceData, PerformModifier,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
@@ -26,7 +28,7 @@ use muz_types::{
     DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
     GateDecl as TypeGateDecl, GateRule, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
     ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology, StrumDirection, TempoCurve,
-    TickSpan, TieFrom, TrackBinding, VoiceMode,
+    TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -770,22 +772,6 @@ fn section_id_at(spine: &FormSpine, tick: ScoreTick) -> Option<&str> {
         .map(|s| s.id.as_str())
 }
 
-fn gesture_at(g: &ScoreGesture) -> ScoreTick {
-    match g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => *at,
-    }
-}
-
-fn gesture_at_mut(g: &mut ScoreGesture) -> &mut ScoreTick {
-    match g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => at,
-    }
-}
-
 fn part_kind_name(kind: &PartKind) -> &'static str {
     match kind {
         PartKind::Poly => "Poly",
@@ -803,7 +789,8 @@ struct PartLowering {
     part_performance: BTreeMap<String, PartPerformanceData>,
     part_patterns: BTreeMap<String, PatternVal>,
     part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>>,
-    next_def_id: u64,
+    /// Per part, voicings whose tie leads nowhere; they ring on.
+    ringing: BTreeMap<String, BTreeSet<DefId>>,
     /// Where the written music ends; sizes a piece without `form`.
     written_end: ScoreTick,
 }
@@ -839,11 +826,96 @@ fn publish_part(
     }
 }
 
+/// Reports what did not fit when a pattern was placed: notes past the end of
+/// the place, bars of rests past it, and degree notes with no chord.
+#[allow(clippy::too_many_arguments)]
+fn report_placement(
+    placed: &Placed,
+    written: i64,
+    span: TickSpan,
+    part: &str,
+    place: &str,
+    mod_key: &str,
+    src: ByteSpan,
+    spine: &FormSpine,
+    diagnostics: &mut Vec<Diagnostic>,
+    eval: &mut Evaluator,
+) {
+    // Rounding of uneven tuplets is not an overrun.
+    const TOLERANCE: i64 = 64;
+    let overrun = span.end != OPEN_END && span.start.0 + written > span.end.0 + TOLERANCE;
+    if placed.dropped_notes || overrun {
+        let bar = spine
+            .meter_at(part, span.start)
+            .unwrap_or(Meter { beats: 4, unit: 4 })
+            .bar_ticks()
+            .0
+            .max(1);
+        let bars = |ticks: i64| ((ticks.max(0) + bar - 1) / bar) as u32;
+        let issue = BindIssue::MusicPastSection {
+            part: part.to_owned(),
+            place: place.to_owned(),
+            written_bars: bars(written),
+            place_bars: bars(span.end.0 - span.start.0),
+            notes_lost: placed.dropped_notes,
+        };
+        report(issue, mod_key, src, diagnostics, eval);
+    }
+    if let Some(&tick) = placed.chordless.first() {
+        let bar = spine
+            .sections
+            .iter()
+            .find(|s| s.span.start <= tick && tick < s.span.end)
+            .map_or(1, |s| {
+                let bar = spine
+                    .meter_at(part, tick)
+                    .unwrap_or(s.meter)
+                    .bar_ticks()
+                    .0
+                    .max(1);
+                ((tick.0 - s.span.start.0) / bar + 1) as u32
+            });
+        let issue = BindIssue::DegreeWithoutChord {
+            part: part.to_owned(),
+            place: place.to_owned(),
+            bar,
+        };
+        report(issue, mod_key, src, diagnostics, eval);
+    }
+}
+
+/// Reports the problems collected while reading a part block's notation.
+fn report_score_issues(
+    issues: Vec<ScoreIssue>,
+    mod_key: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    eval: &mut Evaluator,
+) {
+    for ScoreIssue { span, kind } in issues {
+        match kind {
+            ScoreIssueKind::Eval(message) => push_unique(
+                diagnostics,
+                Diagnostic {
+                    code: "E0303".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mod_key.to_owned(),
+                    span,
+                    message,
+                },
+            ),
+            ScoreIssueKind::Bind(issue) => report(issue, mod_key, span, diagnostics, eval),
+        }
+    }
+}
+
+/// Lowers one part declaration. `ordinal` counts the earlier declarations of
+/// the same part; with the section occurrence it names each place for ids.
 #[allow(clippy::too_many_arguments)]
 fn lower_part_decl(
     state: &mut PartLowering,
     mod_key: &str,
     p: &PartDecl,
+    ordinal: usize,
     secs: &[SectionSpine],
     levels: &BTreeMap<String, u8>,
     open_end: bool,
@@ -871,17 +943,22 @@ fn lower_part_decl(
         .part_performance
         .entry(p.name.name.clone())
         .or_default();
+    let ringing = state.ringing.entry(p.name.name.clone()).or_default();
 
     if let Some(pat_expr) = &p.pattern_expr {
         match eval.eval_in_module(mod_key, pat_expr, &BTreeMap::new()) {
             Ok(Value::Pattern(pat)) => {
                 // Where the pattern is placed: the start of every section
                 // occurrence the declaration owns, or once across the form.
-                let mut places: Vec<(TickSpan, String)> = Vec::new();
+                let mut places: Vec<(TickSpan, String, String)> = Vec::new();
                 if p.section.is_some() {
                     for sec in secs {
                         if !levels.get(&sec.id).is_some_and(|l| *l > level) {
-                            places.push((sec.span, format!("section `{}`", sec.id)));
+                            places.push((
+                                sec.span,
+                                format!("section `{}`", sec.id),
+                                format!("decl {ordinal} in {}", sec.id),
+                            ));
                         }
                     }
                 } else if let (Some(first), Some(last)) =
@@ -894,6 +971,7 @@ fn lower_part_decl(
                             end,
                         },
                         "the form".to_owned(),
+                        format!("decl {ordinal} in the form"),
                     ));
                 }
                 let mut sec_opts = VocalSynthOptions::default();
@@ -924,65 +1002,61 @@ fn lower_part_decl(
                 // Modifiers belong to the declaration, not to each placement.
                 perf_entry.modifiers.extend(pat.modifiers.clone());
                 let mut first_place = true;
-                for (span, place) in places {
-                    let offset = span.start;
-                    let (evs, mut metas, gestures) =
-                        lower_pattern_to_events(&pat, offset, &mut state.next_def_id);
-                    let mut dropped = false;
-                    for ev in evs {
-                        let ScoreEvent::Voicing { at, tones, .. } = &ev;
-                        if *at >= span.end {
-                            dropped = true;
-                            for t in tones {
-                                metas.remove(&t.id);
-                            }
-                        } else if !outranked(*at) {
-                            entry.events.push(ev);
-                        }
-                    }
-                    if dropped {
-                        let bar = spine
-                            .meter_at(&p.name.name, offset)
-                            .unwrap_or(Meter { beats: 4, unit: 4 })
-                            .bar_ticks()
-                            .0
-                            .max(1);
-                        let bars = |ticks: i64| ((ticks.max(0) + bar - 1) / bar) as u32;
-                        let issue = BindIssue::MusicPastSection {
-                            part: p.name.name.clone(),
-                            place,
-                            written_bars: bars(pat.span_ticks),
-                            place_bars: bars(span.end.0 - span.start.0),
-                            notes_lost: true,
-                        };
-                        report(issue, mod_key, pat_expr.span, diagnostics, eval);
-                    }
-                    perf_entry.tone_meta.extend(metas);
-                    perf_entry.gestures.extend(
-                        gestures
-                            .into_iter()
-                            .filter(|g| gesture_at(g) < span.end),
+                for (span, place, scope) in places {
+                    let placement = Placement {
+                        part: &p.name.name,
+                        scope: &scope,
+                        start: span.start,
+                        end: span.end,
+                        spine,
+                    };
+                    let placed = score_lower::place(&pat, &placement);
+                    report_placement(
+                        &placed,
+                        pat.span_ticks,
+                        span,
+                        &p.name.name,
+                        &place,
+                        mod_key,
+                        pat_expr.span,
+                        spine,
+                        diagnostics,
+                        eval,
                     );
+                    let Placed {
+                        notes,
+                        gestures,
+                        events,
+                        metas,
+                        ringing: rings,
+                        ..
+                    } = placed;
+                    entry.events.extend(events.into_iter().filter(|ev| {
+                        let ScoreEvent::Voicing { at, .. } = ev;
+                        !outranked(*at)
+                    }));
+                    perf_entry.tone_meta.extend(metas);
+                    perf_entry.gestures.extend(gestures.iter().cloned());
+                    ringing.extend(rings);
+                    let filled = (span.start.0 + pat.span_ticks).min(span.end.0);
                     state.written_end = state
                         .written_end
-                        .max(ScoreTick(offset.0 + pat.span_ticks));
-
-                    let mut shifted_pat = (*pat).clone();
-                    if !first_place {
-                        shifted_pat.modifiers.clear();
-                    }
+                        .max(ScoreTick(span.start.0 + pat.span_ticks));
+                    let chunk = PatternVal {
+                        notes: notes
+                            .into_iter()
+                            .filter(|n| !outranked(ScoreTick(n.at_ticks)))
+                            .collect(),
+                        span_ticks: filled,
+                        gestures,
+                        modifiers: if first_place {
+                            pat.modifiers.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    };
                     first_place = false;
-                    for n in &mut shifted_pat.notes {
-                        n.at_ticks += offset.0;
-                    }
-                    shifted_pat.notes.retain(|n| {
-                        n.at_ticks < span.end.0 && !outranked(ScoreTick(n.at_ticks))
-                    });
-                    for g in &mut shifted_pat.gestures {
-                        *gesture_at_mut(g) = ScoreTick(gesture_at(g).0 + offset.0);
-                    }
-                    shifted_pat.gestures.retain(|g| gesture_at(g) < span.end);
-                    merge_part_pattern(&mut state.part_patterns, &p.name.name, shifted_pat);
+                    merge_part_pattern(&mut state.part_patterns, &p.name.name, chunk);
                 }
             }
             Ok(other) => push_unique(
@@ -1007,7 +1081,7 @@ fn lower_part_decl(
     }
 
     // Spans this declaration is lowered into, with the sections each covers.
-    let mut chunks: Vec<(TickSpan, Vec<&SectionSpine>, String)> = Vec::new();
+    let mut chunks: Vec<(TickSpan, Vec<&SectionSpine>, String, String)> = Vec::new();
     if p.section.is_none() {
         // A block without `in` runs through the whole form.
         if let (Some(first), Some(last)) = (spine.sections.first(), spine.sections.last()) {
@@ -1015,23 +1089,33 @@ fn lower_part_decl(
                 start: first.span.start,
                 end: last.span.end,
             };
-            chunks.push((span, spine.sections.iter().collect(), "the form".to_owned()));
+            chunks.push((
+                span,
+                spine.sections.iter().collect(),
+                "the form".to_owned(),
+                format!("decl {ordinal} in the form"),
+            ));
         }
     } else {
         for sec in secs {
             if levels.get(&sec.id).is_some_and(|l| *l > level) {
                 continue;
             }
-            chunks.push((sec.span, vec![sec], format!("section `{}`", sec.id)));
+            chunks.push((
+                sec.span,
+                vec![sec],
+                format!("section `{}`", sec.id),
+                format!("decl {ordinal} in {}", sec.id),
+            ));
         }
     }
-    for (span, covered, place) in chunks {
+    for (span, covered, place, scope) in chunks {
         let local_meter = spine
             .meter_at(&p.name.name, span.start)
             .or(covered.first().map(|s| s.meter))
             .unwrap_or(Meter { beats: 4, unit: 4 });
         let mut written = span.start;
-        let (evs, syls, perf_chunk, mut pat_chunk, sec_opts) = lower_part_body(
+        let lowered = lower_part_body(
             &p.name.name,
             &p.body,
             span.start,
@@ -1040,7 +1124,7 @@ fn lower_part_decl(
             spine,
             mod_key,
             eval,
-            &mut state.next_def_id,
+            &scope,
             &place,
             diagnostics,
             &mut written,
@@ -1054,20 +1138,25 @@ fn lower_part_decl(
                     section_id: sec.id.clone(),
                     span: sec.span,
                     voice_mode: vm.clone(),
-                    synth_opts: sec_opts.clone(),
+                    synth_opts: lowered.vocal_opts.clone(),
                 },
             );
         }
-        entry.events.extend(evs.into_iter().filter(|ev| {
+        entry.events.extend(lowered.events.into_iter().filter(|ev| {
             let ScoreEvent::Voicing { at, .. } = ev;
             !outranked(*at)
         }));
-        entry
-            .syllables
-            .extend(syls.into_iter().filter(|s| !outranked(s.span.start)));
-        perf_entry.modifiers.extend(perf_chunk.modifiers);
-        perf_entry.tone_meta.extend(perf_chunk.tone_meta);
-        perf_entry.gestures.extend(perf_chunk.gestures);
+        entry.syllables.extend(
+            lowered
+                .syllables
+                .into_iter()
+                .filter(|s| !outranked(s.span.start)),
+        );
+        perf_entry.modifiers.extend(lowered.perf.modifiers);
+        perf_entry.tone_meta.extend(lowered.perf.tone_meta);
+        perf_entry.gestures.extend(lowered.perf.gestures);
+        ringing.extend(lowered.ringing);
+        let mut pat_chunk = lowered.pattern;
         pat_chunk
             .notes
             .retain(|n| !outranked(ScoreTick(n.at_ticks)));
@@ -1075,12 +1164,15 @@ fn lower_part_decl(
     }
 }
 
+/// Applies one override step. `ordinal` counts the earlier overrides of the
+/// same part; it names the place for ids.
 #[allow(clippy::too_many_arguments)]
 fn apply_override(
     state: &mut PartLowering,
     mod_key: &str,
     ov: &OverrideDecl,
     step: &OverrideStep,
+    ordinal: usize,
     part_voice_modes: &BTreeMap<String, VoiceMode>,
     spine: &FormSpine,
     eval: &mut Evaluator,
@@ -1107,7 +1199,8 @@ fn apply_override(
         .meter_at(&ov.part.name, win_start)
         .unwrap_or(sec.meter);
     let mut written = win_start;
-    let (evs, syls, perf_chunk, ov_pat_chunk, ov_opts) = lower_part_body(
+    let scope = format!("override {ordinal} in {}", sec.id);
+    let lowered = lower_part_body(
         &ov.part.name,
         &ov.body,
         win_start,
@@ -1116,11 +1209,12 @@ fn apply_override(
         spine,
         mod_key,
         eval,
-        &mut state.next_def_id,
+        &scope,
         &step.place,
         diagnostics,
         &mut written,
     );
+    let ov_opts = lowered.vocal_opts;
     if !ov_opts.is_empty() {
         let enclosing = state
             .part_section_voice_modes
@@ -1164,23 +1258,28 @@ fn apply_override(
             },
         );
     }
-    entry.events.extend(evs);
-    perf_entry.modifiers.extend(perf_chunk.modifiers);
-    perf_entry.tone_meta.extend(perf_chunk.tone_meta);
-    perf_entry.gestures.extend(perf_chunk.gestures);
-    if !syls.is_empty() {
+    entry.events.extend(lowered.events);
+    perf_entry.modifiers.extend(lowered.perf.modifiers);
+    perf_entry.tone_meta.extend(lowered.perf.tone_meta);
+    perf_entry.gestures.extend(lowered.perf.gestures);
+    state
+        .ringing
+        .entry(ov.part.name.clone())
+        .or_default()
+        .extend(lowered.ringing);
+    if !lowered.syllables.is_empty() {
         entry
             .syllables
             .retain(|s| s.span.start < win_start || s.span.start >= win_end);
-        entry.syllables.extend(syls);
+        entry.syllables.extend(lowered.syllables);
     }
     let pv_entry = state.part_patterns.entry(ov.part.name.clone()).or_default();
     pv_entry
         .notes
         .retain(|n| n.at_ticks < win_start.0 || n.at_ticks >= win_end.0);
-    pv_entry.notes.extend(ov_pat_chunk.notes);
+    pv_entry.notes.extend(lowered.pattern.notes);
     pv_entry.notes.sort_by_key(|n| n.at_ticks);
-    pv_entry.gestures.extend(ov_pat_chunk.gestures);
+    pv_entry.gestures.extend(lowered.pattern.gestures);
     pv_entry.recompute_span();
 }
 
@@ -1897,7 +1996,7 @@ fn compile_pass(
         part_performance: BTreeMap::new(),
         part_patterns: BTreeMap::new(),
         part_section_voice_modes: BTreeMap::new(),
-        next_def_id: 1,
+        ringing: BTreeMap::new(),
         written_end: ScoreTick::ZERO,
     };
     let mut pending_parts: Vec<String> = part_order.clone();
@@ -1952,6 +2051,7 @@ fn compile_pass(
             progressed = true;
             let no_levels = BTreeMap::new();
             let levels = part_levels.get(&name).unwrap_or(&no_levels);
+            let mut ordinal = 0;
             for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
                 if p.name.name != name {
                     continue;
@@ -1960,6 +2060,7 @@ fn compile_pass(
                     &mut state,
                     mod_key,
                     p,
+                    ordinal,
                     &decl_sections[idx],
                     levels,
                     open_end,
@@ -1968,14 +2069,20 @@ fn compile_pass(
                     &mut diagnostics,
                 );
                 publish_part(&name, mod_key, &state, &scopes, &mut eval);
+                ordinal += 1;
             }
             for step in override_steps.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
                 let (mod_key, ov) = &override_decls[step.decl];
+                let ordinal = override_decls[..step.decl]
+                    .iter()
+                    .filter(|(_, o)| o.part.name == name)
+                    .count();
                 apply_override(
                     &mut state,
                     mod_key,
                     ov,
                     step,
+                    ordinal,
                     &part_voice_modes,
                     &spine,
                     &mut eval,
@@ -2012,6 +2119,7 @@ fn compile_pass(
         mut part_performance,
         part_section_voice_modes,
         written_end,
+        ringing,
         ..
     } = state;
     for part in parts.values_mut() {
@@ -2019,6 +2127,16 @@ fn compile_pass(
             ScoreEvent::Voicing { at, .. } => *at,
         });
         part.syllables.sort_by_key(|s| s.span.start);
+    }
+    // A tie that leads nowhere rings on: into the next place of its part, or
+    // through the tail after the last bar.
+    if !open_end {
+        let ring_end = spine.tail_end_tick();
+        for part in parts.values_mut() {
+            if let Some(rings) = ringing.get(&part.part_id) {
+                score_lower::let_ring(&mut part.events, rings, ring_end);
+            }
+        }
     }
 
     if open_end {
@@ -2674,107 +2792,6 @@ fn lower_harmony_for_span(
     out
 }
 
-fn lower_pattern_to_events(
-    pat: &PatternVal,
-    offset: ScoreTick,
-    next_def_id: &mut u64,
-) -> (
-    Vec<ScoreEvent>,
-    BTreeMap<DefId, TonePerformanceMeta>,
-    Vec<ScoreGesture>,
-) {
-    let mut groups: BTreeMap<(i64, u64), Vec<&PatternNote>> = BTreeMap::new();
-    for n in &pat.notes {
-        groups.entry((n.at_ticks, n.voicing_group)).or_default().push(n);
-    }
-    let mut events = Vec::new();
-    let mut metas = BTreeMap::new();
-    let mut prev_tone_id: Option<DefId> = None;
-
-    for ((at_rel, _), group) in groups {
-        let voicing_id = alloc_def_id(next_def_id);
-        let at = ScoreTick(offset.0 + at_rel);
-        let dur = ScoreTick(group[0].dur_ticks.max(1));
-        let strum = group[0].strum;
-        let gate = group[0].gate;
-        let mut tones = Vec::with_capacity(group.len());
-
-        for n in group {
-            let tid = alloc_def_id(next_def_id);
-            let tie_from = if (n.slur || n.tie) && prev_tone_id.is_some() {
-                prev_tone_id.map(|pt| TieFrom {
-                    prev_tone: pt,
-                    glide: Seconds(if n.glide_s > 0.0 { n.glide_s } else { 0.02 }),
-                })
-            } else {
-                None
-            };
-            tones.push(ToneAtom {
-                id: tid,
-                pitch: n.pitch.clone(),
-                velocity: n.velocity,
-                tie_from,
-            });
-            if !n.articulation.is_empty()
-                || !n.tag.is_empty()
-                || !n.tags.is_empty()
-                || !n.express.is_empty()
-                || !n.cc.is_empty()
-                || n.bend.is_some()
-                || n.ks.is_some()
-            {
-                let mut tags = n.tags.clone();
-                if !n.tag.is_empty() && !tags.iter().any(|t| t == &n.tag) {
-                    tags.insert(0, n.tag.clone());
-                }
-                metas.insert(
-                    tid,
-                    TonePerformanceMeta {
-                        articulation: if n.articulation.is_empty() {
-                            None
-                        } else {
-                            Some(n.articulation.clone())
-                        },
-                        tags,
-                        express: n.express.clone(),
-                        cc: n.cc.clone(),
-                        bend_semitones: n.bend,
-                        keyswitch: n.ks,
-                    },
-                );
-            }
-            prev_tone_id = Some(tid);
-        }
-
-        events.push(ScoreEvent::Voicing {
-            voicing_id,
-            at,
-            dur,
-            tones,
-            strum,
-            gate,
-        });
-    }
-
-    let gestures = pat
-        .gestures
-        .iter()
-        .cloned()
-        .map(|mut g| {
-            match &mut g {
-                ScoreGesture::ControlChange { at, .. }
-                | ScoreGesture::PitchBend { at, .. }
-                | ScoreGesture::Keyswitch { at, .. } => {
-                    at.0 += offset.0;
-                }
-            }
-            g
-        })
-        .collect();
-
-    (events, metas, gestures)
-}
-
 /// Reports a `lyrics` string whose syllables do not match the part's notes.
 /// `lowered` is the span the part was lowered into: a section, or an override's
 /// window within one.
@@ -2838,6 +2855,21 @@ fn warn_lyric_mismatch(
     }
 }
 
+/// What lowering one part body into one place produced.
+struct BodyLowering {
+    events: Vec<ScoreEvent>,
+    syllables: Vec<crate::SyllableSpan>,
+    perf: PartPerformanceData,
+    /// The placed notes, published as the part's pattern value.
+    pattern: PatternVal,
+    vocal_opts: VocalSynthOptions,
+    /// Voicings that ring on past their written length.
+    ringing: Vec<DefId>,
+}
+
+/// Lowers a part body (its `score`, `drums`, `lyrics` and `with`) into the
+/// place `section_start..section_end`. `scope` names the place for ids and
+/// `place` describes it in diagnostics.
 #[allow(clippy::too_many_arguments)]
 fn lower_part_body(
     part_id: &str,
@@ -2848,21 +2880,16 @@ fn lower_part_body(
     spine: &FormSpine,
     mod_key: &str,
     eval: &mut Evaluator,
-    next_def_id: &mut u64,
+    scope: &str,
     place: &str,
     diagnostics: &mut Vec<Diagnostic>,
     written_end: &mut ScoreTick,
-) -> (
-    Vec<ScoreEvent>,
-    Vec<crate::SyllableSpan>,
-    PartPerformanceData,
-    PatternVal,
-    VocalSynthOptions,
-) {
+) -> BodyLowering {
     let mut events = Vec::new();
     let mut perf = PartPerformanceData::default();
     let mut pat_notes: Vec<PatternNote> = Vec::new();
     let mut vocal_opts = VocalSynthOptions::default();
+    let mut ringing = Vec::new();
 
     // Evaluate all `with ...` modifiers through the pure evaluator!
     let mut strum: Option<(StrumDirection, Seconds)> = None;
@@ -2882,425 +2909,78 @@ fn lower_part_body(
     let bar_ticks = meter.bar_ticks();
     // Where the written bars end, whether or not they fit.
     let mut body_end = section_start;
-    let bars_in = |ticks: i64| {
-        let bar = bar_ticks.0.max(1);
-        ((ticks.max(0) + bar - 1) / bar) as u32
+    let span = TickSpan {
+        start: section_start,
+        end: section_end,
     };
-
-    if let Some(score) = &body.score {
-        let total_bars: usize = score
-            .segments
-            .iter()
-            .map(|seg| seg.bars.len() * seg.repeat.max(1) as usize)
-            .sum();
-        let mut music_cut = false;
-        let mut cursor = section_start;
-        let mut current_dur = ScoreTick(CANONICAL_PPQ);
-        let mut current_vel = 0.80_f32;
-        let mut in_slur = false;
-        let mut prev_tone_ids: Vec<DefId> = Vec::new();
-        let mut pending_tie = false;
-        let mut bar_number = 0usize;
-
-        for seg in &score.segments {
-            for _ in 0..seg.repeat.max(1) {
-                for bar in &seg.bars {
-                    if cursor >= section_end {
-                        break;
-                    }
-                    bar_number += 1;
-                    let bar_start = cursor;
-                    let literal = literal_bar_ticks(bar, current_dur.0);
-                    for (idx, item) in bar.items.iter().enumerate() {
-                        if cursor >= section_end {
-                            // A bar that overruns the end loses its last items.
-                            if bar.items[idx..]
-                                .iter()
-                                .any(|i| !matches!(i, ScoreItem::Rest { .. }))
-                            {
-                                music_cut = true;
-                            }
-                            break;
-                        }
-                        match item {
-                            ScoreItem::Rest { duration, .. } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_to_ticks(*d);
-                                }
-                                cursor = ScoreTick(cursor.0 + current_dur.0);
-                                prev_tone_ids.clear();
-                                pending_tie = false;
-                                in_slur = false;
-                            }
-                            ScoreItem::Note {
-                                pitch,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_to_ticks(*d);
-                                }
-                                let ann = extract_note_annotations(
-                                    annotations,
-                                    current_vel,
-                                    mod_key,
-                                    eval,
-                                    diagnostics,
-                                );
-                                current_vel = ann.vel;
-                                let eff_gate = (default_gate * ann.gate_scale).clamp(0.05, 1.0);
-                                let tie_slice = if pending_tie || in_slur || ann.slur {
-                                    prev_tone_ids.as_slice()
-                                } else {
-                                    &[]
-                                };
-                                let new_ids = emit_gliding_voicing(
-                                    part_id,
-                                    std::slice::from_ref(pitch),
-                                    cursor,
-                                    current_dur,
-                                    ann.vel,
-                                    ann.glide_s,
-                                    strum,
-                                    eff_gate,
-                                    tie_slice,
-                                    &ann,
-                                    spine,
-                                    next_def_id,
-                                    &mut events,
-                                    &mut perf.tone_meta,
-                                    &mut pat_notes,
-                                );
-                                prev_tone_ids = new_ids;
-                                pending_tie = pitch.tie_next;
-                                if *slur_start {
-                                    in_slur = true;
-                                }
-                                if *slur_end {
-                                    in_slur = false;
-                                }
-                                cursor = ScoreTick(cursor.0 + current_dur.0);
-                            }
-                            ScoreItem::Chord {
-                                pitches,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_to_ticks(*d);
-                                }
-                                let ann = extract_note_annotations(
-                                    annotations,
-                                    current_vel,
-                                    mod_key,
-                                    eval,
-                                    diagnostics,
-                                );
-                                current_vel = ann.vel;
-                                let eff_gate = (default_gate * ann.gate_scale).clamp(0.05, 1.0);
-                                let tie_slice = if pending_tie || in_slur || ann.slur {
-                                    prev_tone_ids.as_slice()
-                                } else {
-                                    &[]
-                                };
-                                let new_ids = emit_gliding_voicing(
-                                    part_id,
-                                    pitches,
-                                    cursor,
-                                    current_dur,
-                                    ann.vel,
-                                    ann.glide_s,
-                                    strum,
-                                    eff_gate,
-                                    tie_slice,
-                                    &ann,
-                                    spine,
-                                    next_def_id,
-                                    &mut events,
-                                    &mut perf.tone_meta,
-                                    &mut pat_notes,
-                                );
-                                prev_tone_ids = new_ids;
-                                pending_tie = pitches.iter().any(|p| p.tie_next);
-                                if *slur_start {
-                                    in_slur = true;
-                                }
-                                if *slur_end {
-                                    in_slur = false;
-                                }
-                                cursor = ScoreTick(cursor.0 + current_dur.0);
-                            }
-                            ScoreItem::Interpolation { expr, .. } => {
-                                let val =
-                                    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-                                        Ok(val) => val,
-                                        Err(msg) => {
-                                            let diag = Diagnostic {
-                                                code: "E0303".to_owned(),
-                                                severity: DiagnosticSeverity::Error,
-                                                file: mod_key.to_owned(),
-                                                span: expr.span,
-                                                message: msg,
-                                            };
-                                            push_unique(diagnostics, diag);
-                                            continue;
-                                        }
-                                    };
-                                match val {
-                                    Value::Pattern(p) => {
-                                        let (evs, metas, gests) =
-                                            lower_pattern_to_events(&p, cursor, next_def_id);
-                                        for ev in evs {
-                                            let ScoreEvent::Voicing { at, .. } = &ev;
-                                            if *at < section_end {
-                                                events.push(ev);
-                                            } else {
-                                                music_cut = true;
-                                            }
-                                        }
-                                        perf.tone_meta.extend(metas);
-                                        perf.gestures.extend(gests);
-                                        for mut n in p.notes.iter().cloned() {
-                                            n.at_ticks += cursor.0;
-                                            pat_notes.push(n);
-                                        }
-                                        cursor = ScoreTick(cursor.0 + p.span_ticks);
-                                    }
-                                    Value::Num { value, .. } => {
-                                        let vid = alloc_def_id(next_def_id);
-                                        let tid = alloc_def_id(next_def_id);
-                                        events.push(ScoreEvent::Voicing {
-                                            voicing_id: vid,
-                                            at: cursor,
-                                            dur: current_dur,
-                                            tones: vec![ToneAtom {
-                                                id: tid,
-                                                pitch: PitchSpec::Midi(value),
-                                                velocity: current_vel,
-                                                tie_from: None,
-                                            }],
-                                            strum,
-                                            gate: default_gate,
-                                        });
-                                        cursor = ScoreTick(cursor.0 + current_dur.0);
-                                    }
-                                    Value::List(xs)
-                                        if xs.iter().all(|x| x.as_pitch_midi().is_some()) =>
-                                    {
-                                        let vid = alloc_def_id(next_def_id);
-                                        let tones: Vec<ToneAtom> = xs
-                                            .iter()
-                                            .filter_map(Value::as_pitch_midi)
-                                            .map(|m| ToneAtom {
-                                                id: alloc_def_id(next_def_id),
-                                                pitch: PitchSpec::Midi(m),
-                                                velocity: current_vel,
-                                                tie_from: None,
-                                            })
-                                            .collect();
-                                        if !tones.is_empty() {
-                                            events.push(ScoreEvent::Voicing {
-                                                voicing_id: vid,
-                                                at: cursor,
-                                                dur: current_dur,
-                                                tones,
-                                                strum,
-                                                gate: default_gate,
-                                            });
-                                        }
-                                        cursor = ScoreTick(cursor.0 + current_dur.0);
-                                    }
-                                    other => {
-                                        let issue = BindIssue::SpliceType {
-                                            found: value_kind(&other),
-                                        };
-                                        push_unique(diagnostics, issue.diagnostic(mod_key, expr.span));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // The meter can change inside a section.
-                    let bar_meter = spine.meter_at(part_id, bar_start).unwrap_or(meter);
-                    eval.check_score_bar(
-                        mod_key,
-                        bar,
-                        bar_number,
-                        bar_meter,
-                        literal,
-                        cursor.0 - bar_start.0,
-                    );
-                    let expected_bar_end = ScoreTick(bar_start.0 + bar_meter.bar_ticks().0);
-                    if cursor < expected_bar_end {
-                        cursor = expected_bar_end;
-                    }
-                }
+    let grid = BarGrid::Placed {
+        spine,
+        part: part_id,
+        start: section_start,
+        fallback: meter,
+    };
+    let prev_module = std::mem::replace(&mut eval.current_module, mod_key.to_owned());
+    // The score and the drums of one body are read by the same lowering as a
+    // pattern value and placed side by side.
+    for (block, kind) in [(body.score.as_ref().map(|s| s.span), "score"), (body.drums.as_ref().map(|d| d.span), "drums")] {
+        let Some(src) = block else {
+            continue;
+        };
+        let mut frame = ScoreFrame::placed(grid, default_gate, strum);
+        let read = match (kind, &body.score, &body.drums) {
+            ("score", Some(score), _) => {
+                eval.eval_score_block_framed(score, &BTreeMap::new(), &mut frame)
             }
-        }
-        body_end = body_end.max(cursor);
-        // Bars that were never reached, or a splice that ran past the end.
-        if bar_number < total_bars || music_cut {
-            let mut unreached = score
-                .segments
-                .iter()
-                .flat_map(|seg| {
-                    std::iter::repeat_n(&seg.bars, seg.repeat.max(1) as usize).flatten()
-                })
-                .skip(bar_number);
-            let sounds = |bar: &ScoreBar| {
-                bar.items
-                    .iter()
-                    .any(|item| !matches!(item, ScoreItem::Rest { .. }))
-            };
-            let issue = BindIssue::MusicPastSection {
-                part: part_id.to_owned(),
-                place: place.to_owned(),
-                written_bars: bars_in(cursor.0 - section_start.0)
-                    + (total_bars - bar_number) as u32,
-                place_bars: bars_in(section_end.0 - section_start.0),
-                notes_lost: music_cut || unreached.any(sounds),
-            };
-            report(issue, mod_key, score.span, diagnostics, eval);
-        }
+            (_, _, Some(drums)) => eval.eval_drums_block_framed(drums, &mut frame),
+            _ => continue,
+        };
+        report_score_issues(std::mem::take(&mut frame.issues), mod_key, diagnostics, eval);
+        let pat = match read {
+            Ok(pat) => pat,
+            Err(message) => {
+                let diag = Diagnostic {
+                    code: "E0303".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mod_key.to_owned(),
+                    span: src,
+                    message,
+                };
+                push_unique(diagnostics, diag);
+                continue;
+            }
+        };
+        let block_scope = format!("{scope} {kind}");
+        let placement = Placement {
+            part: part_id,
+            scope: &block_scope,
+            start: section_start,
+            end: section_end,
+            spine,
+        };
+        let placed = score_lower::place(&pat, &placement);
+        report_placement(
+            &placed,
+            pat.span_ticks,
+            span,
+            part_id,
+            place,
+            mod_key,
+            src,
+            spine,
+            diagnostics,
+            eval,
+        );
+        body_end = body_end.max(ScoreTick(section_start.0 + pat.span_ticks));
+        events.extend(placed.events);
+        perf.tone_meta.extend(placed.metas);
+        perf.gestures.extend(placed.gestures);
+        pat_notes.extend(placed.notes);
+        ringing.extend(placed.ringing);
     }
-
-    if let Some(drums) = &body.drums {
-        let mut cursor = section_start;
-        let total_bars: usize = drums
-            .groups
-            .iter()
-            .map(|g| g.repeat.max(1) as usize)
-            .sum();
-        let mut lowered_bars = 0usize;
-        for group in &drums.groups {
-            // Two rows for one lane share a bar. That is usually a second bar
-            // written without closing the first group.
-            for (i, lane) in group.lanes.iter().enumerate() {
-                if group.lanes[..i].iter().any(|l| l.name.name == lane.name.name) {
-                    let issue = BindIssue::DuplicateDrumLane {
-                        lane: lane.name.name.clone(),
-                    };
-                    report(issue, mod_key, lane.span, diagnostics, eval);
-                }
-            }
-            for _ in 0..group.repeat.max(1) {
-                if cursor >= section_end {
-                    break;
-                }
-                lowered_bars += 1;
-                // The meter can change between the sections a part runs through.
-                let bar_ticks = spine
-                    .meter_at(part_id, cursor)
-                    .unwrap_or(meter)
-                    .bar_ticks();
-                let mut hits_by_tick: BTreeMap<ScoreTick, (ScoreTick, Vec<(f64, f32)>)> =
-                    BTreeMap::new();
-                for lane in &group.lanes {
-                    let n_steps = lane.steps.len().max(1) as i64;
-                    let step_ticks = ScoreTick((bar_ticks.0 / n_steps).max(1));
-                    let base_midi = default_drum_midi(&lane.name.name);
-                    for (idx, &(step_kind, _)) in lane.steps.iter().enumerate() {
-                        if step_kind == DrumStepKind::Rest {
-                            continue;
-                        }
-                        let tick = ScoreTick(cursor.0 + idx as i64 * step_ticks.0);
-                        if tick >= section_end {
-                            break;
-                        }
-                        let (midi, vel) = match step_kind {
-                            DrumStepKind::Hit => (base_midi, 0.80_f32),
-                            DrumStepKind::Accent => (base_midi, 0.96_f32),
-                            DrumStepKind::Open => {
-                                let open_midi = if lane.name.name.contains("hat") {
-                                    46.0
-                                } else {
-                                    base_midi
-                                };
-                                (open_midi, 0.78_f32)
-                            }
-                            DrumStepKind::Ghost => (base_midi, 0.35_f32),
-                            DrumStepKind::Rest => unreachable!(),
-                        };
-                        hits_by_tick
-                            .entry(tick)
-                            .or_insert_with(|| (step_ticks, Vec::new()))
-                            .1
-                            .push((midi, vel));
-                    }
-                }
-                for (at, (dur, hits)) in hits_by_tick {
-                    let voicing_id = alloc_def_id(next_def_id);
-                    let tones = hits
-                        .into_iter()
-                        .map(|(midi, velocity)| {
-                            pat_notes.push(PatternNote {
-                                at_ticks: at.0,
-                                dur_ticks: dur.0,
-                                pitch: PitchSpec::Midi(midi),
-                                velocity,
-                                gate: 0.9,
-                                tag: String::new(),
-                                tags: Vec::new(),
-                                articulation: String::new(),
-                                glide_s: 0.0,
-                                slur: false,
-                                tie: false,
-                                strum: None,
-                                express: BTreeMap::new(),
-                                cc: Vec::new(),
-                                bend: None,
-                                ks: None,
-                                voicing_group: voicing_id.0,
-                            });
-                            ToneAtom {
-                                id: alloc_def_id(next_def_id),
-                                pitch: PitchSpec::Midi(midi),
-                                velocity,
-                                tie_from: None,
-                            }
-                        })
-                        .collect();
-                    events.push(ScoreEvent::Voicing {
-                        voicing_id,
-                        at,
-                        dur,
-                        tones,
-                        strum: None,
-                        gate: 0.9,
-                    });
-                }
-                cursor = ScoreTick(cursor.0 + bar_ticks.0);
-            }
-        }
-        body_end = body_end.max(cursor);
-        if lowered_bars < total_bars {
-            let mut unreached = drums
-                .groups
-                .iter()
-                .flat_map(|g| std::iter::repeat_n(g, g.repeat.max(1) as usize))
-                .skip(lowered_bars);
-            let sounds = |g: &DrumGroup| {
-                g.lanes
-                    .iter()
-                    .flat_map(|lane| &lane.steps)
-                    .any(|(kind, _)| *kind != DrumStepKind::Rest)
-            };
-            let issue = BindIssue::MusicPastSection {
-                part: part_id.to_owned(),
-                place: place.to_owned(),
-                written_bars: total_bars as u32,
-                place_bars: lowered_bars as u32,
-                notes_lost: unreached.any(sounds),
-            };
-            report(issue, mod_key, drums.span, diagnostics, eval);
-        }
-    }
+    eval.current_module = prev_module;
+    events.sort_by_key(|ev| match ev {
+        ScoreEvent::Voicing { at, .. } => *at,
+    });
     *written_end = (*written_end).max(body_end);
 
     let syllables = if let Some((lyr, span)) = &body.lyrics {
@@ -3352,20 +3032,27 @@ fn lower_part_body(
         }
     }
 
-    let mut pat_val = PatternVal {
+    let mut pattern = PatternVal {
         notes: pat_notes,
         // An open-ended block is as long as what was written into it.
         span_ticks: if section_end == OPEN_END {
-            body_end.0 - section_start.0
+            body_end.0
         } else {
-            (section_end.0 - section_start.0).max(0)
+            section_end.0
         },
         gestures: perf.gestures.clone(),
         modifiers: perf.modifiers.clone(),
     };
-    pat_val.recompute_span();
+    pattern.recompute_span();
 
-    (events, syllables, perf, pat_val, vocal_opts)
+    BodyLowering {
+        events,
+        syllables,
+        perf,
+        pattern,
+        vocal_opts,
+        ringing,
+    }
 }
 
 fn collect_modifier_value(
@@ -3558,395 +3245,6 @@ pub(crate) fn apply_vocal_synth_kv(opts: &mut VocalSynthOptions, key: &str, v: &
     }
 }
 
-struct ExtractedAnn {
-    vel: f32,
-    glide_s: f64,
-    gate_scale: f32,
-    articulation: Option<String>,
-    slur: bool,
-    cc: Vec<(u8, f32)>,
-    bend: Option<f32>,
-    ks: Option<u8>,
-}
-
-fn extract_note_annotations(
-    anns: &[NoteAnnotation],
-    default_vel: f32,
-    mod_key: &str,
-    eval: &mut Evaluator,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> ExtractedAnn {
-    let mut out = ExtractedAnn {
-        vel: default_vel,
-        glide_s: 0.0,
-        gate_scale: 1.0,
-        articulation: None,
-        slur: false,
-        cc: Vec::new(),
-        bend: None,
-        ks: None,
-    };
-    // Evaluates an annotation argument, reporting a failure where it is written.
-    let arg = |expr: &Expr, eval: &mut Evaluator, diagnostics: &mut Vec<Diagnostic>| {
-        match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-            Ok(v) => Some(v),
-            Err(msg) => {
-                let diag = Diagnostic {
-                    code: "E0303".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mod_key.to_owned(),
-                    span: expr.span,
-                    message: msg,
-                };
-                push_unique(diagnostics, diag);
-                None
-            }
-        }
-    };
-    let wrong = |annotation: &'static str,
-                 expected: &'static str,
-                 found: &'static str,
-                 span: ByteSpan,
-                 diagnostics: &mut Vec<Diagnostic>| {
-        let issue = BindIssue::AnnotationType {
-            annotation,
-            expected,
-            found,
-        };
-        push_unique(diagnostics, issue.diagnostic(mod_key, span));
-    };
-    for ann in anns {
-        match ann {
-            NoteAnnotation::Dynamic { velocity, .. } => out.vel = *velocity,
-            NoteAnnotation::Velocity { expr, .. } => {
-                if let Some(v) = arg(expr, eval, diagnostics) {
-                    match v.as_f64() {
-                        Some(f) => out.vel = (f as f32).clamp(0.0, 1.0),
-                        None => wrong("vel", "a number", value_kind(&v), expr.span, diagnostics),
-                    }
-                }
-            }
-            NoteAnnotation::Glide { expr, .. } => {
-                if let Some(v) = arg(expr, eval, diagnostics) {
-                    match v.as_f64() {
-                        Some(f) => out.glide_s = f.max(0.0),
-                        None => wrong("glide", "a time", value_kind(&v), expr.span, diagnostics),
-                    }
-                }
-            }
-            NoteAnnotation::Articulation { name, args, span } => match name.as_str() {
-                "ks" | "keyswitch" => match args.first() {
-                    Some(a) => {
-                        if let Some(v) = arg(&a.value, eval, diagnostics) {
-                            match v.as_pitch_midi() {
-                                Some(m) => out.ks = Some(m.round().clamp(0.0, 127.0) as u8),
-                                None => {
-                                    let found = value_kind(&v);
-                                    wrong("ks", "a pitch", found, a.value.span, diagnostics)
-                                }
-                            }
-                        }
-                    }
-                    None => wrong("ks", "a pitch", "no argument", *span, diagnostics),
-                },
-                "cc" => {
-                    let expected = "a controller number and a value";
-                    if args.len() < 2 {
-                        wrong("cc", expected, "too few arguments", *span, diagnostics);
-                    } else {
-                        let c = arg(&args[0].value, eval, diagnostics);
-                        let val = arg(&args[1].value, eval, diagnostics);
-                        if let (Some(c), Some(val)) = (c, val) {
-                            match (c.as_f64(), val.as_f64()) {
-                                (Some(cn), Some(v)) => {
-                                    out.cc.push((cn.clamp(0.0, 127.0) as u8, v as f32));
-                                }
-                                (None, _) => {
-                                    let found = value_kind(&c);
-                                    wrong("cc", expected, found, args[0].value.span, diagnostics)
-                                }
-                                (_, None) => {
-                                    let found = value_kind(&val);
-                                    wrong("cc", expected, found, args[1].value.span, diagnostics)
-                                }
-                            }
-                        }
-                    }
-                }
-                "bend" => match args.first() {
-                    Some(a) => {
-                        if let Some(v) = arg(&a.value, eval, diagnostics) {
-                            match v.as_f64() {
-                                Some(st) => out.bend = Some(st as f32),
-                                None => {
-                                    let found = value_kind(&v);
-                                    wrong("bend", "an interval", found, a.value.span, diagnostics)
-                                }
-                            }
-                        }
-                    }
-                    None => wrong("bend", "an interval", "no argument", *span, diagnostics),
-                },
-                other => {
-                    let (gscale, vscale, _) = articulation_effect(other);
-                    out.gate_scale *= gscale;
-                    out.vel = (out.vel * vscale).clamp(0.0, 1.0);
-                    if other == "slur" {
-                        out.slur = true;
-                    }
-                    out.articulation = Some(other.to_owned());
-                }
-            },
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_gliding_voicing(
-    part_id: &str,
-    pitches: &[GlidingPitch],
-    at: ScoreTick,
-    dur: ScoreTick,
-    velocity: f32,
-    glide_s: f64,
-    strum: Option<(StrumDirection, Seconds)>,
-    gate: f32,
-    prev_tone_ids: &[DefId],
-    ann: &ExtractedAnn,
-    spine: &FormSpine,
-    next_def_id: &mut u64,
-    events: &mut Vec<ScoreEvent>,
-    tone_meta: &mut BTreeMap<DefId, TonePerformanceMeta>,
-    pat_notes: &mut Vec<PatternNote>,
-) -> Vec<DefId> {
-    let is_mute = pitches.len() == 1 && matches!(pitches[0].from, PitchAtom::Mute(_));
-    let has_inline_glide = pitches.iter().any(|p| p.to.is_some());
-
-    let attach_meta = |tid: DefId, tone_meta: &mut BTreeMap<DefId, TonePerformanceMeta>| {
-        if ann.articulation.is_some()
-            || !ann.cc.is_empty()
-            || ann.bend.is_some()
-            || ann.ks.is_some()
-        {
-            tone_meta.insert(
-                tid,
-                TonePerformanceMeta {
-                    articulation: ann.articulation.clone(),
-                    tags: Vec::new(),
-                    express: BTreeMap::new(),
-                    cc: ann.cc.clone(),
-                    bend_semitones: ann.bend,
-                    keyswitch: ann.ks,
-                },
-            );
-        }
-    };
-
-    if has_inline_glide {
-        let half = ScoreTick((dur.0 / 2).max(1));
-        let second_dur = ScoreTick((dur.0 - half.0).max(1));
-        let first_vid = alloc_def_id(next_def_id);
-        let mut first_tones = Vec::with_capacity(pitches.len());
-        let mut first_ids = Vec::with_capacity(pitches.len());
-        for (i, gp) in pitches.iter().enumerate() {
-            let id = alloc_def_id(next_def_id);
-            let tie_from = prev_tone_ids.get(i).map(|&prev_tone| TieFrom {
-                prev_tone,
-                glide: Seconds(glide_s),
-            });
-            first_ids.push(id);
-            let pspec = lower_pitch_atom(&gp.from, part_id, at, spine);
-            attach_meta(id, tone_meta);
-            pat_notes.push(PatternNote {
-                at_ticks: at.0,
-                dur_ticks: half.0,
-                pitch: pspec.clone(),
-                velocity,
-                gate: 1.0,
-                tag: String::new(),
-                tags: Vec::new(),
-                articulation: ann.articulation.clone().unwrap_or_default(),
-                glide_s,
-                slur: ann.slur,
-                tie: true,
-                strum,
-                express: BTreeMap::new(),
-                cc: ann.cc.clone(),
-                bend: ann.bend,
-                ks: ann.ks,
-                voicing_group: first_vid.0,
-            });
-            first_tones.push(ToneAtom {
-                id,
-                pitch: pspec,
-                velocity,
-                tie_from,
-            });
-        }
-        events.push(ScoreEvent::Voicing {
-            voicing_id: first_vid,
-            at,
-            dur: half,
-            tones: first_tones,
-            strum,
-            gate: 1.0,
-        });
-
-        let second_vid = alloc_def_id(next_def_id);
-        let second_at = ScoreTick(at.0 + half.0);
-        let mut second_tones = Vec::with_capacity(pitches.len());
-        let mut second_ids = Vec::with_capacity(pitches.len());
-        for (i, gp) in pitches.iter().enumerate() {
-            let target_atom = gp.to.as_ref().unwrap_or(&gp.from);
-            let id = alloc_def_id(next_def_id);
-            second_ids.push(id);
-            let pspec = lower_pitch_atom(target_atom, part_id, second_at, spine);
-            pat_notes.push(PatternNote {
-                at_ticks: second_at.0,
-                dur_ticks: second_dur.0,
-                pitch: pspec.clone(),
-                velocity,
-                gate,
-                tag: String::new(),
-                tags: Vec::new(),
-                articulation: ann.articulation.clone().unwrap_or_default(),
-                glide_s: if glide_s > 0.0 { glide_s } else { 0.035 },
-                slur: true,
-                tie: gp.tie_next,
-                strum,
-                express: BTreeMap::new(),
-                cc: Vec::new(),
-                bend: None,
-                ks: None,
-                voicing_group: second_vid.0,
-            });
-            second_tones.push(ToneAtom {
-                id,
-                pitch: pspec,
-                velocity,
-                tie_from: Some(TieFrom {
-                    prev_tone: first_ids[i],
-                    glide: Seconds(if glide_s > 0.0 { glide_s } else { 0.035 }),
-                }),
-            });
-        }
-        events.push(ScoreEvent::Voicing {
-            voicing_id: second_vid,
-            at: second_at,
-            dur: second_dur,
-            tones: second_tones,
-            strum,
-            gate,
-        });
-        return second_ids;
-    }
-
-    let voicing_id = alloc_def_id(next_def_id);
-    let mut tones = Vec::with_capacity(pitches.len());
-    let mut out_ids = Vec::with_capacity(pitches.len());
-    let eff_vel = if is_mute { velocity * 0.3 } else { velocity };
-    let eff_gate = if is_mute { 0.15 } else { gate };
-    for (i, gp) in pitches.iter().enumerate() {
-        let id = alloc_def_id(next_def_id);
-        let tie_from = prev_tone_ids.get(i).map(|&prev_tone| TieFrom {
-            prev_tone,
-            glide: Seconds(glide_s),
-        });
-        out_ids.push(id);
-        let pspec = lower_pitch_atom(&gp.from, part_id, at, spine);
-        attach_meta(id, tone_meta);
-        pat_notes.push(PatternNote {
-            at_ticks: at.0,
-            dur_ticks: dur.0,
-            pitch: pspec.clone(),
-            velocity: eff_vel,
-            gate: eff_gate,
-            tag: String::new(),
-            tags: Vec::new(),
-            articulation: ann.articulation.clone().unwrap_or_default(),
-            glide_s,
-            slur: ann.slur,
-            tie: gp.tie_next,
-            strum: if is_mute { None } else { strum },
-            express: BTreeMap::new(),
-            cc: ann.cc.clone(),
-            bend: ann.bend,
-            ks: ann.ks,
-            voicing_group: voicing_id.0,
-        });
-        tones.push(ToneAtom {
-            id,
-            pitch: pspec,
-            velocity: eff_vel,
-            tie_from,
-        });
-    }
-    events.push(ScoreEvent::Voicing {
-        voicing_id,
-        at,
-        dur,
-        tones,
-        strum: if is_mute { None } else { strum },
-        gate: eff_gate,
-    });
-    out_ids
-}
-
-fn lower_pitch_atom(
-    atom: &PitchAtom,
-    part_id: &str,
-    tick: ScoreTick,
-    spine: &FormSpine,
-) -> PitchSpec {
-    match atom {
-        PitchAtom::Scientific { midi, .. } => PitchSpec::Midi(*midi),
-        PitchAtom::Mute(_) => PitchSpec::Midi(40.0),
-        PitchAtom::ChordDegree {
-            degree,
-            accidental,
-            octave,
-            ..
-        } => {
-            if *accidental == 0
-                && (*degree == 1 || *degree == 3 || *degree == 5 || *degree == 7 || *degree == 9)
-            {
-                let idx = match *degree {
-                    1 => 0,
-                    3 => 1,
-                    5 => 2,
-                    7 => 3,
-                    9 => 4,
-                    _ => 0,
-                };
-                if spine.chord_at(part_id, tick).is_some() {
-                    return PitchSpec::ChordDegree {
-                        degree: idx,
-                        octave: *octave,
-                    };
-                }
-            }
-            if let Some(key) = spine.key {
-                let zero_based = (*degree as i16) - 1;
-                return PitchSpec::Midi(key.degree_to_midi(zero_based, *accidental, *octave));
-            }
-            const MAJ: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
-            let z = (*degree as i32 - 1).rem_euclid(7) as usize;
-            let oct_shift = (*degree as i32 - 1).div_euclid(7);
-            let midi = (*octave as i32 + 1 + oct_shift) * 12 + MAJ[z] + *accidental as i32;
-            PitchSpec::Midi(midi as f64)
-        }
-    }
-}
-
-fn duration_to_ticks(d: DurationSpec) -> ScoreTick {
-    ScoreTick::from_beats_exact(d.beats_numer, d.beats_denom).unwrap_or_else(|_| {
-        let ticks = ((d.beats_numer as f64 / d.beats_denom.max(1) as f64) * CANONICAL_PPQ as f64)
-            .round() as i64;
-        ScoreTick(ticks.max(1))
-    })
-}
-
 fn part_kind_to_voice_mode(kind: &PartKind) -> VoiceMode {
     match kind {
         PartKind::Poly | PartKind::Drums => VoiceMode::Poly,
@@ -4007,12 +3305,6 @@ fn tempo_spec_to_curve(
             }
         }
     }
-}
-
-fn alloc_def_id(next: &mut u64) -> DefId {
-    let id = *next;
-    *next += 1;
-    DefId(id)
 }
 
 // ============================================================================
@@ -5310,7 +4602,7 @@ fn split_kit_part_by_pads(
         for tone in tones {
             let midi = match tone.pitch {
                 PitchSpec::Midi(m) => m.round().clamp(0.0, 127.0) as u8,
-                PitchSpec::ChordDegree { .. } => continue,
+                PitchSpec::ChordDegree { .. } | PitchSpec::Degree { .. } => continue,
             };
             if let Some(pad_indices) = midi_to_pads.get(&midi) {
                 for &pad_idx in pad_indices {

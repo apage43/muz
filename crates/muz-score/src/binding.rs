@@ -3,7 +3,7 @@
 
 use crate::eval::Value;
 use muz_syntax::*;
-use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
+use muz_types::{ByteSpan, CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, Meter};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a part name was expected.
@@ -110,6 +110,25 @@ pub enum BindIssue {
     },
     /// A chord symbol produced by a `harmony` splice does not parse.
     BadChord { text: String },
+    /// `@name` on a note is not an articulation the score knows.
+    UnknownAnnotation { name: String, candidates: Vec<String> },
+    /// `@vel(...)` outside 0..1 (or 0%..100%).
+    VelocityOutOfRange { found: f64 },
+    /// A `drums` lane name that maps to no drum sound.
+    UnknownDrumLane { lane: String, candidates: Vec<String> },
+    /// A drum lane whose step count does not divide its bar evenly.
+    UnevenDrumSteps {
+        lane: String,
+        steps: u32,
+        meter: Meter,
+    },
+    /// A `^n` degree note where the part has no chord.
+    DegreeWithoutChord {
+        part: String,
+        /// Where the note was placed, as a phrase: "section `a#1`", "the form".
+        place: String,
+        bar: u32,
+    },
 }
 
 impl BindIssue {
@@ -152,6 +171,11 @@ impl BindIssue {
             Self::SpineEval { .. } => "E0380",
             Self::SpineType { .. } => "E0381",
             Self::BadChord { .. } => "E0382",
+            Self::UnknownAnnotation { .. } => "E0377",
+            Self::VelocityOutOfRange { .. } => "E0378",
+            Self::UnknownDrumLane { .. } => "E0379",
+            Self::UnevenDrumSteps { .. } => "W0314",
+            Self::DegreeWithoutChord { .. } => "E0383",
         }
     }
 
@@ -302,6 +326,27 @@ impl BindIssue {
                 found,
             } => format!("{item} must be {expected}, found {found}"),
             Self::BadChord { text } => format!("`{text}` is not a chord symbol"),
+            Self::UnknownAnnotation { name, candidates } => {
+                format!("unknown note annotation `@{name}`{}", hint(candidates))
+            }
+            Self::VelocityOutOfRange { found } => {
+                format!("`@vel` takes 0..1 or 0%..100%, found {found}")
+            }
+            Self::UnknownDrumLane { lane, candidates } => {
+                format!("unknown drum lane `{lane}`{}", hint(candidates))
+            }
+            Self::UnevenDrumSteps { lane, steps, meter } => {
+                let step_beats = meter.bar_ticks().0 as f64 / *steps as f64 / CANONICAL_PPQ as f64;
+                let text = format!("{step_beats:.3}");
+                let beats = text.trim_end_matches('0').trim_end_matches('.');
+                format!(
+                    "drum lane `{lane}` divides a {}/{} bar into {steps} steps of {beats} beats; check for a missing or extra step",
+                    meter.beats, meter.unit
+                )
+            }
+            Self::DegreeWithoutChord { part, place, bar } => format!(
+                "part `{part}` uses `^` degree notes in bar {bar} of {place}, where no chord is active; add `harmony` there or write pitches"
+            ),
         }
     }
 

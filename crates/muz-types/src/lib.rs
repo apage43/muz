@@ -438,7 +438,30 @@ mod schema {
         }
     }
 
+    /// Length of the ring-out after the last bar when the piece declares no `tail`.
+    pub const DEFAULT_TAIL_SECONDS: f64 = 4.5;
+
     impl FormSpine {
+        /// Where the tail ends: the end of the last section plus the declared
+        /// `tail` (or [`DEFAULT_TAIL_SECONDS`]), at the tempo the form ends in.
+        pub fn tail_end_tick(&self) -> ScoreTick {
+            let Some(last) = self.sections.last() else {
+                return ScoreTick::ZERO;
+            };
+            let tail_s = self
+                .tail_s
+                .filter(|t| t.is_finite() && *t >= 0.0)
+                .unwrap_or(DEFAULT_TAIL_SECONDS);
+            let bpm = match &last.tempo {
+                TempoCurve::ConstantBpm(bpm) => *bpm,
+                TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
+                TempoCurve::PiecewisePoints(points) => points.last().map_or(120.0, |p| p.1),
+            };
+            let bpm = if bpm.is_finite() && bpm > 0.0 { bpm } else { 120.0 };
+            let ticks = (tail_s * bpm / 60.0 * CANONICAL_PPQ as f64).round() as i64;
+            ScoreTick(last.span.end.0 + ticks)
+        }
+
         pub fn meter_at(&self, part_id: &str, tick: ScoreTick) -> Option<Meter> {
             let sec = self
                 .sections

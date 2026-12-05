@@ -5,6 +5,11 @@ use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
 use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
 use crate::perf_meta::{ExpressCurve, PerformModifier, ScoreGesture, articulation_effect};
 use crate::PitchSpec;
+use crate::binding::{BindIssue, value_kind};
+use crate::score_lower::{
+    ScoreFrame, ScoreIssueKind, drum_lane_midi, drum_steps_fit, is_articulation,
+    unknown_annotation, unknown_drum_lane,
+};
 use muz_sema::{
     CompiledPatch, builtin_device_specs, expr_dotted_name, normalize_unit_value,
     resolve_builtin_type_id,
@@ -137,6 +142,16 @@ impl PatternNote {
             PitchSpec::ChordDegree { degree, octave } => {
                 ((octave as i32 + 1) * 12 + (degree as i32) * 2) as f64
             }
+            // Before placement a degree has no chord; read it in C major.
+            PitchSpec::Degree {
+                degree,
+                accidental,
+                octave,
+            } => muz_types::KeySignature {
+                root: muz_types::PitchClass::C,
+                mode: muz_types::KeyMode::Major,
+            }
+            .degree_to_midi(degree as i16 - 1, accidental, octave),
         }
     }
 
@@ -1162,7 +1177,7 @@ impl Evaluator {
                 self.current_module.clone(),
             )),
             ExprKind::Score(sb) => self.eval_score_block(sb, locals),
-            ExprKind::Drums(db) => Ok(Value::pattern(self.eval_drums_block(db))),
+            ExprKind::Drums(db) => self.eval_drums_block(db).map(Value::pattern),
             ExprKind::Block { stmts, tail } => self.eval_block(stmts, tail.as_deref(), locals),
             ExprKind::If {
                 cond,
@@ -4506,7 +4521,20 @@ impl Evaluator {
         score: &ScoreBlock,
         locals: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
-        let bar_ticks = self.default_meter.bar_ticks().0;
+        let mut frame = ScoreFrame::value();
+        self.eval_score_block_framed(score, locals, &mut frame)
+            .map(Value::pattern)
+    }
+
+    /// Reads `score { ... }` notation into a pattern. This is the one lowering
+    /// of score notation, shared by part blocks and pattern values; `frame`
+    /// says which (see [`crate::score_lower`]).
+    pub fn eval_score_block_framed(
+        &mut self,
+        score: &ScoreBlock,
+        locals: &BTreeMap<String, Value>,
+        frame: &mut ScoreFrame,
+    ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
         let mut current_dur: i64 = CANONICAL_PPQ;
         let mut current_vel: f32 = 0.80;
@@ -4520,6 +4548,8 @@ impl Evaluator {
                 for bar in &seg.bars {
                     bar_number += 1;
                     let bar_start = cursor;
+                    let meter = frame.grid.meter_at(bar_start, self.default_meter);
+                    let bar_ticks = meter.bar_ticks().0;
                     let literal = literal_bar_ticks(bar, current_dur);
                     for item in &bar.items {
                         match item {
@@ -4541,16 +4571,20 @@ impl Evaluator {
                                 if let Some(d) = duration {
                                     current_dur = duration_spec_to_ticks(*d);
                                 }
-                                let ann = self.eval_note_annotations(annotations, current_vel, locals)?;
+                                let ann = self.eval_note_annotations(
+                                    annotations,
+                                    current_vel,
+                                    locals,
+                                    frame,
+                                )?;
                                 current_vel = ann.vel;
-                                let vg = self.alloc_group();
                                 self.push_gliding_pattern_notes(
                                     std::slice::from_ref(pitch),
                                     cursor,
                                     current_dur,
                                     &ann,
                                     in_slur,
-                                    vg,
+                                    frame,
                                     &mut notes,
                                 );
                                 if *slur_start {
@@ -4572,16 +4606,20 @@ impl Evaluator {
                                 if let Some(d) = duration {
                                     current_dur = duration_spec_to_ticks(*d);
                                 }
-                                let ann = self.eval_note_annotations(annotations, current_vel, locals)?;
+                                let ann = self.eval_note_annotations(
+                                    annotations,
+                                    current_vel,
+                                    locals,
+                                    frame,
+                                )?;
                                 current_vel = ann.vel;
-                                let vg = self.alloc_group();
                                 self.push_gliding_pattern_notes(
                                     pitches,
                                     cursor,
                                     current_dur,
                                     &ann,
                                     in_slur,
-                                    vg,
+                                    frame,
                                     &mut notes,
                                 );
                                 if *slur_start {
@@ -4593,85 +4631,77 @@ impl Evaluator {
                                 cursor += current_dur;
                             }
                             ScoreItem::Interpolation { expr, .. } => {
-                                let val = self.eval_expr(expr, locals)?;
-                                match val {
-                                    Value::Pattern(p) => {
-                                        let base_vg = self.alloc_group();
-                                        for mut n in p.notes.iter().cloned() {
-                                            n.at_ticks += cursor;
-                                            n.voicing_group = base_vg.wrapping_add(n.voicing_group);
-                                            notes.push(n);
-                                        }
-                                        for mut g in p.gestures.iter().cloned() {
-                                            shift_gesture_mut(&mut g, cursor);
-                                            gestures.push(g);
-                                        }
-                                        cursor += p.span_ticks;
+                                let val = match self.eval_expr(expr, locals) {
+                                    Ok(val) => val,
+                                    Err(msg) => {
+                                        frame.issue(expr.span, ScoreIssueKind::Eval(msg))?;
+                                        continue;
                                     }
-                                    Value::Num { value, .. } => {
-                                        let vg = self.alloc_group();
+                                };
+                                let pitches: Option<Vec<f64>> = match &val {
+                                    Value::Num { value, .. } => Some(vec![*value]),
+                                    Value::List(xs) => {
+                                        xs.iter().map(Value::as_pitch_midi).collect()
+                                    }
+                                    _ => None,
+                                };
+                                if let Value::Pattern(p) = val {
+                                    let base_vg = self.alloc_group();
+                                    for mut n in p.notes.iter().cloned() {
+                                        n.at_ticks += cursor;
+                                        n.voicing_group = base_vg.wrapping_add(n.voicing_group);
+                                        notes.push(n);
+                                    }
+                                    for mut g in p.gestures.iter().cloned() {
+                                        shift_gesture_mut(&mut g, cursor);
+                                        gestures.push(g);
+                                    }
+                                    cursor += p.span_ticks;
+                                } else if let Some(pitches) = pitches {
+                                    let vg = self.alloc_group();
+                                    for m in pitches {
                                         notes.push(PatternNote {
                                             at_ticks: cursor,
                                             dur_ticks: current_dur,
-                                            pitch: PitchSpec::Midi(value),
+                                            pitch: PitchSpec::Midi(m),
                                             velocity: current_vel,
-                                            gate: 0.92,
+                                            gate: frame.default_gate,
                                             tag: String::new(),
                                             tags: Vec::new(),
                                             articulation: String::new(),
                                             glide_s: 0.0,
                                             slur: in_slur,
                                             tie: false,
-                                            strum: None,
+                                            strum: frame.strum,
                                             express: BTreeMap::new(),
                                             cc: Vec::new(),
                                             bend: None,
                                             ks: None,
                                             voicing_group: vg,
                                         });
-                                        cursor += current_dur;
                                     }
-                                    Value::List(xs) => {
-                                        let vg = self.alloc_group();
-                                        for x in xs.iter() {
-                                            if let Some(m) = x.as_pitch_midi() {
-                                                notes.push(PatternNote {
-                                                    at_ticks: cursor,
-                                                    dur_ticks: current_dur,
-                                                    pitch: PitchSpec::Midi(m),
-                                                    velocity: current_vel,
-                                                    gate: 0.92,
-                                                    tag: String::new(),
-                                                    tags: Vec::new(),
-                                                    articulation: String::new(),
-                                                    glide_s: 0.0,
-                                                    slur: in_slur,
-                                                    tie: false,
-                                                    strum: None,
-                                                    express: BTreeMap::new(),
-                                                    cc: Vec::new(),
-                                                    bend: None,
-                                                    ks: None,
-                                                    voicing_group: vg,
-                                                });
-                                            }
-                                        }
-                                        cursor += current_dur;
-                                    }
-                                    _ => {}
+                                    cursor += current_dur;
+                                } else {
+                                    let issue = BindIssue::SpliceType {
+                                        found: value_kind(&val),
+                                    };
+                                    frame.bind(expr.span, issue)?;
                                 }
                             }
                         }
                     }
-                    // A longer bar may be meant for a section in another meter.
+                    // A longer bar in a value may be meant for a section in another meter.
                     let length = literal.unwrap_or(cursor - bar_start);
-                    if !(length > bar_ticks && self.declared_bar_ticks.contains(&length)) {
+                    let other_meter = !frame.grid.is_placed()
+                        && length > bar_ticks
+                        && self.declared_bar_ticks.contains(&length);
+                    if !other_meter {
                         let file = self.current_module.clone();
                         self.check_score_bar(
                             &file,
                             bar,
                             bar_number,
-                            self.default_meter,
+                            meter,
                             literal,
                             cursor - bar_start,
                         );
@@ -4684,51 +4714,92 @@ impl Evaluator {
             }
         }
 
-        Ok(Value::pattern(PatternVal {
+        Ok(PatternVal {
             notes,
             span_ticks: cursor,
             gestures,
             modifiers: Vec::new(),
-        }))
+        })
     }
 
-    pub fn eval_drums_block(&mut self, drums: &DrumsBlock) -> PatternVal {
-        let bar_ticks = self.default_meter.bar_ticks().0;
+    /// Evaluates a first-class `drums { ... }` expression into a pattern.
+    pub fn eval_drums_block(&mut self, drums: &DrumsBlock) -> Result<PatternVal, String> {
+        let mut frame = ScoreFrame::value();
+        self.eval_drums_block_framed(drums, &mut frame)
+    }
+
+    /// Reads `drums { ... }` notation into a pattern; the drum counterpart of
+    /// [`Self::eval_score_block_framed`]. Each lane divides its bar into its
+    /// steps; hits of one bar that land together form one voicing, and every
+    /// hit is tagged with its lane name.
+    pub fn eval_drums_block_framed(
+        &mut self,
+        drums: &DrumsBlock,
+        frame: &mut ScoreFrame,
+    ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
         let mut notes = Vec::new();
         for group in &drums.groups {
+            // Two rows for one lane share a bar. That is usually a second bar
+            // written without closing the first group.
+            for (i, lane) in group.lanes.iter().enumerate() {
+                if group.lanes[..i].iter().any(|l| l.name.name == lane.name.name) {
+                    let issue = BindIssue::DuplicateDrumLane {
+                        lane: lane.name.name.clone(),
+                    };
+                    self.score_warning(issue, lane.span);
+                }
+            }
             for _ in 0..group.repeat.max(1) {
+                let meter = frame.grid.meter_at(cursor, self.default_meter);
+                let bar_ticks = meter.bar_ticks().0;
+                let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
                 for lane in &group.lanes {
-                    let n_steps = lane.steps.len().max(1) as i64;
-                    let step_ticks = (bar_ticks / n_steps).max(1);
-                    let base_midi = default_drum_midi(&lane.name.name);
-                    for (idx, &(step_kind, _)) in lane.steps.iter().enumerate() {
-                        if step_kind == DrumStepKind::Rest {
-                            continue;
+                    let name = &lane.name.name;
+                    let Some(base_midi) = drum_lane_midi(name) else {
+                        if !frame.issues.iter().any(|i| i.span == lane.name.span) {
+                            frame.bind(lane.name.span, unknown_drum_lane(name))?;
                         }
+                        continue;
+                    };
+                    let n_steps = lane.steps.len().max(1);
+                    if !drum_steps_fit(n_steps, meter) {
+                        let issue = BindIssue::UnevenDrumSteps {
+                            lane: name.clone(),
+                            steps: n_steps as u32,
+                            meter,
+                        };
+                        self.score_warning(issue, lane.span);
+                    }
+                    let step_ticks = (bar_ticks / n_steps as i64).max(1);
+                    for (idx, &(step_kind, _)) in lane.steps.iter().enumerate() {
                         let (midi, vel) = match step_kind {
+                            DrumStepKind::Rest => continue,
                             DrumStepKind::Hit => (base_midi, 0.80_f32),
                             DrumStepKind::Accent => (base_midi, 0.96_f32),
-                            DrumStepKind::Open => (
-                                if lane.name.name.contains("hat") {
-                                    46.0
-                                } else {
-                                    base_midi
-                                },
-                                0.78_f32,
-                            ),
+                            DrumStepKind::Open => {
+                                let open = if name.contains("hat") { 46.0 } else { base_midi };
+                                (open, 0.78_f32)
+                            }
                             DrumStepKind::Ghost => (base_midi, 0.35_f32),
-                            DrumStepKind::Rest => unreachable!(),
                         };
-                        let vg = self.alloc_group();
+                        let at = cursor + idx as i64 * step_ticks;
+                        let vg = match voicings.get(&at) {
+                            Some(vg) => *vg,
+                            None => {
+                                let vg = self.alloc_group();
+                                voicings.insert(at, vg);
+                                vg
+                            }
+                        };
                         notes.push(PatternNote {
-                            at_ticks: cursor + idx as i64 * step_ticks,
+                            at_ticks: at,
                             dur_ticks: step_ticks,
                             pitch: PitchSpec::Midi(midi),
                             velocity: vel,
                             gate: 0.9,
-                            tag: lane.name.name.clone(),
-                            tags: vec![lane.name.name.clone()],
+                            tag: name.clone(),
+                            tags: vec![name.clone()],
                             articulation: String::new(),
                             glide_s: 0.0,
                             slur: false,
@@ -4746,11 +4817,20 @@ impl Evaluator {
             }
         }
         notes.sort_by_key(|n| n.at_ticks);
-        PatternVal {
+        Ok(PatternVal {
             notes,
             span_ticks: cursor,
             gestures: Vec::new(),
             modifiers: Vec::new(),
+        })
+    }
+
+    /// Adds a score-notation warning once per source span.
+    fn score_warning(&mut self, issue: BindIssue, span: muz_types::ByteSpan) {
+        let file = self.current_module.clone();
+        let diag = issue.diagnostic(&file, span);
+        if !self.warnings.contains(&diag) {
+            self.warnings.push(diag);
         }
     }
 
@@ -4759,74 +4839,139 @@ impl Evaluator {
         anns: &[NoteAnnotation],
         default_vel: f32,
         locals: &BTreeMap<String, Value>,
+        frame: &mut ScoreFrame,
     ) -> Result<EvalNoteAnn, String> {
         let mut out = EvalNoteAnn {
             vel: default_vel,
             glide_s: 0.0,
             gate_scale: 1.0,
-            articulation: String::new(),
+            articulations: Vec::new(),
             slur: false,
             cc: Vec::new(),
             bend: None,
             ks: None,
         };
+        let wrong = |annotation: &'static str, expected: &'static str, found: &'static str| {
+            BindIssue::AnnotationType {
+                annotation,
+                expected,
+                found,
+            }
+        };
         for ann in anns {
             match ann {
                 NoteAnnotation::Dynamic { velocity, .. } => out.vel = *velocity,
                 NoteAnnotation::Velocity { expr, .. } => {
-                    if let Some(v) = self.eval_expr(expr, locals)?.as_f64() {
-                        out.vel = (v as f32).clamp(0.0, 1.0);
+                    let Some(v) = self.annotation_arg(expr, locals, frame)? else {
+                        continue;
+                    };
+                    match v.as_f64() {
+                        Some(f) if (0.0..=1.0).contains(&f) => out.vel = f as f32,
+                        Some(found) => {
+                            frame.bind(expr.span, BindIssue::VelocityOutOfRange { found })?
+                        }
+                        None => frame.bind(expr.span, wrong("vel", "a number", value_kind(&v)))?,
                     }
                 }
                 NoteAnnotation::Glide { expr, .. } => {
-                    if let Some(v) = self.eval_expr(expr, locals)?.as_f64() {
-                        out.glide_s = v.max(0.0);
+                    let Some(v) = self.annotation_arg(expr, locals, frame)? else {
+                        continue;
+                    };
+                    match v.as_f64() {
+                        Some(f) => out.glide_s = f.max(0.0),
+                        None => frame.bind(expr.span, wrong("glide", "a time", value_kind(&v)))?,
                     }
                 }
-                NoteAnnotation::Articulation { name, args, .. } => match name.as_str() {
-                    "ks" | "keyswitch" => {
-                        if let Some(a) = args.first() {
-                            if let Some(m) = self.eval_expr(&a.value, locals)?.as_pitch_midi() {
-                                out.ks = Some(m.round().clamp(0.0, 127.0) as u8);
+                NoteAnnotation::Articulation { name, args, span } => match name.as_str() {
+                    "ks" | "keyswitch" => match args.first() {
+                        Some(a) => {
+                            let Some(v) = self.annotation_arg(&a.value, locals, frame)? else {
+                                continue;
+                            };
+                            match v.as_pitch_midi() {
+                                Some(m) => out.ks = Some(m.round().clamp(0.0, 127.0) as u8),
+                                None => frame
+                                    .bind(a.value.span, wrong("ks", "a pitch", value_kind(&v)))?,
                             }
                         }
-                    }
+                        None => frame.bind(*span, wrong("ks", "a pitch", "no argument"))?,
+                    },
                     "cc" => {
-                        if args.len() >= 2 {
-                            let c = self
-                                .eval_expr(&args[0].value, locals)?
-                                .as_f64()
-                                .unwrap_or(1.0)
-                                .clamp(0.0, 127.0) as u8;
-                            let v = self
-                                .eval_expr(&args[1].value, locals)?
-                                .as_f64()
-                                .unwrap_or(0.0) as f32;
-                            out.cc.push((c, v));
+                        let expected = "a controller number and a value";
+                        if args.len() < 2 {
+                            frame.bind(*span, wrong("cc", expected, "too few arguments"))?;
+                            continue;
+                        }
+                        let c = self.annotation_arg(&args[0].value, locals, frame)?;
+                        let val = self.annotation_arg(&args[1].value, locals, frame)?;
+                        let (Some(c), Some(val)) = (c, val) else {
+                            continue;
+                        };
+                        match (c.as_f64(), val.as_f64()) {
+                            (Some(cn), Some(v)) => {
+                                out.cc.push((cn.clamp(0.0, 127.0) as u8, v as f32))
+                            }
+                            (None, _) => frame.bind(
+                                args[0].value.span,
+                                wrong("cc", expected, value_kind(&c)),
+                            )?,
+                            (_, None) => frame.bind(
+                                args[1].value.span,
+                                wrong("cc", expected, value_kind(&val)),
+                            )?,
                         }
                     }
-                    "bend" => {
-                        if let Some(a) = args.first() {
-                            if let Some(st) = self.eval_expr(&a.value, locals)?.as_f64() {
-                                out.bend = Some(st as f32);
+                    "bend" => match args.first() {
+                        Some(a) => {
+                            let Some(v) = self.annotation_arg(&a.value, locals, frame)? else {
+                                continue;
+                            };
+                            match v.as_f64() {
+                                Some(st) => out.bend = Some(st as f32),
+                                None => frame.bind(
+                                    a.value.span,
+                                    wrong("bend", "an interval", value_kind(&v)),
+                                )?,
                             }
                         }
-                    }
-                    other => {
+                        None => frame.bind(*span, wrong("bend", "an interval", "no argument"))?,
+                    },
+                    other if is_articulation(other) => {
                         let (gscale, vscale, _) = articulation_effect(other);
                         out.gate_scale *= gscale;
                         out.vel = (out.vel * vscale).clamp(0.0, 1.0);
-                        if other == "slur" {
+                        if matches!(other.to_ascii_lowercase().as_str(), "slur" | "legato") {
                             out.slur = true;
                         }
-                        out.articulation = other.to_owned();
+                        if !out.articulations.iter().any(|a| a == other) {
+                            out.articulations.push(other.to_owned());
+                        }
                     }
+                    other => frame.bind(*span, unknown_annotation(other))?,
                 },
             }
         }
         Ok(out)
     }
 
+    /// Evaluates a note annotation argument; `None` when the failure was collected.
+    fn annotation_arg(
+        &mut self,
+        expr: &Expr,
+        locals: &BTreeMap<String, Value>,
+        frame: &mut ScoreFrame,
+    ) -> Result<Option<Value>, String> {
+        match self.eval_expr(expr, locals) {
+            Ok(v) => Ok(Some(v)),
+            Err(msg) => {
+                frame.issue(expr.span, ScoreIssueKind::Eval(msg))?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Adds the notes of one note or chord. A pitch written `a~>b` glides: the
+    /// first half holds `a` and the second half slurs to `b`.
     #[allow(clippy::too_many_arguments)]
     fn push_gliding_pattern_notes(
         &mut self,
@@ -4835,51 +4980,81 @@ impl Evaluator {
         dur: i64,
         ann: &EvalNoteAnn,
         in_slur: bool,
-        vg: u64,
+        frame: &ScoreFrame,
         out: &mut Vec<PatternNote>,
     ) {
-        let is_mute = pitches.len() == 1 && matches!(pitches[0].from, PitchAtom::Mute(_));
-        let base_gate = if is_mute {
-            0.15
-        } else {
-            (0.92 * ann.gate_scale).clamp(0.05, 1.0)
+        let spec = |atom: &PitchAtom| match atom {
+            PitchAtom::Scientific { midi, .. } => PitchSpec::Midi(*midi),
+            PitchAtom::Mute(_) => PitchSpec::Midi(40.0),
+            PitchAtom::ChordDegree {
+                degree,
+                accidental,
+                octave,
+                ..
+            } => PitchSpec::Degree {
+                degree: *degree,
+                accidental: *accidental,
+                octave: *octave,
+            },
         };
-        let base_vel = if is_mute { ann.vel * 0.3 } else { ann.vel };
+        let articulation = ann.articulations.join("+");
+        let gate = (frame.default_gate * ann.gate_scale).clamp(0.05, 1.0);
+        let note = |pitch: PitchSpec, at: i64, dur: i64, vg: u64| PatternNote {
+            at_ticks: at,
+            dur_ticks: dur,
+            pitch,
+            velocity: ann.vel,
+            gate,
+            tag: String::new(),
+            tags: Vec::new(),
+            articulation: articulation.clone(),
+            glide_s: ann.glide_s,
+            slur: in_slur || ann.slur,
+            tie: false,
+            strum: frame.strum,
+            express: BTreeMap::new(),
+            cc: ann.cc.clone(),
+            bend: ann.bend,
+            ks: ann.ks,
+            voicing_group: vg,
+        };
+        if pitches.iter().any(|p| p.to.is_some()) {
+            let half = (dur / 2).max(1);
+            let first_vg = self.alloc_group();
+            let second_vg = self.alloc_group();
+            let glide = if ann.glide_s > 0.0 { ann.glide_s } else { 0.035 };
+            for gp in pitches {
+                out.push(PatternNote {
+                    gate: 1.0,
+                    tie: true,
+                    ..note(spec(&gp.from), at, half, first_vg)
+                });
+            }
+            for gp in pitches {
+                let target = gp.to.as_ref().unwrap_or(&gp.from);
+                out.push(PatternNote {
+                    glide_s: glide,
+                    slur: true,
+                    tie: gp.tie_next,
+                    cc: Vec::new(),
+                    bend: None,
+                    ks: None,
+                    ..note(spec(target), at + half, (dur - half).max(1), second_vg)
+                });
+            }
+            return;
+        }
+        let vg = self.alloc_group();
+        let is_mute = pitches.len() == 1 && matches!(pitches[0].from, PitchAtom::Mute(_));
         for gp in pitches {
-            let p_spec = match &gp.from {
-                PitchAtom::Scientific { midi, .. } => PitchSpec::Midi(*midi),
-                PitchAtom::Mute(_) => PitchSpec::Midi(40.0),
-                PitchAtom::ChordDegree { degree, octave, .. } => PitchSpec::ChordDegree {
-                    degree: match *degree {
-                        1 => 0,
-                        3 => 1,
-                        5 => 2,
-                        7 => 3,
-                        9 => 4,
-                        _ => (*degree - 1).max(0),
-                    },
-                    octave: *octave,
-                },
-            };
-            out.push(PatternNote {
-                at_ticks: at,
-                dur_ticks: dur,
-                pitch: p_spec,
-                velocity: base_vel,
-                gate: base_gate,
-                tag: String::new(),
-                tags: Vec::new(),
-                articulation: ann.articulation.clone(),
-                glide_s: ann.glide_s,
-                slur: in_slur || ann.slur,
-                tie: gp.tie_next,
-                strum: None,
-                express: BTreeMap::new(),
-                cc: ann.cc.clone(),
-                bend: ann.bend,
-                ks: ann.ks,
-                voicing_group: vg,
-            });
+            let mut n = note(spec(&gp.from), at, dur, vg);
+            n.tie = gp.tie_next;
+            if is_mute {
+                n.velocity *= 0.3;
+                n.gate = 0.15;
+                n.strum = None;
+            }
+            out.push(n);
         }
     }
 
@@ -4911,7 +5086,8 @@ struct EvalNoteAnn {
     vel: f32,
     glide_s: f64,
     gate_scale: f32,
-    articulation: String,
+    /// Every articulation written on the note, in order.
+    articulations: Vec<String>,
     slur: bool,
     cc: Vec<(u8, f32)>,
     bend: Option<f32>,

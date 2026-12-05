@@ -10,6 +10,7 @@ pub mod lens;
 pub mod lyrics;
 pub mod perf_meta;
 pub mod pronunciation;
+pub mod score_lower;
 
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
@@ -85,7 +86,16 @@ pub fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> Device
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PitchSpec {
     Midi(f64),
+    /// Zero-based index into the active chord's members (a sketch coordinate).
     ChordDegree { degree: i8, octave: i8 },
+    /// A written `^n` degree note: `degree` is the `n` as written, resolved
+    /// against the chord active where the note is placed (see
+    /// [`score_lower::degree_midi`]). Compiled score events never hold it.
+    Degree {
+        degree: i8,
+        accidental: i8,
+        octave: i8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,6 +161,13 @@ impl ScoreEvent {
                         PitchSpec::ChordDegree { degree, octave } => {
                             mix(&[2, degree as u8, octave as u8]);
                         }
+                        PitchSpec::Degree {
+                            degree,
+                            accidental,
+                            octave,
+                        } => {
+                            mix(&[4, degree as u8, accidental as u8, octave as u8]);
+                        }
                     }
                     mix(&t.velocity.to_bits().to_le_bytes());
                     if let Some(tie) = t.tie_from {
@@ -199,6 +216,18 @@ pub fn resolve_pitch(
             let idx = (degree as isize).rem_euclid(pcs.len() as isize) as usize;
             let oct_shift = (degree as isize).div_euclid(pcs.len() as isize) as i32;
             Ok(((octave as i32 + 1 + oct_shift) * 12 + pcs[idx] as i32) as f64)
+        }
+        PitchSpec::Degree {
+            degree,
+            accidental,
+            octave,
+        } => {
+            let chord = spine
+                .chord_at(part_id, tick)
+                .ok_or("no active chord at tick")?;
+            Ok(score_lower::degree_midi(
+                chord, spine.key, degree, accidental, octave,
+            ))
         }
     }
 }
