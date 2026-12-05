@@ -104,7 +104,8 @@ pub enum ErrorCode {
     WorkerSpawn,
     /// The job ran and returned an error (compile error, missing file, ...).
     TargetFailed,
-    /// Malformed or unsupported request, or a store error.
+    /// Malformed or unsupported request, or an untyped store error. Typed store errors
+    /// travel as `Other` with their `StoreError::code()`.
     Request,
     Other(String),
 }
@@ -163,6 +164,10 @@ impl ErrorCode {
                 FenceError::ActiveAgentLease { .. } => Self::ActiveAgentLease,
                 FenceError::DirtySourceTreeMismatch => Self::DirtySourceTreeMismatch,
             };
+        }
+        // Store refusals keep their own typed code (`store.collision`, `store.param_anchor`, ...).
+        if let Some(store) = err.downcast_ref::<crate::store::StoreError>() {
+            return Self::Other(store.code().to_owned());
         }
         match err.downcast_ref::<DaemonError>() {
             Some(DaemonError::ClientIdInUse { .. }) => Self::ClientIdInUse,

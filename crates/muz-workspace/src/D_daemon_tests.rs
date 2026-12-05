@@ -242,7 +242,7 @@ fn duplicate_op_id_is_ignored_and_retried_records_are_idempotent() -> Result<()>
     };
     assert_eq!(
         code(state.handle(A, stage(1, edit, 7, &changed))),
-        "daemon.request"
+        "store.collision"
     );
     let note = NoteRecord {
         ulid: generate_ulid(),
@@ -265,7 +265,7 @@ fn duplicate_op_id_is_ignored_and_retried_records_are_idempotent() -> Result<()>
     };
     assert_eq!(
         code(state.handle(B, DaemonRequest::RecordNote { note: other })),
-        "daemon.request"
+        "store.collision"
     );
     Ok(())
 }
