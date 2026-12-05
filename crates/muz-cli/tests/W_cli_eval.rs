@@ -1,0 +1,150 @@
+//! `mz eval`: values are shown even when checks fail, and one expression can
+//! be printed on its own.
+
+#![allow(non_snake_case)]
+
+mod W_cli_common;
+
+use W_cli_common::{Project, piece};
+
+fn failing_piece() -> String {
+    piece(
+        "evals",
+        "c4:q e4:q g4:q c5:q",
+        "let xs = [1, 2, 3]\ncheck len(xs) > 5, \"need more points\"\n",
+    )
+}
+
+#[test]
+fn eval_shows_values_and_the_failing_checks_and_succeeds() {
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    let text = p.mz(&["eval", "evals.mz"]);
+    assert!(text.ok, "{}", text.all());
+    assert!(text.stdout.contains("piece: evals"));
+    assert!(text.stdout.contains("failing checks:"), "{}", text.stdout);
+    assert!(
+        text.stdout
+            .contains("error[check:assert]: need more points: `3 > 5` is false"),
+        "{}",
+        text.stdout
+    );
+
+    let json = p.mz(&["eval", "--json", "evals.mz"]);
+    assert!(json.ok, "{}", json.all());
+    let doc: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(doc["piece"], "evals");
+    let failing = doc["failing_checks"].as_array().expect("failing_checks");
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    let assertion = &failing[0]["detail"]["Assertion"];
+    assert_eq!(assertion["message"], "need more points");
+    assert_eq!(assertion["comparison"]["lhs"], "3");
+    assert_eq!(assertion["comparison"]["rhs"], "5");
+
+    // `mz check` stays the gate.
+    assert!(!p.mz(&["check", "evals.mz"]).ok);
+}
+
+#[test]
+fn eval_prints_one_expression() {
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    let run = p.mz(&["eval", "evals.mz", "len(xs) * 2"]);
+    assert!(run.ok, "{}", run.all());
+    assert_eq!(run.stdout.trim(), "6");
+
+    // Bindings, parts and builtins of the file are in scope; units are kept.
+    let run = p.mz(&["eval", "evals.mz", "map(xs, fn(x) => x * 1beats)"]);
+    assert_eq!(
+        run.stdout.trim(),
+        "[1beats, 2beats, 3beats]",
+        "{}",
+        run.all()
+    );
+    let run = p.mz(&["eval", "evals.mz", "len(notes(lead))"]);
+    assert_eq!(run.stdout.trim(), "4", "{}", run.all());
+
+    let run = p.mz(&[
+        "eval",
+        "--json",
+        "evals.mz",
+        "{n: len(xs), at: 2beats, xs: xs}",
+    ]);
+    assert!(run.ok, "{}", run.all());
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(value, serde_json::json!({"n": 3, "at": 2, "xs": [1, 2, 3]}));
+}
+
+#[test]
+fn a_failing_expression_points_into_the_expression() {
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    for (expr, code, carets) in [
+        ("nope + 1", "E0320", "^^^^"),
+        ("1 +", "E0114", "^"),
+        ("1 / 0", "E0334", "^^^^^"),
+    ] {
+        let run = p.mz(&["eval", "evals.mz", expr]);
+        assert!(!run.ok, "`{expr}` succeeded: {}", run.all());
+        assert!(
+            run.stderr.contains(&format!("error[{code}]")),
+            "{}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("  --> <eval>:1:"), "{}", run.stderr);
+        assert!(
+            run.stderr.contains(&format!(" | {expr}\n")),
+            "{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.lines().any(|l| l.trim_end().ends_with(carets)),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn a_directory_piece_evaluates_in_its_piece_file() {
+    let p = Project::new();
+    std::fs::create_dir(p.path("proj")).unwrap();
+    p.write(
+        "proj/piece.mz",
+        &piece("dirp", "c4:w", "let level = -3dB\n"),
+    );
+    let run = p.mz(&["eval", "proj", "level * 2"]);
+    assert!(run.ok, "{}", run.all());
+    assert_eq!(run.stdout.trim(), "-6dB");
+}
+
+#[test]
+fn curves_and_devices_print_their_contents() {
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    let curve = "curve([[0beats, 400Hz], [4beats, 2000Hz]])";
+    let run = p.mz(&["eval", "evals.mz", curve]);
+    assert!(run.ok, "{}", run.all());
+    assert_eq!(
+        run.stdout.trim(),
+        "<curve linear: [[0beats, 400Hz], [4beats, 2000Hz]]>"
+    );
+    let run = p.mz(&["eval", "--json", "evals.mz", curve]);
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    assert_eq!(value["points"], serde_json::json!([[0, 400], [4, 2000]]));
+
+    // Note fields stored as `f32` read as written, not as their widening.
+    let run = p.mz(&["eval", "--json", "evals.mz", "notes(lead)[0]"]);
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    assert_eq!(value["velocity"], serde_json::json!(0.8), "{value}");
+
+    let run = p.mz(&[
+        "eval",
+        "--json",
+        "evals.mz",
+        "synth.studio(cutoff_hz = 1234Hz)",
+    ]);
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    assert_eq!(value["type_id"], "synth.studio");
+    assert_eq!(value["params"]["cutoff_hz"], serde_json::json!(1234));
+}

@@ -1,6 +1,11 @@
+mod cli_check;
+mod cli_diag;
+mod cli_eval;
+mod cli_kernels;
 mod render_profile;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+pub use cli_diag::render_diagnostics;
 use muz_gates::{
     AcousticCheckInput, AudioMeasurements, StaticCheckInput, attach_baseline_deltas,
     evaluate_acoustic_checks, evaluate_static_checks,
@@ -19,7 +24,8 @@ use muz_proto::{
 use muz_render::{
     Checkpoints, DEFAULT_SAMPLE_RATE, Exactness, PrepareOptions, PreparedRender, RenderError,
     RenderOutput, RenderRequest, RenderWarning, SectionMode, Selection, VocalFallback, VocalPolicy,
-    acoustic_bus_targets, ensure_renderable_topology, synthesize_vocal_part,
+    acoustic_bus_targets, ensure_renderable_topology, is_external_plugin_device,
+    synthesize_vocal_part,
 };
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
@@ -70,10 +76,16 @@ enum Command {
         /// Emit structured JSON metrics instead of a human-readable summary/table
         #[arg(long)]
         json: bool,
+        /// Reference recording that `stem_null` rules on TARGET compare against
+        /// (repeatable); implies `--audio`
+        #[arg(long = "reference", value_name = "TARGET=WAV")]
+        references: Vec<String>,
     },
     /// Evaluate `.mz` expressions or inspect resolved score/performance structures
     Eval {
         path: PathBuf,
+        /// Print the value of this expression, evaluated in the piece's file
+        expr: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -246,6 +258,7 @@ fn main() -> Result<()> {
             baseline,
             save_baseline,
             json,
+            references,
         } => {
             let opts = CheckOptions {
                 audio,
@@ -255,6 +268,10 @@ fn main() -> Result<()> {
                 json,
                 vocals: VocalFallback::from_env(),
                 checkpoints: Checkpoints::Default,
+                references: references
+                    .iter()
+                    .map(|spec| cli_check::parse_reference_spec(spec))
+                    .collect::<Result<_>>()?,
             };
             let (report, failed) = run_check_with_options(&path, &opts)?;
             println!("{report}");
@@ -262,8 +279,11 @@ fn main() -> Result<()> {
                 bail!("one or more verification checks failed");
             }
         }
-        Command::Eval { path, json } => {
-            let out = run_eval(&path, json)?;
+        Command::Eval { path, expr, json } => {
+            let out = match expr {
+                Some(expr) => cli_eval::run_eval_expr(&path, &expr, json)?,
+                None => run_eval(&path, json)?,
+            };
             println!("{out}");
         }
         Command::Fmt { check, paths } => {
@@ -479,6 +499,8 @@ pub struct CheckOptions<'a> {
     pub vocals: VocalFallback,
     /// Where exact section renders keep their checkpoints.
     pub checkpoints: Checkpoints,
+    /// `stem_null` reference recordings by check target; implies `--audio`.
+    pub references: Vec<(String, PathBuf)>,
 }
 
 pub fn run_check(path: &Path) -> Result<String> {
@@ -489,67 +511,23 @@ pub fn run_check(path: &Path) -> Result<String> {
     Ok(report)
 }
 
-fn format_static_check_warning(w: &GateMetric) -> String {
-    let sec_suffix = w
-        .section
-        .as_deref()
-        .map(|s| format!(" in section `{s}`"))
-        .unwrap_or_default();
-    if w.gate_id == "target.unresolved" {
-        format!(
-            "warning[check:{}]: target `{}`{sec_suffix} did not match any part or bound track",
-            w.gate_id, w.target
-        )
-    } else if let Some(threshold) = w.threshold {
-        format!(
-            "warning[check:{}]: target `{}`{sec_suffix} reported static check warning (value={:.3}, threshold={:.3})",
-            w.gate_id, w.target, w.value, threshold
-        )
-    } else {
-        format!(
-            "warning[check:{}]: target `{}`{sec_suffix} reported static check warning (value={:.3})",
-            w.gate_id, w.target, w.value
-        )
-    }
-}
-
-/// Compile warnings as `--json` rows: gate `compile.<code>`, target
-/// `<file>:<line>`. They are not part of saved baselines.
-fn compile_warning_metrics(warnings: &[Diagnostic]) -> Vec<GateMetric> {
-    warnings
-        .iter()
-        .map(|d| {
-            let (line, _, _) = source_location(&d.file, d.span.start as usize);
-            let file = Path::new(&d.file)
-                .file_name()
-                .map_or_else(|| d.file.clone(), |n| n.to_string_lossy().into_owned());
-            GateMetric {
-                gate_id: format!("compile.{}", d.code),
-                target: format!("{file}:{line}"),
-                section: None,
-                value: 1.0,
-                baseline_delta: None,
-                threshold: Some(0.0),
-                severity: GateSeverity::Warn,
-                location: Some(muz_types::SourceLocation {
-                    file: d.file.clone(),
-                    span: d.span,
-                }),
-                detail: None,
-            }
-        })
-        .collect()
-}
-
 pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
-    let ws = compile_or_report(path)?;
+    let run_audio = opts.audio
+        || opts.section.is_some()
+        || opts.baseline.is_some()
+        || opts.save_baseline.is_some()
+        || !opts.references.is_empty();
+    // Warnings are printed once: in the report (or as `--json` rows) for a
+    // static check, on stderr beside an acoustic report table.
+    let warnings_to_stderr = run_audio && !opts.json;
+    let ws = compile_workspace(path, warnings_to_stderr)?;
     // What performing the parts refuses or changes unasked is reported like a
     // compile diagnostic: errors stop the check, warnings join the report.
     let (perform_errors, perform_warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
         muz_perform::performance_diagnostics(&ws)
             .into_iter()
             .partition(|d| d.severity == DiagnosticSeverity::Error);
-    if !perform_warnings.is_empty() {
+    if warnings_to_stderr && !perform_warnings.is_empty() {
         eprintln!("{}", render_diagnostics(&perform_warnings));
     }
     if !perform_errors.is_empty() {
@@ -559,95 +537,76 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             perform_errors.len()
         );
     }
-    let compile_warnings: Vec<Diagnostic> = ws
+    let mut compile_warnings: Vec<Diagnostic> = ws
         .warnings
         .iter()
         .cloned()
         .chain(perform_warnings)
         .collect();
     let topo = ensure_renderable_topology(&ws);
-    let run_audio = opts.audio
-        || opts.section.is_some()
-        || opts.baseline.is_some()
-        || opts.save_baseline.is_some();
+    let mut metrics = static_check_metrics(&ws, &topo)?;
 
-    let mut performed_by_part = BTreeMap::new();
-    for (part_id, part) in &ws.parts {
-        let tones = lower_part(part, &topo.spine)
-            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
-        let allocs = allocate_voices(&tones);
-        performed_by_part.insert(part_id.clone(), (tones, allocs));
-    }
-
-    let mut metrics = evaluate_static_checks(&StaticCheckInput {
-        topology: &topo,
-        parts: &ws.parts,
-        performed: &performed_by_part,
-        assertions: &ws.check_assertions,
-        root_dir: &ws.root_dir,
-    });
-    append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
+    let references = cli_check::load_references(&opts.references, &topo, DEFAULT_SAMPLE_RATE)?;
 
     if !run_audio {
-        for m in &mut metrics {
-            m.value = sanitize_json_f64(m.value);
-            m.threshold = m.threshold.map(sanitize_json_f64);
-        }
-        let warnings: Vec<&GateMetric> = metrics
-            .iter()
-            .filter(|m| m.severity == GateSeverity::Warn)
-            .collect();
-        let failures: Vec<&GateMetric> = metrics
-            .iter()
-            .filter(|m| m.severity == GateSeverity::Fail)
-            .collect();
-        let failed = !failures.is_empty();
+        // Build every device once, as the render would: a missing external
+        // asset is a warning, any other device that cannot be built an error.
+        let (kernel_errors, kernel_warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
+            cli_kernels::kernel_diagnostics(
+                &ws,
+                &topo,
+                DEFAULT_SAMPLE_RATE,
+                is_external_plugin_device,
+            )
+            .into_iter()
+            .partition(|d| d.severity == DiagnosticSeverity::Error);
+        compile_warnings.extend(kernel_warnings);
+        let failed =
+            !kernel_errors.is_empty() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
         if opts.json {
-            metrics.extend(compile_warning_metrics(&compile_warnings));
-            return Ok((serde_json::to_string_pretty(&metrics)?, failed));
+            metrics.extend(cli_check::diagnostic_metrics(&compile_warnings));
+            metrics.extend(cli_check::diagnostic_metrics(&kernel_errors));
+            return Ok((cli_check::metrics_json_string(&metrics)?, failed));
         }
-        let mut warn_lines = Vec::with_capacity(warnings.len() + 1);
-        if !compile_warnings.is_empty() {
-            // Already on stderr from compilation; repeated here for the report.
-            warn_lines.push(render_diagnostics(&compile_warnings));
+        let mut lines = Vec::new();
+        let diagnostics: Vec<Diagnostic> = compile_warnings
+            .iter()
+            .chain(&kernel_errors)
+            .cloned()
+            .collect();
+        if !diagnostics.is_empty() {
+            lines.push(render_diagnostics(&diagnostics));
         }
-        for w in &warnings {
-            let line = format_static_check_warning(w);
-            eprintln!("{line}");
-            warn_lines.push(line);
+        // Warnings first, then failures, each once.
+        let bounds = cli_check::RuleBounds::of(&topo);
+        for severity in [GateSeverity::Warn, GateSeverity::Fail] {
+            lines.extend(
+                metrics
+                    .iter()
+                    .filter(|m| m.severity == severity)
+                    .map(|m| cli_check::metric_report(m, &bounds)),
+            );
         }
         if failed {
-            let mut err_lines = Vec::with_capacity(warn_lines.len() + failures.len());
-            err_lines.extend(warn_lines);
-            for f in &failures {
-                let line = format!(
-                    "error[check:{}]: target `{}` failed static check (value={:.3}, threshold={:?})",
-                    f.gate_id, f.target, f.value, f.threshold
-                );
-                eprintln!("{line}");
-                err_lines.push(line);
-            }
-            return Ok((err_lines.join("\n"), true));
+            return Ok((lines.join("\n"), true));
         }
         let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
-        let total_checks = ws.topology.gates.len() + ws.check_assertions.len();
         let summary = format!(
-            "ok: {} ({} file{}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {} checks)",
+            "ok: {} ({}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {})",
             ws.topology.piece_name,
-            ws.loaded_files.len(),
-            if ws.loaded_files.len() == 1 { "" } else { "s" },
+            cli_check::counted(ws.loaded_files.len(), "file"),
             ws.topology.spine.sections.len(),
             ws.parts.len(),
             total_voicings,
             ws.patches.len(),
             ws.topology.tracks.len(),
-            total_checks,
+            cli_check::counted(
+                cli_check::rule_count(&ws.topology, &ws.check_assertions),
+                "check rule"
+            ),
         );
-        if warn_lines.is_empty() {
-            return Ok((summary, false));
-        }
-        warn_lines.push(summary);
-        return Ok((warn_lines.join("\n"), false));
+        lines.push(summary);
+        return Ok((lines.join("\n"), false));
     }
 
     // Audio mode: render the master, every track stem and the buses acoustic
@@ -692,24 +651,15 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     drop(prepared);
     if let Some(output) = rendered {
         emit_render_warnings(&output.warnings);
-        measure_check_render(output, &topo, resolved_section, &mut metrics);
-    }
-
-    // Clamp non-finite telemetry/check values (e.g. +inf Mid/Side on dual-mono mixes)
-    // so JSON baselines serialize as finite numbers rather than `null`.
-    for m in &mut metrics {
-        m.value = sanitize_json_f64(m.value);
-        m.threshold = m.threshold.map(sanitize_json_f64);
+        measure_check_render(output, &topo, resolved_section, &references, &mut metrics);
     }
 
     if let Some(bp) = opts.baseline {
         let raw = std::fs::read_to_string(bp)
             .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
-        let prev: Vec<GateMetric> = serde_json::from_str(&raw)?;
+        let prev = cli_check::metrics_from_json(&raw)
+            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
         attach_baseline_deltas(&mut metrics, &prev);
-        for m in &mut metrics {
-            m.baseline_delta = m.baseline_delta.map(sanitize_json_f64);
-        }
     }
 
     if let Some(sp) = opts.save_baseline {
@@ -718,42 +668,39 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(sp, serde_json::to_string_pretty(&metrics)?)?;
+        std::fs::write(sp, cli_check::metrics_json_string(&metrics)?)?;
     }
 
     let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if opts.json {
-        metrics.extend(compile_warning_metrics(&compile_warnings));
-        return Ok((serde_json::to_string_pretty(&metrics)?, failed));
+        metrics.extend(cli_check::diagnostic_metrics(&compile_warnings));
+        return Ok((cli_check::metrics_json_string(&metrics)?, failed));
     }
 
-    let mut table = String::new();
-    table.push_str(&format!(
-        "check report: {} (section: {})\n",
-        topo.piece_name,
-        resolved_section.unwrap_or("full")
-    ));
-    table.push_str("| Status | Target | Check | Value | Delta | Threshold |\n");
-    table.push_str("| --- | --- | --- | --- | --- | --- |\n");
-    for m in &metrics {
-        let badge = match m.severity {
-            GateSeverity::Pass => "PASS",
-            GateSeverity::Info => "INFO",
-            GateSeverity::Warn => "WARN",
-            GateSeverity::Fail => "FAIL",
-        };
-        let delta_str = m
-            .baseline_delta
-            .map_or_else(|| "-".to_owned(), |d| format!("{d:+.2}"));
-        let thresh_str = m
-            .threshold
-            .map_or_else(|| "-".to_owned(), |t| format!("{t:.2}"));
-        table.push_str(&format!(
-            "| {badge:<4} | {} | {} | {:.2} | {delta_str} | {thresh_str} |\n",
-            m.target, m.gate_id, m.value
-        ));
+    let bounds = cli_check::RuleBounds::of(&topo);
+    let table = cli_check::metrics_table(&metrics, &bounds, &topo.piece_name, resolved_section);
+    Ok((table, failed))
+}
+
+/// The score and performance rules and `check <expr>` assertions of `ws`,
+/// judged on the topology that would be rendered.
+fn static_check_metrics(ws: &CompiledWorkspace, topo: &SessionTopology) -> Result<Vec<GateMetric>> {
+    let mut performed_by_part = BTreeMap::new();
+    for (part_id, part) in &ws.parts {
+        let tones = lower_part(part, &topo.spine)
+            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+        let allocs = allocate_voices(&tones);
+        performed_by_part.insert(part_id.clone(), (tones, allocs));
     }
-    Ok((table.trim_end().to_owned(), failed))
+    let mut metrics = evaluate_static_checks(&StaticCheckInput {
+        topology: topo,
+        parts: &ws.parts,
+        performed: &performed_by_part,
+        assertions: &ws.check_assertions,
+        root_dir: &ws.root_dir,
+    });
+    append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
+    Ok(metrics)
 }
 
 /// Runs the acoustic checks on a check render and appends the master's
@@ -762,6 +709,7 @@ fn measure_check_render(
     output: RenderOutput,
     topo: &SessionTopology,
     resolved_section: Option<&str>,
+    references: &BTreeMap<String, muz_gates::StereoSignal>,
     metrics: &mut Vec<GateMetric>,
 ) {
     let RenderOutput {
@@ -779,7 +727,7 @@ fn measure_check_render(
         sample_rate: DEFAULT_SAMPLE_RATE,
         master: (&master_l, &master_r),
         stems: &stems,
-        references: &BTreeMap::new(),
+        references,
     }));
 
     // Always append core master acoustic telemetry rows so engineers have full visibility
@@ -1440,14 +1388,6 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
     }
 }
 
-fn sanitize_json_f64(v: f64) -> f64 {
-    if v.is_nan() {
-        0.0
-    } else {
-        v.clamp(-240.0, 240.0)
-    }
-}
-
 fn parse_viewport_size(spec: &str) -> Result<(u32, u32)> {
     let (w_str, h_str) = spec
         .split_once('x')
@@ -1970,8 +1910,16 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
 
 pub fn run_eval(path: &Path, json: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
+    // Failing checks are shown, not enforced: `mz check` is the gate.
+    let topo = ensure_renderable_topology(&ws);
+    let bounds = cli_check::RuleBounds::of(&topo);
+    let failing: Vec<GateMetric> = static_check_metrics(&ws, &topo)?
+        .into_iter()
+        .filter(|m| m.severity == GateSeverity::Fail)
+        .collect();
     if json {
-        let payload = build_eval_json(&ws)?;
+        let mut payload = build_eval_json(&ws)?;
+        payload["failing_checks"] = cli_check::metrics_to_json(&failing)?;
         return Ok(serde_json::to_string_pretty(&payload)?);
     }
 
@@ -2045,6 +1993,13 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
                 tr.send_gain_db,
                 tr.insert_nodes.len()
             ));
+        }
+    }
+    if !failing.is_empty() {
+        out.push_str("failing checks:\n");
+        for m in &failing {
+            out.push_str(&cli_check::metric_report(m, &bounds));
+            out.push('\n');
         }
     }
     Ok(out.trim_end().to_owned())
@@ -2123,9 +2078,16 @@ fn collect_mz_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 fn compile_or_report(path: &Path) -> Result<CompiledWorkspace> {
+    compile_workspace(path, true)
+}
+
+/// Compiles `path`. Errors are printed to stderr and fail; warnings are
+/// printed to stderr only when `warnings_to_stderr` is set (otherwise the
+/// caller reports them).
+fn compile_workspace(path: &Path, warnings_to_stderr: bool) -> Result<CompiledWorkspace> {
     match compile_target(path) {
         Ok(ws) => {
-            if !ws.warnings.is_empty() {
+            if warnings_to_stderr && !ws.warnings.is_empty() {
                 eprintln!("{}", render_diagnostics(&ws.warnings));
             }
             Ok(ws)
@@ -2136,41 +2098,6 @@ fn compile_or_report(path: &Path) -> Result<CompiledWorkspace> {
             bail!("compilation failed with {} diagnostic(s)", diags.len());
         }
     }
-}
-
-pub fn render_diagnostics(diags: &[Diagnostic]) -> String {
-    let mut out = String::new();
-    for d in diags {
-        let level = match d.severity {
-            DiagnosticSeverity::Error => "error",
-            DiagnosticSeverity::Warning => "warning",
-            DiagnosticSeverity::Note => "note",
-        };
-        let (line, col, snippet) = source_location(&d.file, d.span.start as usize);
-        out.push_str(&format!("{level}[{}]: {}\n", d.code, d.message));
-        out.push_str(&format!("  --> {}:{}:{}\n", d.file, line, col));
-        if let Some(line_text) = snippet {
-            out.push_str(&format!("   |\n{line:>2} | {line_text}\n   |\n"));
-        }
-    }
-    out.trim_end().to_owned()
-}
-
-fn source_location(file: &str, byte_offset: usize) -> (usize, usize, Option<String>) {
-    let Ok(src) = std::fs::read_to_string(file) else {
-        return (1, 1, None);
-    };
-    let clamped = byte_offset.min(src.len());
-    let prefix = &src[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
-    let col = clamped.saturating_sub(line_start) + 1;
-    let line_end = src[line_start..]
-        .find('\n')
-        .map_or(src.len(), |rel| line_start + rel);
-    Some(src[line_start..line_end].to_owned())
-        .map(|s| (line, col, Some(s)))
-        .unwrap()
 }
 
 #[cfg(test)]

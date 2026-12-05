@@ -43,7 +43,7 @@ fn lufs_rows(piece: &Path, section: Option<&str>, store: &Path) -> (Vec<GateMetr
         },
     )
     .unwrap();
-    let rows: Vec<GateMetric> = serde_json::from_str(&json).unwrap();
+    let rows: Vec<GateMetric> = crate::cli_check::metrics_from_json(&json).unwrap();
     (
         rows.into_iter()
             .filter(|m| m.target == "master" && m.gate_id == "lufs")
@@ -203,7 +203,7 @@ fn non_finite_audio_fails_render_with_its_source_and_fails_check() {
         )
         .expect("a check reports the render failure as a failed check");
         assert!(failed);
-        let rows: Vec<GateMetric> = serde_json::from_str(&json).unwrap();
+        let rows: Vec<GateMetric> = crate::cli_check::metrics_from_json(&json).unwrap();
         let row = rows
             .iter()
             .find(|m| m.gate_id == "render.non_finite")

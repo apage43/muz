@@ -24,7 +24,7 @@ pub use assets::asset_source_digest;
 pub use error::{PluginSubstitute, RenderError, RenderWarning};
 pub use prepare::{
     LivePlugins, LiveRender, PerformFailures, PluginLoader, PrepareOptions, PreparedRender,
-    VocalFallback, VocalPolicy, synthesize_vocal_part,
+    VocalFallback, VocalPolicy, is_external_plugin_device, synthesize_vocal_part,
 };
 pub use render::{
     Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOutput, RenderProgress, RenderRequest,

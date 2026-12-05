@@ -189,7 +189,8 @@ pub struct PreparedRender {
     pub vocal_nodes: BTreeSet<NodeId>,
 }
 
-pub(crate) fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
+/// True when `dev` is hosted from an external plugin bundle rather than built in.
+pub fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
     dev.plugin_bundle_id
         .as_deref()
         .is_some_and(|s| !s.is_empty())

@@ -209,7 +209,7 @@ fn check(piece: &Path, section: Option<&str>, checkpoints: &Path) -> (Vec<GateMe
         },
     )
     .unwrap();
-    (serde_json::from_str(&json).unwrap(), failed)
+    (crate::cli_check::metrics_from_json(&json).unwrap(), failed)
 }
 
 fn row<'a>(rows: &'a [GateMetric], target: &str, gate: &str) -> Option<&'a GateMetric> {

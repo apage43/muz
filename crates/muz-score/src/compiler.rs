@@ -644,29 +644,18 @@ fn compile_loaded_sources_with_imports(
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    // A scoped thread, so the compile can borrow `memo`; the caller waits for it.
-    let result = std::thread::scope(|scope| {
-        let spawned = std::thread::Builder::new()
-            .name("mz-eval".to_owned())
-            .stack_size(DEEP_EVAL_STACK_BYTES)
-            .spawn_scoped(scope, {
-                let target_path = target_path.clone();
-                move || {
-                    compile_on_this_thread(
-                        root_dir,
-                        target_path,
-                        loaded_files,
-                        sources,
-                        import_map,
-                        memo,
-                    )
-                }
-            });
-        spawned.map(|handle| {
-            handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
+    let result = on_deep_stack({
+        let target_path = target_path.clone();
+        move || {
+            compile_on_this_thread(
+                root_dir,
+                target_path,
+                loaded_files,
+                sources,
+                import_map,
+                memo,
+            )
+        }
     });
     match result {
         Ok(compiled) => compiled,
@@ -675,6 +664,32 @@ fn compile_loaded_sources_with_imports(
             format!("could not start the evaluation thread: {e}"),
         )]),
     }
+}
+
+thread_local! {
+    /// Set on a thread [`on_deep_stack`] started.
+    static ON_DEEP_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on a thread with [`DEEP_EVAL_STACK_BYTES`] of stack and waits for it; on
+/// such a thread already, runs it in place. The thread is scoped, so `f` may borrow
+/// from the caller.
+pub(crate) fn on_deep_stack<R: Send>(f: impl FnOnce() -> R + Send) -> std::io::Result<R> {
+    if ON_DEEP_STACK.with(std::cell::Cell::get) {
+        return Ok(f());
+    }
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("mz-eval".to_owned())
+            .stack_size(DEEP_EVAL_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                ON_DEEP_STACK.with(|on| on.set(true));
+                f()
+            })?;
+        Ok(handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
 }
 
 fn compile_on_this_thread(
@@ -2531,6 +2546,8 @@ fn compile_pass(
         }
     }
     diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
+    // `mz eval <file> <expr>`: the expression sees what the target file sees.
+    crate::eval_probe::run_pending(&mut eval, target_path, loaded_files);
 
     if !diagnostics.is_empty() {
         return Err(diagnostics);
