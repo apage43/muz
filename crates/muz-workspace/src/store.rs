@@ -234,6 +234,15 @@ fn first_error(diagnostics: &[Diagnostic]) -> String {
         .unwrap_or_default()
 }
 
+/// How a message names a record's compile entry: the root directory itself is the empty path.
+fn entry_name(file: &Path) -> String {
+    if file.as_os_str().is_empty() {
+        "the project".to_owned()
+    } else {
+        file.display().to_string()
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let code = self.code();
@@ -296,13 +305,13 @@ impl fmt::Display for StoreError {
             Self::BaseDoesNotCompile { file, diagnostics } => write!(
                 f,
                 "{code}: {} does not compile before the change: {}",
-                file.display(),
+                entry_name(file),
                 first_error(diagnostics)
             ),
             Self::EditedProjectDoesNotCompile { file, diagnostics } => write!(
                 f,
                 "{code}: the change would break {}: {}",
-                file.display(),
+                entry_name(file),
                 first_error(diagnostics)
             ),
             Self::HardLinked { file, links } => write!(

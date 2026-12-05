@@ -212,9 +212,16 @@ impl fmt::Display for ErrorCode {
 }
 
 pub(crate) fn error_response(err: anyhow::Error) -> DaemonResponse {
+    let code = ErrorCode::of(&err);
+    let message = format!("{err:#}");
+    // A store error's text starts with its code, which travels in `code` already.
+    let message = match message.strip_prefix(&format!("{code}: ")) {
+        Some(rest) if matches!(code, ErrorCode::Other(_)) => rest.to_owned(),
+        _ => message,
+    };
     DaemonResponse::Error {
-        code: ErrorCode::of(&err).as_str().into(),
-        message: format!("{err:#}"),
+        code: code.as_str().into(),
+        message,
     }
 }
 
@@ -754,7 +761,7 @@ impl Service {
 pub const COMPILE_SESSIONS: usize = 8;
 
 /// Variables whose value changes where `use "std/..."` and `use "packs/..."` resolve.
-const COMPILE_ENVIRONMENT: [&str; 3] = ["MZ_STD_DIR", "XDG_DATA_HOME", "HOME"];
+const COMPILE_ENVIRONMENT: [&str; 4] = ["MZ_STD_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "HOME"];
 
 /// One long-lived [`CompileSession`] per piece the daemon's clients compile (DESIGN 29). The
 /// daemon serves one project, but a project may hold several pieces; each keeps its own

@@ -1,3 +1,4 @@
+mod cli_changes;
 mod cli_check;
 mod cli_daemon;
 mod cli_diag;
@@ -207,9 +208,11 @@ enum Command {
         candidates: Vec<String>,
         #[arg(long)]
         answer: Option<String>,
-        #[arg(long)]
+        /// The candidate the answer picks (with `--answer`)
+        #[arg(long, requires = "answer")]
         pick: Option<String>,
-        #[arg(long)]
+        /// A comment on the answer (with `--answer`)
+        #[arg(long, requires = "answer")]
         comment: Option<String>,
         #[arg(long)]
         json: bool,
@@ -240,6 +243,11 @@ enum Command {
         path: Option<PathBuf>,
         #[command(flatten)]
         daemon: cli_daemon::DaemonFlags,
+    },
+    /// List, rebase or discard staged `.muzdesk/changes/` records
+    Changes {
+        #[command(subcommand)]
+        action: cli_changes::ChangesCommand,
     },
     /// Read bundled `mz` language and stdlib documentation topics
     Docs { topic: Option<String> },
@@ -510,6 +518,10 @@ fn main() -> Result<()> {
         } => {
             let root = resolve_collab_root(path.as_deref())?;
             let out = cli_daemon::apply(&daemon.choice(), &root, &change_ulid)?;
+            println!("{out}");
+        }
+        Command::Changes { action } => {
+            let out = cli_changes::run(action)?;
             println!("{out}");
         }
     }
@@ -1589,9 +1601,13 @@ pub fn run_request(
         if json {
             return Ok(serde_json::to_string_pretty(&ans)?);
         }
+        let what = match &pick {
+            Some(candidate) => format!("picked {candidate}"),
+            None => "comment only".to_owned(),
+        };
         return Ok(format!(
-            "recorded answer {} for request {} (chosen={:?})",
-            ans.ulid, request_ulid, pick
+            "recorded answer {} for request {request_ulid}: {what}",
+            ans.ulid
         ));
     }
     if let Some(prompt_text) = prompt {
@@ -1656,12 +1672,16 @@ pub fn run_request(
             .filter(|a| a.request_ulid == r.ulid)
             .map(|a| a.chosen_candidate_id.as_deref().unwrap_or("comment"))
             .collect::<Vec<_>>();
+        let ans_summary = if ans_summary.is_empty() {
+            "none".to_owned()
+        } else {
+            ans_summary.join(", ")
+        };
         out.push_str(&format!(
-            "  - [{}] rev={} ({} candidates, answers={:?}): {}\n",
+            "  - [{}] rev={} ({} candidates, answers: {ans_summary}): {}\n",
             r.ulid,
             r.base_revision,
             r.candidates.len(),
-            ans_summary,
             r.prompt
         ));
     }
@@ -1712,6 +1732,9 @@ pub fn run_stage_param(
 }
 
 pub fn run_apply(root: &Path, change_ulid: &str) -> Result<String> {
+    if let Some(report) = cli_changes::already_applied(root, change_ulid)? {
+        return Ok(report);
+    }
     let t0 = std::time::Instant::now();
     let store = CollaborationStore::open(root)?;
     let new_rev = store.apply_staged_change(change_ulid, 0, None)?;

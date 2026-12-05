@@ -1,4 +1,4 @@
-//! Daemon attach for `mz apply`, `mz render`, `mz check --audio`, `mz stems` and
+//! Daemon attach for `mz apply`, `mz changes rebase`, `mz render`, `mz check --audio`, `mz stems` and
 //! `mz devices inspect` (DESIGN 22).
 //!
 //! Each command runs through the `mz-daemon` that serves its project when one is running and
@@ -120,14 +120,25 @@ pub(crate) fn render_failure(error: DaemonRenderError) -> anyhow::Error {
     }
 }
 
+/// The daemon session that edits the collaboration store at `root` for `command`, or `None`
+/// to edit in this process.
+pub(crate) fn attach_edit(
+    choice: &DaemonChoice,
+    root: &Path,
+    command: &str,
+) -> Result<Option<Session>> {
+    attach::attach(choice, AttachScope::Edit(root), &label(command)).map_err(attach_error)
+}
+
 /// `mz apply`: through the daemon serving `root` (fenced by its edit lease), otherwise
 /// in-process.
 pub(crate) fn apply(choice: &DaemonChoice, root: &Path, change_ulid: &str) -> Result<String> {
-    let Some(mut session) =
-        attach::attach(choice, AttachScope::Edit(root), &label("apply")).map_err(attach_error)?
-    else {
+    let Some(mut session) = attach_edit(choice, root, "apply")? else {
         return crate::run_apply(root, change_ulid);
     };
+    if let Some(report) = crate::cli_changes::already_applied(root, change_ulid)? {
+        return Ok(report);
+    }
     let t0 = std::time::Instant::now();
     let revision = session.apply_change(change_ulid)?;
     Ok(crate::apply_report(change_ulid, revision, t0))
