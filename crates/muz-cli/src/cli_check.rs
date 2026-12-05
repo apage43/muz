@@ -282,15 +282,21 @@ pub(crate) fn metrics_table(metrics: &[GateMetric], piece: &str, section: Option
         let threshold = m
             .threshold
             .map_or_else(|| "-".to_owned(), |t| format_value(unit, t));
+        // A rule that measured nothing has no value to show.
+        let value = match m.detail {
+            Some(GateDetail::Unevaluated(reason)) if reason != GateUnevaluated::NotFinite => {
+                "-".to_owned()
+            }
+            _ => format_value(unit, m.value),
+        };
         table.push_str(&format!(
-            "| {badge:<4} | {} | {} | {} | {delta} | {threshold} |\n",
-            m.target,
-            m.gate_id,
-            format_value(unit, m.value)
+            "| {badge:<4} | {} | {} | {value} | {delta} | {threshold} |\n",
+            m.target, m.gate_id,
         ));
     }
+    // Then why each warning or failure that carries a reason happened.
     for m in metrics.iter().filter(|m| {
-        m.severity == GateSeverity::Fail && matches!(m.detail, Some(GateDetail::Assertion { .. }))
+        matches!(m.severity, GateSeverity::Warn | GateSeverity::Fail) && m.detail.is_some()
     }) {
         table.push_str(&metric_report(m));
         table.push('\n');

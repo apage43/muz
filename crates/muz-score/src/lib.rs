@@ -45,6 +45,9 @@ pub fn resolve_relative_asset(root_dir: &Path, raw: &str) -> String {
     if p.is_relative() && !raw.trim().is_empty() {
         let candidate = root_dir.join(p);
         if candidate.exists() {
+            // Absolute, so a relative root (a piece named relative to the
+            // working directory) is not later read as a pack-vault path.
+            let candidate = std::path::absolute(&candidate).unwrap_or(candidate);
             return candidate.to_string_lossy().into_owned();
         }
     }
