@@ -3869,9 +3869,11 @@ impl Evaluator {
         // dropping its unit: `sin(1s)`, `sqrt(4Hz)`, `midi_to_hz(1s)`.
         let accepted: Option<(&[DimHint], &'static str)> = match name {
             "sin" | "cos" | "tan" | "atan" | "atan2" | "tanh" | "exp" | "exp2" | "log" | "ln"
-            | "log2" | "sqrt" | "pow" | "lin_to_db" | "db_of" => {
-                Some((&[DimHint::Ratio], "a plain number or a ratio (`%`)"))
-            }
+            | "log2" | "sqrt" | "pow" | "lin_to_db" | "db_of" => Some((
+                // A pitch used as a number is its MIDI note number.
+                &[DimHint::Ratio, DimHint::Pitch],
+                "a plain number, a ratio (`%`) or a pitch",
+            )),
             "midi_to_hz" => Some((&[DimHint::Pitch], "a pitch or a plain MIDI note number")),
             "hz_to_midi" => Some((&[DimHint::Hz], "a frequency (`Hz`) or a plain number of Hz")),
             "db_to_lin" | "gain_of" => {

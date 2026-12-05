@@ -22,6 +22,11 @@ fn a_pitch_minus_a_number_is_a_plain_number() {
     assert_eq!(num("let d = A4 - C4"), (9.0, DimHint::None));
     assert_eq!(num("let d = A4 * 2"), (138.0, DimHint::None));
     assert_eq!(num("let d = A4 % 12"), (9.0, DimHint::None));
+    // Functions of a plain number read a pitch as its note number.
+    let (v, dim) = num("let d = pow(2, (A4 - 57) / 12)");
+    assert!((v - 2.0).abs() < 1e-12 && dim == DimHint::None);
+    assert_eq!(num("let d = sqrt(C4 - 24)"), (6.0, DimHint::None));
+    assert_eq!(num("let d = sqrt(C4) * sqrt(C4)").0.round(), 60.0);
     // An interval still transposes a pitch.
     assert_eq!(num("let d = A4 + 2st"), (71.0, DimHint::Pitch));
     assert_eq!(num("let d = A4 - 1st"), (68.0, DimHint::Pitch));
