@@ -75,3 +75,22 @@ fn W_query_repair_a_later_declaration_reads_the_part_so_far_by_its_name() {
     );
     assert_eq!(pitches(&src, "lead"), vec![60.0, 62.0, 72.0, 74.0]);
 }
+
+/// The memo hashes the project root; a root whose name is not UTF-8 compiles like a cold
+/// compile instead of panicking.
+#[cfg(unix)]
+#[test]
+fn W_query_repair_session_under_a_root_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let dir = base.join(std::ffi::OsStr::from_bytes(b"W_query_root_\xff"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("piece.mz");
+    let src = format!("{HEAD}part lead in a : Poly {{\n  score {{ | c4:w | d4:w | }}\n}}\n");
+    std::fs::write(&file, &src).unwrap();
+    let mut s = CompileSession::new();
+    let warm = s.compile_target(&file);
+    let cold = muz_score::compile_target(&file);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(shown(&warm), shown(&cold));
+}

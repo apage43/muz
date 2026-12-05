@@ -467,12 +467,13 @@ impl BodyMemo {
         if !self.enabled {
             return;
         }
+        // The root as bytes: a path that is not UTF-8 does not serialize.
         let env = (
             spine,
             &eval.spine,
             eval.default_meter,
             &eval.declared_bar_ticks,
-            &eval.root_dir,
+            eval.root_dir.as_os_str().as_encoded_bytes(),
         );
         self.env = semantic_hash_of("part_body_env", &env).0;
     }

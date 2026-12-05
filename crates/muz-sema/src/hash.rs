@@ -169,6 +169,9 @@ pub fn item_fingerprint(item: &Item) -> Fingerprint {
 }
 
 /// Span-free semantic hash of any syntax value (or any serializable value).
+///
+/// Panics when the `Serialize` impl of `value` itself fails, as it does for a path that
+/// is not UTF-8: hash such a path as bytes.
 pub fn semantic_hash_of<T: Serialize + ?Sized>(tag: &str, value: &T) -> SemanticHash {
     let mut w = Walker::new(tag, 0, false);
     // The walker has no failure path of its own.
