@@ -220,35 +220,30 @@ fn a_part_whose_running_velocity_changed_before_the_window_still_hears_written_v
 
 #[test]
 fn computed_faders_and_pans_are_checked_against_their_compiled_value() {
-    // A computed level is replaced by the requested literal (the documented fader behaviour),
-    // but only when the record was staged from the value it compiles to.
+    // A level naming a literal is edited at that literal (DESIGN 40), but only when the record
+    // was staged from the value it compiles to.
     let base = format!("{HEAD}let lvl = -3dB\nlet p = 0.25\n");
     let cases = [
         (
             "track lead_trk = lead -> synth.studio() -> master @ lvl\n",
             param("lead_trk", "gain_db", -3.0, -4.0),
-            "master @ -4dB\n",
-        ),
-        (
-            "track lead_trk = lead -> synth.studio() -> master @ lvl - 1dB\n",
-            param("lead_trk", "gain", -4.0, -5.0),
-            "master @ -5dB\n",
+            "let lvl = -4dB\n",
         ),
         (
             "track lead_trk = lead -> synth.studio() -> master @ -3dB, pan = p\n",
             param("lead_trk", "pan", 0.25, 0.5),
-            "pan = 0.5\n",
+            "let p = 0.5\n",
         ),
         (
             "track lead_trk = lead -> synth.studio() -> fx_bus @ -3dB\nbus fx_bus = -> master @ lvl\n",
             param("fx_bus", "gain_db", -3.0, -4.0),
-            "bus fx_bus = -> master @ -4dB\n",
+            "let lvl = -4dB\n",
         ),
     ];
     for (tail, op, want) in cases {
         let src = format!("{base}{tail}");
         let out = put(&src, &op).unwrap_or_else(|e| panic!("{tail}: {e}"));
-        assert!(out.contains(want), "{tail}: {out}");
+        assert!(out.contains(want) && out.contains(tail), "{tail}: {out}");
         verify_param_written(&ws(&out), &out, &op).unwrap();
         let stale = ParamOverrideOp {
             from_value: op.from_value + 1.0,

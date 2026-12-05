@@ -1700,7 +1700,7 @@ track f = p -> synth.studio() -> master
     }
 
     #[test]
-    fn parameter_override_replaces_a_computed_fader_with_a_db_literal() {
+    fn parameter_override_edits_the_literal_a_fader_reference_names() {
         let src = "let levels = { lead: -6dB }\ntrack a = p -> synth.studio() -> master @ levels.lead, pan = 0.2\n";
         let op = ParamOverrideOp {
             node_path: "a".into(),
@@ -1713,7 +1713,10 @@ track f = p -> synth.studio() -> master
             part_id: "a".into(),
         };
         let out = put_param_iso(src, &op, &owner, None).expect("fader override applies");
-        assert_eq!(out.updated_source, src.replace("@ levels.lead", "@ -3.5dB"));
+        assert_eq!(
+            out.updated_source,
+            src.replace("lead: -6dB", "lead: -3.5dB")
+        );
     }
 
     #[test]
