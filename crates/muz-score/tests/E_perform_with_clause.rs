@@ -64,7 +64,7 @@ fn modifier_arguments_are_checked_by_name_count_and_unit() {
     );
     assert_eq!(
         with_error("humanize(time = 3ms, time = 4ms)"),
-        ("E0324".into(), item("humanize(time = 3ms, time = 4ms)"))
+        ("E0324".into(), item("time = 4ms"))
     );
     assert_eq!(
         with_error("humanize(3ms, time = 4ms)"),

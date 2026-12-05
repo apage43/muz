@@ -12,7 +12,6 @@ pub(super) struct Tiles {
 
 impl Tiles {
     pub(super) fn new(p: &PatchProgram) -> Option<Self> {
-        use PatchOp::*;
         if p.is_fx || !p.feedback_edges.is_empty() || p.delay_line_slots != 0 {
             return None;
         }
@@ -22,62 +21,34 @@ impl Tiles {
         let mut scalar = Vec::with_capacity(p.ops.len());
         let mut values = Vec::with_capacity(p.ops.len());
         for op in &p.ops {
+            let f = footprint(op, p);
             // Delay lines, sample readers and audio inputs run per sample.
-            if matches!(
-                op,
-                ZoneReader { .. }
-                    | WaveguideString { .. }
-                    | DelayWrite { .. }
-                    | DelayRead { .. }
-                    | AudioInL
-                    | AudioInR
-            ) {
+            if f.class == Class::PerSample {
                 return None;
             }
             // Each stateful instruction must own its memory across the whole tile.
-            let span = footprint(op, p).state;
-            if let Some((slot, len)) = span {
+            if let Some((slot, len)) = f.state {
                 for used in occupied.get_mut(usize::from(slot)..usize::from(slot) + len)? {
                     if std::mem::replace(used, true) {
                         return None;
                     }
                 }
             }
-            let invariant = |scalar: &[bool], ramping: bool| {
-                let fixed = |i: u16| scalar[usize::from(i)];
-                match *op {
-                    Const(_)
-                    | DetuneRatio { .. }
-                    | NoteFreq
-                    | NoteVelocity
-                    | NoteGate
-                    | TargetFreq
-                    | SampleRate
-                    | Tempo
-                    | KeysHeld { .. }
-                    | NoteExpr { .. } => true,
-                    Param(_) => !ramping,
-                    Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) => fixed(a) && fixed(b),
-                    Abs(a)
-                    | Exp2(a)
-                    | Log2(a)
-                    | Tanh(a)
-                    | Sqrt(a)
-                    | Recip(a)
-                    | Clip { src: a, .. } => fixed(a),
-                    Clamp { src, min, max } => fixed(src) && fixed(min) && fixed(max),
-                    _ => false,
-                }
+            // Whether the instruction holds one value across a tile.
+            let invariant = |scalar: &[bool], ramping: bool| match f.class {
+                Class::Constant(_) | Class::Voice => true,
+                Class::Param(_) => !ramping,
+                Class::Pure => f.inputs().iter().all(|&i| scalar[usize::from(i)]),
+                Class::Clock | Class::Stateful | Class::PerSample => false,
             };
             scalar.push(invariant(&scalar, false));
             ramp_scalar.push(invariant(&ramp_scalar, true));
-            if let Param(idx) = *op {
-                count = count.max(idx.0 as usize + 1);
+            if let Class::Param(index) = f.class {
+                count = count.max(index + 1);
             }
             values.push(
-                [match *op {
-                    Const(x) => x,
-                    DetuneRatio { cents } => 2f32.powf(cents / 1200.),
+                [match f.class {
+                    Class::Constant(x) => x,
                     _ => 0.,
                 }; WIDTH],
             );

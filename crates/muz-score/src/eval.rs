@@ -2798,10 +2798,12 @@ impl Evaluator {
             };
             if let Some(n) = &a.name {
                 if named.insert(n.name.clone(), v).is_some() {
-                    return self.fail(EvalErrorKind::DuplicateArgument {
+                    // Located at the repeated argument, not the whole call.
+                    let r = self.fail(EvalErrorKind::DuplicateArgument {
                         callee: callee.unwrap_or("function").to_owned(),
                         name: n.name.clone(),
                     });
+                    return self.at_arg(r, Some(a.span));
                 }
             } else {
                 pos.push(v);
