@@ -100,3 +100,20 @@ fn a_bar_range_reaching_past_the_section_says_so() {
     assert!(!d.message.contains("selects no bars"), "{}", d.message);
     assert!(d.message.contains("`[bars 1..5]`"), "{}", d.message);
 }
+
+#[test]
+fn two_declarations_of_a_part_for_one_section_warn() {
+    let src = "piece twice\nmeter 4/4\nform a:1 b:1\n\
+               part lead in a : Poly { score { | c4:w | } }\n\
+               part lead in a : Poly { score { | e4:w | } }\n\
+               part pad : Poly { score { | g4:w | g4:w | } }\n\
+               part pad in b : Poly { score { | a4:w | } }\n\
+               track t = lead -> synth.studio -> master\n\
+               track u = pad -> synth.studio -> master\n";
+    let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
+    let dup: Vec<_> = ws.warnings.iter().filter(|w| w.code == "W0316").collect();
+    assert_eq!(dup.len(), 1, "{:#?}", ws.warnings);
+    assert!(dup[0].message.contains("`lead`") && dup[0].message.contains("`a#1`"));
+    // A declaration for one section under one for the whole form is not a repeat.
+    assert!(!dup[0].message.contains("`pad`"));
+}

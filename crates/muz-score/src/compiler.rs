@@ -1913,6 +1913,7 @@ fn compile_pass(
     let mut decl_sections: Vec<Vec<SectionSpine>> = Vec::with_capacity(part_decls.len());
     let mut part_levels: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
     let mut first_kind: BTreeMap<String, PartKind> = BTreeMap::new();
+    let mut placed_at: BTreeSet<(String, String, u8)> = BTreeSet::new();
     for (mod_key, p) in &part_decls {
         let secs = match &p.section {
             None => spine.sections.clone(),
@@ -1948,6 +1949,14 @@ fn compile_pass(
         for sec in &secs {
             let l = levels.entry(sec.id.clone()).or_insert(level);
             *l = (*l).max(level);
+            // Two declarations at one level in one place both sound.
+            if !placed_at.insert((p.name.name.clone(), sec.id.clone(), level)) {
+                let issue = BindIssue::DuplicatePartPlacement {
+                    part: p.name.name.clone(),
+                    section: sec.id.clone(),
+                };
+                report(issue, mod_key, p.name.span, &mut diagnostics, &mut eval);
+            }
         }
         if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
             for sec in &secs {

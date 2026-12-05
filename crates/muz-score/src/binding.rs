@@ -163,6 +163,9 @@ pub enum BindIssue {
         /// What is sung instead: the letters that are kept, or nothing.
         kept: String,
     },
+    /// Two declarations of one part at the same level (both `in verse`, or
+    /// both without `in`) cover the same section occurrence, so both sound.
+    DuplicatePartPlacement { part: String, section: String },
     /// The right-hand side of an `automate` is not what it needs to be: a
     /// ramp endpoint that is not a number, or a curve that is not a curve or
     /// has no points.
@@ -223,6 +226,7 @@ impl BindIssue {
             Self::PickupSectionClash => "E0387",
             Self::LyricNotEnglish { .. } => "W0315",
             Self::AutomationValue { .. } => "E0388",
+            Self::DuplicatePartPlacement { .. } => "W0316",
         }
     }
 
@@ -440,6 +444,9 @@ impl BindIssue {
                     )
                 }
             }
+            Self::DuplicatePartPlacement { part, section } => format!(
+                "part `{part}` is declared again for section `{section}`, so both declarations sound there; merge them, or `stack([...])` two voices in one"
+            ),
             Self::AutomationValue { expected, found } => {
                 format!("`automate` takes {expected}, found {found}")
             }
