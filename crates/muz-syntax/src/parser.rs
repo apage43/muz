@@ -740,6 +740,42 @@ impl<'a> Parser<'a> {
             .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
     }
 
+    /// A token at the start of a line that can only continue an expression (`* 2`, `+ b`,
+    /// `&& c`) is reported as E0141: a line break ends the expression on the line above, so
+    /// the operator does not join it. Returns whether it reported.
+    fn report_leading_operator(&mut self, kind: SyntaxKind, text: &str, start: usize, end: usize) -> bool {
+        let continues = is_infix_only(kind) || matches!(kind, SyntaxKind::Plus | SyntaxKind::Minus);
+        if !continues || !self.token_starts_line(start) {
+            return false;
+        }
+        self.error(
+            "E0141",
+            ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            },
+            format!(
+                "this line starts with `{text}`, but a line break ends the expression on the line above; end that line with `{text}` or wrap the whole expression in parentheses"
+            ),
+        );
+        true
+    }
+
+    /// When the source just before `start` is a number with a `%` suffix (`10% 3`), a hint
+    /// that `%` there was read as a percentage, not the remainder operator.
+    fn percent_hint(&self, start: usize) -> &'static str {
+        let before = self.src[..start].trim_end_matches([' ', '\t']);
+        let digit_before_percent = before
+            .strip_suffix('%')
+            .and_then(|b| b.as_bytes().last())
+            .is_some_and(|b| b.is_ascii_digit());
+        if digit_before_percent {
+            "; `%` directly after a number and before a space is a percentage, so for the remainder put a space before it (`a % b`)"
+        } else {
+            ""
+        }
+    }
+
     /// True when the token at `start` is the first on its line and is a keyword that begins
     /// a top-level declaration.
     fn starts_top_level_decl(&self, kind: SyntaxKind, text: &str, start: usize) -> bool {
@@ -918,17 +954,33 @@ impl<'a> Parser<'a> {
                     None
                 }
                 _ => {
-                    let suggestion = nearest_decl_keyword(text)
-                        .map(|k| format!("; did you mean `{k}`?"))
-                        .unwrap_or_default();
-                    self.error(
-                        "E0102",
-                        ByteSpan {
-                            start: start as u32,
-                            end: end as u32,
-                        },
-                        format!("unexpected token `{text}` at top level{suggestion}"),
-                    );
+                    if !items.is_empty() && self.report_leading_operator(kind, text, start, end) {
+                        // Reported as a line that tried to continue the previous one.
+                    } else if !items.is_empty() && !self.token_starts_line(start) {
+                        let hint = self.percent_hint(start);
+                        self.error(
+                            "E0102",
+                            ByteSpan {
+                                start: start as u32,
+                                end: end as u32,
+                            },
+                            format!(
+                                "unexpected token `{text}` after the end of the declaration on this line{hint}"
+                            ),
+                        );
+                    } else {
+                        let suggestion = nearest_decl_keyword(text)
+                            .map(|k| format!("; did you mean `{k}`?"))
+                            .unwrap_or_default();
+                        self.error(
+                            "E0102",
+                            ByteSpan {
+                                start: start as u32,
+                                end: end as u32,
+                            },
+                            format!("unexpected token `{text}` at top level{suggestion}"),
+                        );
+                    }
                     None
                 }
             };
@@ -1285,6 +1337,12 @@ impl<'a> Parser<'a> {
                     self.eat_normal(SyntaxKind::Semi);
                     stmts.push(Stmt::Return(val, tok.span));
                 }
+                Some(kind)
+                    if is_infix_only(kind)
+                        && !stmts.is_empty()
+                        && self.peek_normal().is_some_and(|(k, t, s, e)| {
+                            self.report_leading_operator(k, t, s, e)
+                        }) => {}
                 _ => {
                     if let Some(expr) = self.parse_expr() {
                         let has_semi = self.eat_normal(SyntaxKind::Semi).is_some();
@@ -1339,6 +1397,24 @@ impl<'a> Parser<'a> {
                 || self.src[..self.pos].ends_with(';')
             {
                 quiet = false;
+            } else if let Some((_, text, start, end)) = self.peek_normal() {
+                // Two statements on one line with nothing between them (`{ a b }`, or
+                // `{ 16% n }` where `16%` is a percentage) would silently drop the first.
+                if !quiet {
+                    let hint = self.percent_hint(start);
+                    self.error(
+                        "E0142",
+                        ByteSpan {
+                            start: start as u32,
+                            end: end as u32,
+                        },
+                        format!(
+                            "expected a line break or `;` before `{text}`; the statement before it ends here{hint}"
+                        ),
+                    );
+                }
+                quiet = true;
+                self.sync_statement(false, false);
             }
         }
         (stmts, tail)
@@ -3371,10 +3447,14 @@ impl<'a> Parser<'a> {
     fn nested(&mut self, f: impl FnOnce(&mut Self) -> Option<Expr>) -> Option<Expr> {
         if self.expr_depth >= MAX_EXPR_DEPTH {
             if !self.too_deep {
-                let p = self.peek_non_trivia_pos() as u32;
+                let p = self.peek_non_trivia_pos();
+                let end = self.peek_normal().map_or(p, |(_, _, _, e)| e);
                 self.error(
                     "E0140",
-                    ByteSpan { start: p, end: p },
+                    ByteSpan {
+                        start: p as u32,
+                        end: end as u32,
+                    },
                     format!("expression nesting is deeper than {MAX_EXPR_DEPTH} levels"),
                 );
                 self.too_deep = true;
@@ -3765,7 +3845,7 @@ impl<'a> Parser<'a> {
             self.start_node(SyntaxKind::Arg);
             // Check for named argument `<ident> = <expr>`
             let named = if let Some((kind, _, _, after_ident)) = self.peek_normal() {
-                if kind == SyntaxKind::Ident || kind.is_keyword() {
+                if kind == SyntaxKind::Ident || kind == SyntaxKind::PitchLit || kind.is_keyword() {
                     let mut p = after_ident;
                     let bytes = self.src.as_bytes();
                     while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
@@ -3782,7 +3862,7 @@ impl<'a> Parser<'a> {
             };
 
             let arg = if named {
-                let name = self.expect_ident_or_kw("argument name");
+                let name = self.expect_label("argument name");
                 self.expect_normal(SyntaxKind::Eq, "`=`");
                 let value = self.parse_arg_value(allow_prefix_cmp);
                 let span = self.finish_node();
@@ -3945,7 +4025,7 @@ impl<'a> Parser<'a> {
                 let body = if self.eat_normal(SyntaxKind::FatArrow).is_some() {
                     self.parse_expr()?
                 } else {
-                    self.parse_primary_expr()?
+                    self.nested(Self::parse_primary_expr)?
                 };
                 let span = self.finish_node();
                 Some(Expr {
@@ -4055,9 +4135,9 @@ impl<'a> Parser<'a> {
             SyntaxKind::KwIf => {
                 let tok = self.bump_normal()?;
                 let cond = self.parse_expr()?;
-                let then_branch = self.parse_primary_expr()?;
+                let then_branch = self.nested(Self::parse_primary_expr)?;
                 let else_branch = if self.eat_normal(SyntaxKind::KwElse).is_some() {
-                    self.parse_primary_expr().map(Box::new)
+                    self.nested(Self::parse_primary_expr).map(Box::new)
                 } else {
                     None
                 };
@@ -4384,6 +4464,28 @@ fn prefix_cmp_op(kind: Option<SyntaxKind>) -> Option<BinaryOp> {
         Some(SyntaxKind::GtEq) => Some(BinaryOp::GtEq),
         _ => None,
     }
+}
+
+/// Operators that can only appear between two operands, never at the start of an
+/// expression. (`-` and `+` are also unary; `<`, `>`, `<=`, `>=` also start a check-rule
+/// comparator, which is valid only inside an argument list.)
+fn is_infix_only(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::Star
+            | SyntaxKind::Slash
+            | SyntaxKind::Percent
+            | SyntaxKind::AmpAmp
+            | SyntaxKind::PipePipe
+            | SyntaxKind::EqEq
+            | SyntaxKind::NotEq
+            | SyntaxKind::Lt
+            | SyntaxKind::LtEq
+            | SyntaxKind::Gt
+            | SyntaxKind::GtEq
+            | SyntaxKind::DotDot
+            | SyntaxKind::At
+    )
 }
 
 fn bracket_delta(kind: SyntaxKind) -> i32 {
