@@ -186,7 +186,7 @@ fn sections_restore_compensation_delays_longer_than_a_block() {
         (100_850..end, true),
     ] {
         let (_, mut exec) = long_chains(&clicks).build();
-        let mut stems = BTreeMap::new();
+        let mut stems: BTreeMap<String, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
         let render = exec
             .render_exact(
                 &schedule,

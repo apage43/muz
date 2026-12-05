@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+hound = { workspace = true }
 muz-graph = { workspace = true }
 muz-kernels = { workspace = true }
 muz-perform = { workspace = true }

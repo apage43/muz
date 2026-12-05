@@ -1,9 +1,9 @@
 //! Typed render errors and warnings. Codes come from the muz-render range
 //! (E0520-E0539, W0362-W0369), plus the instrument coverage warnings
-//! W0351-W0353 whose text `coverage.rs` builds; other message text is built
-//! here and nowhere else.
+//! W0351-W0353 whose text `coverage.rs` builds and the clipped-file warning
+//! W0354; other message text is built here and nowhere else.
 
-use crate::CoverageIssue;
+use crate::{Capture, CoverageIssue};
 use muz_graph::{CheckpointIssue, CheckpointIssueKind, GraphError, GraphOutput};
 use muz_kernels::KernelError;
 use muz_perform::PerformError;
@@ -81,6 +81,13 @@ pub enum RenderError {
         reference: String,
         failure: PluginFailure,
     },
+    /// The capture sink could not take a capture (`None`: could not start
+    /// the captures over for a restarted render), a file that could not be
+    /// written for example.
+    Capture {
+        capture: Option<Capture>,
+        error: std::io::Error,
+    },
 }
 
 impl RenderError {
@@ -99,6 +106,7 @@ impl RenderError {
             Self::PluginRestart { .. } => "E0530",
             Self::Cancelled => "E0531",
             Self::Plugin { .. } => "E0532",
+            Self::Capture { .. } => "E0533",
         }
     }
 
@@ -194,6 +202,14 @@ impl std::fmt::Display for RenderError {
                 write!(f, "restarting plugin `{node}` failed: {message}")
             }
             Self::Cancelled => write!(f, "the render was cancelled"),
+            Self::Capture {
+                capture: Some(capture),
+                error,
+            } => write!(f, "writing {capture} failed: {error}"),
+            Self::Capture {
+                capture: None,
+                error,
+            } => write!(f, "starting the captures over failed: {error}"),
             Self::Plugin {
                 node,
                 reference,
@@ -276,6 +292,13 @@ pub enum RenderWarning {
     },
     /// A track's instrument does not do something its part asks for.
     Coverage(CoverageIssue),
+    /// `samples` samples written to the `bits`-bit integer file `path` were
+    /// beyond full scale and stored at full scale.
+    Clipped {
+        path: PathBuf,
+        samples: u64,
+        bits: u16,
+    },
 }
 
 /// Unanswered notes on keys the program maps, struck after keyswitches that
@@ -302,6 +325,7 @@ impl RenderWarning {
             Self::VocalPreviewUnavailable { .. } => "W0368",
             Self::UnansweredNotes { .. } => "W0369",
             Self::Coverage(issue) => issue.code(),
+            Self::Clipped { .. } => "W0354",
         }
     }
 }
@@ -412,6 +436,17 @@ impl std::fmt::Display for RenderWarning {
                 Ok(())
             }
             Self::Coverage(issue) => write!(f, "{issue}"),
+            Self::Clipped {
+                path,
+                samples,
+                bits,
+            } => write!(
+                f,
+                "{samples} sample{} written to `{}` exceeded {bits}-bit full scale and {} clipped; a 32-bit float file keeps them",
+                if *samples == 1 { "" } else { "s" },
+                path.display(),
+                if *samples == 1 { "was" } else { "were" },
+            ),
         }
     }
 }

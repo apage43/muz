@@ -93,6 +93,11 @@ pub enum GraphError {
     },
     /// A range render's progress callback asked it to stop.
     Cancelled,
+    /// A range render's capture sink refused the audio of `output` (it keeps
+    /// the reason, a write that failed for example).
+    CaptureFailed {
+        output: GraphOutput,
+    },
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {

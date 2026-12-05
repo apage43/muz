@@ -11,11 +11,10 @@ use muz_gates::{
     AcousticCheckInput, AudioMeasurements, StaticCheckInput, attach_baseline_deltas,
     evaluate_acoustic_checks, evaluate_static_checks,
 };
-use muz_graph::StereoBuffer;
 use muz_interchange::{
     DawProjectOptions, InterchangeError, export_dawproject_performed, export_smf_performed,
 };
-use muz_kernels::{builtin_device_specs, write_wav_stereo, write_wavpack_stereo};
+use muz_kernels::{builtin_device_specs, write_wav_stereo};
 use muz_perform::{allocate_voices, lower_part, lower_part_performed};
 use muz_plugins::{inspect_plugin_params, resolve_plugin};
 use muz_proto::{
@@ -23,9 +22,10 @@ use muz_proto::{
     RequestRecord,
 };
 use muz_render::{
-    Checkpoints, DEFAULT_SAMPLE_RATE, Exactness, PluginHosting, PrepareOptions, PreparedRender,
-    RenderError, RenderOutput, RenderRequest, RenderWarning, SectionMode, Selection, VocalFallback,
-    VocalPolicy, acoustic_bus_targets, ensure_renderable_topology, synthesize_vocal_part,
+    AudioFileKind, Capture, CaptureFiles, Checkpoints, DEFAULT_SAMPLE_RATE, Exactness,
+    PluginHosting, PrepareOptions, PreparedRender, RenderError, RenderOutput, RenderRequest,
+    RenderWarning, SampleFormat, SectionMode, Selection, VocalFallback, VocalPolicy,
+    acoustic_bus_targets, ensure_renderable_topology, synthesize_vocal_part, write_audio_file,
 };
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
@@ -125,6 +125,8 @@ enum Command {
         #[arg(long)]
         allow_vocal_fallback: bool,
         #[command(flatten)]
+        output: OutputFlags,
+        #[command(flatten)]
         daemon: cli_daemon::DaemonFlags,
     },
     /// Export or warm bounded WavPack stems
@@ -148,6 +150,8 @@ enum Command {
         /// built-in voice instead of failing; the output says the render used it
         #[arg(long)]
         allow_vocal_fallback: bool,
+        #[command(flatten)]
+        output: OutputFlags,
         #[command(flatten)]
         daemon: cli_daemon::DaemonFlags,
     },
@@ -337,6 +341,7 @@ fn main() -> Result<()> {
             preview,
             tail,
             allow_vocal_fallback,
+            output,
             daemon,
         } => {
             let args = RenderArgs {
@@ -347,6 +352,7 @@ fn main() -> Result<()> {
                 tail,
                 vocals: vocal_fallback(allow_vocal_fallback),
                 checkpoints: Checkpoints::Default,
+                output: output.audio(),
                 daemon: daemon.choice(),
             };
             let msg = run_render(&path, &args)?;
@@ -360,6 +366,7 @@ fn main() -> Result<()> {
             section,
             format,
             allow_vocal_fallback,
+            output,
             daemon,
         } => {
             let args = StemArgs {
@@ -370,6 +377,7 @@ fn main() -> Result<()> {
                 format,
                 vocals: vocal_fallback(allow_vocal_fallback),
                 checkpoints: Checkpoints::Default,
+                output: output.audio(),
                 daemon: daemon.choice(),
             };
             let msg = run_stems(&path, &args)?;
@@ -762,24 +770,26 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     let (rendered, topo, section_id) = match daemon.as_mut() {
         Some(session) => {
             let section_id = resolve(&topo)?;
-            let rendered = match cli_daemon::render(session, &ws, None, vocals, &request) {
-                Ok((output, warnings)) => {
-                    fallback_parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
-                    Some(output)
-                }
-                Err(error) => match error.as_failed_check(section_id.as_deref()) {
-                    Some(metric) => {
-                        eprintln!("error[{}]: {error}", error.code());
-                        metrics.push(metric);
-                        None
+            let rendered =
+                match cli_daemon::render(session, &ws, None, vocals, &request, DEFAULT_SAMPLE_RATE)
+                {
+                    Ok((output, warnings)) => {
+                        fallback_parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+                        Some(output)
                     }
-                    None => return Err(cli_daemon::render_failure(error)),
-                },
-            };
+                    Err(error) => match error.as_failed_check(section_id.as_deref()) {
+                        Some(metric) => {
+                            eprintln!("error[{}]: {error}", error.code());
+                            metrics.push(metric);
+                            None
+                        }
+                        None => return Err(cli_daemon::render_failure(error)),
+                    },
+                };
             (rendered, topo, section_id)
         }
         None => {
-            let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false, DEFAULT_SAMPLE_RATE)?;
             fallback_parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
             let section_id = resolve(&prepared.topology)?;
             let rendered = match prepared.render(&request) {
@@ -1010,9 +1020,10 @@ fn prepare_render(
     vocals: VocalPolicy,
     offline: bool,
     audition: bool,
+    sample_rate: u32,
 ) -> Result<PreparedRender> {
     let options = PrepareOptions {
-        sample_rate: DEFAULT_SAMPLE_RATE,
+        sample_rate,
         offline,
         vocals,
         audition,
@@ -1043,9 +1054,9 @@ fn prepare_render(
 }
 
 /// Says which frames a section render holds and whether they are exact.
-fn describe_section_render(output: &RenderOutput) -> Option<String> {
+fn describe_section_render(output: &RenderOutput, sample_rate: u32) -> Option<String> {
     let section = output.section.as_deref()?;
-    let seconds = |frame: u64| frame as f64 / f64::from(DEFAULT_SAMPLE_RATE);
+    let seconds = |frame: u64| frame as f64 / f64::from(sample_rate);
     let window = format!(
         "frames {}..{} ({:.2}s..{:.2}s)",
         output.start_frame,
@@ -1086,8 +1097,73 @@ pub struct RenderArgs<'a> {
     pub tail: Option<f64>,
     pub vocals: VocalFallback,
     pub checkpoints: Checkpoints,
+    pub output: AudioOutput,
     /// Where the render runs (default: in this process).
     pub daemon: muz_workspace::DaemonChoice,
+}
+
+/// The sample rate a render runs and is written at, and the sample format of
+/// the WAV files it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioOutput {
+    pub sample_rate: u32,
+    pub format: SampleFormat,
+}
+
+impl Default for AudioOutput {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            format: SampleFormat::Float32,
+        }
+    }
+}
+
+/// `--sample-rate` / `--bit-depth`.
+#[derive(Debug, Clone, Copy, clap::Args)]
+pub struct OutputFlags {
+    /// Sample rate to render and write at, in Hz
+    #[arg(long, default_value_t = DEFAULT_SAMPLE_RATE, value_parser = clap::value_parser!(u32).range(8_000..=384_000))]
+    pub sample_rate: u32,
+    /// Sample format of the WAV files written: 16-bit integer (dithered),
+    /// 24-bit integer, or 32-bit float
+    #[arg(long, value_enum, default_value_t = BitDepth::Float32)]
+    pub bit_depth: BitDepth,
+}
+
+impl OutputFlags {
+    fn audio(self) -> AudioOutput {
+        AudioOutput {
+            sample_rate: self.sample_rate,
+            format: match self.bit_depth {
+                BitDepth::Int16 => SampleFormat::Int16,
+                BitDepth::Int24 => SampleFormat::Int24,
+                BitDepth::Float32 => SampleFormat::Float32,
+            },
+        }
+    }
+}
+
+/// `--bit-depth` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum BitDepth {
+    #[value(name = "16")]
+    Int16,
+    #[value(name = "24")]
+    Int24,
+    #[value(name = "32")]
+    Float32,
+}
+
+/// W0354 for each written file that clipped.
+fn emit_clipped(path: &Path, samples: u64, format: SampleFormat) {
+    if samples > 0 {
+        emit_render_warnings(&[RenderWarning::Clipped {
+            path: path.to_owned(),
+            samples,
+            bits: format.bits(),
+        }]);
+    }
 }
 
 pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
@@ -1131,11 +1207,13 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     }
     .checkpoints(args.checkpoints.clone())
     .fresh_stem_cache(args.fresh);
+    let rate = args.output.sample_rate;
     let (output, piece_name, fallback_parts) = match daemon.as_mut() {
         Some(session) => {
             let piece_name = topo.piece_name.clone();
-            let (output, warnings) = cli_daemon::render(session, &ws, args.tail, vocals, &request)
-                .map_err(cli_daemon::render_failure)?;
+            let (output, warnings) =
+                cli_daemon::render(session, &ws, args.tail, vocals, &request, rate)
+                    .map_err(cli_daemon::render_failure)?;
             let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
             (output, piece_name, parts)
         }
@@ -1146,10 +1224,10 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
                 .filter(|m| matches!(*m, "1" | "full" | "audition"))
             {
                 let mut live =
-                    prepare_render(&ws, topo.clone(), vocals, false, mode == "audition")?;
+                    prepare_render(&ws, topo.clone(), vocals, false, mode == "audition", rate)?;
                 render_profile::measure(&mut live, mode != "1", mode == "audition")?;
             }
-            let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
             let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
             let offline_profile = profile.as_deref() == Some("offline");
             if offline_profile {
@@ -1165,21 +1243,24 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     };
 
     let (left, right) = &output.master;
-    write_wav_stereo(&out_path, DEFAULT_SAMPLE_RATE, left, right)
+    let format = args.output.format;
+    let clipped = write_audio_file(&out_path, AudioFileKind::Wav(format), rate, left, right)
         .with_context(|| format!("failed writing WAV `{}`", out_path.display()))?;
+    emit_clipped(&out_path, clipped, format);
     let peak = left
         .iter()
         .chain(right.iter())
         .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
     let mut message = format!(
-        "rendered `{piece_name}` -> {} ({} frames @ {}Hz, {:.2}s, peak {:.4})",
+        "rendered `{piece_name}` -> {} ({} frames @ {}Hz {}, {:.2}s, peak {:.4})",
         out_path.display(),
         left.len(),
-        DEFAULT_SAMPLE_RATE,
-        left.len() as f64 / f64::from(DEFAULT_SAMPLE_RATE),
+        rate,
+        describe_sample_format(format),
+        left.len() as f64 / f64::from(rate),
         peak
     );
-    if let Some(scope) = describe_section_render(&output) {
+    if let Some(scope) = describe_section_render(&output, rate) {
         message.push('\n');
         message.push_str(&scope);
     }
@@ -1201,12 +1282,20 @@ fn describe_vocal_fallback(parts: usize) -> Option<String> {
     })
 }
 
+fn describe_sample_format(format: SampleFormat) -> &'static str {
+    match format {
+        SampleFormat::Int16 => "16-bit",
+        SampleFormat::Int24 => "24-bit",
+        SampleFormat::Float32 => "32-bit float",
+    }
+}
+
 /// Audio formats `mz stems` writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum StemFormat {
-    /// 32-bit float WAV.
+    /// WAV (32-bit float unless `--bit-depth` says otherwise).
     Wav,
-    /// Lossless WavPack.
+    /// Lossless 32-bit float WavPack.
     Wavpack,
     /// Both, side by side.
     #[default]
@@ -1236,6 +1325,9 @@ pub struct StemArgs<'a> {
     pub format: StemFormat,
     pub vocals: VocalFallback,
     pub checkpoints: Checkpoints,
+    /// Sample rate, and the sample format of WAV stems (WavPack stems stay
+    /// 32-bit float).
+    pub output: AudioOutput,
     /// Where the render runs (default: in this process).
     pub daemon: muz_workspace::DaemonChoice,
 }
@@ -1298,62 +1390,105 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
         Some(section) => RenderRequest::section(section, SectionMode::Exact),
         None => RenderRequest::full(),
     }
-    .stems(tracks)
-    .buses(buses)
+    .stems(tracks.clone())
+    .buses(buses.clone())
     .checkpoints(args.checkpoints.clone());
-    let (output, fallback_parts) = match daemon.as_mut() {
-        Some(session) => {
-            let (output, warnings) = cli_daemon::render(session, &ws, None, vocals, &request)
-                .map_err(cli_daemon::render_failure)?;
-            let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
-            (output, parts)
-        }
-        None => {
-            let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
-            let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
-            let output = prepared.render(&request).map_err(render_error)?;
-            emit_render_warnings(&output.warnings);
-            (output, parts)
-        }
+    let rate = args.output.sample_rate;
+    // Each selected track and bus goes to its file(s) as it renders.
+    let wav = AudioFileKind::Wav(args.output.format);
+    let mut files = CaptureFiles::new(rate);
+    let chosen = |selection: &Selection, ids: Vec<String>| match selection {
+        Selection::None => Vec::new(),
+        Selection::All => ids,
+        Selection::Only(only) => only.iter().cloned().collect(),
     };
-
-    let write = |name: &str, (left, right): &StereoBuffer| -> Result<()> {
+    let track_ids = chosen(
+        &tracks,
+        topo.tracks.iter().map(|t| t.track_id.clone()).collect(),
+    );
+    let bus_ids = chosen(
+        &buses,
+        topo.buses.iter().map(|b| b.bus_id.clone()).collect(),
+    );
+    let captures: Vec<(Capture, String)> = track_ids
+        .iter()
+        .map(|id| (Capture::Stem(id.clone()), id.clone()))
+        .chain(
+            bus_ids
+                .iter()
+                .map(|id| (Capture::Bus(id.clone()), format!("bus_{id}"))),
+        )
+        .collect();
+    for (capture, name) in &captures {
         if args.format != StemFormat::Wav {
-            let path = stems_dir.join(format!("{name}.wv"));
-            write_wavpack_stereo(&path, DEFAULT_SAMPLE_RATE, left, right)
-                .with_context(|| format!("failed writing `{}`", path.display()))?;
+            files.target(
+                capture.clone(),
+                stems_dir.join(format!("{name}.wv")),
+                AudioFileKind::Wavpack,
+            );
         }
         if args.format != StemFormat::Wavpack {
-            let path = stems_dir.join(format!("{name}.wav"));
-            write_wav_stereo(&path, DEFAULT_SAMPLE_RATE, left, right)
-                .with_context(|| format!("failed writing `{}`", path.display()))?;
+            files.target(capture.clone(), stems_dir.join(format!("{name}.wav")), wav);
         }
-        Ok(())
+    }
+    let (section, fallback_parts, written) = match daemon.as_mut() {
+        Some(session) => {
+            let (output, warnings) = cli_daemon::render(session, &ws, None, vocals, &request, rate)
+                .map_err(cli_daemon::render_failure)?;
+            let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+            let RenderOutput {
+                section,
+                stems,
+                buses,
+                ..
+            } = output;
+            let mut sink = files;
+            for (capture, (l, r)) in stems
+                .into_iter()
+                .map(|(id, b)| (Capture::Stem(id), b))
+                .chain(buses.into_iter().map(|(id, b)| (Capture::Bus(id), b)))
+            {
+                muz_render::CaptureSink::append(&mut sink, &capture, &l, &r)
+                    .with_context(|| format!("failed writing {capture}"))?;
+            }
+            let written = sink.finish().context("failed writing stems")?;
+            (section, parts, written)
+        }
+        None => {
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
+            let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
+            let output = prepared
+                .render_streamed(&request, &mut files, &|_| true)
+                .map_err(render_error)?;
+            emit_render_warnings(&output.warnings);
+            let written = files.finish().context("failed writing stems")?;
+            (output.section, parts, written)
+        }
     };
-    for (track_id, buffer) in &output.stems {
-        write(track_id, buffer)?;
+    for file in &written {
+        let format = if file.path.extension().is_some_and(|e| e == "wav") {
+            args.output.format
+        } else {
+            SampleFormat::Float32
+        };
+        emit_clipped(&file.path, file.clipped, format);
     }
-    for (bus_id, buffer) in &output.buses {
-        write(&format!("bus_{bus_id}"), buffer)?;
-    }
+    let track_count = track_ids.len();
+    let bus_count = bus_ids.len();
 
     let format = args.format.label();
-    let scope = output
-        .section
+    let scope = section
         .as_deref()
         .map(|s| format!(" of section `{s}`"))
         .unwrap_or_default();
-    let mut message = if output.buses.is_empty() {
+    let mut message = if bus_count == 0 {
         format!(
-            "exported {} {format} stem(s){scope} to {}",
-            output.stems.len(),
+            "exported {track_count} {format} stem(s){scope} to {}",
             stems_dir.display()
         )
     } else {
         format!(
-            "exported {} track + {} bus {format} stem(s){scope} to {}",
-            output.stems.len(),
-            output.buses.len(),
+            "exported {track_count} track + {bus_count} bus {format} stem(s){scope} to {}",
             stems_dir.display()
         )
     };
@@ -1557,7 +1692,8 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
                 fallback: VocalFallback::Error,
                 ..Default::default()
             };
-            let mut prepared = prepare_render(&ws, topo.clone(), vocals, true, false)?;
+            let mut prepared =
+                prepare_render(&ws, topo.clone(), vocals, true, false, DEFAULT_SAMPLE_RATE)?;
             let output = prepared
                 .render(&RenderRequest::full().stems(Selection::All))
                 .map_err(render_error)?;

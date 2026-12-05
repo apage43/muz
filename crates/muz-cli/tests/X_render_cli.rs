@@ -312,3 +312,80 @@ fn X_render_an_expression_lane_the_instrument_ignores_is_a_warning() {
         render.all()
     );
 }
+
+/// `--sample-rate` renders at that rate and `--bit-depth` sets the WAV
+/// sample format, for `mz render` and for the stems `mz stems` streams to
+/// disk; a 16-bit file that clips says so (W0354).
+#[test]
+fn X_render_output_rate_and_bit_depth() {
+    let p = Project::new();
+    p.write(
+        "two.mz",
+        "piece two\nmeter 4/4\ntempo 120bpm\nform a:1\ntail 0s\n\n\
+         part p in a : Poly = score { | c4:h e4:h | }\n\
+         part q in a : Poly = score { | c3:w | }\n\n\
+         track lead = p -> synth.studio() -> master @ -6dB\n\
+         track loud = q -> synth.studio() -> master @ +30dB\n",
+    );
+    let spec = |name: &str| hound::WavReader::open(p.path(name)).unwrap();
+
+    let render = p.mz(&[
+        "render",
+        "two.mz",
+        "--no-daemon",
+        "-o",
+        "two.wav",
+        "--sample-rate",
+        "44100",
+        "--bit-depth",
+        "24",
+    ]);
+    assert!(render.ok, "{}", render.all());
+    assert!(
+        render.stdout.contains("@ 44100Hz 24-bit"),
+        "{}",
+        render.all()
+    );
+    let wav = spec("two.wav");
+    assert_eq!(wav.spec().sample_rate, 44_100);
+    assert_eq!(wav.spec().bits_per_sample, 24);
+    assert_eq!(wav.spec().sample_format, hound::SampleFormat::Int);
+    // One bar at 120 bpm: two seconds.
+    assert_eq!(wav.duration(), 88_200);
+    assert_eq!(
+        count(&render.stderr, "warning[W0354]"),
+        1,
+        "{}",
+        render.all()
+    );
+
+    let stems = p.mz(&[
+        "stems",
+        "two.mz",
+        "--no-daemon",
+        "-o",
+        "stems",
+        "--format",
+        "wav",
+        "--bit-depth",
+        "16",
+    ]);
+    assert!(stems.ok, "{}", stems.all());
+    for track in ["lead", "loud"] {
+        let wav = spec(&format!("stems/{track}.wav"));
+        assert_eq!(wav.spec().bits_per_sample, 16);
+        assert_eq!(wav.spec().sample_rate, 48_000);
+        assert_eq!(wav.duration(), 96_000);
+    }
+    // Only the loud stem clips.
+    assert_eq!(count(&stems.stderr, "warning[W0354]"), 1, "{}", stems.all());
+    assert!(stems.stderr.contains("loud.wav"), "{}", stems.all());
+    let left: Vec<_> = std::fs::read_dir(p.path("stems"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+
+    let bad = p.mz(&["render", "two.mz", "--no-daemon", "--sample-rate", "1000"]);
+    assert!(!bad.ok, "{}", bad.all());
+}

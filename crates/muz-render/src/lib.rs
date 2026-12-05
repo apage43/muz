@@ -11,6 +11,7 @@
 //! [`RenderWarning`]s.
 
 mod assets;
+mod capture;
 mod coverage;
 mod error;
 mod prepare;
@@ -22,6 +23,10 @@ mod topology;
 pub mod vocals;
 
 pub use assets::asset_source_digest;
+pub use capture::{
+    AudioFileKind, AudioFileWriter, Capture, CaptureFiles, CaptureSink, MemoryCaptures,
+    SampleFormat, WrittenFile, write_audio_file,
+};
 pub use coverage::{CoverageIssue, CoverageKind, instrument_coverage};
 pub use error::{KeyswitchMiss, PluginFailure, RenderError, RenderWarning};
 pub use prepare::{
@@ -59,3 +64,7 @@ mod X_render_plugin_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod X_render_coverage_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_capture_tests;

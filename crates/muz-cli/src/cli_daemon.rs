@@ -101,8 +101,9 @@ pub(crate) fn render(
     tail_s: Option<f64>,
     vocals: VocalPolicy,
     request: &RenderRequest,
+    sample_rate: u32,
 ) -> Result<(RenderOutput, Vec<JobWarning>), DaemonRenderError> {
-    match attach::render(session, ws, tail_s, vocals, request) {
+    match attach::render_watched(session, ws, tail_s, vocals, request, sample_rate, &|_| true) {
         Ok(rendered) => {
             print_warnings(&rendered.warnings);
             Ok((rendered.output, rendered.warnings))
