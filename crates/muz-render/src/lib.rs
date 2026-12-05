@@ -11,6 +11,7 @@
 //! [`RenderWarning`]s.
 
 mod assets;
+mod coverage;
 mod error;
 mod prepare;
 mod render;
@@ -21,7 +22,8 @@ mod topology;
 pub mod vocals;
 
 pub use assets::asset_source_digest;
-pub use error::{PluginFailure, RenderError, RenderWarning};
+pub use coverage::{CoverageIssue, CoverageKind, instrument_coverage};
+pub use error::{KeyswitchMiss, PluginFailure, RenderError, RenderWarning};
 pub use prepare::{
     LivePlugins, LiveRender, PerformFailures, PluginHostCommand, PluginHosting, PluginLoader,
     PrepareOptions, PreparedRender, VocalFallback, VocalPolicy, synthesize_vocal_part,
@@ -53,3 +55,7 @@ mod W_render_verify_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod X_render_plugin_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_coverage_tests;

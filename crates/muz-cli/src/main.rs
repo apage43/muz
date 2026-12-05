@@ -685,6 +685,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
                 .into_iter()
                 .partition(|d| d.severity == DiagnosticSeverity::Error);
         compile_warnings.extend(kernel_warnings);
+        compile_warnings.extend(cli_kernels::coverage_diagnostics(&ws, &topo));
         let failed =
             !kernel_errors.is_empty() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
         if opts.json {

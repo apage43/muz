@@ -1,8 +1,9 @@
 //! Render requests: the full piece, an exact section, or a section preview.
 
+use crate::coverage::SwitchedKeys;
 use crate::error::render_failure;
 use crate::{
-    PreparedRender, RenderError, RenderWarning, bus_output_node, piece_tail_policy,
+    KeyswitchMiss, PreparedRender, RenderError, RenderWarning, bus_output_node, piece_tail_policy,
     resolve_section, song_end_frame, total_piece_frames,
 };
 use muz_graph::{
@@ -426,10 +427,18 @@ impl PreparedRender {
             self.unanswered
                 .iter()
                 .filter(|(_, notes)| notes.count() > 0)
-                .map(|(device, notes)| RenderWarning::UnansweredNotes {
-                    device: device.clone(),
-                    count: notes.count(),
-                    keys: notes.keys(),
+                .map(|(device, notes)| {
+                    let keys = notes.keys();
+                    let keyswitch = self
+                        .switched
+                        .get(device)
+                        .and_then(|switched| keyswitch_miss(switched, &keys));
+                    RenderWarning::UnansweredNotes {
+                        device: device.clone(),
+                        count: notes.count(),
+                        keys,
+                        keyswitch,
+                    }
                 }),
         );
         Ok(RenderOutput {
@@ -590,6 +599,25 @@ impl PreparedRender {
             }
         }
     }
+}
+
+/// The unanswered `keys` that were struck after a keyswitch selecting no
+/// articulation, with those keyswitches.
+fn keyswitch_miss(switched: &SwitchedKeys, keys: &[u8]) -> Option<KeyswitchMiss> {
+    let mapped: Vec<u8> = keys
+        .iter()
+        .copied()
+        .filter(|key| switched.keys.contains_key(key))
+        .collect();
+    let switches: BTreeSet<u8> = mapped
+        .iter()
+        .flat_map(|key| switched.keys[key].iter().copied())
+        .collect();
+    (!mapped.is_empty()).then(|| KeyswitchMiss {
+        switches: switches.into_iter().collect(),
+        keys: mapped,
+        articulations: switched.articulations.clone(),
+    })
 }
 
 fn open_store(dir: PathBuf, warnings: &mut Vec<RenderWarning>) -> Option<CheckpointStore> {

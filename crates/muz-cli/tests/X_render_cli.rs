@@ -280,3 +280,35 @@ fn X_render_a_reference_of_another_length_is_named_as_such() {
     );
     assert!(!run.all().contains("not a finite number"), "{}", run.all());
 }
+
+/// A tuning curve on `synth.studio` (which reads no tuning lane) is W0351
+/// at the instrument expression in `mz check`, and again when it renders.
+#[test]
+fn X_render_an_expression_lane_the_instrument_ignores_is_a_warning() {
+    let p = Project::new();
+    p.write(
+        "tun.mz",
+        "piece tun\nmeter 4/4\ntempo 120bpm\nform a:1\n\n\
+         let line = score { | c4:q e4:q g4:q c5:q | }\n\
+         part pad in a : Poly = line.express({ tuning: [[0.0, 0.5], [1.0, 0.0]] })\n\n\
+         track pad_trk = pad -> synth.studio() -> master\n",
+    );
+    let check = p.mz(&["check", "tun.mz"]);
+    assert!(check.ok, "{}", check.all());
+    assert_eq!(count(&check.stdout, "warning[W0351]"), 1, "{}", check.all());
+    assert!(check.stdout.contains("`tuning`"), "{}", check.all());
+    assert!(
+        check.stdout.contains("  --> tun.mz:9:24"),
+        "{}",
+        check.all()
+    );
+
+    let render = p.mz(&["render", "tun.mz", "--no-daemon", "-o", "tun.wav"]);
+    assert!(render.ok, "{}", render.all());
+    assert_eq!(
+        count(&render.stderr, "warning[W0351]"),
+        1,
+        "{}",
+        render.all()
+    );
+}

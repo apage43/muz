@@ -1,6 +1,9 @@
 //! Typed render errors and warnings. Codes come from the muz-render range
-//! (E0520-E0539, W0360-W0369); message text is built here and nowhere else.
+//! (E0520-E0539, W0362-W0369), plus the instrument coverage warnings
+//! W0351-W0353 whose text `coverage.rs` builds; other message text is built
+//! here and nowhere else.
 
+use crate::CoverageIssue;
 use muz_graph::{CheckpointIssue, CheckpointIssueKind, GraphError, GraphOutput};
 use muz_kernels::KernelError;
 use muz_perform::PerformError;
@@ -267,7 +270,24 @@ pub enum RenderWarning {
         device: String,
         count: u64,
         keys: Vec<u8>,
+        /// When some of those keys are mapped but were struck after a
+        /// keyswitch that selects no articulation: which.
+        keyswitch: Option<KeyswitchMiss>,
     },
+    /// A track's instrument does not do something its part asks for.
+    Coverage(CoverageIssue),
+}
+
+/// Unanswered notes on keys the program maps, struck after keyswitches that
+/// select none of its articulations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyswitchMiss {
+    /// The keyswitches, ascending.
+    pub switches: Vec<u8>,
+    /// The mapped keys struck after them, ascending.
+    pub keys: Vec<u8>,
+    /// The program's keyswitches, ascending.
+    pub articulations: Vec<u8>,
 }
 
 impl RenderWarning {
@@ -281,6 +301,7 @@ impl RenderWarning {
             Self::PartNotPerformed { .. } => "W0367",
             Self::VocalPreviewUnavailable { .. } => "W0368",
             Self::UnansweredNotes { .. } => "W0369",
+            Self::Coverage(issue) => issue.code(),
         }
     }
 }
@@ -360,15 +381,37 @@ impl std::fmt::Display for RenderWarning {
                 device,
                 count,
                 keys,
-            } => write!(
-                f,
-                "`{device}` has no sample for {count} note{} it was sent, so they are silent (MIDI {})",
-                if *count == 1 { "" } else { "s" },
-                keys.iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+                keyswitch,
+            } => {
+                let join = |keys: &[u8]| {
+                    keys.iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                write!(
+                    f,
+                    "`{device}` has no sample for {count} note{} it was sent, so {} silent (MIDI {})",
+                    if *count == 1 { "" } else { "s" },
+                    if *count == 1 { "it is" } else { "they are" },
+                    join(keys)
+                )?;
+                if let Some(miss) = keyswitch {
+                    let one = miss.switches.len() == 1;
+                    write!(
+                        f,
+                        ": MIDI {} {} mapped, but struck after keyswitch{} {}, which select{} no articulation (the program's keyswitches are {})",
+                        join(&miss.keys),
+                        if miss.keys.len() == 1 { "is" } else { "are" },
+                        if one { "" } else { "es" },
+                        join(&miss.switches),
+                        if one { "s" } else { "" },
+                        join(&miss.articulations),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Coverage(issue) => write!(f, "{issue}"),
         }
     }
 }

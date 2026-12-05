@@ -1,6 +1,7 @@
 //! Building a render: performed events, kernels (external plugins, vocals,
 //! built-in devices), source digests and the executor.
 
+use crate::coverage::SwitchedKeys;
 use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
@@ -204,6 +205,10 @@ pub struct PreparedRender {
     /// Each sampled instrument's count of the notes nothing in it answered, by
     /// device path.
     pub(crate) unanswered: Vec<(String, UnansweredNotes)>,
+    /// Each instrument's keys struck after a keyswitch that selects none of
+    /// its articulations, by device path, to name the keyswitch when those
+    /// notes go unanswered.
+    pub(crate) switched: BTreeMap<String, SwitchedKeys>,
 }
 
 fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
@@ -546,6 +551,10 @@ impl PreparedRender {
             kernels.insert(dev.node_id, kernel);
         }
 
+        // What each instrument does not do with what its part sends it.
+        let coverage = crate::coverage::coverage(ws, &topology, &performed);
+        warnings.extend(coverage.issues.into_iter().map(RenderWarning::Coverage));
+
         let audition = options.audition.then(|| {
             AuditionCache::attach(
                 &topology,
@@ -571,6 +580,7 @@ impl PreparedRender {
             plugin_health,
             vocal_nodes,
             unanswered,
+            switched: coverage.switched,
         })
     }
 

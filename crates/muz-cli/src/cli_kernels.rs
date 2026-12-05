@@ -261,6 +261,33 @@ pub(crate) fn kernel_diagnostics(
     out
 }
 
+/// What each track's instrument does not do with what its part sends it
+/// (W0351-W0353: expression lanes it ignores, keyswitches that select none of
+/// its articulations, keys nothing answers), at the instrument expression.
+pub(crate) fn coverage_diagnostics(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+) -> Vec<Diagnostic> {
+    let issues = muz_render::instrument_coverage(ws, topo);
+    if issues.is_empty() {
+        return Vec::new();
+    }
+    let decls = route_decls(ws);
+    issues
+        .iter()
+        .map(|issue| {
+            let (file, span) = device_location(&decls, ws, topo, issue.node, &issue.device);
+            Diagnostic {
+                code: issue.code().to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                file,
+                span,
+                message: issue.to_string(),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
