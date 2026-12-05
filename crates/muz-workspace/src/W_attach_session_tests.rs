@@ -219,3 +219,79 @@ fn W_attach_daemon_keeps_a_bounded_session_per_piece() {
     let cold = compile(&mut session, &pieces[0]).unwrap();
     assert_eq!(cold.recompiled.reparsed_files, vec![name(&pieces[0])]);
 }
+
+/// A render worker publishes its progress in the job's capture directory; once the render
+/// ends, the region stops claiming to render and keeps the last frame reached.
+#[test]
+fn W_attach_render_worker_publishes_its_progress() {
+    let (_dir, root) = project();
+    let piece = root.join("p.mz");
+    let ws = muz_score::compile_target(&piece).unwrap();
+    let captures = tempfile::tempdir().unwrap();
+    assert_eq!(read_render_progress(captures.path()).unwrap(), None);
+    let job = render_job(
+        &ws,
+        None,
+        VocalPolicy::default(),
+        &RenderRequest::full().checkpoints(Checkpoints::Off),
+        captures.path(),
+        current_job_context().unwrap(),
+    );
+    let response = crate::worker::run_job(&root, DaemonRequest::Render(job)).unwrap();
+    let DaemonResponse::Rendered(rendered) = response else {
+        panic!("{response:?}");
+    };
+    let read = read_render_progress(captures.path()).unwrap().unwrap();
+    assert!(!read.worker_alive, "the job's writer is gone: {read:?}");
+    assert!(read.progress.frame > 0, "{read:?}");
+    assert!(read.progress.last_frame >= read.progress.frame, "{read:?}");
+    assert!(read.progress.last_frame >= rendered.end_frame, "{read:?}");
+    let reader =
+        crate::TelemetryShmReader::open(&captures.path().join(RENDER_PROGRESS_FILE)).unwrap();
+    assert!(matches!(
+        reader.read().unwrap(),
+        crate::TelemetryRead::Idle(_)
+    ));
+}
+
+/// A watcher that stops a daemon render closes the connection: the daemon stops the worker
+/// at once (not counted as a crash) and the session works again afterwards.
+#[test]
+fn W_attach_watched_daemon_render_can_be_cancelled() {
+    let (_dir, root) = project();
+    let piece = root.join("p.mz");
+    let ws = muz_score::compile_target(&piece).unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let socket = runtime.path().join("mz").join("daemon.sock");
+    let pool = SupervisedWorkerPool::new(
+        "/bin/sh",
+        vec!["-c".into(), "sleep 30".into()],
+        Duration::from_secs(60),
+    );
+    let handle = DaemonServer::bind(&root, &socket, pool)
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let mut session = Session::connect(&root, ClientConfig::new(&socket)).unwrap();
+    let watched = std::sync::atomic::AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    let result = render_watched(
+        &mut session,
+        &ws,
+        None,
+        VocalPolicy::default(),
+        &RenderRequest::full(),
+        &|progress| {
+            assert_eq!(progress, None, "this worker publishes nothing");
+            watched.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3
+        },
+    );
+    assert!(
+        matches!(result, Err(DaemonRenderError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(watched.load(std::sync::atomic::Ordering::SeqCst), 4);
+    session.ping().unwrap();
+    assert_eq!(handle.worker_crash_count(), 0);
+}

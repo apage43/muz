@@ -179,6 +179,16 @@ impl DaemonClient {
     }
 }
 
+/// Closes a session's connection from another thread, so a request blocked on it returns at
+/// once and the daemon stops the job that request started (see [`Session::interrupter`]).
+#[derive(Debug)]
+pub struct SessionInterrupt(UnixStream);
+impl SessionInterrupt {
+    pub fn interrupt(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub socket: PathBuf,
@@ -575,6 +585,20 @@ impl Session {
                 }
                 result => return result,
             }
+        }
+    }
+    /// A handle that closes this session's current connection from another thread; `None`
+    /// in-process. Connects first if the session has no connection. The leases held on the
+    /// connection go with it.
+    pub fn interrupter(&mut self) -> Result<Option<SessionInterrupt>, ClientError> {
+        if matches!(self.backend, Backend::Daemon(None)) {
+            self.reconnect()?;
+        }
+        match &self.backend {
+            Backend::Daemon(Some(conn)) => {
+                Ok(Some(SessionInterrupt(conn.reader.get_ref().try_clone()?)))
+            }
+            _ => Ok(None),
         }
     }
     pub fn ping(&mut self) -> Result<(u64, u64), ClientError> {

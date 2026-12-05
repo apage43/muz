@@ -224,7 +224,13 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
         .iter()
         .map(crate::attach::job_warning)
         .collect();
-    let output = match prepared.render(&crate::attach::render_request(job)) {
+    let progress = ProgressRegion::open(Path::new(&job.capture_dir));
+    let rendered = prepared.render_monitored(&crate::attach::render_request(job), &|p| {
+        progress.publish(p);
+        true
+    });
+    progress.finish();
+    let output = match rendered {
         Ok(output) => output,
         Err(error) => return Ok(render_failure(&ws, &error, warnings)),
     };
@@ -232,6 +238,53 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
     warnings.extend(output.warnings.iter().map(crate::attach::job_warning));
     let captures = crate::attach::write_captures(Path::new(&job.capture_dir), &output, warnings)?;
     Ok(DaemonResponse::Rendered(captures))
+}
+
+/// The render job's progress region in its capture directory
+/// ([`crate::attach::RENDER_PROGRESS_FILE`]). Progress is advisory: a region that cannot be
+/// created leaves the render running without it.
+struct ProgressRegion(Option<std::sync::Mutex<(crate::TelemetryShmWriter, std::time::Instant)>>);
+impl ProgressRegion {
+    /// How often the region is written at most.
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(10);
+    fn open(capture_dir: &Path) -> Self {
+        let path = capture_dir.join(crate::attach::RENDER_PROGRESS_FILE);
+        Self(match crate::TelemetryShmWriter::try_acquire(&path) {
+            Ok(Some(writer)) => Some(std::sync::Mutex::new((
+                writer,
+                std::time::Instant::now() - Self::EVERY,
+            ))),
+            Ok(None) | Err(_) => None,
+        })
+    }
+    fn publish(&self, progress: muz_render::RenderProgress) {
+        let Some(region) = &self.0 else {
+            return;
+        };
+        let mut region = region
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if region.1.elapsed() < Self::EVERY {
+            return;
+        }
+        region.1 = std::time::Instant::now();
+        region.0.publish(&muz_proto::ShmTelemetrySnapshot {
+            playing: 1,
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            current_frame: progress.frame,
+            current_tick: progress.last_frame as i64,
+            ..Default::default()
+        });
+    }
+    /// The render ended: the last frame stops claiming to render.
+    fn finish(self) {
+        if let Some(region) = self.0 {
+            let (mut writer, _) = region
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writer.publish_idle();
+        }
+    }
 }
 
 /// The answer to a render job the pipeline refused. A refused patch program carries the

@@ -792,6 +792,8 @@ pub enum DaemonRenderError {
     /// The render pipeline refused, as it would have in-process.
     Failed(Box<RenderFailure>),
     Attach(AttachError),
+    /// The watcher of [`render_watched`] stopped the render; the daemon stopped its worker.
+    Cancelled,
 }
 impl DaemonRenderError {
     /// The diagnostic code: the render error's or the attach error's.
@@ -799,6 +801,7 @@ impl DaemonRenderError {
         match self {
             Self::Failed(failure) => &failure.code,
             Self::Attach(error) => error.code(),
+            Self::Cancelled => "E0545",
         }
     }
     /// The `render.non_finite` failed-check row for a check of `section`, like
@@ -817,13 +820,14 @@ impl fmt::Display for DaemonRenderError {
         match self {
             Self::Failed(failure) => f.write_str(&failure.message),
             Self::Attach(error) => error.fmt(f),
+            Self::Cancelled => f.write_str("the render was cancelled"),
         }
     }
 }
 impl std::error::Error for DaemonRenderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Failed(_) => None,
+            Self::Failed(_) | Self::Cancelled => None,
             Self::Attach(error) => error.source(),
         }
     }
@@ -843,6 +847,70 @@ pub fn render(
     vocals: VocalPolicy,
     request: &RenderRequest,
 ) -> Result<DaemonRender, DaemonRenderError> {
+    render_watched(session, ws, tail_s, vocals, request, &|_| true)
+}
+
+/// The file in a render job's capture directory where the worker publishes its progress.
+///
+/// It is a telemetry region (`muz_workspace::shm`) with the worker as its writer: `playing`
+/// is 1 while the render runs, `current_frame` is the timeline frame reached and
+/// `current_tick` the frame where the render ends at the latest (range end plus the longest
+/// tail).
+pub const RENDER_PROGRESS_FILE: &str = "progress.shm";
+
+/// How often [`render_watched`] reads the worker's progress.
+const PROGRESS_POLL: Duration = Duration::from_millis(25);
+
+/// One read of a daemon render's progress region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaemonRenderProgress {
+    pub progress: muz_render::RenderProgress,
+    /// The worker still owns the region. `false` while the last frame says it is rendering
+    /// means the worker died mid-render.
+    pub worker_alive: bool,
+}
+
+/// Reads the progress a render worker publishes in `capture_dir` ([`RENDER_PROGRESS_FILE`]).
+/// `Ok(None)` before the worker published anything.
+pub fn read_render_progress(capture_dir: &Path) -> io::Result<Option<DaemonRenderProgress>> {
+    let reader = match crate::TelemetryShmReader::open(&capture_dir.join(RENDER_PROGRESS_FILE)) {
+        Ok(reader) => reader,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let read = match reader.read() {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let frame = read.snapshot();
+    Ok(Some(DaemonRenderProgress {
+        progress: muz_render::RenderProgress {
+            frame: frame.current_frame,
+            last_frame: frame.current_tick.max(0) as u64,
+        },
+        worker_alive: matches!(read, crate::TelemetryRead::Live(_)),
+    }))
+}
+
+/// [`render`], reading the worker's progress while it runs and handing each read to `watch`.
+/// When `watch` returns `false` the render is cancelled: the connection is closed, the daemon
+/// stops the worker, and the result is [`DaemonRenderError::Cancelled`].
+pub fn render_watched(
+    session: &mut Session,
+    ws: &CompiledWorkspace,
+    tail_s: Option<f64>,
+    vocals: VocalPolicy,
+    request: &RenderRequest,
+    watch: &(dyn Fn(Option<DaemonRenderProgress>) -> bool + Sync),
+) -> Result<DaemonRender, DaemonRenderError> {
     let captures = CaptureDir::create().map_err(|error| AttachError::Capture {
         path: crate::xdg_cache_dir().unwrap_or_default(),
         error,
@@ -850,7 +918,32 @@ pub fn render(
     let context = current_job_context().map_err(AttachError::WorkingDirectory)?;
     let job = render_job(ws, tail_s, vocals, request, captures.path(), context);
     let path = job.path.clone();
-    let rendered = match session.request(&DaemonRequest::Render(job)) {
+    let interrupt = session.interrupter().map_err(AttachError::Client)?;
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let answer = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            use std::sync::atomic::Ordering::SeqCst;
+            while !done.load(SeqCst) {
+                let progress = read_render_progress(captures.path()).ok().flatten();
+                if !watch(progress) {
+                    cancelled.store(true, SeqCst);
+                    if let Some(interrupt) = &interrupt {
+                        interrupt.interrupt();
+                    }
+                    return;
+                }
+                std::thread::sleep(PROGRESS_POLL);
+            }
+        });
+        let answer = session.request(&DaemonRequest::Render(job));
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        answer
+    });
+    if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(DaemonRenderError::Cancelled);
+    }
+    let rendered = match answer {
         Ok(DaemonResponse::Rendered(rendered)) => rendered,
         Ok(DaemonResponse::RenderFailed(failure)) => {
             return Err(DaemonRenderError::Failed(Box::new(failure)));
