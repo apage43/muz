@@ -217,3 +217,15 @@ fn a_part_whose_running_velocity_changed_before_the_window_still_hears_written_v
     let (text, got) = played(&src, &o);
     assert_eq!(got, vec![(BAR, BAR, 60, 80)], "{text}");
 }
+
+#[test]
+fn probe_hash_contexts() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyrhythm_etude");
+    let whole = crate::compile_target(&dir).unwrap();
+    let alone = crate::compile_target(&dir.join("lead.mz")).unwrap();
+    let a: Vec<u64> = whole.parts["melody"].events.iter().map(|e| e.semantic_hash().0).collect();
+    let b: Vec<u64> = alone.parts["melody"].events.iter().map(|e| e.semantic_hash().0).collect();
+    let same = a.iter().filter(|h| b.contains(h)).count();
+    panic!("whole {} alone {} shared {}", a.len(), b.len(), same);
+}
