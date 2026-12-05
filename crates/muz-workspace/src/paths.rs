@@ -38,19 +38,20 @@ pub fn daemon_socket_path(runtime_dir: Option<&Path>) -> PathBuf {
         .join("daemon.sock")
 }
 
+/// Every `.mz` file under `root`, relative path and contents, sorted by path. Hidden
+/// directories (`.muzdesk`, `.git`, ...) are skipped; every other directory is part of the
+/// project, so a `.mz` file anywhere else (output folders included) is digested and can anchor
+/// a change.
 pub(crate) fn tree(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
     fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             let path = entry.path();
-            if kind.is_dir()
-                && !matches!(
-                    entry.file_name().as_bytes(),
-                    b".muzdesk" | b".git" | b"revisions" | b"target" | b"out" | b"stems" | b"vocals"
-                )
-            {
-                visit(&path, files)?;
+            if kind.is_dir() {
+                if !entry.file_name().as_bytes().starts_with(b".") {
+                    visit(&path, files)?;
+                }
             } else if path.extension().is_some_and(|ext| ext == "mz") {
                 if !kind.is_file() {
                     return Err(io::ErrorKind::InvalidInput.into());

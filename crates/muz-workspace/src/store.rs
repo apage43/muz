@@ -1,10 +1,22 @@
+//! `.muzdesk/` collaboration store: immutable ULID records, the staged-change lifecycle, and
+//! the CAS-guarded, journalled, durable `apply` of staged changes onto `.mz` sources.
+//!
+//! Layout under `<root>/.muzdesk/`:
+//! * `notes/`, `requests/`, `answers/` — immutable `<ulid>.toml` records.
+//! * `changes/<ulid>.toml` — staged changes; `changes/applied/`, `changes/superseded/` and
+//!   `changes/discarded/` hold the same immutable record once it leaves the staged state.
+//! * `state.toml` — revision counter and the applied / superseded / discarded sets.
+//! * `pending.json` — redo journal of an in-flight commit; `tmp/` — temporary files.
+
 use crate::paths::{digest, tree};
 use anyhow::{Result, ensure};
 use muz_proto::*;
-use muz_syntax::Item;
+use muz_score::{CompiledWorkspace, LensEditError};
+use muz_types::Diagnostic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -13,32 +25,243 @@ use std::{
 };
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn random_80() -> u128 {
+    let mut buf = [0u8; 10];
+    let mut filled = 0;
+    while filled < buf.len() {
+        // SAFETY: the pointer and length describe the unfilled tail of `buf`.
+        let n = unsafe {
+            libc::getrandom(
+                buf[filled..].as_mut_ptr().cast(),
+                buf.len() - filled,
+                0,
+            )
+        };
+        if n > 0 {
+            filled += n as usize;
+        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            // No kernel randomness: fall back to the hasher's per-process random keys.
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+            let a = h.finish() as u128;
+            h.write_u64(a as u64);
+            return ((a << 64) | h.finish() as u128) & ((1 << 80) - 1);
+        }
+    }
+    buf.iter().fold(0u128, |acc, b| (acc << 8) | *b as u128)
+}
+
+/// A ULID: 48-bit Unix-millisecond timestamp and 80 random bits, Crockford base32.
+/// Identifiers made in the same millisecond by one process increase monotonically.
 pub fn generate_ulid() -> String {
-    static LAST: Mutex<u128> = Mutex::new(0);
-    let mut last = LAST.lock().unwrap();
-    let time = SystemTime::now()
+    static LAST: Mutex<(u64, u128)> = Mutex::new((0, 0));
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let candidate = (time.as_millis() << 80)
-        | ((std::process::id() as u128) << 48)
-        | time.subsec_nanos() as u128;
-    *last = candidate.max(*last + 1);
-    let mut n = *last;
+        .unwrap_or_default()
+        .as_millis() as u64
+        & ((1 << 48) - 1);
+    let (ms, rand) = if now > last.0 {
+        (now, random_80())
+    } else if last.1 + 1 < (1 << 80) {
+        (last.0, last.1 + 1)
+    } else {
+        (last.0 + 1, random_80())
+    };
+    *last = (ms, rand);
+    let mut n = ((ms as u128) << 80) | rand;
     let mut text = [0; 26];
     for b in text.iter_mut().rev() {
         *b = ALPHABET[(n & 31) as usize];
         n >>= 5;
     }
-    String::from_utf8(text.to_vec()).unwrap()
+    String::from_utf8(text.to_vec()).expect("ASCII alphabet")
 }
+
 fn valid(id: &str) -> bool {
     id.len() == 26 && id.as_bytes()[0] <= b'7' && id.bytes().all(|b| ALPHABET.contains(&b))
 }
+
+/// Where a change record is in its lifecycle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeStatus {
+    Staged,
+    Applied,
+    Superseded { by: String },
+    Discarded,
+}
+
+impl ChangeStatus {
+    fn dir(&self) -> &'static str {
+        match self {
+            Self::Staged => "changes",
+            Self::Applied => "changes/applied",
+            Self::Superseded { .. } => "changes/superseded",
+            Self::Discarded => "changes/discarded",
+        }
+    }
+}
+
+const CHANGE_DIRS: [&str; 4] = [
+    "changes",
+    "changes/applied",
+    "changes/superseded",
+    "changes/discarded",
+];
+
+/// Typed failure of a store operation. Each variant names the record, file, node, parameter or
+/// part involved; [`StoreError::code`] gives a stable machine code.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The change is not in the staged state (unknown id, or already applied or discarded).
+    NotStaged { id: String },
+    Superseded { id: String, by: String },
+    Discarded { id: String },
+    /// A record with this id exists with different contents; records are immutable.
+    RecordExists { id: String },
+    /// A replacement must carry a new id.
+    SameId { id: String },
+    /// The record's `target_file` is not a `.mz` file under the collaboration root.
+    TargetFile { file: String },
+    /// No candidate `.mz` file declares the item a mutation edits.
+    MissingAnchor { anchor: String },
+    /// Several candidate files declare it.
+    AmbiguousAnchor { anchor: String, files: Vec<PathBuf> },
+    /// The file declaring the anchor has syntax errors or is not UTF-8.
+    InvalidAnchor { file: PathBuf },
+    /// A parameter mutation was refused.
+    Param {
+        file: PathBuf,
+        node: String,
+        param: String,
+        source: LensEditError,
+    },
+    /// A score mutation was refused.
+    Score {
+        file: PathBuf,
+        part: String,
+        source: LensEditError,
+    },
+    /// The project does not compile before the change, so it cannot be resolved.
+    BaseDoesNotCompile {
+        file: PathBuf,
+        diagnostics: Vec<Diagnostic>,
+    },
+    /// The edited project does not compile; nothing was written.
+    EditedProjectDoesNotCompile {
+        file: PathBuf,
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+impl StoreError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotStaged { .. } => "store.not_staged",
+            Self::Superseded { .. } => "store.superseded",
+            Self::Discarded { .. } => "store.discarded",
+            Self::RecordExists { .. } => "store.collision",
+            Self::SameId { .. } => "store.same_id",
+            Self::TargetFile { .. } => "store.target_file",
+            Self::MissingAnchor { .. } => "store.missing_anchor",
+            Self::AmbiguousAnchor { .. } => "store.ambiguous_anchor",
+            Self::InvalidAnchor { .. } => "store.invalid_anchor",
+            Self::Param { .. } => "store.param_anchor",
+            Self::Score { .. } => "store.score_anchor",
+            Self::BaseDoesNotCompile { .. } => "store.base_compile",
+            Self::EditedProjectDoesNotCompile { .. } => "store.edited_compile",
+        }
+    }
+}
+
+fn first_error(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .find(|d| d.severity == muz_types::DiagnosticSeverity::Error)
+        .or(diagnostics.first())
+        .map(|d| format!("{}: error[{}]: {}", d.file, d.code, d.message))
+        .unwrap_or_default()
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = self.code();
+        match self {
+            Self::NotStaged { id } => write!(f, "{code}: change {id} is not staged"),
+            Self::Superseded { id, by } => write!(f, "{code}: change {id} was replaced by {by}"),
+            Self::Discarded { id } => write!(f, "{code}: change {id} was discarded"),
+            Self::RecordExists { id } => {
+                write!(f, "{code}: record {id} already exists with different contents")
+            }
+            Self::SameId { id } => write!(f, "{code}: replacement for {id} needs a new id"),
+            Self::TargetFile { file } => {
+                write!(f, "{code}: `{file}` is not a `.mz` file under the collaboration root")
+            }
+            Self::MissingAnchor { anchor } => write!(f, "{code}: no `.mz` file declares `{anchor}`"),
+            Self::AmbiguousAnchor { anchor, files } => {
+                let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+                write!(f, "{code}: `{anchor}` is declared in {}", files.join(", "))
+            }
+            Self::InvalidAnchor { file } => {
+                write!(f, "{code}: {} does not parse cleanly", file.display())
+            }
+            Self::Param {
+                file,
+                node,
+                param,
+                source,
+            } => write!(f, "{code}: {}: `{node}` `{param}`: {source}", file.display()),
+            Self::Score { file, part, source } => {
+                write!(f, "{code}: {}: part `{part}`: {source}", file.display())
+            }
+            Self::BaseDoesNotCompile { file, diagnostics } => write!(
+                f,
+                "{code}: {} does not compile before the change: {}",
+                file.display(),
+                first_error(diagnostics)
+            ),
+            Self::EditedProjectDoesNotCompile { file, diagnostics } => write!(
+                f,
+                "{code}: the change would break {}: {}",
+                file.display(),
+                first_error(diagnostics)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Param { source, .. } | Self::Score { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     revision: u64,
     applied: BTreeSet<String>,
     superseded: BTreeMap<String, String>,
+    #[serde(default)]
+    discarded: BTreeSet<String>,
+}
+
+impl State {
+    fn status(&self, id: &str) -> Option<ChangeStatus> {
+        if self.applied.contains(id) {
+            Some(ChangeStatus::Applied)
+        } else if let Some(by) = self.superseded.get(id) {
+            Some(ChangeStatus::Superseded { by: by.clone() })
+        } else if self.discarded.contains(id) {
+            Some(ChangeStatus::Discarded)
+        } else {
+            None
+        }
+    }
 }
 
 pub struct CollaborationStore {
@@ -59,14 +282,19 @@ fn directory(path: &Path) -> io::Result<()> {
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(toml::from_str(&fs::read_to_string(path)?)?)
 }
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
 
+/// A fully written and fsynced temporary file, removed on drop unless renamed away.
 struct Temp(PathBuf);
 impl Temp {
-    fn write(parent: &Path, data: &[u8]) -> Result<Self> {
-        let path = parent.join(format!(".tmp-{}", generate_ulid()));
+    fn write(dir: &Path, data: &[u8]) -> Result<Self> {
+        let path = dir.join(format!(".tmp-{}", generate_ulid()));
         let mut file = File::create_new(&path)?;
         let temp = Self(path);
         file.write_all(data)?;
+        file.sync_all()?;
         Ok(temp)
     }
 }
@@ -76,13 +304,59 @@ impl Drop for Temp {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Update {
+    path: PathBuf,
+    #[serde(default)]
+    contents: String,
+    /// Delete `path` instead of writing it (moving a record between lifecycle directories).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    remove: bool,
+}
+impl Update {
+    fn write(path: PathBuf, contents: String) -> Self {
+        Self {
+            path,
+            contents,
+            remove: false,
+        }
+    }
+    fn remove(path: PathBuf) -> Self {
+        Self {
+            path,
+            contents: String::new(),
+            remove: true,
+        }
+    }
+}
+enum Action {
+    /// Hard-link an immutable record into place.
+    Link(Temp),
+    /// Atomically replace a mutable file.
+    Rename(Temp),
+    Remove,
+}
+struct Prepared {
+    action: Action,
+    dest: PathBuf,
+}
+
+fn record_rel(dir: &str, id: &str) -> PathBuf {
+    Path::new(".muzdesk").join(dir).join(format!("{id}.toml"))
+}
+
+fn is_record_path(rel: &Path) -> bool {
+    rel.parent()
+        .is_some_and(|p| CHANGE_DIRS.iter().any(|d| p == Path::new(".muzdesk").join(d)))
+        && rel.extension().is_some_and(|e| e == "toml")
+        && rel.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
+}
+
 macro_rules! records {
     ($write:ident, $list:ident, $kind:literal, $ty:ty) => {
         pub fn $write(&self, record: &$ty) -> Result<()> {
             let _lock = self.lock()?;
-            let path = self.record_path($kind, &record.ulid)?;
-            let tmp = Temp::write(path.parent().unwrap(), toml::to_string(record)?.as_bytes())?;
-            Ok(fs::hard_link(&tmp.0, path)?)
+            self.write_immutable($kind, &record.ulid, &toml::to_string(record)?)
         }
         pub fn $list(&self) -> Result<Vec<$ty>> {
             let _lock = self.lock()?;
@@ -91,32 +365,30 @@ macro_rules! records {
     };
 }
 
-#[derive(Serialize, Deserialize)]
-struct Update {
-    path: PathBuf,
-    contents: String,
-}
-struct Prepared {
-    temp: Temp,
-    dest: PathBuf,
-    immutable: bool,
-}
-
 impl CollaborationStore {
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         let desk = root.join(".muzdesk");
         directory(&desk)?;
-        for kind in ["notes", "requests", "answers", "changes"] {
+        for kind in ["notes", "requests", "answers", "tmp"].into_iter().chain(CHANGE_DIRS) {
             directory(&desk.join(kind))?;
         }
         let store = Self { root, desk };
-        drop(store.lock()?);
+        let _lock = store.lock()?;
+        store.migrate_finished_changes()?;
         Ok(store)
     }
     fn lock(&self) -> Result<File> {
         let file = File::open(&self.desk)?;
         file.lock()?;
+        // Temporary files are only created by the lock holder, so any left over are from a
+        // holder that died; the journal below carries everything needed to redo its commit.
+        let tmp = self.desk.join("tmp");
+        if let Ok(entries) = fs::read_dir(&tmp) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
         let journal = self.desk.join("pending.json");
         match fs::read(&journal) {
             Ok(bytes) => {
@@ -128,29 +400,55 @@ impl CollaborationStore {
         }
         Ok(file)
     }
+    /// Older stores left applied and superseded records in `changes/`; move them to their
+    /// lifecycle directory so `changes/` holds only staged records.
+    fn migrate_finished_changes(&self) -> Result<()> {
+        let state = self.state()?;
+        let mut updates = Vec::new();
+        for id in self.ids_in("changes")? {
+            if let Some(status) = state.status(&id) {
+                let from = record_rel("changes", &id);
+                let contents = fs::read_to_string(self.root.join(&from))?;
+                updates.push(Update::write(record_rel(status.dir(), &id), contents));
+                updates.push(Update::remove(from));
+            }
+        }
+        if !updates.is_empty() {
+            self.commit(&state, updates, None)?;
+        }
+        Ok(())
+    }
     // Publish state last. A process interrupted between renames leaves its redo journal
     // for the next lock holder, including independently opened CLI store handles.
     fn prepare(&self, updates: &[Update]) -> Result<Vec<Prepared>> {
         let mut prepared = Vec::with_capacity(updates.len());
+        let tmp_dir = self.desk.join("tmp");
         for update in updates {
             let rel = &update.path;
             ensure!(
                 rel.components().all(|c| matches!(c, Component::Normal(_))),
                 "store.path"
             );
-            let immutable = rel.parent() == Some(Path::new(".muzdesk/changes"))
-                && rel.extension().is_some_and(|e| e == "toml")
-                && rel.file_stem().and_then(|s| s.to_str()).is_some_and(valid);
+            let immutable = is_record_path(rel);
             ensure!(
                 immutable
-                    || rel == Path::new(".muzdesk/state.toml")
-                    || (!rel.starts_with(".muzdesk") && rel.extension().is_some_and(|e| e == "mz")),
+                    || (!update.remove
+                        && (rel == Path::new(".muzdesk/state.toml")
+                            || (!rel.starts_with(".muzdesk")
+                                && rel.extension().is_some_and(|e| e == "mz")))),
                 "store.path"
             );
             let dest = self.root.join(rel);
             let parent = dest.parent().unwrap();
             ensure!(parent.canonicalize()? == parent, "store.path");
-            let tmp = Temp::write(parent, update.contents.as_bytes())?;
+            if update.remove {
+                prepared.push(Prepared {
+                    action: Action::Remove,
+                    dest,
+                });
+                continue;
+            }
+            let tmp = Temp::write(&tmp_dir, update.contents.as_bytes())?;
             match fs::symlink_metadata(&dest) {
                 Ok(meta) => {
                     ensure!(meta.is_file(), "store.path");
@@ -167,35 +465,69 @@ impl CollaborationStore {
                 Err(e) => return Err(e.into()),
             }
             prepared.push(Prepared {
-                temp: tmp,
+                action: if immutable {
+                    Action::Link(tmp)
+                } else {
+                    Action::Rename(tmp)
+                },
                 dest,
-                immutable,
             });
         }
         Ok(prepared)
     }
     fn publish(&self, prepared: Vec<Prepared>) -> Result<()> {
+        let mut dirs = BTreeSet::new();
         for file in prepared {
-            if file.immutable {
-                fs::hard_link(&file.temp.0, &file.dest)?;
-            } else {
-                fs::rename(&file.temp.0, &file.dest)?;
+            let parent = file.dest.parent().unwrap().to_path_buf();
+            match file.action {
+                Action::Link(temp) => match fs::hard_link(&temp.0, &file.dest) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    other => other?,
+                },
+                Action::Rename(temp) => {
+                    if let Err(e) = fs::rename(&temp.0, &file.dest) {
+                        if e.raw_os_error() != Some(libc::EXDEV) {
+                            return Err(e.into());
+                        }
+                        // `.muzdesk/tmp` is on another filesystem: stage beside the target.
+                        let local = Temp::write(&parent, &fs::read(&temp.0)?)?;
+                        fs::set_permissions(&local.0, fs::metadata(&temp.0)?.permissions())?;
+                        fs::rename(&local.0, &file.dest)?;
+                    }
+                }
+                Action::Remove => match fs::remove_file(&file.dest) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    other => other?,
+                },
             }
+            dirs.insert(parent);
         }
-        Ok(fs::remove_file(self.desk.join("pending.json"))?)
+        for dir in &dirs {
+            sync_dir(dir)?;
+        }
+        match fs::remove_file(self.desk.join("pending.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        Ok(sync_dir(&self.desk)?)
     }
-    fn commit(&self, state: &State, mut updates: Vec<Update>, base: &str) -> Result<()> {
-        updates.push(Update {
-            path: ".muzdesk/state.toml".into(),
-            contents: toml::to_string(state)?,
-        });
-        let journal = Temp::write(&self.desk, &serde_json::to_vec(&updates)?)?;
+    /// Journal and publish `updates` plus `state`. With `base`, refuses unless the `.mz` tree
+    /// still has that digest.
+    fn commit(&self, state: &State, mut updates: Vec<Update>, base: Option<&str>) -> Result<()> {
+        updates.push(Update::write(
+            ".muzdesk/state.toml".into(),
+            toml::to_string(state)?,
+        ));
+        let journal = Temp::write(&self.desk.join("tmp"), &serde_json::to_vec(&updates)?)?;
         let prepared = self.prepare(&updates)?;
-        ensure!(
-            crate::compute_mz_tree_digest(&self.root)? == base,
-            FenceError::DirtySourceTreeMismatch
-        );
+        if let Some(base) = base {
+            ensure!(
+                crate::compute_mz_tree_digest(&self.root)? == base,
+                FenceError::DirtySourceTreeMismatch
+            );
+        }
         fs::rename(&journal.0, self.desk.join("pending.json"))?;
+        sync_dir(&self.desk)?;
         self.publish(prepared)
     }
     fn state(&self) -> Result<State> {
@@ -204,6 +536,20 @@ impl CollaborationStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
             Err(e) => Err(e.into()),
         }
+    }
+    fn write_immutable(&self, dir: &str, id: &str, contents: &str) -> Result<()> {
+        let path = self.record_path(dir, id)?;
+        match fs::read(&path) {
+            Ok(existing) if existing == contents.as_bytes() => return Ok(()),
+            Ok(_) => {
+                return Err(StoreError::RecordExists { id: id.to_owned() }.into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let tmp = Temp::write(&self.desk.join("tmp"), contents.as_bytes())?;
+        fs::hard_link(&tmp.0, &path)?;
+        Ok(sync_dir(path.parent().unwrap())?)
     }
     pub(crate) fn compile_snapshot(
         &self,
@@ -231,27 +577,170 @@ impl CollaborationStore {
         ensure!(valid(id), "store.ulid");
         Ok(self.desk.join(kind).join(format!("{id}.toml")))
     }
-    fn list<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
-        let mut paths = Vec::new();
+    fn ids_in(&self, kind: &str) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
         for entry in fs::read_dir(self.desk.join(kind))? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "toml") {
                 ensure!(entry.file_type()?.is_file(), "store.path");
-                paths.push(path);
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| valid(s)) {
+                    ids.push(stem.to_owned());
+                }
             }
         }
-        paths.sort();
-        paths.iter().map(|path| read(path)).collect()
+        ids.sort();
+        Ok(ids)
+    }
+    fn list<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        self.ids_in(kind)?
+            .iter()
+            .map(|id| read(&self.desk.join(kind).join(format!("{id}.toml"))))
+            .collect()
     }
     records!(write_note, list_notes, "notes", NoteRecord);
     records!(write_request, list_requests, "requests", RequestRecord);
     records!(write_answer, list_answers, "answers", AnswerRecord);
-    records!(stage_change, list_changes, "changes", ChangeRecord);
+
+    /// Stage a change. Staging the same record again is a no-op; reusing an id with different
+    /// contents is [`StoreError::RecordExists`] — use [`Self::replace_staged_change`].
+    pub fn stage_change(&self, record: &ChangeRecord) -> Result<()> {
+        let _lock = self.lock()?;
+        ensure!(valid(&record.ulid), "store.ulid");
+        if let Some(status) = self.state()?.status(&record.ulid) {
+            return Err(self.not_staged_error(&record.ulid, status).into());
+        }
+        self.check_target_file(record)?;
+        self.write_immutable("changes", &record.ulid, &toml::to_string(record)?)
+    }
+    /// Staged changes (not applied, superseded or discarded), oldest id first.
+    pub fn list_changes(&self) -> Result<Vec<ChangeRecord>> {
+        let _lock = self.lock()?;
+        self.list("changes")
+    }
+    /// Every change record with its lifecycle status, oldest id first.
+    pub fn change_history(&self) -> Result<Vec<(ChangeStatus, ChangeRecord)>> {
+        let _lock = self.lock()?;
+        let state = self.state()?;
+        let mut out = Vec::new();
+        for dir in CHANGE_DIRS {
+            for id in self.ids_in(dir)? {
+                let status = state.status(&id).unwrap_or(ChangeStatus::Staged);
+                out.push((status, read::<ChangeRecord>(&self.desk.join(dir).join(format!("{id}.toml")))?));
+            }
+        }
+        out.sort_by(|a, b| a.1.ulid.cmp(&b.1.ulid));
+        Ok(out)
+    }
+    pub fn change_status(&self, id: &str) -> Result<ChangeStatus> {
+        let _lock = self.lock()?;
+        ensure!(valid(id), "store.ulid");
+        match self.state()?.status(id) {
+            Some(status) => Ok(status),
+            None if self.record_path("changes", id)?.is_file() => Ok(ChangeStatus::Staged),
+            None => Err(StoreError::NotStaged { id: id.to_owned() }.into()),
+        }
+    }
     pub fn load_change(&self, id: &str) -> Result<ChangeRecord> {
         let _lock = self.lock()?;
-        read(&self.record_path("changes", id)?)
+        self.find_change(id)
     }
+    fn find_change(&self, id: &str) -> Result<ChangeRecord> {
+        for dir in CHANGE_DIRS {
+            let path = self.record_path(dir, id)?;
+            if path.is_file() {
+                return read(&path);
+            }
+        }
+        Err(StoreError::NotStaged { id: id.to_owned() }.into())
+    }
+    fn not_staged_error(&self, id: &str, status: ChangeStatus) -> StoreError {
+        let id = id.to_owned();
+        match status {
+            ChangeStatus::Superseded { by } => StoreError::Superseded { id, by },
+            ChangeStatus::Discarded => StoreError::Discarded { id },
+            ChangeStatus::Applied | ChangeStatus::Staged => StoreError::NotStaged { id },
+        }
+    }
+    fn check_target_file(&self, record: &ChangeRecord) -> Result<Option<PathBuf>> {
+        let Some(file) = &record.target_file else {
+            return Ok(None);
+        };
+        let rel = PathBuf::from(file);
+        let ok = rel.components().all(|c| matches!(c, Component::Normal(_)))
+            && rel.extension().is_some_and(|e| e == "mz")
+            && !rel.starts_with(".muzdesk")
+            && self.root.join(&rel).is_file();
+        if !ok {
+            return Err(StoreError::TargetFile { file: file.clone() }.into());
+        }
+        Ok(Some(rel))
+    }
+    /// Read a staged record, refusing ids that are superseded, discarded or unknown.
+    fn staged(&self, state: &State, id: &str) -> Result<(ChangeRecord, String)> {
+        ensure!(valid(id), "store.ulid");
+        if let Some(status) = state.status(id) {
+            return Err(self.not_staged_error(id, status).into());
+        }
+        let path = self.record_path("changes", id)?;
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok((toml::from_str(&text)?, text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(StoreError::NotStaged { id: id.to_owned() }.into())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Move a staged record's file into the directory for `status` (part of a commit).
+    fn retire(updates: &mut Vec<Update>, id: &str, text: String, status: &ChangeStatus) {
+        updates.push(Update::write(record_rel(status.dir(), id), text));
+        updates.push(Update::remove(record_rel("changes", id)));
+    }
+
+    /// Replace staged change `old_id` with `new` (a record with a new id): `new` is staged and
+    /// `old_id` becomes superseded by it. Use this instead of deleting record files.
+    pub fn replace_staged_change(&self, old_id: &str, new: &ChangeRecord) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut state = self.state()?;
+        let (_, text) = self.staged(&state, old_id)?;
+        ensure!(valid(&new.ulid), "store.ulid");
+        if new.ulid == old_id {
+            return Err(StoreError::SameId {
+                id: old_id.to_owned(),
+            }
+            .into());
+        }
+        if let Some(status) = state.status(&new.ulid) {
+            return Err(self.not_staged_error(&new.ulid, status).into());
+        }
+        self.check_target_file(new)?;
+        let status = ChangeStatus::Superseded {
+            by: new.ulid.clone(),
+        };
+        let mut updates = vec![Update::write(
+            record_rel("changes", &new.ulid),
+            toml::to_string(new)?,
+        )];
+        Self::retire(&mut updates, old_id, text, &status);
+        state.superseded.insert(old_id.to_owned(), new.ulid.clone());
+        self.commit(&state, updates, None)
+    }
+
+    /// Withdraw staged change `id` without applying it. The record is kept under
+    /// `changes/discarded/`.
+    pub fn discard_staged_change(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut state = self.state()?;
+        let (_, text) = self.staged(&state, id)?;
+        let mut updates = Vec::new();
+        Self::retire(&mut updates, id, text, &ChangeStatus::Discarded);
+        state.discarded.insert(id.to_owned());
+        self.commit(&state, updates, None)
+    }
+
+    /// Apply staged change `id` to the sources. Refused (with nothing written) unless the `.mz`
+    /// tree still has the record's base digest and revision, every mutation resolves, and the
+    /// edited project compiles. Applying an already applied change returns the revision.
     pub fn apply_staged_change(
         &self,
         id: &str,
@@ -263,11 +752,11 @@ impl CollaborationStore {
         }
         let _lock = self.lock()?;
         let mut state = self.state()?;
-        let change: ChangeRecord = read(&self.record_path("changes", id)?)?;
-        ensure!(!state.superseded.contains_key(id), "store.superseded");
+        ensure!(valid(id), "store.ulid");
         if state.applied.contains(id) {
             return Ok(state.revision);
         }
+        let (change, text) = self.staged(&state, id)?;
         let files = tree(&self.root)?;
         ensure!(
             digest(&files) == change.base_tree_digest,
@@ -280,99 +769,154 @@ impl CollaborationStore {
                 received: change.base_revision
             }
         );
-        let updates = self.resolve(&files, &change)?;
+        let mut updates = self.resolve(&files, &change)?;
+        Self::retire(&mut updates, id, text, &ChangeStatus::Applied);
         state.applied.insert(id.to_owned());
         state.revision += 1;
-        self.commit(&state, updates, &change.base_tree_digest)?;
+        self.commit(&state, updates, Some(&change.base_tree_digest))?;
         Ok(state.revision)
     }
+
+    fn compile_entry(&self, rel: &Path) -> Result<CompiledWorkspace, StoreError> {
+        muz_score::compile_target(&self.root.join(rel)).map_err(|diagnostics| {
+            StoreError::BaseDoesNotCompile {
+                file: rel.to_owned(),
+                diagnostics,
+            }
+        })
+    }
+
+    /// The loaded-file keys of `ws` paired with edited text, for an in-memory recompile.
+    fn overlay(&self, ws: &CompiledWorkspace, edits: &BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, String> {
+        let mut out = BTreeMap::new();
+        for (rel, text) in edits {
+            let abs = self.root.join(rel);
+            if let Some(key) = ws.loaded_files.iter().find(|p| muz_score::lens::same_file(p, &abs)) {
+                out.insert(key.clone(), text.clone());
+            }
+        }
+        out
+    }
+
     fn resolve(&self, files: &[(PathBuf, Vec<u8>)], change: &ChangeRecord) -> Result<Vec<Update>> {
+        let target = self.check_target_file(change)?;
+        if let Some(rel) = &target {
+            ensure!(
+                files.iter().any(|(p, _)| p == rel),
+                StoreError::TargetFile {
+                    file: rel.display().to_string()
+                }
+            );
+        }
+        // Compile contexts by entry file: the record's target, or (older records) each anchor
+        // file compiled as its own entry.
+        let mut contexts: BTreeMap<PathBuf, CompiledWorkspace> = BTreeMap::new();
+        let candidates: Vec<&PathBuf> = match &target {
+            Some(rel) => {
+                let ws = self.compile_entry(rel)?;
+                let loaded: Vec<&PathBuf> = files
+                    .iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| {
+                        let abs = self.root.join(p);
+                        ws.loaded_files.iter().any(|l| muz_score::lens::same_file(l, &abs))
+                    })
+                    .collect();
+                contexts.insert(rel.clone(), ws);
+                loaded
+            }
+            None => files.iter().map(|(p, _)| p).collect(),
+        };
+        let original: BTreeMap<&PathBuf, &[u8]> = files.iter().map(|(p, d)| (p, d.as_slice())).collect();
         let mut edits: BTreeMap<PathBuf, String> = BTreeMap::new();
         for mutation in &change.mutations {
-            let mut target = None;
-            for (path, data) in files {
-                let src = match edits.get(path) {
-                    Some(s) => s,
-                    None => std::str::from_utf8(data)?,
+            let anchor = match mutation {
+                ChangeMutation::Param(op) => op.node_path.split('.').next().unwrap_or("").to_owned(),
+                ChangeMutation::Score(op) => op.part_id.clone(),
+            };
+            let mut hits = Vec::new();
+            for rel in &candidates {
+                let src = match edits.get(*rel) {
+                    Some(s) => s.as_str(),
+                    None => std::str::from_utf8(original[rel])
+                        .map_err(|_| StoreError::InvalidAnchor { file: (*rel).clone() })?,
                 };
                 let parsed = muz_syntax::parse("<anchor>", src);
-                for item in &parsed.file.items {
-                    let matches = match mutation {
-                        ChangeMutation::Param(op) => {
-                            let name = match item {
-                                Item::Track(d) => &d.name,
-                                Item::Bus(d) => &d.name,
-                                Item::Patch(d) => &d.name,
-                                Item::Let(d) => &d.name,
-                                _ => continue,
-                            };
-                            op.node_path.split('.').next() == Some(name.name.as_str())
-                        }
-                        ChangeMutation::Score(op) => match item {
-                            Item::Part(part) if part.name.name == op.part_id => {
-                                match (&part.section, op.occurrence.0.first()) {
-                                    (Some(section), Some(key)) if section.occurrence.is_some() => {
-                                        section.display_key() == *key
-                                    }
-                                    (Some(section), Some(key)) => {
-                                        key.split('#').next() == Some(&section.name)
-                                    }
-                                    _ => true,
-                                }
-                            }
-                            _ => false,
-                        },
-                    };
-                    if !matches {
-                        continue;
+                if muz_score::lens::declares_anchor(&parsed.file, mutation) {
+                    if !parsed.diagnostics.is_empty() {
+                        return Err(StoreError::InvalidAnchor { file: (*rel).clone() }.into());
                     }
-                    ensure!(parsed.diagnostics.is_empty(), "store.invalid_anchor");
-                    ensure!(target.is_none(), "store.ambiguous_anchor");
-                    let updated = match mutation {
-                        ChangeMutation::Param(op) => {
-                            verify_param_node(item, op)?;
-                            let span = item.span();
-                            let range = span.start as usize..span.end as usize;
-                            let owner = muz_types::ControlOwner::ExclusiveTrack {
-                                part_id: op.node_path.clone(),
-                            };
-                            let result =
-                                muz_score::put_param_iso(&src[range.clone()], op, &owner, None)
-                                    .map_err(|_| anyhow::anyhow!("store.param_anchor"))?;
-                            let mut out = src.to_string();
-                            out.replace_range(range, &result.updated_source);
-                            out
-                        }
-                        ChangeMutation::Score(op) => {
-                            let ws = muz_score::compile_target(&self.root.join(path))
-                                .map_err(|_| anyhow::anyhow!("store.score_anchor"))?;
-                            let spine = &ws.topology.spine;
-                            if let Some(key) = op.occurrence.0.first() {
-                                ensure!(
-                                    spine.sections.iter().any(|s| &s.id == key),
-                                    "store.section_anchor"
-                                );
-                            }
-                            let one = ChangeRecord {
-                                mutations: vec![mutation.clone()],
-                                ..change.clone()
-                            };
-                            muz_score::apply_change_to_source(src, &one, spine)
-                                .map_err(|_| anyhow::anyhow!("store.score_anchor"))?
-                                .0
-                        }
-                    };
-                    target = Some((path.clone(), updated));
+                    hits.push((*rel).clone());
                 }
             }
-            let (path, src) = target.ok_or_else(|| anyhow::anyhow!("store.missing_anchor"))?;
-            edits.insert(path, src);
+            let file = match hits.len() {
+                0 => return Err(StoreError::MissingAnchor { anchor }.into()),
+                1 => hits.remove(0),
+                _ => {
+                    return Err(StoreError::AmbiguousAnchor {
+                        anchor,
+                        files: hits,
+                    }
+                    .into());
+                }
+            };
+            let entry = target.clone().unwrap_or_else(|| file.clone());
+            if !contexts.contains_key(&entry) {
+                let ws = self.compile_entry(&entry)?;
+                contexts.insert(entry.clone(), ws);
+            }
+            let base = &contexts[&entry];
+            let current;
+            let ws = if edits.is_empty() {
+                base
+            } else {
+                current = muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(
+                    |diagnostics| StoreError::EditedProjectDoesNotCompile {
+                        file: entry.clone(),
+                        diagnostics,
+                    },
+                )?;
+                &current
+            };
+            let src = match edits.get(&file) {
+                Some(s) => s.clone(),
+                None => String::from_utf8(original[&file].to_vec())
+                    .map_err(|_| StoreError::InvalidAnchor { file: file.clone() })?,
+            };
+            let res = muz_score::apply_mutation_checked(ws, &src, mutation, &change.acknowledged_shared_buses)
+                .map_err(|source| match mutation {
+                    ChangeMutation::Param(op) => StoreError::Param {
+                        file: file.clone(),
+                        node: op.node_path.clone(),
+                        param: op.param_id.clone(),
+                        source,
+                    },
+                    ChangeMutation::Score(op) => StoreError::Score {
+                        file: file.clone(),
+                        part: op.part_id.clone(),
+                        source,
+                    },
+                })?;
+            edits.insert(file, res.updated_source);
+        }
+        // The edited project must still compile in every context it was resolved in.
+        for (entry, base) in &contexts {
+            muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(|diagnostics| {
+                StoreError::EditedProjectDoesNotCompile {
+                    file: entry.clone(),
+                    diagnostics,
+                }
+            })?;
         }
         Ok(edits
             .into_iter()
-            .map(|(path, contents)| Update { path, contents })
+            .map(|(path, contents)| Update::write(path, contents))
             .collect())
     }
+
+    /// Re-stage every staged change that no longer matches the current tree against
+    /// `new_tree_digest`: changes that still resolve get a new record (the old one becomes
+    /// superseded by it); the rest are reported as conflicts and left staged.
     pub fn rebase_changes(&self, new_tree_digest: &str) -> Result<(Vec<String>, Vec<String>)> {
         let _lock = self.lock()?;
         let files = tree(&self.root)?;
@@ -384,67 +928,39 @@ impl CollaborationStore {
         let mut rebased = Vec::new();
         let mut conflicts = Vec::new();
         let mut updates = Vec::new();
-        for mut change in self.list::<ChangeRecord>("changes")? {
-            if state.applied.contains(&change.ulid)
-                || state.superseded.contains_key(&change.ulid)
-                || (change.base_tree_digest == new_tree_digest
-                    && change.base_revision == state.revision)
-            {
+        for id in self.ids_in("changes")? {
+            if state.status(&id).is_some() {
+                continue;
+            }
+            let (mut change, text) = self.staged(&state, &id)?;
+            if change.base_tree_digest == new_tree_digest && change.base_revision == state.revision {
                 continue;
             }
             if self.resolve(&files, &change).is_err() {
                 conflicts.push(change.ulid);
                 continue;
             }
-            let id = generate_ulid();
-            state.superseded.insert(change.ulid, id.clone());
-            change.ulid = id.clone();
+            let new_id = generate_ulid();
+            let status = ChangeStatus::Superseded { by: new_id.clone() };
+            Self::retire(&mut updates, &id, text, &status);
+            state.superseded.insert(id, new_id.clone());
+            change.ulid = new_id.clone();
             change.base_tree_digest = new_tree_digest.to_owned();
             change.base_revision = state.revision;
-            updates.push(Update {
-                path: Path::new(".muzdesk/changes").join(format!("{id}.toml")),
-                contents: toml::to_string(&change)?,
-            });
-            rebased.push(id);
+            updates.push(Update::write(
+                record_rel("changes", &new_id),
+                toml::to_string(&change)?,
+            ));
+            rebased.push(new_id);
         }
         if !updates.is_empty() {
-            self.commit(&state, updates, new_tree_digest)?;
+            self.commit(&state, updates, Some(new_tree_digest))?;
         }
         Ok((rebased, conflicts))
     }
 }
 
-// The score lens accepts short device names. Check uniqueness before its first-match lookup.
-fn verify_param_node(item: &Item, op: &ParamOverrideOp) -> Result<()> {
-    let Some((_, qualifier)) = op.node_path.split_once('.') else {
-        return Ok(());
-    };
-    let mut devices = match item {
-        Item::Track(track) => std::slice::from_ref(&track.device)
-            .iter()
-            .chain(track.inserts.iter()),
-        Item::Bus(bus) => [].iter().chain(bus.inserts.iter()),
-        _ => anyhow::bail!("store.param_anchor"),
-    };
-    let short = qualifier.split('.').next().unwrap();
-    let mut candidates = devices
-        .by_ref()
-        .filter_map(|device| match &device.kind {
-            muz_syntax::ExprKind::Call { callee, .. } => muz_sema::expr_dotted_name(callee),
-            _ => None,
-        })
-        .filter(|name| {
-            name == short
-                || name.starts_with(&format!("{short}."))
-                || name.ends_with(&format!(".{short}"))
-        });
-    let device = candidates
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("store.param_anchor"))?;
-    ensure!(candidates.next().is_none(), "store.ambiguous_anchor");
-    ensure!(
-        !qualifier.contains('.') || device == qualifier,
-        "store.param_anchor"
-    );
-    Ok(())
-}
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "D_store_lens_store.rs"]
+mod D_store_lens_store;
