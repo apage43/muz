@@ -983,7 +983,11 @@ impl Muz2ClapInstance {
     /// Renders the block whose events were queued with [`Self::push_event`].
     /// `load` fills the zeroed main and sidechain scratch for the chunk at
     /// `start` and returns whether an external sidechain is present; `store`
-    /// consumes the rendered chunk. Chunks are at most [`MUZ2_BLOCK_FRAMES`].
+    /// consumes the rendered chunk. Chunks end on the instance's
+    /// [`MUZ2_BLOCK_FRAMES`] grid, the engine's block grid, so a device whose
+    /// processing depends on where blocks start (a filter that skips a block
+    /// once its input and state are silent) renders as the engine does
+    /// whenever the host's blocks are whole multiples of the grid.
     pub fn render_with(
         &mut self,
         frames: usize,
@@ -993,9 +997,13 @@ impl Muz2ClapInstance {
         if frames == 0 {
             return;
         }
+        // Subnormals are zero, as on every thread the engine runs kernels on.
+        let _flush = muz_graph::DenormalGuard::new();
         let mut next = 0;
-        for start in (0..frames).step_by(MUZ2_BLOCK_FRAMES) {
-            let n = (frames - start).min(MUZ2_BLOCK_FRAMES);
+        let mut start = 0;
+        while start < frames {
+            let phase = (self.frame.wrapping_add(start as u64) % MUZ2_BLOCK_FRAMES as u64) as usize;
+            let n = (frames - start).min(MUZ2_BLOCK_FRAMES - phase);
             self.chunk.clear();
             while let Some(&event) = self.pending.get(next) {
                 if event.sample_offset as usize >= start + n {
@@ -1026,6 +1034,7 @@ impl Muz2ClapInstance {
                 },
             );
             store(start, n, &output);
+            start += n;
         }
         self.pending.clear();
         self.frame = self.frame.wrapping_add(frames as u64);

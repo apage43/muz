@@ -18,6 +18,7 @@ muz-types = { workspace = true }
 
 [dev-dependencies]
 libloading = { workspace = true }
+muz-render = { workspace = true }
 muz-perform = { workspace = true }
 muz-score = { workspace = true }
 tempfile = { workspace = true }

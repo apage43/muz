@@ -954,3 +954,7 @@ fn c_abi_chain_nulls_against_kernels() {
 mod W_clap_events;
 #[allow(non_snake_case)]
 mod W_clap_roundtrip;
+#[allow(non_snake_case)]
+mod X_interchange_chain;
+#[allow(non_snake_case)]
+mod X_interchange_clap;

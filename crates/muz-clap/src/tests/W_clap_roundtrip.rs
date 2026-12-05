@@ -28,32 +28,32 @@ track line_trk = line -> synth.bowed_string () -> master @ 0dB
 track held_trk = held -> synth.studio () -> master @ 0dB
 "#;
 
-type Stereo = [Vec<f32>; 2];
+pub(super) type Stereo = [Vec<f32>; 2];
 /// Host events at absolute frames.
 type HostEvents = Vec<(usize, Muz2EventKind)>;
 
 /// One XML element: its name, attributes and the elements inside it.
 #[derive(Debug)]
-struct Element {
-    name: String,
-    attrs: BTreeMap<String, String>,
-    children: Vec<Element>,
+pub(super) struct Element {
+    pub(super) name: String,
+    pub(super) attrs: BTreeMap<String, String>,
+    pub(super) children: Vec<Element>,
 }
 
 impl Element {
-    fn attr<T: std::str::FromStr>(&self, key: &str) -> T
+    pub(super) fn attr<T: std::str::FromStr>(&self, key: &str) -> T
     where
         T::Err: std::fmt::Debug,
     {
         self.attrs[key].parse().unwrap()
     }
 
-    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
+    pub(super) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
         self.children.iter().filter(move |c| c.name == name)
     }
 
     /// Every element named `name` at any depth, in document order.
-    fn find<'a>(&'a self, name: &str, out: &mut Vec<&'a Element>) {
+    pub(super) fn find<'a>(&'a self, name: &str, out: &mut Vec<&'a Element>) {
         for child in &self.children {
             if child.name == name {
                 out.push(child);
@@ -63,7 +63,7 @@ impl Element {
     }
 }
 
-fn parse(text: &str) -> Element {
+pub(super) fn parse(text: &str) -> Element {
     let mut stack = vec![Element {
         name: String::new(),
         attrs: BTreeMap::new(),
@@ -106,7 +106,7 @@ fn parse(text: &str) -> Element {
     stack.pop().unwrap()
 }
 
-fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
+pub(super) fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
     let mut bytes = Vec::new();
     zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
@@ -204,7 +204,7 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> St
 
 /// What a host sends for the clip of `track`, at absolute frames: notes and
 /// their expressions, channel controllers and pitch bend.
-fn host_events(
+pub(super) fn host_events(
     ws: &CompiledWorkspace,
     project: &Element,
     track: &str,
@@ -313,6 +313,31 @@ fn host_events(
     events.into_iter().map(|(at, _, kind)| (at, kind)).collect()
 }
 
+/// The events of the host block `start..start + n`, sent as CLAP events and
+/// read back the way `Muz2.clap` reads them.
+pub(super) fn clap_block(
+    events: &[(usize, Muz2EventKind)],
+    start: usize,
+    n: usize,
+) -> Vec<Muz2Event> {
+    events
+        .iter()
+        .filter(|(at, _)| (start..start + n).contains(at))
+        .map(|&(at, kind)| {
+            let raw = raw_event((at - start) as u32, kind);
+            let header = match &raw {
+                RawEvent::Note(e) => &e.header,
+                RawEvent::Expression(e) => &e.header,
+                RawEvent::Param(e) => &e.header,
+                RawEvent::Midi(e) => &e.header,
+                RawEvent::Midi2(e) => &e.header,
+            };
+            // SAFETY: `header` heads the live event `raw`.
+            unsafe { translate(header) }.expect("Muz2.clap reads the event")
+        })
+        .collect()
+}
+
 /// Plays `events` through `Muz2.clap`, loaded from `state`, as CLAP events in
 /// awkward host blocks.
 fn hosted(state: &[u8], events: &[(usize, Muz2EventKind)]) -> Stereo {
@@ -325,22 +350,7 @@ fn hosted(state: &[u8], events: &[(usize, Muz2EventKind)]) -> Stereo {
             break;
         }
         let n = n.min(FRAMES - start);
-        let block: Vec<Muz2Event> = events
-            .iter()
-            .filter(|(at, _)| (start..start + n).contains(at))
-            .map(|&(at, kind)| {
-                let raw = raw_event((at - start) as u32, kind);
-                let header = match &raw {
-                    RawEvent::Note(e) => &e.header,
-                    RawEvent::Expression(e) => &e.header,
-                    RawEvent::Param(e) => &e.header,
-                    RawEvent::Midi(e) => &e.header,
-                    RawEvent::Midi2(e) => &e.header,
-                };
-                // SAFETY: `header` heads the live event `raw`.
-                unsafe { translate(header) }.expect("Muz2.clap reads the event")
-            })
-            .collect();
+        let block = clap_block(events, start, n);
         let [left, right] = &mut out;
         plugin.process(
             &block,

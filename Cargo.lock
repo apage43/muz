@@ -2247,6 +2247,7 @@ dependencies = [
  "muz-interchange",
  "muz-kernels",
  "muz-perform",
+ "muz-render",
  "muz-rt",
  "muz-score",
  "muz-types",

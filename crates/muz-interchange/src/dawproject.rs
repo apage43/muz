@@ -501,11 +501,17 @@ impl<'a> Builder<'a> {
         if is_external(instance) {
             return Ok(Some(self.external_element(node, instance)));
         }
-        if !NATIVE_DEVICE_TYPE_IDS.contains(&type_id) {
+        // `Muz2.clap` builds a patch device from the program its state
+        // carries, whatever the type id (proven by the full-chain stem null
+        // against `mz render` in `muz-clap`).
+        if instance.patch.is_none() && !NATIVE_DEVICE_TYPE_IDS.contains(&type_id) {
             self.report.approximated("device.unhosted_kernel", path);
-        } else if instance.patch.is_some() {
-            self.report.approximated("device.unhosted_patch", path);
-        } else if instance.asset_path.is_some() {
+        } else if instance.asset_path.is_some()
+            || instance
+                .patch
+                .as_ref()
+                .is_some_and(|p| !p.sample_zones.is_empty())
+        {
             self.report.approximated("device.asset_external", path);
         } else if instance.extra.as_deref().is_some_and(carries_kernel_spec) {
             // The `Muz2.clap` state holds the device's parameters, voice

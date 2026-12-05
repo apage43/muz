@@ -95,13 +95,15 @@ pub(crate) fn enable_for_thread() {
 }
 
 /// Turns the flush flags on for the calling thread until dropped, then
-/// restores what the caller had. For chains processed on a borrowed thread.
-pub(crate) struct Guard {
+/// restores what the caller had. For chains processed on a borrowed thread,
+/// such as a plugin host's audio thread.
+pub struct DenormalGuard {
     saved: arch::Control,
 }
 
-impl Guard {
-    pub(crate) fn new() -> Self {
+impl DenormalGuard {
+    #[must_use]
+    pub fn new() -> Self {
         let saved = arch::read();
         if saved & arch::FLUSH != arch::FLUSH {
             arch::write(saved | arch::FLUSH);
@@ -110,7 +112,13 @@ impl Guard {
     }
 }
 
-impl Drop for Guard {
+impl Default for DenormalGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DenormalGuard {
     fn drop(&mut self) {
         if self.saved & arch::FLUSH != arch::FLUSH {
             arch::write(self.saved);
