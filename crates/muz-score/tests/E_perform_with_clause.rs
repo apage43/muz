@@ -93,6 +93,14 @@ fn modifier_arguments_are_checked_by_name_count_and_unit() {
         with_error("strum(\"sideways\", 4ms)"),
         ("E0357".into(), item("strum(\"sideways\", 4ms)"))
     );
+    // An unknown name, as a modifier or as an argument, is never dropped or defaulted.
+    // Which error it is depends on how the evaluator reads unknown names.
+    let (code, at) = with_error("swing(62%), bogus_modifier(3)");
+    assert!(matches!(code.as_str(), "E0355" | "E0359"), "{code}");
+    assert_eq!(at, "bogus_modifier(3)");
+    let (code, at) = with_error("humanize(time = nosuchname)");
+    assert!(matches!(code.as_str(), "E0357" | "E0359"), "{code}");
+    assert_eq!(at, "humanize(time = nosuchname)");
 }
 
 #[test]
