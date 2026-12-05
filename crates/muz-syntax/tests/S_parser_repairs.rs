@@ -76,6 +76,9 @@ fn a_line_starting_with_an_operator_says_why_it_does_not_continue() {
     // Inside a block: an operator that cannot start an expression.
     let out = p("fn f(a) {\n  let t = a\n    * 2\n  t\n}\n");
     assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
+    // Inside a part body: a `lyrics` expression continued on the next line.
+    let out = p("part v : Vocal {\n  lyrics verse\n    + chorus\n  score { | c4:w | }\n}\n");
+    assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
     // Continuing by ending the line with the operator, or with parentheses, works.
     let out = p("let total = base *\n  scale +\n  offset\nlet t2 = (base\n  * scale)\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);

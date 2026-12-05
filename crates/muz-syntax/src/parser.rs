@@ -2281,6 +2281,8 @@ impl<'a> Parser<'a> {
                     }
                     self.finish_node();
                 }
+                _ if (!seen.is_empty() || !modifiers.is_empty())
+                    && self.report_leading_operator(kind, text, start, end) => {}
                 _ => {
                     self.error(
                         "E0109",
