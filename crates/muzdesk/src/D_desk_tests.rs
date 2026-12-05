@@ -564,13 +564,18 @@ fn D_desk_abx_hidden_assignment_is_drawn_per_trial_from_an_unshown_seed() {
         abx.active = AbxSide::X;
         abx.lufs_a = Some(-14.0);
         abx.lufs_b = Some(-9.0);
-        shown.insert((abx.status_text(), abx.active_lufs().map(f32::to_bits)));
-        assert!(format!("{abx:?}").contains("TrialRng(..)"));
+        let debug = format!("{abx:?}");
+        shown.insert((
+            abx.status_text(),
+            abx.active_lufs().map(f32::to_bits),
+            debug.clone(),
+        ));
+        assert!(debug.contains("TrialRng(..)"), "{debug}");
+        assert!(debug.contains("hidden_x_is_b: \"(hidden)\""), "{debug}");
     }
-    assert_eq!(
-        shown.into_iter().collect::<Vec<_>>(),
-        [("Blind X".to_owned(), None)]
-    );
+    let shown: Vec<_> = shown.into_iter().collect();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!((shown[0].0.as_str(), shown[0].1), ("Blind X", None));
 
     // After the reveal the truth is shown, whichever way the draw went.
     let mut abx = AbxState::with_trial_seed(7);

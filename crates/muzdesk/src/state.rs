@@ -164,12 +164,12 @@ impl TrialRng {
 }
 
 /// Blind A/B/X listening comparator state (honest LUFS & missing-file handling).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AbxState {
     pub active: AbxSide,
     /// Which clip X plays in the current trial. Redrawn by [`AbxState::begin_trial`];
-    /// the UI may show it only while `revealed`.
-    pub hidden_x_is_b: bool,
+    /// shown (by [`AbxState::status_text`] and `Debug`) only while `revealed`.
+    pub(crate) hidden_x_is_b: bool,
     pub revealed: bool,
     pub compare_active: bool,
     pub clips_loaded: bool,
@@ -187,6 +187,31 @@ pub struct AbxState {
 impl Default for AbxState {
     fn default() -> Self {
         Self::with_rng(TrialRng::from_entropy())
+    }
+}
+
+impl std::fmt::Debug for AbxState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let x_is_b: &dyn std::fmt::Debug = if self.revealed {
+            &self.hidden_x_is_b
+        } else {
+            &"(hidden)"
+        };
+        f.debug_struct("AbxState")
+            .field("active", &self.active)
+            .field("hidden_x_is_b", x_is_b)
+            .field("revealed", &self.revealed)
+            .field("compare_active", &self.compare_active)
+            .field("clips_loaded", &self.clips_loaded)
+            .field("rendering", &self.rendering)
+            .field("label_a", &self.label_a)
+            .field("label_b", &self.label_b)
+            .field("lufs_a", &self.lufs_a)
+            .field("lufs_b", &self.lufs_b)
+            .field("disabled_reason", &self.disabled_reason)
+            .field("active_request_ulid", &self.active_request_ulid)
+            .field("trial_rng", &self.trial_rng)
+            .finish()
     }
 }
 
@@ -228,7 +253,7 @@ impl AbxState {
         self.hidden_x_is_b
     }
 
-    pub fn effective_is_b(&self) -> bool {
+    pub(crate) fn effective_is_b(&self) -> bool {
         match self.active {
             AbxSide::A => false,
             AbxSide::B => true,
@@ -3724,23 +3749,32 @@ impl DeskState {
             return;
         }
         let mut applied = 0usize;
+        let mut source_written = false;
         let mut failed: Vec<(String, String)> = Vec::new();
         while let Some(idx) = self.changes.iter().position(|c| {
             c.lens_grade == LensKind::Iso && !failed.iter().any(|(ulid, _)| *ulid == c.record.ulid)
         }) {
             let ulid = self.changes[idx].record.ulid.clone();
-            match self.apply_change_card(idx) {
-                Ok(_) => applied += 1,
+            match self.apply_change_card_to_store(idx) {
+                Ok((_, pending_recompile)) => {
+                    applied += 1;
+                    source_written |= pending_recompile.is_some();
+                }
                 Err(e) => failed.push((ulid, e)),
             }
+        }
+        // One recompile for the whole batch, not one per edit.
+        let summary = format!("Applied {applied} mix edit(s) to source");
+        if source_written {
+            self.reload_source_after_apply(summary.clone());
         }
         if let Some((_, first)) = failed.first() {
             self.set_error(format!(
                 "Applied {applied} mix edit(s); {} failed: {first}",
                 failed.len()
             ));
-        } else if applied > 0 {
-            self.set_status(format!("Applied {applied} mix edit(s) to source"));
+        } else if applied > 0 && !source_written {
+            self.set_status(summary);
         }
     }
 
@@ -3800,6 +3834,42 @@ impl DeskState {
     }
 
     pub fn apply_change_card(&mut self, card_idx: usize) -> Result<u64, String> {
+        let (new_rev, status) = self.apply_change_card_to_store(card_idx)?;
+        if let Some(status) = status {
+            self.reload_source_after_apply(status);
+        }
+        Ok(new_rev)
+    }
+
+    /// Recompile the project after the store wrote to its source and hot-swap the result.
+    /// A source that no longer compiles is reported, never silently kept as before.
+    fn reload_source_after_apply(&mut self, status: String) {
+        let Some(target) = self
+            .compile_target_path
+            .clone()
+            .or_else(|| self.project_root.clone())
+        else {
+            return;
+        };
+        match muz_score::compile_target(&target) {
+            Ok(ws) => self.apply_workspace_hot(ws, false, false, status),
+            Err(diags) => {
+                let first = diags
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "recompile failed".into());
+                self.set_error(format!("{status}, but the source no longer compiles: {first}"));
+            }
+        }
+    }
+
+    /// Apply one card. With a project folder the store writes the source and rebases the
+    /// remaining records; the returned status is the message for the recompile the caller
+    /// still owes (`None` when the card was applied in memory and already recompiled).
+    fn apply_change_card_to_store(
+        &mut self,
+        card_idx: usize,
+    ) -> Result<(u64, Option<String>), String> {
         let Some(card) = self.changes.get(card_idx).cloned() else {
             return Err("change card not found".into());
         };
@@ -3831,29 +3901,15 @@ impl DeskState {
             self.reload_collaboration_from_disk(&root);
 
             let mut status = format!("Applied {} (Revision {new_rev})", card.record.summary);
-            if let Ok((_, conflicts)) = &rebase
-                && !conflicts.is_empty()
-            {
-                status.push_str(&format!(" · {} conflict(s)", conflicts.len()));
-            }
-            let target = self
-                .compile_target_path
-                .clone()
-                .unwrap_or_else(|| root.clone());
-            match muz_score::compile_target(&target) {
-                Ok(ws) => self.apply_workspace_hot(ws, false, false, status),
-                Err(diags) => {
-                    let first = diags
-                        .first()
-                        .map(|d| d.message.clone())
-                        .unwrap_or_else(|| "recompile failed".into());
-                    self.set_error(format!("{status}, but the source no longer compiles: {first}"));
+            match &rebase {
+                Ok((_, conflicts)) if !conflicts.is_empty() => {
+                    status.push_str(&format!(" · {} conflict(s)", conflicts.len()));
                 }
+                Ok(_) => {}
+                // The banner outlives the status line the recompile writes.
+                Err(e) => self.set_error(format!("Update of remaining edits failed: {e}")),
             }
-            if let Err(e) = rebase {
-                self.set_error(format!("Update of remaining edits failed: {e}"));
-            }
-            return Ok(new_rev);
+            return Ok((new_rev, Some(status)));
         }
 
         // In-memory embedded fallback: compile the piece entry file, NOT `sources.iter().next()`!
@@ -3873,7 +3929,7 @@ impl DeskState {
                         false,
                         format!("Applied {} (Revision {})", card.record.summary, self.revision),
                     );
-                    Ok(self.revision)
+                    Ok((self.revision, None))
                 } else {
                     self.set_error("Recompile after apply failed");
                     Err("recompile after apply failed".into())

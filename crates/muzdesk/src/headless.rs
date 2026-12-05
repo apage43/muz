@@ -101,6 +101,15 @@ pub(crate) fn render_check_png_with(
     {
         std::fs::create_dir_all(parent)?;
     }
+    // An image left by an earlier run must never be read as this check's result, whichever
+    // step below fails.
+    match std::fs::remove_file(&out_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("removing stale check image {}", out_path.display())));
+        }
+        _ => {}
+    }
 
     let (w, h) = opts.viewport;
     let scale = opts.scale.max(0.5);

@@ -730,6 +730,7 @@ part lead_part in chorus : Poly {
 
         // An unknown scene is an error, not the default picture.
         let out = tmp.path().join("unknown.png");
+        std::fs::write(&out, b"stale image from an earlier run").unwrap();
         let opts = DeskLaunchOptions::check_render(out.to_string_lossy(), 640, 400)
             .with_scene("no-such-scene");
         assert!(render_check_png(&state, &opts).is_err());
