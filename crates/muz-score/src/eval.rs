@@ -742,7 +742,9 @@ impl Evaluator {
     /// pads it with silence or pushes everything after it late. `literal` is the
     /// written length of a bar without `#{...}` splices. A spliced bar, or a
     /// single event held across barlines, may last any whole number of bars.
-    /// Reported once per source bar.
+    /// Reported once per source bar. `expected` is the length of the bar of
+    /// the form the bar lands on, which a pickup makes shorter than `meter`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_score_bar(
         &mut self,
         file: &str,
