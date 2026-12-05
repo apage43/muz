@@ -2860,7 +2860,7 @@ impl<'a> Parser<'a> {
                 let s = self.pos;
                 self.pos += 1;
                 let tok = self.push_token(SyntaxKind::RestLit, s, self.pos);
-                let duration = self.try_parse_duration();
+                let duration = self.parse_item_duration();
                 let end = duration.map_or(tok.span.end, |d| d.span.end);
                 items.push(ScoreItem::Rest {
                     duration,
@@ -3044,7 +3044,25 @@ impl<'a> Parser<'a> {
             self.push_token(SyntaxKind::DurationLit, s, self.pos);
             return (None, true);
         }
-        (self.try_parse_duration(), false)
+        (self.parse_item_duration(), false)
+    }
+
+    /// The duration glued to a note, chord or rest. A glued `:x` is not a duration, and
+    /// read on its own it would be a second, muted note: it is E0110.
+    fn parse_item_duration(&mut self) -> Option<DurationSpec> {
+        let duration = self.try_parse_duration();
+        let rem = self.remaining();
+        if duration.is_none() && rem.starts_with(":x") {
+            let s = self.pos;
+            self.pos += 2;
+            let tok = self.push_token(SyntaxKind::ErrorToken, s, self.pos);
+            self.modal_error(
+                "E0110",
+                tok.span,
+                "`:x` is not a duration; a muted note is its own item (`x:q`), separated from the note before it by a space",
+            );
+        }
+        duration
     }
 
     fn parse_post_note_modifiers(&mut self) -> (bool, bool, Vec<NoteAnnotation>) {
@@ -5335,15 +5353,21 @@ pub fn parse_number_with_unit(raw: &str) -> (f64, UnitSuffix) {
 
 /// Uppercase pitch literal in normal mode: `[A-G][#b]?[0-9]`. A negative octave is not
 /// accepted here because `A-1` must stay a subtraction when `A` is a binding.
+/// Length of the accidental at the start of `bytes`: none, `#`, `b`, or a double `##` / `bb`.
+fn accidental_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [b'#', b'#', ..] | [b'b', b'b', ..] => 2,
+        [b'#' | b'b', ..] => 1,
+        _ => 0,
+    }
+}
+
 fn scan_uppercase_pitch_lit(rem: &str) -> Option<usize> {
     let bytes = rem.as_bytes();
     if bytes.is_empty() || !matches!(bytes[0], b'A'..=b'G') {
         return None;
     }
-    let mut i = 1;
-    if matches!(bytes.get(i), Some(b'#' | b'b')) {
-        i += 1;
-    }
+    let mut i = 1 + accidental_len(&bytes[1..]);
     if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
         i += 1;
     } else {
@@ -5360,10 +5384,7 @@ fn scan_any_pitch_lit(rem: &str) -> Option<usize> {
     if bytes.is_empty() || !matches!(bytes[0], b'a'..=b'g' | b'A'..=b'G') {
         return None;
     }
-    let mut i = 1;
-    if matches!(bytes.get(i), Some(b'#' | b'b')) {
-        i += 1;
-    }
+    let mut i = 1 + accidental_len(&bytes[1..]);
     if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
         i += 2;
     } else if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
