@@ -101,6 +101,42 @@ fn a_bar_range_reaching_past_the_section_says_so() {
     assert!(d.message.contains("`[bars 1..5]`"), "{}", d.message);
 }
 
+/// (onset in beats, first MIDI pitch) of every voicing of a part.
+fn onsets(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64)> {
+    ws.parts[part]
+        .events
+        .iter()
+        .map(|muz_score::ScoreEvent::Voicing { at, tones, .. }| {
+            let pitch = match tones[0].pitch {
+                muz_score::PitchSpec::Midi(m) => m,
+                ref other => panic!("unexpected pitch {other:?}"),
+            };
+            (at.0 as f64 / muz_types::CANONICAL_PPQ as f64, pitch)
+        })
+        .collect()
+}
+
+#[test]
+fn a_pattern_value_in_another_meter_matches_the_part_block() {
+    let src = "piece seven\nmeter 4/4, b: 7/8\nform a:1 b:2\n\
+               let m = score { | c4:q. d4:q e4:q | e4:q. f4:q g4:q | }\n\
+               part val in b : Poly = m\n\
+               part blk in b : Poly { score { | c4:q. d4:q e4:q | e4:q. f4:q g4:q | } }\n\
+               track t = val -> synth.studio -> master\n\
+               track u = blk -> synth.studio -> master\n";
+    let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
+    assert_eq!(onsets(&ws, "val"), onsets(&ws, "blk"));
+    assert_eq!(onsets(&ws, "val")[3].0, 7.5);
+    // Bars of a declared meter are not mistaken for short 4/4 bars.
+    assert!(ws.warnings.iter().all(|w| w.code != "W0301"), "{:#?}", ws.warnings);
+    // A short bar that fills no declared meter is still padded and reported.
+    let src = "piece short\nmeter 4/4\nform a:1\n\
+               let m = score { | c4:q. d4:q e4:q | }\npart val : Poly = m\n\
+               track t = val -> synth.studio -> master\n";
+    let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
+    assert!(ws.warnings.iter().any(|w| w.code == "W0301"), "{:#?}", ws.warnings);
+}
+
 #[test]
 fn two_declarations_of_a_part_for_one_section_warn() {
     let src = "piece twice\nmeter 4/4\nform a:1 b:1\n\

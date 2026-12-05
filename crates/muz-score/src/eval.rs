@@ -4704,10 +4704,13 @@ impl Evaluator {
                             }
                         }
                     }
-                    // A longer bar in a value may be meant for a section in another meter.
+                    // A bar of a value that fills a bar of another declared
+                    // meter, longer or shorter, is meant for a section in that
+                    // meter: it is neither reported nor padded, so the value
+                    // gives the same music there as a part block.
                     let length = literal.unwrap_or(cursor - bar_start);
                     let other_meter = !frame.grid.is_placed()
-                        && length > bar_ticks
+                        && length != bar_ticks
                         && self.declared_bar_ticks.contains(&length);
                     if !other_meter {
                         let file = self.current_module.clone();
@@ -4722,7 +4725,7 @@ impl Evaluator {
                         );
                     }
                     let expected_end = bar_start + bar_ticks;
-                    if cursor < expected_end {
+                    if cursor < expected_end && !other_meter {
                         cursor = expected_end;
                     }
                 }
