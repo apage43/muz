@@ -1,4 +1,5 @@
 use super::processor::*;
+use crate::registry::catalogue_defaults;
 use muz_types::NodeId;
 #[derive(Clone, Copy, Debug)]
 pub enum FilterMode {
@@ -39,7 +40,15 @@ state!(
 pub type SvfFilterKernel = Processor<Svf>;
 impl Processor<Svf> {
     pub fn new(id: NodeId, rate: u32, mode: FilterMode) -> Self {
-        Self::build(id, rate, &[1200., 0.707, mode as u32 as f32])
+        let type_id = match mode {
+            FilterMode::LowPass => "fx.lp",
+            FilterMode::HighPass => "fx.hp",
+            FilterMode::BandPass => "fx.bp",
+        };
+        // The filter mode rides in the slot after the catalogue parameters.
+        let mut defaults = catalogue_defaults(type_id);
+        defaults.push(mode as u32 as f32);
+        Self::build(id, rate, &defaults)
     }
 }
 impl Dsp for Svf {
@@ -52,14 +61,15 @@ impl Dsp for Svf {
         self.filters = Default::default();
     }
     const MAGIC: u32 = 0x53564631;
-    fn prepare(&mut self, p: &[f32; 12], rate: f32) {
+    fn prepare(&mut self, p: &Params, rate: f32) {
+        use muz_types::devices::param::fx_lp::{CUTOFF_HZ, COUNT as MODE, Q};
         self.coeff.0 = (
-            (std::f32::consts::PI * (p[0] / rate).clamp(0.00001, 0.48)).tan(),
-            p[1].clamp(0.1, 30.).recip(),
-            p[2].round() as u32,
+            (std::f32::consts::PI * (p[CUTOFF_HZ] / rate).clamp(0.00001, 0.48)).tan(),
+            p[Q].clamp(0.1, 30.).recip(),
+            p[MODE].round() as u32,
         );
     }
-    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
         let (g, k, mode) = self.coeff.0;
         std::array::from_fn(|i| self.filters[i].with_coefficients(x[i], g, k, mode))
     }
@@ -77,40 +87,41 @@ impl Processor<Compressor> {
         Self::build(
             id,
             rate,
-            &[-18., 4., 5., 80., 0., 0., -36., 4., 0., 1., 18.],
+            &catalogue_defaults("fx.comp"),
         )
     }
 }
 impl Dsp for Compressor {
     const MAGIC: u32 = 0x434f4d51;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], key: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, p: &Params, rate: f32, x: [f32; 2], key: [f32; 2]) -> [f32; 2] {
+        use muz_types::devices::param::fx_comp::*;
         let detector = key[0].abs().max(key[1].abs());
-        let times = [rate, p[2], p[3]];
+        let times = [rate, p[ATTACK_MS], p[RELEASE_MS]];
         if self.times != times {
-            self.coefficients = [p[2], p[3]].map(|ms| (-1. / (ms.max(0.01) * 0.001 * rate)).exp());
+            self.coefficients = [p[ATTACK_MS], p[RELEASE_MS]].map(|ms| (-1. / (ms.max(0.01) * 0.001 * rate)).exp());
             self.times = times;
         }
         let coefficient = self.coefficients[usize::from(detector <= self.envelope)];
         self.envelope = detector + coefficient * (self.envelope - detector);
         let level = 20. * self.envelope.max(1e-20).log10();
         let knee = |over: f32| {
-            let width = p[8].clamp(0., 60.);
+            let width = p[KNEE_DB].clamp(0., 60.);
             if width == 0. || over.abs() >= width * 0.5 {
                 over.max(0.)
             } else {
                 (over + width * 0.5).powi(2) / (2. * width)
             }
         };
-        let reduction = knee(level - p[0]) * (1. - p[1].max(1.).recip());
+        let reduction = knee(level - p[THRESHOLD_DB]) * (1. - p[RATIO].max(1.).recip());
         let taper = ((level + 78.) / 6.).clamp(0., 1.);
-        let upward = if p[5] >= 0.5 && taper > 0. {
-            let boost = knee(p[6] - level) * (1. - p[7].max(1.).recip());
-            boost.min(p[10].clamp(0., 36.)) * taper * taper * (3. - 2. * taper)
+        let upward = if p[UPWARD] >= 0.5 && taper > 0. {
+            let boost = knee(p[UPWARD_THRESHOLD_DB] - level) * (1. - p[UPWARD_RATIO].max(1.).recip());
+            boost.min(p[MAX_UP_DB].clamp(0., 36.)) * taper * taper * (3. - 2. * taper)
         } else {
             0.
         };
-        let mix = p[9].clamp(0., 1.);
-        let gain = (1. - mix) + db_gain(upward - reduction) * db_gain(p[4]) * mix;
+        let mix = p[MIX].clamp(0., 1.);
+        let gain = (1. - mix) + db_gain(upward - reduction) * db_gain(p[MAKEUP_DB]) * mix;
         x.map(|v| v * gain)
     }
 }
@@ -123,12 +134,12 @@ state!(
 pub type AmpCrunchKernel = Processor<Crunch>;
 impl Processor<Crunch> {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(id, rate, &[3., 4500., -6.])
+        Self::build(id, rate, &catalogue_defaults("fx.amp_crunch"))
     }
 }
 impl Dsp for Crunch {
     const MAGIC: u32 = 0x43524e43;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, p: &Params, rate: f32, x: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
         let blend = -(-std::f32::consts::TAU * (p[1] / (rate * 4.)).clamp(0.00001, 0.11)).exp_m1();
         let trim = db_gain(p[2]);
         std::array::from_fn(|i| {
@@ -149,16 +160,17 @@ state!(
 pub type StereoBusKernel = Processor<Bus>;
 impl Processor<Bus> {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(id, rate, &[0., 0.])
+        Self::build(id, rate, &catalogue_defaults("bus.stereo"))
     }
 }
 impl Dsp for Bus {
     const MAGIC: u32 = 0x42555331;
-    fn prepare(&mut self, p: &[f32; 12], _: f32) {
-        let pan = p[1].clamp(-1., 1.);
-        self.coeff.0 = [db_gain(p[0]), 1. - pan.max(0.), 1. + pan.min(0.)];
+    fn prepare(&mut self, p: &Params, _: f32) {
+        use muz_types::devices::param::bus_stereo::{GAIN_DB, PAN};
+        let pan = p[PAN].clamp(-1., 1.);
+        self.coeff.0 = [db_gain(p[GAIN_DB]), 1. - pan.max(0.), 1. + pan.min(0.)];
     }
-    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
         let [gain, l, r] = self.coeff.0;
         [x[0] * gain * l, x[1] * gain * r]
     }
@@ -198,10 +210,10 @@ state!(
 );
 impl Dsp for PolarityGain {
     const MAGIC: u32 = 0x47414932;
-    fn prepare(&mut self, p: &[f32; 12], _: f32) {
+    fn prepare(&mut self, p: &Params, _: f32) {
         self.gain.0 = db_gain(p[0].clamp(-160., 60.)) * if p[1] >= 0.5 { -1. } else { 1. };
     }
-    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
         x.map(|v| v * self.gain.0)
     }
 }
@@ -278,10 +290,10 @@ impl Dsp for Eq {
         self.filters = Default::default();
     }
     const MAGIC: u32 = 0x45514233;
-    fn prepare(&mut self, p: &[f32; 12], rate: f32) {
+    fn prepare(&mut self, p: &Params, rate: f32) {
         self.coefficients.0 = eq_coeff(p[0], p[1], p[2], p[3].round() as u32, rate);
     }
-    fn sample(&mut self, _: &[f32; 12], _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
         let c = self.coefficients.0;
         std::array::from_fn(|i| self.filters[i].tick(x[i], c))
     }

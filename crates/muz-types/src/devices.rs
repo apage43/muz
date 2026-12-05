@@ -321,6 +321,10 @@ catalogue! {
     sampler_sfz = "sampler.sfz", Instrument, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB;
         PAN = "pan": 0., PAN;
+        // Override every region's `ampeg_release` / `ampeg_attack` when the
+        // program is loaded; a negative value keeps the program's own.
+        RELEASE_S = "release_s": -1., linear(-1., 20.), fixed;
+        ATTACK_MS = "attack_ms": -1., linear(-1., 500.), fixed;
     }
     sampler_dir = "sampler.dir", Instrument, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB;
@@ -333,7 +337,9 @@ catalogue! {
     }
     synth_bowed_string = "synth.bowed_string", Instrument, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB;
+        // 0 violin, 1 viola, 2 cello, 3 contrabass.
         FAMILY = "family": 0., stepped(4);
+        // 0 legato, 1 spiccato, 2 marcato, 3 tremolo, 4 pizzicato, 5 detache.
         ARTICULATION = "articulation": 0., stepped(6);
         BOW_FORCE = "bow_force": 1., linear(0., 2.);
         BOW_SPEED = "bow_speed": 1., linear(0., 2.);

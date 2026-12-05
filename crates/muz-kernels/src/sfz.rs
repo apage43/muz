@@ -284,9 +284,22 @@ impl SfzKernel {
         opts: Option<&SfzProgramOptions>,
         mode: VoiceMode,
     ) -> io::Result<Self> {
+        Self::from_path_with_overrides(id, rate, path, opts, mode, &[])
+    }
+
+    /// Loads a program and then forces each `(opcode, value)` onto every
+    /// region, overriding whatever the program set at any level.
+    pub(crate) fn from_path_with_overrides(
+        id: NodeId,
+        rate: u32,
+        path: &Path,
+        opts: Option<&SfzProgramOptions>,
+        mode: VoiceMode,
+        overrides: &[(String, String)],
+    ) -> io::Result<Self> {
         let defaults = Default::default();
         let opts = opts.unwrap_or(&defaults);
-        let program = if path.is_dir() {
+        let mut program = if path.is_dir() {
             sfz_parse::directory(path)?
         } else {
             sfz_parse::parse(
@@ -296,6 +309,11 @@ impl SfzKernel {
                 opts,
             )?
         };
+        for region in &mut program.regions {
+            for (opcode, value) in overrides {
+                region.ops.insert(opcode.clone(), value.clone());
+            }
+        }
         Self::prepare(id, rate, program, opts, path.is_dir(), mode)
     }
     pub fn from_text(id: NodeId, rate: u32, text: &str, base: &Path) -> io::Result<Self> {

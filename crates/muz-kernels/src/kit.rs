@@ -1,5 +1,5 @@
 use crate::{
-    VoicePatchKernel,
+    PatchError, VoicePatchKernel,
     fx::balance,
     processor::{Ramp, db_gain},
     rack::{aligned, subslice},
@@ -28,12 +28,13 @@ pub struct KitKernel {
 }
 
 impl KitKernel {
-    pub fn new(id: NodeId, rate: u32, spec: &KitSpec) -> Self {
+    pub fn new(id: NodeId, rate: u32, spec: &KitSpec) -> Result<Self, (usize, PatchError)> {
         use PatchOp::*;
-        let mut pads: Vec<_> = spec
+        let mut pads: Vec<Pad> = spec
             .voices
             .iter()
-            .filter_map(|voice| {
+            .enumerate()
+            .map(|(index, voice)| {
                 let (mut patch, sample_root) = match &voice.source {
                     KitVoiceSource::Patch(patch) => ((**patch).clone(), None),
                     KitVoiceSource::Sample(zone) => {
@@ -70,8 +71,9 @@ impl KitKernel {
                     }
                 };
                 patch.is_fx = false;
-                let source = VoicePatchKernel::new(id, rate, patch).ok()?;
-                Some(Pad {
+                let source =
+                    VoicePatchKernel::new(id, rate, patch).map_err(|error| (index, error))?;
+                Ok(Pad {
                     key: voice.midi_note,
                     source,
                     gain: db_gain(voice.gain_db),
@@ -82,7 +84,7 @@ impl KitKernel {
                     cursor: 0,
                 })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let latency = pads
             .iter()
             .map(|pad| pad.source.latency_frames())
@@ -92,14 +94,14 @@ impl KitKernel {
             pad.align
                 .resize((latency - pad.source.latency_frames()) as usize, [0.; 2]);
         }
-        Self {
+        Ok(Self {
             id,
             rate,
             latency,
             pads,
             initial: [0.; 2],
             params: [Ramp::default(); 2],
-        }
+        })
     }
 
     pub(crate) fn configure(&mut self, ParamIdx(param): ParamIdx, value: f32) {

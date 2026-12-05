@@ -28,22 +28,6 @@ const FDN_BASE_DELAYS: [f32; 8] = [
 ];
 const DIFF_BASE_DELAYS: [f32; 4] = [137.0, 193.0, 257.0, 331.0];
 
-/// Canonical parameter defaults for `fx.stage` (must match `registry.rs` & `muz-sema/src/types.rs`).
-pub const STAGE_DEFAULTS: [f32; 12] = [
-    0.0,  // 0: stage_x (-1..+1, L..R)
-    0.30, // 1: stage_y (0..1, front..back)
-    1.0,  // 2: room_size (0.5..2.0)
-    0.42, // 3: spot_mix (0..1)
-    0.62, // 4: tree_mix (0..1)
-    0.38, // 5: outrigger_mix (0..1)
-    0.36, // 6: early_mix (0..1)
-    0.0,  // 7: hall_mix (0..1)
-    2.2,  // 8: rt60_s (0.4..6.0)
-    0.45, // 9: damping (0..1)
-    1.0,  // 10: width (0..1.5)
-    0.0,  // 11: gain_db
-];
-
 #[derive(Default)]
 struct DelayLine {
     samples: Vec<f32>,
@@ -179,7 +163,7 @@ impl StageKernel {
     pub fn new(id: NodeId, rate: u32) -> Self {
         let mut unit = Stage::new();
         unit.reset(rate);
-        Self::build(id, rate, unit, STAGE_DEFAULTS.to_vec())
+        Self::build(id, rate, unit, crate::registry::catalogue_defaults("fx.stage"))
     }
 }
 

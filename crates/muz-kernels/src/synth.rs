@@ -29,9 +29,7 @@ impl Processor<Studio> {
         Self::build(
             id,
             rate,
-            &[
-                -12., 3200., 0.707, 0., 0.006, 0.12, 0.65, 0.18, 1., 0., 5., 0.06,
-            ],
+            &crate::registry::catalogue_defaults("synth.studio"),
         )
     }
 }
@@ -109,20 +107,22 @@ impl Dsp for Studio {
             _ => {}
         }
     }
-    fn sample(&mut self, p: &[f32; 12], rate: f32, _input: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, p: &Params, rate: f32, _input: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
+        // The same slots serve synth.studio, sampler.clean_strat and vocal.synth.
+        use muz_types::devices::param::synth_studio::*;
         let mut sum = 0.;
         for v in self.voices.iter_mut().filter(|v| v.stage != 0) {
-            let sustain = p[6].clamp(0., 1.);
+            let sustain = p[SUSTAIN].clamp(0., 1.);
             match v.stage {
                 1 => {
-                    v.env += 1. / (p[4] * rate).max(1.);
+                    v.env += 1. / (p[ATTACK_S] * rate).max(1.);
                     if v.env >= 1. {
                         v.env = 1.;
                         v.stage = 2;
                     }
                 }
                 2 => {
-                    v.env -= (1. - sustain) / (p[5] * rate).max(1.);
+                    v.env -= (1. - sustain) / (p[DECAY_S] * rate).max(1.);
                     if v.env <= sustain {
                         v.env = sustain;
                         v.stage = 3;
@@ -130,7 +130,7 @@ impl Dsp for Studio {
                 }
                 3 => v.env = sustain,
                 _ => {
-                    v.env -= v.release_level / (p[7] * rate).max(1.);
+                    v.env -= v.release_level / (p[RELEASE_S] * rate).max(1.);
                     if v.env <= 0. {
                         v.env = 0.;
                         v.stage = 0;
@@ -142,10 +142,10 @@ impl Dsp for Studio {
                 v.pitch += (v.target - v.pitch) / f64::from(v.glide);
                 v.glide -= 1;
             }
-            let pitch = v.pitch as f32 + p[11] * (TAU * v.lfo).sin();
+            let pitch = v.pitch as f32 + p[VIBRATO_SEMITONES] * (TAU * v.lfo).sin();
             let dt = (440. * 2f32.powf((pitch - 69.) / 12.) / rate).clamp(1e-8, 0.48);
             let phase = v.phase;
-            let wave = match p[3].round() as u32 {
+            let wave = match p[WAVEFORM].round() as u32 {
                 1 => {
                     let square = if phase < 0.5 { 1. } else { -1. };
                     square + blep(phase, dt) - blep((phase + 0.5).fract(), dt)
@@ -155,16 +155,16 @@ impl Dsp for Studio {
                 _ => 2. * phase - 1. - blep(phase, dt),
             };
             v.phase = (phase + dt).fract();
-            v.lfo = (v.lfo + p[10].clamp(0., 30.) / rate).fract();
-            let filtered = v.filter.filter(wave, p[1], p[2], p[9].round() as u32, rate);
-            let filtered = if p[3].round() == 4. {
+            v.lfo = (v.lfo + p[VIBRATO_HZ].clamp(0., 30.) / rate).fract();
+            let filtered = v.filter.filter(wave, p[CUTOFF_HZ], p[RESONANCE], p[FILTER_MODE].round() as u32, rate);
+            let filtered = if p[WAVEFORM].round() == 4. {
                 filtered + v.formant.filter(wave, 1800., 5., 2, rate)
             } else {
                 filtered
             };
-            sum += (filtered * p[8]).tanh() * v.env * v.velocity.clamp(0., 1.);
+            sum += (filtered * p[DRIVE]).tanh() * v.env * v.velocity.clamp(0., 1.);
         }
-        [sum * db_gain(p[0]); 2]
+        [sum * db_gain(p[GAIN_DB]); 2]
     }
 }
 
@@ -187,7 +187,7 @@ state!(
 pub type DrumSynthKernel = Processor<Drums>;
 impl Processor<Drums> {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(id, rate, &[-6.])
+        Self::build(id, rate, &crate::registry::catalogue_defaults("synth.drums"))
     }
 }
 impl Dsp for Drums {
@@ -217,7 +217,7 @@ impl Dsp for Drums {
             };
         }
     }
-    fn sample(&mut self, p: &[f32; 12], rate: f32, _input: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
+    fn sample(&mut self, p: &Params, rate: f32, _input: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
         let mut mix = 0.;
         for h in self.hits.iter_mut().filter(|h| h.velocity > 0.) {
             let t = h.age as f32 / rate;
@@ -262,6 +262,6 @@ impl Dsp for Drums {
                 h.velocity = 0.;
             }
         }
-        [mix * db_gain(p[0]); 2]
+        [mix * db_gain(p[muz_types::devices::param::synth_drums::GAIN_DB]); 2]
     }
 }

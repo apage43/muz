@@ -6,7 +6,7 @@
 
 use crate::{MUZ2_CLAP_FX_ID, MUZ2_CLAP_INSTRUMENT_ID};
 use muz_interchange::{DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError};
-use muz_kernels::{builtin_device_specs, instantiate_kernel};
+use muz_kernels::{KernelError, instantiate_kernel};
 use muz_rt::{AudioBlock, AudioKernel, SnapshotError, SnapshotReader, SnapshotWriter};
 use muz_types::{
     CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec, GestureEvent,
@@ -133,6 +133,9 @@ pub enum Muz2Error {
     InvalidSampleRate,
     Snapshot(SnapshotError),
     CorruptSnapshot,
+    /// The device in the state cannot be instantiated (unknown type, missing
+    /// or unreadable asset).
+    Kernel(KernelError),
 }
 
 impl fmt::Display for Muz2Error {
@@ -146,6 +149,12 @@ impl std::error::Error for Muz2Error {}
 impl From<DeviceStateError> for Muz2Error {
     fn from(e: DeviceStateError) -> Self {
         Self::State(e)
+    }
+}
+
+impl From<KernelError> for Muz2Error {
+    fn from(e: KernelError) -> Self {
+        Self::Kernel(e)
     }
 }
 
@@ -211,13 +220,11 @@ pub struct Muz2ClapInstance {
     chunk: Vec<GestureEvent>,
 }
 
-/// Registry schema for native types; otherwise one synthesised from the state so
-/// unhosted devices survive a load/save cycle.
+/// Catalogue schema for built-in types; otherwise one synthesised from the
+/// state, which only a patch device can instantiate (any other unknown type is
+/// a `KernelError::UnknownDevice`).
 fn device_spec(kind: Muz2PluginKind, state: &DeviceState) -> DeviceSpec {
-    if let Some(spec) = builtin_device_specs()
-        .into_iter()
-        .find(|s| s.type_id == state.type_id)
-    {
+    if let Some(spec) = muz_types::builtin_device_spec(&state.type_id) {
         return spec;
     }
     let (category, audio_in_channels) = match kind {
@@ -300,7 +307,7 @@ impl Muz2ClapInstance {
             extra: None,
         };
         state.apply_to_instance(&mut instance)?;
-        let mut kernel = instantiate_kernel(&instance, sample_rate);
+        let mut kernel = instantiate_kernel(&instance, sample_rate)?;
         kernel.reset(sample_rate);
         let mut params: Vec<Param> = instance
             .spec

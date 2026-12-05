@@ -47,7 +47,7 @@ fn make_device(type_id: &str, overrides: &[(&str, f32)]) -> Box<dyn AudioKernel>
         voice_mode: VoiceMode::Poly,
         extra: None,
     };
-    instantiate_kernel(&inst, SR)
+    instantiate_kernel(&inst, SR).unwrap()
 }
 
 fn render_kernel(

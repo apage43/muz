@@ -72,8 +72,15 @@ fn compressor_uses_sidechain() {
 #[test]
 fn restore_all_builtin_kernels_during_automation() {
     let signal: Vec<_> = (0..512).map(|n| (n as f32 * 0.07).sin()).collect();
+    // Devices that read an asset get a small fixture once they report it missing.
+    let fixtures = tempfile::tempdir().unwrap();
+    let tone: Vec<f32> = (0..4800).map(|n| (n as f32 * 0.05).sin() * 0.5).collect();
+    let wav = fixtures.path().join("tone_c4.wav");
+    write_wav_stereo(&wav, RATE, &tone, &tone).unwrap();
+    let sfz = fixtures.path().join("tone.sfz");
+    std::fs::write(&sfz, "<region> sample=tone_c4.wav pitch_keycenter=60\n").unwrap();
     for spec in builtin_device_specs() {
-        let instance = DeviceInstanceSpec {
+        let mut instance = DeviceInstanceSpec {
             node_id: NodeId(1),
             path: String::new(),
             spec,
@@ -84,7 +91,17 @@ fn restore_all_builtin_kernels_during_automation() {
             plugin_bundle_id: None,
             extra: None,
         };
-        let mut kernel = instantiate_kernel(&instance, RATE);
+        if let Err(KernelError::MissingAsset { type_id, .. }) = instantiate_kernel(&instance, RATE)
+        {
+            let fixture = match type_id.as_str() {
+                "sampler.sfz" => &sfz,
+                "sampler.dir" => fixtures.path(),
+                "fx.convolution" => &wav,
+                other => panic!("no asset fixture for `{other}`"),
+            };
+            instance.asset_path = Some(fixture.to_str().unwrap().to_owned());
+        }
+        let mut kernel = instantiate_kernel(&instance, RATE).unwrap();
         let glide = GestureEvent {
             sample_offset: 92,
             kind: GestureKind::NoteGlide {
@@ -116,7 +133,7 @@ fn restore_all_builtin_kernels_during_automation() {
         let mut buf = vec![0; kernel.snapshot_byte_len()];
         assert_eq!(kernel.write_snapshot(RATE, &mut buf), Ok(buf.len()));
         let expected = process(&mut *kernel, &[], &signal, &[]);
-        let mut restored = instantiate_kernel(&instance, RATE);
+        let mut restored = instantiate_kernel(&instance, RATE).unwrap();
         assert!(matches!(
             restored.read_snapshot(44100, &buf),
             Err(SnapshotError::SampleRateMismatch { .. })

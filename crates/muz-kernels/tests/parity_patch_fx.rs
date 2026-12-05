@@ -157,7 +157,7 @@ fn patch_fx_stereo_and_registry_dispatch() {
     let p = fx_patch(vec![AudioInL, AudioInR, Const(-0.25), Mul(1, 2)], 3, 0);
     let mut d = instance("fx.gain");
     d.patch = Some(p.clone());
-    let mut registered = instantiate_kernel(&d, RATE);
+    let mut registered = instantiate_kernel(&d, RATE).unwrap();
     let mut interpreted = VoicePatchKernel::new(ID, RATE, p).unwrap();
     let input = [vec![0.5, 1.], vec![-1., 0.25]];
     let expected = [vec![0.25, -0.0625], input[0].clone()];
@@ -659,7 +659,7 @@ fn procedural_irs_convolve_stereo_across_partition_checkpoints() {
             ..DeviceExtraSpec::default()
         }));
         parameters(&mut d, &[(1, 6.0205999)]);
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let y = render(&mut *k, 0, &impulse(71), &[]);
         let rest = continuation(&mut *k, 71, &silence(350), &[]);
         for (j, (&l, &r)) in left.iter().zip(&right).enumerate() {
@@ -757,7 +757,7 @@ fn canonical_registry_and_all_creative_fx_have_exact_stereo_checkpoints() {
             "fx.bitcrusher" => parameters(&mut d, &[(0, 8.), (1, 4.)]),
             _ => {}
         }
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let events = if id == "fx.stutter" {
             vec![
                 set(2500, 0, 1.),
@@ -799,7 +799,7 @@ fn canonical_registry_and_all_creative_fx_have_exact_stereo_checkpoints() {
 fn frequency_shift_rejects_the_image_sideband() {
     let mut d = instance("fx.freq_shift");
     parameters(&mut d, &[(0, 70.), (1, 30.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let input: Vec<_> = (0..RATE * 2)
         .map(|i| (TAU * 1000. * i as f32 / RATE as f32).sin())
         .collect();
@@ -825,7 +825,7 @@ fn frequency_shift_rejects_the_image_sideband() {
 fn gain_inverts_and_upward_compression_lifts_quiet_input() {
     let mut d = instance("fx.gain");
     parameters(&mut d, &[(0, 6.0205999), (1, 1.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     assert_eq!(render(&mut *k, 0, &impulse(4), &[])[0][0], -2.);
     assert_eq!(render(&mut *k, 4, &impulse(4), &[set(0, 1, 0.)])[0][0], 2.);
 
@@ -834,7 +834,7 @@ fn gain_inverts_and_upward_compression_lifts_quiet_input() {
         &mut d,
         &[(2, 0.01), (3, 0.01), (5, 1.), (6, -30.), (7, 4.), (8, 3.)],
     );
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &[vec![0.001; 150], vec![-0.001; 150]], &[]);
     close(y[0][149], 0.001 * 10_f32.powf(18. / 20.), 1e-7);
     assert_eq!(y[0][149], -y[1][149]);
@@ -848,7 +848,7 @@ fn gain_inverts_and_upward_compression_lifts_quiet_input() {
 fn delay_ping_pong_reverb_predelay_and_eq_modes() {
     let mut d = instance("fx.delay");
     parameters(&mut d, &[(0, 0.004), (1, 0.5), (2, 1.), (3, 1.), (4, 0.5)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &[impulse(200)[0].clone(), vec![0.; 200]], &[]);
     close(y[0][64], 1., 1e-5);
     close(y[1][128], 0.25, 1e-5);
@@ -857,7 +857,7 @@ fn delay_ping_pong_reverb_predelay_and_eq_modes() {
 
     let mut d = instance("fx.reverb");
     parameters(&mut d, &[(2, 1.), (3, 0.8), (4, 23.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &impulse(1500), &[]);
     assert!(y[0][..700].iter().all(|&v| v == 0.));
     assert!(y[0][700..].iter().any(|v| v.abs() > 0.003));
@@ -870,7 +870,7 @@ fn delay_ping_pong_reverb_predelay_and_eq_modes() {
             &mut d,
             &[(0, 900.), (1, 0.707), (2, -12.), (3, mode as f32)],
         );
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         outputs.push(render(&mut *k, 0, &impulse(350), &[]));
     }
     assert!(
@@ -931,13 +931,13 @@ fn rack_parallel_bands_use_lfo_and_envelope_modulation() {
     };
     rack.extra = snapshot(spec.clone());
     let x = signal(0, 769);
-    let mut modulated = instantiate_kernel(&rack, RATE);
+    let mut modulated = instantiate_kernel(&rack, RATE).unwrap();
     let y = render(&mut *modulated, 0, &x, &[]);
     rack.extra = snapshot(RackSpec {
         modulations: vec![],
         ..spec
     });
-    let mut baseline = instantiate_kernel(&rack, RATE);
+    let mut baseline = instantiate_kernel(&rack, RATE).unwrap();
     let baseline = render(&mut *baseline, 0, &x, &[]);
     assert_ne!(y[0], baseline[0]);
     assert_ne!(y[1], baseline[1]);
@@ -971,7 +971,7 @@ fn kit_dispatches_samples_and_patches_with_pan_and_choke() {
         }),
         ..DeviceExtraSpec::default()
     }));
-    let mut k = instantiate_kernel(&kit, RATE);
+    let mut k = instantiate_kernel(&kit, RATE).unwrap();
     let y = render(
         &mut *k,
         0,
@@ -991,7 +991,7 @@ fn kit_dispatches_samples_and_patches_with_pan_and_choke() {
 fn limiter_anticipates_a_peak_at_the_advertised_latency() {
     let mut d = instance("fx.limiter");
     parameters(&mut d, &[(0, -6.0205999), (1, 80.), (2, 7.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let delayed = k.latency_frames() as usize;
     let mut x = [vec![0.25; 512], vec![-0.125; 512]];
     x[0][200] = 2.;
@@ -1016,7 +1016,7 @@ fn rack_recalculates_parallel_latency_when_sample_rate_changes() {
         ],
         ..RackSpec::default()
     };
-    let mut k = muz_kernels::RackKernel::from_spec(ID, RATE / 2, &rack);
+    let mut k = muz_kernels::RackKernel::from_spec(ID, RATE / 2, &rack).unwrap();
     assert_eq!(k.latency_frames(), 40);
     k.reset(RATE);
     assert_eq!(k.latency_frames(), 80);
@@ -1032,7 +1032,7 @@ fn limiter_prevents_intersample_crest_overshoot() {
     let mut d = instance("fx.limiter");
     // ceiling_db = -1.0 dB (~0.89125), release = 60ms, lookahead = 5ms, gain = 0dB
     parameters(&mut d, &[(0, -1.0), (1, 60.), (2, 5.), (3, 0.)]);
-    let mut k = instantiate_kernel(&d, rate);
+    let mut k = instantiate_kernel(&d, rate).unwrap();
     let n = 4096usize;
     let mut l = vec![0.0_f32; n];
     let mut r = vec![0.0_f32; n];
@@ -1086,7 +1086,7 @@ fn patch_parameters_are_independent_of_velocity_and_note_expression() {
     let mut d = instance("fx.gain");
     parameters(&mut d, &[(0, 4200.)]);
     d.patch = Some(program(vec![Param(ParamIdx(0)), NoteVelocity], 0, 1));
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let mut events = vec![];
     for (i, velocity) in [0.1, 0.9, 0.25].into_iter().enumerate() {
         let offset = 2 * i as u32;
@@ -1122,7 +1122,7 @@ fn upward_compression_follows_amplitude_and_gates_noise() {
         &mut d,
         &[(1, 1.), (2, 10.), (3, 100.), (5, 1.), (6, -22.), (7, 10.)],
     );
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let noise = [vec![0.0001; 512], vec![-0.0001; 512]];
     assert_eq!(render(&mut *k, 0, &noise, &[]), noise);
     let tone = [vec![0.003; 2048], vec![0.003; 2048]];
@@ -1153,7 +1153,7 @@ fn rack_output_trim_applies_after_the_parallel_mix_and_restores() {
     }));
     for trim in [-2.5, 2.5] {
         parameters(&mut d, &[(0, 0.5), (1, trim)]);
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let x = [vec![0.5; 16], vec![0.5; 16]];
         let y = render(&mut *k, 0, &x, &[]);
         close(y[0][0], 0.75 * 10_f32.powf(trim / 20.), 1e-6);
@@ -1170,7 +1170,7 @@ fn reverb_matches_v1_early_and_diffused_arrivals() {
     input[1][0] = 1.;
     let mut d = instance("fx.reverb");
     parameters(&mut d, &[(0, 0.), (1, 0.5), (2, 1.), (4, 10.), (5, 1.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &input, &[]);
     let high = (-TAU * 180. / RATE as f32).exp();
     let damping = 1. - 0.5_f32.powf(48000. / RATE as f32);
@@ -1182,7 +1182,7 @@ fn reverb_matches_v1_early_and_diffused_arrivals() {
     }
 
     parameters(&mut d, &[(0, 0.), (2, 1.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &input, &[]);
     let first = (1423_f32 * RATE as f32 / 48000.).round() as usize;
     assert!(y[0][..first].iter().all(|&v| v == 0.));
@@ -1192,7 +1192,7 @@ fn reverb_matches_v1_early_and_diffused_arrivals() {
     assert!(y[0][i] < y[0][i - 1]);
 
     parameters(&mut d, &[(0, 0.84), (2, 1.), (5, 0.5)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     render(&mut *k, 0, &input, &[]);
     let tail = continuation(&mut *k, n, &silence(1600), &[]);
     assert!(tail[0].iter().any(|v| v.abs() > 1e-5));
@@ -1212,7 +1212,7 @@ fn dynamic_eq_uses_wired_stereo_detector_and_falls_back_to_input() {
     let key = make_signal(1.);
     let quiet = vec![0.; key.len()];
     let mix = |sidechain: &[&[f32]]| {
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         render_keyed(&mut *k, 0, &input, &[], sidechain)
     };
     assert_eq!(d.spec.sidechain_in_channels, 2);
@@ -1253,7 +1253,7 @@ fn z_plane_presets_match_v1_reference_impulses() {
                 (6, 0.125),
             ],
         );
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let y = render(&mut *k, 0, &input, &[]);
         for ch in 0..2 {
             close(y[ch][31], expected[ch], 1e-8);
@@ -1285,7 +1285,7 @@ fn mono_legato_glides_back_to_held_pitch_with_the_same_envelope_phase() {
             out_right: 1,
             ..PatchProgram::default()
         });
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let y = render(
             &mut *k,
             0,
@@ -1309,7 +1309,7 @@ fn mono_legato_glides_back_to_held_pitch_with_the_same_envelope_phase() {
 fn allpass_with_zero_pinch_matches_a_single_frequency_cascade() {
     let mut d = instance("fx.allpass");
     parameters(&mut d, &[(0, 1200.), (1, 12.), (2, 0.), (3, 1.), (4, 0.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let input = impulse(64);
     let y = render(&mut *k, 0, &input, &[]);
     let g = (std::f64::consts::PI * 1200. / f64::from(RATE)).tan();
@@ -1333,7 +1333,7 @@ fn drive_normalizes_full_scale_and_compensates_oversampling_latency() {
     let mut d = instance("fx.drive");
     for oversample in [1., 2., 4.] {
         parameters(&mut d, &[(0, 3.), (2, 20000.), (6, oversample)]);
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let x = [vec![1.; 512], vec![-1.; 512]];
         let y = render(&mut *k, 0, &x, &[]);
         close(y[0][511], 1., 1e-6);
@@ -1347,7 +1347,7 @@ fn drive_normalizes_full_scale_and_compensates_oversampling_latency() {
     }
 
     parameters(&mut d, &[(0, 4.), (2, 20000.), (6, 1.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &[vec![0.3], vec![-0.3]], &[]);
     close(y[0][0], 1.2_f32.tanh() / 4_f32.tanh(), 1e-7);
 }
@@ -1385,21 +1385,21 @@ fn legacy_saw_and_square_use_polyblep_at_the_wrap() {
 fn stereo_chorus_and_stutter_respect_v1_gain_and_delay() {
     let mut stereo = instance("fx.stereo");
     parameters(&mut stereo, &[(3, 0.5)]);
-    let mut k = instantiate_kernel(&stereo, RATE);
+    let mut k = instantiate_kernel(&stereo, RATE).unwrap();
     let y = render(&mut *k, 0, &[vec![1.], vec![1.]], &[]);
     close(y[0][0], 0.5_f32.sqrt(), 1e-7);
     close(y[1][0], 1.5_f32.sqrt(), 1e-7);
 
     let mut chorus = instance("fx.chorus");
     parameters(&mut chorus, &[(1, 0.), (6, 1.)]);
-    let mut k = instantiate_kernel(&chorus, RATE);
+    let mut k = instantiate_kernel(&chorus, RATE).unwrap();
     let x = impulse(700);
     let y = render(&mut *k, 0, &x, &[]);
     let delay = (0.018 * RATE as f32).round() as usize;
     close(y[0][delay], 1., 1e-4);
     assert!(y[0][delay + 2..].iter().all(|&x| x == 0.));
 
-    let mut k = instantiate_kernel(&instance("fx.stutter"), RATE);
+    let mut k = instantiate_kernel(&instance("fx.stutter"), RATE).unwrap();
     let n = 256;
     let x = [
         vec![0.; n],
@@ -1443,7 +1443,7 @@ fn mono_legato_sample_kernels_return_to_a_held_note() {
     parameters(&mut zones, &[(2, 0.2)]);
 
     for instance in [sfz, zones] {
-        let mut k = instantiate_kernel(&instance, RATE);
+        let mut k = instantiate_kernel(&instance, RATE).unwrap();
         let events = [note(0, 69, 2), note(1024, 81, 7)];
         let attack = render(&mut *k, 0, &silence(2600), &events);
         let tail = continuation(&mut *k, 2600, &silence(2400), &[off(0, 7), off(1800, 2)]);
@@ -1608,7 +1608,7 @@ fn sample_zones_apply_velocity_exponent_short_attack_and_stereo_pan() {
         ..Default::default()
     }));
     parameters(&mut device, &[(1, -0.5), (3, 0.2), (4, 0.3)]);
-    let mut k = instantiate_kernel(&device, rate);
+    let mut k = instantiate_kernel(&device, rate).unwrap();
     let mut on = note(0, 69, 0);
     if let GestureKind::NoteOn { velocity, .. } = &mut on.kind {
         *velocity = 0.25;
@@ -1643,7 +1643,7 @@ fn stutter_stops_immediately_and_releases_into_fresh_history() {
         d.spec.params[2].scale,
         ParamScale::Linear { min: -2., max: 4. }
     );
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let mut input = [vec![0.75; 1000], vec![-0.75; 1000]];
     input[0][512..].fill(0.25);
     input[1][512..].fill(-0.25);
@@ -1671,7 +1671,7 @@ fn stutter_stops_immediately_and_releases_into_fresh_history() {
 fn stutter_reverse_wrap_tracks_pre_slice_history_with_a_hann_fade() {
     let mut d = instance("fx.stutter");
     parameters(&mut d, &[(1, 256. / RATE as f32)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let slope = (0..900).map(|i| i as f32 / 1024.).collect::<Vec<_>>();
     let y = render(
         &mut *k,
@@ -1695,7 +1695,7 @@ fn stutter_reverse_wrap_tracks_pre_slice_history_with_a_hann_fade() {
 fn stutter_slice_shrink_keeps_the_initial_capture_onset() {
     let mut d = instance("fx.stutter");
     parameters(&mut d, &[(1, 256. / RATE as f32)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let slope = (0..768).map(|i| i as f32 / 1024.).collect::<Vec<_>>();
     let y = render(
         &mut *k,
@@ -1710,7 +1710,7 @@ fn stutter_slice_shrink_keeps_the_initial_capture_onset() {
 fn dynamic_eq_follows_linear_broadband_peak_into_the_soft_knee() {
     let mut d = instance("fx.dynamic_eq");
     parameters(&mut d, &[(2, -18.), (3, 4.), (5, 1.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let attack = (-1. / (0.001 * f64::from(RATE))).exp();
     let key = [(10f64.powf(-18. / 20.) / (1. - attack)) as f32];
     let actual = render_keyed(&mut *k, 0, &impulse(1), &[], &[&[0.], &key]);
@@ -1794,7 +1794,7 @@ fn transient_matches_v1_envelopes_and_smoothed_gain() {
         );
     }
     parameters(&mut d, &[(0, 16.), (1, -10.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let input = (0..1800)
         .map(|n| match n {
             0..=127 => 0.5,
@@ -1839,7 +1839,7 @@ fn delay_default_repeats_undamped_impulses() {
     let mut d = instance("fx.delay");
     assert_eq!(d.spec.params[4].default_value, 0.);
     parameters(&mut d, &[(0, 16. / RATE as f32), (1, 0.5), (2, 1.)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let y = render(&mut *k, 0, &impulse(64), &[]);
     for (i, &v) in y[0].iter().enumerate() {
         close(
@@ -1859,7 +1859,7 @@ fn delay_default_repeats_undamped_impulses() {
 fn bitcrusher_supports_fractional_period_and_bit_depth() {
     let mut d = instance("fx.bitcrusher");
     parameters(&mut d, &[(0, 3.5), (1, 2.5)]);
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     let x = [0.3, 0., 0., 0.55, 0., 0.8, 0., 0., -0.3, 0.];
     let y = render(&mut *k, 0, &[x.to_vec(), x.to_vec()], &[]);
     let scale = 2f32.powf(2.5);
@@ -1873,7 +1873,7 @@ fn upward_compressor_tapers_gain_from_minus_78_to_minus_72_db() {
     let mut d = instance("fx.comp");
     parameters(&mut d, &[(1, 1.), (2, 0.01), (5, 1.), (6, -22.), (7, 10.)]);
     for (db, boost) in [(-79., 0.), (-75., 9.), (-72., 18.), (-71., 18.)] {
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let x = 10f32.powf(db / 20.);
         let y = render(&mut *k, 0, &[vec![x; 64], vec![x; 64]], &[]);
         close(y[0][63], x * 10f32.powf(boost / 20.), 1e-8);
@@ -2098,7 +2098,7 @@ fn delay_read_allpass_code_2_and_bowed_cello_waveguide_render_cleanly() {
         d.spec.params.clear();
         d.voice_mode = mode.clone();
         d.patch = Some(p.clone());
-        let mut k = instantiate_kernel(&d, RATE);
+        let mut k = instantiate_kernel(&d, RATE).unwrap();
         let y = render(&mut *k, 0, &silence(24_000), &[note(0, 48, 0)]);
         assert!(y[0].iter().all(|x| x.is_finite()));
         let steady = &y[0][8_000..24_000];
@@ -2159,7 +2159,7 @@ fn plate_body_ir_convolved_with_minus_10_dbfs_stays_near_unity() {
         procedural_ir: Some(cello),
         ..DeviceExtraSpec::default()
     }));
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     // -10 dBFS peak (~0.3162) sawtooth at 130.81 Hz (C3 cello note).
     let amp = 10f32.powf(-10.0 / 20.0);
     let n = 48_000;
@@ -2216,7 +2216,7 @@ fn modal_bank_sympathy_ir_convolved_with_minus_10_dbfs_stays_near_unity() {
         procedural_ir: Some(sympathy),
         ..DeviceExtraSpec::default()
     }));
-    let mut k = instantiate_kernel(&d, RATE);
+    let mut k = instantiate_kernel(&d, RATE).unwrap();
     // -10 dBFS peak sawtooth at C2 (65.41 Hz), exciting all 6 C-string sympathetic partials.
     let amp = 10f32.powf(-10.0 / 20.0);
     let n = 48_000;

@@ -259,7 +259,7 @@ impl SampleZoneKernel {
         rate: u32,
         specs: impl IntoIterator<Item = (SampleZoneSpec, f32)>,
     ) -> io::Result<Self> {
-        Self::with_voice_mode(id, rate, specs, VoiceMode::Poly)
+        Self::with_voice_mode(id, rate, specs, VoiceMode::Poly).map_err(|(_, err)| err)
     }
 
     pub(crate) fn with_voice_mode(
@@ -267,11 +267,11 @@ impl SampleZoneKernel {
         rate: u32,
         specs: impl IntoIterator<Item = (SampleZoneSpec, f32)>,
         mode: VoiceMode,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, (usize, io::Error)> {
         let mut zones = vec![];
         let mut timeline = vec![];
         let mut local_cache: HashMap<PathBuf, (f64, Arc<[[f32; 2]]>)> = HashMap::new();
-        for (spec, pan) in specs {
+        for (index, (spec, pan)) in specs.into_iter().enumerate() {
             let fail = || io::Error::from(io::ErrorKind::InvalidInput);
             if rate == 0
                 || !spec.root_midi.is_finite()
@@ -283,7 +283,7 @@ impl SampleZoneKernel {
                 || spec.song_seconds.is_some_and(|s| !s.is_finite())
                 || spec.choke_group.is_some_and(|g| !(1..=16).contains(&g))
             {
-                return Err(fail());
+                return Err((index, fail()));
             }
             let path = Path::new(&spec.path);
             let path = if path.is_file() {
@@ -294,7 +294,7 @@ impl SampleZoneKernel {
             let (sr, mut audio): (f64, Arc<[[f32; 2]]>) = match local_cache.get(&path) {
                 Some(pair) => Clone::clone(pair),
                 None => {
-                    let pair = load_cached_audio(&path)?;
+                    let pair = load_cached_audio(&path).map_err(|err| (index, err))?;
                     local_cache.insert(path, pair.clone());
                     pair
                 }
@@ -304,14 +304,14 @@ impl SampleZoneKernel {
             let mut end = spec.end_s.map_or(len, |x| x * sr);
             if !(0. ..len).contains(&start) || !end.is_finite() || end.round() > len || end <= start
             {
-                return Err(fail());
+                return Err((index, fail()));
             }
             end = end.min(len);
             let mut loops = spec.loop_bounds_s.map(|(a, b)| (a * sr, b * sr));
             if let Some((a, b)) = loops {
                 if !(start..end).contains(&a) || !b.is_finite() || b <= a || b.round() > end.round()
                 {
-                    return Err(fail());
+                    return Err((index, fail()));
                 }
                 loops = Some((a, b.min(end)))
             }
@@ -375,7 +375,7 @@ impl SampleZoneKernel {
                 frame: 0,
                 next: 0,
             },
-            vec![0., 0., 0.035, 1., 2.],
+            crate::registry::catalogue_defaults(Self::DEVICE_ID),
         )))
     }
 }
