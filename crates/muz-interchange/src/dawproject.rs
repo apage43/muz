@@ -778,7 +778,7 @@ impl<'a> Builder<'a> {
     /// expression timelines) and its controller and pitch-bend gestures.
     fn clip_content(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> El {
         let notes = self.note_elements(timeline, part_id, external);
-        let gestures = self.gesture_lanes(timeline, part_id);
+        let gestures = self.gesture_lanes(timeline, part_id, external);
         if gestures.is_empty() {
             return notes;
         }
@@ -923,7 +923,10 @@ impl<'a> Builder<'a> {
     }
 
     /// Controller and pitch-bend gestures as channel expression timelines.
-    fn gesture_lanes(&mut self, timeline: &PartTimeline, part_id: &str) -> Vec<El> {
+    /// `external` says the part plays an external plugin, which receives them
+    /// from the host; a native device hosted in `Muz2.clap` does not consume
+    /// controller or pitch-bend events, so they are reported there.
+    fn gesture_lanes(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> Vec<El> {
         // `(controller, or None for pitch bend) -> points`.
         let mut lanes: BTreeMap<Option<u8>, Vec<El>> = BTreeMap::new();
         for gesture in &timeline.gestures {
@@ -938,7 +941,13 @@ impl<'a> Builder<'a> {
                     }
                     (Some(cc), finite_or_zero(value).clamp(0.0, 1.0))
                 }
-                GestureKind::PitchBend { semitones } => (None, finite_or_zero(semitones)),
+                GestureKind::PitchBend { semitones } => {
+                    if !semitones.is_finite() {
+                        self.report.dropped("gesture.pitch_bend_invalid", part_id);
+                        continue;
+                    }
+                    (None, semitones)
+                }
                 GestureKind::Keyswitch { .. } => {
                     // No DAWProject element switches articulation without a note.
                     self.report.dropped("gesture.keyswitch", part_id);
@@ -949,6 +958,9 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
+            if !external {
+                self.report.dropped("gesture.muz2_unsupported", part_id);
+            }
             self.content_end = self.content_end.max(gesture.at);
             lanes.entry(lane).or_default().push(real_point(
                 beats(gesture.at),

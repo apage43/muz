@@ -11,6 +11,8 @@ use muz_score::{CompiledWorkspace, compile_source_str};
 use muz_types::*;
 use std::collections::BTreeMap;
 
+mod X_interchange_verify;
+
 type Elements = Vec<(String, BTreeMap<String, String>)>;
 
 #[test]
@@ -187,14 +189,18 @@ fn dawproject_notes_follow_the_performed_timeline() {
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
-        &DawProjectOptions {
-            strict: true,
-            audio_stems: None,
-        },
+        &DawProjectOptions::default(),
         &out,
     )
     .unwrap();
-    assert!(report.non_exact().is_empty(), "{report:?}");
+    // Everything is exact except the pad's pedal and vibrato, which the
+    // native synth hosted in Muz2.clap would not receive.
+    let non_exact: Vec<_> = report
+        .non_exact()
+        .iter()
+        .map(|i| (i.code.as_str(), i.node_path.as_str()))
+        .collect();
+    assert_eq!(non_exact, [("gesture.muz2_unsupported", "pad")]);
 
     let elements = project(&out);
     let spine = &ws.topology.spine;

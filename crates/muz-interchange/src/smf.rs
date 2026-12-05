@@ -477,14 +477,13 @@ fn write_gestures(
                 );
             }
             GestureKind::PitchBend { semitones } => {
-                let Some(range) = range else { continue };
-                let at = place(spine, gesture.at, gesture.at_s, report, part_id);
-                let source = if semitones.is_finite() {
-                    f64::from(semitones)
-                } else {
+                // Without a finite bend there is no range, and nothing to write.
+                let (Some(range), true) = (range, semitones.is_finite()) else {
                     report.dropped("gesture.pitch_bend_invalid", part_id);
                     continue;
                 };
+                let at = place(spine, gesture.at, gesture.at_s, report, part_id);
+                let source = f64::from(semitones);
                 let range = f64::from(range);
                 let value = (8192.0 + source / range * 8192.0)
                     .round()
