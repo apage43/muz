@@ -37,6 +37,13 @@ fn X_syntax_a_glued_mute_after_a_note_chord_or_rest_is_an_error() {
         ("let s = score { | [c4 e4]:x c4:q | }\n", "]:x"),
         ("let s = score { | r:x c4:q | }\n", "r:x"),
         ("let s = score { | x:x c4:q | }\n", "x:x"),
+        // Glued after a duration, an annotation or a slur, and inside a chord.
+        ("let s = score { | c4:q:x c4:q c4:h | }\n", "q:x"),
+        ("let s = score { | [c4 e4]:q:x c4:h | }\n", "q:x"),
+        ("let s = score { | r:q:x c4:h | }\n", "q:x"),
+        ("let s = score { | c4:q@f:x c4:h | }\n", "f:x"),
+        ("let s = score { | (c4:q d4:q):x c4:h | }\n", "):x"),
+        ("let s = score { | [c4:x e4]:h c4:h | }\n", "c4:x"),
     ] {
         let out = p(src);
         assert_eq!(codes(&out), ["E0110"], "{src}: {:?}", out.diagnostics);
@@ -58,6 +65,10 @@ fn X_syntax_a_glued_mute_after_a_note_chord_or_rest_is_an_error() {
 #[test]
 fn X_syntax_a_muted_note_on_its_own_is_still_a_note() {
     let out = p("let s = score { | c4:q x:q x :x | }\n");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(items(&out).len(), 4);
+    // After a barline, a slur opening or inside a chord's bracket, a `:x` is a muted note.
+    let out = p("let s = score { |:x:q (:x:q c4:q) [:x c4]:h | }\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
     assert_eq!(items(&out).len(), 4);
 }

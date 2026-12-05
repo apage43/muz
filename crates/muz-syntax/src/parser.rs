@@ -2916,7 +2916,7 @@ impl<'a> Parser<'a> {
                 let s = self.pos;
                 self.pos += 1;
                 let tok = self.push_token(SyntaxKind::RestLit, s, self.pos);
-                let duration = self.parse_item_duration();
+                let duration = self.try_parse_duration();
                 let end = duration.map_or(tok.span.end, |d| d.span.end);
                 items.push(ScoreItem::Rest {
                     duration,
@@ -2925,6 +2925,9 @@ impl<'a> Parser<'a> {
                         end,
                     },
                 });
+                continue;
+            }
+            if self.glued_mute() {
                 continue;
             }
             // Single note / chord degree / mute
@@ -3034,6 +3037,9 @@ impl<'a> Parser<'a> {
             if rem.is_empty() || rem.starts_with([']', '|', '}', '\n']) || rem.starts_with("\r\n") {
                 break;
             }
+            if self.glued_mute() {
+                continue;
+            }
             if let Some(gp) = self.parse_gliding_pitch() {
                 pitches.push(gp);
             } else {
@@ -3100,15 +3106,21 @@ impl<'a> Parser<'a> {
             self.push_token(SyntaxKind::DurationLit, s, self.pos);
             return (None, true);
         }
-        (self.parse_item_duration(), false)
+        (self.try_parse_duration(), false)
     }
 
-    /// The duration glued to a note, chord or rest. A glued `:x` is not a duration, and
-    /// read on its own it would be a second, muted note: it is E0110.
-    fn parse_item_duration(&mut self) -> Option<DurationSpec> {
-        let duration = self.try_parse_duration();
-        let rem = self.remaining();
-        if duration.is_none() && rem.starts_with(":x") {
+    /// A `:x` glued to the item before it (`c4:x`, `c4:q:x`, `[c4 e4]:x`, `r:x`) reads
+    /// like a duration but would be a second, muted note: it is E0110, and consumed so no
+    /// muted note is made of it. A `:x` after a space, a barline or an opening bracket is
+    /// a muted note.
+    fn glued_mute(&mut self) -> bool {
+        let glued = self.remaining().starts_with(":x")
+            && self.pos > 0
+            && !matches!(
+                self.src.as_bytes()[self.pos - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'(' | b'[' | b'{'
+            );
+        if glued {
             let s = self.pos;
             self.pos += 2;
             let tok = self.push_token(SyntaxKind::ErrorToken, s, self.pos);
@@ -3118,7 +3130,7 @@ impl<'a> Parser<'a> {
                 "`:x` is not a duration; a muted note is its own item (`x:q`), separated from the note before it by a space",
             );
         }
-        duration
+        glued
     }
 
     fn parse_post_note_modifiers(&mut self) -> (bool, bool, Vec<NoteAnnotation>) {
@@ -5407,8 +5419,6 @@ pub fn parse_number_with_unit(raw: &str) -> (f64, UnitSuffix) {
     (val, UnitSuffix::None)
 }
 
-/// Uppercase pitch literal in normal mode: `[A-G][#b]?[0-9]`. A negative octave is not
-/// accepted here because `A-1` must stay a subtraction when `A` is a binding.
 /// A valid binding name close to a pitch spelling that cannot be one (`F#1` gives `fs1`):
 /// lowercase, with each `#` spelled `s`.
 fn name_for_pitch_shaped(text: &str) -> String {
@@ -5432,6 +5442,9 @@ fn accidental_len(bytes: &[u8]) -> usize {
     }
 }
 
+/// Uppercase pitch literal in normal mode: `[A-G]`, an optional accidental (`#`, `b`,
+/// `##` or `bb`), then one octave digit. A negative octave is not accepted here because
+/// `A-1` must stay a subtraction when `A` is a binding.
 fn scan_uppercase_pitch_lit(rem: &str) -> Option<usize> {
     let bytes = rem.as_bytes();
     if bytes.is_empty() || !matches!(bytes[0], b'A'..=b'G') {
