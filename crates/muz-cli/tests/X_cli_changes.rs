@@ -54,6 +54,25 @@ fn X_cli_changes_commands_run_from_the_command_line() {
 }
 
 #[test]
+fn X_cli_a_malformed_change_id_is_named() {
+    let p = Project::new();
+    p.write("p.mz", &piece("cli_changes", "c4:q e4:q g4:q c5:q", ""));
+    for args in [
+        &["changes", "discard", "bogus"][..],
+        &["apply", "bogus", "--no-daemon"][..],
+    ] {
+        let run = p.mz(args);
+        assert!(!run.ok);
+        assert!(
+            run.stderr
+                .contains("store.ulid: `bogus` is not a record id (a 26-character ULID)"),
+            "{}",
+            run.all()
+        );
+    }
+}
+
+#[test]
 fn X_cli_a_pick_needs_an_answer() {
     let p = Project::new();
     let run = p.mz(&["request", "--pick", "A"]);
