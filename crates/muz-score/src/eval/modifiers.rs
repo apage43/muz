@@ -30,9 +30,9 @@ pub const MODIFIER_NAMES: &[&str] = &[
     "accent_bar_start",
 ];
 
-/// What a modifier argument means.
+/// What a modifier or pattern-builder argument means.
 #[derive(Clone, Copy)]
-enum Arg {
+pub(super) enum Arg {
     /// A time in seconds (`ms`, `s`) or a plain number of seconds.
     Seconds,
     /// A score duration (`beats`) or a plain number of beats.
@@ -81,7 +81,7 @@ impl Evaluator {
     }
 
     /// The value of argument `name` of modifier `callee` read as `arg`.
-    fn modifier_number(
+    pub(super) fn modifier_number(
         &mut self,
         callee: &str,
         name: &str,
@@ -139,7 +139,7 @@ impl Evaluator {
     }
 
     /// The argument read as `arg`, or `default` when it is not given.
-    fn modifier_value(
+    pub(super) fn modifier_value(
         &mut self,
         callee: &str,
         pos: &[Value],

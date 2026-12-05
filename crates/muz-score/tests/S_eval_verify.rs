@@ -24,7 +24,6 @@ fn arithmetic_on_unrelated_dimensions_is_an_error() {
         "let x = c4 + 3s",
         "let x = 2s * 3dB",
         "let x = 1beats * 1beats",
-        "let x = 1 / 2dB",
         "let x = 2s / 1beats",
         "let x = 5s % 2Hz",
         "let x = 5 % 2s",
@@ -46,8 +45,9 @@ fn arithmetic_that_means_something_keeps_or_derives_its_dimension() {
     assert_eq!(num("let x = 5Hz * 2s"), (10.0, DimHint::None));
     assert_eq!(num("let x = 50% * 2s"), (1.0, DimHint::Seconds));
     assert_eq!(num("let x = 2s * 50%"), (1.0, DimHint::Seconds));
-    assert_eq!(num("let x = 1 / 2s"), (0.5, DimHint::Hz));
-    assert_eq!(num("let x = 1 / 4Hz"), (0.25, DimHint::Seconds));
+    // A plain numerator is in the denominator's unit: a ratio.
+    assert_eq!(num("let x = 1 / 2s"), (0.5, DimHint::None));
+    assert_eq!(num("let x = 220 / 440Hz"), (0.5, DimHint::None));
     assert_eq!(num("let x = 4s / 2s"), (2.0, DimHint::None));
     assert_eq!(num("let x = 4s / 2"), (2.0, DimHint::Seconds));
     let (v, d) = num("let x = 5beats % 2beats");
@@ -168,4 +168,118 @@ fn slices_and_fractional_positions_are_checked_like_indices() {
     assert!(matches!(value("let x = [1, 2, 3][3..3]"), Value::List(xs) if xs.is_empty()));
     assert!(matches!(value("let x = [1, 2, 3][0..3]"), Value::List(xs) if xs.len() == 3));
     assert_eq!(num("let x = [1, 2, 3][2.0]").0, 3.0);
+}
+
+fn single_note(src: &str) -> muz_score::eval::PatternNote {
+    match value(src) {
+        Value::Pattern(p) => p.notes[0].clone(),
+        other => panic!("`{src}` should be a pattern, got {other:?}"),
+    }
+}
+
+#[test]
+fn pattern_builders_check_units_and_ranges() {
+    // A time in seconds used to be read as beats, a pitch of any dimension as
+    // a MIDI number, and out-of-range velocities, gates and counts clamped.
+    for (src, wanted) in [
+        ("let x = note(c4, 1s)", "E0346"),
+        ("let x = note(c4, 1Hz)", "E0346"),
+        ("let x = note(1s, 1beats)", "E0346"),
+        ("let x = note(\"h4\", 1beats)", "E0327"),
+        ("let x = note(c4, 0beats)", "E0347"),
+        ("let x = note(c4, 1beats, velocity = 3dB)", "E0346"),
+        ("let x = note(c4, 1beats, 100)", "E0347"),
+        ("let x = note(c4, 1beats, gate = 3)", "E0347"),
+        ("let x = chord([c4, 2s], 1beats)", "E0346"),
+        ("let x = chord([c4, e4], 2s)", "E0346"),
+        ("let x = rest(1s)", "E0346"),
+        ("let x = rest(-1)", "E0347"),
+        ("let x = note(c4, 1beats).transpose(2s)", "E0346"),
+        ("let x = note(c4, 1beats).shift(1s)", "E0346"),
+        ("let x = note(c4, 1beats).gate(2s)", "E0346"),
+        ("let x = note(c4, 1beats).gate(72)", "E0347"),
+        ("let x = note(c4, 1beats).vel(1.5)", "E0347"),
+        ("let x = note(c4, 1beats).scale_vel(1dB)", "E0346"),
+        ("let x = note(c4, 1beats).repeat(2.5)", "E0347"),
+        ("let x = note(c4, 1beats).repeat(-1)", "E0347"),
+        ("let x = note(c4, 1beats) * 2.5", "E0347"),
+        ("let x = note(c4, 2beats).slice(1beats, 0.5beats)", "E0347"),
+        ("let x = note(c4, 2beats).slice(1s)", "E0346"),
+    ] {
+        assert_eq!(code(src), wanted, "{src}");
+    }
+    let n = single_note("let x = note(c4, 0.5, velocity = 50%, gate = 0.5)");
+    assert_eq!(
+        (n.dur_ticks, n.velocity, n.gate),
+        (CANONICAL_PPQ / 2, 0.5, 0.5)
+    );
+    let n = single_note("let x = note(\"e4\", 2beats).transpose(1st).shift(1)");
+    assert_eq!(
+        (n.at_ticks, n.dur_ticks),
+        (CANONICAL_PPQ, 2 * CANONICAL_PPQ)
+    );
+    assert!(matches!(n.pitch, muz_score::PitchSpec::Midi(m) if m == 65.0));
+    match value("let x = note(c4, 1beats) * 3") {
+        Value::Pattern(p) => assert_eq!(p.notes.len(), 3),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn math_builtins_keep_or_reject_dimensions() {
+    for src in [
+        "let x = sin(1s)",
+        "let x = sqrt(4Hz)",
+        "let x = pow(2s, 2)",
+        "let x = exp(1dB)",
+        "let x = midi_to_hz(1s)",
+        "let x = hz_to_midi(2s)",
+        "let x = db_to_lin(3Hz)",
+        "let x = lin_to_db(2dB)",
+        "let x = detune(3s)",
+    ] {
+        assert_eq!(code(src), "E0346", "{src}");
+    }
+    assert_eq!(code("let x = sum([1s, 2Hz])"), "E0342");
+    assert_eq!(code("let x = mod(5s, 2Hz)"), "E0342");
+    assert_eq!(code("let x = 1 .. 2Hz + 1s"), "E0342");
+    assert_eq!(code("let x = 1s .. 2Hz"), "E0342");
+    assert_eq!(num("let x = sum([1s, 2s, 1])"), (4.0, DimHint::Seconds));
+    assert_eq!(num("let x = mod(5beats, 2beats)").1, DimHint::Ticks);
+    assert_eq!(num("let x = sin(0)"), (0.0, DimHint::None));
+    assert_eq!(num("let x = sqrt(25%)"), (0.5, DimHint::None));
+    assert_eq!(num("let x = midi_to_hz(a4)"), (440.0, DimHint::Hz));
+    assert_eq!(num("let x = db_to_lin(0dB)"), (1.0, DimHint::None));
+    // Rounding keeps the dimension, and score time rounds in beats.
+    assert_eq!(num("let x = floor(2.5s)"), (2.0, DimHint::Seconds));
+    assert_eq!(
+        num("let x = round(2.5beats)"),
+        (3.0 * CANONICAL_PPQ as f64, DimHint::Ticks)
+    );
+    assert_eq!(
+        num("let x = ceil(0.25beats)"),
+        (CANONICAL_PPQ as f64, DimHint::Ticks)
+    );
+    // A plain end beside score time is beats.
+    assert!(matches!(
+        value("let x = 1 .. 2beats"),
+        Value::Range { start, dim: DimHint::Ticks, .. } if start == CANONICAL_PPQ as f64
+    ));
+}
+
+#[test]
+fn range_takes_whole_plain_numbers() {
+    for (src, wanted) in [
+        ("let x = range(0, 1, 0.25)", "E0347"),
+        ("let x = range(2.5)", "E0347"),
+        ("let x = range(0beats, 2beats)", "E0346"),
+        ("let x = range(0s .. 2s)", "E0346"),
+        ("let x = range(0, 10, 0)", "E0335"),
+        ("let x = range(1000000)", "E0347"),
+    ] {
+        assert_eq!(code(src), wanted, "{src}");
+    }
+    assert!(matches!(value("let x = range(0, 6, 2)"), Value::List(xs) if xs.len() == 3));
+    assert!(matches!(value("let x = range(1 .. 4)"), Value::List(xs) if xs.len() == 3));
+    assert!(matches!(value("let x = range(3, 0, -1)"), Value::List(xs) if xs.len() == 3));
 }

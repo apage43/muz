@@ -402,7 +402,14 @@ impl EvalErrorKind {
                 value,
                 min,
                 max,
-            } => format!("`{callee}` `{name}` must be between {min} and {max}, found {value}"),
+            } => {
+                let range = if max.is_infinite() {
+                    format!("at least {min}")
+                } else {
+                    format!("between {min} and {max}")
+                };
+                format!("`{callee}` `{name}` must be {range}, found {value}")
+            }
             Self::ParameterValue {
                 device,
                 name,

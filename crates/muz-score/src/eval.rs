@@ -27,10 +27,12 @@ mod signatures;
 mod units;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
-use modifiers::MODIFIER_NAMES;
+use modifiers::{Arg, MODIFIER_NAMES};
 use signatures::Sig;
 
 const MAX_EVAL_DEPTH: usize = 128;
+/// Most copies `pattern.repeat(n)` and `pattern * n` make.
+const MAX_REPEAT: f64 = 100_000.0;
 
 /// Bare words read as symbols from the syntax, by the argument position that
 /// takes them. They are never looked up as names, so a binding called `up`
@@ -108,7 +110,7 @@ impl DimHint {
 }
 
 /// Dimension of `a <op> b` for two numbers, or `None` when the combination
-/// means nothing (`1s + 1Hz`, `2s * 3dB`, `1 / 2dB`). A plain number takes
+/// means nothing (`1s + 1Hz`, `2s * 3dB`, `2s / 1beats`). A plain number takes
 /// the other operand's dimension; a ratio scales one.
 fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
     use DimHint::{Hz, Pitch, Ratio, Seconds, Semitones};
@@ -127,11 +129,12 @@ fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
             (Hz, Seconds) | (Seconds, Hz) => Some(none),
             _ => None,
         },
+        // A plain numerator is read in the denominator's unit, as a plain
+        // operand of `+` is: `220 / f0` is the ratio of 220 Hz to `f0`.
         BinaryOp::Div => match (a, b) {
             _ if a == b => Some(none),
             (x, y) if y == none || y == Ratio => Some(x),
-            (x, Seconds) if x == none => Some(Hz),
-            (x, Hz) if x == none => Some(Seconds),
+            (x, _) if x == none => Some(none),
             _ => None,
         },
         BinaryOp::Mod => (b == none || b == a).then_some(a),
@@ -1275,6 +1278,74 @@ impl Evaluator {
         id
     }
 
+    /// A pitch argument of a pattern builder: a pitch, a pitch name or a
+    /// plain MIDI note number. `note(1s, ...)` is an error, not MIDI 1.
+    fn pitch_arg(&mut self, callee: &str, name: &str, value: &Value) -> Result<f64, String> {
+        let unit = units::ParamUnit::Other(DimHint::Pitch);
+        match value {
+            Value::Num {
+                value,
+                dim: DimHint::Pitch | DimHint::None,
+            } => Ok(*value),
+            Value::Str(s) if parse_scientific_pitch(s).is_some() => {
+                Ok(parse_scientific_pitch(s).expect("checked"))
+            }
+            Value::Num { dim, .. } => self.fail(EvalErrorKind::ArgumentUnit {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                expected: unit.expected(),
+                found: dim.label(),
+            }),
+            other => self.fail(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                expected: unit.expected(),
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    /// Ticks of the `dur` argument of `note`, `chord` or `rest`: `beats` or a
+    /// plain number of beats, one beat when not given. `note(c4, 1s)` used to
+    /// last one beat; a time in seconds is an error. A note must last longer
+    /// than zero, a rest may not be negative.
+    fn duration_arg(
+        &mut self,
+        callee: &str,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+        index: usize,
+        sounding: bool,
+    ) -> Result<i64, String> {
+        let beats = self.modifier_value(callee, pos, named, Some(index), &["dur"], Arg::Beats, 1.0)?;
+        let ticks = (beats * CANONICAL_PPQ as f64).round() as i64;
+        let min = i64::from(sounding);
+        if ticks < min {
+            return self.fail(EvalErrorKind::ArgumentRange {
+                callee: callee.to_owned(),
+                name: "dur".to_owned(),
+                value: beats,
+                min: min as f64 / CANONICAL_PPQ as f64,
+                max: f64::INFINITY,
+            });
+        }
+        Ok(ticks)
+    }
+
+    /// The `velocity` (0 to 1) and `gate` (0.01 to 2) of `note` or `chord`.
+    /// Values outside those ranges are errors, not clamped.
+    fn velocity_and_gate(
+        &mut self,
+        callee: &str,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+    ) -> Result<(f32, f32), String> {
+        let velocity =
+            self.modifier_value(callee, pos, named, Some(2), &["velocity", "vel"], Arg::Ratio(0.0, 1.0), 0.8)?;
+        let gate = self.modifier_value(callee, pos, named, None, &["gate"], Arg::Ratio(0.01, 2.0), 0.92)?;
+        Ok((velocity as f32, gate as f32))
+    }
+
     pub fn module_env_mut(&mut self, key: &str) -> &mut BTreeMap<String, Value> {
         self.modules.entry(key.to_owned()).or_default()
     }
@@ -1905,8 +1976,9 @@ impl Evaluator {
                 None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::Mul => match (lv, rv) {
-                (Value::Pattern(p), Value::Num { value: n, .. }) => {
-                    Ok(Value::pattern(repeat_pattern(&p, n.round().max(0.0) as usize)))
+                (Value::Pattern(p), n @ Value::Num { .. }) => {
+                    let count = self.modifier_number("*", "count", &n, Arg::Count(0.0, MAX_REPEAT))?;
+                    Ok(Value::pattern(repeat_pattern(&p, count as usize)))
                 }
                 (a, b) => match numbers(&a, &b) {
                     Some((x, da, y, db)) => Ok(Value::Num {
@@ -1954,7 +2026,29 @@ impl Evaluator {
                 }))
             }
             BinaryOp::Range | BinaryOp::Arrow => match numbers(&lv, &rv) {
-                Some((start, dim, end, _)) => Ok(Value::Range { start, end, dim }),
+                // Both ends share one dimension; a plain end adopts the other's.
+                Some((start, da, end, db)) => match uniform_dim([da, db]) {
+                    Ok(dim) => {
+                        // A plain end beside score time is beats.
+                        let beats = |v: f64, d: DimHint| {
+                            if dim == DimHint::Ticks && d == DimHint::None {
+                                v * CANONICAL_PPQ as f64
+                            } else {
+                                v
+                            }
+                        };
+                        Ok(Value::Range {
+                            start: beats(start, da),
+                            end: beats(end, db),
+                            dim,
+                        })
+                    }
+                    Err(_) => self.fail(EvalErrorKind::DimensionMismatch {
+                        function: symbol,
+                        lhs: da.label(),
+                        rhs: db.label(),
+                    }),
+                },
                 None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::And | BinaryOp::Or | BinaryOp::SendAt => unreachable!(),
@@ -2479,17 +2573,16 @@ impl Evaluator {
             let callee = format!("{receiver_name}.{method}");
             self.check_signature(sig, &callee, &mut pos, &mut named)?;
         }
+        let callee = format!("pattern.{method}");
         match receiver {
             Value::Pattern(mut p_rc) => match method {
                 "gate" => {
-                    let ratio = pos
-                        .first()
-                        .or_else(|| named.get("ratio"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.92) as f32;
+                    let ratio =
+                        self.modifier_value(&callee, &pos, &named, Some(0), &["ratio"], Arg::Ratio(0.01, 2.0), 0.92)?
+                            as f32;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
-                        n.gate = ratio.clamp(0.01, 2.0);
+                        n.gate = ratio;
                     }
                     Ok(Value::Pattern(p_rc))
                 }
@@ -2525,11 +2618,8 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "transpose" => {
-                    let st = pos
-                        .first()
-                        .or_else(|| named.get("semitones"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
+                    let st =
+                        self.modifier_value(&callee, &pos, &named, Some(0), &["semitones"], Arg::Semitones, 0.0)?;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         if let PitchSpec::Midi(m) = &mut n.pitch {
@@ -2539,27 +2629,37 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "repeat" => {
-                    let count = pos
-                        .first()
-                        .or_else(|| named.get("n"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(1.0)
-                        .round()
-                        .max(0.0) as usize;
+                    let count = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["n"],
+                        Arg::Count(0.0, MAX_REPEAT),
+                        1.0,
+                    )? as usize;
                     Ok(Value::pattern(repeat_pattern(&p_rc, count)))
                 }
                 "slice" => {
-                    let start = pos
-                        .first()
-                        .or_else(|| named.get("start"))
-                        .and_then(Value::as_ticks)
-                        .unwrap_or(0);
-                    let end = pos
-                        .get(1)
-                        .or_else(|| named.get("end"))
-                        .and_then(Value::as_ticks)
-                        .unwrap_or(p_rc.span_ticks);
-                    let len = (end - start).max(0);
+                    let beats = |ticks: i64| ticks as f64 / CANONICAL_PPQ as f64;
+                    let start = self.modifier_value(&callee, &pos, &named, Some(0), &["start"], Arg::Beats, 0.0)?;
+                    let end =
+                        self.modifier_value(&callee, &pos, &named, Some(1), &["end"], Arg::Beats, beats(p_rc.span_ticks))?;
+                    // A reversed slice is empty by mistake, not by intent.
+                    if end < start {
+                        return self.fail(EvalErrorKind::ArgumentRange {
+                            callee,
+                            name: "end".to_owned(),
+                            value: end,
+                            min: start,
+                            max: f64::INFINITY,
+                        });
+                    }
+                    let (start, end) = (
+                        (start * CANONICAL_PPQ as f64).round() as i64,
+                        (end * CANONICAL_PPQ as f64).round() as i64,
+                    );
+                    let len = end - start;
                     let mut notes = Vec::new();
                     for mut n in p_rc.notes.iter().cloned() {
                         if n.at_ticks >= start && n.at_ticks < end {
@@ -2582,7 +2682,8 @@ impl Evaluator {
                     }))
                 }
                 "shift" | "at" => {
-                    let delta = pos.first().and_then(Value::as_ticks).unwrap_or(0);
+                    let delta = self.modifier_value(&callee, &pos, &named, Some(0), &["offset"], Arg::Beats, 0.0)?;
+                    let delta = (delta * CANONICAL_PPQ as f64).round() as i64;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.at_ticks = (n.at_ticks + delta).max(0);
@@ -2594,7 +2695,8 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "scale_vel" => {
-                    let f = pos.first().and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    let f = self.modifier_value(&callee, &pos, &named, Some(0), &["factor"], Arg::Ratio(0.0, 100.0), 1.0)?
+                        as f32;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.velocity = (n.velocity * f).clamp(0.0, 1.0);
@@ -2602,10 +2704,11 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "vel" | "velocity" => {
-                    let v = pos.first().and_then(Value::as_f64).unwrap_or(0.8) as f32;
+                    let v = self.modifier_value(&callee, &pos, &named, Some(0), &["velocity"], Arg::Ratio(0.0, 1.0), 0.8)?
+                        as f32;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
-                        n.velocity = v.clamp(0.0, 1.0);
+                        n.velocity = v;
                     }
                     Ok(Value::Pattern(p_rc))
                 }
@@ -2918,34 +3021,53 @@ impl Evaluator {
                 }));
             }
             "range" => {
-                let (start, end, step) = match pos.len() {
-                    1 => match &pos[0] {
-                        Value::Range { start, end, .. } => (*start as i64, *end as i64, 1i64),
-                        v => (0, v.as_f64().unwrap_or(0.0).round() as i64, 1),
-                    },
-                    2 => (
-                        pos[0].as_f64().unwrap_or(0.0).round() as i64,
-                        pos[1].as_f64().unwrap_or(0.0).round() as i64,
-                        1,
+                // Bounds and step are whole plain numbers: `range(0, 1, 0.25)`
+                // used to round its step to 0, `range(0beats, 2beats)` to count
+                // ticks.
+                let whole = Arg::Count(-1e9, 1e9);
+                let (start, end, step) = match (pos.len(), pos.first()) {
+                    (1, Some(Value::Range { start, end, dim })) => {
+                        let (start, end) = (
+                            Value::Num { value: *start, dim: *dim },
+                            Value::Num { value: *end, dim: *dim },
+                        );
+                        (
+                            self.modifier_number(name, "start", &start, whole)?,
+                            self.modifier_number(name, "end", &end, whole)?,
+                            1.0,
+                        )
+                    }
+                    (1, Some(end)) => (0.0, self.modifier_number(name, "end", end, whole)?, 1.0),
+                    _ => (
+                        self.modifier_number(name, "start", &pos[0], whole)?,
+                        self.modifier_number(name, "end", &pos[1], whole)?,
+                        match pos.get(2) {
+                            Some(step) => self.modifier_number(name, "step", step, whole)?,
+                            None => 1.0,
+                        },
                     ),
-                    _ if pos.len() >= 3 => (
-                        pos[0].as_f64().unwrap_or(0.0).round() as i64,
-                        pos[1].as_f64().unwrap_or(0.0).round() as i64,
-                        pos[2].as_f64().unwrap_or(1.0).round() as i64,
-                    ),
-                    _ => (0, 0, 1),
                 };
+                let (start, end, step) = (start as i64, end as i64, step as i64);
                 let limit = 65_536;
                 let count = if step == 0 {
                     i64::MAX
                 } else {
                     ((end - start) as f64 / step as f64).ceil().max(0.0) as i64
                 };
-                if count > limit {
-                    // A zero step never ends; a longer list is a runaway.
+                // A zero step never ends; a longer list is a runaway.
+                if step == 0 {
                     return self.fail(EvalErrorKind::MathDomain {
                         function: "range",
-                        value: if step == 0 { 0.0 } else { count as f64 },
+                        value: 0.0,
+                    });
+                }
+                if count > limit {
+                    return self.fail(EvalErrorKind::ArgumentRange {
+                        callee: name.to_owned(),
+                        name: "length".to_owned(),
+                        value: count as f64,
+                        min: 0.0,
+                        max: limit as f64,
                     });
                 }
                 let mut out = Vec::new();
@@ -3186,23 +3308,18 @@ impl Evaluator {
                 return Ok(Value::Bool(true));
             }
             "sum" => {
-                let mut total = 0.0;
-                let mut dim = DimHint::None;
+                // Adds like `+`: items of unrelated dimensions are an error.
+                let mut total = Value::num(0.0);
                 if let Some(Value::List(xs)) = pos.first() {
                     for x in xs.iter() {
-                        let Some(v) = x.as_f64() else {
+                        if !matches!(x, Value::Num { .. }) {
                             let kind = wrong_type(name, "item", "a number", x);
                             return self.fail(kind);
-                        };
-                        if let Value::Num { dim: d, .. } = x
-                            && dim == DimHint::None
-                        {
-                            dim = *d;
                         }
-                        total += v;
+                        total = self.eval_binary(BinaryOp::Add, total, x.clone())?;
                     }
                 }
-                return Ok(Value::Num { value: total, dim });
+                return Ok(total);
             }
             "find" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
@@ -3337,6 +3454,32 @@ impl Evaluator {
             Some(Value::Num { dim, .. }) => *dim,
             _ => DimHint::None,
         };
+        // Functions of a pure number reject a dimensioned argument instead of
+        // dropping its unit: `sin(1s)`, `sqrt(4Hz)`, `midi_to_hz(1s)`.
+        let accepted: Option<(&[DimHint], &'static str)> = match name {
+            "sin" | "cos" | "tan" | "atan" | "atan2" | "tanh" | "exp" | "exp2" | "log" | "ln" | "log2" | "sqrt"
+            | "pow" | "lin_to_db" | "db_of" => Some((&[DimHint::Ratio], "a plain number or a ratio (`%`)")),
+            "midi_to_hz" => Some((&[DimHint::Pitch], "a pitch or a plain MIDI note number")),
+            "hz_to_midi" => Some((&[DimHint::Hz], "a frequency (`Hz`) or a plain number of Hz")),
+            "db_to_lin" | "gain_of" => Some((&[DimHint::Db], "a level in `dB` or a plain number of dB")),
+            "detune" => Some((&[DimHint::Semitones], "an interval (`st`, `c`) or a plain number of cents")),
+            _ => None,
+        };
+        if let Some((dims, expected)) = accepted {
+            for (i, v) in pos.iter().enumerate() {
+                if let Value::Num { dim, .. } = v
+                    && *dim != DimHint::None
+                    && !dims.contains(dim)
+                {
+                    return self.fail(EvalErrorKind::ArgumentUnit {
+                        callee: name.to_owned(),
+                        name: format!("argument {}", i + 1),
+                        expected,
+                        found: dim.label(),
+                    });
+                }
+            }
+        }
         match name {
             "min" | "max" => {
                 // The result keeps the dimension of its arguments (`min(1beats, 2beats)`).
@@ -3419,16 +3562,26 @@ impl Evaluator {
                 }
                 return self.finite_result("pow", a, result);
             }
-            "floor" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).floor())),
-            "ceil" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).ceil())),
-            "round" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).round())),
+            "floor" | "ceil" | "round" => {
+                // The result keeps the dimension; score time rounds in beats,
+                // not in ticks (`round(2.5beats)` is 3 beats).
+                let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let dim = val_dim(pos.first());
+                let scale = if dim == DimHint::Ticks { CANONICAL_PPQ as f64 } else { 1.0 };
+                let unit = x / scale;
+                let rounded = match name {
+                    "floor" => unit.floor(),
+                    "ceil" => unit.ceil(),
+                    _ => unit.round(),
+                };
+                return Ok(Value::Num {
+                    value: rounded * scale,
+                    dim,
+                });
+            }
             "mod" => {
-                let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let b = pos.get(1).and_then(Value::as_f64).unwrap_or(1.0);
-                if b.abs() <= 1e-15 {
-                    return self.fail(EvalErrorKind::DivisionByZero { op: "modulo" });
-                }
-                return Ok(Value::num(a.rem_euclid(b)));
+                let (a, b) = (pos[0].clone(), pos[1].clone());
+                return self.eval_binary(BinaryOp::Mod, a, b);
             }
             "midi_to_hz" => {
                 let m = pos.first().and_then(Value::as_pitch_midi).unwrap_or(69.0);
@@ -3829,27 +3982,12 @@ impl Evaluator {
         // 5. Pattern builders & predicates
         match name {
             "note" => {
-                let pitch_midi = pos
-                    .first()
-                    .or_else(|| named.get("pitch"))
-                    .and_then(Value::as_pitch_midi)
-                    .unwrap_or(60.0);
-                let dur_ticks = pos
-                    .get(1)
-                    .or_else(|| named.get("dur"))
-                    .and_then(Value::as_ticks)
-                    .unwrap_or(CANONICAL_PPQ)
-                    .max(1);
-                let vel = pos
-                    .get(2)
-                    .or_else(|| named.get("velocity"))
-                    .or_else(|| named.get("vel"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.8) as f32;
-                let gate = named
-                    .get("gate")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.92) as f32;
+                let pitch_midi = match pos.first().or_else(|| named.get("pitch")) {
+                    Some(v) => self.pitch_arg(name, "pitch", v)?,
+                    None => 60.0,
+                };
+                let dur_ticks = self.duration_arg(name, &pos, &named, 1, true)?;
+                let (vel, gate) = self.velocity_and_gate(name, &pos, &named)?;
                 let tag = named
                     .get("tag")
                     .and_then(Value::as_str)
@@ -3878,8 +4016,8 @@ impl Evaluator {
                         at_ticks: 0,
                         dur_ticks,
                         pitch: PitchSpec::Midi(pitch_midi),
-                        velocity: vel.clamp(0.0, 1.0),
-                        gate: gate.clamp(0.01, 2.0),
+                        velocity: vel,
+                        gate,
                         tag,
                         tags,
                         articulation,
@@ -3899,12 +4037,7 @@ impl Evaluator {
                 }));
             }
             "rest" => {
-                let dur_ticks = pos
-                    .first()
-                    .or_else(|| named.get("dur"))
-                    .and_then(Value::as_ticks)
-                    .unwrap_or(CANONICAL_PPQ)
-                    .max(0);
+                let dur_ticks = self.duration_arg(name, &pos, &named, 0, false)?;
                 return Ok(Value::pattern(PatternVal {
                     notes: Vec::new(),
                     span_ticks: dur_ticks,
@@ -3916,29 +4049,12 @@ impl Evaluator {
                 let mut pitches: Vec<f64> = Vec::new();
                 if let Some(Value::List(xs)) = pos.first().or_else(|| named.get("pitches")) {
                     for x in xs.iter() {
-                        let Some(midi) = x.as_pitch_midi() else {
-                            let kind = wrong_type(name, "pitches", "a list of pitches", x);
-                            return self.fail(kind);
-                        };
+                        let midi = self.pitch_arg(name, "pitches", x)?;
                         pitches.push(midi);
                     }
                 }
-                let dur_ticks = pos
-                    .get(1)
-                    .or_else(|| named.get("dur"))
-                    .and_then(Value::as_ticks)
-                    .unwrap_or(CANONICAL_PPQ)
-                    .max(1);
-                let vel = pos
-                    .get(2)
-                    .or_else(|| named.get("velocity"))
-                    .or_else(|| named.get("vel"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.8) as f32;
-                let gate = named
-                    .get("gate")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.92) as f32;
+                let dur_ticks = self.duration_arg(name, &pos, &named, 1, true)?;
+                let (vel, gate) = self.velocity_and_gate(name, &pos, &named)?;
                 let vg = self.alloc_group();
                 let notes = pitches
                     .into_iter()
@@ -3946,8 +4062,8 @@ impl Evaluator {
                         at_ticks: 0,
                         dur_ticks,
                         pitch: PitchSpec::Midi(p),
-                        velocity: vel.clamp(0.0, 1.0),
-                        gate: gate.clamp(0.01, 2.0),
+                        velocity: vel,
+                        gate,
                         tag: String::new(),
                         tags: Vec::new(),
                         articulation: String::new(),
