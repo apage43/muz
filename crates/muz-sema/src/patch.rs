@@ -160,6 +160,12 @@ pub enum PatchErrorKind {
     },
     /// E0246: a compile-time value outside an operation's domain.
     ConstDomain { op: String, detail: String },
+    /// E0247: a table argument that is not a table, or a malformed table entry.
+    InvalidTable {
+        op: String,
+        arg: String,
+        detail: String,
+    },
 }
 
 impl PatchErrorKind {
@@ -186,6 +192,7 @@ impl PatchErrorKind {
             Self::AutomatedCompileTimeParam { .. } => "E0244",
             Self::UnknownInstanceParam { .. } => "E0245",
             Self::ConstDomain { .. } => "E0246",
+            Self::InvalidTable { .. } => "E0247",
         }
     }
 
@@ -281,6 +288,7 @@ impl PatchErrorKind {
                 did_you_mean(candidates)
             ),
             Self::ConstDomain { op, detail } => format!("`{op}`: {detail}"),
+            Self::InvalidTable { op, arg, detail } => format!("`{op}` argument `{arg}`: {detail}"),
         }
     }
 }
@@ -316,6 +324,11 @@ pub fn automated_compile_time_param_error(
 }
 
 /// Checks lexical `node` state identity, dimensional units, and lowers `PatchDecl` to `PatchProgram`.
+///
+/// `global_consts` maps module constant names (bare or `alias.name`) to their value and
+/// dimension. A NaN value marks a constant whose value is not known in this compile (the
+/// first, hint-only pass); it is accepted wherever a constant is, and range and domain
+/// checks that depend on it are skipped.
 pub fn compile_patch(
     file: &str,
     patch: &PatchDecl,
@@ -1346,11 +1359,15 @@ fn expr_kind_label(kind: &ExprKind) -> &'static str {
 }
 
 /// A compile-time value and the patch parameters it was computed from.
+///
+/// `unknown` marks a value computed from a module constant whose value is not known in
+/// this compile (see [`compile_patch`]); its `value` is NaN and its domain is not checked.
 #[derive(Clone, Debug)]
 struct ConstVal {
     value: f64,
     dim: DimType,
     params: BTreeSet<String>,
+    unknown: bool,
 }
 
 impl ConstVal {
@@ -1359,6 +1376,15 @@ impl ConstVal {
             value,
             dim,
             params: BTreeSet::new(),
+            unknown: false,
+        }
+    }
+
+    /// A module constant; a NaN value means "not known in this compile".
+    fn module_const(value: f64, dim: DimType) -> Self {
+        Self {
+            unknown: value.is_nan(),
+            ..Self::leaf(value, dim)
         }
     }
 }
@@ -1462,8 +1488,8 @@ impl<'a> PatchLowerer<'a> {
         }
         self.oversample_span = Some(span);
         let (v, dim) = self.const_value(expr);
-        if dim == DimType::Any {
-            return; // already reported
+        if dim == DimType::Any || v.is_nan() {
+            return; // already reported, or not known in this compile
         }
         if !ArgDim::Dimless.accepts(dim) {
             self.report(
@@ -1548,7 +1574,7 @@ impl<'a> PatchLowerer<'a> {
                 if let Some(full) = expr_dotted_name(expr)
                     && let Some(&(v, d)) = self.global_consts.get(&full)
                 {
-                    return Ok(ConstVal::leaf(v, d));
+                    return Ok(ConstVal::module_const(v, d));
                 }
                 if let ExprKind::Ident(root) = &base.kind
                     && (self.env.contains_key(root) || self.param_values.contains_key(root))
@@ -1571,7 +1597,9 @@ impl<'a> PatchLowerer<'a> {
                                 message: format!("`!` expects `Bool`, found `{}`", v.dim),
                             }));
                         }
-                        v.value = if v.value != 0.0 { 0.0 } else { 1.0 };
+                        if !v.unknown {
+                            v.value = if v.value != 0.0 { 0.0 } else { 1.0 };
+                        }
                         v.dim = DimType::Bool;
                     }
                 }
@@ -1617,13 +1645,20 @@ impl<'a> PatchLowerer<'a> {
                     _ => {
                         let dim = bool_op_dim(*op, l.dim, r.dim).map_err(dim_err)?;
                         let (a, b) = (l.value != 0.0, r.value != 0.0);
+                        // (Unknown operands are replaced by NaN below.)
                         let v = if *op == BinaryOp::And { a && b } else { a || b };
                         (if v { 1.0 } else { 0.0 }, dim)
                     }
                 };
+                let unknown = l.unknown || r.unknown;
                 let mut params = l.params;
                 params.extend(r.params);
-                Ok(ConstVal { value, dim, params })
+                Ok(ConstVal {
+                    value: if unknown { f64::NAN } else { value },
+                    dim,
+                    params,
+                    unknown,
+                })
             }
             ExprKind::Call { callee, args } => {
                 let path = expr_dotted_name(callee).unwrap_or_default();
@@ -1661,7 +1696,7 @@ impl<'a> PatchLowerer<'a> {
             }));
         }
         if let Some(&(v, d)) = self.global_consts.get(name) {
-            return Ok(ConstVal::leaf(v, d));
+            return Ok(ConstVal::module_const(v, d));
         }
         match name {
             "pi" | "PI" => Ok(ConstVal::leaf(std::f64::consts::PI, DimType::Scalar)),
@@ -1703,6 +1738,7 @@ impl<'a> PatchLowerer<'a> {
         }
         let mut vals = Vec::new();
         let mut params = BTreeSet::new();
+        let mut unknown = false;
         let arg_list = bound
             .slots
             .iter()
@@ -1732,6 +1768,7 @@ impl<'a> PatchLowerer<'a> {
                 });
             }
             params.extend(c.params.iter().cloned());
+            unknown |= c.unknown;
             vals.push((c.value, c.dim));
         }
         let domain = |detail: &str| {
@@ -1819,10 +1856,25 @@ impl<'a> PatchLowerer<'a> {
             "tanh" => (v0.tanh(), DimType::Scalar),
             _ => unreachable!("is_const_math covers every arm"),
         };
+        // An unknown operand is NaN, and NaN fails every domain comparison above, so only
+        // known operands were checked.
+        if unknown {
+            return Ok(ConstVal {
+                value: f64::NAN,
+                dim,
+                params,
+                unknown,
+            });
+        }
         if !value.is_finite() {
             return domain("result is not a finite number");
         }
-        Ok(ConstVal { value, dim, params })
+        Ok(ConstVal {
+            value,
+            dim,
+            params,
+            unknown,
+        })
     }
 
     fn unknown_field_kind(&self, base: &Expr, field: &Ident) -> PatchErrorKind {
@@ -1950,6 +2002,9 @@ impl<'a> PatchLowerer<'a> {
         hi: f64,
     ) -> f64 {
         let (v, dim) = self.const_arg(path, sig, b, i);
+        if v.is_nan() {
+            return lo; // not known in this compile
+        }
         if dim != DimType::Any && (v.fract() != 0.0 || v < lo || v > hi) {
             let span = b.slots[i].map_or(ByteSpan::default(), |a| a.value.span);
             self.report(
@@ -2009,7 +2064,7 @@ impl<'a> PatchLowerer<'a> {
             };
         }
         let (v, dim) = self.const_value(&a.value);
-        if dim == DimType::Any {
+        if dim == DimType::Any || v.is_nan() {
             return default;
         }
         if !ArgDim::Dimless.accepts(dim)
@@ -2932,10 +2987,10 @@ impl<'a> PatchLowerer<'a> {
             }
             "env.mseg" => {
                 let attack = Self::table_expr(&b, 0)
-                    .map(|e| self.extract_mseg_segments(e))
+                    .map(|e| self.extract_mseg_segments("attack", e))
                     .unwrap_or_default();
                 let release = Self::table_expr(&b, 1)
-                    .map(|e| self.extract_mseg_segments(e))
+                    .map(|e| self.extract_mseg_segments("release", e))
                     .unwrap_or_default();
                 let (sustain, _) = self.const_arg(path, sig, &b, 2);
                 let (one_shot, _) = self.const_arg(path, sig, &b, 3);
@@ -3069,187 +3124,372 @@ impl<'a> PatchLowerer<'a> {
         cur
     }
 
-    fn extract_shape_points(&mut self, expr: &Expr) -> Vec<[f32; 2]> {
-        let resolved = self.resolve_local_table_expr(expr);
-        if let Some(name) = expr_dotted_name(&resolved) {
-            if let Some(tbl) = self.extern_data.shape_tables.get(&name) {
-                return tbl.clone();
-            }
-        }
-        if let ExprKind::List(items) = &resolved.kind {
-            let mut pts = Vec::with_capacity(items.len());
-            for it in items {
-                if let ExprKind::List(pair) = &it.kind {
-                    if pair.len() >= 2 {
-                        let x = self.const_value(&pair[0]).0 as f32;
-                        let y = self.const_value(&pair[1]).0 as f32;
-                        pts.push([x, y]);
+    /// Resolves a table argument of `op` (already following patch-local table `let`s) to
+    /// the list literal to read. Returns `None` when there is nothing to read here: an
+    /// error was reported, or the table is a module table, an imported name or a computed
+    /// table that this compile cannot see (`module_tables` false makes those an error).
+    fn table_list(
+        &mut self,
+        op: &str,
+        arg: &str,
+        resolved: &Expr,
+        module_tables: bool,
+    ) -> Option<Vec<Expr>> {
+        let expected = if module_tables {
+            "a table (a list literal, a table `let` or a module table)"
+        } else {
+            "a list literal or a patch-local `let` of one"
+        };
+        let found = match &resolved.kind {
+            ExprKind::List(items) => return Some(items.clone()),
+            ExprKind::Ident(name) => {
+                if self.env.contains_key(name) {
+                    format!("signal `{name}`")
+                } else if self.asset_names.contains(name) {
+                    format!("asset `{name}`")
+                } else {
+                    match self.global_consts.get(name) {
+                        Some(_) if !module_tables => format!("module binding `{name}`"),
+                        // A module list, or a binding whose type this compile does not know.
+                        Some(&(_, DimType::List | DimType::Any)) => return None,
+                        Some(&(_, d)) => format!("`{name}` of type `{d}`"),
+                        None => {
+                            self.report(
+                                PatchErrorKind::UndefinedIdent { name: name.clone() },
+                                resolved.span,
+                            );
+                            return None;
+                        }
                     }
                 }
             }
-            if !pts.is_empty() {
-                return pts;
+            // `alias.table` or a computed table: the caller's extern data supplies it when it
+            // can (see the `not known in this compile` note on `compile_patch`).
+            ExprKind::Field { .. } | ExprKind::Call { .. } if module_tables => return None,
+            ExprKind::Field { .. } => "a module table".to_owned(),
+            ExprKind::Call { .. } => "a computed table".to_owned(),
+            other => expr_kind_label(other).to_owned(),
+        };
+        self.report(
+            PatchErrorKind::InvalidTable {
+                op: op.to_owned(),
+                arg: arg.to_owned(),
+                detail: format!("expected {expected}, found {found}"),
+            },
+            resolved.span,
+        );
+        None
+    }
+
+    fn table_entry_error(&mut self, op: &str, arg: &str, detail: &str, span: ByteSpan) {
+        self.report(
+            PatchErrorKind::InvalidTable {
+                op: op.to_owned(),
+                arg: arg.to_owned(),
+                detail: detail.to_owned(),
+            },
+            span,
+        );
+    }
+
+    fn extract_shape_points(&mut self, expr: &Expr) -> Vec<[f32; 2]> {
+        let default = vec![[-1.0, -1.0], [1.0, 1.0]];
+        let resolved = self.resolve_local_table_expr(expr);
+        if let Some(name) = expr_dotted_name(&resolved)
+            && let Some(tbl) = self.extern_data.shape_tables.get(&name)
+        {
+            return tbl.clone();
+        }
+        let Some(items) = self.table_list("shape", "points", &resolved, true) else {
+            return default;
+        };
+        let mut pts = Vec::with_capacity(items.len());
+        for it in &items {
+            match &it.kind {
+                ExprKind::List(pair) if pair.len() == 2 => {
+                    let x = self.const_value(&pair[0]).0 as f32;
+                    let y = self.const_value(&pair[1]).0 as f32;
+                    pts.push([x, y]);
+                }
+                _ => self.table_entry_error(
+                    "shape",
+                    "points",
+                    "each point must be an `[x, y]` pair",
+                    it.span,
+                ),
             }
         }
-        vec![[-1.0, -1.0], [1.0, 1.0]]
+        if items.len() < 2 {
+            let detail = format!("a shape needs at least 2 points, found {}", items.len());
+            self.table_entry_error("shape", "points", &detail, resolved.span);
+        }
+        if pts.len() == items.len() && pts.len() >= 2 {
+            pts
+        } else {
+            default
+        }
     }
 
     fn extract_wavetable_frames(&mut self, expr: &Expr) -> Vec<Vec<f32>> {
+        let default = vec![vec![0.0, 1.0, 0.0, -1.0]];
         let resolved = self.resolve_local_table_expr(expr);
-        if let Some(name) = expr_dotted_name(&resolved) {
-            if let Some(tbl) = self.extern_data.wavetables.get(&name) {
-                return tbl.clone();
-            }
+        if let Some(name) = expr_dotted_name(&resolved)
+            && let Some(tbl) = self.extern_data.wavetables.get(&name)
+        {
+            return tbl.clone();
         }
-        if let ExprKind::List(frames) = &resolved.kind {
-            let mut out = Vec::with_capacity(frames.len());
-            for fr in frames {
-                if let ExprKind::List(samples) = &fr.kind {
+        let Some(frames) = self.table_list("wavetable", "frames", &resolved, true) else {
+            return default;
+        };
+        let mut out = Vec::with_capacity(frames.len());
+        for fr in &frames {
+            match &fr.kind {
+                ExprKind::List(samples) if !samples.is_empty() => {
                     let s: Vec<f32> = samples
                         .iter()
                         .map(|v| self.const_value(v).0 as f32)
                         .collect();
-                    if !s.is_empty() {
-                        out.push(s);
-                    }
+                    out.push(s);
                 }
-            }
-            if !out.is_empty() {
-                return out;
+                _ => self.table_entry_error(
+                    "wavetable",
+                    "frames",
+                    "each frame must be a non-empty list of samples",
+                    fr.span,
+                ),
             }
         }
-        vec![vec![0.0, 1.0, 0.0, -1.0]]
+        if frames.is_empty() {
+            self.table_entry_error(
+                "wavetable",
+                "frames",
+                "the frame list is empty",
+                resolved.span,
+            );
+        }
+        if !out.is_empty() && out.len() == frames.len() {
+            out
+        } else {
+            default
+        }
     }
 
-    fn extract_mseg_segments(&mut self, expr: &Expr) -> Vec<(f32, f32, f32)> {
+    fn extract_mseg_segments(&mut self, arg: &str, expr: &Expr) -> Vec<(f32, f32, f32)> {
+        const SEGMENT: &str = "each segment must be `[time, level]` or `[time, level, curve]`";
         let resolved = self.resolve_local_table_expr(expr);
+        // Segments are never supplied as extern data, so they must be visible here.
+        let Some(items) = self.table_list("env.mseg", arg, &resolved, false) else {
+            return Vec::new();
+        };
         let mut segs = Vec::new();
-        if let ExprKind::List(items) = &resolved.kind {
-            for it in items {
-                if let ExprKind::List(tup) = &it.kind {
-                    if tup.len() >= 2 {
-                        let time_s = self.const_value(&tup[0]).0 as f32;
-                        let level = self.const_value(&tup[1]).0 as f32;
-                        let curve = tup
-                            .get(2)
-                            .map(|c| {
-                                if let Some(s) = self.eval_string_arg(c) {
-                                    match s.to_ascii_lowercase().as_str() {
-                                        "linear" | "lin" => 0.0,
-                                        "smooth" => 1.0,
-                                        "exp" | "exponential" => 2.0,
-                                        _ => {
-                                            self.report(
-                                                PatchErrorKind::InvalidChoice {
-                                                    op: "env.mseg".to_owned(),
-                                                    arg: "curve".to_owned(),
-                                                    found: format!("\"{s}\""),
-                                                    expected: [
-                                                        "\"linear\"",
-                                                        "\"smooth\"",
-                                                        "\"exp\"",
-                                                    ]
-                                                    .iter()
-                                                    .map(|s| (*s).to_owned())
-                                                    .collect(),
-                                                },
-                                                c.span,
-                                            );
-                                            0.0
-                                        }
-                                    }
-                                } else {
-                                    self.const_value(c).0 as f32
-                                }
-                            })
-                            .unwrap_or(0.0);
-                        segs.push((time_s, level, curve));
-                    }
+        for it in &items {
+            let tup = match &it.kind {
+                ExprKind::List(tup) if (2..=3).contains(&tup.len()) => tup,
+                _ => {
+                    self.table_entry_error("env.mseg", arg, SEGMENT, it.span);
+                    continue;
                 }
-            }
+            };
+            let time_s = self.const_value(&tup[0]).0 as f32;
+            let level = self.const_value(&tup[1]).0 as f32;
+            let curve = tup
+                .get(2)
+                .map(|c| {
+                    if let Some(s) = self.eval_string_arg(c) {
+                        match s.to_ascii_lowercase().as_str() {
+                            "linear" | "lin" => 0.0,
+                            "smooth" => 1.0,
+                            "exp" | "exponential" => 2.0,
+                            _ => {
+                                self.report(
+                                    PatchErrorKind::InvalidChoice {
+                                        op: "env.mseg".to_owned(),
+                                        arg: "curve".to_owned(),
+                                        found: format!("\"{s}\""),
+                                        expected: ["\"linear\"", "\"smooth\"", "\"exp\""]
+                                            .iter()
+                                            .map(|s| (*s).to_owned())
+                                            .collect(),
+                                    },
+                                    c.span,
+                                );
+                                0.0
+                            }
+                        }
+                    } else {
+                        self.const_value(c).0 as f32
+                    }
+                })
+                .unwrap_or(0.0);
+            segs.push((time_s, level, curve));
         }
         segs
     }
 
     fn extract_sample_zones(&mut self, expr: &Expr) -> Vec<SampleZoneSpec> {
+        const ZONE: &str = "zone_reader zone";
+        const KEYS: &[&str] = &[
+            "path",
+            "gain_db",
+            "gain",
+            "root_midi",
+            "root",
+            "lokey",
+            "hikey",
+            "lovel",
+            "hivel",
+            "offset_s",
+            "offset_seconds",
+            "offset",
+            "end_s",
+            "end_seconds",
+            "end",
+            "one_shot",
+            "reverse",
+            "choke_group",
+            "stretch",
+            "warp",
+            "song_seconds",
+        ];
         let resolved = self.resolve_local_table_expr(expr);
-        if let Some(name) = expr_dotted_name(&resolved) {
-            if let Some(zones) = self.extern_data.sample_zones.get(&name) {
-                return zones.clone();
-            }
+        if let Some(name) = expr_dotted_name(&resolved)
+            && let Some(zones) = self.extern_data.sample_zones.get(&name)
+        {
+            return zones.clone();
+        }
+        let Some(items) = self.table_list("zone_reader", "zones", &resolved, true) else {
+            return Vec::new();
+        };
+        if items.is_empty() {
+            self.table_entry_error(
+                "zone_reader",
+                "zones",
+                "the zone list is empty",
+                resolved.span,
+            );
         }
         let mut out = Vec::new();
-        if let ExprKind::List(items) = &resolved.kind {
-            for it in items {
-                if let ExprKind::Record(entries) = &it.kind {
-                    let mut z = SampleZoneSpec::default();
-                    for entry in entries {
-                        if let RecordEntry::Field { key, value, .. } = entry {
-                            match key.as_str() {
-                                "path" => {
-                                    if let Some(s) = self.eval_string_arg(value) {
-                                        z.path = s;
-                                    }
-                                }
-                                "gain_db" | "gain" => {
-                                    z.gain_db = self.const_value(value).0 as f32;
-                                }
-                                "root_midi" | "root" => {
-                                    z.root_midi = self.const_value(value).0;
-                                }
-                                "lokey" => {
-                                    z.lokey = self.const_value(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "hikey" => {
-                                    z.hikey = self.const_value(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "lovel" => {
-                                    z.lovel = self.const_value(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "hivel" => {
-                                    z.hivel = self.const_value(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "offset_s" | "offset_seconds" | "offset" => {
-                                    z.offset_s = self.const_value(value).0;
-                                }
-                                "end_s" | "end_seconds" | "end" => {
-                                    z.end_s = Some(self.const_value(value).0);
-                                }
-                                "one_shot" => {
-                                    z.one_shot = self.const_value(value).0 != 0.0;
-                                }
-                                "reverse" => {
-                                    z.reverse = self.const_value(value).0 != 0.0;
-                                }
-                                "choke_group" => {
-                                    z.choke_group =
-                                        Some(self.const_value(value).0.clamp(0.0, 16.0) as u8);
-                                }
-                                "stretch" => {
-                                    z.stretch = self.const_value(value).0.max(0.01);
-                                }
-                                "warp" => {
-                                    if let Some(s) = self.eval_string_arg(value) {
-                                        z.warp = match s.to_ascii_lowercase().as_str() {
-                                            "beats" | "wsola" | "beats_wsola" => {
-                                                WarpMode::BeatsWsola
-                                            }
-                                            "spectral" => WarpMode::Spectral,
-                                            _ => WarpMode::None,
-                                        };
-                                    }
-                                }
-                                "song_seconds" => {
-                                    z.song_seconds = Some(self.const_value(value).0);
-                                }
-                                _ => {}
-                            }
+        for it in &items {
+            let ExprKind::Record(entries) = &it.kind else {
+                self.table_entry_error(
+                    "zone_reader",
+                    "zones",
+                    "each zone must be a record `{ path: \"...\", ... }`",
+                    it.span,
+                );
+                continue;
+            };
+            let mut z = SampleZoneSpec::default();
+            let mut has_path = false;
+            for entry in entries {
+                let (key, value, entry_span) = match entry {
+                    RecordEntry::Field { key, value, span } => (key, value, *span),
+                    RecordEntry::Spread { span, .. } => {
+                        self.report(
+                            PatchErrorKind::Unsupported {
+                                what: "a spread `...` in a zone record".to_owned(),
+                            },
+                            *span,
+                        );
+                        continue;
+                    }
+                };
+                match key.as_str() {
+                    "path" => {
+                        has_path = true;
+                        match &value.kind {
+                            ExprKind::StringLit(s) if !s.is_empty() => z.path = s.clone(),
+                            _ => self.table_entry_error(
+                                "zone_reader",
+                                "zones",
+                                "zone `path` must be a non-empty string",
+                                value.span,
+                            ),
                         }
                     }
-                    if !z.path.is_empty() {
-                        out.push(z);
+                    "gain_db" | "gain" => {
+                        z.gain_db = self.const_value(value).0 as f32;
                     }
+                    "root_midi" | "root" => {
+                        z.root_midi = self.const_value(value).0;
+                    }
+                    "lokey" => {
+                        z.lokey = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "hikey" => {
+                        z.hikey = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "lovel" => {
+                        z.lovel = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "hivel" => {
+                        z.hivel = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "offset_s" | "offset_seconds" | "offset" => {
+                        z.offset_s = self.const_value(value).0;
+                    }
+                    "end_s" | "end_seconds" | "end" => {
+                        z.end_s = Some(self.const_value(value).0);
+                    }
+                    "one_shot" => {
+                        z.one_shot = self.const_value(value).0 != 0.0;
+                    }
+                    "reverse" => {
+                        z.reverse = self.const_value(value).0 != 0.0;
+                    }
+                    "choke_group" => {
+                        z.choke_group = Some(self.const_value(value).0.clamp(0.0, 16.0) as u8);
+                    }
+                    "stretch" => {
+                        z.stretch = self.const_value(value).0.max(0.01);
+                    }
+                    "warp" => {
+                        let word = self.eval_string_arg(value).unwrap_or_default();
+                        z.warp = match word.to_ascii_lowercase().as_str() {
+                            "none" => WarpMode::None,
+                            "beats" | "wsola" | "beats_wsola" => WarpMode::BeatsWsola,
+                            "spectral" => WarpMode::Spectral,
+                            _ => {
+                                self.report(
+                                    PatchErrorKind::InvalidChoice {
+                                        op: ZONE.to_owned(),
+                                        arg: "warp".to_owned(),
+                                        found: format!("\"{word}\""),
+                                        expected: ["\"none\"", "\"beats\"", "\"spectral\""]
+                                            .iter()
+                                            .map(|s| (*s).to_owned())
+                                            .collect(),
+                                    },
+                                    value.span,
+                                );
+                                WarpMode::None
+                            }
+                        };
+                    }
+                    "song_seconds" => {
+                        z.song_seconds = Some(self.const_value(value).0);
+                    }
+                    other => self.report(
+                        PatchErrorKind::UnknownArgument {
+                            op: ZONE.to_owned(),
+                            name: other.to_owned(),
+                            candidates: nearest_names(other, KEYS.iter().copied()),
+                        },
+                        entry_span,
+                    ),
                 }
+            }
+            if !has_path {
+                self.report(
+                    PatchErrorKind::MissingArgument {
+                        op: ZONE.to_owned(),
+                        name: "path".to_owned(),
+                    },
+                    it.span,
+                );
+            }
+            if !z.path.is_empty() {
+                out.push(z);
             }
         }
         out
