@@ -764,6 +764,7 @@ impl GraphExecutor {
             delays,
             taps,
             aligned_next: Some(frame),
+            live_next: None,
             origin,
             edges: self.graph.edges.clone(),
             nodes: self.graph.nodes.clone(),

@@ -141,9 +141,21 @@ pub struct GraphCheckpoint {
     delays: Vec<Delay>,
     taps: Vec<Option<Delay>>,
     aligned_next: Option<u64>,
+    /// Where the live stream the checkpoint was taken from continues, so a
+    /// live render resumed at that frame carries on without a new origin.
+    live_next: Option<u64>,
     origin: u64,
     edges: Vec<AudioEdge>,
     nodes: BTreeMap<NodeId, GraphNode>,
+}
+impl GraphCheckpoint {
+    /// Approximate memory held: kernel states and delay lines.
+    pub fn byte_len(&self) -> usize {
+        let delay = |d: &Delay| d.ring.len() * std::mem::size_of::<[f32; 2]>();
+        self.states.values().map(Vec::len).sum::<usize>()
+            + self.delays.iter().map(delay).sum::<usize>()
+            + self.taps.iter().flatten().map(delay).sum::<usize>()
+    }
 }
 struct NodeBlock {
     id: NodeId,
@@ -402,8 +414,15 @@ fn guarded_chain(nodes: &mut [Box<NodeBlock>], frames: usize, rate: u32) -> Opti
     .and_then(|_| nodes.get(at).map(|node| node.id))
 }
 
-// A dispatched chain owns its kernels until the worker publishes completion.
-type Job = (usize, Vec<Box<NodeBlock>>, usize, u32);
+/// Code a host runs once on every DSP worker thread, for instance to ask for
+/// real-time scheduling. See [`GraphExecutor::setup_dsp_workers`].
+pub type WorkerSetup = Arc<dyn Fn() + Send + Sync>;
+
+enum Job {
+    // A dispatched chain owns its kernels until the worker publishes completion.
+    Chain(usize, Vec<Box<NodeBlock>>, usize, u32),
+    Setup(WorkerSetup),
+}
 type Completion = (usize, usize, Vec<Box<NodeBlock>>, Option<NodeId>);
 struct Worker {
     send: mpsc::SyncSender<Job>,
@@ -415,7 +434,15 @@ impl Worker {
             .name("mz-dsp".into())
             .spawn(move || {
                 denormal::enable_for_thread();
-                while let Ok((chain, mut nodes, frames, rate)) = recv.recv() {
+                while let Ok(job) = recv.recv() {
+                    let (chain, mut nodes, frames, rate) = match job {
+                        Job::Chain(chain, nodes, frames, rate) => (chain, nodes, frames, rate),
+                        // A failing setup is the host's business; the worker keeps serving.
+                        Job::Setup(setup) => {
+                            let _ = catch_unwind(AssertUnwindSafe(|| setup()));
+                            continue;
+                        }
+                    };
                     // A panicking kernel must not take the chain with it:
                     // the executor is waiting for exactly this completion.
                     let panicked = guarded_chain(&mut nodes, frames, rate);
@@ -833,6 +860,23 @@ impl GraphExecutor {
         Some(change)
     }
 
+    /// Runs `setup` once on each DSP worker thread of this executor, before
+    /// the worker's next chain, and returns how many workers it was queued
+    /// for (zero when every chain runs on the calling thread). Workers are
+    /// started when the executor is built, on whatever thread builds it, so a
+    /// host that renders from a real-time thread uses this to give the
+    /// workers the same scheduling: otherwise that thread waits on
+    /// lower-priority workers every block.
+    pub fn setup_dsp_workers(&mut self, setup: WorkerSetup) -> usize {
+        let mut queued = 0;
+        for worker in &self.workers {
+            if worker.send.send(Job::Setup(setup.clone())).is_ok() {
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// Per-node clocks are off unless requested: timing every node of every
     /// block is measurable overhead that only profilers and meters want.
     /// While off, `node_micros` and `node_totals` report zero.
@@ -1053,12 +1097,14 @@ impl GraphExecutor {
                     continue;
                 };
                 chain.preferred_worker = Some(worker);
-                let job = (id, std::mem::take(&mut chain.nodes), frames, rate);
+                let job = Job::Chain(id, std::mem::take(&mut chain.nodes), frames, rate);
                 match self.workers[worker].send.send(job) {
                     Ok(()) => running += 1,
                     Err(mpsc::SendError(job)) => {
                         // The worker thread is gone; take the chain back.
-                        chain.nodes = job.1;
+                        if let Job::Chain(_, nodes, ..) = job {
+                            chain.nodes = nodes;
+                        }
                         self.restore_chain(id);
                         remaining -= 1;
                         error = Some(GraphError::WorkerLost);
@@ -1215,6 +1261,7 @@ impl GraphExecutor {
                 .map(|slot| slot.align.as_ref().map(|tap| tap.delay.clone()))
                 .collect(),
             aligned_next: self.aligned_next,
+            live_next: self.live_next,
             origin: self.origin,
             edges: self.graph.edges.clone(),
             nodes: self.graph.nodes.clone(),
@@ -1302,7 +1349,7 @@ impl GraphExecutor {
         self.delays.clone_from(&checkpoint.delays);
         self.aligned_next = checkpoint.aligned_next;
         self.origin = checkpoint.origin;
-        self.live_next = None;
+        self.live_next = checkpoint.live_next;
         Ok(())
     }
 
@@ -1800,9 +1847,17 @@ impl GraphExecutor {
     }
 }
 
-/// For kernel-running threads owned by other modules of this crate.
-pub(crate) fn enable_denormal_flush_for_thread() {
+/// Turns flush-to-zero and denormals-are-zero on for the rest of the calling
+/// thread's life, as every DSP worker does. For threads that render blocks:
+/// the executor sets the flags around each block anyway, and a thread that
+/// sets them once spares the per-block control-register writes.
+pub fn enable_denormal_flush_for_thread() {
     denormal::enable_for_thread();
+}
+
+/// Whether the calling thread flushes subnormal floats to zero.
+pub fn denormal_flush_enabled() -> bool {
+    denormal::enabled()
 }
 
 fn expect_rendered<T>(result: Result<T, GraphError>) -> T {
