@@ -6,7 +6,7 @@
 #![allow(non_snake_case)]
 
 use muz_graph::{CheckpointStore, GraphExecutor, RangeRequest, RangeStart, StereoBuffer};
-use muz_kernels::{builtin_device_specs, instantiate_kernel};
+use muz_kernels::{KernelError, builtin_device_specs, instantiate_kernel};
 use muz_perform::{GestureSchedule, PerformedPart};
 use muz_rt::AudioKernel;
 use muz_types::*;
@@ -180,6 +180,13 @@ fn every_builtin_kernel_restores_a_section_exactly() {
             continue;
         }
         let piece = piece(type_id);
+        // A device that plays an external asset (an SFZ program, a sample
+        // directory) cannot be built without one, and is never substituted.
+        if piece.topo.devices.iter().any(|d| {
+            matches!(instantiate_kernel(d, RATE), Err(KernelError::MissingAsset { .. }))
+        }) {
+            continue;
+        }
         let mut exec = executor(&piece);
         let full = exec
             .try_render_scheduled(&piece.schedule, RATE, 0, END as usize)
