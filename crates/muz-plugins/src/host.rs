@@ -1164,19 +1164,36 @@ impl MainThreadHost {
     /// was dropped are left for [`Self::reactivate`]. A graph owner polls this
     /// at block boundaries and calls `GraphExecutor::refresh_latency` when
     /// the result is not empty.
+    ///
+    /// One plugin failing to restart does not hold back the others: every
+    /// pending plugin is tried, and the first failure is returned. The
+    /// plugins that did restart report their new latency through their
+    /// kernels all the same, so call `GraphExecutor::refresh_latency` after
+    /// an error too. A plugin whose activation failed is inactive and is not
+    /// tried again.
     pub fn restart_pending_in_place(&mut self) -> Result<Vec<PluginRestart>, HostError> {
         let mut restarted = Vec::new();
+        let mut failure = None;
         for handle in self.pending_restarts()? {
             let attached = self.plugins.get(&handle).is_some_and(|slot| {
                 slot.kernel
                     .as_ref()
                     .is_some_and(|cell| cell.strong_count() > 0)
             });
-            if attached {
-                restarted.push(self.restart_in_place(handle)?);
+            if !attached {
+                continue;
+            }
+            match self.restart_in_place(handle) {
+                Ok(restart) => restarted.push(restart),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(restarted)
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(restarted),
+        }
     }
 
     pub fn deactivate(&mut self, handle: PluginHandle) -> Result<(), HostError> {

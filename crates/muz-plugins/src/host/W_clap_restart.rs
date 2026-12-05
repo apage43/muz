@@ -480,3 +480,53 @@ fn processing_a_block_never_allocates_after_a_restart() {
     assert_eq!(left[..8], [0.0; 8]);
     assert_eq!(left[8..], [0.5; 56]);
 }
+
+/// Two plugins ask to restart in the same poll and the first cannot be
+/// activated again: the second still restarts and reports its latency, the
+/// failure is returned, and the failed plugin is not retried.
+#[test]
+fn one_failed_restart_does_not_hold_back_the_others() {
+    let mut host = MainThreadHost::new();
+    let config = ActivationConfig {
+        sample_rate: RATE,
+        max_block_frames: 256,
+        offline: true,
+    };
+    let mut plugins = Vec::new();
+    for node in [NodeId(2), NodeId(5)] {
+        let latency = Arc::new(AtomicU32::new(0));
+        let restart = Arc::new(AtomicBool::new(false));
+        let fail_activation = Arc::new(AtomicBool::new(false));
+        let handle = host
+            .attach(Box::new(DelayController {
+                spec: device(node, DeviceCategory::ExternalPlugin).spec,
+                latency: latency.clone(),
+                restart: restart.clone(),
+                attached: Arc::new(AtomicBool::new(false)),
+                log: Arc::new(Mutex::new(Vec::new())),
+                fail_activation: fail_activation.clone(),
+            }))
+            .unwrap();
+        let kernel = host.activate(handle, config, node, 0).unwrap();
+        plugins.push((handle, latency, restart, fail_activation, kernel));
+    }
+    plugins.sort_by_key(|p| p.0);
+    let [failing, healthy] = &plugins[..] else {
+        unreachable!()
+    };
+    failing.3.store(true, Ordering::Release);
+    for (_, latency, restart, ..) in [failing, healthy] {
+        latency.store(32, Ordering::Release);
+        restart.store(true, Ordering::Release);
+    }
+
+    assert_eq!(
+        host.restart_pending_in_place(),
+        Err(HostError::ActivateFailed)
+    );
+    assert_eq!(healthy.4.latency_frames(), 32);
+    assert_eq!(failing.4.latency_frames(), 0);
+    // The failed plugin is inactive now; nothing is pending any more.
+    assert!(host.pending_restarts().unwrap().is_empty());
+    assert_eq!(host.restart_pending_in_place(), Ok(Vec::new()));
+}
