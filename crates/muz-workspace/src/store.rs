@@ -11,7 +11,7 @@
 use crate::paths::{digest, read_files, tree};
 use anyhow::{Result, ensure};
 use muz_proto::*;
-use muz_score::{CompiledWorkspace, LensEditError};
+use muz_score::{CompileSession, CompiledWorkspace, LensEditError};
 use muz_types::Diagnostic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -20,7 +20,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -368,9 +368,15 @@ impl State {
     }
 }
 
+#[derive(Debug)]
 pub struct CollaborationStore {
     root: PathBuf,
     desk: PathBuf,
+    /// One [`CompileSession`] per compile entry (relative to the root), kept for the store's
+    /// lifetime: the compiles one apply makes (the base, each edited overlay, the read-back)
+    /// and the applies after it reuse every memoised analysis and lowering that still applies
+    /// (DESIGN 29). Keep one store open per project to keep them warm.
+    compiles: Mutex<BTreeMap<PathBuf, CompileSession>>,
 }
 
 mod desk_changes;
@@ -652,7 +658,11 @@ impl CollaborationStore {
         {
             directory(&desk.join(kind))?;
         }
-        let store = Self { root, desk };
+        let store = Self {
+            root,
+            desk,
+            compiles: Mutex::default(),
+        };
         let _lock = store.lock()?;
         store.migrate_finished_changes()?;
         Ok(store)
@@ -1261,12 +1271,34 @@ impl CollaborationStore {
         Ok(state.revision)
     }
 
+    /// The [`CompileSession`] of compile entry `rel`.
+    fn with_session<R>(&self, rel: &Path, compile: impl FnOnce(&mut CompileSession) -> R) -> R {
+        let mut sessions = self.compiles.lock().unwrap_or_else(PoisonError::into_inner);
+        compile(sessions.entry(rel.to_owned()).or_default())
+    }
+
     fn compile_entry(&self, rel: &Path) -> Result<CompiledWorkspace, StoreError> {
-        muz_score::compile_target(&self.root.join(rel)).map_err(|diagnostics| {
-            StoreError::BaseDoesNotCompile {
+        self.with_session(rel, |session| session.compile_target(&self.root.join(rel)))
+            .map_err(|diagnostics| StoreError::BaseDoesNotCompile {
                 file: rel.to_owned(),
                 diagnostics,
-            }
+            })
+    }
+
+    /// `base` (compiled from entry `rel`) with `edits` in place of the files they name.
+    fn recompile_entry(
+        &self,
+        rel: &Path,
+        base: &CompiledWorkspace,
+        edits: &BTreeMap<PathBuf, String>,
+    ) -> Result<CompiledWorkspace, StoreError> {
+        let replaced = self.overlay(base, edits);
+        self.with_session(rel, |session| {
+            muz_score::recompile_with_sources(session, base, &replaced)
+        })
+        .map_err(|diagnostics| StoreError::EditedProjectDoesNotCompile {
+            file: rel.to_owned(),
+            diagnostics,
         })
     }
 
@@ -1512,11 +1544,7 @@ impl CollaborationStore {
             let ws = if edits.is_empty() {
                 base
             } else {
-                current = muz_score::recompile_with_sources(base, &self.overlay(base, &edits))
-                    .map_err(|diagnostics| StoreError::EditedProjectDoesNotCompile {
-                        file: entry.clone(),
-                        diagnostics,
-                    })?;
+                current = self.recompile_entry(&entry, base, &edits)?;
                 &current
             };
             let src = match edits.get(&file) {
@@ -1560,12 +1588,7 @@ impl CollaborationStore {
         // edited parameter must compile to the value the record asks for.
         let mut edited_contexts = BTreeMap::new();
         for (entry, base) in &contexts {
-            let ws = muz_score::recompile_with_sources(base, &self.overlay(base, &edits)).map_err(
-                |diagnostics| StoreError::EditedProjectDoesNotCompile {
-                    file: entry.clone(),
-                    diagnostics,
-                },
-            )?;
+            let ws = self.recompile_entry(entry, base, &edits)?;
             edited_contexts.insert(entry.clone(), ws);
         }
         for (op, file, entry) in written {

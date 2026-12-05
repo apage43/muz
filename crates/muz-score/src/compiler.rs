@@ -617,22 +617,8 @@ pub(crate) fn resolve_import_with_env(
         .map(plain)
 }
 
-pub(crate) fn compile_loaded_sources(
-    root_dir: PathBuf,
-    target_path: PathBuf,
-    loaded_files: Vec<PathBuf>,
-    sources: BTreeMap<PathBuf, String>,
-) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    compile_loaded_sources_with(
-        root_dir,
-        target_path,
-        loaded_files,
-        sources,
-        &mut CompileMemo::default(),
-    )
-}
-
-/// [`compile_loaded_sources`] reading and filling `memo`.
+/// Compiles an in-memory source set (see [`crate::CompileSession::compile_sources`]) reading
+/// and filling `memo`.
 pub(crate) fn compile_loaded_sources_with(
     root_dir: PathBuf,
     target_path: PathBuf,

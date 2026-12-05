@@ -32,10 +32,11 @@ use muz_workspace::client::Fenced;
 use muz_workspace::store::ChangeStatus;
 use muz_workspace::{CollaborationStore, Session, compute_mz_tree_digest};
 use rune::Waker;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 /// `(node path, parameter id)` of one control: `gain_db` / `pan` on a track or bus id, or a
 /// `DeviceSpec` parameter id on a device path.
@@ -200,6 +201,9 @@ pub struct DeskWorkerCore {
     daemon_config: Option<DaemonLinkConfig>,
     /// The piece's compile session, shared with the desk's watcher.
     compiles: SharedCompileSession,
+    /// The project's collaboration store, opened on first use and kept so the compile sessions
+    /// it holds stay warm across applies.
+    store: RefCell<Option<Arc<CollaborationStore>>>,
 }
 
 impl DeskWorkerCore {
@@ -218,7 +222,18 @@ impl DeskWorkerCore {
             daemon: None,
             daemon_config: None,
             compiles: new_compile_session(),
+            store: RefCell::new(None),
         }
+    }
+
+    /// The project's store at `root` (the worker's `project_root`), opened once.
+    fn open_store(&self, root: &Path) -> anyhow::Result<Arc<CollaborationStore>> {
+        if let Some(store) = self.store.borrow().as_ref() {
+            return Ok(store.clone());
+        }
+        let store = Arc::new(CollaborationStore::open(root)?);
+        *self.store.borrow_mut() = Some(store.clone());
+        Ok(store)
     }
 
     /// Applies through `daemon` when there is one; `config` says where to look for a daemon
@@ -322,7 +337,10 @@ impl DeskWorkerCore {
         let Some(root) = self.project_root.clone() else {
             return Ok(record);
         };
-        match CollaborationStore::open(&root).and_then(|store| write(&store, &record)) {
+        match self
+            .open_store(&root)
+            .and_then(|store| write(&store, &record))
+        {
             Ok(()) => {
                 self.note_mutation();
                 Ok(record)
@@ -407,7 +425,7 @@ impl DeskWorkerCore {
             let withdrawn = match self.project_root.clone() {
                 None => Ok(held.into_iter().collect::<Vec<_>>()),
                 Some(root) => (|| {
-                    let store = CollaborationStore::open(&root)?;
+                    let store = self.open_store(&root)?;
                     let found = pending_record_for_control(&store, &control, held.as_deref())?;
                     if let Some(ulid) = &found {
                         store.withdraw_staged_change(ulid)?;
@@ -459,7 +477,7 @@ impl DeskWorkerCore {
             _ => None,
         };
         let staged = (|| {
-            let store = CollaborationStore::open(&root)?;
+            let store = self.open_store(&root)?;
             let replaces = match &control {
                 Some(control) => pending_record_for_control(&store, control, held.as_deref())?,
                 None => None,
@@ -505,7 +523,7 @@ impl DeskWorkerCore {
             };
         };
         let withdrawn = (|| {
-            let store = CollaborationStore::open(&root)?;
+            let store = self.open_store(&root)?;
             // A card whose record was rebased elsewhere since the last scan stands for the
             // pending copy on the same control: withdraw that too, or it would come back.
             let successor = match &control {
@@ -552,7 +570,7 @@ impl DeskWorkerCore {
             out.error = Some("no project folder is open".into());
             return out;
         };
-        let store = match CollaborationStore::open(&root) {
+        let store = match self.open_store(&root) {
             Ok(store) => store,
             Err(e) => {
                 out.error = Some(format!("Could not open collaboration store: {e}"));
@@ -720,7 +738,7 @@ impl DeskWorkerCore {
             };
         };
         let result = (|| {
-            let store = CollaborationStore::open(&root)?;
+            let store = self.open_store(&root)?;
             let digest = compute_mz_tree_digest(&root)?;
             let (rebased, conflicts) = store.rebase_changes(&digest)?;
             self.note_mutation();

@@ -188,11 +188,20 @@ fn X_desk_apply_latency_report() -> Result<()> {
     let score_dir = time_applies(&store, ".", runs, |r| {
         score_edit(root, ".", 9, 60 + r as i16)
     })?;
+    // `mz apply` without a daemon opens the store for one apply: nothing is memoised yet.
+    let mut cold_bus = Vec::new();
+    for r in 0..runs {
+        let store = CollaborationStore::open(root)?;
+        let from = -3.5 - 0.5 * r as f32;
+        cold_bus.extend(time_applies(&store, ".", 1, |_| {
+            param("band_bus", "gain_db", from, from - 0.5)
+        })?);
+    }
     eprintln!(
         "A8 apply latency, spine piece of {TRACKS} part files x {SECTIONS} sections \
          ({} notes); cold whole-piece compile {:.1} ms\n  track fader (part file): {}\n  \
          spine bus fader: {}\n  spine let: {}\n  spine patch default: {}\n  score override \
-         (part file target): {}\n  score override (piece target): {}",
+         (part file target): {}\n  score override (piece target): {}\n  spine bus fader, store opened for the apply: {}",
         TRACKS * SECTIONS * 64,
         cold.as_secs_f64() * 1e3,
         summary(&track),
@@ -201,6 +210,26 @@ fn X_desk_apply_latency_report() -> Result<()> {
         summary(&patch),
         summary(&score_file),
         summary(&score_dir),
+        summary(&cold_bus),
     );
+    Ok(())
+}
+
+#[test]
+fn X_desk_the_store_recompiles_an_edited_piece_through_its_compile_session() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    write_piece(root)?;
+    let store = CollaborationStore::open(root)?;
+    for (from, to) in [(-1.0, -1.5), (-1.5, -2.0)] {
+        time_applies(&store, ".", 1, |_| param("band_bus", "gain_db", from, to))?;
+        // The read-back compile of the edited piece reparsed only the edited spine; every other
+        // file came from the session the base compile filled.
+        let sessions = store.compiles.lock().unwrap();
+        let report = sessions[Path::new("")].last_report();
+        assert_eq!(report.reparsed_files.len(), 1, "{report:?}");
+        assert!(report.reparsed_files[0].ends_with("spine.mz"), "{report:?}");
+        assert!(report.patches_recomputed.is_empty(), "{report:?}");
+    }
     Ok(())
 }

@@ -1892,8 +1892,10 @@ pub fn apply_mutation_checked(
 }
 
 /// Recompiles `ws` with some of its loaded files replaced by new text (keys as in
-/// `ws.loaded_files`). Errors are the compile diagnostics.
+/// `ws.loaded_files`) through `session`, so declarations the edit does not touch are taken
+/// from its memo. Errors are the compile diagnostics.
 pub fn recompile_with_sources(
+    session: &mut crate::CompileSession,
     ws: &CompiledWorkspace,
     replaced: &BTreeMap<PathBuf, String>,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
@@ -1901,7 +1903,7 @@ pub fn recompile_with_sources(
     for (path, text) in replaced {
         sources.insert(path.clone(), text.clone());
     }
-    crate::compiler::compile_loaded_sources(
+    session.compile_sources(
         ws.root_dir.clone(),
         ws.target_path.clone(),
         ws.loaded_files.clone(),
@@ -1979,6 +1981,7 @@ pub fn apply_change_to_workspace_checked(
     let mut current = ws.clone();
     let mut edited: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut results = Vec::with_capacity(change.mutations.len());
+    let mut session = crate::CompileSession::new();
     for mutation in &change.mutations {
         let file = anchor_file(&current, &edited, mutation)?;
         let src = edited
@@ -1988,8 +1991,12 @@ pub fn apply_change_to_workspace_checked(
             .unwrap_or_default();
         let res =
             apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
-        current = recompile_with_sources(ws, &edited_with(&edited, &file, &res.updated_source))
-            .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
+        current = recompile_with_sources(
+            &mut session,
+            ws,
+            &edited_with(&edited, &file, &res.updated_source),
+        )
+        .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
         if let ChangeMutation::Param(op) = mutation {
             verify_param_written(&current, &res.updated_source, op)?;
         }
