@@ -352,3 +352,33 @@ fn a_busy_block_keeps_its_events_for_the_next() {
     assert_eq!(after_reset, 0.0);
     destroy(plugin);
 }
+
+#[test]
+fn a_note_off_in_a_busy_block_still_releases_the_voice() {
+    let host = host();
+    // Blocks after which a released voice must have died away.
+    let limit = 20 * RATE as usize / BLOCK;
+    let run = |busy_note_off: bool| {
+        let plugin = create(&host, Muz2PluginKind::Instrument);
+        activate(plugin);
+        let shared = shared_of(plugin);
+        assert!(process(plugin, Some(&note_on())) > 0.0);
+        let mut off = note_on();
+        off.header.type_ = CLAP_EVENT_NOTE_OFF;
+        off.velocity = 0.0;
+        if busy_note_off {
+            shared.busy.store(true, Ordering::Release);
+            assert_eq!(process(plugin, Some(&off)), 0.0);
+            shared.busy.store(false, Ordering::Release);
+        } else {
+            process(plugin, None);
+        }
+        let silent_after = (0..limit).position(|_| process(plugin, None) == 0.0);
+        destroy(plugin);
+        silent_after
+    };
+    // The note-off that met a busy device is replayed, so the voice ends.
+    assert!(run(true).is_some(), "the voice hangs after a busy note-off");
+    // Without any note-off the voice is still held at that point.
+    assert_eq!(run(false), None);
+}
