@@ -4316,4 +4316,30 @@ bus band = [fx.comp(ratio = 2)] -> master @ -1dB\n",
                 .all(|c| c.target_file.as_deref() == Some("piece.mz"))
         );
     }
+
+    #[test]
+    fn dawproject_export_writes_the_bundle_with_stems_and_the_smf_adapter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece = tmp.path().join("piece.mz");
+        std::fs::write(
+            &piece,
+            "piece export_probe\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+part lead in a : Poly { score { | c4:q e4:q g4:h | } }\n\
+track lead_trk = lead -> synth.studio() -> master @ -3dB\n",
+        )
+        .unwrap();
+        let bundle = tmp.path().join("out/piece.dawproject");
+        run_dawproject(&piece, &bundle, false, true).unwrap();
+        // Zip entry names are stored uncompressed in the archive's headers.
+        let bytes = std::fs::read(&bundle).unwrap();
+        let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
+        assert!(bytes.starts_with(b"PK"));
+        assert!(has(b"project.xml"));
+        assert!(has(b".wav"), "stems are embedded");
+
+        let mid = tmp.path().join("out/piece.mid");
+        run_dawproject(&piece, &mid, false, false).unwrap();
+        assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
+        assert!(run_dawproject(&piece, &mid, false, true).is_err());
+    }
 }
