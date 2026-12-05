@@ -496,7 +496,13 @@ fn indexing_out_of_range_and_missing_fields_are_errors() {
         EvalErrorKind::IndexOutOfRange { index: 2, len: 2 }
     );
     assert_eq!(number("let probe = [1, 2, 3][-1]"), 3.0);
-    assert!(is_true("let probe = [1, 2, 3][1..9] == [2, 3]"));
+    // A slice's bounds are positions too; `take` is the lenient form.
+    assert_eq!(
+        kind("let probe = [1, 2, 3][1..9]"),
+        EvalErrorKind::IndexOutOfRange { index: 9, len: 3 }
+    );
+    assert!(is_true("let probe = [1, 2, 3][1..3] == [2, 3]"));
+    assert!(is_true("let probe = take([1, 2, 3], 9) == [1, 2, 3]"));
 
     assert_eq!(
         kind("let probe = { at: 1, dur: 2 }.pitch"),

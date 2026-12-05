@@ -142,3 +142,30 @@ fn a_curve_mixes_no_dimensions() {
         Value::Num { value, dim: DimHint::Hz } if value == 2.0
     ));
 }
+
+#[test]
+fn slices_and_fractional_positions_are_checked_like_indices() {
+    for (src, index) in [
+        ("let x = [1, 2, 3][1..9]", 9),
+        ("let x = [1, 2, 3][4..4]", 4),
+        ("let x = [1, 2, 3][2..1]", 1),
+        ("let x = [1, 2, 3][-1..2]", -1),
+    ] {
+        assert_eq!(
+            kind(src),
+            muz_score::eval::EvalErrorKind::IndexOutOfRange { index, len: 3 },
+            "{src}"
+        );
+    }
+    for src in [
+        "let x = [1, 2, 3][1.6]",
+        "let x = [1, 2, 3][0.5..2]",
+        "let x = [1, 2, 3][0..1.5]",
+        "let x = \"abc\"[0.4]",
+    ] {
+        assert_eq!(code(src), "E0330", "{src}");
+    }
+    assert!(matches!(value("let x = [1, 2, 3][3..3]"), Value::List(xs) if xs.is_empty()));
+    assert!(matches!(value("let x = [1, 2, 3][0..3]"), Value::List(xs) if xs.len() == 3));
+    assert_eq!(num("let x = [1, 2, 3][2.0]").0, 3.0);
+}

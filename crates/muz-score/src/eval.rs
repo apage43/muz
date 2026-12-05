@@ -1544,8 +1544,13 @@ impl Evaluator {
     /// `base[index]`: an out-of-range position or a missing key is an error;
     /// `get(base, index, default)` is the lenient form.
     fn eval_index(&mut self, b: Value, idx: Value) -> Result<Value, String> {
+        // A position is a whole number; `xs[1.6]` is not `xs[2]`.
+        let fractional = |b: &Value| EvalErrorKind::NotIndexable {
+            found: b.type_name(),
+            index: "fractional number",
+        };
         fn position(value: f64, len: usize) -> Result<usize, EvalErrorKind> {
-            let i = value.round() as i64;
+            let i = value as i64;
             let resolved = if i < 0 { len as i64 + i } else { i };
             if resolved >= 0 && (resolved as usize) < len {
                 Ok(resolved as usize)
@@ -1554,11 +1559,22 @@ impl Evaluator {
             }
         }
         match (b, idx) {
+            (b, Value::Num { value, .. } | Value::Range { start: value, .. }) if value.fract() != 0.0 => {
+                self.fail(fractional(&b))
+            }
+            (b, Value::Range { end, .. }) if end.fract() != 0.0 => self.fail(fractional(&b)),
+            // `xs[a..b]` takes positions a up to b (exclusive); both bounds
+            // must lie within the list, like a single index.
             (Value::List(xs), Value::Range { start, end, .. }) => {
-                let len = xs.len() as isize;
-                let s = (start.round() as isize).clamp(0, len) as usize;
-                let e = (end.round() as isize).clamp(s as isize, len) as usize;
-                Ok(Value::list(xs[s..e].to_vec()))
+                let len = xs.len();
+                let (s, e) = (start as i64, end as i64);
+                if s < 0 || s as usize > len {
+                    return self.fail(EvalErrorKind::IndexOutOfRange { index: s, len });
+                }
+                if e < s || e as usize > len {
+                    return self.fail(EvalErrorKind::IndexOutOfRange { index: e, len });
+                }
+                Ok(Value::list(xs[s as usize..e as usize].to_vec()))
             }
             (Value::List(xs), Value::Num { value, .. }) => match position(value, xs.len()) {
                 Ok(i) => Ok(xs[i].clone()),
