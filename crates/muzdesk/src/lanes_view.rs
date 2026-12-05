@@ -188,43 +188,139 @@ pub fn compact_song_map_bar(s: &DeskState, w: f32, h: f32) -> El {
         .child(sec_strip)
 }
 
+/// Sizes of the Arrangement panel's rows, shared by its components.
+#[derive(Clone, Copy)]
+struct ArrangementFrame {
+    w: f32,
+    h: f32,
+    compact: bool,
+    inner_pad: f32,
+    content_w: f32,
+    lane_hdr_w: f32,
+    timeline_w: f32,
+    geom: crate::state::TimelineGeometry,
+    show_hscroll: bool,
+    header_h: f32,
+    sec_h: f32,
+    harmony_h: f32,
+    hscroll_h: f32,
+    hint_h: f32,
+    row_gap: f32,
+    v_gaps: f32,
+    lane_meter_w: f32,
+    group_h: f32,
+    track_h: f32,
+}
+
+impl ArrangementFrame {
+    fn new(s: &DeskState, l: &DeskLayout) -> Self {
+        let w = l.center_w;
+        let h = l.stage_h;
+
+        let compact = l.compact;
+        let listen_mode = s.is_listen_mode();
+        let inner_pad = l.arr_inner_pad;
+        let content_w = (w - inner_pad * 2.0).max(260.0);
+
+        let lane_hdr_w = l.lane_hdr_w;
+        let timeline_w = l.timeline_w;
+        let geom = s.timeline_geometry();
+        let show_hscroll = !geom.is_fit();
+
+        let header_h = if listen_mode { 32.0 } else { 28.0 };
+        let sec_h = if listen_mode { 40.0 } else { 32.0 };
+        let harmony_h = if listen_mode { 30.0 } else { 26.0 };
+        let hscroll_h = if show_hscroll { 14.0 } else { 0.0 };
+        let hint_h = if listen_mode && s.show_key_hints {
+            24.0
+        } else {
+            0.0
+        };
+        let row_gap = 6.0;
+        let mut v_gap_count = 3.0;
+        if show_hscroll {
+            v_gap_count += 1.0;
+        }
+        if hint_h > 0.0 {
+            v_gap_count += 1.0;
+        }
+        let v_gaps = row_gap * v_gap_count;
+        let lane_meter_w = (l.lane_meter_w - 8.0).max(20.0);
+        let group_h = if listen_mode {
+            s.lane_group_height()
+        } else {
+            (s.lane_group_height() * 0.82).max(34.0).round()
+        };
+        let track_h = if listen_mode {
+            s.lane_track_height()
+        } else {
+            (s.lane_track_height() * 0.82).max(32.0).round()
+        };
+        Self {
+            w,
+            h,
+            compact,
+            inner_pad,
+            content_w,
+            lane_hdr_w,
+            timeline_w,
+            geom,
+            show_hscroll,
+            header_h,
+            sec_h,
+            harmony_h,
+            hscroll_h,
+            hint_h,
+            row_gap,
+            v_gaps,
+            lane_meter_w,
+            group_h,
+            track_h,
+        }
+    }
+}
+
 pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
-    let w = l.center_w;
-    let h = l.stage_h;
+    let (w, h) = (l.center_w, l.stage_h);
 
     // When a maximized dock shrinks stage to ~68px, render the calm Song Map strip only
     if h <= 84.0 {
         return compact_song_map_bar(s, w, h);
     }
-
-    let compact = l.compact;
-    let listen_mode = s.is_listen_mode();
-    let inner_pad = l.arr_inner_pad;
-    let content_w = (w - inner_pad * 2.0).max(260.0);
-
-    let lane_hdr_w = l.lane_hdr_w;
-    let timeline_w = l.timeline_w;
-    let geom = s.timeline_geometry();
-    let show_hscroll = !geom.is_fit();
-
-    let header_h = if listen_mode { 32.0 } else { 28.0 };
-    let sec_h = if listen_mode { 40.0 } else { 32.0 };
-    let harmony_h = if listen_mode { 30.0 } else { 26.0 };
-    let hscroll_h = if show_hscroll { 14.0 } else { 0.0 };
-    let hint_h = if listen_mode && s.show_key_hints {
-        24.0
-    } else {
-        0.0
-    };
-    let row_gap = 6.0;
-    let mut v_gap_count = 3.0;
-    if show_hscroll {
-        v_gap_count += 1.0;
+    let f = ArrangementFrame::new(s, l);
+    let groups = s.bus_groups();
+    let mut panel = col()
+        .key("arr-panel")
+        .size(f.w, f.h)
+        .padding(f.inner_pad)
+        .gap(f.row_gap)
+        .radius(8.0)
+        .fill(theme::panel())
+        .border(1.0, theme::line())
+        .clip_rounded(8.0)
+        .child(arrangement_header(s, &f, &groups))
+        .child(song_map_row(s, &f))
+        .child(harmony_row(s, &f))
+        .child(arrangement_lanes(s, &f, &groups))
+        .children(arrangement_hscroll(s, &f));
+    if f.hint_h > 0.0 {
+        panel = panel.child(arrangement_hint_line(&f));
     }
-    if hint_h > 0.0 {
-        v_gap_count += 1.0;
-    }
-    let v_gaps = row_gap * v_gap_count;
+    panel
+}
+
+/// Header: title, selection and loop chips, group/automation toggles, lane height and zoom.
+fn arrangement_header(
+    s: &DeskState,
+    f: &ArrangementFrame,
+    groups: &[crate::state::BusGroup],
+) -> El {
+    let ArrangementFrame {
+        content_w,
+        geom,
+        header_h,
+        ..
+    } = *f;
 
     let zoom_label = if geom.is_fit() {
         "Fit".into()
@@ -299,7 +395,6 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         );
     }
 
-    let groups = s.bus_groups();
     let folder_groups: Vec<&crate::state::BusGroup> = groups
         .iter()
         .filter(|g| g.is_collapsible_folder())
@@ -417,8 +512,20 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         .justify_between()
         .child(header_left)
         .child(header_right);
+    panel_header
+}
 
-    // ---- 2. 40px Song Map Overview (with draggable viewport bracket when zoomed in!) ----
+/// The song map overview: sections, loop range and the viewport bracket when zoomed in.
+fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
+    let ArrangementFrame {
+        content_w,
+        lane_hdr_w,
+        timeline_w,
+        geom,
+        sec_h,
+        ..
+    } = *f;
+
     let overview_geom = s.overview_geometry_for(timeline_w);
     let mut sec_strip = el()
         .key("arr-sec-strip")
@@ -660,8 +767,20 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 .child(meta_bold("Song map", theme::dim())),
         )
         .child(sec_strip);
+    sec_row
+}
 
-    // ---- 3. Adaptive Harmony Row: Live Chord Grid whenever average visible chord >= 34px ----
+/// The harmony row: a chord grid when chords are wide enough, else a compact readout.
+fn harmony_row(s: &DeskState, f: &ArrangementFrame) -> El {
+    let ArrangementFrame {
+        content_w,
+        lane_hdr_w,
+        timeline_w,
+        geom,
+        harmony_h,
+        ..
+    } = *f;
+
     let mut all_chords: Vec<(ScoreTick, ScoreTick, &str)> = Vec::new();
     for sec in &s.topology.spine.sections {
         for (i, (tick, ch)) in sec.harmony.iter().enumerate() {
@@ -828,7 +947,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             ))
     };
 
-    let harmony_row = row()
+    row()
         .size(content_w, harmony_h)
         .child(
             row()
@@ -837,24 +956,29 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 .items_center()
                 .child(meta_bold("Harmony", theme::dim())),
         )
-        .child(harmony_body);
+        .child(harmony_body)
+}
 
-    // ---- 4. Bus-Grouped Scrollable Track Lanes ----
+/// The scrollable lanes: bus folder groups, track lanes and their automation sub-lanes.
+fn arrangement_lanes(s: &DeskState, f: &ArrangementFrame, groups: &[crate::state::BusGroup]) -> El {
+    let ArrangementFrame {
+        h,
+        inner_pad,
+        content_w,
+        lane_hdr_w,
+        timeline_w,
+        header_h,
+        sec_h,
+        harmony_h,
+        hscroll_h,
+        hint_h,
+        v_gaps,
+        ..
+    } = *f;
+
     let lanes_area_h =
         (h - header_h - sec_h - harmony_h - hscroll_h - hint_h - inner_pad * 2.0 - v_gaps)
             .max(80.0);
-    let lane_meter_w = (l.lane_meter_w - 8.0).max(20.0);
-    let group_h = if listen_mode {
-        s.lane_group_height()
-    } else {
-        (s.lane_group_height() * 0.82).max(34.0).round()
-    };
-    let track_h = if listen_mode {
-        s.lane_track_height()
-    } else {
-        (s.lane_track_height() * 0.82).max(32.0).round()
-    };
-
     let mut lanes_col = col()
         .key("arr-lanes-col")
         .w(content_w)
@@ -866,516 +990,570 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             handle_timeline_magnify(st, e, lane_hdr_w)
         });
 
-    for group in &groups {
-        let group_color = theme::bus_hue(group.color_idx);
-        let group_dim = theme::bus_hue_dim(group.color_idx);
+    for group in groups {
         // Rules A & B: Only non-`master` buses with 2+ tracks form collapsible folder groups!
         // Single-track buses and direct-to-`master` tracks render directly at top level.
         let is_folder = group.is_collapsible_folder();
         let collapsed = is_folder && s.collapsed_buses.contains(&group.bus_id);
-
         if is_folder {
-            let bus_id_toggle = group.bus_id.clone();
-            let bus_id_mute = group.bus_id.clone();
-            let bus_id_solo = group.bus_id.clone();
-            let group_label = format!("{} ({})", group.display_name, group.track_indices.len());
-            let first_ti = group.track_indices.first().copied().unwrap_or(0);
-            let bus_h_key = format!("bus:{}", group.bus_id);
-            // Rule C: Expanded folder uses slim 28px header bar; collapsed uses full summary height!
-            let row_h = if collapsed {
-                s.lane_height_for(&bus_h_key, group_h)
-            } else {
-                EXPANDED_FOLDER_H
-            };
-
-            // Siblings: [expand/title button] [meter] [M] [S] — NO pressable inside pressable!
-            let expand_select_btn = row()
-                .key(format!("bus-grp-btn-{}", group.bus_id))
-                .grow(1.0)
-                .min_w(0.0)
-                .h((row_h - 4.0).max(20.0))
-                .px(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .hover(theme::hover())
-                .press(theme::press())
-                .cursor(Cursor::Default)
-                .help(if collapsed {
-                    format!(
-                        "Expand {} ({} tracks)",
-                        group.display_name,
-                        group.track_indices.len()
-                    )
-                } else {
-                    format!("Collapse {}", group.display_name)
-                })
-                .on_press(move |st: &mut DeskState| st.toggle_bus_collapsed(&bus_id_toggle))
-                .child(
-                    el().size(4.0, (row_h - 12.0).max(12.0))
-                        .radius(2.0)
-                        .fill(if group.mute { group_dim } else { group_color }),
-                )
-                .child(control_text(
-                    if collapsed { "▸" } else { "▾" },
-                    theme::dim(),
-                ))
-                .child(
-                    body_bold(&group_label, theme::text())
-                        .min_w(0.0)
-                        .truncate()
-                        .help_when_truncated(&group_label),
-                );
-
-            let group_meter = if let Some(bi) = group.bus_strip_idx
-                && let Some(tel_i) = s.strips.get(bi).and_then(|st| st.telemetry_index)
-                && let (Some(bl), Some(br)) = (s.live.lane_l.get(tel_i), s.live.lane_r.get(tel_i))
-            {
-                col()
-                    .size(lane_meter_w, 10.0)
-                    .gap(2.0)
-                    .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
-                    .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
-            } else {
-                el().size(lane_meter_w, 10.0)
-            };
-
-            let bus_auto_lanes = s.automation_lanes_for_group(group, collapsed);
-            let bus_auto_owner = AutoOwner::Bus(group.bus_id.clone());
-            let bus_auto_open =
-                !bus_auto_lanes.is_empty() && s.is_owner_automation_open(&bus_auto_owner);
-            let bus_auto_pill = (!bus_auto_lanes.is_empty()).then(|| {
-                auto_badge_pill(
-                    format!("auto-pill-bus-{}", group.bus_id),
-                    bus_auto_lanes.len(),
-                    bus_auto_open,
-                    bus_auto_owner.clone(),
-                )
-            });
-
-            let mut grp_header = el()
-                .key(format!("bus-grp-hdr-{}", group.bus_id))
-                .size(lane_hdr_w, row_h)
-                .fill(if collapsed {
-                    theme::surface()
-                } else {
-                    theme::panel()
-                })
-                .border(1.0, theme::line())
-                .radius(5.0)
-                .child(
-                    row()
-                        .size(lane_hdr_w, row_h)
-                        .px(6.0)
-                        .gap(4.0)
-                        .items_center()
-                        .justify_between()
-                        .child(expand_select_btn)
-                        .children(bus_auto_pill)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(4.0)
-                                .child(group_meter)
-                                .child(
-                                    ms_toggle(
-                                        format!("grp-M-{}", group.bus_id),
-                                        true,
-                                        group.mute,
-                                        &group.display_name,
-                                    )
-                                    .on_press(
-                                        move |st: &mut DeskState| {
-                                            st.toggle_bus_group_mute(&bus_id_mute)
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    ms_toggle(
-                                        format!("grp-S-{}", group.bus_id),
-                                        false,
-                                        group.solo,
-                                        &group.display_name,
-                                    )
-                                    .on_press(
-                                        move |st: &mut DeskState| {
-                                            st.toggle_bus_group_solo(&bus_id_solo)
-                                        },
-                                    ),
-                                ),
-                        ),
-                );
-
-            // Invisible hover-only bottom-edge resize handle on collapsed bus group rows
-            if collapsed {
-                grp_header = grp_header.child(lane_bottom_resize_handle(
-                    format!("bus-resize-{}", group.bus_id),
-                    bus_h_key,
-                    lane_hdr_w,
-                    row_h,
-                ));
-            }
-
-            let grp_body = if collapsed {
-                let grp_is_drum = s.is_drum_bus_group(group);
-                lane_timeline_body(
-                    s,
-                    format!("grp-body-{}", group.bus_id),
-                    &group.track_indices,
-                    first_ti,
-                    geom,
-                    row_h,
-                    group_color,
-                    group_dim,
-                    group.mute,
-                    false,
-                    true,
-                    grp_is_drum,
-                )
-            } else {
-                expanded_folder_divider_body(
-                    s,
-                    format!("grp-div-{}", group.bus_id),
-                    &group.track_indices,
-                    geom,
-                    row_h,
-                    group_color,
-                    group_dim,
-                    group.mute,
-                )
-            };
-
-            lanes_col = lanes_col.child(
-                row()
-                    .key(format!("bus-grp-row-{}", group.bus_id))
-                    .size(content_w, row_h)
-                    .child(grp_header)
-                    .child(grp_body),
-            );
-
-            if bus_auto_open {
-                for (ai, lane) in bus_auto_lanes.iter().enumerate() {
-                    let owner_prefix = match &lane.owner {
-                        AutoOwner::Track(tid) if collapsed => Some(tid.as_str()),
-                        _ => None,
-                    };
-                    lanes_col = lanes_col.child(automation_sublane_row(
-                        s,
-                        format!("auto-bus-{}-{ai}", group.bus_id),
-                        lane,
-                        owner_prefix,
-                        content_w,
-                        lane_hdr_w,
-                        geom,
-                        group_color,
-                        10.0,
-                    ));
-                }
-            }
+            lanes_col = folder_group_rows(lanes_col, s, f, group, collapsed);
         }
-
         if !collapsed {
             for &ti in &group.track_indices {
-                let Some(tr) = s.topology.tracks.get(ti) else {
-                    continue;
-                };
-                let selected = s.selected_track == ti;
-                let frozen = s.freeze_status_for(&tr.track_id) == FreezeStatus::Frozen;
-                let track_col = if is_folder {
-                    group_color
-                } else {
-                    theme::track(ti)
-                };
-                let track_dim = if is_folder {
-                    group_dim
-                } else {
-                    theme::track_dim(ti)
-                };
-                let indent = if is_folder { 12.0 } else { 0.0 };
-                let this_h = s.lane_height_for(&tr.track_id, track_h);
-                let track_tip = if !is_folder && tr.output_bus != "master" {
-                    format!(
-                        "Select {} (bus: {} · double-click to open in Sketch)",
-                        tr.track_id, group.display_name
-                    )
-                } else {
-                    format!("Select {} (double-click to open in Sketch)", tr.track_id)
-                };
-
-                // Include single-track bus automation on the track row itself so no bus curves are hidden!
-                let mut tr_auto_lanes = s.automation_lanes_for_track(&tr.track_id);
-                if !is_folder && tr.output_bus != "master" {
-                    tr_auto_lanes.extend(s.automation_lanes_for_bus(&tr.output_bus));
-                }
-                let tr_auto_owner = AutoOwner::Track(tr.track_id.clone());
-                let tr_auto_open =
-                    !tr_auto_lanes.is_empty() && s.is_owner_automation_open(&tr_auto_owner);
-                let tr_auto_pill = (!tr_auto_lanes.is_empty()).then(|| {
-                    auto_badge_pill(
-                        format!("auto-pill-trk-{ti}"),
-                        tr_auto_lanes.len(),
-                        tr_auto_open,
-                        tr_auto_owner.clone(),
-                    )
-                });
-
-                // Siblings: [name select button] [~N auto pill] [meter] [M] [S] — zero nested pressables!
-                let name_btn = row()
-                    .key(format!("lane-sel-{ti}"))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h((this_h - 6.0).max(20.0))
-                    .pl(6.0 + indent)
-                    .pr(4.0)
-                    .gap(6.0)
-                    .items_center()
-                    .radius(5.0)
-                    .hover(theme::hover())
-                    .press(theme::press())
-                    .cursor(Cursor::Default)
-                    .help(track_tip)
-                    .on_press(move |st: &mut DeskState| st.select_track(ti))
-                    .on_double_press(move |st: &mut DeskState| {
-                        st.select_track(ti);
-                        st.open_sketch_on_selection();
-                    })
-                    .child(
-                        el().size(3.5, (this_h - 14.0).max(12.0))
-                            .radius(2.0)
-                            .fill(if tr.mute { track_dim } else { track_col }),
-                    )
-                    .child(
-                        body_bold(
-                            &tr.track_id,
-                            if selected {
-                                theme::text()
-                            } else {
-                                theme::dim()
-                            },
-                        )
-                        .min_w(0.0)
-                        .truncate()
-                        .help_when_truncated(&tr.track_id),
-                    )
-                    .children(frozen.then(|| tag("Frozen", theme::frozen_fill(), theme::frozen())));
-
-                let stereo_meter =
-                    if let (Some(bl), Some(br)) = (s.live.lane_l.get(ti), s.live.lane_r.get(ti)) {
-                        col()
-                            .size(lane_meter_w, 10.0)
-                            .gap(2.0)
-                            .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
-                            .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
-                    } else {
-                        el().size(lane_meter_w, 10.0)
-                    };
-
-                let score_muted = s.is_track_score_muted(ti);
-                let score_mute_btn = el()
-                    .key(format!("lane-score-mute-{ti}"))
-                    .size(20.0, 20.0)
-                    .center()
-                    .radius(4.0)
-                    .fill(if score_muted {
-                        theme::warn_fill()
-                    } else {
-                        theme::bg()
-                    })
-                    .border(
-                        1.0,
-                        if score_muted {
-                            theme::warn()
-                        } else {
-                            theme::line()
-                        },
-                    )
-                    .hover(theme::hover())
-                    .press(theme::press())
-                    .cursor(Cursor::Default)
-                    .help(if score_muted {
-                        format!(
-                            "Written score muted on {} (instrument & FX live for noodling) — click to restore",
-                            tr.track_id
-                        )
-                    } else {
-                        format!(
-                            "Mute {}'s written score while keeping its instrument & FX live for noodling",
-                            tr.track_id
-                        )
-                    })
-                    .on_press(move |st: &mut DeskState| st.toggle_score_mute(ti))
-                    .child(meta_bold(
-                        if score_muted { "×" } else { "♪" },
-                        if score_muted {
-                            theme::warn()
-                        } else {
-                            theme::faint()
-                        },
-                    ));
-
-                let vocal_pill = s.vocals.track_by_index(ti).map(|vt| {
-                    let missing = vt.missing_count();
-                    let needs_synth = missing > 0 || s.synthesizing_vocals;
-                    let badge_fg = if needs_synth {
-                        theme::warn()
-                    } else {
-                        track_col
-                    };
-                    let badge_bg = if needs_synth {
-                        theme::warn_fill()
-                    } else {
-                        theme::well()
-                    };
-                    let tip = if missing > 0 {
-                        format!(
-                            "Vocal · {} ({}, {}) — {}\nClick to synthesize uncached phrases",
-                            vt.voice,
-                            vt.mode,
-                            vt.backend_label,
-                            vt.status_summary()
-                        )
-                    } else {
-                        format!(
-                            "Vocal · {} ({}, {}) — {}\nClick to open vocal phrases in Inspector",
-                            vt.voice,
-                            vt.mode,
-                            vt.backend_label,
-                            vt.status_summary()
-                        )
-                    };
-                    el().key(format!("lane-vocal-badge-{ti}"))
-                        .h(20.0)
-                        .px(5.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(badge_bg)
-                        .border(
-                            1.0,
-                            if needs_synth {
-                                theme::warn()
-                            } else {
-                                theme::line()
-                            },
-                        )
-                        .hover(theme::hover())
-                        .press(theme::press())
-                        .cursor(Cursor::Default)
-                        .help(tip)
-                        .on_press(move |st: &mut DeskState| {
-                            if missing > 0 {
-                                st.synthesize_vocals(false);
-                            } else {
-                                st.select_track(ti);
-                                st.rail = Some(crate::state::Rail::Inspector);
-                            }
-                        })
-                        .child(meta_bold(if missing > 0 { "♪!" } else { "♪" }, badge_fg))
-                });
-
-                let lane_header = el()
-                    .key(format!("lane-hdr-{ti}"))
-                    .size(lane_hdr_w, this_h)
-                    .fill(if selected {
-                        theme::focus_card()
-                    } else {
-                        theme::panel()
-                    })
-                    .border(
-                        1.0,
-                        if selected {
-                            theme::accent()
-                        } else {
-                            theme::line()
-                        },
-                    )
-                    .radius(5.0)
-                    .child(
-                        row()
-                            .size(lane_hdr_w, this_h)
-                            .px(6.0)
-                            .gap(4.0)
-                            .items_center()
-                            .justify_between()
-                            .child(name_btn)
-                            .children(vocal_pill)
-                            .children(tr_auto_pill)
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(4.0)
-                                    .child(stereo_meter)
-                                    .child(score_mute_btn)
-                                    .child(
-                                        ms_toggle(
-                                            format!("lane-M-{ti}"),
-                                            true,
-                                            tr.mute,
-                                            &tr.track_id,
-                                        )
-                                        .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
-                                    )
-                                    .child(
-                                        ms_toggle(
-                                            format!("lane-S-{ti}"),
-                                            false,
-                                            tr.solo,
-                                            &tr.track_id,
-                                        )
-                                        .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
-                                    ),
-                            ),
-                    )
-                    .child(lane_bottom_resize_handle(
-                        format!("lane-resize-{ti}"),
-                        tr.track_id.clone(),
-                        lane_hdr_w,
-                        this_h,
-                    ));
-
-                let lane_is_drum = s.is_drum_track(ti);
-                let lane_body = lane_timeline_body(
-                    s,
-                    format!("lane-body-{ti}"),
-                    &[ti],
-                    ti,
-                    geom,
-                    this_h,
-                    track_col,
-                    track_dim,
-                    tr.mute || score_muted,
-                    selected,
-                    false,
-                    lane_is_drum,
-                );
-
-                lanes_col = lanes_col.child(
-                    row()
-                        .key(format!("lane-row-{ti}"))
-                        .size(content_w, this_h)
-                        .child(lane_header)
-                        .child(lane_body),
-                );
-
-                if tr_auto_open {
-                    for (ai, lane) in tr_auto_lanes.iter().enumerate() {
-                        lanes_col = lanes_col.child(automation_sublane_row(
-                            s,
-                            format!("auto-trk-{ti}-{ai}"),
-                            lane,
-                            None,
-                            content_w,
-                            lane_hdr_w,
-                            geom,
-                            track_col,
-                            indent + 10.0,
-                        ));
-                    }
-                }
+                lanes_col = track_lane_rows(lanes_col, s, f, group, is_folder, ti);
             }
         }
     }
+    lanes_col = aux_automation_rows(lanes_col, s, f, groups);
 
-    // Also surface any standalone aux/master bus automation curves when global `Auto` is ON
+    col()
+        .key("arr-lanes-scroll")
+        .size(content_w, lanes_area_h)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .clip_rounded(4.0)
+        .child(lanes_col)
+}
+
+/// A collapsible bus folder group's row (title, meter, mute/solo, automation pill, summary
+/// lanes when collapsed) and its bus automation sub-lanes.
+fn folder_group_rows(
+    mut lanes_col: El,
+    s: &DeskState,
+    f: &ArrangementFrame,
+    group: &crate::state::BusGroup,
+    collapsed: bool,
+) -> El {
+    let ArrangementFrame {
+        content_w,
+        lane_hdr_w,
+        geom,
+        lane_meter_w,
+        group_h,
+        ..
+    } = *f;
+
+    let group_color = theme::bus_hue(group.color_idx);
+    let group_dim = theme::bus_hue_dim(group.color_idx);
+
+    let bus_id_toggle = group.bus_id.clone();
+    let bus_id_mute = group.bus_id.clone();
+    let bus_id_solo = group.bus_id.clone();
+    let group_label = format!("{} ({})", group.display_name, group.track_indices.len());
+    let first_ti = group.track_indices.first().copied().unwrap_or(0);
+    let bus_h_key = format!("bus:{}", group.bus_id);
+    // Rule C: Expanded folder uses slim 28px header bar; collapsed uses full summary height!
+    let row_h = if collapsed {
+        s.lane_height_for(&bus_h_key, group_h)
+    } else {
+        EXPANDED_FOLDER_H
+    };
+
+    // Siblings: [expand/title button] [meter] [M] [S] — NO pressable inside pressable!
+    let expand_select_btn = row()
+        .key(format!("bus-grp-btn-{}", group.bus_id))
+        .grow(1.0)
+        .min_w(0.0)
+        .h((row_h - 4.0).max(20.0))
+        .px(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(5.0)
+        .hover(theme::hover())
+        .press(theme::press())
+        .cursor(Cursor::Default)
+        .help(if collapsed {
+            format!(
+                "Expand {} ({} tracks)",
+                group.display_name,
+                group.track_indices.len()
+            )
+        } else {
+            format!("Collapse {}", group.display_name)
+        })
+        .on_press(move |st: &mut DeskState| st.toggle_bus_collapsed(&bus_id_toggle))
+        .child(
+            el().size(4.0, (row_h - 12.0).max(12.0))
+                .radius(2.0)
+                .fill(if group.mute { group_dim } else { group_color }),
+        )
+        .child(control_text(
+            if collapsed { "▸" } else { "▾" },
+            theme::dim(),
+        ))
+        .child(
+            body_bold(&group_label, theme::text())
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(&group_label),
+        );
+
+    let group_meter = if let Some(bi) = group.bus_strip_idx
+        && let Some(tel_i) = s.strips.get(bi).and_then(|st| st.telemetry_index)
+        && let (Some(bl), Some(br)) = (s.live.lane_l.get(tel_i), s.live.lane_r.get(tel_i))
+    {
+        col()
+            .size(lane_meter_w, 10.0)
+            .gap(2.0)
+            .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
+            .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
+    } else {
+        el().size(lane_meter_w, 10.0)
+    };
+
+    let bus_auto_lanes = s.automation_lanes_for_group(group, collapsed);
+    let bus_auto_owner = AutoOwner::Bus(group.bus_id.clone());
+    let bus_auto_open = !bus_auto_lanes.is_empty() && s.is_owner_automation_open(&bus_auto_owner);
+    let bus_auto_pill = (!bus_auto_lanes.is_empty()).then(|| {
+        auto_badge_pill(
+            format!("auto-pill-bus-{}", group.bus_id),
+            bus_auto_lanes.len(),
+            bus_auto_open,
+            bus_auto_owner.clone(),
+        )
+    });
+
+    let mut grp_header = el()
+        .key(format!("bus-grp-hdr-{}", group.bus_id))
+        .size(lane_hdr_w, row_h)
+        .fill(if collapsed {
+            theme::surface()
+        } else {
+            theme::panel()
+        })
+        .border(1.0, theme::line())
+        .radius(5.0)
+        .child(
+            row()
+                .size(lane_hdr_w, row_h)
+                .px(6.0)
+                .gap(4.0)
+                .items_center()
+                .justify_between()
+                .child(expand_select_btn)
+                .children(bus_auto_pill)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(4.0)
+                        .child(group_meter)
+                        .child(
+                            ms_toggle(
+                                format!("grp-M-{}", group.bus_id),
+                                true,
+                                group.mute,
+                                &group.display_name,
+                            )
+                            .on_press(move |st: &mut DeskState| {
+                                st.toggle_bus_group_mute(&bus_id_mute)
+                            }),
+                        )
+                        .child(
+                            ms_toggle(
+                                format!("grp-S-{}", group.bus_id),
+                                false,
+                                group.solo,
+                                &group.display_name,
+                            )
+                            .on_press(move |st: &mut DeskState| {
+                                st.toggle_bus_group_solo(&bus_id_solo)
+                            }),
+                        ),
+                ),
+        );
+
+    // Invisible hover-only bottom-edge resize handle on collapsed bus group rows
+    if collapsed {
+        grp_header = grp_header.child(lane_bottom_resize_handle(
+            format!("bus-resize-{}", group.bus_id),
+            bus_h_key,
+            lane_hdr_w,
+            row_h,
+        ));
+    }
+
+    let grp_body = if collapsed {
+        let grp_is_drum = s.is_drum_bus_group(group);
+        lane_timeline_body(
+            s,
+            format!("grp-body-{}", group.bus_id),
+            &group.track_indices,
+            first_ti,
+            geom,
+            row_h,
+            group_color,
+            group_dim,
+            group.mute,
+            false,
+            true,
+            grp_is_drum,
+        )
+    } else {
+        expanded_folder_divider_body(
+            s,
+            format!("grp-div-{}", group.bus_id),
+            &group.track_indices,
+            geom,
+            row_h,
+            group_color,
+            group_dim,
+            group.mute,
+        )
+    };
+
+    lanes_col = lanes_col.child(
+        row()
+            .key(format!("bus-grp-row-{}", group.bus_id))
+            .size(content_w, row_h)
+            .child(grp_header)
+            .child(grp_body),
+    );
+
+    if bus_auto_open {
+        for (ai, lane) in bus_auto_lanes.iter().enumerate() {
+            let owner_prefix = match &lane.owner {
+                AutoOwner::Track(tid) if collapsed => Some(tid.as_str()),
+                _ => None,
+            };
+            lanes_col = lanes_col.child(automation_sublane_row(
+                s,
+                format!("auto-bus-{}-{ai}", group.bus_id),
+                lane,
+                owner_prefix,
+                content_w,
+                lane_hdr_w,
+                geom,
+                group_color,
+                10.0,
+            ));
+        }
+    }
+    lanes_col
+}
+
+/// One track lane (header, timeline body) and its automation sub-lanes.
+fn track_lane_rows(
+    mut lanes_col: El,
+    s: &DeskState,
+    f: &ArrangementFrame,
+    group: &crate::state::BusGroup,
+    is_folder: bool,
+    ti: usize,
+) -> El {
+    let ArrangementFrame {
+        content_w,
+        lane_hdr_w,
+        geom,
+        lane_meter_w,
+        track_h,
+        ..
+    } = *f;
+
+    let group_color = theme::bus_hue(group.color_idx);
+    let group_dim = theme::bus_hue_dim(group.color_idx);
+    let Some(tr) = s.topology.tracks.get(ti) else {
+        return lanes_col;
+    };
+
+    let selected = s.selected_track == ti;
+    let frozen = s.freeze_status_for(&tr.track_id) == FreezeStatus::Frozen;
+    let track_col = if is_folder {
+        group_color
+    } else {
+        theme::track(ti)
+    };
+    let track_dim = if is_folder {
+        group_dim
+    } else {
+        theme::track_dim(ti)
+    };
+    let indent = if is_folder { 12.0 } else { 0.0 };
+    let this_h = s.lane_height_for(&tr.track_id, track_h);
+    let track_tip = if !is_folder && tr.output_bus != "master" {
+        format!(
+            "Select {} (bus: {} · double-click to open in Sketch)",
+            tr.track_id, group.display_name
+        )
+    } else {
+        format!("Select {} (double-click to open in Sketch)", tr.track_id)
+    };
+
+    // Include single-track bus automation on the track row itself so no bus curves are hidden!
+    let mut tr_auto_lanes = s.automation_lanes_for_track(&tr.track_id);
+    if !is_folder && tr.output_bus != "master" {
+        tr_auto_lanes.extend(s.automation_lanes_for_bus(&tr.output_bus));
+    }
+    let tr_auto_owner = AutoOwner::Track(tr.track_id.clone());
+    let tr_auto_open = !tr_auto_lanes.is_empty() && s.is_owner_automation_open(&tr_auto_owner);
+    let tr_auto_pill = (!tr_auto_lanes.is_empty()).then(|| {
+        auto_badge_pill(
+            format!("auto-pill-trk-{ti}"),
+            tr_auto_lanes.len(),
+            tr_auto_open,
+            tr_auto_owner.clone(),
+        )
+    });
+
+    // Siblings: [name select button] [~N auto pill] [meter] [M] [S] — zero nested pressables!
+    let name_btn = row()
+        .key(format!("lane-sel-{ti}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h((this_h - 6.0).max(20.0))
+        .pl(6.0 + indent)
+        .pr(4.0)
+        .gap(6.0)
+        .items_center()
+        .radius(5.0)
+        .hover(theme::hover())
+        .press(theme::press())
+        .cursor(Cursor::Default)
+        .help(track_tip)
+        .on_press(move |st: &mut DeskState| st.select_track(ti))
+        .on_double_press(move |st: &mut DeskState| {
+            st.select_track(ti);
+            st.open_sketch_on_selection();
+        })
+        .child(
+            el().size(3.5, (this_h - 14.0).max(12.0))
+                .radius(2.0)
+                .fill(if tr.mute { track_dim } else { track_col }),
+        )
+        .child(
+            body_bold(
+                &tr.track_id,
+                if selected {
+                    theme::text()
+                } else {
+                    theme::dim()
+                },
+            )
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(&tr.track_id),
+        )
+        .children(frozen.then(|| tag("Frozen", theme::frozen_fill(), theme::frozen())));
+
+    let stereo_meter = if let (Some(bl), Some(br)) = (s.live.lane_l.get(ti), s.live.lane_r.get(ti))
+    {
+        col()
+            .size(lane_meter_w, 10.0)
+            .gap(2.0)
+            .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
+            .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
+    } else {
+        el().size(lane_meter_w, 10.0)
+    };
+
+    let score_muted = s.is_track_score_muted(ti);
+    let score_mute_btn = el()
+        .key(format!("lane-score-mute-{ti}"))
+        .size(20.0, 20.0)
+        .center()
+        .radius(4.0)
+        .fill(if score_muted {
+            theme::warn_fill()
+        } else {
+            theme::bg()
+        })
+        .border(
+            1.0,
+            if score_muted {
+                theme::warn()
+            } else {
+                theme::line()
+            },
+        )
+        .hover(theme::hover())
+        .press(theme::press())
+        .cursor(Cursor::Default)
+        .help(if score_muted {
+            format!(
+                "Written score muted on {} (instrument & FX live for noodling) — click to restore",
+                tr.track_id
+            )
+        } else {
+            format!(
+                "Mute {}'s written score while keeping its instrument & FX live for noodling",
+                tr.track_id
+            )
+        })
+        .on_press(move |st: &mut DeskState| st.toggle_score_mute(ti))
+        .child(meta_bold(
+            if score_muted { "×" } else { "♪" },
+            if score_muted {
+                theme::warn()
+            } else {
+                theme::faint()
+            },
+        ));
+
+    let vocal_pill = s.vocals.track_by_index(ti).map(|vt| {
+        let missing = vt.missing_count();
+        let needs_synth = missing > 0 || s.synthesizing_vocals;
+        let badge_fg = if needs_synth {
+            theme::warn()
+        } else {
+            track_col
+        };
+        let badge_bg = if needs_synth {
+            theme::warn_fill()
+        } else {
+            theme::well()
+        };
+        let tip = if missing > 0 {
+            format!(
+                "Vocal · {} ({}, {}) — {}\nClick to synthesize uncached phrases",
+                vt.voice,
+                vt.mode,
+                vt.backend_label,
+                vt.status_summary()
+            )
+        } else {
+            format!(
+                "Vocal · {} ({}, {}) — {}\nClick to open vocal phrases in Inspector",
+                vt.voice,
+                vt.mode,
+                vt.backend_label,
+                vt.status_summary()
+            )
+        };
+        el().key(format!("lane-vocal-badge-{ti}"))
+            .h(20.0)
+            .px(5.0)
+            .center()
+            .radius(4.0)
+            .fill(badge_bg)
+            .border(
+                1.0,
+                if needs_synth {
+                    theme::warn()
+                } else {
+                    theme::line()
+                },
+            )
+            .hover(theme::hover())
+            .press(theme::press())
+            .cursor(Cursor::Default)
+            .help(tip)
+            .on_press(move |st: &mut DeskState| {
+                if missing > 0 {
+                    st.synthesize_vocals(false);
+                } else {
+                    st.select_track(ti);
+                    st.rail = Some(crate::state::Rail::Inspector);
+                }
+            })
+            .child(meta_bold(if missing > 0 { "♪!" } else { "♪" }, badge_fg))
+    });
+
+    let lane_header = el()
+        .key(format!("lane-hdr-{ti}"))
+        .size(lane_hdr_w, this_h)
+        .fill(if selected {
+            theme::focus_card()
+        } else {
+            theme::panel()
+        })
+        .border(
+            1.0,
+            if selected {
+                theme::accent()
+            } else {
+                theme::line()
+            },
+        )
+        .radius(5.0)
+        .child(
+            row()
+                .size(lane_hdr_w, this_h)
+                .px(6.0)
+                .gap(4.0)
+                .items_center()
+                .justify_between()
+                .child(name_btn)
+                .children(vocal_pill)
+                .children(tr_auto_pill)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(4.0)
+                        .child(stereo_meter)
+                        .child(score_mute_btn)
+                        .child(
+                            ms_toggle(format!("lane-M-{ti}"), true, tr.mute, &tr.track_id)
+                                .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
+                        )
+                        .child(
+                            ms_toggle(format!("lane-S-{ti}"), false, tr.solo, &tr.track_id)
+                                .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
+                        ),
+                ),
+        )
+        .child(lane_bottom_resize_handle(
+            format!("lane-resize-{ti}"),
+            tr.track_id.clone(),
+            lane_hdr_w,
+            this_h,
+        ));
+
+    let lane_is_drum = s.is_drum_track(ti);
+    let lane_body = lane_timeline_body(
+        s,
+        format!("lane-body-{ti}"),
+        &[ti],
+        ti,
+        geom,
+        this_h,
+        track_col,
+        track_dim,
+        tr.mute || score_muted,
+        selected,
+        false,
+        lane_is_drum,
+    );
+
+    lanes_col = lanes_col.child(
+        row()
+            .key(format!("lane-row-{ti}"))
+            .size(content_w, this_h)
+            .child(lane_header)
+            .child(lane_body),
+    );
+
+    if tr_auto_open {
+        for (ai, lane) in tr_auto_lanes.iter().enumerate() {
+            lanes_col = lanes_col.child(automation_sublane_row(
+                s,
+                format!("auto-trk-{ti}-{ai}"),
+                lane,
+                None,
+                content_w,
+                lane_hdr_w,
+                geom,
+                track_col,
+                indent + 10.0,
+            ));
+        }
+    }
+    lanes_col
+}
+
+/// Automation of aux and master buses that no group shows, when global `Auto` is on.
+fn aux_automation_rows(
+    mut lanes_col: El,
+    s: &DeskState,
+    f: &ArrangementFrame,
+    groups: &[crate::state::BusGroup],
+) -> El {
+    let ArrangementFrame {
+        content_w,
+        lane_hdr_w,
+        geom,
+        ..
+    } = *f;
+
     if s.show_all_automation {
         let shown_buses: std::collections::BTreeSet<&str> = groups
             .iter()
@@ -1402,18 +1580,22 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             }
         }
     }
+    lanes_col
+}
 
-    let lanes_viewport = col()
-        .key("arr-lanes-scroll")
-        .size(content_w, lanes_area_h)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .clip_rounded(4.0)
-        .child(lanes_col);
+/// Horizontal scrollbar when zoomed in (dragging it pauses Follow during playback).
+fn arrangement_hscroll(s: &DeskState, f: &ArrangementFrame) -> Option<El> {
+    let ArrangementFrame {
+        content_w,
+        lane_hdr_w,
+        timeline_w,
+        geom,
+        show_hscroll,
+        hscroll_h,
+        ..
+    } = *f;
 
-    // Optional horizontal scrollbar when zoomed in (dragging cleanly pauses Follow during playback)
-    let hscroll_row = show_hscroll.then(|| {
+    show_hscroll.then(|| {
         let total_b = geom.total_beats.max(1.0);
         let vis_b = geom.visible_beats().min(total_b);
         let thumb_w = ((vis_b / total_b) as f32 * timeline_w).clamp(28.0, timeline_w);
@@ -1487,45 +1669,34 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             .items_center()
             .child(el().size(lane_hdr_w, hscroll_h))
             .child(track)
-    });
+    })
+}
 
-    let mut panel = col()
-        .key("arr-panel")
-        .size(w, h)
-        .padding(inner_pad)
-        .gap(row_gap)
-        .radius(8.0)
-        .fill(theme::panel())
-        .border(1.0, theme::line())
-        .clip_rounded(8.0)
-        .child(panel_header)
-        .child(sec_row)
-        .child(harmony_row)
-        .child(lanes_viewport)
-        .children(hscroll_row);
+/// The listen-mode quick tip line.
+fn arrangement_hint_line(f: &ArrangementFrame) -> El {
+    let ArrangementFrame {
+        compact,
+        content_w,
+        hint_h,
+        ..
+    } = *f;
 
-    if hint_h > 0.0 {
-        let hint_msg = if compact {
-            "Space Play · F Follow · L Loop · Drag lane to select · Double-click to Sketch · ? Shortcuts"
-        } else {
-            "Space Play · F Follow · L Loop · Click lane to seek · Drag to select bars · Double-click to Sketch · ? All shortcuts"
-        };
-        panel = panel.child(
-            row()
-                .key("arr-hint-line")
-                .size(content_w, hint_h)
-                .px(6.0)
-                .items_center()
-                .justify_between()
-                .child(meta_text(hint_msg, theme::faint()).truncate())
-                .child(
-                    link("arr-dismiss-hint", "Hide hints", "Hide this quick tip bar")
-                        .on_press(|st: &mut DeskState| st.show_key_hints = false),
-                ),
-        );
-    }
-
-    panel
+    let hint_msg = if compact {
+        "Space Play · F Follow · L Loop · Drag lane to select · Double-click to Sketch · ? Shortcuts"
+    } else {
+        "Space Play · F Follow · L Loop · Click lane to seek · Drag to select bars · Double-click to Sketch · ? All shortcuts"
+    };
+    row()
+        .key("arr-hint-line")
+        .size(content_w, hint_h)
+        .px(6.0)
+        .items_center()
+        .justify_between()
+        .child(meta_text(hint_msg, theme::faint()).truncate())
+        .child(
+            link("arr-dismiss-hint", "Hide hints", "Hide this quick tip bar")
+                .on_press(|st: &mut DeskState| st.show_key_hints = false),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
