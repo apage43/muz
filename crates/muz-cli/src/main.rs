@@ -1476,10 +1476,10 @@ fn prepare_graph_with_schedule(
                     kernels.insert(dev.node_id, vk);
                     continue;
                 }
+                // A failed vocal render fails the render; the built-in voice
+                // stands in only under MZ_VOCAL_ALLOW_FALLBACK, handled above.
                 Err(err) => {
-                    eprintln!(
-                        "warning[vocal]: vocal synthesis unavailable for `{part_id}` ({err}); falling back to builtin synth"
-                    );
+                    return Err(err.context(format!("vocal synthesis failed for `{part_id}`")));
                 }
             }
         }
