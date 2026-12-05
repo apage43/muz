@@ -193,6 +193,13 @@ impl GraphExecutor {
     /// be checkpointed exactly (an un-frozen external plugin) is always
     /// rendered from frame zero. Store problems never change the audio; they
     /// are listed in [`RangeRender::issues`].
+    ///
+    /// The store key covers the topology, device configuration, scheduled
+    /// events, frozen stems and source digests, but not the contents of
+    /// asset files: build the executor with
+    /// [`Self::with_source_digests`] carrying a digest of every file a
+    /// kernel reads, or a checkpoint taken before the file changed is
+    /// restored.
     pub fn render_exact(
         &mut self,
         schedule: &GestureSchedule,

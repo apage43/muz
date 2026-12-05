@@ -4,6 +4,11 @@
 //! hex. The graph key is derived from the planner's per-node prefix digests,
 //! the scheduled events, the sample rate and the store's build salt, so a
 //! checkpoint is only ever offered to a graph that would have produced it.
+//! The graph sees device configuration and asset *paths*, not the contents
+//! of the files behind them: a caller whose kernels read samples, impulse
+//! responses or other files must fold their content into the executor's
+//! source digests ([`crate::GraphExecutor::with_source_digests`]), or an edit
+//! to such a file restores state rendered from the old one.
 //! Files are written to a temporary name and renamed into place, carry a
 //! checksum, and the least recently used ones are evicted once the store
 //! exceeds its byte budget.
