@@ -67,7 +67,10 @@ pub enum DaemonError {
     #[error("{lease} lease required")]
     LeaseRequired { lease: LeaseKind },
     #[error("{lease} lease held by client {holder_client_id}")]
-    LeaseHeld { lease: LeaseKind, holder_client_id: u64 },
+    LeaseHeld {
+        lease: LeaseKind,
+        holder_client_id: u64,
+    },
     #[error("protocol {received} unsupported; daemon speaks {supported}")]
     Protocol { supported: u32, received: u32 },
     #[error("request is not a collaboration request")]
@@ -449,8 +452,7 @@ impl DaemonState {
                 accepted
             }
             RecordRequest { request } => {
-                let existing =
-                    |s: &Self| find(s.store.list_requests(), |r| r.ulid == request.ulid);
+                let existing = |s: &Self| find(s.store.list_requests(), |r| r.ulid == request.ulid);
                 write_once(self, self.store.write_request(&request), existing, &request)?;
                 accepted
             }
@@ -596,15 +598,10 @@ impl Service {
             })
         };
         let mut reader = BufReader::new(stream);
-        loop {
-            match read_frame(&mut reader) {
-                Ok(Some(frame)) => {
-                    let request = serde_json::from_slice(&frame).map_err(|e| e.to_string());
-                    if tx.send(request).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some(frame)) = read_frame(&mut reader) {
+            let request = serde_json::from_slice(&frame).map_err(|e| e.to_string());
+            if tx.send(request).is_err() {
+                break;
             }
         }
         self.close(conn, &closed);
@@ -623,7 +620,9 @@ pub enum FrameError {
     Io(#[from] io::Error),
 }
 
-pub(crate) fn read_frame(stream: &mut BufReader<UnixStream>) -> Result<Option<Vec<u8>>, FrameError> {
+pub(crate) fn read_frame(
+    stream: &mut BufReader<UnixStream>,
+) -> Result<Option<Vec<u8>>, FrameError> {
     let mut frame = Vec::new();
     let n = stream
         .take(FRAME_LIMIT as u64 + 1)

@@ -82,7 +82,10 @@ impl ClientError {
     fn from_frame(err: FrameError, timeout: Duration) -> Self {
         match err {
             FrameError::Io(e)
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
             {
                 Self::Timeout(timeout)
             }
@@ -222,6 +225,9 @@ pub enum Fenced<T> {
     /// The daemon had already applied this op id (an earlier attempt succeeded).
     DuplicateIgnored,
 }
+
+/// `(rebased_ulids, conflicted_ulids)` of a rebase.
+pub type Rebased = (Vec<String>, Vec<String>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollaborationRecords {
@@ -451,7 +457,12 @@ impl Session {
         let give_up = Instant::now() + Duration::from_secs(2);
         let (conn, info) = loop {
             let mut conn = DaemonClient::connect_if_running(socket)?;
-            match hello(&mut conn, socket, self.client_id, self.config.request_timeout) {
+            match hello(
+                &mut conn,
+                socket,
+                self.client_id,
+                self.config.request_timeout,
+            ) {
                 Err(ClientError::Daemon {
                     code: ErrorCode::ClientIdInUse,
                     ..
@@ -515,7 +526,9 @@ impl Session {
         let mut attempt = 0;
         loop {
             match self.call_once(request) {
-                Err(e) if e.is_transport() && retry_safe(request) && attempt < self.config.retries => {
+                Err(e)
+                    if e.is_transport() && retry_safe(request) && attempt < self.config.retries =>
+                {
                     attempt += 1;
                 }
                 result => return result,
@@ -688,7 +701,7 @@ impl Session {
     pub fn rebase_changes(
         &mut self,
         new_tree_digest: &str,
-    ) -> Result<Fenced<(Vec<String>, Vec<String>)>, ClientError> {
+    ) -> Result<Fenced<Rebased>, ClientError> {
         let response = self.fenced(None, |fence| DaemonRequest::RebaseChanges {
             fence,
             new_tree_digest: new_tree_digest.to_owned(),

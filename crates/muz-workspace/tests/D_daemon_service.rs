@@ -1,0 +1,519 @@
+//! Service-level tests of `mz-daemon` on a temporary socket inside a temporary runtime
+//! directory. Custom harness: the binary also acts as a fault-injecting supervised worker
+//! (`--fault-worker`) and as a client process that holds the edit lease until it is killed
+//! (`--lease-holder SOCKET ROOT`).
+#![allow(non_snake_case)]
+use anyhow::{Context, Result, bail, ensure};
+use muz_proto::*;
+use muz_types::ParamIdx;
+use muz_workspace::{
+    ClientConfig, ClientError, DaemonHandle, DaemonServer, ErrorCode, Fallback, Session,
+    SupervisedWorkerPool, TelemetryRead, TelemetryShmWriter,
+    client::{Fenced, probe, read_telemetry},
+    compute_mz_tree_digest, generate_ulid, telemetry_shm_path,
+    worker::{run_job, worker_main_with},
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::{FileExt, FileTypeExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Barrier, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--fault-worker") => return fault_worker(),
+        Some("--lease-holder") => {
+            if let Err(e) = lease_holder(Path::new(&args[1]), Path::new(&args[2])) {
+                eprintln!("{e:#}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let filter = args.iter().find(|a| !a.starts_with('-'));
+    type Test = (&'static str, fn() -> Result<()>);
+    let tests: &[Test] = &[
+        (
+            "D_daemon_two_clients_contend_for_the_edit_lease",
+            two_clients_contend_for_the_edit_lease,
+        ),
+        (
+            "D_daemon_disconnecting_or_crashed_client_releases_the_edit_lease",
+            disconnecting_or_crashed_client_releases_the_edit_lease,
+        ),
+        (
+            "D_daemon_real_binary_replaces_a_stale_socket_and_reports_status",
+            real_binary_replaces_a_stale_socket_and_reports_status,
+        ),
+        (
+            "D_daemon_attach_falls_back_in_process",
+            attach_falls_back_in_process,
+        ),
+        (
+            "D_daemon_retry_after_lost_response_applies_once",
+            retry_after_lost_response_applies_once,
+        ),
+        (
+            "D_daemon_aborting_and_panicking_jobs_are_reported",
+            aborting_and_panicking_jobs_are_reported,
+        ),
+        (
+            "D_daemon_transport_holder_crash_publishes_idle_telemetry",
+            transport_holder_crash_publishes_idle_telemetry,
+        ),
+    ];
+    let (mut passed, mut failed) = (0, 0);
+    for (name, test) in tests {
+        if filter.is_some_and(|f| !name.contains(f.as_str())) {
+            continue;
+        }
+        match std::panic::catch_unwind(test) {
+            Ok(Ok(())) => {
+                passed += 1;
+                println!("test {name} ... ok");
+            }
+            Ok(Err(e)) => {
+                failed += 1;
+                println!("test {name} ... FAILED\n{e:?}");
+            }
+            Err(_) => {
+                failed += 1;
+                println!("test {name} ... FAILED (panicked)");
+            }
+        }
+    }
+    println!("\ntest result: {passed} passed; {failed} failed");
+    if failed > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn fault_worker() {
+    let result = worker_main_with(|request| match &request {
+        DaemonRequest::ScanPlugins { search_dirs } if search_dirs == &["abort"] => {
+            eprintln!("simulated abort");
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+            std::process::abort()
+        }
+        DaemonRequest::ScanPlugins { search_dirs } if search_dirs == &["panic"] => {
+            panic!("simulated job panic")
+        }
+        _ => run_job(Path::new("."), request),
+    });
+    if result.is_err() {
+        std::process::exit(2);
+    }
+}
+
+fn lease_holder(socket: &Path, root: &Path) -> Result<()> {
+    let mut session = Session::connect(root, ClientConfig::new(socket))?;
+    session.acquire_edit_lease()?;
+    println!("held {}", session.client_id());
+    std::io::stdout().flush()?;
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+struct Fixture {
+    _dir: TempDir,
+    root: PathBuf,
+    runtime: PathBuf,
+    socket: PathBuf,
+}
+fn fixture() -> Result<Fixture> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("project");
+    fs::create_dir(&root)?;
+    fs::write(root.join("a.mz"), "let a = 25%\n")?;
+    let root = root.canonicalize()?;
+    // Not created here: the daemon (or whoever needs it first) creates the runtime directory.
+    let runtime = dir.path().join("run");
+    let socket = runtime.join("daemon.sock");
+    Ok(Fixture {
+        _dir: dir,
+        root,
+        runtime,
+        socket,
+    })
+}
+impl Fixture {
+    fn config(&self) -> ClientConfig {
+        ClientConfig {
+            request_timeout: Duration::from_secs(10),
+            job_timeout: Duration::from_secs(60),
+            ..ClientConfig::new(&self.socket)
+        }
+    }
+    fn daemon(&self) -> Result<DaemonHandle> {
+        let pool = SupervisedWorkerPool::new(
+            std::env::current_exe()?,
+            vec!["--fault-worker".into()],
+            Duration::from_secs(30),
+        );
+        Ok(DaemonServer::bind(&self.root, &self.socket, pool)?.spawn()?)
+    }
+    fn param_change(&self, base_revision: u64) -> Result<ChangeRecord> {
+        Ok(ChangeRecord {
+            ulid: generate_ulid(),
+            base_revision,
+            base_tree_digest: compute_mz_tree_digest(&self.root)?,
+            summary: String::new(),
+            mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+                node_path: "a".into(),
+                param: ParamIdx(0),
+                param_id: "a".into(),
+                from_value: 0.25,
+                to_value: 0.5,
+            })],
+        })
+    }
+    fn source(&self) -> Result<String> {
+        Ok(fs::read_to_string(self.root.join("a.mz"))?)
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn expect_code<T: std::fmt::Debug>(
+    result: Result<T, ClientError>,
+    code: ErrorCode,
+) -> Result<String> {
+    match result {
+        Err(ClientError::Daemon { code: got, message }) if got == code => Ok(message),
+        other => bail!("expected {code}, got {other:?}"),
+    }
+}
+
+/// Kills the child process when dropped.
+struct Reaper(Child);
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn two_clients_contend_for_the_edit_lease() -> Result<()> {
+    let f = fixture()?;
+    let daemon = f.daemon()?;
+    let barrier = Arc::new(Barrier::new(2));
+    let contenders: Vec<_> = (0..2)
+        .map(|_| {
+            let mut session = Session::connect(&f.root, f.config())?;
+            let barrier = barrier.clone();
+            Ok(thread::spawn(move || {
+                barrier.wait();
+                let lease = session.acquire_edit_lease();
+                (session, lease)
+            }))
+        })
+        .collect::<Result<_>>()?;
+    let mut results: Vec<_> = contenders.into_iter().map(|h| h.join().unwrap()).collect();
+    results.sort_by_key(|(_, lease)| lease.is_err());
+    let (mut loser, loser_lease) = results.pop().unwrap();
+    let (mut winner, winner_lease) = results.pop().unwrap();
+    ensure!(winner_lease.is_ok(), "nobody won the edit lease");
+    expect_code(loser_lease, ErrorCode::ActiveAgentLease)?;
+    ensure!(winner.is_daemon() && loser.is_daemon());
+    assert_eq!(daemon.lease_holders().0, Some(winner.client_id()));
+
+    let change = f.param_change(0)?;
+    expect_code(loser.stage_change(&change), ErrorCode::ActiveAgentLease)?;
+    assert_eq!(winner.stage_change(&change)?, Fenced::Applied(()));
+    expect_code(
+        loser.apply_change(&change.ulid),
+        ErrorCode::ActiveAgentLease,
+    )?;
+    assert_eq!(f.source()?, "let a = 25%\n");
+    assert_eq!(winner.apply_change(&change.ulid)?, 1);
+    assert_eq!(f.source()?, "let a = 50%\n");
+    winner.release_edit_lease()?;
+    assert_eq!(daemon.lease_holders().0, None);
+    loser.acquire_edit_lease()?;
+    assert_eq!(daemon.lease_holders().0, Some(loser.client_id()));
+    Ok(())
+}
+
+fn disconnecting_or_crashed_client_releases_the_edit_lease() -> Result<()> {
+    let f = fixture()?;
+    let daemon = f.daemon()?;
+    let mut other = Session::connect(&f.root, f.config())?;
+
+    // A client that goes away without releasing.
+    let mut leaver = Session::connect(&f.root, f.config())?;
+    leaver.acquire_edit_lease()?;
+    expect_code(other.acquire_edit_lease(), ErrorCode::ActiveAgentLease)?;
+    drop(leaver);
+    wait_until("lease release on disconnect", || {
+        daemon.lease_holders().0.is_none()
+    })?;
+
+    // A client process killed while holding it.
+    let mut child = Reaper(
+        Command::new(std::env::current_exe()?)
+            .arg("--lease-holder")
+            .arg(&f.socket)
+            .arg(&f.root)
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().context("stdout")?).read_line(&mut line)?;
+    let holder: u64 = line
+        .strip_prefix("held ")
+        .context("lease holder output")?
+        .trim()
+        .parse()?;
+    assert_eq!(daemon.lease_holders().0, Some(holder));
+    expect_code(other.acquire_edit_lease(), ErrorCode::ActiveAgentLease)?;
+    child.0.kill()?;
+    child.0.wait()?;
+    wait_until("lease release after client crash", || {
+        daemon.lease_holders().0.is_none()
+    })?;
+    other.acquire_edit_lease()?;
+    let change = f.param_change(0)?;
+    other.stage_change(&change)?;
+    assert_eq!(other.apply_change(&change.ulid)?, 1);
+    Ok(())
+}
+
+fn real_binary_replaces_a_stale_socket_and_reports_status() -> Result<()> {
+    let f = fixture()?;
+    let bin = env!("CARGO_BIN_EXE_mz-daemon");
+    let start = || -> Result<Reaper> {
+        Ok(Reaper(
+            Command::new(bin)
+                .arg(&f.root)
+                .arg(&f.socket)
+                .stderr(Stdio::null())
+                .spawn()?,
+        ))
+    };
+    let running = || probe(&f.socket, Duration::from_secs(2)).ok().flatten();
+    let mut first = start()?;
+    wait_until("daemon start", || running().is_some())?;
+    let info = running().context("probe")?;
+    assert_eq!((info.root.as_path(), info.revision), (f.root.as_path(), 0));
+
+    // A second daemon on the same socket refuses; the first keeps serving.
+    let second = Command::new(bin).arg(&f.root).arg(&f.socket).output()?;
+    ensure!(!second.status.success(), "second daemon started");
+    ensure!(running().is_some(), "first daemon stopped serving");
+
+    // The status consumer reads the daemon and the telemetry the daemon published.
+    let status = Command::new(bin).arg("--status").arg(&f.socket).output()?;
+    ensure!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(status["daemon"]["running"], true);
+    assert_eq!(status["daemon"]["root"], f.root.to_str().unwrap());
+    assert_eq!(status["telemetry"]["state"], "idle");
+
+    // SIGKILL leaves the socket behind: nobody listens, clients fall back, a new daemon binds.
+    first.0.kill()?;
+    first.0.wait()?;
+    ensure!(fs::symlink_metadata(&f.socket)?.file_type().is_socket());
+    ensure!(running().is_none());
+    let session = Session::attach(&f.root, f.config())?;
+    ensure!(!session.is_daemon());
+    assert_eq!(session.fallback(), Some(&Fallback::NotRunning));
+    drop(session);
+    let _again = start()?;
+    wait_until("daemon restart over a stale socket", || running().is_some())?;
+    ensure!(Session::attach(&f.root, f.config())?.is_daemon());
+    Ok(())
+}
+
+fn attach_falls_back_in_process() -> Result<()> {
+    let f = fixture()?;
+    let mut session = Session::attach(&f.root, f.config())?;
+    ensure!(!session.is_daemon());
+    assert_eq!(session.fallback(), Some(&Fallback::NotRunning));
+    let change = f.param_change(0)?;
+    assert_eq!(session.stage_change(&change)?, Fenced::Applied(()));
+    assert_eq!(session.apply_change(&change.ulid)?, 1);
+    assert_eq!(f.source()?, "let a = 50%\n");
+    assert_eq!(session.edit_lease(), None);
+    match session.request(&DaemonRequest::CheckTarget {
+        path: "a.mz".into(),
+    }) {
+        Err(ClientError::RequiresDaemon { .. }) => {}
+        other => bail!("expected RequiresDaemon, got {other:?}"),
+    }
+
+    // A daemon serving another project on the socket is not used for this one.
+    let other = fixture()?;
+    let pool = SupervisedWorkerPool::new("/bin/false", vec![], Duration::from_secs(1));
+    let _daemon = DaemonServer::bind(&other.root, &f.socket, pool)?.spawn()?;
+    let session = Session::attach(&f.root, f.config())?;
+    assert_eq!(
+        session.fallback(),
+        Some(&Fallback::OtherRoot {
+            daemon_root: other.root.clone()
+        })
+    );
+    match Session::connect(&f.root, f.config()) {
+        Err(ClientError::WrongRoot { daemon_root, .. }) => assert_eq!(daemon_root, other.root),
+        other => bail!("expected WrongRoot, got {:?}", other.err()),
+    }
+    Ok(())
+}
+
+/// Relays the line protocol but swallows the first response to each request whose frame
+/// contains one of `markers`, closing both sides as a crash or network fault would.
+fn lossy_proxy(listen: &Path, upstream: PathBuf, markers: &[&str]) -> Result<()> {
+    let listener = UnixListener::bind(listen)?;
+    let armed = Arc::new(Mutex::new(
+        markers.iter().map(|m| m.to_string()).collect::<Vec<_>>(),
+    ));
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(client), Ok(daemon)) = (client, UnixStream::connect(&upstream)) else {
+                break;
+            };
+            let armed = armed.clone();
+            thread::spawn(move || -> std::io::Result<()> {
+                let mut from_client = BufReader::new(client.try_clone()?);
+                let mut from_daemon = BufReader::new(daemon.try_clone()?);
+                let (mut client, mut daemon) = (client, daemon);
+                loop {
+                    let mut request = String::new();
+                    if from_client.read_line(&mut request)? == 0 {
+                        break;
+                    }
+                    daemon.write_all(request.as_bytes())?;
+                    let mut response = String::new();
+                    if from_daemon.read_line(&mut response)? == 0 {
+                        break;
+                    }
+                    let mut armed = armed.lock().unwrap();
+                    if let Some(i) = armed.iter().position(|m| request.contains(m.as_str())) {
+                        armed.remove(i);
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        let _ = daemon.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                    drop(armed);
+                    client.write_all(response.as_bytes())?;
+                }
+                Ok(())
+            });
+        }
+    });
+    Ok(())
+}
+
+fn retry_after_lost_response_applies_once() -> Result<()> {
+    let f = fixture()?;
+    let _daemon = f.daemon()?;
+    let proxy = f.runtime.join("proxy.sock");
+    lossy_proxy(&proxy, f.socket.clone(), &["StageChange", "ApplyChange"])?;
+    let mut session = Session::connect(
+        &f.root,
+        ClientConfig {
+            socket: proxy,
+            ..f.config()
+        },
+    )?;
+    let change = f.param_change(0)?;
+    // The daemon staged it, the response was lost; the retry with the same op id is
+    // recognised instead of being executed again.
+    assert_eq!(session.stage_change(&change)?, Fenced::DuplicateIgnored);
+    assert_eq!(session.apply_change(&change.ulid)?, 1);
+    assert_eq!(f.source()?, "let a = 50%\n");
+    assert_eq!(
+        muz_workspace::CollaborationStore::open(&f.root)?.revision()?,
+        1
+    );
+    assert_eq!(session.collaboration_records()?.changes, [change]);
+    Ok(())
+}
+
+fn aborting_and_panicking_jobs_are_reported() -> Result<()> {
+    let f = fixture()?;
+    let daemon = f.daemon()?;
+    let mut session = Session::connect(&f.root, f.config())?;
+    let scan = |dir: &str| DaemonRequest::ScanPlugins {
+        search_dirs: if dir.is_empty() {
+            vec![]
+        } else {
+            vec![dir.into()]
+        },
+    };
+    let message = expect_code(session.request(&scan("abort")), ErrorCode::WorkerCrashed)?;
+    ensure!(
+        message.contains("SIGABRT") && message.contains("simulated abort"),
+        "{message}"
+    );
+    let message = expect_code(session.request(&scan("panic")), ErrorCode::WorkerPanicked)?;
+    ensure!(message.contains("simulated job panic"), "{message}");
+    // The daemon, the pool and the connection survive; the next job runs the real worker.
+    assert_eq!(
+        session.request(&scan(""))?,
+        DaemonResponse::PluginScanCompleted {
+            discovered_count: 0
+        }
+    );
+    assert_eq!(daemon.worker_crash_count(), 1);
+    session.ping()?;
+    Ok(())
+}
+
+/// Leaves a "playing" frame in the region as an engine that crashed would (no lock held).
+fn dead_engine_frame(path: &Path) -> Result<()> {
+    drop(TelemetryShmWriter::try_acquire(path)?.context("region owned")?);
+    let frame = ShmTelemetrySnapshot {
+        sequence: 10,
+        playing: 1,
+        current_frame: 4800,
+        master_peak_l: 0.5,
+        ..Default::default()
+    };
+    let bytes: [u8; size_of::<ShmTelemetrySnapshot>()] = unsafe { std::mem::transmute(frame) };
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .write_all_at(&bytes, 0)?;
+    Ok(())
+}
+
+fn transport_holder_crash_publishes_idle_telemetry() -> Result<()> {
+    let f = fixture()?;
+    let _daemon = f.daemon()?;
+    let mut engine = Session::connect(&f.root, f.config())?;
+    engine.acquire_transport_lease()?;
+    let mut observer = Session::connect(&f.root, f.config())?;
+    expect_code(observer.acquire_transport_lease(), ErrorCode::LeaseHeld)?;
+    dead_engine_frame(&telemetry_shm_path(Some(&f.runtime)))?;
+    ensure!(matches!(observer.telemetry()?, TelemetryRead::Stale(s) if s.current_frame == 4800));
+    drop(engine);
+    wait_until(
+        "idle telemetry after the engine left",
+        || matches!(read_telemetry(Some(&f.runtime)), Ok(TelemetryRead::Idle(s)) if s.current_frame == 4800 && s.master_peak_l == 0.0),
+    )?;
+    observer.acquire_transport_lease()?;
+    Ok(())
+}

@@ -178,7 +178,12 @@ impl SupervisedWorkerPool {
                     stderr_tail,
                 });
             }
-            Err(source) => return Err(WorkerFailure::Io { source, stderr_tail }),
+            Err(source) => {
+                return Err(WorkerFailure::Io {
+                    source,
+                    stderr_tail,
+                });
+            }
         };
         if let Some(signal) = status.signal() {
             return Err(WorkerFailure::Signal {
@@ -205,13 +210,20 @@ impl SupervisedWorkerPool {
                 detail: e.to_string(),
                 stderr_tail,
             }),
-            Err(source) => Err(WorkerFailure::Io { source, stderr_tail }),
+            Err(source) => Err(WorkerFailure::Io {
+                source,
+                stderr_tail,
+            }),
         }
     }
 }
 
 /// Sends the request and reads the response until the worker closes its end.
-fn exchange(stream: &mut UnixStream, request: &DaemonRequest, deadline: Instant) -> io::Result<Vec<u8>> {
+fn exchange(
+    stream: &mut UnixStream,
+    request: &DaemonRequest,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let remaining = || {
         deadline
             .checked_duration_since(Instant::now())

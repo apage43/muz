@@ -27,3 +27,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[test]]
+name = "D_daemon_service"
+harness = false

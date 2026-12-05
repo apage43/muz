@@ -90,7 +90,10 @@ fn fenced_commands_require_the_edit_lease() -> Result<()> {
     let mut state = DaemonState::open(root)?;
     let free_epoch = epoch(state.handle(B, DaemonRequest::Ping)?);
     let staged = change(root, 0)?;
-    assert_eq!(code(state.handle(B, stage(2, free_epoch, 1, &staged))), "lease.required");
+    assert_eq!(
+        code(state.handle(B, stage(2, free_epoch, 1, &staged))),
+        "lease.required"
+    );
     let apply = DaemonRequest::ApplyChange {
         fence: FencedCommand {
             client_id: 2,
@@ -142,7 +145,10 @@ fn client_identity_is_bound_to_its_connection() -> Result<()> {
     };
     assert_eq!(code(state.handle(B, release.clone())), "client.id_in_use");
     let staged = change(dir.path(), 0)?;
-    assert_eq!(code(state.handle(B, stage(7, edit, 1, &staged))), "client.id_in_use");
+    assert_eq!(
+        code(state.handle(B, stage(7, edit, 1, &staged))),
+        "client.id_in_use"
+    );
     // Nor can connection A switch identity.
     assert_eq!(
         code(state.handle(A, DaemonRequest::AcquireTransportLease { client_id: 8 })),
@@ -232,7 +238,10 @@ fn duplicate_op_id_is_ignored_and_retried_records_are_idempotent() -> Result<()>
         summary: "different".into(),
         ..staged.clone()
     };
-    assert_eq!(code(state.handle(A, stage(1, edit, 7, &changed))), "daemon.request");
+    assert_eq!(
+        code(state.handle(A, stage(1, edit, 7, &changed))),
+        "daemon.request"
+    );
     let note = NoteRecord {
         ulid: generate_ulid(),
         base_revision: 0,
@@ -309,12 +318,17 @@ fn telemetry_has_one_writer_and_readers_see_liveness() -> Result<()> {
     assert!(!publish_idle_if_unowned(&path)?);
     let reader = TelemetryShmReader::open(&path)?;
     desk.publish(&playing_frame(64));
-    assert!(matches!(reader.read()?, TelemetryRead::Live(s) if s.current_frame == 64 && s.playing == 1));
+    assert!(
+        matches!(reader.read()?, TelemetryRead::Live(s) if s.current_frame == 64 && s.playing == 1)
+    );
     drop(desk);
     // A writer that goes away publishes a final idle frame.
     match reader.read()? {
         TelemetryRead::Idle(s) => {
-            assert_eq!((s.current_frame, s.master_peak_l, s.strip_peak_l[0]), (64, 0.0, 0.0))
+            assert_eq!(
+                (s.current_frame, s.master_peak_l, s.strip_peak_l[0]),
+                (64, 0.0, 0.0)
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -385,7 +399,9 @@ fn second_daemon_on_the_same_socket_is_refused() -> Result<()> {
     let dir = tempdir()?;
     let socket = dir.path().join("run/daemon.sock");
     let _first = DaemonServer::bind(dir.path(), &socket, exit_pool())?;
-    let err = DaemonServer::bind(dir.path(), &socket, exit_pool()).err().unwrap();
+    let err = DaemonServer::bind(dir.path(), &socket, exit_pool())
+        .err()
+        .unwrap();
     assert!(matches!(
         err.downcast_ref::<BindError>(),
         Some(BindError::AlreadyRunning { .. })

@@ -41,7 +41,10 @@ pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    fs::DirBuilder::new().mode(0o700).recursive(true).create(dir)
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)
 }
 
 fn flock_record(kind: libc::c_int) -> libc::flock {
