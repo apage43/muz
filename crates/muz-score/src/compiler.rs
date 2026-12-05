@@ -7,7 +7,7 @@ use crate::binding::{
 };
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
-    ClosureBody, CurveInterp, CurveVal, DEEP_EVAL_STACK_BYTES, DeviceVal, DimHint, Evaluator,
+    ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DeviceVal, DimHint, Evaluator,
     KitPadSourceVal, KitPadVal, PatternNote, PatternVal, Value, record_to_sample_zone,
     resolve_param_idx,
 };
@@ -19,7 +19,7 @@ use crate::score_lower::{
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
     CompiledPatch, DimType, ModuleAnalysis, PatchExternData, QueryDb, builtin_device_specs,
-    compile_patch_with_extern, normalize_unit_value,
+    compile_patch_with_extern,
 };
 use muz_syntax::*;
 use muz_types::{
@@ -5881,11 +5881,6 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
         _ => {}
     }
     out
-}
-
-#[allow(dead_code)]
-fn _unused_helper(_: CurveVal, _: f64, _: UnitSuffix) -> f64 {
-    normalize_unit_value(0.0, UnitSuffix::None)
 }
 
 fn io_diag(path: &Path, message: String) -> Diagnostic {
