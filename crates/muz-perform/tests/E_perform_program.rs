@@ -1,10 +1,10 @@
 //! The performance program: every modifier lowers to ops in written order, the neighbour
-//! radius is computed per program and enforced, and the program runs over a columnar table.
+//! radius is inferred per program and enforced, and the program runs over a columnar table.
 #![allow(non_snake_case)]
 
 use muz_perform::{
-    ConstRange, MAX_RADIUS, PartClock, PerformError, PerformOp, PerformProgram, PerformedTone,
-    ToneTable, apply_part_performance, lower_modifiers,
+    Column, ConstRange, Insn, Kernel, MAX_RADIUS, PartClock, PerformError, PerformOp,
+    PerformProgram, PerformedTone, ToneTable, apply_part_performance, builtin, lower_modifiers,
 };
 use muz_score::{PartPerformanceData, PerformModifier};
 use muz_types::{
@@ -149,11 +149,11 @@ fn ops_follow_the_written_order_of_the_modifiers() {
     };
     assert_eq!(
         names(&[groove.clone(), flam.clone(), displace.clone()]),
-        ["groove_timing", "flam", "displace"]
+        ["groove_timing", "expand", "flam", "displace"]
     );
     assert_eq!(
         names(&[displace.clone(), flam, groove.clone()]),
-        ["displace", "flam", "groove_timing"]
+        ["displace", "expand", "flam", "groove_timing"]
     );
 
     // And the order is observable: a push that the groove makes room for is not clamped.
@@ -198,7 +198,7 @@ fn the_radius_is_computed_per_program_and_enforced() {
     let slurred = lower_modifiers(&[PerformModifier::Slur { glide_s: 0.03 }], 0).unwrap();
     assert_eq!(slurred.radius, 1);
 
-    // A program that claims a smaller radius than its ops read is refused before it runs.
+    // A program that claims a smaller radius than its code reads is refused before it runs.
     let narrowed = PerformProgram {
         radius: 0,
         ..slurred.clone()
@@ -206,7 +206,7 @@ fn the_radius_is_computed_per_program_and_enforced() {
     assert_eq!(
         narrowed.verify(),
         Err(PerformError::NeighborOutOfRadius {
-            neighbor_offset: 1,
+            neighbor_offset: -1,
             radius: 0
         })
     );
@@ -226,16 +226,10 @@ fn the_radius_is_computed_per_program_and_enforced() {
 
     // The radius itself is bounded.
     let far = PerformProgram::new(
-        vec![
-            PerformOp::LoadVelocity {
-                register: 0,
-                neighbor_offset: -(i16::from(MAX_RADIUS) + 1),
-            },
-            PerformOp::MixVelocity {
-                register: 0,
-                weight: 0.5,
-            },
-        ],
+        vec![builtin::mix_neighbor_velocity(
+            -(i16::from(MAX_RADIUS) + 1),
+            0.5,
+        )],
         Vec::new(),
     );
     assert_eq!(far.radius, MAX_RADIUS + 1);
@@ -245,19 +239,7 @@ fn the_radius_is_computed_per_program_and_enforced() {
             radius: MAX_RADIUS + 1
         })
     );
-    let within = PerformProgram::new(
-        vec![
-            PerformOp::LoadVelocity {
-                register: 0,
-                neighbor_offset: 2,
-            },
-            PerformOp::MixVelocity {
-                register: 0,
-                weight: 1.0,
-            },
-        ],
-        Vec::new(),
-    );
+    let within = PerformProgram::new(vec![builtin::mix_neighbor_velocity(2, 1.0)], Vec::new());
     assert_eq!(within.radius, 2);
     let mut tones: Vec<_> = (0..4).map(|i| tone(i, i as i64)).collect();
     tones[3].velocity = 0.2;
@@ -274,73 +256,74 @@ fn the_radius_is_computed_per_program_and_enforced() {
     }
 }
 
+fn kernel(row: Vec<Insn>) -> PerformOp {
+    PerformOp::Kernel(Kernel {
+        label: "test",
+        row,
+        ..Default::default()
+    })
+}
+
 #[test]
 fn a_program_is_verified_as_a_whole() {
-    // A ramp needs the span measured first; registers do not survive a table op.
+    // A ramp needs the span measured by an earlier kernel.
+    let [measure, ramp] = builtin::dynamics(0.5, 1.0);
     assert_eq!(
-        PerformProgram::new(
-            vec![PerformOp::RampVelocity {
-                start_scale: 0.5,
-                end_scale: 1.0
-            }],
-            Vec::new()
-        )
-        .verify(),
-        Err(PerformError::UnmeasuredSpan {
-            op: "ramp_velocity"
-        })
+        PerformProgram::new(vec![ramp.clone()], Vec::new()).verify(),
+        Err(PerformError::UnsetGlobal(2))
     );
+    assert_eq!(
+        PerformProgram::new(vec![measure, ramp], Vec::new()).verify(),
+        Ok(())
+    );
+    // Registers belong to one kernel, and are read only after they are written.
+    let store = Insn::Store {
+        col: Column::Velocity,
+        src: 1,
+    };
+    let load = Insn::Load {
+        dst: 1,
+        col: Column::Velocity,
+        offset: 0,
+    };
     assert_eq!(
         PerformProgram::new(
             vec![
-                PerformOp::LoadVelocity {
-                    register: 1,
-                    neighbor_offset: 0
-                },
-                PerformOp::SortByOnset,
-                PerformOp::MixVelocity {
-                    register: 1,
-                    weight: 1.0
-                },
+                kernel(vec![load]),
+                builtin::sort_by_onset(),
+                kernel(vec![store])
             ],
             Vec::new()
         )
         .verify(),
         Err(PerformError::UninitializedRegister(1))
     );
-    // A groove template must point into the constant pool and hold usable values.
-    let groove = |offsets: ConstRange, consts: Vec<f64>| {
-        PerformProgram::new(
-            vec![PerformOp::GrooveTiming {
-                offsets,
-                grid_ticks: BEAT / 2,
-            }],
-            consts,
-        )
-        .verify()
-    };
-    let invalid = Err(PerformError::InvalidOperand {
-        op: "groove_timing",
-    });
-    assert_eq!(groove(ConstRange { start: 0, len: 2 }, vec![0.01]), invalid);
-    assert_eq!(groove(ConstRange { start: 0, len: 0 }, vec![0.01]), invalid);
     assert_eq!(
-        groove(ConstRange { start: 0, len: 1 }, vec![f64::NAN]),
+        PerformProgram::new(vec![kernel(vec![load, store])], Vec::new()).verify(),
+        Ok(())
+    );
+    // A pool lookup must point into the constant pool, which holds usable values.
+    let lookup = |pool: ConstRange, consts: Vec<f64>| {
+        let index = Insn::Const { dst: 0, value: 0.0 };
+        let at = Insn::ConstAt {
+            dst: 1,
+            pool,
+            index: 0,
+        };
+        PerformProgram::new(vec![kernel(vec![index, at])], consts).verify()
+    };
+    let invalid = Err(PerformError::InvalidOperand { op: "const_at" });
+    assert_eq!(lookup(ConstRange { start: 0, len: 2 }, vec![0.01]), invalid);
+    assert_eq!(lookup(ConstRange { start: 0, len: 0 }, vec![0.01]), invalid);
+    assert_eq!(
+        lookup(ConstRange { start: 0, len: 1 }, vec![f64::NAN]),
         invalid
     );
-    assert_eq!(groove(ConstRange { start: 0, len: 1 }, vec![0.01]), Ok(()));
+    assert_eq!(lookup(ConstRange { start: 0, len: 1 }, vec![0.01]), Ok(()));
+    // A roll of one hit is no roll.
     assert_eq!(
-        PerformProgram::new(
-            vec![PerformOp::Roll {
-                subdivisions: 1,
-                start_vel_scale: 1.0,
-                end_vel_scale: 1.0,
-                ordinal: 0
-            }],
-            Vec::new()
-        )
-        .verify(),
-        Err(PerformError::InvalidOperand { op: "roll" })
+        PerformProgram::new(builtin::roll(1, 1.0, 1.0, 0).into(), Vec::new()).verify(),
+        Err(PerformError::InvalidOperand { op: "expand" })
     );
 }
 

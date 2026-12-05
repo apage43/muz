@@ -483,6 +483,8 @@ pub(crate) struct Placed {
     pub dropped_notes: bool,
     /// Onsets of degree notes placed where no chord is active.
     pub chordless: Vec<ScoreTick>,
+    /// The [`PatternNote::scope`] of every tone whose note has one.
+    pub tone_scopes: BTreeMap<DefId, u32>,
 }
 
 /// Places `pat` with its tick 0 at `pl.start`.
@@ -525,23 +527,21 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
         .iter()
         .cloned()
         .filter_map(|mut g| {
-            let at = gesture_at_mut(&mut g);
-            at.0 += pl.start.0;
-            // A control at the very end (a pedal lift, a reset) still belongs
-            // to this place.
-            (*at <= pl.end).then_some(g)
+            g.shift(pl.start.0);
+            match &mut g {
+                // A lane is cut where the place ends.
+                ScoreGesture::Lane(lane) => {
+                    lane.clip(ScoreTick(i64::MIN), pl.end);
+                    (!lane.points.is_empty()).then_some(g)
+                }
+                // A control at the very end (a pedal lift, a reset) still belongs
+                // to this place.
+                _ => (g.start() <= pl.end).then_some(g),
+            }
         })
         .collect();
     build_events(pl, &mut out);
     out
-}
-
-fn gesture_at_mut(g: &mut ScoreGesture) -> &mut ScoreTick {
-    match g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => at,
-    }
 }
 
 fn same_pitch(a: &PitchSpec, b: &PitchSpec) -> bool {
@@ -553,9 +553,12 @@ fn same_pitch(a: &PitchSpec, b: &PitchSpec) -> bool {
 
 /// One voicing already built, for linking ties and slurs into later ones.
 struct Built {
+    start: i64,
     end: i64,
     /// Tone id, pitch and whether the note is tied onward.
     tones: Vec<(DefId, PitchSpec, bool)>,
+    /// Whether a later slurred note that overlaps it has taken over each tone's voice.
+    taken: Vec<bool>,
 }
 
 /// Groups placed notes into voicings and links ties and slurs.
@@ -563,7 +566,13 @@ struct Built {
 /// A note tied onward (`~`) continues into a note of the same pitch that starts
 /// where it ends. A slurred note, or the note after a tie to a different pitch,
 /// continues from the tone in the same position of the voicing that ends where
-/// it starts. A tie with nothing starting where the note ends rings on.
+/// it starts. A slurred note that nothing ends at instead continues a voicing it
+/// overlaps: one started at the part's latest onset before it, still sounding
+/// in that position (no other slur took that tone over), the one that ends
+/// soonest; it cuts that tone off. When a voicing started at that latest onset
+/// has already ended, the slur follows a rest and joins nothing, so it never
+/// cuts off an unrelated held note. A tie with nothing starting where the note
+/// ends rings on.
 fn build_events(pl: &Placement, out: &mut Placed) {
     let ids = IdScope::new(pl.part, pl.scope);
     let notes = &out.notes;
@@ -593,6 +602,11 @@ fn build_events(pl: &Placement, out: &mut Placed) {
         let dur = ScoreTick(first.dur_ticks.max(1));
         // Voicings that end where this one starts, latest first.
         let before: Vec<&Built> = built.iter().rev().filter(|b| b.end == at).collect();
+        // Otherwise a slur joins a voicing started at the latest onset before this
+        // one, unless it follows a rest (see above).
+        let latest = built.iter().map(|b| b.start).filter(|&s| s < at).max();
+        let after_rest = built.iter().any(|b| Some(b.start) == latest && b.end < at);
+        let mut took: Vec<(usize, usize)> = Vec::new();
         let starting_here = |pitch: &PitchSpec| {
             notes
                 .iter()
@@ -615,8 +629,18 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                     .map(|(t, _, _)| *t)
             });
             let from = tied_into.or_else(|| {
-                if n.slur || tie_elsewhere {
-                    before.first().and_then(|b| b.tones.get(k)).map(|t| t.0)
+                if let Some(b) = before.first().filter(|_| n.slur || tie_elsewhere) {
+                    b.tones.get(k).map(|t| t.0)
+                } else if n.slur && before.is_empty() && !after_rest {
+                    let (j, b) = built
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| {
+                            Some(b.start) == latest && b.end > at && b.taken.get(k) == Some(&false)
+                        })
+                        .min_by_key(|(j, b)| (b.end, std::cmp::Reverse(*j)))?;
+                    took.push((j, k));
+                    Some(b.tones[k].0)
                 } else {
                     None
                 }
@@ -631,6 +655,9 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                 }),
             });
             record.push((id, n.pitch.clone(), n.tie));
+            if let Some(scope) = n.scope {
+                out.tone_scopes.insert(id, scope);
+            }
             if !n.articulation.is_empty()
                 || !n.tag.is_empty()
                 || !n.tags.is_empty()
@@ -659,8 +686,13 @@ fn build_events(pl: &Placement, out: &mut Placed) {
         if ring {
             out.ringing.push(voicing_id);
         }
+        for (j, k) in took {
+            built[j].taken[k] = true;
+        }
         built.push(Built {
+            start: at,
             end: at + dur.0,
+            taken: vec![false; record.len()],
             tones: record,
         });
         out.events.push(ScoreEvent::Voicing {

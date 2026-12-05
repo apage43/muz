@@ -1,10 +1,11 @@
 //! Layer `P` (`muz-perform`): lowers `PartScore` + `FormSpine` into continuous
-//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier is
-//! lowered to a [`PerformProgram`] of bounded-radius ops over a columnar [`ToneTable`];
-//! voices are allocated deterministically.
+//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier, and
+//! the gate and strum of the written voicings, is lowered to a [`PerformProgram`]: register
+//! code with a statically bounded neighbour radius over a columnar [`ToneTable`] (see
+//! [`program`] and [`builtin`]). Voices are allocated deterministically.
 
 use muz_score::{PartScore, ScoreEvent, resolve_pitch};
-use muz_types::{DefId, FormSpine, ScoreTick, Seconds, StrumDirection, TickSpan, TieFrom};
+use muz_types::{DefId, FormSpine, Seconds, StrumDirection, TickSpan, TieFrom};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,6 +25,8 @@ pub struct PerformedTone {
 
 pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, &'static str> {
     let mut tones_out = Vec::new();
+    // Per row: the gate, the rank in its strum, and the strum step.
+    let (mut gates, mut ranks, mut steps) = (Vec::new(), Vec::new(), Vec::new());
     for ev in &part.events {
         match ev {
             ScoreEvent::Voicing {
@@ -34,9 +37,6 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                 strum,
                 gate,
             } => {
-                let base_onset = spine.ticks_to_seconds(*at);
-                let gated_end = ScoreTick(at.0 + ((dur.0 as f64) * (*gate as f64)).round() as i64);
-                let base_release = spine.ticks_to_seconds(gated_end);
                 let full_end = at.checked_add(*dur)?;
 
                 let mut resolved = Vec::with_capacity(tones.len());
@@ -52,6 +52,9 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                 }
                 let step_s = strum.map_or(0.0, |(_, s)| s.0);
                 for (rank, (t, pitch_midi)) in resolved.into_iter().enumerate() {
+                    gates.push(f64::from(*gate));
+                    ranks.push(rank as f64);
+                    steps.push(step_s);
                     tones_out.push(PerformedTone {
                         tone_id: t.id,
                         voicing_id: *voicing_id,
@@ -59,8 +62,9 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                             start: *at,
                             end: full_end,
                         },
-                        onset: Seconds(base_onset.0 + rank as f64 * step_s),
-                        release: base_release,
+                        // Set from the written ticks by the voicing program below.
+                        onset: Seconds(0.0),
+                        release: Seconds(0.0),
                         pitch_midi,
                         velocity: t.velocity,
                         tie_from: t.tie_from,
@@ -70,6 +74,17 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                 }
             }
         }
+    }
+    if !tones_out.is_empty() {
+        let mut consts = Vec::new();
+        let shape = builtin::voicing(&gates, &ranks, &steps, &mut consts);
+        PerformProgram::new(vec![shape], consts)
+            .execute(
+                &mut tones_out,
+                &PartClock::new(spine, &part.part_id),
+                &mut PerformanceOutcome::default(),
+            )
+            .map_err(|_| "the voicing program could not shape the part's notes")?;
     }
 
     for syl in &part.syllables {
@@ -145,9 +160,10 @@ pub fn lower_part_performed(
 
 /// Performs every part of `ws` and reports, per part, what [`lower_part_performed`] refused
 /// (errors) or changed without being asked (warnings). For `mz check`, which otherwise
-/// sees only the written score. The message names the part. An error raised in a `with`
-/// clause carries the clause's file and the span of the modifier's `with` item; warnings,
-/// and errors with no source position, point at the target file with an empty span.
+/// sees only the written score. The message names the part. An error or warning raised in
+/// a `with` clause carries the clause's file and the span of the modifier's `with` item; a
+/// warning about one note otherwise points at the part name of the declaration that wrote
+/// it. Anything with no source position points at the target file with an empty span.
 pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_types::Diagnostic> {
     use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
     let target = ws.target_path.display().to_string();
@@ -166,7 +182,9 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
         let perf = ws.part_performance.get(part_id);
         match lower_part_performed(part, perf, &ws.topology.spine) {
             Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
-                let at = (target.clone(), ByteSpan::default());
+                let at = perf
+                    .and_then(|p| warning_source(w, p))
+                    .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
                 diagnostic(
                     w.code(),
                     DiagnosticSeverity::Warning,
@@ -198,6 +216,32 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
         }
     }
     out
+}
+
+/// Where a performance warning points: the `with` item of the modifier that raised it, or
+/// the declaration that wrote the note it is about.
+fn warning_source(
+    warning: &PerformWarning,
+    perf: &muz_score::PartPerformanceData,
+) -> Option<(String, muz_types::ByteSpan)> {
+    match warning {
+        PerformWarning::InClause {
+            scope,
+            modifier: Some(m),
+            ..
+        } => perf
+            .scopes
+            .get(*scope)
+            .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
+        PerformWarning::InClause { warning, .. } => warning_source(warning, perf),
+        PerformWarning::ClampedAtStart { tone_id, .. } => {
+            perf.source_of(*tone_id).map(|s| (s.file.clone(), s.span))
+        }
+        PerformWarning::VoiceStolen { tone_id, by, .. } => perf
+            .source_of(*tone_id)
+            .or_else(|| perf.source_of(*by))
+            .map(|s| (s.file.clone(), s.span)),
+    }
 }
 
 /// Voice slots a part may use at once unless a caller says otherwise: the number of
@@ -334,6 +378,7 @@ pub fn allocate_voices_with(tones: &[PerformedTone], policy: &VoicePolicy) -> Vo
 mod tests {
     use super::*;
     use muz_score::{PitchSpec, ToneAtom};
+    use muz_types::ScoreTick;
     use muz_types::{Meter, SectionSpine, TempoCurve};
     use std::collections::BTreeMap;
 
@@ -443,9 +488,10 @@ mod tests {
     }
 }
 
+pub mod builtin;
 mod clock;
 mod gestures;
-mod program;
+pub mod program;
 mod table;
 pub use clock::*;
 pub use gestures::*;

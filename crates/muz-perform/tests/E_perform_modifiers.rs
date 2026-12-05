@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use muz_perform::{
-    MAX_START_CLAMP_S, PartClock, PerformError, PerformOp, PerformProgram, PerformWarning,
-    PerformedPart, PerformedTone, apply_part_performance, lower_part_performed,
+    MAX_START_CLAMP_S, PartClock, PerformError, PerformProgram, PerformWarning, PerformedPart,
+    PerformedTone, apply_part_performance, builtin, lower_part_performed,
 };
 use muz_score::{
     CompiledWorkspace, ModifierError, PartPerformanceData, PerformModifier, compile_source_str,
@@ -110,19 +110,14 @@ fn a_bad_modifier_fails_the_part_instead_of_disabling_the_others() {
     assert_eq!(err.code(), "E0358");
 
     // The program itself reports the operand it rejects.
-    let program = PerformProgram::new(
-        vec![PerformOp::Displace {
-            offset_seconds: f64::NAN,
-        }],
-        Vec::new(),
-    );
+    let program = PerformProgram::new(vec![builtin::displace(f64::NAN)], Vec::new());
     assert_eq!(
         program.execute(
             &mut tones,
             &PartClock::new(&spine, "lead"),
             &mut Default::default()
         ),
-        Err(PerformError::InvalidOperand { op: "displace" })
+        Err(PerformError::InvalidOperand { op: "const" })
     );
 }
 

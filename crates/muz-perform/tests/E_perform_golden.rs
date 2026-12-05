@@ -225,7 +225,7 @@ fn run_case(out: &mut String, name: &str, perf: &PartPerformanceData) {
                 writeln!(out, "  gesture {:?} {kind:?}", at.0).unwrap();
             }
             for w in &outcome.warnings {
-                writeln!(out, "  warning {w:?}").unwrap();
+                writeln!(out, "  warning {:?}", w.cause()).unwrap();
             }
         }
         Err(e) => writeln!(out, "  error {e:?}").unwrap(),
@@ -260,13 +260,14 @@ fn write_part(out: &mut String, name: &str, part: &PerformedPart) {
         writeln!(out, "  gesture {:?} {kind:?}", at.0).unwrap();
     }
     for w in &part.warnings {
-        let w = match *w {
+        let w = match *w.cause() {
             muz_perform::PerformWarning::ClampedAtStart {
                 modifier, lost_s, ..
             } => {
                 format!("clamped {modifier} {lost_s:?}")
             }
             muz_perform::PerformWarning::VoiceStolen { at_s, .. } => format!("stolen {at_s:?}"),
+            muz_perform::PerformWarning::InClause { .. } => unreachable!("cause"),
         };
         writeln!(out, "  warning {w}").unwrap();
     }

@@ -196,6 +196,8 @@ pub enum EvalErrorKind {
     NotAModifier {
         found: &'static str,
     },
+    /// A function in `with` position that cannot run per note.
+    PerformFn(crate::perform_fn::PerformFnError),
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -239,6 +241,7 @@ impl EvalErrorKind {
             Self::DeviceRole { .. } => "E0351",
             Self::ZoneWithoutPath { .. } => "E0352",
             Self::NotAModifier { .. } => "E0353",
+            Self::PerformFn(e) => e.code(),
             Self::Other => return None,
         })
     }
@@ -257,6 +260,7 @@ impl EvalErrorKind {
             }
             Self::UnknownNoteField { candidates, .. } => candidates,
             Self::MissingField { available, .. } => available,
+            Self::PerformFn(e) => e.candidates(),
             _ => &[],
         }
     }
@@ -465,6 +469,7 @@ impl EvalErrorKind {
             Self::NotAModifier { found } => {
                 format!("`with` expects a modifier, found a {found} value")
             }
+            Self::PerformFn(e) => e.to_string(),
             Self::Other => String::new(),
         }
     }

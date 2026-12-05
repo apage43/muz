@@ -1023,17 +1023,24 @@ impl GestureSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PerformError, PerformOp, PerformProgram, lower_part_performed};
+    use crate::{
+        Column, Insn, Kernel, PerformError, PerformOp, PerformProgram, builtin,
+        lower_part_performed,
+    };
     use muz_score::compile_source_str;
     use muz_types::*;
 
     #[test]
     fn verified_neighbor_offsets() {
         for offset in [-2, 2, i16::MIN] {
-            let op = PerformOp::LoadVelocity {
-                neighbor_offset: offset,
-                register: 0,
-            };
+            let op = PerformOp::Kernel(Kernel {
+                row: vec![Insn::Load {
+                    dst: 0,
+                    col: Column::Velocity,
+                    offset,
+                }],
+                ..Default::default()
+            });
             assert_eq!(
                 PerformProgram {
                     radius: 1,
@@ -1050,7 +1057,7 @@ mod tests {
         assert!(
             PerformProgram {
                 radius: 1,
-                ops: vec![PerformOp::NeighborVelocitySmooth { weight: 0.5 }],
+                ops: vec![builtin::smooth_velocity(0.5)],
                 ..Default::default()
             }
             .verify()

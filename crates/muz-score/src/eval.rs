@@ -29,12 +29,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod errors;
+mod lanes;
+pub(crate) use lanes::lane_dim;
+mod lower_fn;
 mod modifiers;
 mod signatures;
 mod units;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use modifiers::{Arg, MODIFIER_NAMES};
+pub use modifiers::{ModifierSource, PatternScope};
 use signatures::Sig;
 
 const MAX_EVAL_DEPTH: usize = 128;
@@ -375,6 +379,9 @@ pub struct PatternNote {
     pub bend: Option<f32>,
     pub ks: Option<u8>,
     pub voicing_group: u64,
+    /// The innermost [`PatternScope`] of its pattern whose modifiers reach this note;
+    /// `None` when only the pattern's own `modifiers` do.
+    pub scope: Option<u32>,
 }
 
 impl PatternNote {
@@ -530,6 +537,7 @@ impl PatternNote {
             bend: None,
             ks: None,
             voicing_group: 0,
+            scope: None,
         });
         if let Some(field) = rec.keys().find(|k| !NOTE_FIELDS.contains(&k.as_str())) {
             return Err(EvalErrorKind::UnknownNoteField {
@@ -729,7 +737,11 @@ pub struct PatternVal {
     pub notes: Vec<PatternNote>,
     pub span_ticks: i64,
     pub gestures: Vec<ScoreGesture>,
+    /// Modifiers that reach every note, after any [`PatternScope`] of the note.
     pub modifiers: Vec<PerformModifier>,
+    /// Modifiers that reach only some notes: those of a pattern combined into this one
+    /// (`seq`, `stack`, a splice, a part's declarations), each kept to its own notes.
+    pub scopes: Vec<PatternScope>,
 }
 
 impl PatternVal {
@@ -1499,14 +1511,9 @@ impl Evaluator {
     /// modifier, a list of modifiers or a record of vocal options; anything
     /// else is an error (E0353) instead of being dropped.
     pub fn eval_with_item(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
-        if let ExprKind::Call { callee, .. } = &expr.kind
-            && let ExprKind::Ident(name) = &callee.kind
-            && MODIFIER_NAMES.contains(&name.as_str())
-        {
-            self.builtin_modifier_first = true;
-        }
-        let result = self.eval_in_module(module_key, expr, &BTreeMap::new());
-        self.builtin_modifier_first = false;
+        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let result = self.eval_with_position(expr, &BTreeMap::new());
+        self.current_module = prev;
         let value = result?;
         fn is_modifier_item(v: &Value) -> bool {
             match v {
@@ -2427,7 +2434,13 @@ impl Evaluator {
                             return self.invoke_named(&dotted, target, pos, named);
                         }
                         _ => {
-                            let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                            let (pos, named) = self.eval_method_args(
+                                &base_val,
+                                &field.name,
+                                callee_name,
+                                args,
+                                locals,
+                            )?;
                             return self.eval_method(base_val, &field.name, pos, named);
                         }
                     }
@@ -2475,7 +2488,13 @@ impl Evaluator {
         // General expression callee (e.g. `(fn(x) => x + 1)(5)` or `arr[0](x)` or `pat.gate(0.8).transpose(2)`)
         if let ExprKind::Field { base, field } = &callee.kind {
             let base_val = self.eval_expr(base, locals)?;
-            let (pos, named) = self.eval_args(Some(field.name.as_str()), args, locals)?;
+            let (pos, named) = self.eval_method_args(
+                &base_val,
+                &field.name,
+                Some(field.name.as_str()),
+                args,
+                locals,
+            )?;
             match &base_val {
                 Value::Module(m) => {
                     let target = m
@@ -2922,8 +2941,10 @@ impl Evaluator {
                         span_ticks: len,
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
+                        scopes: p_rc.scopes.clone(),
                     }))
                 }
+                "lane" => self.lane_method(p_rc, &pos, &named),
                 "shift" | "at" => {
                     let delta = self.modifier_value(
                         &callee,
@@ -3015,7 +3036,7 @@ impl Evaluator {
                         "`flat_map_notes` requires a function argument".to_owned()
                     })?;
                     let orig_span = p_rc.span_ticks;
-                    let mut out = Vec::new();
+                    let mut out: Vec<modifiers::NotesPart> = Vec::new();
                     for n in &p_rc.notes {
                         let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
                         match res {
@@ -3028,7 +3049,9 @@ impl Evaluator {
                                                 Some(n),
                                                 "pattern.flat_map_notes",
                                             ) {
-                                                Ok(note) => out.push(note),
+                                                Ok(note) => {
+                                                    out.push(modifiers::NotesPart::Own(note))
+                                                }
                                                 Err(kind) => return self.fail(kind),
                                             }
                                         }
@@ -3043,13 +3066,18 @@ impl Evaluator {
                                     }
                                 }
                             }
-                            Value::Pattern(sub) => out.extend(sub.notes.iter().cloned()),
+                            // The pattern's own modifiers stay with its notes, inside
+                            // whatever reached the note it replaces.
+                            Value::Pattern(sub) => out.push(modifiers::NotesPart::Nested {
+                                pattern: sub,
+                                within: n.scope,
+                            }),
                             Value::Record(rec) => match PatternNote::from_record(
                                 &rec,
                                 Some(n),
                                 "pattern.flat_map_notes",
                             ) {
-                                Ok(note) => out.push(note),
+                                Ok(note) => out.push(modifiers::NotesPart::Own(note)),
                                 Err(kind) => return self.fail(kind),
                             },
                             Value::Null => {}
@@ -3064,7 +3092,7 @@ impl Evaluator {
                         }
                     }
                     let p = Rc::make_mut(&mut p_rc);
-                    p.notes = out;
+                    p.set_notes_nested(out);
                     p.span_ticks = orig_span;
                     p.recompute_span();
                     Ok(Value::Pattern(p_rc))
@@ -4337,6 +4365,14 @@ impl Evaluator {
                 } else {
                     vec![tag.clone()]
                 };
+                // A slurred note continues the note before it without a new attack.
+                let slur = match named.get("slur") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return self.fail(wrong_type(name, "slur", "`true` or `false`", other));
+                    }
+                };
                 let vg = self.alloc_group();
                 return Ok(Value::pattern(PatternVal {
                     notes: vec![PatternNote {
@@ -4349,7 +4385,7 @@ impl Evaluator {
                         tags,
                         articulation,
                         glide_s: 0.0,
-                        slur: false,
+                        slur,
                         tie: false,
                         strum: None,
                         express,
@@ -4357,10 +4393,12 @@ impl Evaluator {
                         bend: None,
                         ks: None,
                         voicing_group: vg,
+                        scope: None,
                     }],
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "rest" => {
@@ -4370,6 +4408,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "chord" => {
@@ -4403,6 +4442,7 @@ impl Evaluator {
                         bend: None,
                         ks: None,
                         voicing_group: vg,
+                        scope: None,
                     })
                     .collect();
                 return Ok(Value::pattern(PatternVal {
@@ -4410,6 +4450,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "seq" => {
@@ -4420,14 +4461,15 @@ impl Evaluator {
                 let mut cursor: i64 = 0;
                 let mut notes = Vec::new();
                 let mut gestures = Vec::new();
-                let mut modifiers = Vec::new();
+                // Each item's modifiers stay with its own notes.
+                let mut scopes = Vec::new();
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
                     let base_group = self.alloc_group();
-                    for mut n in p.notes.iter().cloned() {
+                    for mut n in p.notes_scoped_into(&mut scopes, None) {
                         n.at_ticks += cursor;
                         n.voicing_group = base_group.wrapping_add(n.voicing_group);
                         notes.push(n);
@@ -4436,14 +4478,14 @@ impl Evaluator {
                         shift_gesture_mut(&mut g, cursor);
                         gestures.push(g);
                     }
-                    modifiers.extend(p.modifiers.iter().cloned());
                     cursor += p.span_ticks;
                 }
                 return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: cursor,
                     gestures,
-                    modifiers,
+                    modifiers: Vec::new(),
+                    scopes,
                 }));
             }
             "stack" => {
@@ -4454,23 +4496,24 @@ impl Evaluator {
                 let mut max_span: i64 = 0;
                 let mut notes = Vec::new();
                 let mut gestures = Vec::new();
-                let mut modifiers = Vec::new();
+                // Each item's modifiers stay with its own notes.
+                let mut scopes = Vec::new();
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
                     max_span = max_span.max(p.span_ticks);
-                    notes.extend(p.notes.iter().cloned());
+                    notes.extend(p.notes_scoped_into(&mut scopes, None));
                     gestures.extend(p.gestures.iter().cloned());
-                    modifiers.extend(p.modifiers.iter().cloned());
                 }
                 notes.sort_by_key(|n| n.at_ticks);
                 return Ok(Value::pattern(PatternVal {
                     notes,
                     span_ticks: max_span,
                     gestures,
-                    modifiers,
+                    modifiers: Vec::new(),
+                    scopes,
                 }));
             }
             "drums" => {
@@ -4548,6 +4591,7 @@ impl Evaluator {
                                 bend: None,
                                 ks: None,
                                 voicing_group: vg,
+                                scope: None,
                             });
                         }
                     }
@@ -4558,8 +4602,10 @@ impl Evaluator {
                     span_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
+            "lane" => return self.lane_builtin(&pos, &named),
             "cc_event" => {
                 let cc = pos
                     .first()
@@ -4586,6 +4632,7 @@ impl Evaluator {
                         value,
                     }],
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "cc_pattern" => {
@@ -4630,6 +4677,7 @@ impl Evaluator {
                     span_ticks,
                     gestures,
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "bend_event" => {
@@ -4651,6 +4699,7 @@ impl Evaluator {
                         semitones,
                     }],
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "ks_event" => {
@@ -4674,6 +4723,7 @@ impl Evaluator {
                         key,
                     }],
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 }));
             }
             "section" => {
@@ -4981,6 +5031,7 @@ impl Evaluator {
                         .unwrap_or(0),
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    scopes: Vec::new(),
                 };
                 p.recompute_span();
                 return Ok(Value::pattern(p));
@@ -6551,6 +6602,8 @@ impl Evaluator {
         let mut current_vel: f32 = 0.80;
         let mut notes: Vec<PatternNote> = Vec::new();
         let mut gestures: Vec<ScoreGesture> = Vec::new();
+        // A spliced pattern's modifiers stay with its own notes.
+        let mut scopes = Vec::new();
         let mut in_slur = false;
 
         let mut bar_number = 0usize;
@@ -6657,7 +6710,7 @@ impl Evaluator {
                                 };
                                 if let Value::Pattern(p) = val {
                                     let base_vg = self.alloc_group();
-                                    for mut n in p.notes.iter().cloned() {
+                                    for mut n in p.notes_scoped_into(&mut scopes, None) {
                                         n.at_ticks += cursor;
                                         n.voicing_group = base_vg.wrapping_add(n.voicing_group);
                                         notes.push(n);
@@ -6688,6 +6741,7 @@ impl Evaluator {
                                             bend: None,
                                             ks: None,
                                             voicing_group: vg,
+                                            scope: None,
                                         });
                                     }
                                     cursor += current_dur;
@@ -6733,6 +6787,7 @@ impl Evaluator {
             span_ticks: cursor,
             gestures,
             modifiers: Vec::new(),
+            scopes,
         })
     }
 
@@ -6830,6 +6885,7 @@ impl Evaluator {
                             bend: None,
                             ks: None,
                             voicing_group: vg,
+                            scope: None,
                         });
                     }
                 }
@@ -6842,6 +6898,7 @@ impl Evaluator {
             span_ticks: cursor,
             gestures: Vec::new(),
             modifiers: Vec::new(),
+            scopes: Vec::new(),
         })
     }
 
@@ -7035,6 +7092,7 @@ impl Evaluator {
             bend: ann.bend,
             ks: ann.ks,
             voicing_group: vg,
+            scope: None,
         };
         if pitches.iter().any(|p| p.to.is_some()) {
             let half = (dur / 2).max(1);
@@ -7318,31 +7376,16 @@ fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
         span_ticks: p.span_ticks * n as i64,
         gestures,
         modifiers: p.modifiers.clone(),
+        scopes: p.scopes.clone(),
     }
 }
 
 fn shift_gesture_mut(g: &mut ScoreGesture, delta: i64) {
-    match g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => {
-            at.0 = (at.0 + delta).max(0);
-        }
-    }
+    g.shift(delta);
 }
 
-fn shift_gesture_in_slice(mut g: ScoreGesture, start: i64, end: i64) -> Option<ScoreGesture> {
-    let at = match &g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => at.0,
-    };
-    if at >= start && at < end {
-        shift_gesture_mut(&mut g, -start);
-        Some(g)
-    } else {
-        None
-    }
+fn shift_gesture_in_slice(g: ScoreGesture, start: i64, end: i64) -> Option<ScoreGesture> {
+    g.window(start, end)
 }
 
 fn parse_express_record(rec: &BTreeMap<String, Value>) -> BTreeMap<String, ExpressCurve> {

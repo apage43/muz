@@ -63,7 +63,237 @@ impl Arg {
     }
 }
 
+/// Where the modifiers of a [`PatternScope`] are written: the module, and the span of the
+/// `with` item each modifier came from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModifierSource {
+    pub file: String,
+    pub item_spans: Vec<muz_types::ByteSpan>,
+}
+
+/// Modifiers of a pattern that reach only some of its notes: the notes whose
+/// [`PatternNote::scope`](super::PatternNote::scope) is this scope or one nested in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PatternScope {
+    pub modifiers: Vec<PerformModifier>,
+    /// The scope around this one, whose modifiers run after these; `None` when the
+    /// pattern's own `modifiers` are next. Always a later scope of the same pattern.
+    pub parent: Option<u32>,
+    /// Where the modifiers are written, when that is known.
+    pub source: Option<ModifierSource>,
+}
+
+/// What replaces one note of a pattern (see [`PatternVal::set_notes_nested`]).
+///
+/// [`PatternVal::set_notes_nested`]: super::PatternVal::set_notes_nested
+pub(super) enum NotesPart {
+    /// A note whose scope is one of the pattern's own.
+    Own(super::PatternNote),
+    /// A pattern standing in for a note that was in scope `within` of the pattern.
+    Nested {
+        pattern: std::rc::Rc<super::PatternVal>,
+        within: Option<u32>,
+    },
+}
+
+impl super::PatternVal {
+    /// This pattern's notes, ready to join a pattern whose scopes are `scopes`. Its scopes
+    /// are appended to `scopes`, and its own `modifiers`, if any, become one more scope
+    /// around all of its notes (located at `source`), so that they reach no other notes.
+    pub fn notes_scoped_into(
+        &self,
+        scopes: &mut Vec<PatternScope>,
+        source: Option<ModifierSource>,
+    ) -> Vec<super::PatternNote> {
+        let base = scopes.len() as u32;
+        let wrap = (!self.modifiers.is_empty()).then(|| base + self.scopes.len() as u32);
+        for s in &self.scopes {
+            scopes.push(PatternScope {
+                parent: s.parent.map(|p| p + base).or(wrap),
+                ..s.clone()
+            });
+        }
+        if wrap.is_some() {
+            scopes.push(PatternScope {
+                modifiers: self.modifiers.clone(),
+                parent: None,
+                source,
+            });
+        }
+        self.notes
+            .iter()
+            .map(|n| super::PatternNote {
+                scope: n.scope.map(|s| s + base).or(wrap),
+                ..n.clone()
+            })
+            .collect()
+    }
+
+    /// Replaces the pattern's notes with `parts`, in order. An [`NotesPart::Own`] note keeps
+    /// its scope in this pattern. A [`NotesPart::Nested`] pattern (one that replaces a note
+    /// in `flat_map_notes`) brings its own scopes and modifiers, nested inside the scope of
+    /// the note it replaces: its modifiers reach only its notes, and whatever reached the
+    /// replaced note reaches them afterwards.
+    pub(super) fn set_notes_nested(&mut self, parts: Vec<NotesPart>) {
+        // Nested scopes go before this pattern's own, so that every parent stays later
+        // than its children.
+        let mut nested: Vec<PatternScope> = Vec::new();
+        let mut roots: Vec<(usize, Option<u32>)> = Vec::new();
+        // Each note, and whether its scope indexes `nested` (else this pattern's scopes).
+        let mut notes: Vec<(super::PatternNote, bool)> = Vec::new();
+        for part in parts {
+            match part {
+                NotesPart::Own(n) => notes.push((n, false)),
+                NotesPart::Nested { pattern, within } => {
+                    let before = nested.len();
+                    let sub = pattern.notes_scoped_into(&mut nested, None);
+                    roots.extend(
+                        (before..nested.len())
+                            .filter(|&k| nested[k].parent.is_none())
+                            .map(|k| (k, within)),
+                    );
+                    for n in sub {
+                        if n.scope.is_some() {
+                            notes.push((n, true));
+                        } else {
+                            notes.push((super::PatternNote { scope: within, ..n }, false));
+                        }
+                    }
+                }
+            }
+        }
+        let shift = nested.len() as u32;
+        for (k, within) in roots {
+            nested[k].parent = within.map(|w| w + shift);
+        }
+        nested.extend(self.scopes.drain(..).map(|s| PatternScope {
+            parent: s.parent.map(|p| p + shift),
+            ..s
+        }));
+        self.scopes = nested;
+        self.notes = notes
+            .into_iter()
+            .map(|(n, in_nested)| {
+                if in_nested {
+                    n
+                } else {
+                    super::PatternNote {
+                        scope: n.scope.map(|s| s + shift),
+                        ..n
+                    }
+                }
+            })
+            .collect();
+    }
+
+    /// Every modifier of the pattern, scoped ones first.
+    pub fn all_modifiers(&self) -> impl Iterator<Item = &PerformModifier> {
+        self.scopes
+            .iter()
+            .flat_map(|s| s.modifiers.iter())
+            .chain(&self.modifiers)
+    }
+}
+
+/// Whether `expr` is a call written with the name of a built-in modifier (`flam(30ms)`).
+pub(super) fn is_builtin_modifier_call(expr: &muz_syntax::ast::Expr) -> bool {
+    use muz_syntax::ast::ExprKind;
+    matches!(&expr.kind, ExprKind::Call { callee, .. }
+        if matches!(&callee.kind, ExprKind::Ident(name) if MODIFIER_NAMES.contains(&name.as_str())))
+}
+
 impl Evaluator {
+    /// Evaluates one item written in `with` position: a pattern's `.with(...)` argument or
+    /// an item of a `with` clause. A call written with a built-in modifier's name resolves
+    /// to that constructor even when an imported module binds the same name. Anything
+    /// nested deeper (a list literal's items, a helper's body) is ordinary evaluation.
+    pub(super) fn eval_with_position(
+        &mut self,
+        expr: &muz_syntax::ast::Expr,
+        locals: &BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
+        if is_builtin_modifier_call(expr) {
+            self.builtin_modifier_first = true;
+        }
+        let result = self.eval_expr(expr, locals);
+        self.builtin_modifier_first = false;
+        self.lower_with_functions(expr, result?)
+    }
+
+    /// A function in `with` position is a performance modifier: it is lowered to a
+    /// [`PerformModifier::Function`], or is an error naming why it cannot be. A list's
+    /// functions are lowered item by item.
+    fn lower_with_functions(
+        &mut self,
+        expr: &muz_syntax::ast::Expr,
+        value: Value,
+    ) -> Result<Value, String> {
+        use muz_syntax::ast::ExprKind;
+        match value {
+            Value::Closure(cl) => {
+                let name = match &expr.kind {
+                    ExprKind::Ident(name) => name.clone(),
+                    ExprKind::Field { field, .. } => field.name.clone(),
+                    ExprKind::Call { callee, .. } => match &callee.kind {
+                        ExprKind::Ident(name) => name.clone(),
+                        ExprKind::Field { field, .. } => field.name.clone(),
+                        _ => "fn".to_owned(),
+                    },
+                    _ => "fn".to_owned(),
+                };
+                let lowered = self.lower_perform_fn(&name, &cl, expr.span)?;
+                Ok(Value::Modifier(PerformModifier::Function(Box::new(
+                    lowered,
+                ))))
+            }
+            Value::List(items) if items.iter().any(|v| matches!(v, Value::Closure(_))) => {
+                let written = match &expr.kind {
+                    ExprKind::List(xs) if xs.len() == items.len() => Some(xs),
+                    _ => None,
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let at = written.map_or(expr, |xs| &xs[i]);
+                    out.push(self.lower_with_functions(at, item.clone())?);
+                }
+                Ok(Value::list(out))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Evaluates the arguments of method `method` called on `receiver`. A pattern's
+    /// `.with(...)` arguments are in `with` position (see [`Self::eval_with_position`]).
+    pub(super) fn eval_method_args(
+        &mut self,
+        receiver: &Value,
+        method: &str,
+        callee: Option<&str>,
+        args: &[muz_syntax::ast::CallArg],
+        locals: &BTreeMap<String, Value>,
+    ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
+        if !(matches!(receiver, Value::Pattern(_)) && method == "with") {
+            return self.eval_args(callee, args, locals);
+        }
+        let mut pos = Vec::new();
+        let mut named = BTreeMap::new();
+        for a in args {
+            let v = self.eval_with_position(&a.value, locals)?;
+            match &a.name {
+                Some(n) => {
+                    if named.insert(n.name.clone(), v).is_some() {
+                        return self.fail(EvalErrorKind::DuplicateArgument {
+                            callee: "pattern.with".to_owned(),
+                            name: n.name.clone(),
+                        });
+                    }
+                }
+                None => pos.push(v),
+            }
+        }
+        Ok((pos, named))
+    }
+
     /// The argument written by one of `names` or at position `index`, with
     /// the name it is reported under. `null` counts as not given.
     fn modifier_arg<'a>(

@@ -105,6 +105,8 @@ pub enum PerformModifier {
     AccentBarStart {
         boost: f32,
     },
+    /// A pure `.mz` function written in `with` position, lowered for the performance layer.
+    Function(Box<crate::perform_fn::PerformFn>),
 }
 
 /// Why a `with` item or a modifier constructor call was rejected.
@@ -114,6 +116,9 @@ pub enum ModifierError {
     NotAModifier { found: &'static str },
     /// A record in a `with` clause carries a key that is not a vocal synthesis option.
     UnknownSynthOption { name: String },
+    /// A lowered performance function that breaks the rules the performance layer relies
+    /// on (only a hand-built one can).
+    InvalidFunction { reason: &'static str },
     /// The value is not finite or lies outside `min..=max`.
     OutOfRange {
         modifier: &'static str,
@@ -130,6 +135,7 @@ impl ModifierError {
             Self::NotAModifier { .. } => "E0355",
             Self::UnknownSynthOption { .. } => "E0356",
             Self::OutOfRange { .. } => "E0358",
+            Self::InvalidFunction { .. } => "E0552",
         }
     }
 }
@@ -142,6 +148,9 @@ impl std::fmt::Display for ModifierError {
             }
             Self::UnknownSynthOption { name } => {
                 write!(f, "`with` record has no vocal synthesis option `{name}`")
+            }
+            Self::InvalidFunction { reason } => {
+                write!(f, "performance function is malformed: {reason}")
             }
             Self::OutOfRange {
                 modifier,
@@ -189,6 +198,7 @@ impl PerformModifier {
             Self::Vibrato { .. } => "vibrato",
             Self::Slur { .. } => "slur",
             Self::AccentBarStart { .. } => "accent_bar_start",
+            Self::Function(_) => "fn",
         }
     }
 
@@ -296,6 +306,9 @@ impl PerformModifier {
             }
             Self::Slur { glide_s } => within("glide", *glide_s, 0.0, ANY),
             Self::AccentBarStart { boost } => within("boost", f64::from(*boost), -1.0, 1.0),
+            Self::Function(f) => f
+                .check()
+                .map_err(|reason| ModifierError::InvalidFunction { reason }),
         }
     }
 }
@@ -335,6 +348,10 @@ pub fn value_kind(value: &Value) -> &'static str {
 /// The modifiers of one `with` clause, bound to the notes it was written on: one part
 /// declaration (or override) in one section occurrence. A clause never reaches the same
 /// part's other declarations or occurrences, and is applied to its notes exactly once.
+///
+/// Scopes nest when a part is placed from a pattern combined of patterns with their own
+/// modifiers: a scope with a `parent` runs first, and its parent then runs over the tones
+/// it produced together with the parent's own `tones`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModifierScope {
     /// The span the declaration covers in this occurrence: a section occurrence, an
@@ -351,6 +368,23 @@ pub struct ModifierScope {
     /// that a modifier the performance layer refuses is reported where it is written.
     #[serde(default)]
     pub item_spans: Vec<ByteSpan>,
+    /// The scope around this one, an index into [`PartPerformanceData::scopes`]; always a
+    /// later scope.
+    #[serde(default)]
+    pub parent: Option<usize>,
+}
+
+/// Where some of a part's notes are written: one part declaration or override, in one
+/// place of the form. Lets the performance layer point a diagnostic about a note at the
+/// source that wrote it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NoteSource {
+    /// The module the declaration is written in.
+    pub file: String,
+    /// Source span of the declaration's part name.
+    pub span: ByteSpan,
+    /// The tones it produced there.
+    pub tones: BTreeSet<DefId>,
 }
 
 /// Per-tone articulation, expression, CC, pitch-bend, and keyswitch metadata keyed by `DefId`.
@@ -368,9 +402,213 @@ pub struct TonePerformanceMeta {
 /// Score-level non-note gesture attached to a `PartScore` / `Pattern`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScoreGesture {
-    ControlChange { at: ScoreTick, cc: u8, value: f32 },
-    PitchBend { at: ScoreTick, semitones: f32 },
-    Keyswitch { at: ScoreTick, key: u8 },
+    ControlChange {
+        at: ScoreTick,
+        cc: u8,
+        value: f32,
+    },
+    PitchBend {
+        at: ScoreTick,
+        semitones: f32,
+    },
+    Keyswitch {
+        at: ScoreTick,
+        key: u8,
+    },
+    /// A control lane written with `lane(name, curve)` or `pattern.lane(name, curve)`.
+    Lane(PartLane),
+}
+
+impl ScoreGesture {
+    /// Where the gesture starts: its tick, or a lane's first breakpoint.
+    pub fn start(&self) -> ScoreTick {
+        match self {
+            Self::ControlChange { at, .. }
+            | Self::PitchBend { at, .. }
+            | Self::Keyswitch { at, .. } => *at,
+            Self::Lane(lane) => lane.points.first().map_or(ScoreTick::ZERO, |p| p.0),
+        }
+    }
+
+    /// Every tick the gesture sets something at.
+    pub fn ticks(&self) -> Vec<ScoreTick> {
+        match self {
+            Self::Lane(lane) => lane.points.iter().map(|p| p.0).collect(),
+            other => vec![other.start()],
+        }
+    }
+
+    /// Moves the gesture `delta` ticks later. A single control moved before tick 0 lands
+    /// on it; a lane is cut at tick 0, keeping the value it has there.
+    pub fn shift(&mut self, delta: i64) {
+        match self {
+            Self::ControlChange { at, .. }
+            | Self::PitchBend { at, .. }
+            | Self::Keyswitch { at, .. } => at.0 = (at.0 + delta).max(0),
+            Self::Lane(lane) => {
+                for p in &mut lane.points {
+                    p.0.0 += delta;
+                }
+                if lane.points.first().is_some_and(|p| p.0.0 < 0) {
+                    lane.clip(ScoreTick::ZERO, ScoreTick(i64::MAX));
+                }
+            }
+        }
+    }
+
+    /// The part of the gesture inside `start..end`, moved so that `start` is tick 0. A
+    /// single control is kept when it lies in `start..end`; a lane is cut to that window,
+    /// keeping the values it has at the cuts.
+    pub fn window(mut self, start: i64, end: i64) -> Option<Self> {
+        match &mut self {
+            Self::Lane(lane) => {
+                lane.clip(ScoreTick(start), ScoreTick(end));
+                if lane.points.is_empty() {
+                    return None;
+                }
+            }
+            other => {
+                let at = other.start().0;
+                if at < start || at >= end {
+                    return None;
+                }
+            }
+        }
+        self.shift(-start);
+        Some(self)
+    }
+}
+
+/// How a [`PartLane`] moves between breakpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaneShape {
+    /// A straight ramp from each breakpoint to the next.
+    #[default]
+    Linear,
+    /// An ease-in-out (smoothstep) ramp from each breakpoint to the next.
+    Smooth,
+    /// Each breakpoint's value holds until the next one.
+    Step,
+}
+
+/// The unit a [`PartLane`]'s values are written in. They are read in the unit of the
+/// parameter the lane drives, like `automate` values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaneUnit {
+    /// A plain number.
+    #[default]
+    None,
+    Beats,
+    Seconds,
+    Hz,
+    Db,
+    Ratio,
+    Bpm,
+    Semitones,
+    Pitch,
+}
+
+/// Straight pieces per smooth ramp when a cut smooth lane becomes linear.
+const SMOOTH_PIECES: usize = 32;
+
+/// A part-level control lane: a curve over score time, independent of the notes, that
+/// drives the parameter called `name` on the devices of every track that plays the part.
+/// It runs across notes, through the gaps between them and before the first one, and the
+/// parameter keeps its last value after its last breakpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PartLane {
+    pub name: String,
+    /// Breakpoints in time order: score position and value (in `unit`).
+    pub points: Vec<(ScoreTick, f64)>,
+    pub unit: LaneUnit,
+    pub shape: LaneShape,
+}
+
+impl PartLane {
+    /// The lane's value at `tick`: its first value before it starts, its last after it ends.
+    pub fn value_at(&self, tick: ScoreTick) -> Option<f64> {
+        let (first, last) = (self.points.first()?, self.points.last()?);
+        if tick <= first.0 {
+            return Some(first.1);
+        }
+        if tick >= last.0 {
+            return Some(last.1);
+        }
+        let i = self.points.partition_point(|p| p.0 <= tick);
+        let ((t0, v0), (t1, v1)) = (self.points[i - 1], self.points[i]);
+        if self.shape == LaneShape::Step || t1 <= t0 {
+            return Some(v0);
+        }
+        let u = (tick.0 - t0.0) as f64 / (t1.0 - t0.0) as f64;
+        let u = match self.shape {
+            LaneShape::Smooth => u * u * (3.0 - 2.0 * u),
+            _ => u,
+        };
+        Some(v0 + (v1 - v0) * u)
+    }
+
+    /// Cuts the lane to `start..=end`, adding a breakpoint with the lane's value at each
+    /// cut that falls between two breakpoints. A lane wholly outside is left empty.
+    /// Whether `tick` falls strictly inside a ramp between two different values.
+    fn cuts_a_ramp(&self, tick: ScoreTick) -> bool {
+        self.points
+            .windows(2)
+            .any(|w| w[0].0 < tick && tick < w[1].0 && w[0].1 != w[1].1)
+    }
+
+    /// Turns a smooth lane into a linear one that follows it: each smooth ramp becomes
+    /// [`SMOOTH_PIECES`] straight pieces.
+    fn linearize(&mut self) {
+        let mut points = Vec::with_capacity(self.points.len() * SMOOTH_PIECES);
+        for w in self.points.windows(2) {
+            let ((t0, v0), (t1, v1)) = (w[0], w[1]);
+            points.push((t0, v0));
+            if v0 == v1 || t1.0 - t0.0 < SMOOTH_PIECES as i64 {
+                continue;
+            }
+            for k in 1..SMOOTH_PIECES as i64 {
+                let tick = ScoreTick(t0.0 + (t1.0 - t0.0) * k / SMOOTH_PIECES as i64);
+                if let Some(v) = self.value_at(tick) {
+                    points.push((tick, v));
+                }
+            }
+        }
+        points.extend(self.points.last().copied());
+        self.points = points;
+        self.shape = LaneShape::Linear;
+    }
+
+    pub fn clip(&mut self, start: ScoreTick, end: ScoreTick) {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            return;
+        };
+        if last.0 < start || first.0 > end {
+            self.points.clear();
+            return;
+        }
+        // What is left of a smooth ramp cut part-way is not a smoothstep from the cut to
+        // the next breakpoint, so the lane becomes linear, its smooth ramps sampled densely
+        // (as finely as a renderer plays them).
+        if self.shape == LaneShape::Smooth && (self.cuts_a_ramp(start) || self.cuts_a_ramp(end)) {
+            self.linearize();
+        }
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            return;
+        };
+        let head = (first.0 < start).then(|| self.value_at(start)).flatten();
+        let tail = (last.0 > end).then(|| self.value_at(end)).flatten();
+        self.points.retain(|p| p.0 >= start && p.0 <= end);
+        if let Some(v) = head
+            && self.points.first().is_none_or(|p| p.0 > start)
+        {
+            self.points.insert(0, (start, v));
+        }
+        if let Some(v) = tail
+            && self.points.last().is_none_or(|p| p.0 < end)
+        {
+            self.points.push((end, v));
+        }
+    }
 }
 
 /// Performance side-table stored on `CompiledWorkspace` per part (keeps `PartScore` & `ToneAtom`
@@ -385,9 +623,119 @@ pub struct PartPerformanceData {
     pub scopes: Vec<ModifierScope>,
     pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,
     pub gestures: Vec<ScoreGesture>,
+    /// Where each written note comes from, for diagnostics about single notes.
+    #[serde(default)]
+    pub sources: Vec<NoteSource>,
+}
+
+fn event_tones(events: &[crate::ScoreEvent]) -> BTreeSet<DefId> {
+    events
+        .iter()
+        .flat_map(|ev| match ev {
+            crate::ScoreEvent::Voicing { tones, .. } => tones.iter().map(|t| t.id),
+        })
+        .collect()
 }
 
 impl PartPerformanceData {
+    /// Records that the tones of `events` are written by the declaration whose part name
+    /// is at `span` in `file`. Nothing is recorded for no tones.
+    pub fn push_source(&mut self, file: &str, span: ByteSpan, events: &[crate::ScoreEvent]) {
+        let tones = event_tones(events);
+        if tones.is_empty() {
+            return;
+        }
+        self.sources.push(NoteSource {
+            file: file.to_owned(),
+            span,
+            tones,
+        });
+    }
+
+    /// Binds the modifiers of a placed pattern to its tones in `events`, across `span`:
+    /// one scope for each pattern scope that reaches a tone (`tone_scopes` gives each
+    /// tone's innermost one), nested as in the pattern, and around them `outer` (the
+    /// pattern's own modifiers, or the clause of the declaration that placed it), which
+    /// reaches every tone. `outer` is written at `outer_source`; a pattern scope with no
+    /// source of its own is reported at `fallback`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_placed_scopes(
+        &mut self,
+        span: TickSpan,
+        events: &[crate::ScoreEvent],
+        tone_scopes: &BTreeMap<DefId, u32>,
+        scopes: &[crate::eval::PatternScope],
+        outer: Vec<PerformModifier>,
+        outer_source: crate::eval::ModifierSource,
+        fallback: (&str, ByteSpan),
+    ) {
+        let tones = event_tones(events);
+        let mut direct: Vec<BTreeSet<DefId>> = vec![BTreeSet::new(); scopes.len()];
+        let mut unscoped = BTreeSet::new();
+        for tone in tones {
+            match tone_scopes.get(&tone) {
+                Some(&k) if (k as usize) < scopes.len() => {
+                    direct[k as usize].insert(tone);
+                }
+                _ => {
+                    unscoped.insert(tone);
+                }
+            }
+        }
+        // A parent always comes after its children, so one pass upward finds every scope
+        // that reaches a tone.
+        let mut reaches: Vec<bool> = direct.iter().map(|d| !d.is_empty()).collect();
+        for k in 0..scopes.len() {
+            if reaches[k]
+                && let Some(p) = scopes[k].parent
+                && let Some(r) = reaches.get_mut(p as usize)
+            {
+                *r = true;
+            }
+        }
+        let mut index = vec![None; scopes.len()];
+        let mut next = self.scopes.len();
+        for k in (0..scopes.len()).filter(|&k| reaches[k]) {
+            index[k] = Some(next);
+            next += 1;
+        }
+        let outer_index = (!outer.is_empty()).then_some(next);
+        for k in (0..scopes.len()).filter(|&k| reaches[k]) {
+            let s = &scopes[k];
+            let (file, item_spans) = match &s.source {
+                Some(src) => (src.file.clone(), src.item_spans.clone()),
+                None => (fallback.0.to_owned(), vec![fallback.1; s.modifiers.len()]),
+            };
+            self.scopes.push(ModifierScope {
+                span,
+                tones: std::mem::take(&mut direct[k]),
+                modifiers: s.modifiers.clone(),
+                file,
+                item_spans,
+                parent: match s.parent {
+                    Some(p) => index.get(p as usize).copied().flatten(),
+                    None => outer_index,
+                },
+            });
+        }
+        if outer_index.is_some() {
+            self.scopes.push(ModifierScope {
+                span,
+                tones: unscoped,
+                modifiers: outer,
+                file: outer_source.file,
+                item_spans: outer_source.item_spans,
+                parent: None,
+            });
+        }
+    }
+
+    /// The source that wrote `tone`, if it is a written note. A later source wins, as an
+    /// override replaces earlier notes.
+    pub fn source_of(&self, tone: DefId) -> Option<&NoteSource> {
+        self.sources.iter().rev().find(|s| s.tones.contains(&tone))
+    }
+
     /// Binds one `with` clause to the tones of `events`, the notes its declaration produced
     /// across `span`. `file` and `item_spans` locate each modifier's source (see
     /// [`ModifierScope::item_spans`]). A clause with no modifiers records nothing.
@@ -402,18 +750,14 @@ impl PartPerformanceData {
         if modifiers.is_empty() {
             return;
         }
-        let tones = events
-            .iter()
-            .flat_map(|ev| match ev {
-                crate::ScoreEvent::Voicing { tones, .. } => tones.iter().map(|t| t.id),
-            })
-            .collect();
+        let tones = event_tones(events);
         self.scopes.push(ModifierScope {
             span,
             tones,
             modifiers,
             file: file.to_owned(),
             item_spans,
+            parent: None,
         });
     }
 

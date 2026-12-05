@@ -161,7 +161,7 @@ pub const BUILTINS: &[Sig] = &[
     ),
     // Pattern builders and queries
     sig!("note", ["pitch:pitch", "dur:num", "velocity|vel:num"], 1, named [
-        "gate:num", "tag:str", "articulation:str", "express:record"
+        "gate:num", "tag:str", "articulation:str", "express:record", "slur:any"
     ]),
     sig!("rest", ["dur:num"], 0),
     sig!(
@@ -177,6 +177,7 @@ pub const BUILTINS: &[Sig] = &[
     sig!("cc_pattern", ["events:list", "span:num"], 1),
     sig!("bend_event", ["semitones:num", "at:num"], 1),
     sig!("ks_event", ["key:pitch", "at:num"], 1),
+    sig!("lane", ["name:str", "curve:curve"], 2),
     sig!("section", ["name:str"], 1),
     sig!("sections", [], 0),
     sig!(
@@ -260,6 +261,7 @@ pub const PATTERN_METHODS: &[Sig] = &[
     sig!("repeat", ["n:num"], 1),
     sig!("slice", ["start:num", "end:num"], 1),
     sig!("shift", ["_offset:num"], 1),
+    sig!("lane", ["name:str", "curve:curve"], 2),
     sig!("at", ["_offset:num"], 1),
     sig!("scale_vel", ["_factor:num"], 1),
     sig!("vel", ["_velocity:num"], 1),
