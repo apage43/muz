@@ -295,6 +295,15 @@ impl<'a> Parser<'a> {
         if self.too_deep {
             return;
         }
+        // Enclosing constructs that fail at the same token report the same error again
+        // (each unclosed `(` of `f(g(a b))` stops at `b`); the first report stands.
+        if self
+            .diagnostics
+            .last()
+            .is_some_and(|d| d.code == code && d.span == span)
+        {
+            return;
+        }
         self.diagnostics.push(Diagnostic {
             code: code.to_owned(),
             severity: DiagnosticSeverity::Error,
