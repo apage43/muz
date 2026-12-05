@@ -12,25 +12,27 @@ pub use profile::{DeskBlockProfile, profile_workspace};
 use crate::player::{BounceClip, BouncePlayer};
 use crate::state::AbxSide;
 use anyhow::{Context, Result};
+use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
 use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
-use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
+use muz_perform::{GestureSchedule, PerformedPart, PerformedTone, lower_part_performed};
 use muz_plugins::vocal_runner::{
     VocalBackendResolution, VocalFallbackReason, mix_vocal_renders, synthesize_vocals_builtin,
     synthesize_vocals_cached_or_preview, synthesize_vocals_resolved_for_piece,
 };
 use muz_plugins::{
     ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
-    VocalRenderOutput,
+    VocalRenderOutput, resolve_external_automations,
 };
 use muz_proto::{ShmTelemetrySnapshot, VocalSynthRequest};
 use muz_rt::{AudioBlock, AudioKernel, PcmRingCursors, SnapshotBlob, SnapshotError};
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str, compile_target};
 use muz_types::{
-    AudioEdge, BusBinding, CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec,
-    FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, RenderHorizon, ScoreTick, Seconds,
-    SessionTopology, TickSpan, TrackBinding, TransportSlice, VoiceMode,
+    AudioEdge, AutomationSegment, BusBinding, CANONICAL_PPQ, DefId, DeviceCategory,
+    DeviceInstanceSpec, DeviceSpec, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx,
+    ParamScale, RenderHorizon, ScoreTick, Seconds, SessionTopology, TickSpan, TrackBinding,
+    TransportSlice, VoiceMode,
 };
 #[cfg(test)]
 use muz_workspace::{DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS};
@@ -49,6 +51,50 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 pub const ENGINE_BLOCK_FRAMES: usize = 256;
 pub const RING_CAPACITY_FRAMES: usize = 4096;
+
+/// Frames the producer keeps queued beyond one output callback, so a callback that arrives
+/// a little early still finds its audio.
+pub const RING_SLACK_FRAMES: usize = 2 * ENGINE_BLOCK_FRAMES;
+/// Output callback size assumed until the sink has asked for audio once.
+pub const RING_ASSUMED_CALLBACK_FRAMES: usize = 512;
+
+/// Queue depth the producer fills the output ring to: the largest callback the sink has
+/// asked for plus [`RING_SLACK_FRAMES`], rounded up to whole engine blocks. Everything
+/// queued is monitoring latency, so the ring is never kept full for its own sake.
+pub fn ring_target_fill_frames(callback_frames: usize) -> usize {
+    (callback_frames.max(1) + RING_SLACK_FRAMES)
+        .div_ceil(ENGINE_BLOCK_FRAMES)
+        .saturating_mul(ENGINE_BLOCK_FRAMES)
+        .min(RING_CAPACITY_FRAMES)
+}
+
+/// Length of the glide that replaces a bare step when a continuous device parameter is
+/// moved live.
+pub const LIVE_PARAM_RAMP_SECONDS: f64 = 0.02;
+
+/// Gesture for a live device-parameter move. Continuous parameters glide to the new value
+/// over [`LIVE_PARAM_RAMP_SECONDS`] so a knob drag does not zipper; stepped and boolean
+/// parameters, and parameters the topology does not describe, switch at once.
+pub fn live_param_gesture(
+    scale: Option<ParamScale>,
+    param: ParamIdx,
+    value: f32,
+    sample_rate: u32,
+) -> GestureKind {
+    match scale {
+        Some(ParamScale::Linear { .. } | ParamScale::LogHz { .. } | ParamScale::Decibel { .. }) => {
+            GestureKind::ParamLinearRamp {
+                param,
+                target: value,
+                duration_frames: ((LIVE_PARAM_RAMP_SECONDS * f64::from(sample_rate)).round() as u32)
+                    .max(1),
+            }
+        }
+        Some(ParamScale::Stepped { .. } | ParamScale::Boolean) | None => {
+            GestureKind::ParamSet { param, value }
+        }
+    }
+}
 
 /// Embedded fallback score (`examples/centrifuge_band.mz`) used when launched without
 /// a project path and no local `.mz` files exist on disk.
@@ -608,7 +654,7 @@ fn instantiate_desk_kernels(
     offline_render: bool,
     playing_flag: Option<Arc<AtomicBool>>,
     plugin_host: &mut MainThreadHost,
-    plugin_handles: &mut Vec<PluginHandle>,
+    plugin_handles: &mut BTreeMap<NodeId, PluginHandle>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<NodeId, Box<dyn AudioKernel>>> {
     let instrument_nodes: BTreeSet<NodeId> = topo
@@ -637,8 +683,9 @@ fn instantiate_desk_kernels(
             match plugin_host.load_device(&resolved_dev) {
                 Ok(handle) => match plugin_host.activate_in_mode(handle, cfg, dev.node_id, 0) {
                     Ok(mut hosted) => {
+                        hosted.set_meter_map(&topo.spine);
                         hosted.reset(sample_rate);
-                        plugin_handles.push(handle);
+                        plugin_handles.insert(dev.node_id, handle);
                         kernels.insert(dev.node_id, Box::new(hosted));
                         continue;
                     }
@@ -777,27 +824,151 @@ pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
     tick
 }
 
-fn desk_gestures(
-    ws: &CompiledWorkspace,
-    topo: &SessionTopology,
-    rate: u32,
-) -> (
-    GestureSchedule,
-    BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
-) {
-    let mut schedule = GestureSchedule::new(&topo.automations, &topo.spine, rate);
-    let mut lowered = BTreeMap::new();
+/// A part that could not be lowered to performed tones for playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartLoweringFailure {
+    pub part_id: String,
+    pub track_id: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for PartLoweringFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "lowering part `{}` failed: {}", self.part_id, self.reason)
+    }
+}
+
+impl std::error::Error for PartLoweringFailure {}
+
+/// What to do when a part cannot be lowered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoweringFailures {
+    /// Offline renders (bounce, freeze, A/B clips, CPU profile): fail the render.
+    Abort,
+    /// Live playback: keep the rest of the piece sounding and report every failure first
+    /// in the load warnings, which the desk raises as an error banner.
+    Report,
+}
+
+/// Performed parts per instrument node, plus the parts that failed to lower.
+#[derive(Default)]
+pub struct LoweredParts {
+    performed: Vec<(NodeId, PerformedPart)>,
+    by_inst: BTreeMap<NodeId, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    pub failures: Vec<PartLoweringFailure>,
+}
+
+impl LoweredParts {
+    pub fn lowered_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.performed.iter().map(|(node, _)| *node)
+    }
+}
+
+/// Lower every track's part. A part whose lowering fails is recorded in
+/// [`LoweredParts::failures`]; it is never dropped without a trace.
+pub fn lower_desk_parts(ws: &CompiledWorkspace, topo: &SessionTopology) -> LoweredParts {
+    let mut out = LoweredParts::default();
     for tr in &topo.tracks {
-        if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
-            && let Some(part) = ws.parts.get(part_id)
-            && let Ok(performed) =
-                lower_part_performed(part, ws.part_performance.get(part_id), &topo.spine)
-        {
-            schedule.add_part(node, &performed);
-            lowered.insert(node, (performed.tones, performed.allocations));
+        let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node) else {
+            continue;
+        };
+        let Some(part) = ws.parts.get(part_id) else {
+            continue;
+        };
+        match lower_part_performed(part, ws.part_performance.get(part_id), &topo.spine) {
+            Ok(performed) => {
+                out.by_inst.insert(
+                    node,
+                    (performed.tones.clone(), performed.allocations.clone()),
+                );
+                out.performed.push((node, performed));
+            }
+            Err(reason) => out.failures.push(PartLoweringFailure {
+                part_id: part_id.clone(),
+                track_id: tr.track_id.clone(),
+                reason: reason.to_string(),
+            }),
         }
     }
-    (schedule, lowered)
+    out
+}
+
+/// Gesture schedule and kernels of one prepared desk graph.
+type DeskGraphParts = (GestureSchedule, BTreeMap<NodeId, Box<dyn AudioKernel>>);
+
+/// Build the kernels and the gesture schedule of one desk graph, in the order the
+/// offline CLI render uses: lower the parts, load and activate external plugins (handing
+/// each the meter map), resolve external-plugin automation parameters against the loaded
+/// plugins, and only then schedule automation and notes.
+#[allow(clippy::too_many_arguments)]
+fn prepare_desk_graph(
+    ws: &CompiledWorkspace,
+    topo: &mut SessionTopology,
+    sample_rate: u32,
+    offline_render: bool,
+    playing_flag: Option<Arc<AtomicBool>>,
+    plugin_host: &mut MainThreadHost,
+    plugin_handles: &mut Vec<PluginHandle>,
+    warnings: &mut Vec<String>,
+    on_lowering_failure: LoweringFailures,
+) -> Result<DeskGraphParts> {
+    let lowered = lower_desk_parts(ws, topo);
+    match on_lowering_failure {
+        LoweringFailures::Abort => {
+            if let Some(first) = lowered.failures.first() {
+                return Err(first.clone().into());
+            }
+        }
+        LoweringFailures::Report => {
+            for failure in &lowered.failures {
+                eprintln!("error[desk:part]: {failure}");
+                warnings.push(failure.to_string());
+            }
+        }
+    }
+    let mut handles_by_node = BTreeMap::new();
+    let kernels = instantiate_desk_kernels(
+        ws,
+        topo,
+        &lowered.by_inst,
+        sample_rate,
+        offline_render,
+        playing_flag,
+        plugin_host,
+        &mut handles_by_node,
+        warnings,
+    )?;
+    let schedule = schedule_desk_gestures(
+        topo,
+        &lowered,
+        sample_rate,
+        |automations| resolve_external_automations(plugin_host, &handles_by_node, automations),
+        warnings,
+    );
+    plugin_handles.extend(handles_by_node.into_values());
+    Ok((schedule, kernels))
+}
+
+/// Resolve external-plugin automation parameters in `topo.automations`, then build the
+/// gesture schedule. The order matters: the schedule copies each segment's parameter
+/// index, so a segment still carrying the compile-time placeholder would never reach its
+/// plugin parameter.
+fn schedule_desk_gestures(
+    topo: &mut SessionTopology,
+    lowered: &LoweredParts,
+    sample_rate: u32,
+    resolve_external: impl FnOnce(&mut [AutomationSegment]) -> Vec<String>,
+    warnings: &mut Vec<String>,
+) -> GestureSchedule {
+    for warn in resolve_external(&mut topo.automations) {
+        eprintln!("warning[desk:plugin]: {warn}");
+        warnings.push(warn);
+    }
+    let mut schedule = GestureSchedule::new(&topo.automations, &topo.spine, sample_rate);
+    for (node, performed) in &lowered.performed {
+        schedule.add_part(*node, performed);
+    }
+    schedule
 }
 
 /// Render a `TickSpan` of a `CompiledWorkspace` offline into a `BounceClip` (for live-vs-staged A/B/X).
@@ -807,21 +978,20 @@ pub fn render_workspace_span_clip(
     span: TickSpan,
     sample_rate: u32,
 ) -> Result<BounceClip> {
-    let topo = ensure_renderable_topology(ws);
-    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut topo = ensure_renderable_topology(ws);
     let mut plugin_host = MainThreadHost::new();
     let mut plugin_handles = Vec::new();
     let mut warnings = Vec::new();
-    let kernels = instantiate_desk_kernels(
+    let (schedule, kernels) = prepare_desk_graph(
         ws,
-        &topo,
-        &lowered_by_inst,
+        &mut topo,
         sample_rate,
         true,
         None,
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
+        LoweringFailures::Abort,
     )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
@@ -866,21 +1036,20 @@ pub fn render_track_stem_offline(
     progress_pct: &AtomicU8,
 ) -> Result<Arc<(Vec<f32>, Vec<f32>)>> {
     progress_pct.store(2, Ordering::Relaxed);
-    let topo = ensure_renderable_topology(ws);
-    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut topo = ensure_renderable_topology(ws);
     let mut plugin_host = MainThreadHost::new();
     let mut plugin_handles = Vec::new();
     let mut warnings = Vec::new();
-    let kernels = instantiate_desk_kernels(
+    let (schedule, kernels) = prepare_desk_graph(
         ws,
-        &topo,
-        &lowered_by_inst,
+        &mut topo,
         sample_rate,
         true,
         None,
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
+        LoweringFailures::Abort,
     )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("freeze graph compilation failed: {e:?}"));
@@ -959,21 +1128,20 @@ pub fn render_piece_bounce_offline(
     progress_pct: &AtomicU8,
 ) -> Result<BounceClip> {
     progress_pct.store(2, Ordering::Relaxed);
-    let topo = ensure_renderable_topology(ws);
-    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut topo = ensure_renderable_topology(ws);
     let mut plugin_host = MainThreadHost::new();
     let mut plugin_handles = Vec::new();
     let mut warnings = Vec::new();
-    let kernels = instantiate_desk_kernels(
+    let (schedule, kernels) = prepare_desk_graph(
         ws,
-        &topo,
-        &lowered_by_inst,
+        &mut topo,
         sample_rate,
         true,
         None,
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
+        LoweringFailures::Abort,
     )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
@@ -1075,21 +1243,20 @@ pub fn measure_piece_cpu_offline(
     ws: &CompiledWorkspace,
     sample_rate: u32,
 ) -> Result<BTreeMap<NodeId, f32>> {
-    let topo = ensure_renderable_topology(ws);
-    let (schedule, lowered_by_inst) = desk_gestures(ws, &topo, sample_rate);
+    let mut topo = ensure_renderable_topology(ws);
     let mut plugin_host = MainThreadHost::new();
     let mut plugin_handles = Vec::new();
     let mut warnings = Vec::new();
-    let kernels = instantiate_desk_kernels(
+    let (schedule, kernels) = prepare_desk_graph(
         ws,
-        &topo,
-        &lowered_by_inst,
+        &mut topo,
         sample_rate,
         true,
         None,
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
+        LoweringFailures::Abort,
     )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("CPU profile graph compilation failed: {e:?}"));
@@ -1240,7 +1407,11 @@ pub enum EngineCmd {
         clips: Vec<BounceClip>,
         offset_secs: f64,
         enabled: bool,
+        /// Which clip X plays for the trial these clips start.
+        hidden_x_is_b: bool,
     },
+    /// New blind trial on the loaded clips: which clip X plays from now on.
+    SetAbxHiddenX(bool),
     SwitchAbx(AbxSide),
     SetAbxCompareActive(bool),
     SetRenderPlayback(Option<BounceClip>),
@@ -1260,6 +1431,10 @@ pub struct SharedTelemetry {
     noodle_replay_progress: AtomicU32,
     audio_error: Mutex<Option<String>>,
     output_label: Mutex<String>,
+    /// Largest frame count one output callback has asked for (`0` until the first one).
+    sink_callback_frames: AtomicU32,
+    /// Scheduling the `mz-desk-engine` producer thread obtained when it started.
+    realtime: Mutex<RealtimeScheduling>,
 }
 
 impl SharedTelemetry {
@@ -1275,7 +1450,25 @@ impl SharedTelemetry {
             noodle_replay_progress: AtomicU32::new(0),
             audio_error: Mutex::new(None),
             output_label: Mutex::new(output_label),
+            sink_callback_frames: AtomicU32::new(0),
+            realtime: Mutex::new(RealtimeScheduling::NotRequested),
         }
+    }
+
+    /// Called by the output sink for every callback; lock-free.
+    fn note_sink_callback(&self, frames: usize) {
+        self.sink_callback_frames
+            .fetch_max(frames.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+    }
+
+    /// Queue depth the producer currently fills the output ring to.
+    pub fn ring_target_frames(&self) -> usize {
+        let seen = self.sink_callback_frames.load(Ordering::Relaxed) as usize;
+        ring_target_fill_frames(if seen == 0 {
+            RING_ASSUMED_CALLBACK_FRAMES
+        } else {
+            seen
+        })
     }
 
     pub fn noodle_replay_progress(&self) -> Option<f32> {
@@ -1343,6 +1536,14 @@ impl SharedTelemetry {
 
     pub fn take_error(&self) -> Option<String> {
         self.audio_error.lock().unwrap().take()
+    }
+
+    fn set_realtime(&self, sched: RealtimeScheduling) {
+        *self.realtime.lock().unwrap() = sched;
+    }
+
+    fn realtime(&self) -> RealtimeScheduling {
+        *self.realtime.lock().unwrap()
     }
 
     fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
@@ -1414,11 +1615,13 @@ impl NullSink {
     fn start(
         mut consumer: rtrb::Consumer<[f32; 2]>,
         cursors: Arc<PcmRingCursors>,
+        telemetry: Arc<SharedTelemetry>,
         sample_rate: u32,
         fast_mode: bool,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
+        telemetry.note_sink_callback(Self::BLOCK);
         let thread = std::thread::Builder::new()
             .name("mz-desk-null-sink".into())
             .spawn(move || {
@@ -1524,7 +1727,13 @@ impl EngineHandle {
         ));
 
         let (sink, out_rate) = if silent {
-            let null = NullSink::start(consumer, cursors.clone(), DEFAULT_SAMPLE_RATE, fast_null_sink)?;
+            let null = NullSink::start(
+                consumer,
+                cursors.clone(),
+                telemetry.clone(),
+                DEFAULT_SAMPLE_RATE,
+                fast_null_sink,
+            )?;
             (OutputSink::Null(null), DEFAULT_SAMPLE_RATE)
         } else {
             match open_cpal_sink(consumer, cursors.clone(), telemetry.clone()) {
@@ -1585,6 +1794,13 @@ impl EngineHandle {
         let worker = std::thread::Builder::new()
             .name("mz-desk-engine".into())
             .spawn(move || {
+                // Best effort, live sessions only: a refusal leaves normal scheduling and
+                // is reported through the telemetry, never retried in a loop.
+                worker_tel.set_realtime(if silent {
+                    RealtimeScheduling::NotRequested
+                } else {
+                    promote_current_thread()
+                });
                 let mut rt = EngineWorker::new(
                     out_rate,
                     producer,
@@ -1702,8 +1918,24 @@ impl EngineHandle {
         self.inner.cursors.underrun_count()
     }
 
+    /// Frames rendered but not yet taken by the output sink.
+    pub fn output_queue_frames(&self) -> u64 {
+        self.inner.cursors.available_to_read()
+    }
+
+    /// Queue depth the producer fills the output ring to (see [`ring_target_fill_frames`]).
+    pub fn output_queue_target_frames(&self) -> usize {
+        self.inner.telemetry.ring_target_frames()
+    }
+
     pub fn is_silent(&self) -> bool {
         self.inner.silent
+    }
+
+    /// Scheduling the audio producer thread obtained (`NotRequested` until it has started,
+    /// and always in a silent session).
+    pub fn realtime_scheduling(&self) -> RealtimeScheduling {
+        self.inner.telemetry.realtime()
     }
 
     pub fn shutdown(&self) {
@@ -1735,6 +1967,7 @@ fn open_cpal_sink(
         config,
         move |out: &mut [f32], _| {
             let frames = out.len() / channels.max(1);
+            telemetry.note_sink_callback(frames);
             let mut popped = 0u64;
             for frame in out.chunks_mut(channels.max(1)) {
                 if let Ok([l, r]) = consumer.pop() {
@@ -1793,27 +2026,26 @@ fn run_loader_reaper_thread(
                 {
                     continue;
                 }
-                let topo = ensure_renderable_topology(&ws);
-                let (schedule, lowered) = desk_gestures(&ws, &topo, sample_rate);
+                let mut topo = ensure_renderable_topology(&ws);
                 let mut warnings = Vec::new();
                 let mut plugin_handles = Vec::new();
-                let (mut kernels, kernels_ok) = match instantiate_desk_kernels(
+                let (schedule, mut kernels, kernels_ok) = match prepare_desk_graph(
                     &ws,
-                    &topo,
-                    &lowered,
+                    &mut topo,
                     sample_rate,
                     false,
                     Some(vocal_playing_flag.clone()),
                     &mut plugin_host,
                     &mut plugin_handles,
                     &mut warnings,
+                    LoweringFailures::Report,
                 ) {
-                    Ok(kernels) => (kernels, true),
+                    Ok((schedule, kernels)) => (schedule, kernels, true),
                     Err(err) => {
                         let msg = format!("{err:#}");
                         eprintln!("error[desk:device]: {msg}");
                         warnings.push(msg);
-                        (BTreeMap::new(), false)
+                        (GestureSchedule::default(), BTreeMap::new(), false)
                     }
                 };
                 let end_tick = topo
@@ -2022,7 +2254,7 @@ impl EngineWorker {
             bounce_player: BouncePlayer::default(),
             render_player: BouncePlayer::default(),
             abx_side: AbxSide::A,
-            abx_hidden_x_is_b: true,
+            abx_hidden_x_is_b: false,
             sample_rate: sample_rate.max(8_000),
             playing: false,
             looping: false,
@@ -2302,9 +2534,12 @@ impl EngineWorker {
                 continue;
             }
 
-            // Wait until the SPSC ring has room for at least one block (keep latency low ~10-20ms)
-            if self.producer.slots() < ENGINE_BLOCK_FRAMES {
-                std::thread::sleep(Duration::from_millis(2));
+            // Fill the ring to its target depth, not to capacity: every queued frame is
+            // monitoring latency on top of the device's own buffer.
+            let free = self.producer.slots();
+            let queued = RING_CAPACITY_FRAMES.saturating_sub(free);
+            if free < ENGINE_BLOCK_FRAMES || queued >= self.telemetry.ring_target_frames() {
+                std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
 
@@ -2481,14 +2716,30 @@ impl EngineWorker {
                 value,
             } => {
                 self.audition_cache.invalidate(node_id, true);
+                let scale = self
+                    .topo
+                    .devices
+                    .iter()
+                    .find(|d| d.node_id == node_id)
+                    .and_then(|d| d.spec.params.iter().find(|p| p.index == param))
+                    .map(|p| p.scale);
+                let kind = live_param_gesture(scale, param, value, self.sample_rate);
+                // While paused, keep rendering until the glide has landed so it does not
+                // finish audibly at the next start.
+                let glide_frames = match kind {
+                    GestureKind::ParamLinearRamp { duration_frames, .. } => duration_frames as usize,
+                    _ => 0,
+                };
                 self.pending_gestures.push((
                     node_id,
                     GestureEvent {
                         sample_offset: 0,
-                        kind: GestureKind::ParamSet { param, value },
+                        kind,
                     },
                 ));
-                self.audition_tail_frames = self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES);
+                self.audition_tail_frames = self
+                    .audition_tail_frames
+                    .max(glide_frames + ENGINE_BLOCK_FRAMES);
             }
             EngineCmd::LiveGesture { node_id, kind } => {
                 self.audition_cache.invalidate(node_id, true);
@@ -2687,10 +2938,16 @@ impl EngineWorker {
                 clips,
                 offset_secs,
                 enabled,
+                hidden_x_is_b,
             } => {
+                self.abx_hidden_x_is_b = hidden_x_is_b;
                 self.bounce_player.load(clips, offset_secs, enabled);
                 self.apply_abx_side();
                 self.publish_snapshot(0);
+            }
+            EngineCmd::SetAbxHiddenX(hidden_x_is_b) => {
+                self.abx_hidden_x_is_b = hidden_x_is_b;
+                self.apply_abx_side();
             }
             EngineCmd::SwitchAbx(side) => {
                 self.abx_side = side;
@@ -3157,6 +3414,10 @@ pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
     }
     ScoreTick(hi)
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod D_desk_engine_tests;
 
 #[cfg(test)]
 mod tests {

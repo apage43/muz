@@ -126,6 +126,9 @@ pub fn scene_sketch_keys(s: &mut DeskState) {
     s.keyboard.set_external_note(71, true);
 }
 
+/// Fixed trial seed so the revealed A/B/X scene renders the same picture every run.
+const SCENE_ABX_TRIAL_SEED: u64 = 0x5CE7_E0AB;
+
 /// Truthful Review rail open with active level-matched A/B/X comparison and requests.
 pub fn scene_review_abx(s: &mut DeskState) {
     scene_default(s);
@@ -135,10 +138,15 @@ pub fn scene_review_abx(s: &mut DeskState) {
     s.abx.clips_loaded = true;
     s.abx.lufs_a = Some(-11.4);
     s.abx.lufs_b = Some(-11.2);
+    s.abx.reseed_trials(SCENE_ABX_TRIAL_SEED);
     s.switch_abx(AbxSide::X);
     s.toggle_abx_reveal();
     if !s.strips.is_empty() && !s.strips[0].params.is_empty() {
+        // A scene is a picture: its demo edit stays in memory and is never staged into
+        // the project's collaboration store.
+        let project_root = s.project_root.take();
         s.set_strip_param_norm(0, 0, 0.72, true);
+        s.project_root = project_root;
     }
 }
 

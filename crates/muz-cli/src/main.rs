@@ -153,6 +153,10 @@ enum Command {
         size: String,
         #[arg(long)]
         silent: bool,
+        /// Play the desk keyboard from hardware MIDI: every hardware port, or the ports
+        /// whose name contains SOURCE
+        #[arg(long, value_name = "SOURCE", num_args = 0..=1, default_missing_value = "")]
+        midi_in: Option<String>,
     },
     /// Inspect or record `.muzdesk/notes/` entries
     Note {
@@ -319,6 +323,7 @@ fn main() -> Result<()> {
             check_engine,
             size,
             silent,
+            midi_in,
         } => {
             let (w, h) = parse_viewport_size(&size)?;
             let opts = DeskLaunchOptions {
@@ -331,6 +336,9 @@ fn main() -> Result<()> {
                 silent: silent || check_render.is_some() || check_engine,
                 viewport: (w, h),
                 scale: 1.0,
+                midi_input: midi_in
+                    .as_deref()
+                    .map(muzdesk::MidiInputOptions::from_source_spec),
             };
             if check_engine
                 && matches!(

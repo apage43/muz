@@ -1,5 +1,5 @@
 //! Zero-rebuild 60fps `rune::Live` / `LiveText` bindings for playheads, clocks,
-//! and stereo peak meters, plus periodic polling helper [`Every`].
+//! and stereo peak meters.
 
 use crate::theme;
 use muz_proto::ShmTelemetrySnapshot;
@@ -226,24 +226,6 @@ impl LiveBindings {
             self.strip_r[i].set_vertical(pr, 6.0, fader_h);
             self.lane_l[i].set_horizontal(pl, lane_meter_w, 3.5);
             self.lane_r[i].set_horizontal(pr, lane_meter_w, 3.5);
-        }
-    }
-}
-
-/// Lightweight wall-clock periodic gate for polling tasks (e.g., 1s `.muzdesk/` rescan).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Every<const MS: u64> {
-    last_t: f64,
-}
-
-impl<const MS: u64> Every<MS> {
-    pub fn due(&mut self, t_sec: f64) -> bool {
-        let interval = MS as f64 / 1000.0;
-        if self.last_t == 0.0 || t_sec - self.last_t >= interval {
-            self.last_t = t_sec;
-            true
-        } else {
-            false
         }
     }
 }
