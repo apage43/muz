@@ -117,3 +117,33 @@ fn the_harmony_builtin_ends_a_chord_at_nc() {
     let failed: Vec<_> = ws.check_assertions.iter().filter(|c| !c.passed).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+// -------------------------------------------------------------------- units
+
+/// Compiles `checks` (one `check` per line) in a one-bar piece and returns
+/// the source of every check that failed.
+fn failed_checks(checks: &str) -> Vec<String> {
+    let src =
+        format!("piece u\nmeter 4/4\nform a:1\npart x {{ score {{ | c4:w | }} }}\n{checks}\n");
+    let ws = ok(&src);
+    ws.check_assertions
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| src[c.span.start as usize..c.span.end as usize].to_owned())
+        .collect()
+}
+
+#[test]
+fn text_shows_time_in_beats_and_quantities_with_their_unit() {
+    let failed = failed_checks(
+        "check str(1beats) == \"1beats\"\n\
+         check str(0.5beats) == \"0.5beats\"\n\
+         check format(\"{}\", 2beats) == \"2beats\"\n\
+         check format(\"{:.2}\", 1.5beats) == \"1.50beats\"\n\
+         check join([1beats, 250ms, 440Hz, -6dB], \" \") == \"1beats 0.25s 440Hz -6dB\"\n\
+         check str(3) == \"3\"\n\
+         check str(c4) == \"60\"\n\
+         check get(index_by([1beats, 2beats], fn(t) => t), \"2beats\") == 2beats",
+    );
+    assert!(failed.is_empty(), "{failed:#?}");
+}

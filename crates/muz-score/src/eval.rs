@@ -2398,7 +2398,9 @@ impl Evaluator {
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-                (Value::Str(a), Value::Num { value, .. }) => Ok(Value::Str(format!("{a}{value}"))),
+                (Value::Str(a), n @ Value::Num { .. }) => {
+                    Ok(Value::Str(format!("{a}{}", value_to_key(&n))))
+                }
                 (Value::List(mut a), Value::List(b)) => {
                     Rc::make_mut(&mut a).extend(b.iter().cloned());
                     Ok(Value::List(a))
@@ -6570,7 +6572,7 @@ impl Evaluator {
         if let Some(Value::Record(defs)) = merged.get("defines") {
             has_opts = true;
             for (k, v) in defs.iter() {
-                sfz_opts.defines.insert(k.clone(), value_to_key(v));
+                sfz_opts.defines.insert(k.clone(), sfz_define_text(v));
             }
         }
         if let Some(Value::Record(ovs)) = merged
@@ -6579,7 +6581,9 @@ impl Evaluator {
         {
             has_opts = true;
             for (k, v) in ovs.iter() {
-                sfz_opts.source_overlays.insert(k.clone(), value_to_key(v));
+                sfz_opts
+                    .source_overlays
+                    .insert(k.clone(), sfz_define_text(v));
             }
         }
         if let Some(Value::Record(arts)) = merged.get("articulations") {
@@ -8025,7 +8029,7 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                         .strip_prefix(":.")
                         .and_then(|d| d.parse::<usize>().ok())
                         .ok_or_else(|| malformed("another placeholder"))?;
-                    let Some(number) = arg.as_f64() else {
+                    let Value::Num { value, dim } = *arg else {
                         return Err(EvalErrorKind::ArgumentType {
                             callee: "format".to_owned(),
                             name: format!("argument {used}"),
@@ -8033,7 +8037,8 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                             found: arg.type_name(),
                         });
                     };
-                    out.push_str(&format!("{number:.digits$}"));
+                    let (number, unit) = written_number(value, dim);
+                    out.push_str(&format!("{number:.digits$}{unit}"));
                 }
             }
             other => out.push(other),
@@ -8664,19 +8669,50 @@ fn extract_vec_f32_2(val: Option<&Value>) -> Vec<[f32; 2]> {
     out
 }
 
+/// A number in the unit it is written in, and that unit's suffix: score
+/// time reads in beats.
+fn written_number(value: f64, dim: DimHint) -> (f64, &'static str) {
+    match dim {
+        DimHint::Ticks => (value / CANONICAL_PPQ as f64, "beats"),
+        DimHint::Seconds => (value, "s"),
+        DimHint::Hz => (value, "Hz"),
+        DimHint::Db => (value, "dB"),
+        DimHint::Bpm => (value, "bpm"),
+        DimHint::Semitones => (value, "st"),
+        DimHint::None | DimHint::Ratio | DimHint::Pitch => (value, ""),
+    }
+}
+
+/// A number as text: whole numbers without a fraction.
+fn number_text(value: f64) -> String {
+    if value.fract().abs() < 1e-9 && value.abs() < 9e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The text of `v` as `str`, `format`, `join`, string `+` and the keys of
+/// `group_by`/`index_by` show it: a quantity carries its unit, and score time
+/// reads in beats (`1beats`), never raw ticks.
 fn value_to_key(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
-        Value::Num { value, .. } => {
-            if (value.fract()).abs() < 1e-9 {
-                format!("{}", *value as i64)
-            } else {
-                format!("{value}")
-            }
+        Value::Num { value, dim } => {
+            let (value, unit) = written_number(*value, *dim);
+            format!("{}{unit}", number_text(value))
         }
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_owned(),
         _ => format!("{v:?}"),
+    }
+}
+
+/// An SFZ `#define` value: the plain magnitude of a number, a string as written.
+fn sfz_define_text(v: &Value) -> String {
+    match v {
+        Value::Num { value, .. } => number_text(*value),
+        other => value_to_key(other),
     }
 }
 
