@@ -564,7 +564,11 @@ fn worker_leftover_child_holding_the_pipe_does_not_stall_the_job() -> Result<()>
         ),
         "{response:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 
     // The worker dies without answering while its child keeps the pipe open: reported as the
     // crash it is, at once, not as a timeout.
@@ -577,7 +581,11 @@ fn worker_leftover_child_holding_the_pipe_does_not_stall_the_job() -> Result<()>
         matches!(failure, WorkerFailure::Signal { signal, .. } if signal == libc::SIGABRT),
         "{failure:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
     Ok(())
 }
 
