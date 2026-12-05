@@ -1,0 +1,810 @@
+//! Range renders: an exact entry point that restores persisted checkpoints
+//! (or renders the prefix from the beginning and writes them), and an
+//! explicitly approximate preview that cold-starts with a pre-roll.
+//!
+//! Both keep the processing blocks on the grid a render from frame zero
+//! uses (multiples of the block size on the timeline), so a range is the
+//! same computation as the matching stretch of a full render, not merely a
+//! similar one. A range that ends the piece takes the same tail policy as a
+//! full render.
+use super::*;
+use crate::checkpoint_store::{CheckpointIssue, CheckpointIssueKind, CheckpointStore};
+use muz_perform::GestureSchedule;
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+/// Tail chunks start at the range end and are this long, as a full render's.
+const TAIL_CHUNK: u64 = 4096;
+/// Discarded prefix audio is rendered in pieces of at most this many frames.
+const PREFIX_CHUNK: u64 = 1 << 20;
+const MAGIC: &[u8; 8] = b"MZCKPT01";
+
+/// What a range render produces past the end of its range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TailPolicy {
+    /// Nothing: the output stops at the range end.
+    None,
+    /// Exactly `frames` more frames.
+    Fixed { frames: u64 },
+    /// Up to `max_frames` more frames, stopping once master and every
+    /// requested stem and node capture have stayed below `peak` for
+    /// `quiet_frames` consecutive frames. Frames before timeline frame
+    /// `quiet_from` (the last scheduled event, typically) never count as
+    /// quiet. The stopping frame itself is kept.
+    UntilSilent {
+        max_frames: u64,
+        quiet_from: u64,
+        quiet_frames: u64,
+        peak: f32,
+    },
+}
+
+/// A timeline range to render, its tail, and which outputs to capture.
+pub struct RangeRequest<'a> {
+    pub range: Range<u64>,
+    pub tail: TailPolicy,
+    /// Track stems are appended here (every track, as in the other offline
+    /// entry points).
+    pub stems: Option<&'a mut BTreeMap<String, StereoBuffer>>,
+    /// The listed nodes' outputs are appended here.
+    pub node_captures: Option<&'a mut BTreeMap<NodeId, StereoBuffer>>,
+}
+impl<'a> RangeRequest<'a> {
+    pub fn new(range: Range<u64>) -> Self {
+        Self {
+            range,
+            tail: TailPolicy::None,
+            stems: None,
+            node_captures: None,
+        }
+    }
+    pub fn tail(mut self, tail: TailPolicy) -> Self {
+        self.tail = tail;
+        self
+    }
+    pub fn stems(mut self, stems: &'a mut BTreeMap<String, StereoBuffer>) -> Self {
+        self.stems = Some(stems);
+        self
+    }
+    pub fn node_captures(mut self, captures: &'a mut BTreeMap<NodeId, StereoBuffer>) -> Self {
+        self.node_captures = Some(captures);
+        self
+    }
+}
+
+/// Where the state at the start of a range came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeStart {
+    /// Exact: restored from the persisted checkpoint at timeline frame `frame`
+    /// and rendered on from there.
+    Checkpoint { frame: u64 },
+    /// Exact: rendered from timeline frame zero.
+    Beginning,
+    /// Approximate: every kernel reset, automation chased, and rendered from
+    /// `from_frame`. Anything sounding before it is missing.
+    Preview { from_frame: u64 },
+}
+
+#[derive(Debug)]
+pub struct RangeRender {
+    /// Master for the range followed by the kept tail.
+    pub master: StereoBuffer,
+    /// Frames of `master` (and of each stem and capture) past the range end.
+    pub tail_frames: u64,
+    pub start: RangeStart,
+    /// Checkpoints written to the store by this render.
+    pub checkpoints_written: usize,
+    /// Store problems met on the way. None of them changes the audio.
+    pub issues: Vec<CheckpointIssue>,
+}
+impl RangeRender {
+    /// Whether the output is sample-identical to the same stretch of a full render.
+    pub fn is_exact(&self) -> bool {
+        !matches!(self.start, RangeStart::Preview { .. })
+    }
+}
+
+/// Rendered PCM of a stretch of the timeline.
+struct Pcm {
+    master: StereoBuffer,
+    stems: Option<BTreeMap<String, StereoBuffer>>,
+    nodes: Option<BTreeMap<NodeId, StereoBuffer>>,
+}
+impl Pcm {
+    fn empty_like(stems: bool, nodes: Option<Vec<NodeId>>) -> Self {
+        Self {
+            master: Default::default(),
+            stems: stems.then(BTreeMap::new),
+            nodes: nodes.map(|ids| ids.into_iter().map(|id| (id, Default::default())).collect()),
+        }
+    }
+    fn template(&self) -> Self {
+        Self::empty_like(
+            self.stems.is_some(),
+            self.nodes
+                .as_ref()
+                .map(|nodes| nodes.keys().copied().collect()),
+        )
+    }
+    fn len(&self) -> usize {
+        self.master.0.len()
+    }
+    /// Appends frames `range` of `chunk`.
+    fn extend(&mut self, chunk: &Pcm, range: Range<usize>) {
+        let copy = |dest: &mut StereoBuffer, source: &StereoBuffer| {
+            let end = range.end.min(source.0.len());
+            let start = range.start.min(end);
+            dest.0.extend_from_slice(&source.0[start..end]);
+            dest.1.extend_from_slice(&source.1[start..end]);
+        };
+        copy(&mut self.master, &chunk.master);
+        if let (Some(dest), Some(source)) = (self.stems.as_mut(), chunk.stems.as_ref()) {
+            for (name, buffer) in source {
+                copy(dest.entry(name.clone()).or_default(), buffer);
+            }
+        }
+        if let (Some(dest), Some(source)) = (self.nodes.as_mut(), chunk.nodes.as_ref()) {
+            for (id, buffer) in source {
+                copy(dest.entry(*id).or_default(), buffer);
+            }
+        }
+    }
+    /// Removes the first `frames` frames of every buffer.
+    fn drop_front(&mut self, frames: usize) {
+        let trim = |(l, r): &mut StereoBuffer| {
+            l.drain(..frames.min(l.len()));
+            r.drain(..frames.min(r.len()));
+        };
+        trim(&mut self.master);
+        self.stems
+            .iter_mut()
+            .flat_map(|s| s.values_mut())
+            .for_each(trim);
+        self.nodes
+            .iter_mut()
+            .flat_map(|n| n.values_mut())
+            .for_each(trim);
+    }
+    fn quiet_at(&self, i: usize, peak: f32) -> bool {
+        let below = |(l, r): &StereoBuffer| {
+            l.get(i).is_none_or(|x| x.abs() < peak) && r.get(i).is_none_or(|x| x.abs() < peak)
+        };
+        below(&self.master)
+            && self.stems.iter().flat_map(|s| s.values()).all(below)
+            && self.nodes.iter().flat_map(|n| n.values()).all(below)
+    }
+}
+
+/// A persisted checkpoint could not be used.
+enum Unusable {
+    Issue(CheckpointIssueKind),
+    Graph(GraphError),
+}
+
+/// Writes checkpoints for one graph key.
+struct Writer<'a> {
+    store: &'a CheckpointStore,
+    key: u64,
+    existing: BTreeSet<u64>,
+    /// Cleared after a kernel failed to snapshot.
+    enabled: bool,
+}
+
+fn block_floor(frame: u64) -> u64 {
+    frame - frame % BLOCK as u64
+}
+
+impl GraphExecutor {
+    /// Renders timeline frames `request.range` exactly: the output is
+    /// sample-identical to the same frames of a render from frame zero, and,
+    /// with a tail policy, to the tail of a full render ending at
+    /// `range.end`.
+    ///
+    /// With a store, the nearest valid checkpoint at or before the range
+    /// start is restored and rendering continues from it; checkpoints are
+    /// written every [`CheckpointStore::interval_frames`] on the way and at
+    /// the block containing the range start. Without one, or with no usable
+    /// checkpoint, the prefix is rendered from frame zero. Either way the
+    /// executor is reset first. A graph containing a node whose state cannot
+    /// be checkpointed exactly (an un-frozen external plugin) is always
+    /// rendered from frame zero. Store problems never change the audio; they
+    /// are listed in [`RangeRender::issues`].
+    ///
+    /// The store key covers the topology, device configuration, scheduled
+    /// events, frozen stems and source digests, but not the contents of
+    /// asset files: build the executor with
+    /// [`Self::with_source_digests`] carrying a digest of every file a
+    /// kernel reads, or a checkpoint taken before the file changed is
+    /// restored.
+    pub fn render_exact(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
+        request: RangeRequest<'_>,
+        store: Option<&CheckpointStore>,
+    ) -> Result<RangeRender, GraphError> {
+        check_range(&request.range)?;
+        self.clear_live_overrides();
+        self.reset_all(rate);
+        let body_from = block_floor(request.range.start);
+        let mut issues = Vec::new();
+        let mut writer = None;
+        if let Some(store) = store {
+            match self.checkpoint_blocker() {
+                Some(kind) => issues.push(CheckpointIssue {
+                    path: store.dir().to_path_buf(),
+                    kind,
+                }),
+                None => {
+                    let key = self.checkpoint_key(schedule, rate, store.salt());
+                    writer = Some(Writer {
+                        store,
+                        key,
+                        existing: BTreeSet::new(),
+                        enabled: true,
+                    });
+                }
+            }
+        }
+        let mut start = RangeStart::Beginning;
+        let mut position = 0;
+        if let Some(writer) = writer.as_mut() {
+            let frames = match writer.store.frames(writer.key) {
+                Ok(frames) => frames,
+                Err(error) => {
+                    issues.push(CheckpointIssue {
+                        path: writer.store.entry_dir(writer.key),
+                        kind: CheckpointIssueKind::Io(error.kind()),
+                    });
+                    Vec::new()
+                }
+            };
+            writer.existing.extend(frames.iter().copied());
+            for &frame in frames.iter().rev().filter(|&&f| f > 0 && f <= body_from) {
+                let path = writer.store.path(writer.key, frame);
+                let bytes = match writer.store.read(writer.key, frame) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        issues.push(CheckpointIssue {
+                            path,
+                            kind: CheckpointIssueKind::Io(error.kind()),
+                        });
+                        continue;
+                    }
+                };
+                match self.restore_persisted(rate, writer.key, frame, &bytes) {
+                    Ok(()) => {
+                        start = RangeStart::Checkpoint { frame };
+                        position = frame;
+                        break;
+                    }
+                    Err(Unusable::Graph(error)) => return Err(error),
+                    Err(Unusable::Issue(kind)) => {
+                        issues.push(CheckpointIssue { path, kind });
+                        writer.store.remove(writer.key, frame);
+                        writer.existing.remove(&frame);
+                        self.reset_all(rate);
+                    }
+                }
+            }
+        }
+        let mut cuts = BTreeSet::new();
+        if let Some(writer) = &writer {
+            let interval = writer
+                .store
+                .interval_frames(rate)
+                .div_ceil(BLOCK as u64)
+                .saturating_mul(BLOCK as u64);
+            if let Some(index) = position.checked_div(interval) {
+                let mut at = (index + 1).saturating_mul(interval);
+                while at < request.range.end {
+                    cuts.insert(at);
+                    at = at.saturating_add(interval);
+                }
+            }
+            cuts.insert(body_from);
+            cuts.insert(block_floor(request.range.end));
+            cuts.retain(|&at| at > position);
+        }
+        let mut render = self.render_range(schedule, rate, request, position, cuts, writer)?;
+        render.start = start;
+        render.issues.splice(0..0, issues);
+        Ok(render)
+    }
+
+    /// Renders `request.range` approximately, for auditioning: every kernel
+    /// is reset and rendering starts `pre_roll_frames` before the range (on
+    /// the block grid) with automation chased there. Notes and tails from
+    /// before that point are missing and free-running modulators start from
+    /// their reset phase, so the output is not a slice of the full render.
+    /// Never reads or writes checkpoints.
+    pub fn render_preview(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
+        request: RangeRequest<'_>,
+        pre_roll_frames: u64,
+    ) -> Result<RangeRender, GraphError> {
+        check_range(&request.range)?;
+        self.clear_live_overrides();
+        self.reset_all(rate);
+        let from = block_floor(request.range.start.saturating_sub(pre_roll_frames));
+        let mut render = self.render_range(schedule, rate, request, from, BTreeSet::new(), None)?;
+        render.start = RangeStart::Preview { from_frame: from };
+        Ok(render)
+    }
+
+    /// Renders from `position` (where the executor's stream stands, or a
+    /// fresh stream) through the range and its tail. Stops at every cut and
+    /// writes a checkpoint there when a writer is given.
+    fn render_range(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
+        request: RangeRequest<'_>,
+        mut position: u64,
+        cuts: BTreeSet<u64>,
+        mut writer: Option<Writer<'_>>,
+    ) -> Result<RangeRender, GraphError> {
+        let RangeRequest {
+            range,
+            tail,
+            stems,
+            node_captures,
+        } = request;
+        let body_from = block_floor(range.start).max(position);
+        let mut issues = Vec::new();
+        let mut written = 0;
+        let mut stops = cuts.clone();
+        stops.insert(body_from);
+        stops.insert(range.end);
+        stops.retain(|&at| at > position);
+        let mut body = Pcm::empty_like(
+            stems.is_some(),
+            node_captures
+                .as_ref()
+                .map(|captures| captures.keys().copied().collect()),
+        );
+        for stop in stops {
+            if stop <= body_from {
+                while position < stop {
+                    let to = stop.min(position.saturating_add(PREFIX_CHUNK));
+                    self.try_render_scheduled(schedule, rate, position, (to - position) as usize)?;
+                    position = to;
+                }
+            } else {
+                let chunk = self.render_chunk(schedule, rate, position, stop, &body.template())?;
+                body.extend(&chunk, 0..chunk.len());
+                position = stop;
+            }
+            if let Some(writer) = writer.as_mut()
+                && writer.enabled
+                && cuts.contains(&stop)
+                && !writer.existing.contains(&stop)
+            {
+                match self.encode_checkpoint(rate, writer.key, stop) {
+                    Ok(bytes) => match writer.store.write(writer.key, stop, &bytes) {
+                        Ok(()) => {
+                            written += 1;
+                            writer.existing.insert(stop);
+                        }
+                        Err(error) => issues.push(CheckpointIssue {
+                            path: writer.store.path(writer.key, stop),
+                            kind: CheckpointIssueKind::Io(error.kind()),
+                        }),
+                    },
+                    Err((node, error)) => {
+                        writer.enabled = false;
+                        issues.push(CheckpointIssue {
+                            path: writer.store.dir().to_path_buf(),
+                            kind: CheckpointIssueKind::Snapshot { node, error },
+                        });
+                    }
+                }
+            }
+        }
+        // The body began on the block containing the range start; drop the
+        // frames before it in place rather than copying the whole range.
+        let skip = (range.start - body_from) as usize;
+        let mut output = body;
+        output.drop_front(skip);
+        let tail_frames = self.render_tail(schedule, rate, range.end, tail, &mut output)?;
+        let Pcm {
+            master,
+            stems: rendered_stems,
+            nodes: rendered_nodes,
+        } = output;
+        if let (Some(dest), Some(source)) = (stems, rendered_stems) {
+            for (name, (l, r)) in source {
+                let target = dest.entry(name).or_default();
+                target.0.extend(l);
+                target.1.extend(r);
+            }
+        }
+        if let (Some(dest), Some(source)) = (node_captures, rendered_nodes) {
+            for (id, (l, r)) in source {
+                let target = dest.entry(id).or_default();
+                target.0.extend(l);
+                target.1.extend(r);
+            }
+        }
+        Ok(RangeRender {
+            master,
+            tail_frames,
+            start: RangeStart::Beginning,
+            checkpoints_written: written,
+            issues,
+        })
+    }
+
+    /// Renders timeline frames `from..to`, continuing the stream when it
+    /// stands at `from` and opening a fresh one (with automation chased at
+    /// `from`) otherwise, as [`Self::try_render_scheduled`] does.
+    fn render_chunk(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
+        from: u64,
+        to: u64,
+        template: &Pcm,
+    ) -> Result<Pcm, GraphError> {
+        let frames = (to - from) as usize;
+        let mut chunk = template.template();
+        if chunk.stems.is_none() && chunk.nodes.is_none() {
+            chunk.master = self.try_render_scheduled(schedule, rate, from, frames)?;
+            return Ok(chunk);
+        }
+        let fresh = self.aligned_next != Some(from);
+        let origin = if fresh { from } else { self.origin };
+        chunk.master = self.try_render_with_events_and_nodes(
+            &schedule.tempo,
+            rate,
+            from,
+            frames,
+            offline::scheduled_events(schedule, origin, fresh),
+            chunk.stems.as_mut(),
+            chunk.nodes.as_mut(),
+        )?;
+        Ok(chunk)
+    }
+
+    /// Appends the tail after `end` to `output`; returns its length.
+    fn render_tail(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
+        end: u64,
+        tail: TailPolicy,
+        output: &mut Pcm,
+    ) -> Result<u64, GraphError> {
+        let (limit, silence) = match tail {
+            TailPolicy::None => return Ok(0),
+            TailPolicy::Fixed { frames } => (frames, None),
+            TailPolicy::UntilSilent {
+                max_frames,
+                quiet_from,
+                quiet_frames,
+                peak,
+            } => (max_frames, Some((quiet_from, quiet_frames, peak))),
+        };
+        let mut done = 0;
+        let mut quiet = 0u64;
+        while done < limit {
+            let from = end.saturating_add(done);
+            let frames = (limit - done).min(TAIL_CHUNK);
+            let chunk = self.render_chunk(schedule, rate, from, from + frames, output)?;
+            let mut keep = frames as usize;
+            let mut stop = false;
+            if let Some((quiet_from, quiet_frames, peak)) = silence {
+                for i in 0..frames as usize {
+                    if from + (i as u64) < quiet_from {
+                        continue;
+                    }
+                    quiet = if chunk.quiet_at(i, peak) {
+                        quiet + 1
+                    } else {
+                        0
+                    };
+                    if quiet >= quiet_frames {
+                        keep = i + 1;
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            output.extend(&chunk, 0..keep);
+            done += keep as u64;
+            if stop {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// A needed, un-frozen node whose state a checkpoint cannot capture.
+    fn checkpoint_blocker(&self) -> Option<CheckpointIssueKind> {
+        self.slots.iter().find_map(|slot| {
+            let node = slot.node.as_ref()?;
+            if !slot.needed || node.frozen.is_some() {
+                return None;
+            }
+            match self.graph.nodes.get(&slot.id)?.horizon {
+                RenderHorizon::OpaqueCachedStem { .. }
+                | RenderHorizon::ApproximateAudition { .. } => {
+                    Some(CheckpointIssueKind::NotCheckpointable { node: slot.id })
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Store key of this graph: the planner's per-node prefix digests, node
+    /// latencies, scheduled events, frozen stems, the sample rate, the block
+    /// size and the store's build salt.
+    fn checkpoint_key(&self, schedule: &GestureSchedule, rate: u32, salt: u64) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"muz-graph-checkpoint-v1");
+        hash.update(salt.to_le_bytes());
+        hash.update(rate.to_le_bytes());
+        hash.update((BLOCK as u64).to_le_bytes());
+        hash.update(self.total_latency.to_le_bytes());
+        for slot in &self.slots {
+            hash.update(slot.id.0.to_le_bytes());
+            hash.update(
+                self.graph
+                    .node_input_digest(slot.id)
+                    .unwrap_or(0)
+                    .to_le_bytes(),
+            );
+            let latency = self
+                .graph
+                .nodes
+                .get(&slot.id)
+                .map_or(0, |n| n.latency_frames);
+            hash.update(latency.to_le_bytes());
+            hash.update(schedule.node_event_digest(slot.id).to_le_bytes());
+            hash.update([u8::from(slot.needed)]);
+            match slot.node.as_ref().and_then(|node| node.frozen.as_deref()) {
+                Some(stem) => {
+                    hash.update([1]);
+                    hash.update(stem_digest(stem).to_le_bytes());
+                }
+                None => hash.update([0]),
+            }
+        }
+        u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap_or_default())
+    }
+
+    /// Serialises the executor's state at timeline frame `frame`, which must
+    /// be where the offline stream stands.
+    fn encode_checkpoint(
+        &self,
+        rate: u32,
+        key: u64,
+        frame: u64,
+    ) -> Result<Vec<u8>, (NodeId, SnapshotError)> {
+        let states = self.snapshot_states(rate)?;
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&frame.to_le_bytes());
+        out.extend_from_slice(&self.origin.to_le_bytes());
+        put_len(&mut out, self.slots.len());
+        for slot in &self.slots {
+            out.extend_from_slice(&slot.id.0.to_le_bytes());
+            let reset = slot.node.as_ref().is_some_and(|node| node.needs_reset);
+            out.push(u8::from(reset));
+            let state = states.get(&slot.id).map_or(&[][..], Vec::as_slice);
+            put_len(&mut out, state.len());
+            out.extend_from_slice(state);
+        }
+        put_len(&mut out, self.delays.len());
+        for delay in &self.delays {
+            put_delay(&mut out, delay);
+        }
+        put_len(&mut out, self.slots.len());
+        for slot in &self.slots {
+            match &slot.align {
+                Some(tap) => {
+                    out.push(1);
+                    put_delay(&mut out, &tap.delay);
+                }
+                None => out.push(0),
+            }
+        }
+        use sha2::{Digest, Sha256};
+        let sum = Sha256::digest(&out);
+        out.extend_from_slice(&sum);
+        Ok(out)
+    }
+
+    /// Restores a persisted checkpoint written by [`Self::encode_checkpoint`]
+    /// for this graph. On failure the executor needs a reset.
+    fn restore_persisted(
+        &mut self,
+        rate: u32,
+        key: u64,
+        frame: u64,
+        bytes: &[u8],
+    ) -> Result<(), Unusable> {
+        use sha2::{Digest, Sha256};
+        let issue = |kind| Err(Unusable::Issue(kind));
+        let Some(split) = bytes.len().checked_sub(32) else {
+            return issue(CheckpointIssueKind::Corrupt);
+        };
+        let (body, sum) = bytes.split_at(split);
+        if Sha256::digest(body).as_slice() != sum {
+            return issue(CheckpointIssueKind::Corrupt);
+        }
+        let Some(checkpoint) = self.decode_checkpoint(body, key, frame, rate) else {
+            return issue(CheckpointIssueKind::Corrupt);
+        };
+        let checkpoint = match checkpoint {
+            Ok(checkpoint) => checkpoint,
+            Err(kind) => return issue(kind),
+        };
+        match self.restore_checked(rate, &checkpoint) {
+            Ok(()) => Ok(()),
+            Err(Restore::Graph(error)) => Err(Unusable::Graph(error)),
+            Err(Restore::Mismatch) => issue(CheckpointIssueKind::Mismatch),
+            Err(Restore::Kernel(node, error)) => {
+                issue(CheckpointIssueKind::Snapshot { node, error })
+            }
+        }
+    }
+
+    /// `None` when the bytes do not parse; `Some(Err)` when they parse but
+    /// describe another graph or position.
+    fn decode_checkpoint(
+        &self,
+        body: &[u8],
+        key: u64,
+        frame: u64,
+        rate: u32,
+    ) -> Option<Result<GraphCheckpoint, CheckpointIssueKind>> {
+        let mut r = Reader(body);
+        if r.take(8)? != MAGIC {
+            return None;
+        }
+        let (found_key, found_rate, found_frame) = (r.u64()?, r.u32()?, r.u64()?);
+        let origin = r.u64()?;
+        let mismatch = Some(Err(CheckpointIssueKind::Mismatch));
+        if (found_key, found_rate, found_frame) != (key, rate, frame) {
+            return mismatch;
+        }
+        if r.len()? != self.slots.len() {
+            return mismatch;
+        }
+        let mut states = BTreeMap::new();
+        let mut frozen = BTreeMap::new();
+        for slot in &self.slots {
+            let id = NodeId(r.u32()?);
+            let reset = match r.take(1)?[0] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let len = r.len()?;
+            let state = r.take(len)?.to_vec();
+            if id != slot.id {
+                return mismatch;
+            }
+            let live = slot.node.as_ref()?.frozen.clone();
+            if live.is_some() || reset {
+                frozen.insert(id, (live, reset));
+            }
+            states.insert(id, state);
+        }
+        if r.len()? != self.delays.len() {
+            return mismatch;
+        }
+        let mut delays = Vec::with_capacity(self.delays.len());
+        for live in &self.delays {
+            let delay = r.delay()?;
+            if delay.ring.len() != live.ring.len() {
+                return mismatch;
+            }
+            delays.push(delay);
+        }
+        if r.len()? != self.slots.len() {
+            return mismatch;
+        }
+        let mut taps = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let saved = match r.take(1)?[0] {
+                0 => None,
+                1 => Some(r.delay()?),
+                _ => return None,
+            };
+            let live = slot.align.as_ref().map(|tap| tap.delay.ring.len());
+            if saved.as_ref().map(|delay| delay.ring.len()) != live {
+                return mismatch;
+            }
+            taps.push(saved);
+        }
+        if !r.0.is_empty() {
+            return None;
+        }
+        Some(Ok(GraphCheckpoint {
+            input_digests: self.graph.input_digests.clone(),
+            rate,
+            states,
+            frozen,
+            delays,
+            taps,
+            aligned_next: Some(frame),
+            origin,
+            edges: self.graph.edges.clone(),
+            nodes: self.graph.nodes.clone(),
+        }))
+    }
+}
+
+fn check_range(range: &Range<u64>) -> Result<(), GraphError> {
+    if range.start > range.end {
+        return Err(GraphError::InvalidRange {
+            start: range.start,
+            end: range.end,
+        });
+    }
+    Ok(())
+}
+
+/// Content digest of frozen PCM, for the store key.
+fn stem_digest((left, right): &StereoBuffer) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ left.len() as u64;
+    for (l, r) in left.iter().zip(right) {
+        let pair = u64::from(l.to_bits()) | (u64::from(r.to_bits()) << 32);
+        hash = (hash.rotate_left(5) ^ pair).wrapping_mul(0x5170_3d3a_3a5b_1d1b);
+    }
+    hash ^ ((right.len() as u64) << 1)
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    out.extend_from_slice(&(len as u64).to_le_bytes());
+}
+fn put_delay(out: &mut Vec<u8>, delay: &Delay) {
+    put_len(out, delay.ring.len());
+    put_len(out, delay.cursor);
+    for [l, r] in &delay.ring {
+        out.extend_from_slice(&l.to_bits().to_le_bytes());
+        out.extend_from_slice(&r.to_bits().to_le_bytes());
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.0.len() {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn len(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
+    }
+    fn delay(&mut self) -> Option<Delay> {
+        let len = self.len()?;
+        let cursor = self.len()?;
+        if cursor >= len.max(1) || len > self.0.len() / 8 {
+            return None;
+        }
+        let mut ring = Vec::with_capacity(len);
+        for _ in 0..len {
+            let l = f32::from_bits(self.u32()?);
+            let r = f32::from_bits(self.u32()?);
+            ring.push([l, r]);
+        }
+        Some(Delay { ring, cursor })
+    }
+}

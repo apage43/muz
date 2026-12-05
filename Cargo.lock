@@ -2314,11 +2314,13 @@ dependencies = [
 name = "muz-graph"
 version = "0.2.0"
 dependencies = [
+ "muz-kernels",
  "muz-perform",
  "muz-rt",
  "muz-types",
  "serde",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

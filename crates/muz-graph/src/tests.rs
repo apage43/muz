@@ -148,14 +148,7 @@ fn branches_sum_in_phase_across_blocks() {
     let (l, r) = exec.render(&t.spine, 1024, 0, 600, |_, _| vec![], None);
     assert_eq!(l, r);
     for (i, v) in l.into_iter().enumerate() {
-        assert_eq!(
-            v,
-            if i >= 64 && (i - 64) % 97 == 0 {
-                2.
-            } else {
-                0.
-            }
-        );
+        assert_eq!(v, if i % 97 == 0 { 2. } else { 0. });
     }
 }
 #[test]
@@ -235,7 +228,7 @@ fn sidechain_is_isolated_from_main_and_stems() {
     let mut stems = BTreeMap::new();
     let master = executor(&t).render(&t.spine, 1024, 0, 128, |_, _| vec![], Some(&mut stems));
     assert_eq!(stems["a"].0[0], 1.);
-    assert_eq!(master.0[64], 10f32.powf(-6. / 20.));
+    assert_eq!(master.0[0], 10f32.powf(-6. / 20.));
 }
 
 #[test]
@@ -393,7 +386,10 @@ fn frozen_downstream_stem_prunes_upstream_slot_needed() {
     assert!(exec.is_slot_needed(NodeId(1)));
     assert!(exec.is_slot_needed(NodeId(2)));
 
-    exec.set_frozen_stem(NodeId(1), std::sync::Arc::new((vec![0.5; 256], vec![0.5; 256])));
+    exec.set_frozen_stem(
+        NodeId(1),
+        std::sync::Arc::new((vec![0.5; 256], vec![0.5; 256])),
+    );
     assert!(
         !exec.is_slot_needed(NodeId(0)),
         "upstream node behind a frozen stem must not be marked needed"

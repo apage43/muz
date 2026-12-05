@@ -1798,6 +1798,9 @@ pub fn run_render_with_tail(
         false,
     )?;
     prepared.executor.reserve_gestures(&schedule);
+    if std::env::var("MZ_PROFILE").as_deref() == Ok("offline") {
+        prepared.executor.set_node_profiling(true);
+    }
 
     let resolved_sec = match section {
         Some(raw) => Some(resolve_section_id(&topo.spine, raw)?),

@@ -70,6 +70,7 @@ impl AuditionCache {
                 side_count: 0,
                 events: Vec::with_capacity(schedule.block_capacity(id, BLOCK as u32)),
                 rate: 0,
+                panicked: false,
                 slice: TransportSlice {
                     start_tick: Default::default(),
                     end_tick: Default::default(),
@@ -146,6 +147,8 @@ struct Packet {
     events: Vec<GestureEvent>,
     rate: u32,
     slice: TransportSlice,
+    /// The kernel panicked on the audition worker; its state is unusable.
+    panicked: bool,
 }
 struct Worker {
     send: mpsc::SyncSender<Box<Packet>>,
@@ -159,22 +162,29 @@ impl Worker {
         std::thread::Builder::new()
             .name("mz-audition".into())
             .spawn(move || {
+                crate::executor::enable_denormal_flush_for_thread();
                 while let Ok(mut packet) = recv.recv() {
-                    let n = packet.slice.frames as usize;
-                    let side = [&packet.side[0][..n], &packet.side[1][..n]];
-                    let mut left = [0.; BLOCK];
-                    let mut right = [0.; BLOCK];
-                    packet.kernel.process(
-                        packet.slice,
-                        &packet.events,
-                        &mut AudioBlock {
-                            inputs: &[&packet.main[0][..n], &packet.main[1][..n]],
-                            outputs: &mut [&mut left[..n], &mut right[..n]],
-                            sidechain: &side[..packet.side_count],
-                            frames: n,
-                            sample_rate: packet.rate,
-                        },
-                    );
+                    // Always hand the packet back: the owning processor is
+                    // blocked on it, and reports the panic on its own thread.
+                    let run = std::panic::AssertUnwindSafe(|| {
+                        let n = packet.slice.frames as usize;
+                        let side = [&packet.side[0][..n], &packet.side[1][..n]];
+                        let mut left = [0.; BLOCK];
+                        let mut right = [0.; BLOCK];
+                        packet.kernel.process(
+                            packet.slice,
+                            &packet.events,
+                            &mut AudioBlock {
+                                inputs: &[&packet.main[0][..n], &packet.main[1][..n]],
+                                outputs: &mut [&mut left[..n], &mut right[..n]],
+                                sidechain: &side[..packet.side_count],
+                                frames: n,
+                                sample_rate: packet.rate,
+                            },
+                        );
+                    });
+                    let failed = std::panic::catch_unwind(run).is_err();
+                    packet.panicked |= failed;
                     if result.send(packet).is_err() {
                         break;
                     }
@@ -203,9 +213,30 @@ struct CachedProcessor {
     usable: bool,
 }
 impl CachedProcessor {
+    /// Waits for the block in flight, if any. The packet stays absent only
+    /// when the audition worker is gone.
     fn retrieve(&mut self) {
         if self.packet.is_none() {
-            self.packet = Some(self.worker.done.recv().unwrap());
+            self.packet = self.worker.done.recv().ok();
+        }
+        if let Some(packet) = &self.packet
+            && !packet.panicked
+        {
+            self.latency = packet.kernel.latency_frames();
+        }
+    }
+    /// The wrapped kernel, unless it panicked on the audition worker or was
+    /// lost with it. `AudioKernel::process` cannot return an error, so the
+    /// failure is re-raised here for the graph executor to catch and report
+    /// as a kernel panic of this node.
+    fn take_packet(&mut self) -> Box<Packet> {
+        self.retrieve();
+        match self.packet.take() {
+            Some(packet) if !packet.panicked => packet,
+            packet => {
+                self.packet = packet;
+                panic!("audition processor {:?} failed on its worker", self.id)
+            }
         }
     }
 }
@@ -238,10 +269,16 @@ impl AudioKernel for CachedProcessor {
     }
     fn reset(&mut self, rate: u32) {
         self.retrieve();
-        self.packet.as_mut().unwrap().kernel.reset(rate);
-        if self.packet.as_ref().unwrap().rate != rate
-            || self.generation.load(Ordering::Acquire) != self.observed
-        {
+        // A failed kernel is left alone here and reported by the next `process`.
+        let rate_changed = match self.packet.as_mut() {
+            Some(packet) if !packet.panicked => {
+                packet.kernel.reset(rate);
+                self.latency = packet.kernel.latency_frames();
+                packet.rate != rate
+            }
+            _ => false,
+        };
+        if rate_changed || self.generation.load(Ordering::Acquire) != self.observed {
             self.pcm.0.clear();
             self.pcm.1.clear();
             self.stamps.clear();
@@ -251,8 +288,7 @@ impl AudioKernel for CachedProcessor {
         self.usable = true;
     }
     fn process(&mut self, t: TransportSlice, ev: &[GestureEvent], a: &mut AudioBlock<'_>) {
-        self.retrieve();
-        let mut packet = self.packet.take().unwrap();
+        let mut packet = self.take_packet();
         packet.rate = a.sample_rate;
         let generation = self.generation.load(Ordering::Acquire);
         if self.observed != generation {
@@ -385,7 +421,12 @@ impl AudioKernel for CachedProcessor {
             packet.rate = a.sample_rate;
             // Keep one real block in flight so live edits retain tails, voices and
             // host feedback. An opaque instance is never entered twice concurrently.
-            self.worker.send.send(packet).unwrap();
+            if let Err(mpsc::SendError(mut packet)) = self.worker.send.send(packet) {
+                // The audition worker is gone; `take_packet` reports it on
+                // the next block.
+                packet.panicked = true;
+                self.packet = Some(packet);
+            }
             a.outputs[0][..n].copy_from_slice(&self.pcm.0[offset..end]);
             a.outputs[1][..n].copy_from_slice(&self.pcm.1[offset..end]);
         } else {
