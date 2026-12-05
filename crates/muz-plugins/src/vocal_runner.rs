@@ -281,36 +281,40 @@ impl std::fmt::Display for VocalError {
                 write!(f, "cannot read `{}`: {source}", path.display())
             }
             Self::Config { path, problem } => {
-                write!(f, "vocal config `{}`: ", path.display())?;
+                let path = path.display();
                 match problem {
                     VocalConfigProblem::Unreadable { kind } => {
-                        write!(f, "cannot read file ({kind})")
+                        write!(f, "vocal config `{path}`: cannot read file ({kind})")
                     }
                     VocalConfigProblem::Parse { detail } => {
-                        write!(f, "invalid JSON: {detail}")
+                        write!(f, "vocal config `{path}`: invalid JSON: {detail}")
                     }
                     VocalConfigProblem::UnknownDefaultBackend { name, available } => {
                         if available.is_empty() {
-                            write!(f, "unknown default backend `{name}`")
+                            write!(f, "vocal config `{path}`: unknown default backend `{name}`")
                         } else {
                             write!(
                                 f,
-                                "unknown default backend `{name}`; available: {}",
+                                "vocal config `{path}`: unknown default backend `{name}`; available: {}",
                                 available.join(", ")
                             )
                         }
                     }
                     VocalConfigProblem::AmbiguousBackend { available } => write!(
                         f,
-                        "multiple vocal backends configured ({}); set `default_backend` or `$MZ_VOCAL_BACKEND`",
+                        "vocal config `{path}`: multiple vocal backends configured ({}); set `default_backend` or `$MZ_VOCAL_BACKEND`",
                         available.join(", ")
                     ),
                     VocalConfigProblem::EmptyCommand { name } => {
-                        write!(f, "backend `{name}` has an empty `command`")
+                        write!(
+                            f,
+                            "vocal config `{path}`: backend `{name}` has an empty `command`"
+                        )
                     }
-                    VocalConfigProblem::VoiceMissingField { voice, field } => {
-                        write!(f, "voice `{voice}` has no `{field}`")
-                    }
+                    VocalConfigProblem::VoiceMissingField { voice, field } => write!(
+                        f,
+                        "voice profile `{voice}` in vocal config `{path}` is missing required field `{field}`"
+                    ),
                 }
             }
         }

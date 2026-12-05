@@ -175,30 +175,37 @@ pub(crate) fn prepare_render(
 pub(crate) fn describe_section_render(output: &RenderOutput, sample_rate: u32) -> Option<String> {
     let section = output.section.as_deref()?;
     let seconds = |frame: u64| frame as f64 / f64::from(sample_rate);
-    let mut window = format!(
+    let window = format!(
         "frames {}..{} ({:.2}s..{:.2}s)",
         output.start_frame,
         output.end_frame,
         seconds(output.start_frame),
         seconds(output.end_frame)
     );
-    if output.tail_frames > 0 {
-        window.push_str(&format!(" plus a {:.2}s tail", seconds(output.tail_frames)));
-    }
+    let exact_tail = if output.tail_frames > 0 {
+        format!(", plus a {:.2}s tail", seconds(output.tail_frames))
+    } else {
+        String::new()
+    };
+    let preview_tail = if output.tail_frames > 0 {
+        format!(", plus a {:.2}s tail,", seconds(output.tail_frames))
+    } else {
+        String::new()
+    };
     Some(match output.exactness {
         Exactness::Exact {
             from_checkpoint: Some(frame),
         } => format!(
-            "section `{section}`: exact, {window} of the full render (resumed from the checkpoint at {:.2}s)",
+            "section `{section}`: exact, {window} of the full render{exact_tail} (resumed from the checkpoint at {:.2}s)",
             seconds(frame)
         ),
         Exactness::Exact {
             from_checkpoint: None,
         } => format!(
-            "section `{section}`: exact, {window} of the full render (rendered from the start of the piece)"
+            "section `{section}`: exact, {window} of the full render{exact_tail} (rendered from the start of the piece)"
         ),
         Exactness::Preview { from_frame } => format!(
-            "section `{section}`: preview, not exact: {window} rendered from a cold start at {:.2}s (frame {from_frame}); notes struck before then are re-attacked there and anything ringing from earlier is missing",
+            "section `{section}`: preview, not exact: {window}{preview_tail} rendered from a cold start at {:.2}s (frame {from_frame}); notes struck before then are re-attacked there and anything ringing from earlier is missing",
             seconds(from_frame)
         ),
     })
@@ -440,7 +447,7 @@ mod tests {
         };
         let text = describe_section_render(&output, 48_000).unwrap();
         assert!(
-            text.contains("(144.00s..148.80s) plus a 3.20s tail"),
+            text.contains("(144.00s..148.80s) of the full render, plus a 3.20s tail"),
             "{text}"
         );
     }

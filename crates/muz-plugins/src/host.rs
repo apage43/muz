@@ -294,7 +294,94 @@ pub enum PluginError {
 
 impl std::fmt::Display for PluginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            Self::MissingPluginReference => f.write_str("missing plugin alias, bundle id, or path"),
+            Self::UnknownAlias {
+                reference,
+                searched,
+            } => {
+                if searched.is_empty() {
+                    write!(
+                        f,
+                        "unknown plugin alias `{reference}` (no alias file configured)"
+                    )
+                } else {
+                    write!(f, "unknown plugin alias `{reference}`; searched ")?;
+                    for (i, path) in searched.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "`{}`", path.display())?;
+                    }
+                    Ok(())
+                }
+            }
+            Self::ConfigRead { path, kind } => {
+                write!(
+                    f,
+                    "could not read plugin alias file `{}` ({kind})",
+                    path.display()
+                )
+            }
+            Self::ConfigParse { path, detail } => {
+                write!(
+                    f,
+                    "invalid JSON in plugin alias file `{}`: {detail}",
+                    path.display()
+                )
+            }
+            Self::InvalidAlias {
+                reference,
+                config,
+                issue,
+            } => match issue {
+                AliasIssue::NotAnObject => write!(
+                    f,
+                    "invalid plugin alias `{reference}` in `{}`: entry must be a JSON object",
+                    config.display()
+                ),
+                AliasIssue::MissingPath => write!(
+                    f,
+                    "invalid plugin alias `{reference}` in `{}`: missing `path` field",
+                    config.display()
+                ),
+                AliasIssue::UnknownFormat => write!(
+                    f,
+                    "invalid plugin alias `{reference}` in `{}`: missing `format` and `path` does not end in `.clap` or `.vst3`",
+                    config.display()
+                ),
+                AliasIssue::InvalidField(field) => write!(
+                    f,
+                    "invalid plugin alias `{reference}` in `{}`: invalid `{field}` field",
+                    config.display()
+                ),
+            },
+            Self::ModuleMissing { path } => {
+                write!(f, "plugin module `{}` does not exist", path.display())
+            }
+            Self::NoPluginInModule { path } => {
+                write!(f, "no usable plugin found in `{}`", path.display())
+            }
+            Self::StateRead { path, kind } => {
+                write!(
+                    f,
+                    "could not read plugin state file `{}` ({kind})",
+                    path.display()
+                )
+            }
+            Self::UnknownParam { key } => write!(f, "unknown plugin parameter `{key}`"),
+            Self::AmbiguousParam { key } => {
+                write!(
+                    f,
+                    "ambiguous plugin parameter `{key}`; address one as `p<id>`"
+                )
+            }
+            Self::ReadOnlyParam { key } => write!(f, "plugin parameter `{key}` is read-only"),
+            Self::InvalidParamValue { key } => {
+                write!(f, "invalid value for plugin parameter `{key}`")
+            }
+            Self::Host(error) => error.fmt(f),
+        }
     }
 }
 

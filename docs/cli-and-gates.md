@@ -120,7 +120,7 @@ An external vocal backend renders a track one phrase at a time at 48 kHz. A phra
 
 `muz-gates` evaluates declared `check <target>: ...` rules and programmatic `check <bool_expr>` assertions, returning typed `GateMetric` records (`Pass`, `Info`, `Warn`, `Fail`) with optional source `location` and typed `detail` fields in `--json` output.
 
-- **Static `mz check <path>`** compiles the piece, lowers performed tones, verifies devices/patches, and runs static rules without rendering audio. On a desktop machine (debug-optimised build), the shipped examples check in roughly 10–50 ms.
+- **Static `mz check <path>`** compiles the piece, lowers performed tones, verifies devices/patches, and runs static rules without rendering audio. On a desktop machine, the shipped examples check well under a second.
 - **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
 - **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` `INFO` rows. `--save-baseline <path>` writes metrics JSON; `--baseline <path>` attaches per-metric `Delta` values.
 
@@ -192,15 +192,22 @@ Parity is not established for external third-party plugins or for device configu
 
 ### Library Resolution (`use "std/..."` & `use "packs/..."`)
 
-Imports starting with `std/` or `packs/` resolve in this order:
+Imports starting with `std/` or `packs/` look up a toolchain copy first:
 
-1. `$MZ_STD_DIR`
-2. Ancestor directories of the running `mz` executable
+1. `$MZ_STD_DIR` (checking `<rel>`, `std/<rel>`, and `<rel without std/>` when `$MZ_STD_DIR` points straight at `std/`)
+2. Ancestor directories of the running `mz` executable (up to 6 levels)
 3. `$XDG_DATA_HOME/mz` (default `~/.local/share/mz`)
 4. The copy of `std/` and `packs/*.mz` embedded inside the `mz` binary (extracted once to `$XDG_CACHE_HOME/mz/library/<digest>/`)
-5. The project directory, then the working directory and its ancestors
 
-An installed `mz` binary with no source checkout still compiles pieces that import `std/` or `packs/`. A project file placed at the same relative path as a library module is `E0370`; import cycles are `E0369`. Projects can live anywhere on disk.
+The toolchain copy wins; a different project file at the same relative path is reported as `E0370` instead of replacing it. Only when no toolchain copy exists does lookup continue through:
+
+5. The importing file's directory, then the project root
+6. Ancestor directories of the project root (up to 8 levels)
+7. The working directory and its ancestors (up to 8 levels)
+
+Any other `use` import resolves in this order: the importing file's directory, the project root, the project root's ancestors (up to 8 levels), `$MZ_STD_DIR`, the running `mz` executable's ancestors (up to 6 levels), the working directory and its ancestors (up to 8 levels), and `$XDG_DATA_HOME/mz`.
+
+An installed `mz` binary with no source checkout still compiles pieces that import `std/` or `packs/`. Import cycles are `E0369`. Projects can live anywhere on disk.
 
 ### XDG Directories
 
@@ -209,7 +216,7 @@ An installed `mz` binary with no source checkout still compiles pieces that impo
 | Purpose | Path |
 | --- | --- |
 | Installed sample packs (SFZ & multi-samples) | `$XDG_DATA_HOME/mz/packs/` (`~/.local/share/mz/packs/`) |
-| User configuration (`plugins.json`, `vocals.json`, `voices.json`) | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) — when `$MZ_PLUGIN_CONFIG` is unset, legacy `~/.config/muz/plugins.json` is also read after `plugins.json` |
+| User configuration (`plugins.json`, `vocals.json`, `voices.json`) | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) — `$MZ_PLUGIN_CONFIG` overrides `plugins.json` as the only plugin alias file read |
 | Bounded LRU external-plugin WavPack stem cache | `$XDG_CACHE_HOME/mz/stems/` (`~/.cache/mz/stems/`) |
 | Shared vocal phrase cache (`builtin/` holds built-in formant previews) | `$XDG_CACHE_HOME/mz/vocals/` (`~/.cache/mz/vocals/`; `$MZ_VOCAL_CACHE_DIR` overrides) |
 | Section-render `SnapshotBlob` checkpoints (keyed by prefix digest) | `$XDG_CACHE_HOME/mz/checkpoints/` (`~/.cache/mz/checkpoints/`) |

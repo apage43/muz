@@ -41,7 +41,7 @@ Core metrics emitted as typed `muz_types::GateMetric` (`CheckMetric`) records (p
 
 Every numeric rule honors its written comparator (`< x`, `> x`, or `a .. b`), and acoustic rules accept an optional `scope = full | section | any | "section" | "section#k"` argument.
 
-Exit statuses: `0` when all checks pass (compile warnings alone do not fail), `1` when any rule or assertion fails, `2` on usage errors (including malformed, duplicate, unreadable, non-48 kHz, or unreferenced `--reference` flags), `3` on compile errors, and `4` on render or runtime failures.
+Exit statuses: `0` when all checks pass (compile warnings alone do not fail), `1` when any rule or assertion fails, `2` on usage errors (including malformed, duplicate, or unreferenced `--reference` flags), `3` on compile errors, and `4` on render or runtime failures (including missing, unreadable, or non-48 kHz `--reference` WAVs).
 
 ### 2. Section Delta Comparison Table
 
@@ -91,7 +91,7 @@ Use `stem_null` whenever a change is expected to be **observationally equivalent
    ```
    - Without `--reference` for a target that declares `stem_null`, the rule reports an unevaluated `Warn` row.
    - A reference with a different frame count fails with a `Fail` row naming both frame counts.
-   - Passing `--reference` for a target with no `stem_null` rule, passing the same target twice, or giving an unreadable or non-48 kHz WAV exits `2` (usage error).
+   - Passing `--reference` for a target with no `stem_null` rule or passing the same target twice exits `2` (usage error); a missing, unreadable, or non-48 kHz reference WAV exits `4` (runtime failure).
 5. **Section-vs-full equivalence:** `--section <sec#k>` renders are sample-identical to the corresponding frames of the full render (state is restored from `$XDG_CACHE_HOME/mz/checkpoints/`, or the prefix is rendered and checkpointed), so a checkpointed section render nulls against the matching frame slice of the full render.
 6. **External plugins:** If an external CLAP/VST3 plugin is in the chain, note its `RenderHorizon::OpaqueCachedStem` status and pass `--fresh` on `mz render` when confirming uncached determinism (bypassing `$XDG_CACHE_HOME/mz/stems/`).
 

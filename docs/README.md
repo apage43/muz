@@ -5,3 +5,4 @@
 - [`mz` CLI, Rendering, Verification, & Interchange](cli-and-gates.md) — Subcommands, exit statuses, exact section renders, four-tier `RenderHorizon` caching, unified static and acoustic verification (`mz check` / `mz check --audio`), `DAWProject --strict`, `Muz2.clap`, and XDG paths.
 - [`mz desk` & Collaboration Reference](desk-and-collaboration.md) — Native GPU studio companion, `.muzdesk/` ULID store, bidirectional `Iso`/`Proj`/`Opaque` lenses, lease-fenced `mz-daemon` CAS operations, and telemetry.
 - [Composer Friction Protocol & Live Log](composer-friction.md) — Guidelines and active log for language or engine friction encountered while composing.
+- [`mz desk` Out-of-Process Live Engine Plan](desk-engine-process-plan.md) — Tabled (not scheduled) plan to move the desk's live playback engine into its own process.
