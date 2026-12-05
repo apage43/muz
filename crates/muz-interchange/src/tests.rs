@@ -227,7 +227,8 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
         (48_000_u32, vec![0.25_f32; 480], vec![-0.25_f32; 480]),
     )]);
     // The lead's timed glides reach its synth inside Muz2.clap as the host's
-    // stepped tuning values, not as the renderer's glide: the only loss.
+    // stepped tuning values, not as the renderer's glide, and the drum synth
+    // varies its hits by tone identity, which a host cannot carry.
     let Err(InterchangeError::StrictFidelityRejected(rejected)) =
         export_dawproject(&ws.topology, &ws.parts, &stems, &out, true)
     else {
@@ -238,11 +239,14 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
         .iter()
         .map(|i| (i.code.as_str(), i.node_path.as_str()))
         .collect();
-    assert_eq!(losses, [("note.glide_mapped", "lead")]);
+    assert_eq!(
+        losses,
+        [("note.glide_mapped", "lead"), ("note.tone_identity", "kit")]
+    );
     assert!(!out.exists());
     let report = export_dawproject(&ws.topology, &ws.parts, &stems, &out, false).unwrap();
     assert_eq!(report, rejected);
-    assert_eq!(report.issues.len(), ws.topology.devices.len() + 1);
+    assert_eq!(report.issues.len(), ws.topology.devices.len() + 2);
 
     let metadata = String::from_utf8(read_entry(&out, "metadata.xml")).unwrap();
     parse_xml(&metadata);

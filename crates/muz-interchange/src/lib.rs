@@ -19,6 +19,9 @@ use std::{
 mod W_clap_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
+mod W_clap_verify;
+#[cfg(test)]
+#[allow(non_snake_case)]
 mod X_interchange_tests;
 pub mod dawproject;
 pub mod device_state;

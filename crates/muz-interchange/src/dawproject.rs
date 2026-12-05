@@ -12,8 +12,9 @@ use crate::{
 use muz_perform::lower_to_gestures;
 use muz_score::{ExpressCurve, PartPerformanceData, PartScore, expression_lane_slot};
 use muz_types::{
-    AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceInstanceSpec, FidelitySeverity,
-    GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology, TempoCurve,
+    AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec,
+    FidelitySeverity, GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology,
+    TempoCurve,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -506,6 +507,11 @@ impl<'a> Builder<'a> {
             self.report.approximated("device.unhosted_patch", path);
         } else if instance.asset_path.is_some() {
             self.report.approximated("device.asset_external", path);
+        } else if instance.extra.as_deref().is_some_and(carries_kernel_spec) {
+            // The `Muz2.clap` state holds the device's parameters, voice
+            // mode, patch and asset path, but not the rack branches, kit,
+            // zones or procedural impulse response it was built with.
+            self.report.approximated("device.unhosted_spec", path);
         } else {
             self.report
                 .record("device.muz2_state", path, FidelitySeverity::Exact);
@@ -792,6 +798,9 @@ impl<'a> Builder<'a> {
     fn note_elements(&mut self, timeline: &PartTimeline, part_id: &str, target: ClipTarget) -> El {
         let spine = &self.topology.spine;
         let mut list = El::new("Notes").attr("id", self.ids.next());
+        if target.tone_seeded && !timeline.notes.is_empty() {
+            self.report.approximated("note.tone_identity", part_id);
+        }
         for note in &timeline.notes {
             let start = note.start();
             let first = note.segments[0];
@@ -856,10 +865,10 @@ impl<'a> Builder<'a> {
                 let next_onset = note.segments.get(index + 1).map(|s| s.onset);
                 let duration_s = (segment.release_s.0 - segment.onset_s.0).max(0.0);
                 for (lane, curve) in &meta.express {
-                    if expression_lane_slot(lane).is_none() {
+                    let Some(slot) = expression_lane_slot(lane) else {
                         // The renderer ignores lanes it does not know.
                         continue;
-                    }
+                    };
                     let Some((expression, unit)) = dawproject_expression(lane) else {
                         self.report.dropped("note.expression_unmapped", part_id);
                         continue;
@@ -891,6 +900,12 @@ impl<'a> Builder<'a> {
                             samples
                         }
                     };
+                    if target.consumes(slot) && samples.windows(2).any(|w| w[0].1 != w[1].1) {
+                        // The renderer steps a curve every 15 ms or so; a host
+                        // ramps between the points, so the device hears other
+                        // values.
+                        self.report.approximated("note.expression_ramped", part_id);
+                    }
                     let mut points = Vec::with_capacity(samples.len());
                     for (i, &(t, value)) in samples.iter().enumerate() {
                         let tick = if t == 0.0 {
@@ -979,8 +994,10 @@ impl<'a> Builder<'a> {
                         if MUZ2_RESERVED_CONTROLLERS.contains(&cc) {
                             self.report.approximated("gesture.cc_reserved", part_id);
                         }
-                        let steps = f64::from(value) * 127.0;
-                        if (steps - steps.round()).abs() > CC_TOLERANCE_STEPS {
+                        // A host sends the nearest 7-bit step, which
+                        // `Muz2.clap` reads back as `step / 127`.
+                        let step = (f64::from(value) * 127.0).round();
+                        if (step / 127.0) as f32 != value {
                             self.report.approximated("gesture.cc_quantized", part_id);
                         }
                     }
@@ -1294,7 +1311,18 @@ struct ClipTarget {
     muz2: bool,
     /// The native device reads CLAP tuning as its `tuning` lane.
     tuning_lane: bool,
+    /// Bit `n` set: the native device responds to expression lane `n`.
+    lanes: u8,
+    /// The native device varies each note from its tone identity.
+    tone_seeded: bool,
 }
+
+/// Built-in instruments whose kernels seed per-note variation (noise,
+/// ensemble jitter and detune) from the renderer's tone id. A host numbers
+/// the notes it sends itself, so `Muz2.clap` plays each note with another
+/// variation than the render.
+pub(crate) const TONE_SEEDED_DEVICES: [&str; 3] =
+    ["synth.bowed_string", "synth.drums", "synth.waveguide"];
 
 impl ClipTarget {
     fn of(instrument: Option<&DeviceInstanceSpec>) -> Self {
@@ -1303,16 +1331,45 @@ impl ClipTarget {
             muz2: native.is_some(),
             tuning_lane: native
                 .is_some_and(|d| muz2_tuning_is_lane(&d.spec.type_id, d.patch.as_ref())),
+            lanes: native.map_or(0, |d| {
+                let mask = |lanes: &[u16]| {
+                    lanes
+                        .iter()
+                        .filter(|&&lane| lane < 8)
+                        .fold(0, |mask, &lane| mask | 1 << lane)
+                };
+                match &d.patch {
+                    Some(program) => mask(&muz_kernels::patch_expression_lanes(program)),
+                    // A type the catalogue does not list may read any lane.
+                    None => muz_kernels::consumed_expression_lanes(&d.spec.type_id)
+                        .map_or(u8::MAX, mask),
+                }
+            }),
+            tone_seeded: native.is_some_and(|d| {
+                d.patch.is_none() && TONE_SEEDED_DEVICES.contains(&d.spec.type_id.as_str())
+            }),
         }
     }
 
     fn native(self) -> bool {
         self.muz2
     }
+
+    /// The native device responds to expression lane `slot`.
+    fn consumes(self, slot: u16) -> bool {
+        self.muz2 && slot < 8 && self.lanes & (1 << slot) != 0
+    }
 }
 
-/// Largest controller error accepted as exact, in 7-bit steps.
-const CC_TOLERANCE_STEPS: f64 = 1e-3;
+/// Whether `extra` holds data a built-in kernel is built from, which the
+/// `Muz2.clap` device state does not carry.
+fn carries_kernel_spec(extra: &DeviceExtraSpec) -> bool {
+    !extra.zones.is_empty()
+        || extra.procedural_ir.is_some()
+        || extra.sfz_options.is_some()
+        || extra.rack.is_some()
+        || extra.kit.is_some()
+}
 
 /// Same definition as the renderer's plugin host dispatch.
 fn is_external(device: &DeviceInstanceSpec) -> bool {
