@@ -3,16 +3,19 @@ use realfft::RealFftPlanner;
 use std::cell::OnceCell;
 use std::f64::consts::{PI, SQRT_2, TAU};
 
-/// Lowest level any decibel measurement reports. Digital silence and an empty
-/// spectral band read as this floor, and a ratio is held within plus or minus
-/// it, so finite audio always measures to a finite number.
+/// Lowest level any decibel measurement reports. The true peak of digital
+/// silence and an empty spectral band of a sounding render read as this floor,
+/// and a ratio is held within plus or minus it.
 pub const DB_FLOOR: f64 = -240.0;
 
 /// Stereo render measurements. The Welch spectrum is computed on the first band query.
 ///
-/// A render with a non-finite sample, with channels of different lengths or
-/// with a zero sample rate is not measurable: [`Self::is_valid`] is false and
-/// every measurement is NaN.
+/// An empty render, or one with a non-finite sample, with channels of
+/// different lengths or with a zero sample rate, is not measurable: [`Self::is_valid`] is false and
+/// every measurement is NaN. Measurements that silence leaves undefined
+/// (integrated loudness, loudness range, crest, mid/side ratio, band share,
+/// and the correlation of a silent channel) are NaN as well, so a rule on
+/// them fails instead of judging a stand-in number.
 pub struct AudioMeasurements<'a> {
     pub integrated_lufs: f64,
     pub lra_lu: f64,
@@ -29,6 +32,7 @@ pub struct AudioMeasurements<'a> {
 impl<'a> AudioMeasurements<'a> {
     pub fn new(left: &'a [f32], right: &'a [f32], sample_rate: u32) -> Self {
         let valid = sample_rate > 0
+            && !left.is_empty()
             && left.len() == right.len()
             && left.iter().chain(right).all(|sample| sample.is_finite());
         let mut measurements = Self {
@@ -64,15 +68,20 @@ impl<'a> AudioMeasurements<'a> {
             mid_power += (0.5 * (left + right)).powi(2);
             side_power += (0.5 * (left - right)).powi(2);
         }
+        // Silence has no loudness range, crest or mid/side balance: those stay
+        // NaN so a rule on them fails rather than passing on a made-up value.
+        if !measurements.integrated_lufs.is_finite() {
+            measurements.lra_lu = f64::NAN;
+        }
         let combined_power = mid_power + side_power;
         measurements.crest_db = if combined_power == 0.0 {
-            0.0
+            f64::NAN
         } else {
             let rms = (combined_power / left.len() as f64).sqrt();
             20.0 * (sample_peak / rms).log10()
         };
         measurements.mid_side_db = if combined_power == 0.0 {
-            0.0
+            f64::NAN
         } else {
             // A mono render has no side energy and an anti-phase one no mid energy.
             (10.0 * (mid_power / side_power).log10()).clamp(DB_FLOOR, -DB_FLOOR)
@@ -92,10 +101,16 @@ impl<'a> AudioMeasurements<'a> {
         if !self.valid || !low_hz.is_finite() || !high_hz.is_finite() || high_hz <= low_hz {
             return f64::NAN;
         }
-        self.spectrum
+        let band = self
+            .spectrum
             .get_or_init(|| Spectrum::welch(self.left, self.right, self.sample_rate))
-            .band_db(f64::from(low_hz), f64::from(high_hz))
-            .max(DB_FLOOR)
+            .band_db(f64::from(low_hz), f64::from(high_hz));
+        // `f64::max` would turn the NaN of silence into the floor.
+        if band.is_nan() {
+            band
+        } else {
+            band.max(DB_FLOOR)
+        }
     }
 
     pub fn ltas_third_octave_db(&self, center_hz: f32) -> f64 {
@@ -125,8 +140,9 @@ impl<'a> AudioMeasurements<'a> {
             left_power += left * left;
             right_power += right * right;
         }
+        // A silent channel has no correlation with anything.
         if left_power == 0.0 || right_power == 0.0 {
-            0.0
+            f64::NAN
         } else {
             (cross / (left_power * right_power).sqrt()).clamp(-1.0, 1.0)
         }
@@ -293,8 +309,9 @@ impl Spectrum {
     }
 
     fn band_db(&self, low_hz: f64, high_hz: f64) -> f64 {
+        // Silence has no spectrum to take a share of.
         if self.total == 0.0 {
-            return f64::NEG_INFINITY;
+            return f64::NAN;
         }
         let half = self.bin_hz / 2.0;
         let band: f64 = self

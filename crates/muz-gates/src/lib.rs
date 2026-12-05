@@ -910,3 +910,7 @@ mod verification;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod S_checks_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod S_checks_verify_tests;

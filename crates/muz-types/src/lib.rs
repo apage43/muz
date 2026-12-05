@@ -659,7 +659,8 @@ mod schema {
         PartNotOnOneTrack,
         /// No rendered audio was supplied for the target.
         NotRendered,
-        /// The render holds non-finite samples or channels of different lengths.
+        /// The render is empty, holds non-finite samples or has channels of
+        /// different lengths.
         InvalidAudio,
         /// The measurement is not a finite number (for example the loudness
         /// of silence).
