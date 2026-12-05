@@ -171,11 +171,9 @@ fn unreadable_sfz_dir_or_ir_is_an_asset_error_not_a_studio_synth() {
         .err()
         .unwrap();
     assert!(
-        matches!(&err, KernelError::SfzLoad {
-            program,
-            error: SfzLoadError::Parse(SfzParseError { kind: SfzParseErrorKind::NoRegions, .. }),
-            ..
-        } if program == &empty_dir),
+        matches!(&err, KernelError::SfzLoad { program, error, .. }
+            if program == &empty_dir && matches!(**error,
+                SfzLoadError::Parse(SfzParseError { kind: SfzParseErrorKind::NoRegions, .. }))),
         "{err:?}"
     );
     assert!(
@@ -189,11 +187,10 @@ fn unreadable_sfz_dir_or_ir_is_an_asset_error_not_a_studio_synth() {
         .unwrap();
     // The program parses; its region's sample is what is missing, and the error names it.
     assert!(
-        matches!(&err, KernelError::SfzLoad {
-            program,
-            error: SfzLoadError::Sample(SfzSampleError { sample, kind: ErrorKind::NotFound, .. }),
-            ..
-        } if program == &corrupt && sample.ends_with("nothing_here.wav")),
+        matches!(&err, KernelError::SfzLoad { program, error, .. }
+            if program == &corrupt && matches!(&**error,
+                SfzLoadError::Sample(SfzSampleError { sample, kind: ErrorKind::NotFound, .. })
+                    if sample.ends_with("nothing_here.wav"))),
         "{err:?}"
     );
 }

@@ -292,12 +292,10 @@ fn W_kernels_sfz_errors_name_the_missing_sample_and_the_malformed_include() {
     let err = instantiate_kernel(&with_asset("sampler.sfz", &ks, &[]), RATE)
         .err()
         .unwrap();
-    let KernelError::SfzLoad {
-        program,
-        error: SfzLoadError::Parse(parse),
-        ..
-    } = &err
-    else {
+    let KernelError::SfzLoad { program, error, .. } = &err else {
+        panic!("{err:?}");
+    };
+    let SfzLoadError::Parse(parse) = &**error else {
         panic!("{err:?}");
     };
     assert_eq!(program, &ks);
@@ -319,10 +317,9 @@ fn W_kernels_sfz_errors_name_the_missing_sample_and_the_malformed_include() {
         .err()
         .unwrap();
     assert!(
-        matches!(&err, KernelError::SfzLoad {
-            error: SfzLoadError::Sample(SfzSampleError { sample, .. }),
-            ..
-        } if sample.ends_with("piano_c4.wav")),
+        matches!(&err, KernelError::SfzLoad { error, .. }
+            if matches!(&**error, SfzLoadError::Sample(SfzSampleError { sample, .. })
+                if sample.ends_with("piano_c4.wav"))),
         "{err:?}"
     );
     assert!(
@@ -514,10 +511,7 @@ fn W_kernels_instrument_profile_reads_coverage_and_lanes_without_decoding() {
     std::fs::write(&broken, "<region> sample=a.wav\nvolume-1\n").unwrap();
     assert!(matches!(
         instrument_profile(&with_asset("sampler.sfz", &broken, &[])),
-        Err(KernelError::SfzLoad {
-            error: SfzLoadError::Parse(_),
-            ..
-        })
+        Err(KernelError::SfzLoad { error, .. }) if matches!(*error, SfzLoadError::Parse(_))
     ));
     assert!(matches!(
         instrument_profile(&instance("sampler.sfz")),

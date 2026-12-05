@@ -73,7 +73,7 @@ pub enum KernelError {
         path: String,
         type_id: String,
         program: PathBuf,
-        error: SfzLoadError,
+        error: Box<SfzLoadError>,
     },
     /// A parameter that has no meaning for this device as configured, set to a value other
     /// than its default: `waveform` on a `sampler.clean_strat` that plays an SFZ program (the
@@ -102,25 +102,22 @@ impl KernelError {
     /// machine (for example an uninstalled sample pack), as opposed to a
     /// malformed piece or a corrupt file.
     pub fn is_missing_external_asset(&self) -> bool {
-        matches!(
-            self,
-            Self::AssetLoad {
-                kind: io::ErrorKind::NotFound,
-                ..
-            } | Self::ZoneLoad {
-                kind: io::ErrorKind::NotFound,
-                ..
-            } | Self::SfzLoad {
-                error: SfzLoadError::Sample(SfzSampleError {
+        match self {
+            Self::AssetLoad { kind, .. } | Self::ZoneLoad { kind, .. } => {
+                *kind == io::ErrorKind::NotFound
+            }
+            Self::SfzLoad { error, .. } => matches!(
+                **error,
+                SfzLoadError::Sample(SfzSampleError {
                     kind: io::ErrorKind::NotFound,
                     ..
                 }) | SfzLoadError::Parse(SfzParseError {
                     kind: SfzParseErrorKind::IncludeNotFound,
                     ..
-                }),
-                ..
-            }
-        )
+                })
+            ),
+            _ => false,
+        }
     }
 
     /// The device path (`track.slot`) the error belongs to.
@@ -349,7 +346,7 @@ pub(crate) fn sfz_load_error(
         path: instance.path.clone(),
         type_id: device.type_id.into(),
         program: program.into(),
-        error,
+        error: Box::new(error),
     }
 }
 

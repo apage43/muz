@@ -45,7 +45,7 @@ fn decode_samples(
         .min(12)
         .min(paths.len());
     if workers < 2 {
-        return paths.iter().map(|p| decode(p)).collect();
+        return paths.iter().map(&decode).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {

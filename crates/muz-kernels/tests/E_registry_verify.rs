@@ -125,12 +125,10 @@ fn sfz_program_with_one_missing_region_sample_fails_whole() {
     let err = instantiate_kernel(&with_asset("sampler.sfz", s(&sfz)), RATE)
         .err()
         .unwrap();
-    let KernelError::SfzLoad {
-        program,
-        error: SfzLoadError::Sample(sample),
-        ..
-    } = &err
-    else {
+    let KernelError::SfzLoad { program, error, .. } = &err else {
+        panic!("{err:?}");
+    };
+    let SfzLoadError::Sample(sample) = &**error else {
         panic!("{err:?}");
     };
     assert_eq!(program, &sfz);
