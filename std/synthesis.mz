@@ -76,7 +76,7 @@ patch legato_lead(tone: Freq = 1.2kHz, sub_mix: Ratio = 30%, drive: Ratio = 20%)
 // Tempo-synced wavetable morph bass driven by `std/wavetables.mz::formant_bank()`.
 patch wavetable_bass(cutoff: Freq = 2.4kHz, morph_rate: Float = 0.5, warp_amt: Float = 0.25) : Instrument {
   let frames = wt.formant_bank(16, 128)
-  node beat_lfo_sig = osc.sine(tempo / 60.0 * morph_rate)
+  node beat_lfo_sig = osc.sine(tempo / 60bpm * 1Hz * morph_rate)
   node pos = clamp(0.5 + beat_lfo_sig * 0.45 + note.expression * 0.25, 0.0, 1.0)
   node wt_osc = wavetable(frames, freq = note.freq, position = pos, warp_mode = "bend", warp = warp_amt)
   node sub = osc.sine(note.freq)
