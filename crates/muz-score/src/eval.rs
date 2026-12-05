@@ -6102,7 +6102,12 @@ impl Evaluator {
                 }
                 let dev = branch.devices.get(usize::from(*d))?;
                 let idx = resolve_param_idx(&dev.spec, p)?;
-                let ps = dev.spec.params.iter().find(|x| x.index == idx)?;
+                // A parameter fixed when the device is built cannot be modulated.
+                let ps = dev
+                    .spec
+                    .params
+                    .iter()
+                    .find(|x| x.index == idx && x.automatable)?;
                 Some((idx, ps.id.clone(), self.param_unit(&dev.spec, ps)))
             });
             let (Some((branch_index, device_index, _)), Some((param, param_id, target_unit))) =
@@ -6116,6 +6121,7 @@ impl Evaluator {
                             dev.spec
                                 .params
                                 .iter()
+                                .filter(|p| p.automatable)
                                 .map(move |p| format!("{b}.{d}.{}", p.id))
                         })
                     })

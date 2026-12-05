@@ -4763,6 +4763,15 @@ fn build_session_topology(
             });
             continue;
         };
+        if let Some(fixed) = dev
+            .spec
+            .params
+            .iter()
+            .find(|p| p.index == pidx && !p.automatable)
+        {
+            diagnostics.push(fixed_param_automation(&mk, auto, &fixed.id, &dev.path));
+            continue;
+        }
         let (target_node, param) = (dev.node_id, pidx);
         let alias = alias.map(|(_, a)| a);
 
@@ -5202,6 +5211,33 @@ fn automation_windows(
 }
 
 /// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
+/// An `automate` aimed at a parameter that is fixed when its device is built
+/// (`ParamSpec::automatable` is false): the automation could never sound.
+/// Same code as automating a patch's compile-time parameter.
+fn fixed_param_automation(
+    file: &str,
+    auto: &AutomateDecl,
+    param: &str,
+    device: &str,
+) -> Diagnostic {
+    let span = match (auto.target_path.first(), auto.target_path.last()) {
+        (Some(first), Some(last)) => ByteSpan {
+            start: first.span.start,
+            end: last.span.end,
+        },
+        _ => auto.span,
+    };
+    Diagnostic {
+        code: "E0244".to_owned(),
+        severity: DiagnosticSeverity::Error,
+        file: file.to_owned(),
+        span,
+        message: format!(
+            "`{param}` of `{device}` is fixed when the device is built and cannot be automated; set it where the device is declared"
+        ),
+    }
+}
+
 fn automation_diagnostic(
     kind: crate::eval::EvalErrorKind,
     file: &str,
