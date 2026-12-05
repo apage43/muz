@@ -3,13 +3,19 @@
 
 use crate::eval::{
     ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, default_drum_midi, literal_bar_ticks, record_to_sample_zone,
+    PatternNote, PatternVal, Value, record_to_sample_zone,
     resolve_param_idx,
 };
-use crate::lyrics::{LyricMismatch, align_lyrics};
+use crate::binding::{
+    BindIssue, Binding, DeclKind, DepGraph, FreeVars, ModuleInput, Needs, NodeKey, PartRole,
+    Scopes, UseEdge, nearest, value_kind,
+};
+use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
+use crate::score_lower::{
+    self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
+};
 use crate::perf_meta::{
-    CheckAssertionResult, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    articulation_effect,
+    CheckAssertionResult, PartPerformanceData, PerformModifier,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
@@ -18,11 +24,11 @@ use muz_sema::{
 };
 use muz_syntax::*;
 use muz_types::{
-    AudioEdge, AutomationSegment, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
+    AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
     DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
     GateDecl as TypeGateDecl, GateRule, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
-    ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology, StrumDirection, TempoCurve,
-    TickSpan, TieFrom, TrackBinding, VoiceMode,
+    PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick, Seconds, SectionSpine, SendRoute,
+    SessionTopology, StrumDirection, TempoCurve, TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -240,12 +246,14 @@ pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>>
     let mut sources = BTreeMap::new();
     let mut import_map: BTreeMap<(PathBuf, String), PathBuf> = BTreeMap::new();
     let mut visited = BTreeSet::new();
+    let mut import_stack = Vec::new();
 
     for seed in seed_files {
         load_file_recursive(
             &seed,
             &root_dir,
             &mut visited,
+            &mut import_stack,
             &mut loaded_files,
             &mut sources,
             &mut import_map,
@@ -279,17 +287,19 @@ pub fn compile_source_str(file: &str, src: &str) -> Result<CompiledWorkspace, Ve
     compile_loaded_sources(root_dir, pb.clone(), vec![pb], sources)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_file_recursive(
     path: &Path,
     root_dir: &Path,
     visited: &mut BTreeSet<PathBuf>,
+    import_stack: &mut Vec<PathBuf>,
     loaded_files: &mut Vec<PathBuf>,
     sources: &mut BTreeMap<PathBuf, String>,
     import_map: &mut BTreeMap<(PathBuf, String), PathBuf>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(norm) {
+    if !visited.insert(norm.clone()) {
         return;
     }
     let src = match std::fs::read_to_string(path) {
@@ -304,37 +314,79 @@ fn load_file_recursive(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(root_dir);
+    let file = path.to_string_lossy().to_string();
 
+    import_stack.push(norm);
     for item in &parsed.file.items {
         if let Item::Use(u) = item {
-            if let Some(resolved) = resolve_import_path(&u.path, importer_dir, root_dir) {
-                import_map.insert((path.to_path_buf(), u.path.clone()), resolved.clone());
-                load_file_recursive(
-                    &resolved,
-                    root_dir,
-                    visited,
-                    loaded_files,
-                    sources,
-                    import_map,
-                    diagnostics,
+            let Some(found) = resolve_import(&u.path, importer_dir, root_dir) else {
+                diagnostics.push(
+                    BindIssue::ModuleNotLoaded {
+                        import: u.path.clone(),
+                    }
+                    .diagnostic(&file, u.span),
                 );
-            } else {
-                diagnostics.push(Diagnostic {
-                    code: "E0301".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: path.to_string_lossy().to_string(),
-                    span: u.span,
-                    message: format!("could not resolve imported `.mz` module `{}`", u.path),
-                });
+                continue;
+            };
+            if let Some(project_file) = &found.shadowed_by {
+                diagnostics.push(
+                    BindIssue::ShadowsStd {
+                        import: u.path.clone(),
+                        project_file: display_in_root(project_file, root_dir),
+                    }
+                    .diagnostic(&file, u.span),
+                );
             }
+            let resolved = found.path;
+            let resolved_norm =
+                std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+            if let Some(at) = import_stack.iter().position(|p| *p == resolved_norm) {
+                let mut chain: Vec<String> = import_stack[at..]
+                    .iter()
+                    .map(|p| display_in_root(p, root_dir))
+                    .collect();
+                chain.push(display_in_root(&resolved_norm, root_dir));
+                diagnostics.push(BindIssue::ImportCycle { chain }.diagnostic(&file, u.span));
+                continue;
+            }
+            import_map.insert((path.to_path_buf(), u.path.clone()), resolved.clone());
+            load_file_recursive(
+                &resolved,
+                root_dir,
+                visited,
+                import_stack,
+                loaded_files,
+                sources,
+                import_map,
+                diagnostics,
+            );
         }
     }
+    import_stack.pop();
 
     loaded_files.push(path.to_path_buf());
     sources.insert(path.to_path_buf(), src);
 }
 
-fn resolve_import_path(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<PathBuf> {
+/// `path` relative to the project root when it lies inside it.
+fn display_in_root(path: &Path, root_dir: &Path) -> String {
+    let root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    full.strip_prefix(&root)
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .to_string()
+}
+
+/// A resolved `use` path.
+pub(crate) struct ResolvedImport {
+    pub path: PathBuf,
+    /// A file of the project that sits where this `std/` or `packs/` import
+    /// would have resolved had the library not been found first.
+    pub shadowed_by: Option<PathBuf>,
+}
+
+fn resolve_import(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<ResolvedImport> {
     let mz_std_dir = std::env::var_os("MZ_STD_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -349,7 +401,7 @@ fn resolve_import_path(rel: &str, importer_dir: &Path, root_dir: &Path) -> Optio
                 .map(|h| PathBuf::from(h).join(".local").join("share"))
         })
         .map(|d| d.join("mz"));
-    resolve_import_path_with_env(
+    resolve_import_with_env(
         rel,
         importer_dir,
         root_dir,
@@ -360,6 +412,11 @@ fn resolve_import_path(rel: &str, importer_dir: &Path, root_dir: &Path) -> Optio
     )
 }
 
+fn resolve_import_path(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<PathBuf> {
+    resolve_import(rel, importer_dir, root_dir).map(|r| r.path)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_import_path_with_env(
     rel: &str,
     importer_dir: &Path,
@@ -369,6 +426,34 @@ pub(crate) fn resolve_import_path_with_env(
     cwd: Option<&Path>,
     xdg_data_root: Option<&Path>,
 ) -> Option<PathBuf> {
+    resolve_import_with_env(
+        rel,
+        importer_dir,
+        root_dir,
+        mz_std_dir,
+        current_exe,
+        cwd,
+        xdg_data_root,
+    )
+    .map(|r| r.path)
+}
+
+/// Whether `rel` names a library module (`std/...` or `packs/...`). Those
+/// resolve against the toolchain before the project, so a project file can
+/// never silently replace one.
+pub(crate) fn is_library_import(rel: &str) -> bool {
+    rel.starts_with("std/") || rel.starts_with("packs/")
+}
+
+pub(crate) fn resolve_import_with_env(
+    rel: &str,
+    importer_dir: &Path,
+    root_dir: &Path,
+    mz_std_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    cwd: Option<&Path>,
+    xdg_data_root: Option<&Path>,
+) -> Option<ResolvedImport> {
     let candidates: Vec<String> = if rel.ends_with(".mz") {
         vec![rel.to_owned()]
     } else {
@@ -384,16 +469,11 @@ pub(crate) fn resolve_import_path_with_env(
         None
     };
 
-    // Direct relative to the importing file first.
-    if let Some(found) = probe_dir(importer_dir) {
-        return Some(found);
-    }
-
-    // (a) Project `root_dir` and its ancestors.
-    if let Some(found) = probe_dir(root_dir) {
-        return Some(found);
-    }
-    if let Ok(mut cur) = std::fs::canonicalize(root_dir) {
+    // The importing file's directory, then the project root.
+    let probe_project = || probe_dir(importer_dir).or_else(|| probe_dir(root_dir));
+    // Ancestors of the project root.
+    let probe_root_ancestors = || {
+        let mut cur = std::fs::canonicalize(root_dir).ok()?;
         for _ in 0..8 {
             if let Some(found) = probe_dir(&cur) {
                 return Some(found);
@@ -402,11 +482,12 @@ pub(crate) fn resolve_import_path_with_env(
                 break;
             }
         }
-    }
-
-    // (b) `$MZ_STD_DIR` (checking `$MZ_STD_DIR/<rel>`, `$MZ_STD_DIR/std/<rel>`,
-    //     and `$MZ_STD_DIR/<rel without std/>` when `$MZ_STD_DIR` points directly at `std/`).
-    if let Some(std_dir) = mz_std_dir {
+        None
+    };
+    // `$MZ_STD_DIR` (checking `$MZ_STD_DIR/<rel>`, `$MZ_STD_DIR/std/<rel>`,
+    // and `$MZ_STD_DIR/<rel without std/>` when `$MZ_STD_DIR` points directly at `std/`).
+    let probe_std_dir = || {
+        let std_dir = mz_std_dir?;
         if let Some(found) = probe_dir(std_dir) {
             return Some(found);
         }
@@ -422,11 +503,12 @@ pub(crate) fn resolve_import_path_with_env(
                 }
             }
         }
-    }
-
-    // (c) `current_exe()` parent ancestors (up to 6 levels so `target/debug/mz`
-    //     and `target/debug/deps/<test>` automatically locate repo `{std,packs}`).
-    if let Some(exe) = current_exe {
+        None
+    };
+    // `current_exe()` parent ancestors (up to 6 levels so `target/debug/mz`
+    // and `target/debug/deps/<test>` automatically locate repo `{std,packs}`).
+    let probe_exe = || {
+        let exe = current_exe?;
         let mut bases = Vec::new();
         if let Ok(canon) = std::fs::canonicalize(exe) {
             bases.push(canon);
@@ -445,11 +527,11 @@ pub(crate) fn resolve_import_path_with_env(
                 }
             }
         }
-    }
-
-    // (d) Current working directory and its ancestors.
-    if let Some(cwd_path) = cwd {
-        let mut cur = cwd_path.to_path_buf();
+        None
+    };
+    // Current working directory and its ancestors.
+    let probe_cwd = || {
+        let mut cur = cwd?.to_path_buf();
         for _ in 0..8 {
             if let Some(found) = probe_dir(&cur) {
                 return Some(found);
@@ -458,16 +540,37 @@ pub(crate) fn resolve_import_path_with_env(
                 break;
             }
         }
+        None
+    };
+    // `$XDG_DATA_HOME/mz` or `~/.local/share/mz`.
+    let probe_xdg = || xdg_data_root.and_then(probe_dir);
+    let plain = |path: PathBuf| ResolvedImport {
+        path,
+        shadowed_by: None,
+    };
+
+    if is_library_import(rel) {
+        // The toolchain's copy wins; a different project file at the same
+        // path is reported instead of replacing it.
+        if let Some(path) = probe_std_dir().or_else(probe_exe).or_else(probe_xdg) {
+            let same =
+                |a: &Path, b: &Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
+            let shadowed_by = probe_project().filter(|local| !same(local, &path));
+            return Some(ResolvedImport { path, shadowed_by });
+        }
+        return probe_project()
+            .or_else(probe_root_ancestors)
+            .or_else(probe_cwd)
+            .map(plain);
     }
 
-    // (e) `$XDG_DATA_HOME/mz` or `~/.local/share/mz`.
-    if let Some(data_dir) = xdg_data_root
-        && let Some(found) = probe_dir(data_dir)
-    {
-        return Some(found);
-    }
-
-    None
+    probe_project()
+        .or_else(probe_root_ancestors)
+        .or_else(probe_std_dir)
+        .or_else(probe_exe)
+        .or_else(probe_cwd)
+        .or_else(probe_xdg)
+        .map(plain)
 }
 
 pub(crate) fn compile_loaded_sources(
@@ -485,6 +588,16 @@ pub(crate) fn compile_loaded_sources(
     )
 }
 
+/// What one compile pass produced.
+enum PassOutcome {
+    Done(Box<CompiledWorkspace>),
+    /// The piece has no `form`; its parts need this many bars.
+    Measured(u32),
+}
+
+/// Section end used while measuring a piece without `form`: nothing is cut.
+const OPEN_END: ScoreTick = ScoreTick(i64::MAX / 4);
+
 fn compile_loaded_sources_with_imports(
     root_dir: PathBuf,
     target_path: PathBuf,
@@ -492,13 +605,769 @@ fn compile_loaded_sources_with_imports(
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    let pass = |main_bars: Option<u32>| {
+        compile_pass(
+            &root_dir,
+            &target_path,
+            &loaded_files,
+            &sources,
+            &import_map,
+            main_bars,
+        )
+    };
+    match pass(None)? {
+        PassOutcome::Done(ws) => Ok(*ws),
+        // A piece without `form` is as long as its longest part. Compile again
+        // at that length so every section query and span agrees with it.
+        PassOutcome::Measured(bars) => match pass(Some(bars))? {
+            PassOutcome::Done(ws) => Ok(*ws),
+            PassOutcome::Measured(_) => unreachable!("a fixed length is not measured again"),
+        },
+    }
+}
+
+fn item_is_pub(item: &Item) -> bool {
+    match item {
+        Item::Asset(d) => d.is_pub,
+        Item::Let(d) => d.is_pub,
+        Item::Fn(d) => d.is_pub,
+        Item::Patch(d) => d.is_pub,
+        Item::Part(d) => d.is_pub,
+        Item::Track(d) => d.is_pub,
+        Item::Bus(d) => d.is_pub,
+        _ => false,
+    }
+}
+
+fn push_unique(diagnostics: &mut Vec<Diagnostic>, diag: Diagnostic) {
+    if !diagnostics.contains(&diag) {
+        diagnostics.push(diag);
+    }
+}
+
+/// Records `issue` as an error in `diagnostics` or as a warning on `eval`.
+fn report(
+    issue: BindIssue,
+    file: &str,
+    span: ByteSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+    eval: &mut Evaluator,
+) {
+    let diag = issue.diagnostic(file, span);
+    if diag.severity == DiagnosticSeverity::Warning {
+        push_unique(&mut eval.warnings, diag);
+    } else {
+        push_unique(diagnostics, diag);
+    }
+}
+
+/// The value a module alias evaluates to: the module's own declarations and
+/// its track and bus names.
+fn module_alias_value(eval: &Evaluator, scopes: &Scopes, target: &str) -> Value {
+    let mut out = BTreeMap::new();
+    if let (Some(scope), Some(env)) = (scopes.modules.get(target), eval.modules.get(target)) {
+        let names = scope.exports().map(|(n, _)| n).chain(scope.routing.iter());
+        for name in names {
+            if let Some(v) = env.get(name) {
+                out.insert(name.clone(), v.clone());
+            }
+        }
+    }
+    Value::module(out)
+}
+
+/// Binds what `mod_key` imports from the modules evaluated so far. With
+/// `only`, rebinds just what comes from that module.
+fn bind_imports(eval: &mut Evaluator, scopes: &Scopes, mod_key: &str, only: Option<&str>) {
+    let Some(scope) = scopes.modules.get(mod_key) else {
+        return;
+    };
+    for (name, binding) in &scope.names {
+        let value = match binding {
+            Binding::Import { origin } if only.is_none_or(|o| o == origin) => eval
+                .modules
+                .get(origin)
+                .and_then(|m| m.get(name))
+                .cloned(),
+            Binding::Own {
+                kind: DeclKind::Alias,
+                target: Some(target),
+                ..
+            } if only.is_none_or(|o| o == target) => {
+                Some(module_alias_value(eval, scopes, target))
+            }
+            _ => None,
+        };
+        if let Some(v) = value {
+            eval.module_env_mut(mod_key).insert(name.clone(), v);
+        }
+    }
+}
+
+/// 0 for a declaration without `in`, 1 for `in name`, 2 for `in name#k`.
+fn section_level(sr: Option<&SectionRef>) -> u8 {
+    match sr {
+        None => 0,
+        Some(s) if s.occurrence.is_none() => 1,
+        Some(_) => 2,
+    }
+}
+
+/// The section occurrences `sr` names.
+fn resolve_section_ref(spine: &FormSpine, sr: &SectionRef) -> Result<Vec<SectionSpine>, BindIssue> {
+    let prefix = format!("{}#", sr.name);
+    let all: Vec<&SectionSpine> = spine
+        .sections
+        .iter()
+        .filter(|s| s.id == sr.name || s.id.starts_with(&prefix))
+        .collect();
+    if all.is_empty() {
+        let names: BTreeSet<&str> = spine
+            .sections
+            .iter()
+            .map(|s| s.id.split('#').next().unwrap_or(&s.id))
+            .collect();
+        return Err(BindIssue::UnknownSection {
+            name: sr.name.clone(),
+            candidates: nearest(&sr.name, names),
+        });
+    }
+    let Some(k) = sr.occurrence else {
+        return Ok(all.into_iter().cloned().collect());
+    };
+    let target = format!("{}#{k}", sr.name);
+    match all.iter().find(|s| s.id == target) {
+        Some(s) => Ok(vec![(*s).clone()]),
+        None => Err(BindIssue::UnknownOccurrence {
+            name: sr.name.clone(),
+            occurrence: k,
+            count: all.len() as u32,
+        }),
+    }
+}
+
+/// Sections an `automate` declaration names; without one, the first section
+/// of the form (not the pickup).
+fn automation_sections(
+    spine: &FormSpine,
+    sr: Option<&SectionRef>,
+    mod_key: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<SectionSpine> {
+    match sr {
+        None => {
+            let skip = usize::from(spine.pickup_section().is_some());
+            spine.sections.get(skip).cloned().into_iter().collect()
+        }
+        Some(sr) => resolve_section_ref(spine, sr).unwrap_or_else(|issue| {
+            push_unique(diagnostics, issue.diagnostic(mod_key, sr.span));
+            Vec::new()
+        }),
+    }
+}
+
+/// The ticks of `[bars start..end]` (end bar not included) in a bar table, or
+/// `None` when the range is reversed, empty or outside the table.
+fn bar_window(bars: &[Bar], start_bar: u32, end_bar: u32) -> Option<TickSpan> {
+    if start_bar < 1 || end_bar <= start_bar || end_bar as usize - 1 > bars.len() {
+        return None;
+    }
+    let start = bars[start_bar as usize - 1].start;
+    let end = bars[end_bar as usize - 2].end;
+    Some(TickSpan { start, end })
+}
+
+/// The section holding `tick` and the number of the bar of `part` it falls in
+/// there, from 1. Past the end of the form, bars of the last section's final
+/// meter are counted on.
+fn bar_in_section(spine: &FormSpine, part: &str, tick: ScoreTick) -> Option<(String, u32)> {
+    let sec = spine
+        .section_at(tick)
+        .or_else(|| spine.sections.iter().rev().find(|s| s.span.start <= tick))?;
+    Some((sec.id.clone(), bar_counted_in(spine, part, sec, tick)))
+}
+
+/// Number of the bar of `part` holding `tick`, counted from the start of
+/// `sec` (from 1) and on past its end in its last bar's meter.
+fn bar_counted_in(spine: &FormSpine, part: &str, sec: &SectionSpine, tick: ScoreTick) -> u32 {
+    let bars = spine.part_bars(part, sec);
+    let fallback = Meter { beats: 4, unit: 4 };
+    BarLines::of_place(spine, part, sec.span.start, sec.span.end, bars.first().map_or(fallback, |b| b.meter))
+        .index_of(tick)
+        .max(0) as u32
+        + 1
+}
+
+/// Id of the section holding `tick`; music past the end belongs to the last one.
+fn section_id_at(spine: &FormSpine, tick: ScoreTick) -> Option<&str> {
+    spine
+        .sections
+        .iter()
+        .find(|s| tick >= s.span.start && tick < s.span.end)
+        .or_else(|| spine.sections.last().filter(|s| tick >= s.span.end))
+        .map(|s| s.id.as_str())
+}
+
+fn part_kind_name(kind: &PartKind) -> &'static str {
+    match kind {
+        PartKind::Poly => "Poly",
+        PartKind::Mono => "Mono",
+        PartKind::MonoLegato => "MonoLegato",
+        PartKind::PolyLegato => "PolyLegato",
+        PartKind::Drums => "Drums",
+        PartKind::Vocal { .. } => "Vocal",
+    }
+}
+
+/// The spine declarations seen so far, for reporting repeats.
+#[derive(Default)]
+struct SpineItems {
+    /// Item phrase to the file of its first declaration.
+    first: BTreeMap<String, String>,
+}
+
+impl SpineItems {
+    /// Records a declaration of `item`; reports it and returns `false` when
+    /// `item` was declared before.
+    fn declare(
+        &mut self,
+        item: String,
+        mod_key: &str,
+        span: ByteSpan,
+        root_dir: &Path,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        match self.first.get(&item) {
+            None => {
+                self.first.insert(item, mod_key.to_owned());
+                true
+            }
+            Some(first) => {
+                let first_file =
+                    (first != mod_key).then(|| display_in_root(Path::new(first), root_dir));
+                let issue = BindIssue::DuplicateSpine { item, first_file };
+                diagnostics.push(issue.diagnostic(mod_key, span));
+                false
+            }
+        }
+    }
+}
+
+/// Mutable state shared by every part declaration and override while lowering.
+struct PartLowering {
+    parts: BTreeMap<String, PartScore>,
+    part_performance: BTreeMap<String, PartPerformanceData>,
+    part_patterns: BTreeMap<String, PatternVal>,
+    part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>>,
+    /// Per part, voicings whose tie leads nowhere; they ring on.
+    ringing: BTreeMap<String, BTreeSet<DefId>>,
+    /// Where the written music ends; sizes a piece without `form`.
+    written_end: ScoreTick,
+}
+
+/// One override applied to one section occurrence.
+struct OverrideStep {
+    decl: usize,
+    section: SectionSpine,
+    window: TickSpan,
+    level: u8,
+    place: String,
+}
+
+/// Exposes a part as a first-class pattern value to every module of the piece.
+fn publish_part(
+    name: &str,
+    home: &str,
+    state: &PartLowering,
+    scopes: &Scopes,
+    eval: &mut Evaluator,
+) {
+    let Some(pv) = state.part_patterns.get(name).cloned() else {
+        return;
+    };
+    let pat_rc = Rc::new(pv);
+    eval.register_part_pattern(name, &pat_rc);
+    for (key, scope) in &scopes.modules {
+        let own = matches!(scope.names.get(name), Some(Binding::Own { .. }));
+        if (scope.is_project || key == home) && !own {
+            eval.module_env_mut(key)
+                .insert(name.to_owned(), Value::Pattern(pat_rc.clone()));
+        }
+    }
+}
+
+/// Reports what did not fit when a pattern was placed: notes past the end of
+/// the place, bars of rests past it, and degree notes with no chord.
+#[allow(clippy::too_many_arguments)]
+fn report_placement(
+    placed: &Placed,
+    written: i64,
+    span: TickSpan,
+    part: &str,
+    place: &str,
+    mod_key: &str,
+    src: ByteSpan,
+    spine: &FormSpine,
+    diagnostics: &mut Vec<Diagnostic>,
+    eval: &mut Evaluator,
+) {
+    // Rounding of uneven tuplets is not an overrun.
+    const TOLERANCE: i64 = 64;
+    let overrun = span.end != OPEN_END && span.start.0 + written > span.end.0 + TOLERANCE;
+    if placed.dropped_notes || overrun {
+        let fallback = spine
+            .meter_at(part, span.start)
+            .unwrap_or(Meter { beats: 4, unit: 4 });
+        let bars = BarLines::of_place(spine, part, span.start, span.end, fallback);
+        let issue = BindIssue::MusicPastSection {
+            part: part.to_owned(),
+            place: place.to_owned(),
+            written_bars: bars.count_before(ScoreTick(span.start.0 + written)),
+            place_bars: bars.count_before(span.end),
+            notes_lost: placed.dropped_notes,
+        };
+        report(issue, mod_key, src, diagnostics, eval);
+    }
+    if let Some(&tick) = placed.chordless.first()
+        && let Some(sec) = spine.section_at(tick)
+    {
+        let issue = BindIssue::DegreeWithoutChord {
+            part: part.to_owned(),
+            section: sec.id.clone(),
+            bar: bar_counted_in(spine, part, sec, tick),
+        };
+        report(issue, mod_key, src, diagnostics, eval);
+    }
+}
+
+/// Reports the problems collected while reading a part block's notation.
+fn report_score_issues(
+    issues: Vec<ScoreIssue>,
+    mod_key: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    eval: &mut Evaluator,
+) {
+    for ScoreIssue { span, kind } in issues {
+        match kind {
+            ScoreIssueKind::Eval(message) => push_unique(
+                diagnostics,
+                Diagnostic {
+                    code: "E0303".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mod_key.to_owned(),
+                    span,
+                    message,
+                },
+            ),
+            ScoreIssueKind::Bind(issue) => report(issue, mod_key, span, diagnostics, eval),
+        }
+    }
+}
+
+/// Lowers one part declaration. `ordinal` counts the earlier declarations of
+/// the same part; with the section occurrence it names each place for ids.
+#[allow(clippy::too_many_arguments)]
+fn lower_part_decl(
+    state: &mut PartLowering,
+    mod_key: &str,
+    p: &PartDecl,
+    ordinal: usize,
+    secs: &[SectionSpine],
+    levels: &BTreeMap<String, u8>,
+    open_end: bool,
+    spine: &FormSpine,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let vm = part_kind_to_voice_mode(&p.kind);
+    let level = section_level(p.section.as_ref());
+    // A more specific declaration of the same part owns its section occurrences.
+    let outranked = |tick: ScoreTick| {
+        section_id_at(spine, tick)
+            .and_then(|id| levels.get(id))
+            .is_some_and(|l| *l > level)
+    };
+    let entry = state
+        .parts
+        .entry(p.name.name.clone())
+        .or_insert_with(|| PartScore {
+            part_id: p.name.name.clone(),
+            events: Vec::new(),
+            syllables: Vec::new(),
+        });
+    let perf_entry = state
+        .part_performance
+        .entry(p.name.name.clone())
+        .or_default();
+    let ringing = state.ringing.entry(p.name.name.clone()).or_default();
+
+    if let Some(pat_expr) = &p.pattern_expr {
+        match eval.eval_in_module(mod_key, pat_expr, &BTreeMap::new()) {
+            Ok(Value::Pattern(pat)) => {
+                // Where the pattern is placed: the start of every section
+                // occurrence the declaration owns, or once across the form.
+                let mut places: Vec<(TickSpan, String, String)> = Vec::new();
+                if p.section.is_some() {
+                    for sec in secs {
+                        if !levels.get(&sec.id).is_some_and(|l| *l > level) {
+                            places.push((
+                                sec.span,
+                                format!("section `{}`", sec.id),
+                                format!("decl {ordinal} in {}", sec.id),
+                            ));
+                        }
+                    }
+                } else if let (Some(first), Some(last)) =
+                    (spine.sections.first(), spine.sections.last())
+                {
+                    let end = if open_end { OPEN_END } else { last.span.end };
+                    places.push((
+                        TickSpan {
+                            start: first.span.start,
+                            end,
+                        },
+                        "the form".to_owned(),
+                        format!("decl {ordinal} in the form"),
+                    ));
+                }
+                let mut sec_opts = VocalSynthOptions::default();
+                for m in &pat.modifiers {
+                    if let PerformModifier::Vibrato {
+                        rate_hz,
+                        depth_cents,
+                        delay_s,
+                    } = m
+                    {
+                        sec_opts.vibrato_rate_hz = Some(*rate_hz as f32);
+                        sec_opts.vibrato_depth_cents = Some(*depth_cents as f32);
+                        sec_opts.vibrato_delay_s = Some(*delay_s as f32);
+                    }
+                }
+                for sec in secs {
+                    record_section_voice_mode(
+                        &mut state.part_section_voice_modes,
+                        &p.name.name,
+                        SectionVoiceMode {
+                            section_id: sec.id.clone(),
+                            span: sec.span,
+                            voice_mode: vm.clone(),
+                            synth_opts: sec_opts.clone(),
+                        },
+                    );
+                }
+                // Modifiers belong to the declaration, not to each placement.
+                perf_entry.modifiers.extend(pat.modifiers.clone());
+                let mut first_place = true;
+                for (span, place, scope) in places {
+                    let placement = Placement {
+                        part: &p.name.name,
+                        scope: &scope,
+                        start: span.start,
+                        end: span.end,
+                        spine,
+                    };
+                    let placed = score_lower::place(&pat, &placement);
+                    report_placement(
+                        &placed,
+                        pat.span_ticks,
+                        span,
+                        &p.name.name,
+                        &place,
+                        mod_key,
+                        pat_expr.span,
+                        spine,
+                        diagnostics,
+                        eval,
+                    );
+                    let Placed {
+                        notes,
+                        gestures,
+                        events,
+                        metas,
+                        ringing: rings,
+                        ..
+                    } = placed;
+                    entry.events.extend(events.into_iter().filter(|ev| {
+                        let ScoreEvent::Voicing { at, .. } = ev;
+                        !outranked(*at)
+                    }));
+                    perf_entry.tone_meta.extend(metas);
+                    perf_entry.gestures.extend(gestures.iter().cloned());
+                    ringing.extend(rings);
+                    let filled = (span.start.0 + pat.span_ticks).min(span.end.0);
+                    state.written_end = state
+                        .written_end
+                        .max(ScoreTick(span.start.0 + pat.span_ticks));
+                    let chunk = PatternVal {
+                        notes: notes
+                            .into_iter()
+                            .filter(|n| !outranked(ScoreTick(n.at_ticks)))
+                            .collect(),
+                        span_ticks: filled,
+                        gestures,
+                        modifiers: if first_place {
+                            pat.modifiers.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    };
+                    first_place = false;
+                    merge_part_pattern(&mut state.part_patterns, &p.name.name, chunk);
+                }
+            }
+            Ok(other) => push_unique(
+                diagnostics,
+                BindIssue::NotAPattern {
+                    part: p.name.name.clone(),
+                    found: value_kind(&other),
+                }
+                .diagnostic(mod_key, pat_expr.span),
+            ),
+            Err(msg) => {
+                diagnostics.push(Diagnostic {
+                    code: "E0303".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mod_key.to_owned(),
+                    span: pat_expr.span,
+                    message: msg,
+                });
+            }
+        }
+        return;
+    }
+
+    // Spans this declaration is lowered into, with the sections each covers.
+    let mut chunks: Vec<(TickSpan, Vec<&SectionSpine>, String, String)> = Vec::new();
+    if p.section.is_none() {
+        // A block without `in` runs through the whole form.
+        if let (Some(first), Some(last)) = (spine.sections.first(), spine.sections.last()) {
+            let span = TickSpan {
+                start: first.span.start,
+                end: last.span.end,
+            };
+            chunks.push((
+                span,
+                spine.sections.iter().collect(),
+                "the form".to_owned(),
+                format!("decl {ordinal} in the form"),
+            ));
+        }
+    } else {
+        for sec in secs {
+            if levels.get(&sec.id).is_some_and(|l| *l > level) {
+                continue;
+            }
+            chunks.push((
+                sec.span,
+                vec![sec],
+                format!("section `{}`", sec.id),
+                format!("decl {ordinal} in {}", sec.id),
+            ));
+        }
+    }
+    let lyrics = if chunks.is_empty() {
+        None
+    } else {
+        resolve_part_lyrics(&p.body, mod_key, eval).unwrap_or_else(|d| {
+            push_unique(diagnostics, d);
+            None
+        })
+    };
+    for (span, covered, place, scope) in chunks {
+        let local_meter = spine
+            .meter_at(&p.name.name, span.start)
+            .or(covered.first().map(|s| s.meter))
+            .unwrap_or(Meter { beats: 4, unit: 4 });
+        let mut written = span.start;
+        let lowered = lower_part_body(
+            &p.name.name,
+            &p.body,
+            lyrics.as_ref(),
+            span.start,
+            if open_end { OPEN_END } else { span.end },
+            local_meter,
+            spine,
+            mod_key,
+            eval,
+            &scope,
+            &place,
+            diagnostics,
+            &mut written,
+        );
+        state.written_end = state.written_end.max(written);
+        for sec in covered {
+            record_section_voice_mode(
+                &mut state.part_section_voice_modes,
+                &p.name.name,
+                SectionVoiceMode {
+                    section_id: sec.id.clone(),
+                    span: sec.span,
+                    voice_mode: vm.clone(),
+                    synth_opts: lowered.vocal_opts.clone(),
+                },
+            );
+        }
+        entry.events.extend(lowered.events.into_iter().filter(|ev| {
+            let ScoreEvent::Voicing { at, .. } = ev;
+            !outranked(*at)
+        }));
+        entry.syllables.extend(
+            lowered
+                .syllables
+                .into_iter()
+                .filter(|s| !outranked(s.span.start)),
+        );
+        perf_entry.modifiers.extend(lowered.perf.modifiers);
+        perf_entry.tone_meta.extend(lowered.perf.tone_meta);
+        perf_entry.gestures.extend(lowered.perf.gestures);
+        ringing.extend(lowered.ringing);
+        let mut pat_chunk = lowered.pattern;
+        pat_chunk
+            .notes
+            .retain(|n| !outranked(ScoreTick(n.at_ticks)));
+        merge_part_pattern(&mut state.part_patterns, &p.name.name, pat_chunk);
+    }
+}
+
+/// Applies one override step. `ordinal` counts the earlier overrides of the
+/// same part; it names the place for ids.
+#[allow(clippy::too_many_arguments)]
+fn apply_override(
+    state: &mut PartLowering,
+    mod_key: &str,
+    ov: &OverrideDecl,
+    step: &OverrideStep,
+    ordinal: usize,
+    part_voice_modes: &BTreeMap<String, VoiceMode>,
+    spine: &FormSpine,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let sec = &step.section;
+    let (win_start, win_end) = (step.window.start, step.window.end);
+    let entry = state
+        .parts
+        .entry(ov.part.name.clone())
+        .or_insert_with(|| PartScore {
+            part_id: ov.part.name.clone(),
+            events: Vec::new(),
+            syllables: Vec::new(),
+        });
+    let perf_entry = state
+        .part_performance
+        .entry(ov.part.name.clone())
+        .or_default();
+    entry.events.retain(|ev| match ev {
+        ScoreEvent::Voicing { at, .. } => *at < win_start || *at >= win_end,
+    });
+    let local_meter = spine
+        .meter_at(&ov.part.name, win_start)
+        .unwrap_or(sec.meter);
+    let mut written = win_start;
+    let scope = format!("override {ordinal} in {}", sec.id);
+    let lyrics = resolve_part_lyrics(&ov.body, mod_key, eval).unwrap_or_else(|d| {
+        push_unique(diagnostics, d);
+        None
+    });
+    let lowered = lower_part_body(
+        &ov.part.name,
+        &ov.body,
+        lyrics.as_ref(),
+        win_start,
+        win_end,
+        local_meter,
+        spine,
+        mod_key,
+        eval,
+        &scope,
+        &step.place,
+        diagnostics,
+        &mut written,
+    );
+    let ov_opts = lowered.vocal_opts;
+    if !ov_opts.is_empty() {
+        let enclosing = state
+            .part_section_voice_modes
+            .get(&ov.part.name)
+            .and_then(|list| {
+                list.iter()
+                    .rev()
+                    .find(|s| win_start >= s.span.start && win_start < s.span.end)
+                    .cloned()
+            });
+        let mut base_vm = enclosing
+            .as_ref()
+            .map(|s| s.voice_mode.clone())
+            .or_else(|| part_voice_modes.get(&ov.part.name).cloned())
+            .unwrap_or(VoiceMode::Poly);
+        if let Some(ref ov_voice) = ov_opts.voice
+            && !ov_voice.is_empty()
+        {
+            let mode = match &base_vm {
+                VoiceMode::Vocal { mode, .. } => *mode,
+                _ => muz_types::VocalMode::Melody,
+            };
+            base_vm = VoiceMode::Vocal {
+                voice: ov_voice.clone(),
+                mode,
+            };
+        }
+        let mut merged_opts = enclosing.map(|s| s.synth_opts).unwrap_or_default();
+        merged_opts.merge_from(&ov_opts);
+        record_section_voice_mode(
+            &mut state.part_section_voice_modes,
+            &ov.part.name,
+            SectionVoiceMode {
+                section_id: sec.id.clone(),
+                span: TickSpan {
+                    start: win_start,
+                    end: win_end,
+                },
+                voice_mode: base_vm,
+                synth_opts: merged_opts,
+            },
+        );
+    }
+    entry.events.extend(lowered.events);
+    perf_entry.modifiers.extend(lowered.perf.modifiers);
+    perf_entry.tone_meta.extend(lowered.perf.tone_meta);
+    perf_entry.gestures.extend(lowered.perf.gestures);
+    state
+        .ringing
+        .entry(ov.part.name.clone())
+        .or_default()
+        .extend(lowered.ringing);
+    // The words sung in the window go with the notes it replaces, whether or
+    // not the override brings words of its own.
+    entry
+        .syllables
+        .retain(|s| s.span.start < win_start || s.span.start >= win_end);
+    entry.syllables.extend(lowered.syllables);
+    let pv_entry = state.part_patterns.entry(ov.part.name.clone()).or_default();
+    pv_entry
+        .notes
+        .retain(|n| n.at_ticks < win_start.0 || n.at_ticks >= win_end.0);
+    pv_entry.notes.extend(lowered.pattern.notes);
+    pv_entry.notes.sort_by_key(|n| n.at_ticks);
+    pv_entry.gestures.extend(lowered.pattern.gestures);
+    pv_entry.recompute_span();
+}
+
+fn compile_pass(
+    root_dir: &Path,
+    target_path: &Path,
+    loaded_files: &[PathBuf],
+    sources: &BTreeMap<PathBuf, String>,
+    import_map: &BTreeMap<(PathBuf, String), PathBuf>,
+    main_bars: Option<u32>,
+) -> Result<PassOutcome, Vec<Diagnostic>> {
     let mut query_db = QueryDb::new();
     let mut diagnostics = Vec::new();
     let mut analyses: Vec<(PathBuf, ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
     let mut patches: BTreeMap<String, CompiledPatch> = BTreeMap::new();
     let mut assets: BTreeMap<String, String> = BTreeMap::new();
 
-    for path in &loaded_files {
+    for path in loaded_files {
         let src = sources.get(path).map(String::as_str).unwrap_or("");
         let key = path.to_string_lossy().to_string();
         let analysis = query_db.set_source(&key, src).clone();
@@ -529,8 +1398,8 @@ fn compile_loaded_sources_with_imports(
     let mut tail_decl: Option<(String, TailDecl)> = None;
     let mut meter_decl: Option<(String, MeterDecl)> = None;
     let mut tempo_decl: Option<(String, TempoDecl)> = None;
-    let mut key_decl: Option<KeyDecl> = None;
-    let mut form_decl: Option<FormDecl> = None;
+    let mut key_decl: Option<(String, KeyDecl)> = None;
+    let mut form_decl: Option<(String, FormDecl)> = None;
     let mut harmonies: Vec<(String, HarmonyDecl)> = Vec::new();
     let mut part_decls: Vec<(String, PartDecl)> = Vec::new();
     let mut override_decls: Vec<(String, OverrideDecl)> = Vec::new();
@@ -539,19 +1408,74 @@ fn compile_loaded_sources_with_imports(
     let mut automate_decls: Vec<(String, AutomateDecl)> = Vec::new();
     let mut mute_decls: Vec<(String, MuteDecl)> = Vec::new();
     let mut check_decls: Vec<(String, CheckDecl)> = Vec::new();
+    // Each spine declaration, and each section's entry in one, is written
+    // once; the first is kept and every other one reported.
+    let mut spine_items = SpineItems::default();
 
     for (path, analysis) in &analyses {
         let mod_key = path.to_string_lossy().to_string();
+        let mut once = |item: String, span: ByteSpan, diags: &mut Vec<Diagnostic>| {
+            spine_items.declare(item, &mod_key, span, root_dir, diags)
+        };
         for item in &analysis.ast.items {
+            if item_is_pub(item) {
+                diagnostics.push(BindIssue::PubRemoved.diagnostic(&mod_key, item.span()));
+            }
             match item {
                 Item::Piece(p) => piece_name = p.name.name.clone(),
-                Item::Pickup(p) => pickup_decl = Some((mod_key.clone(), p.clone())),
-                Item::Tail(t) => tail_decl = Some((mod_key.clone(), t.clone())),
-                Item::Meter(m) => meter_decl = Some((mod_key.clone(), m.clone())),
-                Item::Tempo(t) => tempo_decl = Some((mod_key.clone(), t.clone())),
-                Item::Key(k) => key_decl = Some(k.clone()),
-                Item::Form(f) => form_decl = Some(f.clone()),
-                Item::Harmony(h) => harmonies.push((mod_key.clone(), h.clone())),
+                Item::Pickup(p) => {
+                    if once("`pickup`".into(), p.span, &mut diagnostics) {
+                        pickup_decl = Some((mod_key.clone(), p.clone()));
+                    }
+                }
+                Item::Tail(t) => {
+                    if once("`tail`".into(), t.span, &mut diagnostics) {
+                        tail_decl = Some((mod_key.clone(), t.clone()));
+                    }
+                }
+                Item::Meter(m) => {
+                    if once("`meter`".into(), m.span, &mut diagnostics) {
+                        meter_decl = Some((mod_key.clone(), m.clone()));
+                    }
+                    for o in &m.overrides {
+                        let target = o.section.display_key();
+                        let item = match (o.at_bar, &o.at_offset) {
+                            (Some(bar), _) => format!("the meter change at bar {bar} of `{target}`"),
+                            (None, Some(_)) => continue,
+                            (None, None) => format!("the meter of `{target}`"),
+                        };
+                        once(item, o.span, &mut diagnostics);
+                    }
+                }
+                Item::Tempo(t) => {
+                    if once("`tempo`".into(), t.span, &mut diagnostics) {
+                        tempo_decl = Some((mod_key.clone(), t.clone()));
+                    }
+                    for o in &t.overrides {
+                        let item = format!("the tempo of `{}`", o.section.display_key());
+                        once(item, o.span, &mut diagnostics);
+                    }
+                }
+                Item::Key(k) => {
+                    if once("`key`".into(), k.span, &mut diagnostics) {
+                        key_decl = Some((mod_key.clone(), k.clone()));
+                    }
+                    for o in &k.overrides {
+                        let item = format!("the key of `{}`", o.section.display_key());
+                        once(item, o.span, &mut diagnostics);
+                    }
+                }
+                Item::Form(f) => {
+                    if once("`form`".into(), f.span, &mut diagnostics) {
+                        form_decl = Some((mod_key.clone(), f.clone()));
+                    }
+                }
+                Item::Harmony(h) => {
+                    let item = format!("the `harmony` of `{}`", h.section.display_key());
+                    if once(item, h.span, &mut diagnostics) {
+                        harmonies.push((mod_key.clone(), h.clone()));
+                    }
+                }
                 Item::Part(p) => part_decls.push((mod_key.clone(), p.clone())),
                 Item::Override(o) => override_decls.push((mod_key.clone(), o.clone())),
                 Item::Track(tr) => track_decls.push((mod_key.clone(), tr.clone())),
@@ -564,8 +1488,135 @@ fn compile_loaded_sources_with_imports(
         }
     }
 
+    // Resolve every `use` to a loaded module, tell project modules from
+    // library ones, and work out what each name means in each module.
+    let module_keys: Vec<String> = analyses
+        .iter()
+        .map(|(p, _)| p.to_string_lossy().to_string())
+        .collect();
+    let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for ((path, _), key) in analyses.iter().zip(&module_keys) {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        canonical_to_key.insert(canon, key.clone());
+    }
+    let key_index: BTreeMap<&str, usize> = module_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    let mut module_uses: Vec<Vec<(UseEdge, bool)>> = Vec::with_capacity(analyses.len());
+    for (i, (path, analysis)) in analyses.iter().enumerate() {
+        let mod_key = &module_keys[i];
+        let importer_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(root_dir);
+        let mut edges = Vec::new();
+        for item in &analysis.ast.items {
+            let Item::Use(u) = item else { continue };
+            let target = import_map
+                .get(&(path.clone(), u.path.clone()))
+                .cloned()
+                .or_else(|| resolve_import_path(&u.path, importer_dir, root_dir))
+                .map(|p| {
+                    let c = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                    canonical_to_key
+                        .get(&c)
+                        .cloned()
+                        .unwrap_or_else(|| p.to_string_lossy().to_string())
+                });
+            match target.as_deref().and_then(|t| key_index.get(t).copied()) {
+                Some(ti) if ti < i => edges.push((
+                    UseEdge {
+                        alias: u.alias.clone(),
+                        target: module_keys[ti].clone(),
+                    },
+                    is_library_import(&u.path),
+                )),
+                Some(ti) => {
+                    let name = |k: &str| display_in_root(Path::new(k), root_dir);
+                    let chain = vec![name(mod_key), name(&module_keys[ti]), name(mod_key)];
+                    diagnostics.push(BindIssue::ImportCycle { chain }.diagnostic(mod_key, u.span));
+                }
+                None => diagnostics.push(
+                    BindIssue::ModuleNotLoaded {
+                        import: u.path.clone(),
+                    }
+                    .diagnostic(mod_key, u.span),
+                ),
+            }
+        }
+        module_uses.push(edges);
+    }
+    // Imports are loaded before their importers, so walking backwards sees
+    // every importer of a module before the module itself.
+    let mut library: BTreeSet<String> = BTreeSet::new();
+    for i in (0..analyses.len()).rev() {
+        let from_library = library.contains(&module_keys[i]);
+        for (edge, library_path) in &module_uses[i] {
+            if from_library || *library_path {
+                library.insert(edge.target.clone());
+            }
+        }
+    }
+    let spine_path = root_dir.join("spine.mz");
+    let spine_index = analyses.iter().position(|(p, _)| *p == spine_path);
+    let mut spine_deps: BTreeSet<usize> = BTreeSet::new();
+    let mut stack: Vec<usize> = spine_index.into_iter().collect();
+    while let Some(i) = stack.pop() {
+        for (edge, _) in &module_uses[i] {
+            if let Some(&ti) = key_index.get(edge.target.as_str())
+                && spine_deps.insert(ti)
+            {
+                stack.push(ti);
+            }
+        }
+    }
+    // Only part of the project is loaded when one file is compiled beside its
+    // `spine.mz`; a sibling file may declare what this one refers to.
+    let partial_project = spine_index.is_some() && !target_path.is_dir() && target_path != spine_path;
+    let module_inputs: Vec<ModuleInput<'_>> = analyses
+        .iter()
+        .enumerate()
+        .map(|(i, (_, analysis))| {
+            let is_project = !library.contains(&module_keys[i]);
+            let sees_spine = spine_index
+                .is_some_and(|si| is_project && si < i && !spine_deps.contains(&i));
+            ModuleInput {
+                key: module_keys[i].clone(),
+                items: &analysis.ast.items,
+                uses: module_uses[i].iter().map(|(e, _)| e.clone()).collect(),
+                is_project,
+                implicit_spine: spine_index
+                    .filter(|_| sees_spine)
+                    .map(|si| module_keys[si].clone()),
+            }
+        })
+        .collect();
+    let scopes = Scopes::build(&module_inputs, &mut diagnostics);
+    // Parts read as values anywhere: by other parts, `let`s, checks or routing.
+    let mut parts_read: BTreeSet<String> = BTreeSet::new();
+    for input in &module_inputs {
+        for item in input.items {
+            let mut free = FreeVars::default();
+            free.item(item);
+            scopes.check_uses(&input.key, &free, &mut diagnostics);
+            parts_read.extend(
+                free.names
+                    .keys()
+                    .filter(|n| scopes.reads_part(&input.key, n))
+                    .cloned(),
+            );
+        }
+    }
+    let dep_graph = DepGraph::build(&scopes, &module_inputs);
+
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
     // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
-    let mut eval = Evaluator::new(root_dir.clone());
+    let mut eval = Evaluator::new(root_dir.to_path_buf());
     // Track, bus and part ids of every loaded file are routing names from the
     // start, so forward and cross-file references resolve.
     for (_, analysis) in &analyses {
@@ -585,7 +1636,9 @@ fn compile_loaded_sources_with_imports(
         form_decl.as_ref(),
         &harmonies,
         &part_decls,
+        main_bars,
         &mut eval,
+        None,
     ));
     let declared_meters = eval
         .spine
@@ -595,50 +1648,17 @@ fn compile_loaded_sources_with_imports(
         .chain(part_decls.iter().filter_map(|(_, p)| p.body.local_meter))
         .chain([eval.default_meter]);
     eval.declared_bar_ticks = declared_meters.map(|m| m.bar_ticks().0).collect();
-    let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut deferred_lets: Vec<(String, LetDecl)> = Vec::new();
+    // `let` bindings that read a part wait until that part is lowered.
+    let mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)> = Vec::new();
+    // `let` bindings without a value: their own error or that of one they read.
+    let mut failed_lets: BTreeSet<NodeKey> = BTreeSet::new();
 
     for (path, analysis) in &analyses {
         let mod_key = path.to_string_lossy().to_string();
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        canonical_to_key.insert(canon, mod_key.clone());
         eval.current_module = mod_key.clone();
 
-        // Bind `use` imports first
-        for item in &analysis.ast.items {
-            if let Item::Use(u) = item {
-                let target_mod_key = import_map
-                    .get(&(path.clone(), u.path.clone()))
-                    .and_then(|p| {
-                        let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                        canonical_to_key
-                            .get(&c)
-                            .cloned()
-                            .or_else(|| Some(p.to_string_lossy().to_string()))
-                    })
-                    .or_else(|| {
-                        let importer_dir = path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or(&root_dir);
-                        resolve_import_path(&u.path, importer_dir, &root_dir)
-                            .map(|p| p.to_string_lossy().to_string())
-                    });
-                if let Some(tkey) = target_mod_key {
-                    if let Some(exports) = eval.modules.get(&tkey).cloned() {
-                        if let Some(alias) = &u.alias {
-                            eval.module_env_mut(&mod_key)
-                                .insert(alias.name.clone(), Value::module(exports));
-                        } else {
-                            let env = eval.module_env_mut(&mod_key);
-                            for (k, v) in exports {
-                                env.insert(k, v);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Bind `use` imports and what the spine shares first
+        bind_imports(&mut eval, &scopes, &mod_key, None);
 
         // Bind `asset` declarations
         let mut mod_asset_names = BTreeSet::new();
@@ -682,23 +1702,63 @@ fn compile_loaded_sources_with_imports(
         }
 
         let mut deferred_patches: Vec<&PatchDecl> = Vec::new();
-        let mut defer_remaining_lets = false;
+        // A `let` is evaluated once every `let` of this module it reads has a
+        // value, so one that reads a later one waits for it and one that
+        // fails holds back only the bindings that read it.
+        let mut evaluated: BTreeSet<String> = BTreeSet::new();
+        let mut waiting: Vec<&LetDecl> = Vec::new();
+        let eval_let = |ld: &LetDecl,
+                        eval: &mut Evaluator,
+                        evaluated: &mut BTreeSet<String>,
+                        failed: &mut BTreeSet<NodeKey>,
+                        diagnostics: &mut Vec<Diagnostic>|
+         -> bool {
+            let key = (mod_key.clone(), ld.name.name.clone());
+            if dep_graph.lets_read_by(&key).any(|dep| failed.contains(dep)) {
+                failed.insert(key);
+                return true;
+            }
+            let ready = dep_graph
+                .lets_read_by(&key)
+                .filter(|(m, _)| *m == mod_key)
+                .all(|(_, n)| evaluated.contains(n));
+            if !ready {
+                return false;
+            }
+            match eval.eval_let(ld) {
+                Ok(v) => {
+                    eval.module_env_mut(&mod_key)
+                        .insert(ld.name.name.clone(), v);
+                    evaluated.insert(ld.name.name.clone());
+                }
+                Err(msg) => {
+                    failed.insert(key);
+                    diagnostics.push(Diagnostic {
+                        code: "E0302".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: mod_key.clone(),
+                        span: ld.span,
+                        message: msg,
+                    });
+                }
+            }
+            true
+        };
         for item in &analysis.ast.items {
             match item {
                 Item::Let(ld) => {
-                    if defer_remaining_lets {
-                        deferred_lets.push((mod_key.clone(), ld.clone()));
-                    } else {
-                        match eval.eval_let(ld) {
-                            Ok(v) => {
-                                eval.module_env_mut(&mod_key)
-                                    .insert(ld.name.name.clone(), v);
-                            }
-                            Err(_) => {
-                                defer_remaining_lets = true;
-                                deferred_lets.push((mod_key.clone(), ld.clone()));
-                            }
-                        }
+                    let key = (mod_key.clone(), ld.name.name.clone());
+                    if dep_graph.is_deferred_let(&key) {
+                        let needs = dep_graph.needs_of_let(&key);
+                        deferred_lets.push((key, ld.clone(), needs));
+                    } else if !eval_let(
+                        ld,
+                        &mut eval,
+                        &mut evaluated,
+                        &mut failed_lets,
+                        &mut diagnostics,
+                    ) {
+                        waiting.push(ld);
                     }
                 }
                 Item::Patch(pd) => {
@@ -755,10 +1815,32 @@ fn compile_loaded_sources_with_imports(
                         form_decl.as_ref(),
                         &harmonies,
                         &part_decls,
+                        main_bars,
                         &mut eval,
+                        None,
                     ));
                 }
                 _ => {}
+            }
+        }
+        // Bindings that read a later `let` of this module.
+        while !waiting.is_empty() {
+            let before = waiting.len();
+            waiting.retain(|ld| {
+                !eval_let(
+                    ld,
+                    &mut eval,
+                    &mut evaluated,
+                    &mut failed_lets,
+                    &mut diagnostics,
+                )
+            });
+            if waiting.len() == before {
+                let names = waiting.iter().map(|ld| ld.name.name.clone()).collect();
+                diagnostics.push(
+                    BindIssue::DependencyCycle { names }.diagnostic(&mod_key, waiting[0].name.span),
+                );
+                break;
             }
         }
 
@@ -822,30 +1904,6 @@ fn compile_loaded_sources_with_imports(
         return Err(diagnostics);
     }
 
-    // Determine primary module key (the last loaded file — the target piece/part file)
-    let primary_mod_key = analyses
-        .last()
-        .map(|(p, _)| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    // Also share spine.mz exports with the primary module if spine.mz was auto-loaded
-    if analyses.len() >= 2 {
-        let first_key = analyses[0].0.to_string_lossy().to_string();
-        if analyses[0]
-            .0
-            .file_name()
-            .and_then(|s| s.to_str())
-            == Some("spine.mz")
-        {
-            if let Some(spine_exports) = eval.modules.get(&first_key).cloned() {
-                let penv = eval.module_env_mut(&primary_mod_key);
-                for (k, v) in spine_exports {
-                    penv.entry(k).or_insert(v);
-                }
-            }
-        }
-    }
-
     // Phase 3: Finalize `FormSpine` now that all module `let`/`fn` declarations are bound
     let mut spine = build_form_spine(
         pickup_decl.as_ref(),
@@ -856,22 +1914,81 @@ fn compile_loaded_sources_with_imports(
         form_decl.as_ref(),
         &harmonies,
         &part_decls,
+        main_bars,
         &mut eval,
+        Some(&mut diagnostics),
     );
     eval.spine = Some(spine.clone());
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    // A piece without `form` is first lowered open-ended to measure it.
+    let open_end = form_decl.is_none() && main_bars.is_none();
 
-    // Phase 4: Register part-local polymetric / polychordal overrides
+    // Phase 4: Resolve where each part declaration goes and register part-local
+    // polymetric / polychordal overrides
     let mut part_voice_modes: BTreeMap<String, VoiceMode> = BTreeMap::new();
-    let mut part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>> = BTreeMap::new();
+    let mut part_order: Vec<String> = Vec::new();
+    let mut decl_sections: Vec<Vec<SectionSpine>> = Vec::with_capacity(part_decls.len());
+    let mut part_levels: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
+    let mut first_kind: BTreeMap<String, PartKind> = BTreeMap::new();
+    let mut placed_at: BTreeSet<(String, String, u8)> = BTreeSet::new();
     for (mod_key, p) in &part_decls {
-        part_voice_modes.insert(p.name.name.clone(), part_kind_to_voice_mode(&p.kind));
+        let secs = match &p.section {
+            None => spine.sections.clone(),
+            Some(sr) => resolve_section_ref(&spine, sr).unwrap_or_else(|issue| {
+                diagnostics.push(issue.diagnostic(mod_key, sr.span));
+                Vec::new()
+            }),
+        };
+        if !part_order.contains(&p.name.name) {
+            part_order.push(p.name.name.clone());
+        }
+        let vm = part_kind_to_voice_mode(&p.kind);
+        let first = first_kind
+            .entry(p.name.name.clone())
+            .or_insert_with(|| p.kind.clone());
+        let both_vocal = matches!(
+            (&*first, &p.kind),
+            (PartKind::Vocal { .. }, PartKind::Vocal { .. })
+        );
+        if !both_vocal && part_kind_to_voice_mode(first) != vm {
+            diagnostics.push(
+                BindIssue::ConflictingVoiceModes {
+                    part: p.name.name.clone(),
+                    first: part_kind_name(first).to_owned(),
+                    second: part_kind_name(&p.kind).to_owned(),
+                }
+                .diagnostic(mod_key, p.name.span),
+            );
+        }
+        part_voice_modes.insert(p.name.name.clone(), vm);
+        let level = section_level(p.section.as_ref());
+        let levels = part_levels.entry(p.name.name.clone()).or_default();
+        for sec in &secs {
+            let l = levels.entry(sec.id.clone()).or_insert(level);
+            *l = (*l).max(level);
+            // Two declarations at one level in one place both sound.
+            if !placed_at.insert((p.name.name.clone(), sec.id.clone(), level)) {
+                let issue = BindIssue::DuplicatePartPlacement {
+                    part: p.name.name.clone(),
+                    section: sec.id.clone(),
+                };
+                report(issue, mod_key, p.name.span, &mut diagnostics, &mut eval);
+            }
+        }
         if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
-            let matching_secs = matching_sections(&spine, p.section.as_ref());
-            for sec in matching_secs {
+            for sec in &secs {
                 let local_meter = p.body.local_meter;
-                let bar_ticks = local_meter.unwrap_or(sec.meter).bar_ticks();
                 let local_harmony = if let Some((bars, rep)) = &p.body.local_harmony {
-                    lower_harmony_for_span(bars, *rep, sec.span, bar_ticks, mod_key, &mut eval)
+                    lower_harmony_for_bars(
+                        bars,
+                        *rep,
+                        &sec.bars_in(local_meter),
+                        mod_key,
+                        &mut eval,
+                        Some(&mut diagnostics),
+                    )
                 } else {
                     Vec::new()
                 };
@@ -884,277 +2001,289 @@ fn compile_loaded_sources_with_imports(
                 );
             }
         }
+        decl_sections.push(secs);
     }
 
-    // Phase 5: Lower all `PartDecl`s (both block body & `part x = expr`) and `OverrideDecl`s
-    let mut parts: BTreeMap<String, PartScore> = BTreeMap::new();
-    let mut part_performance: BTreeMap<String, PartPerformanceData> = BTreeMap::new();
-    let mut part_patterns: BTreeMap<String, PatternVal> = BTreeMap::new();
-    let mut next_def_id: u64 = 1;
-
-    for (mod_key, p) in &part_decls {
-        let vm = part_kind_to_voice_mode(&p.kind);
-        let entry = parts
-            .entry(p.name.name.clone())
-            .or_insert_with(|| PartScore {
-                part_id: p.name.name.clone(),
-                events: Vec::new(),
-                syllables: Vec::new(),
-            });
-        let perf_entry = part_performance.entry(p.name.name.clone()).or_default();
-
-        if let Some(pat_expr) = &p.pattern_expr {
-            match eval.eval_in_module(mod_key, pat_expr, &BTreeMap::new()) {
-                Ok(Value::Pattern(pat)) => {
-                    let secs = matching_sections(&spine, p.section.as_ref());
-                    let offset = p
-                        .section
-                        .as_ref()
-                        .and_then(|_| secs.first().map(|s| s.span.start))
-                        .unwrap_or(ScoreTick::ZERO);
-                    let mut sec_opts = VocalSynthOptions::default();
-                    for m in &pat.modifiers {
-                        if let PerformModifier::Vibrato {
-                            rate_hz,
-                            depth_cents,
-                            delay_s,
-                        } = m
-                        {
-                            sec_opts.vibrato_rate_hz = Some(*rate_hz as f32);
-                            sec_opts.vibrato_depth_cents = Some(*depth_cents as f32);
-                            sec_opts.vibrato_delay_s = Some(*delay_s as f32);
-                        }
-                    }
-                    for sec in &secs {
-                        record_section_voice_mode(
-                            &mut part_section_voice_modes,
-                            &p.name.name,
-                            SectionVoiceMode {
-                                section_id: sec.id.clone(),
-                                span: sec.span,
-                                voice_mode: vm.clone(),
-                                synth_opts: sec_opts.clone(),
-                            },
+    // Resolve each override to the bars it replaces, most general first so a
+    // `section#k` override lands on top of a `section` one.
+    let mut override_steps: BTreeMap<String, Vec<OverrideStep>> = BTreeMap::new();
+    for (j, (mod_key, ov)) in override_decls.iter().enumerate() {
+        let secs = match resolve_section_ref(&spine, &ov.section) {
+            Ok(secs) => secs,
+            Err(issue) => {
+                diagnostics.push(issue.diagnostic(mod_key, ov.section.span));
+                continue;
+            }
+        };
+        if !part_voice_modes.contains_key(&ov.part.name) {
+            let issue = BindIssue::UnknownPart {
+                name: ov.part.name.clone(),
+                role: PartRole::OverrideTarget,
+                candidates: nearest(&ov.part.name, part_order.iter().map(String::as_str)),
+                partial_project,
+            };
+            report(issue, mod_key, ov.part.span, &mut diagnostics, &mut eval);
+            continue;
+        }
+        let level = section_level(Some(&ov.section));
+        for sec in secs {
+            let (window, place) = match &ov.bars {
+                Some(r) => {
+                    let bars = spine.part_bars(&ov.part.name, &sec);
+                    let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
+                        push_unique(
+                            &mut diagnostics,
+                            BindIssue::BadBarRange {
+                                start_bar: r.start_bar,
+                                end_bar: r.end_bar,
+                                section: sec.id.clone(),
+                                section_bars: bars.len() as u32,
+                            }
+                            .diagnostic(mod_key, r.span),
                         );
-                    }
-                    let (evs, metas, gestures) =
-                        lower_pattern_to_events(&pat, offset, &mut next_def_id);
-                    entry.events.extend(evs);
-                    perf_entry.tone_meta.extend(metas);
-                    perf_entry.gestures.extend(gestures);
-                    perf_entry.modifiers.extend(pat.modifiers.clone());
-
-                    let mut shifted_pat = Rc::unwrap_or_clone(pat);
-                    if offset.0 > 0 {
-                        for n in &mut shifted_pat.notes {
-                            n.at_ticks += offset.0;
-                        }
-                    }
-                    merge_part_pattern(&mut part_patterns, &p.name.name, shifted_pat);
+                        continue;
+                    };
+                    (
+                        window,
+                        format!(
+                            "bars {}..{} of section `{}`",
+                            r.start_bar, r.end_bar, sec.id
+                        ),
+                    )
                 }
-                Ok(_) => {}
+                None => (sec.span, format!("section `{}`", sec.id)),
+            };
+            let steps = override_steps.entry(ov.part.name.clone()).or_default();
+            let clash = steps.iter().any(|s| {
+                s.level == level
+                    && s.section.id == sec.id
+                    && s.window.start < window.end
+                    && window.start < s.window.end
+            });
+            if clash {
+                push_unique(
+                    &mut diagnostics,
+                    BindIssue::OverlappingOverrides {
+                        part: ov.part.name.clone(),
+                        section: sec.id.clone(),
+                    }
+                    .diagnostic(mod_key, ov.span),
+                );
+                continue;
+            }
+            steps.push(OverrideStep {
+                decl: j,
+                section: sec,
+                window,
+                level,
+                place,
+            });
+        }
+    }
+    for steps in override_steps.values_mut() {
+        steps.sort_by_key(|s| (s.level, s.decl, s.window.start));
+    }
+    if !diagnostics.is_empty() && !open_end {
+        return Err(diagnostics);
+    }
+
+    // Phase 5: Lower every part (its `PartDecl`s, block body or `part x = expr`,
+    // then its `OverrideDecl`s) and evaluate the `let` bindings that read parts,
+    // each as soon as what it reads is ready.
+    let mut part_needs: BTreeMap<String, Needs> = BTreeMap::new();
+    for (mod_key, p) in &part_decls {
+        let mut free = FreeVars::default();
+        free.part_decl(p);
+        let needs = dep_graph.needs_of(&scopes, mod_key, &free);
+        let entry = part_needs.entry(p.name.name.clone()).or_default();
+        entry.parts.extend(needs.parts);
+        entry.lets.extend(needs.lets);
+    }
+    for (mod_key, ov) in &override_decls {
+        let mut free = FreeVars::default();
+        free.part_body(&ov.body);
+        let needs = dep_graph.needs_of(&scopes, mod_key, &free);
+        if let Some(entry) = part_needs.get_mut(&ov.part.name) {
+            entry.parts.extend(needs.parts);
+            entry.lets.extend(needs.lets);
+        }
+    }
+    // A later declaration of a part may read what the part holds so far.
+    for (name, needs) in &mut part_needs {
+        needs.parts.remove(name);
+    }
+
+    let mut state = PartLowering {
+        parts: BTreeMap::new(),
+        part_performance: BTreeMap::new(),
+        part_patterns: BTreeMap::new(),
+        part_section_voice_modes: BTreeMap::new(),
+        ringing: BTreeMap::new(),
+        written_end: ScoreTick::ZERO,
+    };
+    let mut pending_parts: Vec<String> = part_order.clone();
+    let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
+    let mut done_lets: BTreeSet<NodeKey> = BTreeSet::new();
+    let mut let_failed = false;
+    loop {
+        let mut progressed = false;
+        let mut i = 0;
+        while i < deferred_lets.len() {
+            let (_, _, needs) = &deferred_lets[i];
+            let ready = needs.parts.iter().all(|p| lowered_parts.contains(p))
+                && needs.lets.iter().all(|l| done_lets.contains(l));
+            if !ready {
+                i += 1;
+                continue;
+            }
+            let (key, ld, _) = deferred_lets.remove(i);
+            progressed = true;
+            match eval.eval_let_in_module(&key.0, &ld) {
+                Ok(v) => {
+                    eval.module_env_mut(&key.0).insert(ld.name.name.clone(), v);
+                    for importer in &module_keys {
+                        bind_imports(&mut eval, &scopes, importer, Some(&key.0));
+                    }
+                    done_lets.insert(key);
+                }
                 Err(msg) => {
+                    let_failed = true;
                     diagnostics.push(Diagnostic {
-                        code: "E0303".to_owned(),
+                        code: "E0302".to_owned(),
                         severity: DiagnosticSeverity::Error,
-                        file: mod_key.clone(),
-                        span: pat_expr.span,
+                        file: key.0.clone(),
+                        span: ld.span,
                         message: msg,
                     });
                 }
             }
-        } else {
-            let secs = matching_sections(&spine, p.section.as_ref());
-            let lyrics = resolve_part_lyrics(&p.body, mod_key, &mut eval)
-                .unwrap_or_else(|d| {
-                    diagnostics.push(d);
-                    None
-                });
-            for sec in secs {
-                let local_meter = spine
-                    .meter_at(&p.name.name, sec.span.start)
-                    .unwrap_or(sec.meter);
-                let (evs, syls, perf_chunk, pat_chunk, sec_opts) = lower_part_body(
-                    &p.name.name,
-                    &p.body,
-                    lyrics.as_ref(),
-                    sec.span.start,
-                    sec.span.end,
-                    local_meter,
-                    &spine,
-                    mod_key,
-                    &mut eval,
-                    &mut next_def_id,
-                );
-                record_section_voice_mode(
-                    &mut part_section_voice_modes,
-                    &p.name.name,
-                    SectionVoiceMode {
-                        section_id: sec.id.clone(),
-                        span: sec.span,
-                        voice_mode: vm.clone(),
-                        synth_opts: sec_opts,
-                    },
-                );
-                entry.events.extend(evs);
-                entry.syllables.extend(syls);
-                perf_entry.modifiers.extend(perf_chunk.modifiers);
-                perf_entry.tone_meta.extend(perf_chunk.tone_meta);
-                perf_entry.gestures.extend(perf_chunk.gestures);
-                merge_part_pattern(&mut part_patterns, &p.name.name, pat_chunk);
-            }
         }
-
-        // Expose the part as a first-class Pattern value in its defining module & primary module!
-        if let Some(pv) = part_patterns.get(&p.name.name).cloned() {
-            let pat_rc = Rc::new(pv);
-            eval.register_part_pattern(&p.name.name, &pat_rc);
-            eval.module_env_mut(mod_key)
-                .insert(p.name.name.clone(), Value::Pattern(pat_rc.clone()));
-            eval.module_env_mut(&primary_mod_key)
-                .insert(p.name.name.clone(), Value::Pattern(pat_rc));
-        }
-    }
-
-    for (mod_key, ov) in &override_decls {
-        let secs = matching_sections(&spine, Some(&ov.section));
-        let lyrics = resolve_part_lyrics(&ov.body, mod_key, &mut eval).unwrap_or_else(|d| {
-            diagnostics.push(d);
-            None
-        });
-        for sec in secs {
-            let bar_ticks = spine
-                .meter_at(&ov.part.name, sec.span.start)
-                .unwrap_or(sec.meter)
-                .bar_ticks();
-            let (win_start, win_end) = match &ov.bars {
-                Some(r) => {
-                    let s = ScoreTick(
-                        sec.span.start.0 + (r.start_bar.saturating_sub(1) as i64) * bar_ticks.0,
-                    );
-                    let e = ScoreTick(
-                        sec.span.start.0 + (r.end_bar.saturating_sub(1) as i64) * bar_ticks.0,
-                    );
-                    (s, e.max(s))
-                }
-                None => (sec.span.start, sec.span.end),
-            };
-            let entry = parts
-                .entry(ov.part.name.clone())
-                .or_insert_with(|| PartScore {
-                    part_id: ov.part.name.clone(),
-                    events: Vec::new(),
-                    syllables: Vec::new(),
-                });
-            let perf_entry = part_performance.entry(ov.part.name.clone()).or_default();
-            entry.events.retain(|ev| match ev {
-                ScoreEvent::Voicing { at, .. } => *at < win_start || *at >= win_end,
+        let mut i = 0;
+        while i < pending_parts.len() {
+            let name = &pending_parts[i];
+            let ready = part_needs.get(name).is_none_or(|needs| {
+                needs.parts.iter().all(|p| lowered_parts.contains(p))
+                    && needs.lets.iter().all(|l| done_lets.contains(l))
             });
-            let local_meter = spine
-                .meter_at(&ov.part.name, win_start)
-                .unwrap_or(sec.meter);
-            let (evs, syls, perf_chunk, ov_pat_chunk, ov_opts) = lower_part_body(
-                &ov.part.name,
-                &ov.body,
-                lyrics.as_ref(),
-                win_start,
-                win_end,
-                local_meter,
-                &spine,
-                mod_key,
-                &mut eval,
-                &mut next_def_id,
-            );
-            if !ov_opts.is_empty() {
-                let enclosing = part_section_voice_modes.get(&ov.part.name).and_then(|list| {
-                    list.iter()
-                        .rev()
-                        .find(|s| win_start >= s.span.start && win_start < s.span.end)
-                        .cloned()
-                });
-                let mut base_vm = enclosing
-                    .as_ref()
-                    .map(|s| s.voice_mode.clone())
-                    .or_else(|| part_voice_modes.get(&ov.part.name).cloned())
-                    .unwrap_or(VoiceMode::Poly);
-                if let Some(ref ov_voice) = ov_opts.voice
-                    && !ov_voice.is_empty()
-                {
-                    let mode = match &base_vm {
-                        VoiceMode::Vocal { mode, .. } => *mode,
-                        _ => muz_types::VocalMode::Melody,
-                    };
-                    base_vm = VoiceMode::Vocal {
-                        voice: ov_voice.clone(),
-                        mode,
-                    };
+            if !ready {
+                i += 1;
+                continue;
+            }
+            let name = pending_parts.remove(i);
+            progressed = true;
+            let no_levels = BTreeMap::new();
+            let levels = part_levels.get(&name).unwrap_or(&no_levels);
+            let mut ordinal = 0;
+            for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
+                if p.name.name != name {
+                    continue;
                 }
-                let mut merged_opts = enclosing.map(|s| s.synth_opts).unwrap_or_default();
-                merged_opts.merge_from(&ov_opts);
-                record_section_voice_mode(
-                    &mut part_section_voice_modes,
-                    &ov.part.name,
-                    SectionVoiceMode {
-                        section_id: sec.id.clone(),
-                        span: TickSpan {
-                            start: win_start,
-                            end: win_end,
-                        },
-                        voice_mode: base_vm,
-                        synth_opts: merged_opts,
-                    },
+                lower_part_decl(
+                    &mut state,
+                    mod_key,
+                    p,
+                    ordinal,
+                    &decl_sections[idx],
+                    levels,
+                    open_end,
+                    &spine,
+                    &mut eval,
+                    &mut diagnostics,
                 );
+                publish_part(&name, mod_key, &state, &scopes, &mut eval);
+                ordinal += 1;
             }
-            entry.events.extend(evs);
-            perf_entry.modifiers.extend(perf_chunk.modifiers);
-            perf_entry.tone_meta.extend(perf_chunk.tone_meta);
-            perf_entry.gestures.extend(perf_chunk.gestures);
-            if !syls.is_empty() {
-                entry
-                    .syllables
-                    .retain(|s| s.span.start < win_start || s.span.start >= win_end);
-                entry.syllables.extend(syls);
+            for step in override_steps.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
+                let (mod_key, ov) = &override_decls[step.decl];
+                let ordinal = override_decls[..step.decl]
+                    .iter()
+                    .filter(|(_, o)| o.part.name == name)
+                    .count();
+                apply_override(
+                    &mut state,
+                    mod_key,
+                    ov,
+                    step,
+                    ordinal,
+                    &part_voice_modes,
+                    &spine,
+                    &mut eval,
+                    &mut diagnostics,
+                );
+                publish_part(&name, mod_key, &state, &scopes, &mut eval);
             }
-            let pv_entry = part_patterns.entry(ov.part.name.clone()).or_default();
-            pv_entry
-                .notes
-                .retain(|n| n.at_ticks < win_start.0 || n.at_ticks >= win_end.0);
-            pv_entry.notes.extend(ov_pat_chunk.notes);
-            pv_entry.notes.sort_by_key(|n| n.at_ticks);
-            pv_entry.gestures.extend(ov_pat_chunk.gestures);
-            pv_entry.recompute_span();
-            let pat_rc = Rc::new(pv_entry.clone());
-            eval.register_part_pattern(&ov.part.name, &pat_rc);
-            eval.module_env_mut(mod_key)
-                .insert(ov.part.name.clone(), Value::Pattern(pat_rc.clone()));
-            eval.module_env_mut(&primary_mod_key)
-                .insert(ov.part.name.clone(), Value::Pattern(pat_rc));
+            lowered_parts.insert(name);
+        }
+        if !progressed {
+            break;
         }
     }
+    // What is left waits on itself. A failed `let` already has its own error.
+    if !let_failed && (!pending_parts.is_empty() || !deferred_lets.is_empty()) {
+        let mut names: Vec<String> = pending_parts.clone();
+        names.extend(deferred_lets.iter().map(|(k, _, _)| k.1.clone()));
+        let (file, span) = match pending_parts.first() {
+            Some(name) => part_decls
+                .iter()
+                .find(|(_, p)| &p.name.name == name)
+                .map(|(m, p)| (m.clone(), p.name.span))
+                .unwrap_or_default(),
+            None => deferred_lets
+                .first()
+                .map(|(k, ld, _)| (k.0.clone(), ld.name.span))
+                .unwrap_or_default(),
+        };
+        diagnostics.push(BindIssue::DependencyCycle { names }.diagnostic(&file, span));
+    }
 
+    let PartLowering {
+        mut parts,
+        mut part_performance,
+        part_section_voice_modes,
+        written_end,
+        ringing,
+        ..
+    } = state;
     for part in parts.values_mut() {
         part.events.sort_by_key(|ev| match ev {
             ScoreEvent::Voicing { at, .. } => *at,
         });
         part.syllables.sort_by_key(|s| s.span.start);
     }
-
-    // Re-evaluate `let` bindings that depended on `part` values (e.g. `part_lyrics(lead)`).
-    for (mk, ld) in &deferred_lets {
-        match eval.eval_let_in_module(mk, ld) {
-            Ok(v) => {
-                eval.module_env_mut(mk).insert(ld.name.name.clone(), v);
-            }
-            Err(msg) => {
-                diagnostics.push(Diagnostic {
-                    code: "E0302".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mk.clone(),
-                    span: ld.span,
-                    message: msg,
-                });
+    // A tie that leads nowhere rings on: into the next place of its part, or
+    // through the tail after the last bar.
+    if !open_end {
+        let ring_end = spine.tail_end_tick();
+        for part in parts.values_mut() {
+            if let Some(rings) = ringing.get(&part.part_id) {
+                score_lower::let_ring(&mut part.events, rings, ring_end);
             }
         }
+    }
+
+    if open_end {
+        // Whole bars up to the end of the longest part; an empty piece keeps
+        // the placeholder length.
+        // The one section after any pickup.
+        let main = spine.sections.last().expect("a piece has a section");
+        let bar = main.meter.bar_ticks().0.max(1);
+        let mut end = written_end.0;
+        for part in parts.values() {
+            for ScoreEvent::Voicing { at, dur, .. } in &part.events {
+                end = end.max(at.0 + dur.0);
+            }
+        }
+        let end = end - main.span.start.0;
+        let placeholder = main.bars().len() as u32;
+        let bars = if end > 0 {
+            ((end + bar - 1) / bar) as u32
+        } else {
+            placeholder
+        };
+        return Ok(PassOutcome::Measured(bars.max(1)));
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
     }
 
     // Phase 6: Evaluate programmatic `check <bool_expr>` assertions & lower declarative `check <target>:` rules
@@ -1205,6 +2334,36 @@ fn compile_loaded_sources_with_imports(
         return Err(diagnostics);
     }
 
+    // Tracks and buses are named once, and a track plays a declared part.
+    let mut routes_seen: BTreeSet<(&'static str, &str)> = BTreeSet::new();
+    let track_names = track_decls.iter().map(|(m, t)| ("track", m, &t.name));
+    let bus_names = bus_decls.iter().map(|(m, b)| ("bus", m, &b.name));
+    for (kind, mod_key, name) in track_names.chain(bus_names) {
+        if !routes_seen.insert((kind, name.name.as_str())) {
+            let issue = BindIssue::DuplicateRoute {
+                kind,
+                name: name.name.clone(),
+            };
+            diagnostics.push(issue.diagnostic(mod_key, name.span));
+        }
+    }
+    for (mod_key, tr) in &track_decls {
+        if let Some(part) = &tr.part
+            && !parts.contains_key(&part.name)
+        {
+            let issue = BindIssue::UnknownPart {
+                name: part.name.clone(),
+                role: PartRole::TrackSource,
+                candidates: nearest(&part.name, part_order.iter().map(String::as_str)),
+                partial_project,
+            };
+            report(issue, mod_key, part.span, &mut diagnostics, &mut eval);
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
     // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations, checks)
     let mut device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions> = BTreeMap::new();
     let topology = build_session_topology(
@@ -1226,10 +2385,27 @@ fn compile_loaded_sources_with_imports(
         return Err(diagnostics);
     }
 
-    Ok(CompiledWorkspace {
-        root_dir,
-        target_path,
-        loaded_files,
+    // A part nothing plays and nothing reads is probably a slip. With only
+    // part of the project loaded its track may live in a sibling file.
+    if !partial_project && !track_decls.is_empty() {
+        for name in &part_order {
+            let played = track_decls
+                .iter()
+                .any(|(_, t)| t.part.as_ref().is_some_and(|p| &p.name == name));
+            if played || parts_read.contains(name) {
+                continue;
+            }
+            if let Some((file, span)) = scopes.parts.get(name) {
+                let issue = BindIssue::UnroutedPart { part: name.clone() };
+                push_unique(&mut eval.warnings, issue.diagnostic(file, *span));
+            }
+        }
+    }
+
+    Ok(PassOutcome::Done(Box::new(CompiledWorkspace {
+        root_dir: root_dir.to_path_buf(),
+        target_path: target_path.to_path_buf(),
+        loaded_files: loaded_files.to_vec(),
         topology,
         parts,
         part_voice_modes,
@@ -1240,9 +2416,9 @@ fn compile_loaded_sources_with_imports(
         warnings: std::mem::take(&mut eval.warnings),
         patches,
         assets,
-        sources,
+        sources: sources.clone(),
         query_db,
-    })
+    })))
 }
 
 fn extract_patch_extern_data(
@@ -1374,166 +2550,413 @@ fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk:
     entry.recompute_span();
 }
 
+/// Evaluates an expression of a spine declaration. A failure is reported
+/// through `issues` when the caller collects them; the early passes that only
+/// pre-seed the spine, before every `let` is bound, do not.
+fn spine_eval(
+    item: &'static str,
+    mod_key: &str,
+    expr: &Expr,
+    eval: &mut Evaluator,
+    issues: &mut Option<&mut Vec<Diagnostic>>,
+) -> Option<Value> {
+    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Ok(v) => Some(v),
+        Err(message) => {
+            if let Some(sink) = issues {
+                let issue = BindIssue::SpineEval { item, message };
+                push_unique(sink, issue.diagnostic(mod_key, expr.span));
+            }
+            None
+        }
+    }
+}
+
+fn spine_type_issue(
+    item: &'static str,
+    expected: &'static str,
+    found: &Value,
+    mod_key: &str,
+    span: ByteSpan,
+    issues: &mut Option<&mut Vec<Diagnostic>>,
+) {
+    if let Some(sink) = issues {
+        let issue = BindIssue::SpineType {
+            item,
+            expected,
+            found: value_kind(found),
+        };
+        push_unique(sink, issue.diagnostic(mod_key, span));
+    }
+}
+
+/// A length written in beats (or as a bare beat count), in ticks.
+fn spine_length_ticks(
+    item: &'static str,
+    mod_key: &str,
+    expr: &Expr,
+    eval: &mut Evaluator,
+    issues: &mut Option<&mut Vec<Diagnostic>>,
+) -> Option<i64> {
+    let v = spine_eval(item, mod_key, expr, eval, issues)?;
+    match &v {
+        Value::Num {
+            value,
+            dim: DimHint::Ticks | DimHint::None,
+        } if value.is_finite() => v.as_ticks(),
+        _ => {
+            spine_type_issue(item, "a length in beats", &v, mod_key, expr.span, issues);
+            None
+        }
+    }
+}
+
+/// The entry of a spine declaration that applies to one section occurrence:
+/// one written for `id` itself (`verse#2`) first, then one for every
+/// occurrence of `name` (`verse`).
+fn entry_for_section<'a, T>(
+    items: &'a [T],
+    section: impl Fn(&T) -> &SectionRef,
+    id: &str,
+    name: &str,
+) -> Option<&'a T> {
+    items
+        .iter()
+        .find(|x| section(x).occurrence.is_some() && section(x).display_key() == id)
+        .or_else(|| {
+            items
+                .iter()
+                .find(|x| section(x).occurrence.is_none() && section(x).name == name)
+        })
+}
+
+/// Name of a section occurrence id (`verse` for `verse#2`).
+fn section_name(id: &str) -> &str {
+    id.split('#').next().unwrap_or(id)
+}
+
+/// Meter written for the whole of one section occurrence, if any.
+fn section_wide_meter(meter_decl: Option<&(String, MeterDecl)>, id: &str, name: &str) -> Option<Meter> {
+    let (_, m) = meter_decl?;
+    let section_wide: Vec<&MeterOverride> = m
+        .overrides
+        .iter()
+        .filter(|o| o.at_bar.is_none() && o.at_offset.is_none())
+        .collect();
+    entry_for_section(&section_wide, |o| &o.section, id, name).map(|o| o.meter)
+}
+
+/// Where a mid-section meter change is written.
+enum ChangeAt {
+    Bar(u32),
+    Offset(i64),
+}
+
+/// Lays out the bar table of one section occurrence: `count` bars from
+/// `start`, the first in `meter`, then each in the meter of the latest change
+/// declared at or before it. Returns the meter of the first bar, the changes
+/// at the bars where they take effect, and where the section ends.
+#[allow(clippy::too_many_arguments)]
+fn layout_section_bars(
+    id: &str,
+    name: &str,
+    start: ScoreTick,
+    count: u32,
+    meter: Meter,
+    meter_decl: Option<&(String, MeterDecl)>,
+    eval: &mut Evaluator,
+    issues: &mut Option<&mut Vec<Diagnostic>>,
+) -> (Meter, Vec<(ScoreTick, Meter)>, ScoreTick) {
+    // (where, meter, written for this occurrence, span)
+    let mut changes: Vec<(ChangeAt, Meter, bool, ByteSpan)> = Vec::new();
+    let mut decl_file = "";
+    if let Some((mk, m)) = meter_decl {
+        decl_file = mk;
+        for ov in &m.overrides {
+            let specific = ov.section.occurrence.is_some() && ov.section.display_key() == id;
+            let generic = ov.section.occurrence.is_none() && ov.section.name == name;
+            if !(specific || generic) {
+                continue;
+            }
+            let at = if let Some(b) = ov.at_bar {
+                ChangeAt::Bar(b)
+            } else if let Some(expr) = &ov.at_offset {
+                match spine_length_ticks("meter change offset", mk, expr, eval, issues) {
+                    Some(t) => ChangeAt::Offset(t),
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            changes.push((at, ov.meter, specific, ov.span));
+        }
+    }
+    let mut used = vec![false; changes.len()];
+    let mut first = meter;
+    let mut current = meter;
+    let mut out = Vec::new();
+    let mut bar_starts = Vec::with_capacity(count as usize);
+    let mut cursor = start;
+    for bar in 1..=count {
+        let offset = cursor.0 - start.0;
+        // A change written for this occurrence wins over one for every occurrence.
+        let mut chosen: Option<(usize, bool)> = None;
+        for (k, (at, _, specific, _)) in changes.iter().enumerate() {
+            let here = match at {
+                ChangeAt::Bar(b) => *b == bar,
+                ChangeAt::Offset(o) => *o == offset,
+            };
+            if here {
+                used[k] = true;
+                if chosen.is_none_or(|(_, s)| *specific >= s) {
+                    chosen = Some((k, *specific));
+                }
+            }
+        }
+        if let Some((k, _)) = chosen {
+            current = changes[k].1;
+            if bar == 1 {
+                first = current;
+            } else {
+                out.push((cursor, current));
+            }
+        }
+        bar_starts.push(offset);
+        cursor = ScoreTick(cursor.0 + current.bar_ticks().0);
+    }
+    let total = cursor.0 - start.0;
+    if let Some(sink) = issues {
+        for ((at, _, _, span), used) in changes.iter().zip(&used) {
+            if *used {
+                continue;
+            }
+            let issue = match *at {
+                ChangeAt::Bar(bar) => BindIssue::MeterChangePastSection {
+                    section: id.to_owned(),
+                    bar,
+                    section_bars: count,
+                },
+                ChangeAt::Offset(o) if (0..total).contains(&o) => BindIssue::MeterChangeInsideBar {
+                    section: id.to_owned(),
+                    offset_beats: o as f64 / CANONICAL_PPQ as f64,
+                    bar: bar_starts.partition_point(|&s| s <= o) as u32,
+                },
+                ChangeAt::Offset(_) => BindIssue::MeterChangePastSection {
+                    section: id.to_owned(),
+                    bar: count + 1,
+                    section_bars: count,
+                },
+            };
+            push_unique(sink, issue.diagnostic(decl_file, *span));
+        }
+    }
+    (first, out, cursor)
+}
+
+/// Tempo in force at `tick` under `curve`.
+fn tempo_bpm_at(curve: &TempoCurve, tick: ScoreTick) -> f64 {
+    match curve {
+        TempoCurve::ConstantBpm(b) => *b,
+        TempoCurve::LinearRamp { start_bpm, .. } => *start_bpm,
+        TempoCurve::PiecewisePoints(pts) => {
+            let idx = pts.partition_point(|p| p.0 <= tick);
+            match (idx.checked_sub(1).map(|i| pts[i]), pts.get(idx).copied()) {
+                (None, Some(next)) => next.1,
+                (Some(prev), None) => prev.1,
+                (Some((t0, b0, true)), Some((t1, b1, _))) if t1 > t0 => {
+                    b0 + (b1 - b0) * (tick.0 - t0.0) as f64 / (t1.0 - t0.0) as f64
+                }
+                (Some(prev), Some(_)) => prev.1,
+                (None, None) => 120.0,
+            }
+        }
+    }
+}
+
+/// The piece's default tempo before it is laid over the sections.
+enum DefaultTempo {
+    Curve(TempoCurve),
+    /// `tempo ramp(a -> b)`: one straight ramp from the start of the form to
+    /// its end, not one per section.
+    Ramp { start_bpm: f64, end_bpm: f64 },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_form_spine(
     pickup_decl: Option<&(String, PickupDecl)>,
     tail_decl: Option<&(String, TailDecl)>,
     meter_decl: Option<&(String, MeterDecl)>,
     tempo_decl: Option<&(String, TempoDecl)>,
-    key_decl: Option<&KeyDecl>,
-    form_decl: Option<&FormDecl>,
+    key_decl: Option<&(String, KeyDecl)>,
+    form_decl: Option<&(String, FormDecl)>,
     harmonies: &[(String, HarmonyDecl)],
     part_decls: &[(String, PartDecl)],
+    main_bars: Option<u32>,
     eval: &mut Evaluator,
+    mut issues: Option<&mut Vec<Diagnostic>>,
 ) -> FormSpine {
-    let pickup_ticks = pickup_decl
-        .and_then(|(mk, pd)| {
-            eval.eval_in_module(mk, &pd.duration, &BTreeMap::new())
-                .ok()
-                .and_then(|v| v.as_ticks())
-        })
-        .map(ScoreTick)
-        .unwrap_or(ScoreTick::ZERO);
-
     let default_meter = meter_decl.map_or(Meter { beats: 4, unit: 4 }, |(_, m)| m.default);
-    let default_tempo = tempo_decl.map_or(TempoCurve::ConstantBpm(120.0), |(mk, t)| {
-        tempo_spec_to_curve(&t.default, mk, ScoreTick::ZERO, eval)
-    });
-    let key = key_decl.map(|k| KeySignature {
+    let key = key_decl.map(|(_, k)| KeySignature {
         root: k.root,
         mode: k.mode,
     });
 
-    let mut sections = Vec::new();
-    let mut cursor = ScoreTick::ZERO;
-
-    if let Some(form) = form_decl {
-        let mut occ_counts: BTreeMap<String, u32> = BTreeMap::new();
-        for entry in &form.entries {
-            let occ = occ_counts
-                .entry(entry.section.name.clone())
-                .and_modify(|c| *c += 1)
-                .or_insert(1);
-            let sec_id = format!("{}#{}", entry.section.name, *occ);
-
-            // Section-wide meter override (those without `at_bar`/`at_offset`)
-            let meter = meter_decl
-                .and_then(|(_, m)| {
-                    m.overrides
-                        .iter()
-                        .filter(|o| o.at_bar.is_none() && o.at_offset.is_none())
-                        .find(|o| o.section.display_key() == sec_id)
-                        .or_else(|| {
-                            m.overrides
-                                .iter()
-                                .filter(|o| o.at_bar.is_none() && o.at_offset.is_none())
-                                .find(|o| {
-                                    o.section.occurrence.is_none()
-                                        && o.section.name == entry.section.name
-                                })
-                        })
-                        .map(|o| o.meter)
-                })
-                .unwrap_or(default_meter);
-
-            let bar_ticks = meter.bar_ticks();
-            let span = TickSpan {
-                start: cursor,
-                end: ScoreTick(cursor.0 + bar_ticks.0 * entry.bars as i64),
-            };
-            cursor = span.end;
-
-            // Mid-section meter changes (`verse#1 [bar 3]: 7/8` or `verse#1 @ 8beats: 5/8`)
-            let mut meter_changes: Vec<(ScoreTick, Meter)> = Vec::new();
-            if let Some((mk, m)) = meter_decl {
-                for ov in &m.overrides {
-                    if ov.at_bar.is_none() && ov.at_offset.is_none() {
-                        continue;
-                    }
-                    let matches = ov.section.display_key() == sec_id
-                        || (ov.section.occurrence.is_none()
-                            && ov.section.name == entry.section.name);
-                    if !matches {
-                        continue;
-                    }
-                    let offset_ticks = if let Some(b) = ov.at_bar {
-                        (b.saturating_sub(1) as i64) * bar_ticks.0
-                    } else if let Some(expr) = &ov.at_offset {
-                        eval.eval_in_module(mk, expr, &BTreeMap::new())
-                            .ok()
-                            .and_then(|v| v.as_ticks())
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    meter_changes.push((ScoreTick(span.start.0 + offset_ticks), ov.meter));
-                }
-                meter_changes.sort_by_key(|(t, _)| *t);
-            }
-
-            let tempo = tempo_decl
-                .and_then(|(mk, t)| {
-                    t.overrides
-                        .iter()
-                        .find(|o| o.section.display_key() == sec_id)
-                        .or_else(|| {
-                            t.overrides.iter().find(|o| {
-                                o.section.occurrence.is_none()
-                                    && o.section.name == entry.section.name
-                            })
-                        })
-                        .map(|o| tempo_spec_to_curve(&o.tempo, mk, span.start, eval))
-                })
-                .unwrap_or_else(|| default_tempo.clone());
-
-            let harmony = harmonies
-                .iter()
-                .find(|(_, h)| h.section.display_key() == sec_id)
-                .or_else(|| {
-                    harmonies.iter().find(|(_, h)| {
-                        h.section.occurrence.is_none() && h.section.name == entry.section.name
-                    })
-                })
-                .map(|(mk, h)| lower_harmony_for_span(&h.bars, h.repeat, span, bar_ticks, mk, eval))
-                .unwrap_or_default();
-
-            sections.push(SectionSpine {
-                id: sec_id,
-                span,
-                meter,
-                tempo,
-                harmony,
-                meter_changes,
-            });
-        }
-    } else {
-        let max_bars = part_decls
+    // The sections of the form, in order, with how many bars each has.
+    let entries: Vec<(String, u32)> = match form_decl {
+        Some((_, form)) => form
+            .entries
             .iter()
-            .map(|(_, p)| estimate_part_bars(p))
-            .max()
-            .unwrap_or(4)
-            .max(1);
-        let bar_ticks = default_meter.bar_ticks();
-        let span = TickSpan {
-            start: ScoreTick::ZERO,
-            end: ScoreTick(bar_ticks.0 * max_bars as i64),
-        };
-        let harmony = harmonies
-            .first()
-            .map(|(mk, h)| lower_harmony_for_span(&h.bars, h.repeat, span, bar_ticks, mk, eval))
-            .unwrap_or_default();
+            .map(|e| (e.section.name.clone(), e.bars))
+            .collect(),
+        None => {
+            // Without `form` the piece is one section as long as its longest
+            // part: `main_bars` once the parts are measured, a guess before that.
+            let bars = main_bars.unwrap_or_else(|| {
+                part_decls
+                    .iter()
+                    .map(|(_, p)| estimate_part_bars(p))
+                    .max()
+                    .unwrap_or(4)
+                    .max(1)
+            });
+            vec![("main".to_owned(), bars)]
+        }
+    };
+    let ids: Vec<String> = {
+        let mut occ_counts: BTreeMap<&str, u32> = BTreeMap::new();
+        entries
+            .iter()
+            .map(|(name, _)| {
+                let occ = occ_counts.entry(name).or_insert(0);
+                *occ += 1;
+                format!("{name}#{occ}")
+            })
+            .collect()
+    };
+
+    // The pickup bar comes before bar 1 of the form, in its own section.
+    let mut pickup: Option<(ScoreTick, Meter)> = None;
+    if let Some((mk, pd)) = pickup_decl
+        && let Some(ticks) = spine_length_ticks("pickup", mk, &pd.duration, eval, &mut issues)
+    {
+        let first_meter = ids.first().map_or(default_meter, |id| {
+            section_wide_meter(meter_decl, id, section_name(id)).unwrap_or(default_meter)
+        });
+        let meter = section_wide_meter(meter_decl, PICKUP_SECTION_ID, PICKUP_SECTION)
+            .unwrap_or(first_meter);
+        let bar = meter.bar_ticks().0;
+        if ticks > 0 && ticks <= bar {
+            pickup = Some((ScoreTick(ticks), meter));
+        } else if let Some(sink) = &mut issues {
+            let issue = BindIssue::BadPickup {
+                pickup_beats: ticks as f64 / CANONICAL_PPQ as f64,
+                bar_beats: bar as f64 / CANONICAL_PPQ as f64,
+            };
+            push_unique(sink, issue.diagnostic(mk, pd.duration.span));
+        }
+        if pickup.is_some()
+            && let Some(sink) = &mut issues
+            && let Some((form_file, form)) = form_decl
+            && let Some(entry) = form.entries.iter().find(|e| e.section.name == PICKUP_SECTION)
+        {
+            push_unique(sink, BindIssue::PickupSectionClash.diagnostic(form_file, entry.span));
+        }
+    }
+
+    // Bar tables first: section spans do not depend on tempo or harmony.
+    let placeholder = TempoCurve::ConstantBpm(120.0);
+    let mut sections: Vec<SectionSpine> = Vec::with_capacity(entries.len() + 1);
+    if let Some((ticks, meter)) = pickup {
         sections.push(SectionSpine {
-            id: "main#1".to_owned(),
-            span,
-            meter: default_meter,
-            tempo: default_tempo.clone(),
-            harmony,
+            id: PICKUP_SECTION_ID.to_owned(),
+            span: TickSpan {
+                start: ScoreTick::ZERO,
+                end: ticks,
+            },
+            meter,
+            tempo: placeholder.clone(),
+            harmony: Vec::new(),
             meter_changes: Vec::new(),
         });
     }
+    let mut cursor = pickup.map_or(ScoreTick::ZERO, |(t, _)| t);
+    for ((name, count), id) in entries.iter().zip(ids) {
+        let meter = section_wide_meter(meter_decl, &id, name).unwrap_or(default_meter);
+        let (meter, meter_changes, end) =
+            layout_section_bars(&id, name, cursor, *count, meter, meter_decl, eval, &mut issues);
+        sections.push(SectionSpine {
+            id,
+            span: TickSpan { start: cursor, end },
+            meter,
+            tempo: placeholder.clone(),
+            harmony: Vec::new(),
+            meter_changes,
+        });
+        cursor = end;
+    }
+    let form_end = cursor;
+
+    // Tempo of each section: its own override, else the piece's tempo.
+    let default_tempo = match tempo_decl.map(|(mk, t)| (mk, &t.default)) {
+        None => DefaultTempo::Curve(TempoCurve::ConstantBpm(120.0)),
+        Some((_, &TempoSpec::Ramp { start_bpm, end_bpm })) => {
+            DefaultTempo::Ramp { start_bpm, end_bpm }
+        }
+        Some((mk, spec)) => {
+            let whole = TickSpan {
+                start: ScoreTick::ZERO,
+                end: form_end,
+            };
+            DefaultTempo::Curve(tempo_spec_to_curve(spec, mk, whole, eval, &mut issues))
+        }
+    };
+    let mut overridden: Vec<bool> = Vec::with_capacity(sections.len());
+    for sec in &mut sections {
+        let name = section_name(&sec.id).to_owned();
+        let own = tempo_decl.and_then(|(mk, t)| {
+            entry_for_section(&t.overrides, |o| &o.section, &sec.id, &name).map(|o| (mk, o))
+        });
+        overridden.push(own.is_some());
+        sec.tempo = match (own, &default_tempo) {
+            (Some((mk, o)), _) => tempo_spec_to_curve(&o.tempo, mk, sec.span, eval, &mut issues),
+            (None, DefaultTempo::Curve(c)) => c.clone(),
+            (None, DefaultTempo::Ramp { start_bpm, end_bpm }) => {
+                let at = |t: ScoreTick| {
+                    let frac = t.0 as f64 / form_end.0.max(1) as f64;
+                    start_bpm + (end_bpm - start_bpm) * frac
+                };
+                TempoCurve::PiecewisePoints(vec![
+                    (sec.span.start, at(sec.span.start), true),
+                    (sec.span.end, at(sec.span.end), true),
+                ])
+            }
+        };
+    }
+    // A pickup without its own tempo leads into the first section at its tempo.
+    if pickup.is_some() && !overridden[0] && overridden.get(1) == Some(&true) {
+        let bpm = tempo_bpm_at(&sections[1].tempo, sections[1].span.start);
+        sections[0].tempo = TempoCurve::ConstantBpm(bpm);
+    }
+
+    // Harmony, one written bar to each bar of the section's table.
+    for sec in &mut sections {
+        let name = section_name(&sec.id).to_owned();
+        let mut decl = entry_for_section(harmonies, |(_, h)| &h.section, &sec.id, &name);
+        if form_decl.is_none() && sec.id != PICKUP_SECTION_ID && decl.is_none() {
+            // Without `form` any harmony that is not the pickup's is the piece's.
+            decl = harmonies
+                .iter()
+                .find(|(_, h)| h.section.name != PICKUP_SECTION);
+        }
+        if let Some((mk, h)) = decl {
+            let bars = sec.bars();
+            let issues = issues.as_deref_mut();
+            sec.harmony = lower_harmony_for_bars(&h.bars, h.repeat, &bars, mk, eval, issues);
+        }
+    }
 
     let tail_s = tail_decl.and_then(|(mk, td)| {
-        let val = eval.eval_in_module(mk, &td.duration, &BTreeMap::new()).ok()?;
+        let val = spine_eval("tail", mk, &td.duration, eval, &mut issues)?;
         match val {
             Value::Num {
                 value,
@@ -1543,27 +2966,67 @@ fn build_form_spine(
                 value,
                 dim: DimHint::Ticks,
             } if value.is_finite() => {
-                let end_tempo = sections.last().map_or(&default_tempo, |s| &s.tempo);
-                let end_bpm = match end_tempo {
-                    TempoCurve::ConstantBpm(b) => *b,
-                    TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
-                    TempoCurve::PiecewisePoints(pts) => pts.last().map_or(120.0, |p| p.1),
-                }
-                .max(1.0);
+                let end_bpm = sections
+                    .last()
+                    .map_or(120.0, |s| tempo_bpm_at(&s.tempo, s.span.end))
+                    .max(1.0);
                 let beats = value.max(0.0) / CANONICAL_PPQ as f64;
                 Some(beats * 60.0 / end_bpm)
             }
-            _ => None,
+            other => {
+                let expected = "a duration in seconds or beats";
+                spine_type_issue("tail", expected, &other, mk, td.duration.span, &mut issues);
+                None
+            }
         }
     });
 
-    FormSpine {
+    // Sections declared in a key of their own.
+    let mut section_keys = BTreeMap::new();
+    if let Some((_, k)) = key_decl {
+        for sec in &sections {
+            let name = section_name(&sec.id);
+            if let Some(ov) = entry_for_section(&k.overrides, |o| &o.section, &sec.id, name) {
+                let key = KeySignature {
+                    root: ov.root,
+                    mode: ov.mode,
+                };
+                section_keys.insert(sec.id.clone(), key);
+            }
+        }
+    }
+
+    let spine = FormSpine {
         key,
+        section_keys,
         sections,
         part_overrides: BTreeMap::new(),
-        pickup_ticks,
+        pickup_ticks: pickup.map_or(ScoreTick::ZERO, |(t, _)| t),
         tail_s,
+    };
+
+    // Every section a spine declaration names is in the form.
+    if let Some(sink) = issues {
+        let mut refs: Vec<(&str, &SectionRef)> = Vec::new();
+        if let Some((mk, m)) = meter_decl {
+            refs.extend(m.overrides.iter().map(|o| (mk.as_str(), &o.section)));
+        }
+        if let Some((mk, t)) = tempo_decl {
+            refs.extend(t.overrides.iter().map(|o| (mk.as_str(), &o.section)));
+        }
+        if let Some((mk, k)) = key_decl {
+            refs.extend(k.overrides.iter().map(|o| (mk.as_str(), &o.section)));
+        }
+        if form_decl.is_some() {
+            refs.extend(harmonies.iter().map(|(mk, h)| (mk.as_str(), &h.section)));
+        }
+        for (mk, sr) in refs {
+            if let Err(issue) = resolve_section_ref(&spine, sr) {
+                push_unique(sink, issue.diagnostic(mk, sr.span));
+            }
+        }
     }
+    spine
 }
 
 fn estimate_part_bars(p: &PartDecl) -> u32 {
@@ -1582,26 +3045,29 @@ fn estimate_part_bars(p: &PartDecl) -> u32 {
     4
 }
 
-fn lower_harmony_for_span(
+/// Lays `harmony` bars over a bar table: each written bar takes the next bar
+/// of the table, and the chords in it share that bar evenly. The written bars
+/// repeat `repeat` times or until the table runs out.
+fn lower_harmony_for_bars(
     bars: &[HarmonyBar],
     repeat: u32,
-    span: TickSpan,
-    bar_ticks: ScoreTick,
+    table: &[Bar],
     mod_key: &str,
     eval: &mut Evaluator,
+    mut issues: Option<&mut Vec<Diagnostic>>,
 ) -> Vec<(ScoreTick, ChordSpec)> {
     if bars.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<(ScoreTick, ChordSpec)> = Vec::new();
-    let mut cursor = span.start;
+    let mut slots = table.iter();
     let mut last_chord: Option<ChordSpec> = None;
 
-    for _ in 0..repeat.max(1) {
+    'written: for _ in 0..repeat.max(1) {
         for bar in bars {
-            if cursor >= span.end {
-                break;
-            }
+            let Some(slot) = slots.next() else {
+                break 'written;
+            };
             // Expand any `#{expr}` interpolation atoms in this bar
             let mut expanded: Vec<Option<ChordSpec>> = Vec::new();
             for atom in &bar.atoms {
@@ -1617,177 +3083,51 @@ fn lower_harmony_for_span(
                         expanded.push(None);
                     }
                     HarmonyAtom::Interpolation(expr) => {
-                        if let Ok(val) = eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-                            match val {
-                                Value::Str(s) => {
-                                    if let Ok(spec) = parse_chord_spec(&s) {
-                                        last_chord = Some(spec.clone());
-                                        expanded.push(Some(spec));
+                        let Some(val) = spine_eval("harmony", mod_key, expr, eval, &mut issues)
+                        else {
+                            continue;
+                        };
+                        let symbols: Vec<String> = match &val {
+                            Value::Str(s) => vec![s.clone()],
+                            Value::List(xs) if xs.iter().all(|x| x.as_str().is_some()) => xs
+                                .iter()
+                                .filter_map(|x| x.as_str().map(str::to_owned))
+                                .collect(),
+                            other => {
+                                let expected = "a chord symbol or a list of chord symbols";
+                                spine_type_issue(
+                                    "harmony", expected, other, mod_key, expr.span, &mut issues,
+                                );
+                                continue;
+                            }
+                        };
+                        for text in symbols {
+                            match parse_chord_spec(&text) {
+                                Ok(spec) => {
+                                    last_chord = Some(spec.clone());
+                                    expanded.push(Some(spec));
+                                }
+                                Err(_) => {
+                                    if let Some(sink) = &mut issues {
+                                        let issue = BindIssue::BadChord { text };
+                                        push_unique(sink, issue.diagnostic(mod_key, expr.span));
                                     }
                                 }
-                                Value::List(xs) => {
-                                    for x in xs.iter() {
-                                        if let Some(s) = x.as_str() {
-                                            if let Ok(spec) = parse_chord_spec(s) {
-                                                last_chord = Some(spec.clone());
-                                                expanded.push(Some(spec));
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
                             }
                         }
                     }
                 }
             }
             let count = expanded.len().max(1) as i64;
-            let step = bar_ticks.0 / count;
+            let step = slot.ticks() / count;
             for (i, ch) in expanded.into_iter().enumerate() {
-                let tick = ScoreTick(cursor.0 + i as i64 * step);
-                if tick >= span.end {
-                    break;
-                }
                 if let Some(spec) = ch {
-                    out.push((tick, spec));
+                    out.push((ScoreTick(slot.start.0 + i as i64 * step), spec));
                 }
             }
-            cursor = ScoreTick(cursor.0 + bar_ticks.0);
         }
     }
     out
-}
-
-fn matching_sections(spine: &FormSpine, sec_ref: Option<&SectionRef>) -> Vec<SectionSpine> {
-    match sec_ref {
-        None => spine.sections.first().cloned().into_iter().collect(),
-        Some(sr) => match sr.occurrence {
-            Some(k) => {
-                let target = format!("{}#{k}", sr.name);
-                spine
-                    .sections
-                    .iter()
-                    .filter(|s| s.id == target)
-                    .cloned()
-                    .collect()
-            }
-            None => {
-                let prefix = format!("{}#", sr.name);
-                let found: Vec<SectionSpine> = spine
-                    .sections
-                    .iter()
-                    .filter(|s| s.id == sr.name || s.id.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                if found.is_empty() {
-                    spine.sections.first().cloned().into_iter().collect()
-                } else {
-                    found
-                }
-            }
-        },
-    }
-}
-
-fn lower_pattern_to_events(
-    pat: &PatternVal,
-    offset: ScoreTick,
-    next_def_id: &mut u64,
-) -> (
-    Vec<ScoreEvent>,
-    BTreeMap<DefId, TonePerformanceMeta>,
-    Vec<ScoreGesture>,
-) {
-    let mut groups: BTreeMap<(i64, u64), Vec<&PatternNote>> = BTreeMap::new();
-    for n in &pat.notes {
-        groups.entry((n.at_ticks, n.voicing_group)).or_default().push(n);
-    }
-    let mut events = Vec::new();
-    let mut metas = BTreeMap::new();
-    let mut prev_tone_id: Option<DefId> = None;
-
-    for ((at_rel, _), group) in groups {
-        let voicing_id = alloc_def_id(next_def_id);
-        let at = ScoreTick(offset.0 + at_rel);
-        let dur = ScoreTick(group[0].dur_ticks.max(1));
-        let strum = group[0].strum;
-        let gate = group[0].gate;
-        let mut tones = Vec::with_capacity(group.len());
-
-        for n in group {
-            let tid = alloc_def_id(next_def_id);
-            let tie_from = if (n.slur || n.tie) && prev_tone_id.is_some() {
-                prev_tone_id.map(|pt| TieFrom {
-                    prev_tone: pt,
-                    glide: Seconds(if n.glide_s > 0.0 { n.glide_s } else { 0.02 }),
-                })
-            } else {
-                None
-            };
-            tones.push(ToneAtom {
-                id: tid,
-                pitch: n.pitch.clone(),
-                velocity: n.velocity,
-                tie_from,
-            });
-            if !n.articulation.is_empty()
-                || !n.tag.is_empty()
-                || !n.tags.is_empty()
-                || !n.express.is_empty()
-                || !n.cc.is_empty()
-                || n.bend.is_some()
-                || n.ks.is_some()
-            {
-                let mut tags = n.tags.clone();
-                if !n.tag.is_empty() && !tags.iter().any(|t| t == &n.tag) {
-                    tags.insert(0, n.tag.clone());
-                }
-                metas.insert(
-                    tid,
-                    TonePerformanceMeta {
-                        articulation: if n.articulation.is_empty() {
-                            None
-                        } else {
-                            Some(n.articulation.clone())
-                        },
-                        tags,
-                        express: n.express.clone(),
-                        cc: n.cc.clone(),
-                        bend_semitones: n.bend,
-                        keyswitch: n.ks,
-                    },
-                );
-            }
-            prev_tone_id = Some(tid);
-        }
-
-        events.push(ScoreEvent::Voicing {
-            voicing_id,
-            at,
-            dur,
-            tones,
-            strum,
-            gate,
-        });
-    }
-
-    let gestures = pat
-        .gestures
-        .iter()
-        .cloned()
-        .map(|mut g| {
-            match &mut g {
-                ScoreGesture::ControlChange { at, .. }
-                | ScoreGesture::PitchBend { at, .. }
-                | ScoreGesture::Keyswitch { at, .. } => {
-                    at.0 += offset.0;
-                }
-            }
-            g
-        })
-        .collect();
-
-    (events, metas, gestures)
 }
 
 /// Reports a `lyrics` string whose syllables do not match the part's notes.
@@ -1798,21 +3138,24 @@ fn warn_lyric_mismatch(
     part_id: &str,
     mismatch: LyricMismatch,
     span: ByteSpan,
-    bar_ticks: ScoreTick,
     lowered: TickSpan,
     spine: &FormSpine,
     mod_key: &str,
     eval: &mut Evaluator,
 ) {
-    let Some(section) = spine
-        .sections
-        .iter()
-        .find(|s| s.span.start <= lowered.start && lowered.start < s.span.end)
-    else {
+    // Barlines in the lyric can count past the place: count on from its last section.
+    let last_of_place = ScoreTick(lowered.end.0.saturating_sub(1).max(lowered.start.0));
+    let found = if mismatch.at >= lowered.end
+        && let Some(sec) = spine.section_at(last_of_place)
+    {
+        Some((sec.id.clone(), bar_counted_in(spine, part_id, sec, mismatch.at)))
+    } else {
+        bar_in_section(spine, part_id, mismatch.at)
+    };
+    let Some((id, bar)) = found else {
         return;
     };
-    let bar = (mismatch.at.0 - section.span.start.0).div_euclid(bar_ticks.0.max(1)) + 1;
-    let id = &section.id;
+    let id = &id;
     // Barlines in the lyric can count past the bars the part has.
     let place_in_form = if mismatch.at >= lowered.end {
         format!("past the end of the part in section `{id}` (bar {bar})")
@@ -1898,6 +3241,21 @@ fn resolve_part_lyrics(
     }
 }
 
+/// What lowering one part body into one place produced.
+struct BodyLowering {
+    events: Vec<ScoreEvent>,
+    syllables: Vec<crate::SyllableSpan>,
+    perf: PartPerformanceData,
+    /// The placed notes, published as the part's pattern value.
+    pattern: PatternVal,
+    vocal_opts: VocalSynthOptions,
+    /// Voicings that ring on past their written length.
+    ringing: Vec<DefId>,
+}
+
+/// Lowers a part body (its `score`, `drums`, `lyrics` and `with`) into the
+/// place `section_start..section_end`. `scope` names the place for ids and
+/// `place` describes it in diagnostics.
 #[allow(clippy::too_many_arguments)]
 fn lower_part_body(
     part_id: &str,
@@ -1909,18 +3267,16 @@ fn lower_part_body(
     spine: &FormSpine,
     mod_key: &str,
     eval: &mut Evaluator,
-    next_def_id: &mut u64,
-) -> (
-    Vec<ScoreEvent>,
-    Vec<crate::SyllableSpan>,
-    PartPerformanceData,
-    PatternVal,
-    VocalSynthOptions,
-) {
+    scope: &str,
+    place: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    written_end: &mut ScoreTick,
+) -> BodyLowering {
     let mut events = Vec::new();
     let mut perf = PartPerformanceData::default();
     let mut pat_notes: Vec<PatternNote> = Vec::new();
     let mut vocal_opts = VocalSynthOptions::default();
+    let mut ringing = Vec::new();
 
     // Evaluate all `with ...` modifiers through the pure evaluator!
     let mut strum: Option<(StrumDirection, Seconds)> = None;
@@ -1937,328 +3293,99 @@ fn lower_part_body(
         }
     }
 
-    let bar_ticks = meter.bar_ticks();
-
-    if let Some(score) = &body.score {
-        let mut cursor = section_start;
-        let mut current_dur = ScoreTick(CANONICAL_PPQ);
-        let mut current_vel = 0.80_f32;
-        let mut in_slur = false;
-        let mut prev_tone_ids: Vec<DefId> = Vec::new();
-        let mut pending_tie = false;
-        let mut bar_number = 0usize;
-
-        for seg in &score.segments {
-            for _ in 0..seg.repeat.max(1) {
-                for bar in &seg.bars {
-                    if cursor >= section_end {
-                        break;
-                    }
-                    bar_number += 1;
-                    let bar_start = cursor;
-                    let literal = literal_bar_ticks(bar, current_dur.0);
-                    for item in &bar.items {
-                        if cursor >= section_end {
-                            break;
-                        }
-                        match item {
-                            ScoreItem::Rest { duration, .. } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_to_ticks(*d);
-                                }
-                                cursor = ScoreTick(cursor.0 + current_dur.0);
-                                prev_tone_ids.clear();
-                                pending_tie = false;
-                                in_slur = false;
-                            }
-                            ScoreItem::Note {
-                                pitch,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_to_ticks(*d);
-                                }
-                                let ann = extract_note_annotations(
-                                    annotations,
-                                    current_vel,
-                                    mod_key,
-                                    eval,
-                                );
-                                current_vel = ann.vel;
-                                let eff_gate = (default_gate * ann.gate_scale).clamp(0.05, 1.0);
-                                let tie_slice = if pending_tie || in_slur || ann.slur {
-                                    prev_tone_ids.as_slice()
-                                } else {
-                                    &[]
-                                };
-                                let new_ids = emit_gliding_voicing(
-                                    part_id,
-                                    std::slice::from_ref(pitch),
-                                    cursor,
-                                    current_dur,
-                                    ann.vel,
-                                    ann.glide_s,
-                                    strum,
-                                    eff_gate,
-                                    tie_slice,
-                                    &ann,
-                                    spine,
-                                    next_def_id,
-                                    &mut events,
-                                    &mut perf.tone_meta,
-                                    &mut pat_notes,
-                                );
-                                prev_tone_ids = new_ids;
-                                pending_tie = pitch.tie_next;
-                                if *slur_start {
-                                    in_slur = true;
-                                }
-                                if *slur_end {
-                                    in_slur = false;
-                                }
-                                cursor = ScoreTick(cursor.0 + current_dur.0);
-                            }
-                            ScoreItem::Chord {
-                                pitches,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_to_ticks(*d);
-                                }
-                                let ann = extract_note_annotations(
-                                    annotations,
-                                    current_vel,
-                                    mod_key,
-                                    eval,
-                                );
-                                current_vel = ann.vel;
-                                let eff_gate = (default_gate * ann.gate_scale).clamp(0.05, 1.0);
-                                let tie_slice = if pending_tie || in_slur || ann.slur {
-                                    prev_tone_ids.as_slice()
-                                } else {
-                                    &[]
-                                };
-                                let new_ids = emit_gliding_voicing(
-                                    part_id,
-                                    pitches,
-                                    cursor,
-                                    current_dur,
-                                    ann.vel,
-                                    ann.glide_s,
-                                    strum,
-                                    eff_gate,
-                                    tie_slice,
-                                    &ann,
-                                    spine,
-                                    next_def_id,
-                                    &mut events,
-                                    &mut perf.tone_meta,
-                                    &mut pat_notes,
-                                );
-                                prev_tone_ids = new_ids;
-                                pending_tie = pitches.iter().any(|p| p.tie_next);
-                                if *slur_start {
-                                    in_slur = true;
-                                }
-                                if *slur_end {
-                                    in_slur = false;
-                                }
-                                cursor = ScoreTick(cursor.0 + current_dur.0);
-                            }
-                            ScoreItem::Interpolation { expr, .. } => {
-                                if let Ok(val) = eval.eval_in_module(mod_key, expr, &BTreeMap::new())
-                                {
-                                    match val {
-                                        Value::Pattern(p) => {
-                                            let (evs, metas, gests) =
-                                                lower_pattern_to_events(&p, cursor, next_def_id);
-                                            for ev in evs {
-                                                let ScoreEvent::Voicing { at, .. } = &ev;
-                                                if *at < section_end {
-                                                    events.push(ev);
-                                                }
-                                            }
-                                            perf.tone_meta.extend(metas);
-                                            perf.gestures.extend(gests);
-                                            for mut n in p.notes.iter().cloned() {
-                                                n.at_ticks += cursor.0;
-                                                pat_notes.push(n);
-                                            }
-                                            cursor = ScoreTick(cursor.0 + p.span_ticks);
-                                        }
-                                        Value::Num { value, .. } => {
-                                            let vid = alloc_def_id(next_def_id);
-                                            let tid = alloc_def_id(next_def_id);
-                                            events.push(ScoreEvent::Voicing {
-                                                voicing_id: vid,
-                                                at: cursor,
-                                                dur: current_dur,
-                                                tones: vec![ToneAtom {
-                                                    id: tid,
-                                                    pitch: PitchSpec::Midi(value),
-                                                    velocity: current_vel,
-                                                    tie_from: None,
-                                                }],
-                                                strum,
-                                                gate: default_gate,
-                                            });
-                                            cursor = ScoreTick(cursor.0 + current_dur.0);
-                                        }
-                                        Value::List(xs) => {
-                                            let vid = alloc_def_id(next_def_id);
-                                            let tones: Vec<ToneAtom> = xs
-                                                .iter()
-                                                .filter_map(Value::as_pitch_midi)
-                                                .map(|m| ToneAtom {
-                                                    id: alloc_def_id(next_def_id),
-                                                    pitch: PitchSpec::Midi(m),
-                                                    velocity: current_vel,
-                                                    tie_from: None,
-                                                })
-                                                .collect();
-                                            if !tones.is_empty() {
-                                                events.push(ScoreEvent::Voicing {
-                                                    voicing_id: vid,
-                                                    at: cursor,
-                                                    dur: current_dur,
-                                                    tones,
-                                                    strum,
-                                                    gate: default_gate,
-                                                });
-                                            }
-                                            cursor = ScoreTick(cursor.0 + current_dur.0);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // The meter can change inside a section.
-                    let bar_meter = spine.meter_at(part_id, bar_start).unwrap_or(meter);
-                    eval.check_score_bar(
-                        mod_key,
-                        bar,
-                        bar_number,
-                        bar_meter,
-                        literal,
-                        cursor.0 - bar_start.0,
-                    );
-                    let expected_bar_end = ScoreTick(bar_start.0 + bar_meter.bar_ticks().0);
-                    if cursor < expected_bar_end {
-                        cursor = expected_bar_end;
-                    }
-                }
+    // Where the written bars end, whether or not they fit.
+    let mut body_end = section_start;
+    let span = TickSpan {
+        start: section_start,
+        end: section_end,
+    };
+    let grid = BarGrid::Placed {
+        spine,
+        part: part_id,
+        start: section_start,
+        fallback: meter,
+    };
+    let prev_module = std::mem::replace(&mut eval.current_module, mod_key.to_owned());
+    // The score and the drums of one body are read by the same lowering as a
+    // pattern value and placed side by side.
+    let blocks = (body.score.iter().map(Ok)).chain(body.drums.iter().map(Err));
+    for block in blocks {
+        let mut frame = ScoreFrame::placed(grid, default_gate, strum);
+        let (read, src, kind) = match block {
+            Ok(score) => (
+                eval.eval_score_block_framed(score, &BTreeMap::new(), &mut frame),
+                score.span,
+                "score",
+            ),
+            Err(drums) => (
+                eval.eval_drums_block_framed(drums, &mut frame),
+                drums.span,
+                "drums",
+            ),
+        };
+        let issues = std::mem::take(&mut frame.issues);
+        report_score_issues(issues, mod_key, diagnostics, eval);
+        let pat = match read {
+            Ok(pat) => pat,
+            Err(message) => {
+                let diag = Diagnostic {
+                    code: "E0303".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mod_key.to_owned(),
+                    span: src,
+                    message,
+                };
+                push_unique(diagnostics, diag);
+                continue;
             }
-        }
+        };
+        let block_scope = format!("{scope} {kind}");
+        let placement = Placement {
+            part: part_id,
+            scope: &block_scope,
+            start: section_start,
+            end: section_end,
+            spine,
+        };
+        let placed = score_lower::place(&pat, &placement);
+        report_placement(
+            &placed,
+            pat.span_ticks,
+            span,
+            part_id,
+            place,
+            mod_key,
+            src,
+            spine,
+            diagnostics,
+            eval,
+        );
+        body_end = body_end.max(ScoreTick(section_start.0 + pat.span_ticks));
+        events.extend(placed.events);
+        perf.tone_meta.extend(placed.metas);
+        perf.gestures.extend(placed.gestures);
+        pat_notes.extend(placed.notes);
+        ringing.extend(placed.ringing);
     }
-
-    if let Some(drums) = &body.drums {
-        let mut cursor = section_start;
-        for group in &drums.groups {
-            for _ in 0..group.repeat.max(1) {
-                if cursor >= section_end {
-                    break;
-                }
-                let mut hits_by_tick: BTreeMap<ScoreTick, (ScoreTick, Vec<(f64, f32)>)> =
-                    BTreeMap::new();
-                for lane in &group.lanes {
-                    let n_steps = lane.steps.len().max(1) as i64;
-                    let step_ticks = ScoreTick((bar_ticks.0 / n_steps).max(1));
-                    let base_midi = default_drum_midi(&lane.name.name);
-                    for (idx, &(step_kind, _)) in lane.steps.iter().enumerate() {
-                        if step_kind == DrumStepKind::Rest {
-                            continue;
-                        }
-                        let tick = ScoreTick(cursor.0 + idx as i64 * step_ticks.0);
-                        if tick >= section_end {
-                            break;
-                        }
-                        let (midi, vel) = match step_kind {
-                            DrumStepKind::Hit => (base_midi, 0.80_f32),
-                            DrumStepKind::Accent => (base_midi, 0.96_f32),
-                            DrumStepKind::Open => {
-                                let open_midi = if lane.name.name.contains("hat") {
-                                    46.0
-                                } else {
-                                    base_midi
-                                };
-                                (open_midi, 0.78_f32)
-                            }
-                            DrumStepKind::Ghost => (base_midi, 0.35_f32),
-                            DrumStepKind::Rest => unreachable!(),
-                        };
-                        hits_by_tick
-                            .entry(tick)
-                            .or_insert_with(|| (step_ticks, Vec::new()))
-                            .1
-                            .push((midi, vel));
-                    }
-                }
-                for (at, (dur, hits)) in hits_by_tick {
-                    let voicing_id = alloc_def_id(next_def_id);
-                    let tones = hits
-                        .into_iter()
-                        .map(|(midi, velocity)| {
-                            pat_notes.push(PatternNote {
-                                at_ticks: at.0,
-                                dur_ticks: dur.0,
-                                pitch: PitchSpec::Midi(midi),
-                                velocity,
-                                gate: 0.9,
-                                tag: String::new(),
-                                tags: Vec::new(),
-                                articulation: String::new(),
-                                glide_s: 0.0,
-                                slur: false,
-                                tie: false,
-                                strum: None,
-                                express: BTreeMap::new(),
-                                cc: Vec::new(),
-                                bend: None,
-                                ks: None,
-                                voicing_group: voicing_id.0,
-                            });
-                            ToneAtom {
-                                id: alloc_def_id(next_def_id),
-                                pitch: PitchSpec::Midi(midi),
-                                velocity,
-                                tie_from: None,
-                            }
-                        })
-                        .collect();
-                    events.push(ScoreEvent::Voicing {
-                        voicing_id,
-                        at,
-                        dur,
-                        tones,
-                        strum: None,
-                        gate: 0.9,
-                    });
-                }
-                cursor = ScoreTick(cursor.0 + bar_ticks.0);
-            }
-        }
-    }
+    eval.current_module = prev_module;
+    events.sort_by_key(|ev| match ev {
+        ScoreEvent::Voicing { at, .. } => *at,
+    });
+    *written_end = (*written_end).max(body_end);
 
     let syllables = if let Some((lyr, span)) = lyrics {
-        let (syllables, mismatch) = align_lyrics(lyr, &events, bar_ticks, section_start);
+        for (word, kept) in foreign_lyric_words(lyr) {
+            let issue = BindIssue::LyricNotEnglish { word, kept };
+            report(issue, mod_key, *span, diagnostics, eval);
+        }
+        let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
+        let (syllables, mismatch) = align_lyrics(lyr, &events, &bars);
         if let Some(mismatch) = mismatch {
             let lowered = TickSpan {
                 start: section_start,
                 end: section_end,
             };
-            warn_lyric_mismatch(
-                part_id, mismatch, *span, bar_ticks, lowered, spine, mod_key, eval,
-            );
+            warn_lyric_mismatch(part_id, mismatch, *span, lowered, spine, mod_key, eval);
         }
         syllables
     } else {
@@ -2298,15 +3425,27 @@ fn lower_part_body(
         }
     }
 
-    let mut pat_val = PatternVal {
+    let mut pattern = PatternVal {
         notes: pat_notes,
-        span_ticks: (section_end.0 - section_start.0).max(0),
+        // An open-ended block is as long as what was written into it.
+        span_ticks: if section_end == OPEN_END {
+            body_end.0
+        } else {
+            section_end.0
+        },
         gestures: perf.gestures.clone(),
         modifiers: perf.modifiers.clone(),
     };
-    pat_val.recompute_span();
+    pattern.recompute_span();
 
-    (events, syllables, perf, pat_val, vocal_opts)
+    BodyLowering {
+        events,
+        syllables,
+        perf,
+        pattern,
+        vocal_opts,
+        ringing,
+    }
 }
 
 fn collect_modifier_value(
@@ -2499,345 +3638,6 @@ pub(crate) fn apply_vocal_synth_kv(opts: &mut VocalSynthOptions, key: &str, v: &
     }
 }
 
-struct ExtractedAnn {
-    vel: f32,
-    glide_s: f64,
-    gate_scale: f32,
-    articulation: Option<String>,
-    slur: bool,
-    cc: Vec<(u8, f32)>,
-    bend: Option<f32>,
-    ks: Option<u8>,
-}
-
-fn extract_note_annotations(
-    anns: &[NoteAnnotation],
-    default_vel: f32,
-    mod_key: &str,
-    eval: &mut Evaluator,
-) -> ExtractedAnn {
-    let mut out = ExtractedAnn {
-        vel: default_vel,
-        glide_s: 0.0,
-        gate_scale: 1.0,
-        articulation: None,
-        slur: false,
-        cc: Vec::new(),
-        bend: None,
-        ks: None,
-    };
-    for ann in anns {
-        match ann {
-            NoteAnnotation::Dynamic { velocity, .. } => out.vel = *velocity,
-            NoteAnnotation::Velocity { expr, .. } => {
-                if let Ok(v) = eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-                    if let Some(f) = v.as_f64() {
-                        out.vel = (f as f32).clamp(0.0, 1.0);
-                    }
-                }
-            }
-            NoteAnnotation::Glide { expr, .. } => {
-                if let Ok(v) = eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-                    if let Some(f) = v.as_f64() {
-                        out.glide_s = f.max(0.0);
-                    }
-                }
-            }
-            NoteAnnotation::Articulation { name, args, .. } => match name.as_str() {
-                "ks" | "keyswitch" => {
-                    if let Some(a) = args.first() {
-                        if let Ok(v) = eval.eval_in_module(mod_key, &a.value, &BTreeMap::new()) {
-                            if let Some(m) = v.as_pitch_midi() {
-                                out.ks = Some(m.round().clamp(0.0, 127.0) as u8);
-                            }
-                        }
-                    }
-                }
-                "cc" => {
-                    if args.len() >= 2 {
-                        let c = eval
-                            .eval_in_module(mod_key, &args[0].value, &BTreeMap::new())
-                            .ok()
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(1.0)
-                            .clamp(0.0, 127.0) as u8;
-                        let val = eval
-                            .eval_in_module(mod_key, &args[1].value, &BTreeMap::new())
-                            .ok()
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0) as f32;
-                        out.cc.push((c, val));
-                    }
-                }
-                "bend" => {
-                    if let Some(a) = args.first() {
-                        if let Ok(v) = eval.eval_in_module(mod_key, &a.value, &BTreeMap::new()) {
-                            if let Some(st) = v.as_f64() {
-                                out.bend = Some(st as f32);
-                            }
-                        }
-                    }
-                }
-                other => {
-                    let (gscale, vscale, _) = articulation_effect(other);
-                    out.gate_scale *= gscale;
-                    out.vel = (out.vel * vscale).clamp(0.0, 1.0);
-                    if other == "slur" {
-                        out.slur = true;
-                    }
-                    out.articulation = Some(other.to_owned());
-                }
-            },
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_gliding_voicing(
-    part_id: &str,
-    pitches: &[GlidingPitch],
-    at: ScoreTick,
-    dur: ScoreTick,
-    velocity: f32,
-    glide_s: f64,
-    strum: Option<(StrumDirection, Seconds)>,
-    gate: f32,
-    prev_tone_ids: &[DefId],
-    ann: &ExtractedAnn,
-    spine: &FormSpine,
-    next_def_id: &mut u64,
-    events: &mut Vec<ScoreEvent>,
-    tone_meta: &mut BTreeMap<DefId, TonePerformanceMeta>,
-    pat_notes: &mut Vec<PatternNote>,
-) -> Vec<DefId> {
-    let is_mute = pitches.len() == 1 && matches!(pitches[0].from, PitchAtom::Mute(_));
-    let has_inline_glide = pitches.iter().any(|p| p.to.is_some());
-
-    let attach_meta = |tid: DefId, tone_meta: &mut BTreeMap<DefId, TonePerformanceMeta>| {
-        if ann.articulation.is_some()
-            || !ann.cc.is_empty()
-            || ann.bend.is_some()
-            || ann.ks.is_some()
-        {
-            tone_meta.insert(
-                tid,
-                TonePerformanceMeta {
-                    articulation: ann.articulation.clone(),
-                    tags: Vec::new(),
-                    express: BTreeMap::new(),
-                    cc: ann.cc.clone(),
-                    bend_semitones: ann.bend,
-                    keyswitch: ann.ks,
-                },
-            );
-        }
-    };
-
-    if has_inline_glide {
-        let half = ScoreTick((dur.0 / 2).max(1));
-        let second_dur = ScoreTick((dur.0 - half.0).max(1));
-        let first_vid = alloc_def_id(next_def_id);
-        let mut first_tones = Vec::with_capacity(pitches.len());
-        let mut first_ids = Vec::with_capacity(pitches.len());
-        for (i, gp) in pitches.iter().enumerate() {
-            let id = alloc_def_id(next_def_id);
-            let tie_from = prev_tone_ids.get(i).map(|&prev_tone| TieFrom {
-                prev_tone,
-                glide: Seconds(glide_s),
-            });
-            first_ids.push(id);
-            let pspec = lower_pitch_atom(&gp.from, part_id, at, spine);
-            attach_meta(id, tone_meta);
-            pat_notes.push(PatternNote {
-                at_ticks: at.0,
-                dur_ticks: half.0,
-                pitch: pspec.clone(),
-                velocity,
-                gate: 1.0,
-                tag: String::new(),
-                tags: Vec::new(),
-                articulation: ann.articulation.clone().unwrap_or_default(),
-                glide_s,
-                slur: ann.slur,
-                tie: true,
-                strum,
-                express: BTreeMap::new(),
-                cc: ann.cc.clone(),
-                bend: ann.bend,
-                ks: ann.ks,
-                voicing_group: first_vid.0,
-            });
-            first_tones.push(ToneAtom {
-                id,
-                pitch: pspec,
-                velocity,
-                tie_from,
-            });
-        }
-        events.push(ScoreEvent::Voicing {
-            voicing_id: first_vid,
-            at,
-            dur: half,
-            tones: first_tones,
-            strum,
-            gate: 1.0,
-        });
-
-        let second_vid = alloc_def_id(next_def_id);
-        let second_at = ScoreTick(at.0 + half.0);
-        let mut second_tones = Vec::with_capacity(pitches.len());
-        let mut second_ids = Vec::with_capacity(pitches.len());
-        for (i, gp) in pitches.iter().enumerate() {
-            let target_atom = gp.to.as_ref().unwrap_or(&gp.from);
-            let id = alloc_def_id(next_def_id);
-            second_ids.push(id);
-            let pspec = lower_pitch_atom(target_atom, part_id, second_at, spine);
-            pat_notes.push(PatternNote {
-                at_ticks: second_at.0,
-                dur_ticks: second_dur.0,
-                pitch: pspec.clone(),
-                velocity,
-                gate,
-                tag: String::new(),
-                tags: Vec::new(),
-                articulation: ann.articulation.clone().unwrap_or_default(),
-                glide_s: if glide_s > 0.0 { glide_s } else { 0.035 },
-                slur: true,
-                tie: gp.tie_next,
-                strum,
-                express: BTreeMap::new(),
-                cc: Vec::new(),
-                bend: None,
-                ks: None,
-                voicing_group: second_vid.0,
-            });
-            second_tones.push(ToneAtom {
-                id,
-                pitch: pspec,
-                velocity,
-                tie_from: Some(TieFrom {
-                    prev_tone: first_ids[i],
-                    glide: Seconds(if glide_s > 0.0 { glide_s } else { 0.035 }),
-                }),
-            });
-        }
-        events.push(ScoreEvent::Voicing {
-            voicing_id: second_vid,
-            at: second_at,
-            dur: second_dur,
-            tones: second_tones,
-            strum,
-            gate,
-        });
-        return second_ids;
-    }
-
-    let voicing_id = alloc_def_id(next_def_id);
-    let mut tones = Vec::with_capacity(pitches.len());
-    let mut out_ids = Vec::with_capacity(pitches.len());
-    let eff_vel = if is_mute { velocity * 0.3 } else { velocity };
-    let eff_gate = if is_mute { 0.15 } else { gate };
-    for (i, gp) in pitches.iter().enumerate() {
-        let id = alloc_def_id(next_def_id);
-        let tie_from = prev_tone_ids.get(i).map(|&prev_tone| TieFrom {
-            prev_tone,
-            glide: Seconds(glide_s),
-        });
-        out_ids.push(id);
-        let pspec = lower_pitch_atom(&gp.from, part_id, at, spine);
-        attach_meta(id, tone_meta);
-        pat_notes.push(PatternNote {
-            at_ticks: at.0,
-            dur_ticks: dur.0,
-            pitch: pspec.clone(),
-            velocity: eff_vel,
-            gate: eff_gate,
-            tag: String::new(),
-            tags: Vec::new(),
-            articulation: ann.articulation.clone().unwrap_or_default(),
-            glide_s,
-            slur: ann.slur,
-            tie: gp.tie_next,
-            strum: if is_mute { None } else { strum },
-            express: BTreeMap::new(),
-            cc: ann.cc.clone(),
-            bend: ann.bend,
-            ks: ann.ks,
-            voicing_group: voicing_id.0,
-        });
-        tones.push(ToneAtom {
-            id,
-            pitch: pspec,
-            velocity: eff_vel,
-            tie_from,
-        });
-    }
-    events.push(ScoreEvent::Voicing {
-        voicing_id,
-        at,
-        dur,
-        tones,
-        strum: if is_mute { None } else { strum },
-        gate: eff_gate,
-    });
-    out_ids
-}
-
-fn lower_pitch_atom(
-    atom: &PitchAtom,
-    part_id: &str,
-    tick: ScoreTick,
-    spine: &FormSpine,
-) -> PitchSpec {
-    match atom {
-        PitchAtom::Scientific { midi, .. } => PitchSpec::Midi(*midi),
-        PitchAtom::Mute(_) => PitchSpec::Midi(40.0),
-        PitchAtom::ChordDegree {
-            degree,
-            accidental,
-            octave,
-            ..
-        } => {
-            if *accidental == 0
-                && (*degree == 1 || *degree == 3 || *degree == 5 || *degree == 7 || *degree == 9)
-            {
-                let idx = match *degree {
-                    1 => 0,
-                    3 => 1,
-                    5 => 2,
-                    7 => 3,
-                    9 => 4,
-                    _ => 0,
-                };
-                if spine.chord_at(part_id, tick).is_some() {
-                    return PitchSpec::ChordDegree {
-                        degree: idx,
-                        octave: *octave,
-                    };
-                }
-            }
-            if let Some(key) = spine.key {
-                let zero_based = (*degree as i16) - 1;
-                return PitchSpec::Midi(key.degree_to_midi(zero_based, *accidental, *octave));
-            }
-            const MAJ: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
-            let z = (*degree as i32 - 1).rem_euclid(7) as usize;
-            let oct_shift = (*degree as i32 - 1).div_euclid(7);
-            let midi = (*octave as i32 + 1 + oct_shift) * 12 + MAJ[z] + *accidental as i32;
-            PitchSpec::Midi(midi as f64)
-        }
-    }
-}
-
-fn duration_to_ticks(d: DurationSpec) -> ScoreTick {
-    ScoreTick::from_beats_exact(d.beats_numer, d.beats_denom).unwrap_or_else(|_| {
-        let ticks = ((d.beats_numer as f64 / d.beats_denom.max(1) as f64) * CANONICAL_PPQ as f64)
-            .round() as i64;
-        ScoreTick(ticks.max(1))
-    })
-}
-
 fn part_kind_to_voice_mode(kind: &PartKind) -> VoiceMode {
     match kind {
         PartKind::Poly | PartKind::Drums => VoiceMode::Poly,
@@ -2851,45 +3651,58 @@ fn part_kind_to_voice_mode(kind: &PartKind) -> VoiceMode {
     }
 }
 
+/// The tempo `spec` describes over `span`. A ramp is a straight line in beats
+/// from its start tempo at the start of `span` to its end tempo at the end,
+/// the same as the two-point `curve` it equals; curve points count from the
+/// start of `span`.
 fn tempo_spec_to_curve(
     spec: &TempoSpec,
     mod_key: &str,
-    section_start: ScoreTick,
+    span: TickSpan,
     eval: &mut Evaluator,
+    issues: &mut Option<&mut Vec<Diagnostic>>,
 ) -> TempoCurve {
+    let section_start = span.start;
     match spec {
         TempoSpec::Constant(bpm) => TempoCurve::ConstantBpm(*bpm),
-        TempoSpec::Ramp { start_bpm, end_bpm } => TempoCurve::LinearRamp {
-            start_bpm: *start_bpm,
-            end_bpm: *end_bpm,
-        },
+        TempoSpec::Ramp { start_bpm, end_bpm } => TempoCurve::PiecewisePoints(vec![
+            (span.start, *start_bpm, true),
+            (span.end, *end_bpm, true),
+        ]),
         TempoSpec::Curve(expr) => {
-            if let Ok(Value::Curve(c)) = eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-                let smooth = c.interp != CurveInterp::Step;
-                let pts = c
-                    .points
-                    .iter()
-                    .map(|&(x, bpm)| {
-                        let ticks = if c.x_dim == DimHint::Ticks {
-                            x.round() as i64
-                        } else {
-                            (x * CANONICAL_PPQ as f64).round() as i64
-                        };
-                        (ScoreTick(section_start.0 + ticks), bpm, smooth)
-                    })
-                    .collect();
-                TempoCurve::PiecewisePoints(pts)
-            } else {
-                TempoCurve::ConstantBpm(120.0)
+            // The value used when the expression cannot be read yet; the
+            // final spine build reports the failure instead of using it.
+            let unknown = TempoCurve::ConstantBpm(120.0);
+            match spine_eval("tempo", mod_key, expr, eval, issues) {
+                Some(Value::Curve(c)) => {
+                    let smooth = c.interp != CurveInterp::Step;
+                    let pts = c
+                        .points
+                        .iter()
+                        .map(|&(x, bpm)| {
+                            let ticks = if c.x_dim == DimHint::Ticks {
+                                x.round() as i64
+                            } else {
+                                (x * CANONICAL_PPQ as f64).round() as i64
+                            };
+                            (ScoreTick(section_start.0 + ticks), bpm, smooth)
+                        })
+                        .collect();
+                    TempoCurve::PiecewisePoints(pts)
+                }
+                Some(Value::Num {
+                    value,
+                    dim: DimHint::Bpm | DimHint::None,
+                }) if value.is_finite() && value > 0.0 => TempoCurve::ConstantBpm(value),
+                Some(other) => {
+                    let expected = "a tempo in bpm or a curve";
+                    spine_type_issue("tempo", expected, &other, mod_key, expr.span, issues);
+                    unknown
+                }
+                None => unknown,
             }
         }
     }
-}
-
-fn alloc_def_id(next: &mut u64) -> DefId {
-    let id = *next;
-    *next += 1;
-    DefId(id)
 }
 
 // ============================================================================
@@ -2962,7 +3775,7 @@ fn build_session_topology(
         let sends = b
             .sends
             .as_ref()
-            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
+            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
             .map(parse_send_routes)
             .unwrap_or_default();
         for sr in &sends {
@@ -3008,7 +3821,7 @@ fn build_session_topology(
         let sends = t
             .sends
             .as_ref()
-            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
+            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
             .map(parse_send_routes)
             .unwrap_or_default();
         for sr in &sends {
@@ -3342,7 +4155,7 @@ fn build_session_topology(
         let pan = tr
             .pan
             .as_ref()
-            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
+            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0)
             .clamp(-1.0, 1.0) as f32;
@@ -3454,7 +4267,7 @@ fn build_session_topology(
         let pan = b
             .pan
             .as_ref()
-            .and_then(|e| eval.eval_in_module(mk, e, &BTreeMap::new()).ok())
+            .and_then(|e| eval_or_report(mk, e, eval, diagnostics))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0)
             .clamp(-1.0, 1.0) as f32;
@@ -3866,17 +4679,22 @@ fn build_session_topology(
                 let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
                     continue;
                 };
-                for sec in matching_sections(&spine, auto.section.as_ref()) {
-                    let bt = sec.meter.bar_ticks();
+                for sec in automation_sections(&spine, auto.section.as_ref(), mk, diagnostics) {
                     let span = match &auto.bars {
-                        Some(r) => TickSpan {
-                            start: ScoreTick(
-                                sec.span.start.0 + (r.start_bar.saturating_sub(1) as i64) * bt.0,
-                            ),
-                            end: ScoreTick(
-                                sec.span.start.0 + (r.end_bar.saturating_sub(1) as i64) * bt.0,
-                            ),
-                        },
+                        Some(r) => {
+                            let bars = sec.bars();
+                            let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
+                                let issue = BindIssue::BadBarRange {
+                                    start_bar: r.start_bar,
+                                    end_bar: r.end_bar,
+                                    section: sec.id.clone(),
+                                    section_bars: bars.len() as u32,
+                                };
+                                push_unique(diagnostics, issue.diagnostic(mk, r.span));
+                                continue;
+                            };
+                            window
+                        }
                         None => sec.span,
                     };
                     automations.push(AutomationSegment {
@@ -3924,7 +4742,11 @@ fn build_session_topology(
                     let base_tick = auto
                         .section
                         .as_ref()
-                        .and_then(|sr| matching_sections(&spine, Some(sr)).first().map(|s| s.span.start))
+                        .and_then(|sr| {
+                            automation_sections(&spine, Some(sr), mk, diagnostics)
+                                .first()
+                                .map(|s| s.span.start)
+                        })
                         .unwrap_or(ScoreTick::ZERO);
                     let ramp = c.interp != CurveInterp::Step;
                     let is_smooth = c.interp == CurveInterp::Smooth;
@@ -4173,8 +4995,7 @@ fn automation_scope_error(spine: &FormSpine, auto: &AutomateDecl) -> Option<crat
     };
     let bars = auto.bars.as_ref()?;
     for sec in sections {
-        let bar_ticks = sec.meter.bar_ticks().0.max(1);
-        let count = ((sec.span.end.0 - sec.span.start.0).max(0) / bar_ticks) as u32;
+        let count = sec.bars().len() as u32;
         if bars.start_bar == 0 || bars.end_bar <= bars.start_bar || bars.end_bar - 1 > count {
             return Some(crate::eval::EvalErrorKind::AutomationBars {
                 start: bars.start_bar,
@@ -4363,7 +5184,7 @@ fn split_kit_part_by_pads(
         for tone in tones {
             let midi = match tone.pitch {
                 PitchSpec::Midi(m) => m.round().clamp(0.0, 127.0) as u8,
-                PitchSpec::ChordDegree { .. } => continue,
+                PitchSpec::ChordDegree { .. } | PitchSpec::Degree { .. } => continue,
             };
             if let Some(pad_indices) = midi_to_pads.get(&midi) {
                 for &pad_idx in pad_indices {
@@ -4526,6 +5347,29 @@ fn eval_device_value(
                 kit_pads: None,
                 vocal_opts: None,
             }
+        }
+    }
+}
+
+/// Evaluates a routing expression (`pan`, `sends`), reporting a failure
+/// instead of dropping it.
+fn eval_or_report(
+    mod_key: &str,
+    expr: &Expr,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Value> {
+    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Ok(v) => Some(v),
+        Err(msg) => {
+            diagnostics.push(Diagnostic {
+                code: "E0302".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mod_key.to_owned(),
+                span: expr.span,
+                message: msg,
+            });
+            None
         }
     }
 }

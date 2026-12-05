@@ -3,13 +3,16 @@
 //! `Iso` / `Proj` / `Opaque` `put` lenses.
 
 pub mod audio_inspect;
+pub mod binding;
 pub mod compiler;
 pub mod eval;
 pub mod lens;
 pub mod lyrics;
 pub mod perf_meta;
 pub mod pronunciation;
+pub mod score_lower;
 
+pub use binding::{BindIssue, PartRole};
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
 pub use lens::{
     LensPutResult, apply_change_to_source, apply_change_to_workspace, put_opaque_override,
@@ -83,7 +86,16 @@ pub fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> Device
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PitchSpec {
     Midi(f64),
+    /// Zero-based index into the active chord's members (a sketch coordinate).
     ChordDegree { degree: i8, octave: i8 },
+    /// A written `^n` degree note: `degree` is the `n` as written, resolved
+    /// against the chord active where the note is placed (see
+    /// [`score_lower::degree_midi`]). Compiled score events never hold it.
+    Degree {
+        degree: i8,
+        accidental: i8,
+        octave: i8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +113,33 @@ pub struct SyllableSpan {
     pub span: TickSpan,
     #[serde(default)]
     pub text: String,
+    pub onset_consonants: Vec<String>,
+    pub nucleus_vowel: String,
+    /// Consonants closing this syllable.
+    pub coda_consonants: Vec<String>,
+    /// Further syllables of the same word sung within this span, when a word
+    /// of several syllables has one note (`rhythm`: `R IH1`, then `DH AH0 M`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub following: Vec<SyllablePhones>,
+}
+
+impl SyllableSpan {
+    /// Every phone after the nucleus, in order: the coda, then each following
+    /// syllable's onset, nucleus and coda.
+    pub fn release_phones(&self) -> Vec<String> {
+        let mut out = self.coda_consonants.clone();
+        for s in &self.following {
+            out.extend(s.onset_consonants.iter().cloned());
+            out.push(s.nucleus_vowel.clone());
+            out.extend(s.coda_consonants.iter().cloned());
+        }
+        out
+    }
+}
+
+/// The phones of one syllable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyllablePhones {
     pub onset_consonants: Vec<String>,
     pub nucleus_vowel: String,
     pub coda_consonants: Vec<String>,
@@ -148,6 +187,13 @@ impl ScoreEvent {
                         }
                         PitchSpec::ChordDegree { degree, octave } => {
                             mix(&[2, degree as u8, octave as u8]);
+                        }
+                        PitchSpec::Degree {
+                            degree,
+                            accidental,
+                            octave,
+                        } => {
+                            mix(&[4, degree as u8, accidental as u8, octave as u8]);
                         }
                     }
                     mix(&t.velocity.to_bits().to_le_bytes());
@@ -197,6 +243,18 @@ pub fn resolve_pitch(
             let idx = (degree as isize).rem_euclid(pcs.len() as isize) as usize;
             let oct_shift = (degree as isize).div_euclid(pcs.len() as isize) as i32;
             Ok(((octave as i32 + 1 + oct_shift) * 12 + pcs[idx] as i32) as f64)
+        }
+        PitchSpec::Degree {
+            degree,
+            accidental,
+            octave,
+        } => {
+            let chord = spine
+                .chord_at(part_id, tick)
+                .ok_or("no active chord at tick")?;
+            Ok(score_lower::degree_midi(
+                chord, spine.key, degree, accidental, octave,
+            ))
         }
     }
 }
@@ -303,6 +361,7 @@ mod tests {
                 meter_changes: Vec::new(),
             }],
             part_overrides: overrides,
+            section_keys: BTreeMap::new(),
             pickup_ticks: ScoreTick::ZERO,
             tail_s: None,
         };
@@ -736,17 +795,18 @@ check disjoint(base_motif, base_motif.shift(4beats))
 
         let ws = compile_target(&piece_path).expect("full parity piece should compile cleanly");
         assert_eq!(ws.topology.spine.pickup_ticks, ScoreTick(CANONICAL_PPQ));
+        // The pickup bar has its own section before the form's first.
+        assert_eq!(ws.topology.spine.sections[0].id, "pickup#1");
+        let verse = &ws.topology.spine.sections[1];
+        assert_eq!(verse.span.start, ScoreTick(CANONICAL_PPQ));
         assert!(matches!(
-            ws.topology.spine.sections[0].tempo,
+            verse.tempo,
             TempoCurve::PiecewisePoints(ref pts) if pts.len() == 2
         ));
-        assert_eq!(ws.topology.spine.sections[0].meter_changes.len(), 1);
-        assert_eq!(
-            ws.topology.spine.sections[0].meter_changes[0].1,
-            Meter { beats: 7, unit: 8 }
-        );
+        assert_eq!(verse.meter_changes.len(), 1);
+        assert_eq!(verse.meter_changes[0].1, Meter { beats: 7, unit: 8 });
         // Check harmony interpolation produced Em7
-        assert_eq!(ws.topology.spine.sections[0].harmony[0].1.symbol, "Em7");
+        assert_eq!(verse.harmony[0].1.symbol, "Em7");
         // Check track pan, sends, flattened chain + rack
         let bass_trk = ws
             .topology
@@ -913,6 +973,24 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             Some(&xdg_dir),
         );
         assert_eq!(r_xdg.as_deref(), Some(f_xdg.as_path()));
+
+        // A project copy of a library module never replaces an installed one;
+        // it is reported as a shadow instead.
+        std::fs::create_dir_all(proj_dir.join("std")).unwrap();
+        let f_local = proj_dir.join("std").join("from_xdg.mz");
+        std::fs::write(&f_local, "let d = 40\n").unwrap();
+        let r_shadow = compiler::resolve_import_with_env(
+            "std/from_xdg.mz",
+            &proj_dir,
+            &proj_dir,
+            None,
+            None,
+            Some(&cwd_dir),
+            Some(&xdg_dir),
+        )
+        .expect("resolves");
+        assert_eq!(r_shadow.path, f_xdg);
+        assert_eq!(r_shadow.shadowed_by.as_deref(), Some(f_local.as_path()));
     }
 
     #[test]

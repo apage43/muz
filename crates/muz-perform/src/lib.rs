@@ -91,7 +91,7 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
             }
             p.push(syl.nucleus_vowel.clone());
             if pos + 1 == count {
-                p.extend(syl.coda_consonants.clone());
+                p.extend(syl.release_phones());
             }
             tones_out[ti].phones = p;
         }
@@ -187,6 +187,7 @@ mod tests {
                 meter_changes: Vec::new(),
             }],
             part_overrides: BTreeMap::new(),
+            section_keys: BTreeMap::new(),
             pickup_ticks: ScoreTick::ZERO,
             tail_s: None,
         };

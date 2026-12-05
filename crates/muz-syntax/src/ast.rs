@@ -204,10 +204,21 @@ pub struct TempoDecl {
     pub span: ByteSpan,
 }
 
+/// `bridge: G major` in a `key` declaration: the key of one section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyOverride {
+    pub section: SectionRef,
+    pub root: PitchClass,
+    pub mode: KeyMode,
+    pub span: ByteSpan,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyDecl {
     pub root: PitchClass,
     pub mode: KeyMode,
+    #[serde(default)]
+    pub overrides: Vec<KeyOverride>,
     pub span: ByteSpan,
 }
 

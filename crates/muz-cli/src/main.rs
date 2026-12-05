@@ -3521,6 +3521,7 @@ track brk = brk -> slicer -> mix.gain(0dB) -> master @ 0dB
             pickup_ticks: ScoreTick::ZERO,
             tail_s: None,
             part_overrides: BTreeMap::new(),
+            section_keys: BTreeMap::new(),
         };
 
         assert_eq!(resolve_section_id(&spine, "intro").unwrap(), "intro#1");

@@ -36,7 +36,6 @@ fn trumpet(gain: Db = -1.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Sympho
 fn trombones(gain: Db = -1.5dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Trombones Sustain.sfz", { gain_db: gain, max_voices: 256 })
 fn tuba(gain: Db = -1.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Brass - Performance/Tuba Sustain.sfz", { gain_db: gain, max_voices: 256 })
 fn grand_piano(gain: Db = 0.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Grand Piano/Grand Piano.sfz", { gain_db: gain, max_voices: 256 })
-fn concert_harp(gain: Db = -1.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Concert Harp.sfz", { gain_db: gain, max_voices: 256 })
 fn harpsichord(gain: Db = -2.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Harpsichord/Harpsichord Full.sfz", { gain_db: gain, max_voices: 256 })
 fn pipe_organ(gain: Db = -2.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Organ/Organ All Stops.sfz", { gain_db: gain, max_voices: 256 })
 fn mixed_chorus(gain: Db = -2.0dB) = sampler.sfz("sonatina/assets/sso/Sonatina Symphonic Orchestra/Chorus - Performance/Mixed Chorus.sfz", { gain_db: gain, max_voices: 256 })

@@ -1694,33 +1694,68 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::KeyDecl);
         self.bump_normal(); // key
-        self.consume_trivia();
-        // Scan pitch class root including optional `#` or `b`
-        let root_start = self.pos;
-        let rem = self.remaining();
-        let Some((root, consumed)) = parse_pitch_class(rem) else {
-            let p = self.pos as u32;
-            self.error("E0105", ByteSpan { start: p, end: p }, "expected key root pitch class (e.g. `E`, `F#`, `Bb`)");
+        // `<root> <mode>`, as the piece's key or one section's.
+        let key_spec = |p: &mut Self| -> Option<(muz_types::PitchClass, muz_types::KeyMode)> {
+            p.consume_trivia();
+            // Scan pitch class root including optional `#` or `b`
+            let root_start = p.pos;
+            let rem = p.remaining();
+            let Some((root, consumed)) = parse_pitch_class(rem) else {
+                let at = p.pos as u32;
+                p.error("E0105", ByteSpan { start: at, end: at }, "expected key root pitch class (e.g. `E`, `F#`, `Bb`)");
+                return None;
+            };
+            p.pos += consumed;
+            p.push_token(SyntaxKind::Ident, root_start, p.pos);
+
+            let mode_ident = p.expect_ident_or_kw("key mode (e.g. `major`, `minor`, `dorian`)")?;
+            let mode = match parse_key_mode(&mode_ident.name) {
+                Some(m) => m,
+                None => {
+                    p.error(
+                        "E0105",
+                        mode_ident.span,
+                        format!("unknown key mode `{}`; expected major, minor, dorian, phrygian, lydian, mixolydian, or locrian", mode_ident.name),
+                    );
+                    muz_types::KeyMode::Major
+                }
+            };
+            Some((root, mode))
+        };
+        let Some((root, mode)) = key_spec(self) else {
             self.finish_node();
             return None;
         };
-        self.pos += consumed;
-        self.push_token(SyntaxKind::Ident, root_start, self.pos);
-
-        let mode_ident = self.expect_ident_or_kw("key mode (e.g. `major`, `minor`, `dorian`)")?;
-        let mode = match parse_key_mode(&mode_ident.name) {
-            Some(m) => m,
-            None => {
-                self.error(
-                    "E0105",
-                    mode_ident.span,
-                    format!("unknown key mode `{}`; expected major, minor, dorian, phrygian, lydian, mixolydian, or locrian", mode_ident.name),
-                );
-                muz_types::KeyMode::Major
+        // `key E minor, bridge: G major`: per-section keys, like meter and tempo.
+        let mut overrides = Vec::new();
+        while self.eat_normal(SyntaxKind::Comma).is_some() {
+            let Some(section) = self.parse_section_ref() else {
+                break;
+            };
+            if self.expect_normal(SyntaxKind::Colon, "`:`").is_none() {
+                break;
             }
-        };
+            let Some((root, mode)) = key_spec(self) else {
+                break;
+            };
+            let span = ByteSpan {
+                start: section.span.start,
+                end: self.pos as u32,
+            };
+            overrides.push(KeyOverride {
+                section,
+                root,
+                mode,
+                span,
+            });
+        }
         let span = self.finish_node();
-        Some(KeyDecl { root, mode, span })
+        Some(KeyDecl {
+            root,
+            mode,
+            overrides,
+            span,
+        })
     }
 
     fn parse_form_decl(&mut self) -> Option<FormDecl> {

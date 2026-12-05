@@ -152,6 +152,22 @@ impl Meter {
     }
 }
 
+/// One bar of the form: where it starts and ends and the meter it is counted
+/// in. A bar can be shorter than its meter: a pickup, or the last bar of a
+/// part-local meter that the section cuts off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Bar {
+    pub start: ScoreTick,
+    pub end: ScoreTick,
+    pub meter: Meter,
+}
+
+impl Bar {
+    pub const fn ticks(self) -> i64 {
+        self.end.0 - self.start.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PitchClass {
     C,
@@ -326,6 +342,11 @@ mod schema {
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub enum TempoCurve {
         ConstantBpm(f64),
+        /// Tempo moving linearly in beats from `start_bpm` at the section start
+        /// to `end_bpm` at its end; the same law as a two-point
+        /// [`TempoCurve::PiecewisePoints`] ramp. The compiler lowers
+        /// `ramp(a -> b)` to `PiecewisePoints`, so this variant only arrives
+        /// from other producers.
         LinearRamp { start_bpm: f64, end_bpm: f64 },
         /// Piecewise tempo breakpoints `(tick, bpm, smooth_ramp)`.
         /// When `smooth_ramp` is `true`, tempo ramps linearly to the next breakpoint;
@@ -337,11 +358,51 @@ mod schema {
     pub struct SectionSpine {
         pub id: String,
         pub span: TickSpan,
+        /// Meter of the first bar.
         pub meter: Meter,
         pub tempo: TempoCurve,
         pub harmony: Vec<(ScoreTick, ChordSpec)>,
+        /// Meter changes inside the section, each at the start of a bar.
         #[serde(default)]
         pub meter_changes: Vec<(ScoreTick, Meter)>,
+    }
+
+    impl SectionSpine {
+        /// Meter in force at `tick` inside this section.
+        pub fn meter_from(&self, tick: ScoreTick) -> Meter {
+            let idx = self.meter_changes.partition_point(|(t, _)| *t <= tick);
+            idx.checked_sub(1)
+                .map_or(self.meter, |i| self.meter_changes[i].1)
+        }
+
+        /// The bar table: bars laid end to end from the section start, each in
+        /// the meter in force where it starts. A bar ends early where a meter
+        /// change or the section end cuts it.
+        pub fn bars(&self) -> Vec<Bar> {
+            self.bars_in(None)
+        }
+
+        /// The bar table counted in `meter` instead of the section's own meters.
+        pub fn bars_in(&self, meter: Option<Meter>) -> Vec<Bar> {
+            let mut out = Vec::new();
+            let mut cursor = self.span.start;
+            while cursor < self.span.end {
+                let m = meter.unwrap_or_else(|| self.meter_from(cursor));
+                let mut end = (cursor.0 + m.bar_ticks().0.max(1)).min(self.span.end.0);
+                if meter.is_none()
+                    && let Some(&(t, _)) = self.meter_changes.iter().find(|(t, _)| *t > cursor)
+                {
+                    end = end.min(t.0);
+                }
+                out.push(Bar {
+                    start: cursor,
+                    end: ScoreTick(end),
+                    meter: m,
+                });
+                cursor = ScoreTick(end);
+            }
+            out
+        }
     }
 
     /// Lexical polymetric or polychordal override sharing the exact piece `ScoreTick` transport.
@@ -399,13 +460,66 @@ mod schema {
     pub struct FormSpine {
         #[serde(default)]
         pub key: Option<KeySignature>,
+        /// Keys of section occurrences declared with their own key
+        /// (`key E minor, bridge: G major`), by section id. Every other
+        /// section is in `key`.
+        #[serde(default)]
+        pub section_keys: BTreeMap<String, KeySignature>,
         pub sections: Vec<SectionSpine>,
+        /// Part-local meter and harmony, keyed by `(section id, part id)`.
+        /// Serialised as a list of `{ section, part, scope }` records, since
+        /// formats such as JSON only allow string map keys.
+        #[serde(with = "part_overrides_serde")]
         pub part_overrides: BTreeMap<(String, String), LocalTonalScope>,
+        /// Length of the pickup bar. When it is not zero the first section is
+        /// the pickup ([`PICKUP_SECTION_ID`]), from tick 0 to this length, and
+        /// bar 1 of the form starts here.
         #[serde(default)]
         pub pickup_ticks: ScoreTick,
         /// Optional explicit export tail ring-out duration in seconds (`tail 3.5s`).
         #[serde(default)]
         pub tail_s: Option<f64>,
+    }
+
+    mod part_overrides_serde {
+        use super::LocalTonalScope;
+        use alloc::{collections::BTreeMap, string::String, vec::Vec};
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        #[derive(Serialize)]
+        struct EntryRef<'a> {
+            section: &'a str,
+            part: &'a str,
+            scope: &'a LocalTonalScope,
+        }
+
+        #[derive(Deserialize)]
+        struct Entry {
+            section: String,
+            part: String,
+            scope: LocalTonalScope,
+        }
+
+        pub fn serialize<S: Serializer>(
+            map: &BTreeMap<(String, String), LocalTonalScope>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(map.iter().map(|((section, part), scope)| EntryRef {
+                section,
+                part,
+                scope,
+            }))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<BTreeMap<(String, String), LocalTonalScope>, D::Error> {
+            let entries = Vec::<Entry>::deserialize(deserializer)?;
+            Ok(entries
+                .into_iter()
+                .map(|e| ((e.section, e.part), e.scope))
+                .collect())
+        }
     }
 
     /// Integrate `60 / bpm(u)` over `delta_beats` as BPM ramps linearly from `bpm_a` to `bpm_b`.
@@ -438,24 +552,99 @@ mod schema {
         }
     }
 
+    /// Name of the section holding a `pickup` bar.
+    pub const PICKUP_SECTION: &str = "pickup";
+    /// Id of the section holding a `pickup` bar.
+    pub const PICKUP_SECTION_ID: &str = "pickup#1";
+
+    /// Length of the ring-out after the last bar when the piece declares no `tail`.
+    pub const DEFAULT_TAIL_SECONDS: f64 = 4.5;
+
     impl FormSpine {
-        pub fn meter_at(&self, part_id: &str, tick: ScoreTick) -> Option<Meter> {
-            let sec = self
-                .sections
+        /// The section holding the pickup bar, when the piece declares one. It
+        /// comes before the first section of the form.
+        pub fn pickup_section(&self) -> Option<&SectionSpine> {
+            self.sections
+                .first()
+                .filter(|s| self.pickup_ticks.0 > 0 && s.id == PICKUP_SECTION_ID)
+        }
+
+        /// Number of the first bar of each section, counting bars across the
+        /// form from 1. The pickup bar is bar 0.
+        pub fn section_start_bars(&self) -> Vec<u32> {
+            let mut next = if self.pickup_section().is_some() { 0 } else { 1 };
+            self.sections
                 .iter()
-                .find(|s| tick >= s.span.start && tick < s.span.end)?;
-            if let Some(ov) = self.part_overrides.get(&(sec.id.clone(), part_id.to_owned()))
-                && let Some(m) = ov.local_meter
-            {
-                return Some(m);
-            }
-            if !sec.meter_changes.is_empty() {
-                let idx = sec.meter_changes.partition_point(|(t, _)| *t <= tick);
-                if let Some(i) = idx.checked_sub(1) {
-                    return Some(sec.meter_changes[i].1);
-                }
-            }
-            Some(sec.meter)
+                .map(|s| {
+                    let first = next;
+                    next += s.bars().len() as u32;
+                    first
+                })
+                .collect()
+        }
+
+        /// Where the tail ends: the end of the last section plus the declared
+        /// `tail` (or [`DEFAULT_TAIL_SECONDS`]), at the tempo the form ends in.
+        pub fn tail_end_tick(&self) -> ScoreTick {
+            let Some(last) = self.sections.last() else {
+                return ScoreTick::ZERO;
+            };
+            let tail_s = self
+                .tail_s
+                .filter(|t| t.is_finite() && *t >= 0.0)
+                .unwrap_or(DEFAULT_TAIL_SECONDS);
+            let bpm = match &last.tempo {
+                TempoCurve::ConstantBpm(bpm) => *bpm,
+                TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
+                TempoCurve::PiecewisePoints(points) => points.last().map_or(120.0, |p| p.1),
+            };
+            let bpm = if bpm.is_finite() && bpm > 0.0 { bpm } else { 120.0 };
+            // Rounded by hand: `f64::round` needs `std`.
+            let ticks = (tail_s * bpm / 60.0 * CANONICAL_PPQ as f64 + 0.5) as i64;
+            ScoreTick(last.span.end.0 + ticks)
+        }
+
+        /// The key in force at `tick`: its section's own key, else the piece's.
+        pub fn key_at(&self, tick: ScoreTick) -> Option<KeySignature> {
+            self.section_at(tick)
+                .and_then(|s| self.section_keys.get(&s.id).copied())
+                .or(self.key)
+        }
+
+        /// The section holding `tick`.
+        pub fn section_at(&self, tick: ScoreTick) -> Option<&SectionSpine> {
+            self.sections
+                .iter()
+                .find(|s| tick >= s.span.start && tick < s.span.end)
+        }
+
+        fn local_meter(&self, section: &SectionSpine, part_id: &str) -> Option<Meter> {
+            self.part_overrides
+                .get(&(section.id.clone(), part_id.to_owned()))
+                .and_then(|ov| ov.local_meter)
+        }
+
+        pub fn meter_at(&self, part_id: &str, tick: ScoreTick) -> Option<Meter> {
+            let sec = self.section_at(tick)?;
+            Some(
+                self.local_meter(sec, part_id)
+                    .unwrap_or_else(|| sec.meter_from(tick)),
+            )
+        }
+
+        /// The bars `part_id` counts in `section`: the section's bar table, or
+        /// bars of the part's local meter when it declares one.
+        pub fn part_bars(&self, part_id: &str, section: &SectionSpine) -> Vec<Bar> {
+            section.bars_in(self.local_meter(section, part_id))
+        }
+
+        /// The bar of `part_id` holding `tick`, with its number in its section
+        /// (from 1).
+        pub fn bar_at(&self, part_id: &str, tick: ScoreTick) -> Option<(u32, Bar)> {
+            let sec = self.section_at(tick)?;
+            let bars = self.part_bars(part_id, sec);
+            let idx = bars.partition_point(|b| b.start <= tick).checked_sub(1)?;
+            Some((idx as u32 + 1, bars[idx]))
         }
 
         pub fn chord_at(&self, part_id: &str, tick: ScoreTick) -> Option<&ChordSpec> {
@@ -489,8 +678,8 @@ mod schema {
                         let sec_beats =
                             (sec.span.end.0 - sec.span.start.0) as f64 / CANONICAL_PPQ as f64;
                         let frac = (beats / sec_beats.max(1e-9)).clamp(0.0, 1.0);
-                        let avg_bpm = 0.5 * (start_bpm + start_bpm + (end_bpm - start_bpm) * frac);
-                        total += beats * 60.0 / avg_bpm;
+                        let bpm_there = start_bpm + (end_bpm - start_bpm) * frac;
+                        total += integrate_linear_bpm_ramp(beats, *start_bpm, bpm_there);
                     }
                     TempoCurve::PiecewisePoints(points) => {
                         if points.is_empty() {
@@ -1242,6 +1431,67 @@ mod tests {
     }
 
     #[cfg(feature = "alloc")]
+    fn one_section(tempo: TempoCurve, meter_changes: alloc::vec::Vec<(ScoreTick, Meter)>) -> FormSpine {
+        FormSpine {
+            sections: alloc::vec![SectionSpine {
+                id: "a#1".into(),
+                span: TickSpan {
+                    start: ScoreTick(0),
+                    end: ScoreTick(CANONICAL_PPQ * 14),
+                },
+                meter: Meter { beats: 4, unit: 4 },
+                tempo,
+                harmony: alloc::vec::Vec::new(),
+                meter_changes,
+            }],
+            ..FormSpine::default()
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn a_linear_ramp_has_the_law_of_a_two_point_curve() {
+        let end = ScoreTick(CANONICAL_PPQ * 14);
+        let ramp = one_section(
+            TempoCurve::LinearRamp {
+                start_bpm: 60.0,
+                end_bpm: 120.0,
+            },
+            alloc::vec::Vec::new(),
+        );
+        let curve = one_section(
+            TempoCurve::PiecewisePoints(alloc::vec![
+                (ScoreTick(0), 60.0, true),
+                (end, 120.0, true)
+            ]),
+            alloc::vec::Vec::new(),
+        );
+        for beat in [1, 5, 9, 14] {
+            let t = ScoreTick(CANONICAL_PPQ * beat);
+            let (a, b) = (ramp.ticks_to_seconds(t).0, curve.ticks_to_seconds(t).0);
+            assert!((a - b).abs() < 1e-9, "beat {beat}: {a} vs {b}");
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn the_bar_table_follows_meter_changes_and_cuts_at_the_end() {
+        let beat = CANONICAL_PPQ;
+        let spine = one_section(
+            TempoCurve::ConstantBpm(120.0),
+            alloc::vec![(ScoreTick(8 * beat), Meter { beats: 3, unit: 4 })],
+        );
+        let sec = &spine.sections[0];
+        let starts: alloc::vec::Vec<i64> = sec.bars().iter().map(|b| b.start.0 / beat).collect();
+        assert_eq!(starts, [0, 4, 8, 11]);
+        // Counted in 5/8, the last bar is cut short by the section end.
+        let fives = sec.bars_in(Some(Meter { beats: 5, unit: 8 }));
+        assert_eq!(fives.len(), 6);
+        assert_eq!(fives[5].ticks(), 3 * beat / 2);
+        assert_eq!(spine.bar_at("p", ScoreTick(12 * beat)).map(|(n, _)| n), Some(4));
+    }
+
+    #[cfg(feature = "alloc")]
     #[test]
     fn piecewise_tempo_integration_and_meter_changes() {
         let beat = ScoreTick(CANONICAL_PPQ);
@@ -1267,6 +1517,7 @@ mod tests {
                 ],
             }],
             part_overrides: alloc::collections::BTreeMap::new(),
+            section_keys: alloc::collections::BTreeMap::new(),
         };
 
         // Beats [0, 4]: linear BPM ramp 60 -> 120 => exact integral = 4 * 60 * ln(2) / 60 = 4 * ln(2)

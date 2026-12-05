@@ -60,6 +60,7 @@ fn vocal_fixture(bars: i64, word: &str) -> (PartScore, FormSpine) {
                 onset_consonants: onset.clone(),
                 nucleus_vowel: nucleus.clone(),
                 coda_consonants: coda.clone(),
+                following: Vec::new(),
             });
         }
     }

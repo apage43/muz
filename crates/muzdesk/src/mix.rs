@@ -564,6 +564,7 @@ mod tests {
                 meter_changes: Vec::new(),
             }],
             part_overrides: BTreeMap::new(),
+            section_keys: BTreeMap::new(),
             pickup_ticks: ScoreTick::ZERO,
             tail_s: None,
         };

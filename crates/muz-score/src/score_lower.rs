@@ -1,0 +1,757 @@
+//! The one lowering of `score { }` and `drums { }` notation.
+//!
+//! Both a part block and a first-class pattern value are read by the
+//! evaluator (`Evaluator::eval_score_block_framed`, `eval_drums_block_framed`)
+//! into a [`PatternVal`]. The only difference between the two is the
+//! [`ScoreFrame`]: a part block knows where it will sound, so its bars take the
+//! meter of their place and its problems are collected with source spans; a
+//! value lays out bars in the piece's default meter. Placing a pattern in a
+//! part ([`place`]) is likewise one step for both forms: it shifts the notes,
+//! drops what falls past the place, resolves `^n` degree notes against the
+//! harmony there, links ties and slurs, and gives every voicing and tone an id
+//! derived from where it is written rather than from a counter.
+//!
+//! # Degree notation
+//!
+//! `^n` is counted from the root of the chord active at the note's onset for
+//! that part (part-local `harmony` first, then the section's): `^1` is the
+//! root, `^2` the next scale step above it, `^3` the third and so on, `^8` the
+//! root an octave up, `^9` the ninth. `^0` and negative numbers continue
+//! downward (`^0` is one step below the root). The pitch of a step is the
+//! chord's own member of that interval class when the chord has one (`^3` over
+//! `Cm` is E♭, `^7` over `G7` is F, `^9` over `C9` is D), otherwise the step of
+//! the key scale above the root (the section's own key, else the piece's) (`^2` over `G7` in C major is A, `^7`
+//! over a C triad in C major is B; with no `key`, C major). The written octave
+//! (`_4` by default) is the octave of the root; higher steps stack above it.
+//! `#` and `b` raise or lower the result by a semitone. The bass of a slash
+//! chord is not used. A degree note where no chord is active is an error.
+
+use crate::binding::{BindIssue, nearest};
+use crate::eval::{PatternNote, PatternVal};
+use crate::perf_meta::{ScoreGesture, TonePerformanceMeta};
+use crate::{PitchSpec, ScoreEvent, ToneAtom};
+use muz_types::{
+    Bar, ByteSpan, ChordSpec, DefId, FormSpine, KeyMode, KeySignature, Meter, PitchClass,
+    ScoreTick, Seconds, StrumDirection, TieFrom,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Gate of a note in a first-class pattern value.
+pub const DEFAULT_GATE: f32 = 0.92;
+
+/// Where the bars of a `score` or `drums` block are laid out.
+#[derive(Clone, Copy, Debug)]
+pub enum BarGrid<'a> {
+    /// A first-class pattern value: every bar has the piece's default meter.
+    Default,
+    /// A part block: each bar has the meter in force for `part` where it starts.
+    Placed {
+        spine: &'a FormSpine,
+        part: &'a str,
+        start: ScoreTick,
+        fallback: Meter,
+    },
+}
+
+impl BarGrid<'_> {
+    /// Meter and length in ticks of the bar that starts `rel` ticks into the
+    /// block. A placed bar takes both from the bar table of the form, so a
+    /// pickup bar is short; past the form it continues in `fallback`.
+    pub fn bar_at(&self, rel: i64, default: Meter) -> (Meter, i64) {
+        match self {
+            Self::Default => (default, default.bar_ticks().0),
+            Self::Placed {
+                spine,
+                part,
+                start,
+                fallback,
+            } => match spine.bar_at(part, ScoreTick(start.0 + rel)) {
+                Some((_, bar)) => (bar.meter, bar.ticks()),
+                None => (*fallback, fallback.bar_ticks().0),
+            },
+        }
+    }
+
+    pub fn is_placed(&self) -> bool {
+        matches!(self, Self::Placed { .. })
+    }
+}
+
+/// The barlines of a place in the form: the bar tables of the sections it
+/// covers, from its start, continued past its last bar in that bar's meter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarLines {
+    starts: Vec<i64>,
+    /// End of the last listed bar.
+    end: i64,
+    /// Length of each bar past `end`.
+    tail: i64,
+}
+
+impl BarLines {
+    /// Bars of `len` ticks from `start` on.
+    pub fn uniform(start: ScoreTick, len: ScoreTick) -> Self {
+        let tail = len.0.max(1);
+        Self {
+            starts: vec![start.0],
+            end: start.0 + tail,
+            tail,
+        }
+    }
+
+    /// The bars `part` counts that start in `start..end`, in the meter
+    /// `fallback` where the form has none.
+    pub fn of_place(
+        spine: &FormSpine,
+        part: &str,
+        start: ScoreTick,
+        end: ScoreTick,
+        fallback: Meter,
+    ) -> Self {
+        let bars: Vec<Bar> = spine
+            .sections
+            .iter()
+            .filter(|s| s.span.end > start && s.span.start < end)
+            .flat_map(|s| spine.part_bars(part, s))
+            .filter(|b| b.start >= start && b.start < end)
+            .collect();
+        match (bars.first(), bars.last()) {
+            (Some(first), Some(last)) if first.start == start => Self {
+                starts: bars.iter().map(|b| b.start.0).collect(),
+                end: last.end.0,
+                tail: last.meter.bar_ticks().0.max(1),
+            },
+            _ => Self::uniform(start, fallback.bar_ticks()),
+        }
+    }
+
+    /// Index of the bar holding `tick`, from 0 at the start of the place.
+    pub fn index_of(&self, tick: ScoreTick) -> i64 {
+        let t = tick.0;
+        if t < self.starts[0] {
+            (t - self.starts[0]).div_euclid(self.tail)
+        } else if t >= self.end {
+            self.starts.len() as i64 + (t - self.end).div_euclid(self.tail)
+        } else {
+            self.starts.partition_point(|&s| s <= t) as i64 - 1
+        }
+    }
+
+    /// Where bar `index` starts.
+    pub fn start_of(&self, index: i64) -> ScoreTick {
+        let n = self.starts.len() as i64;
+        ScoreTick(if index < 0 {
+            self.starts[0] + index * self.tail
+        } else if index < n {
+            self.starts[index as usize]
+        } else {
+            self.end + (index - n) * self.tail
+        })
+    }
+
+    /// How many bars start before `tick` (counting from the place's start).
+    pub fn count_before(&self, tick: ScoreTick) -> u32 {
+        if tick.0 <= self.starts[0] {
+            return 0;
+        }
+        (self.index_of(ScoreTick(tick.0 - 1)) + 1).max(0) as u32
+    }
+}
+
+/// A problem found while reading score notation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScoreIssueKind {
+    /// An expression inside the block failed to evaluate.
+    Eval(String),
+    Bind(BindIssue),
+}
+
+impl ScoreIssueKind {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Eval(message) => message.clone(),
+            Self::Bind(issue) => issue.message(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreIssue {
+    pub span: ByteSpan,
+    pub kind: ScoreIssueKind,
+}
+
+/// The context a `score` or `drums` block is read in.
+pub struct ScoreFrame<'a> {
+    pub grid: BarGrid<'a>,
+    /// Gate of a note without articulation (from `with gate(...)` on a part block).
+    pub default_gate: f32,
+    /// Strum of every chord (from `with strum(...)` on a part block).
+    pub strum: Option<(StrumDirection, Seconds)>,
+    /// Collect problems in `issues` and go on, instead of failing at the first.
+    collect: bool,
+    pub issues: Vec<ScoreIssue>,
+}
+
+impl<'a> ScoreFrame<'a> {
+    /// A first-class pattern value: the first problem is an evaluation error.
+    pub fn value() -> Self {
+        Self {
+            grid: BarGrid::Default,
+            default_gate: DEFAULT_GATE,
+            strum: None,
+            collect: false,
+            issues: Vec::new(),
+        }
+    }
+
+    /// A part block: problems are collected with their spans.
+    pub fn placed(
+        grid: BarGrid<'a>,
+        default_gate: f32,
+        strum: Option<(StrumDirection, Seconds)>,
+    ) -> Self {
+        Self {
+            grid,
+            default_gate,
+            strum,
+            collect: true,
+            issues: Vec::new(),
+        }
+    }
+
+    /// Records a problem, or fails with it when problems are not collected.
+    pub(crate) fn issue(&mut self, span: ByteSpan, kind: ScoreIssueKind) -> Result<(), String> {
+        if self.collect {
+            self.issues.push(ScoreIssue { span, kind });
+            Ok(())
+        } else {
+            Err(kind.message())
+        }
+    }
+
+    pub(crate) fn bind(&mut self, span: ByteSpan, issue: BindIssue) -> Result<(), String> {
+        self.issue(span, ScoreIssueKind::Bind(issue))
+    }
+}
+
+/// Articulations a note may carry as `@name`.
+pub const ARTICULATIONS: &[&str] = &[
+    "accent",
+    "staccato",
+    "stacc",
+    "spiccato",
+    "spicc",
+    "tenuto",
+    "marcato",
+    "palm_mute",
+    "pm",
+    "pizz",
+    "pizzicato",
+    "slur",
+    "legato",
+];
+
+/// Every `@name` the score notation reads, for suggestions.
+const ANNOTATION_NAMES: &[&str] = &[
+    "accent",
+    "staccato",
+    "stacc",
+    "spiccato",
+    "spicc",
+    "tenuto",
+    "marcato",
+    "palm_mute",
+    "pm",
+    "pizz",
+    "pizzicato",
+    "slur",
+    "legato",
+    "ks",
+    "keyswitch",
+    "cc",
+    "bend",
+    "vel",
+    "velocity",
+    "glide",
+    "ppp",
+    "pp",
+    "p",
+    "mp",
+    "mf",
+    "f",
+    "ff",
+    "fff",
+];
+
+pub fn is_articulation(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ARTICULATIONS.contains(&lower.as_str())
+}
+
+pub(crate) fn unknown_annotation(name: &str) -> BindIssue {
+    BindIssue::UnknownAnnotation {
+        name: name.to_owned(),
+        candidates: nearest(name, ANNOTATION_NAMES.iter().copied()),
+    }
+}
+
+/// Drum lane names and the General MIDI note each plays.
+pub const DRUM_LANES: &[(&str, f64)] = &[
+    ("kick", 36.0),
+    ("bd", 36.0),
+    ("bass_drum", 36.0),
+    ("rim", 37.0),
+    ("sidestick", 37.0),
+    ("rimshot", 37.0),
+    ("snare", 38.0),
+    ("sd", 38.0),
+    ("clap", 39.0),
+    ("handclap", 39.0),
+    ("low_tom", 41.0),
+    ("tom_low", 41.0),
+    ("floor_tom", 41.0),
+    ("ftom", 41.0),
+    ("hat", 42.0),
+    ("hh", 42.0),
+    ("chh", 42.0),
+    ("closed_hat", 42.0),
+    ("hihat", 42.0),
+    ("mid_tom", 45.0),
+    ("tom_mid", 45.0),
+    ("tom2", 45.0),
+    ("open_hat", 46.0),
+    ("ohh", 46.0),
+    ("open_hihat", 46.0),
+    ("high_tom", 48.0),
+    ("tom_high", 48.0),
+    ("tom1", 48.0),
+    ("crash", 49.0),
+    ("crash1", 49.0),
+    ("ride", 51.0),
+    ("ride1", 51.0),
+    ("bell", 53.0),
+    ("ride_bell", 53.0),
+    ("splash", 55.0),
+    ("cowbell", 56.0),
+];
+
+/// MIDI note of a drum lane, or `None` for a name that is not a drum.
+pub fn drum_lane_midi(name: &str) -> Option<f64> {
+    let lower = name.to_ascii_lowercase();
+    DRUM_LANES
+        .iter()
+        .find(|(n, _)| *n == lower)
+        .map(|(_, midi)| *midi)
+}
+
+pub(crate) fn unknown_drum_lane(name: &str) -> BindIssue {
+    BindIssue::UnknownDrumLane {
+        lane: name.to_owned(),
+        candidates: nearest(name, DRUM_LANES.iter().map(|(n, _)| *n)),
+    }
+}
+
+/// Whether `steps` divide a bar of `meter` along its beats: a multiple of the
+/// beat count (subdivisions, tuplets of every beat) or a divisor of it.
+pub fn drum_steps_fit(steps: usize, meter: Meter) -> bool {
+    let beats = meter.beats.max(1) as usize;
+    steps > 0 && (steps.is_multiple_of(beats) || beats.is_multiple_of(steps))
+}
+
+/// Pitch of a `^n` degree note over `chord`; see the module documentation.
+pub fn degree_midi(
+    chord: &ChordSpec,
+    key: Option<KeySignature>,
+    degree: i8,
+    accidental: i8,
+    octave: i8,
+) -> f64 {
+    let z = degree as i32 - 1;
+    let step = z.rem_euclid(7) as u8;
+    let octaves_up = z.div_euclid(7);
+    let root = chord.root.semitone();
+    let interval = chord_member(chord, step).unwrap_or_else(|| key_step(root, key, step));
+    ((octave as i32 + 1 + octaves_up) * 12 + root as i32 + interval as i32 + accidental as i32)
+        as f64
+}
+
+/// The chord's member in the interval class of `step` (0 = root, 2 = third,
+/// 4 = fifth, 6 = seventh, 1/3/5 = ninth/eleventh/thirteenth), in semitones
+/// above the root within one octave.
+fn chord_member(chord: &ChordSpec, step: u8) -> Option<u8> {
+    let ints = &chord.intervals_semitones;
+    let has = |i: u8| ints.contains(&i);
+    let first = |candidates: &[u8]| candidates.iter().copied().find(|i| has(*i));
+    let dim7 = has(3) && has(6) && has(9) && !has(10) && !has(11);
+    match step {
+        0 => Some(0),
+        1 => first(&[14, 13, 15])
+            .map(|i| i - 12)
+            .or_else(|| first(&[2, 1])),
+        2 => first(&[4, 3]),
+        3 => first(&[17, 18]).map(|i| i - 12).or_else(|| first(&[5])),
+        4 => first(&[7, 6, 8]),
+        5 => first(&[21, 20])
+            .map(|i| i - 12)
+            .or_else(|| (has(9) && !dim7).then_some(9)),
+        6 => first(&[10, 11]).or_else(|| dim7.then_some(9)),
+        _ => None,
+    }
+}
+
+/// `step` scale steps above `root` in the key's scale, in semitones within one
+/// octave. A root outside the scale counts from the scale tone below it.
+fn key_step(root: u8, key: Option<KeySignature>, step: u8) -> u8 {
+    let key = key.unwrap_or(KeySignature {
+        root: PitchClass::C,
+        mode: KeyMode::Major,
+    });
+    let tonic = key.root.semitone();
+    let pcs: Vec<u8> = key
+        .mode
+        .intervals_semitones()
+        .iter()
+        .map(|i| (tonic + i) % 12)
+        .collect();
+    let at = (0..pcs.len())
+        .min_by_key(|&i| (root + 12 - pcs[i]) % 12)
+        .unwrap_or(0);
+    let target = pcs[(at + step as usize) % pcs.len()];
+    (target + 12 - root) % 12
+}
+
+/// Ids of the voicings and tones of one place of one part, derived from the
+/// part, the place and the position inside it, so that editing one part or one
+/// bar leaves every other id alone.
+struct IdScope {
+    seed: u64,
+}
+
+impl IdScope {
+    fn new(part: &str, scope: &str) -> Self {
+        let mut seed = FNV_OFFSET;
+        fnv(&mut seed, part.as_bytes());
+        fnv(&mut seed, &[0xff]);
+        fnv(&mut seed, scope.as_bytes());
+        Self { seed }
+    }
+
+    fn id(&self, kind: u8, rel: i64, ordinal: u32, tone: u32) -> DefId {
+        let mut h = self.seed;
+        fnv(&mut h, &[kind]);
+        fnv(&mut h, &rel.to_le_bytes());
+        fnv(&mut h, &ordinal.to_le_bytes());
+        fnv(&mut h, &tone.to_le_bytes());
+        // The top bits stay clear: `mz desk` numbers its live tones there.
+        DefId((h >> 4).max(1))
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Where a pattern is placed inside a part.
+pub(crate) struct Placement<'a> {
+    pub part: &'a str,
+    /// Names the place within the part (declaration and section occurrence,
+    /// or override); the root of every id placed there.
+    pub scope: &'a str,
+    pub start: ScoreTick,
+    /// Notes that start here or later do not fit.
+    pub end: ScoreTick,
+    pub spine: &'a FormSpine,
+}
+
+/// A pattern placed in a part.
+#[derive(Default)]
+pub(crate) struct Placed {
+    /// The notes that fit, at absolute ticks, with degrees resolved.
+    pub notes: Vec<PatternNote>,
+    pub gestures: Vec<ScoreGesture>,
+    pub events: Vec<ScoreEvent>,
+    pub metas: BTreeMap<DefId, TonePerformanceMeta>,
+    /// Voicings whose tie leads nowhere: they ring on (see [`let_ring`]).
+    pub ringing: Vec<DefId>,
+    /// Whether notes started at or after the end of the place.
+    pub dropped_notes: bool,
+    /// Onsets of degree notes placed where no chord is active.
+    pub chordless: Vec<ScoreTick>,
+}
+
+/// Places `pat` with its tick 0 at `pl.start`.
+pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
+    let mut out = Placed::default();
+    for n in &pat.notes {
+        let at = ScoreTick(pl.start.0 + n.at_ticks);
+        if at >= pl.end {
+            out.dropped_notes = true;
+            continue;
+        }
+        let mut n = n.clone();
+        n.at_ticks = at.0;
+        if let PitchSpec::Degree {
+            degree,
+            accidental,
+            octave,
+        } = n.pitch
+        {
+            match pl.spine.chord_at(pl.part, at) {
+                Some(chord) => {
+                    n.pitch = PitchSpec::Midi(degree_midi(
+                        chord,
+                        pl.spine.key_at(at),
+                        degree,
+                        accidental,
+                        octave,
+                    ))
+                }
+                None => {
+                    out.chordless.push(at);
+                    continue;
+                }
+            }
+        }
+        out.notes.push(n);
+    }
+    out.gestures = pat
+        .gestures
+        .iter()
+        .cloned()
+        .filter_map(|mut g| {
+            let at = gesture_at_mut(&mut g);
+            at.0 += pl.start.0;
+            (*at < pl.end).then_some(g)
+        })
+        .collect();
+    build_events(pl, &mut out);
+    out
+}
+
+fn gesture_at_mut(g: &mut ScoreGesture) -> &mut ScoreTick {
+    match g {
+        ScoreGesture::ControlChange { at, .. }
+        | ScoreGesture::PitchBend { at, .. }
+        | ScoreGesture::Keyswitch { at, .. } => at,
+    }
+}
+
+fn same_pitch(a: &PitchSpec, b: &PitchSpec) -> bool {
+    match (a, b) {
+        (PitchSpec::Midi(x), PitchSpec::Midi(y)) => (x - y).abs() < 1e-9,
+        _ => a == b,
+    }
+}
+
+/// One voicing already built, for linking ties and slurs into later ones.
+struct Built {
+    end: i64,
+    /// Tone id, pitch and whether the note is tied onward.
+    tones: Vec<(DefId, PitchSpec, bool)>,
+}
+
+/// Groups placed notes into voicings and links ties and slurs.
+///
+/// A note tied onward (`~`) continues into a note of the same pitch that starts
+/// where it ends. A slurred note, or the note after a tie to a different pitch,
+/// continues from the tone in the same position of the voicing that ends where
+/// it starts. A tie with nothing starting where the note ends rings on.
+fn build_events(pl: &Placement, out: &mut Placed) {
+    let ids = IdScope::new(pl.part, pl.scope);
+    let notes = &out.notes;
+    let onsets: BTreeSet<i64> = notes.iter().map(|n| n.at_ticks).collect();
+    let end_of = |n: &PatternNote| n.at_ticks + n.dur_ticks.max(1);
+    let rings = |n: &PatternNote| n.tie && !onsets.contains(&end_of(n));
+    let mut groups: BTreeMap<(i64, u64, bool), Vec<usize>> = BTreeMap::new();
+    for (i, n) in notes.iter().enumerate() {
+        groups
+            .entry((n.at_ticks, n.voicing_group, rings(n)))
+            .or_default()
+            .push(i);
+    }
+    let mut built: Vec<Built> = Vec::new();
+    let mut ordinal = 0u32;
+    let mut last_at: Option<i64> = None;
+    for ((at, _, ring), members) in groups {
+        if last_at == Some(at) {
+            ordinal += 1;
+        } else {
+            ordinal = 0;
+            last_at = Some(at);
+        }
+        let rel = at - pl.start.0;
+        let voicing_id = ids.id(1, rel, ordinal, 0);
+        let first = &notes[members[0]];
+        let dur = ScoreTick(first.dur_ticks.max(1));
+        // Voicings that end where this one starts, latest first.
+        let before: Vec<&Built> = built.iter().rev().filter(|b| b.end == at).collect();
+        let starting_here = |pitch: &PitchSpec| {
+            notes
+                .iter()
+                .any(|m| m.at_ticks == at && same_pitch(&m.pitch, pitch))
+        };
+        let tie_elsewhere = before.first().is_some_and(|b| {
+            b.tones
+                .iter()
+                .any(|(_, p, tied)| *tied && !starting_here(p))
+        });
+        let mut tones = Vec::with_capacity(members.len());
+        let mut record = Vec::with_capacity(members.len());
+        for (k, &i) in members.iter().enumerate() {
+            let n = &notes[i];
+            let id = ids.id(2, rel, ordinal, k as u32);
+            let tied_into = before.iter().find_map(|b| {
+                b.tones
+                    .iter()
+                    .find(|(_, p, tied)| *tied && same_pitch(p, &n.pitch))
+                    .map(|(t, _, _)| *t)
+            });
+            let from = tied_into.or_else(|| {
+                if n.slur || tie_elsewhere {
+                    before.first().and_then(|b| b.tones.get(k)).map(|t| t.0)
+                } else {
+                    None
+                }
+            });
+            tones.push(ToneAtom {
+                id,
+                pitch: n.pitch.clone(),
+                velocity: n.velocity,
+                tie_from: from.map(|prev_tone| TieFrom {
+                    prev_tone,
+                    glide: Seconds(n.glide_s),
+                }),
+            });
+            record.push((id, n.pitch.clone(), n.tie));
+            if !n.articulation.is_empty()
+                || !n.tag.is_empty()
+                || !n.tags.is_empty()
+                || !n.express.is_empty()
+                || !n.cc.is_empty()
+                || n.bend.is_some()
+                || n.ks.is_some()
+            {
+                let mut tags = n.tags.clone();
+                if !n.tag.is_empty() && !tags.iter().any(|t| t == &n.tag) {
+                    tags.insert(0, n.tag.clone());
+                }
+                out.metas.insert(
+                    id,
+                    TonePerformanceMeta {
+                        articulation: (!n.articulation.is_empty()).then(|| n.articulation.clone()),
+                        tags,
+                        express: n.express.clone(),
+                        cc: n.cc.clone(),
+                        bend_semitones: n.bend,
+                        keyswitch: n.ks,
+                    },
+                );
+            }
+        }
+        if ring {
+            out.ringing.push(voicing_id);
+        }
+        built.push(Built {
+            end: at + dur.0,
+            tones: record,
+        });
+        out.events.push(ScoreEvent::Voicing {
+            voicing_id,
+            at: ScoreTick(at),
+            dur,
+            tones,
+            strum: first.strum,
+            gate: first.gate,
+        });
+    }
+}
+
+/// Lets ringing voicings of one part sound on: each continues into a tone of
+/// the same pitch that starts where it ends (a tie across places), or else
+/// sounds until the part's next onset, or until `ring_end` when nothing
+/// follows. `events` must be sorted by onset.
+pub(crate) fn let_ring(events: &mut [ScoreEvent], ringing: &BTreeSet<DefId>, ring_end: ScoreTick) {
+    enum Plan {
+        Tie {
+            next: usize,
+            links: Vec<(usize, DefId)>,
+        },
+        Extend(ScoreTick),
+    }
+    let mut plans: Vec<(usize, Plan)> = Vec::new();
+    for (i, ev) in events.iter().enumerate() {
+        let ScoreEvent::Voicing {
+            voicing_id,
+            at,
+            dur,
+            tones,
+            ..
+        } = ev;
+        if !ringing.contains(voicing_id) {
+            continue;
+        }
+        let written_end = at.0 + dur.0;
+        let next_at = events
+            .iter()
+            .map(|e| match e {
+                ScoreEvent::Voicing { at, .. } => at.0,
+            })
+            .filter(|t| *t >= written_end)
+            .min();
+        if next_at == Some(written_end) {
+            for (j, next) in events.iter().enumerate() {
+                let ScoreEvent::Voicing {
+                    at: next_at,
+                    tones: next_tones,
+                    ..
+                } = next;
+                if next_at.0 != written_end {
+                    continue;
+                }
+                let links: Vec<(usize, DefId)> = next_tones
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.tie_from.is_none())
+                    .filter_map(|(k, t)| {
+                        tones
+                            .iter()
+                            .find(|p| same_pitch(&p.pitch, &t.pitch))
+                            .map(|p| (k, p.id))
+                    })
+                    .collect();
+                if !links.is_empty() {
+                    plans.push((i, Plan::Tie { next: j, links }));
+                }
+            }
+            continue;
+        }
+        let until = next_at.map_or(ring_end, ScoreTick);
+        if until.0 > written_end {
+            plans.push((i, Plan::Extend(until)));
+        }
+    }
+    for (i, plan) in plans {
+        match plan {
+            Plan::Extend(until) => {
+                let ScoreEvent::Voicing { at, dur, gate, .. } = &mut events[i];
+                *dur = ScoreTick(until.0 - at.0);
+                *gate = 1.0;
+            }
+            Plan::Tie { next, links } => {
+                let ScoreEvent::Voicing { tones, .. } = &mut events[next];
+                for (k, prev_tone) in links {
+                    tones[k].tie_from = Some(TieFrom {
+                        prev_tone,
+                        glide: Seconds(0.0),
+                    });
+                }
+            }
+        }
+    }
+}

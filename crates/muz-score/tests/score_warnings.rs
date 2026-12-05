@@ -105,15 +105,17 @@ fn written_melismas_and_slurs_are_not_mismatches() {
 
 #[test]
 fn score_bars_that_do_not_match_the_meter_are_reported() {
+    // Three bars of form, so an overlong second bar still fits.
+    let head = &HEAD.replace("verse:2", "verse:3");
     let part = |score: &str| {
         warnings(
-            HEAD,
+            head,
             &format!("part p = score {{ {score} }}\ntrack t = p -> synth.studio() -> master\n"),
         )
     };
     let block = |score: &str| {
         warnings(
-            HEAD,
+            head,
             &format!(
                 "part p in verse : Poly {{ score {{ {score} }} }}\ntrack t = p -> synth.studio() -> master\n"
             ),
@@ -170,7 +172,8 @@ fn spliced_and_other_meter_bars_are_not_reported() {
                 track u = q -> synth.studio() -> master\n";
     assert!(warnings(HEAD, body).is_empty());
 
-    let mixed = "piece warn_demo\ntempo 120bpm\nmeter 4/4\nform a:1 b:1\n";
+    // Section `b` is long enough for one 5/4 bar of the part.
+    let mixed = "piece warn_demo\ntempo 120bpm\nmeter 4/4\nform a:1 b:2\n";
     let body = "part p in b : Poly { meter 5/4\n score { | c4:w d4:q | } }\n\
                 let five = score { | c4:w d4:q | }\n\
                 track t = p -> synth.studio() -> master\n";
