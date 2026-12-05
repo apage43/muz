@@ -77,11 +77,10 @@ fn variant(op: &PatchOp) -> &'static str {
 }
 const VARIANTS: usize = 53;
 
-/// The variants that read wavetables, shaper tables or sample data. Compiled
-/// code calls the interpreter for these and for nothing else.
+/// The variant that streams sample data. Compiled code calls the interpreter
+/// for it and for nothing else.
 fn interpreted(op: &PatchOp) -> bool {
-    use PatchOp::*;
-    matches!(op, Wavetable { .. } | Shape { .. } | ZoneReader { .. })
+    matches!(op, PatchOp::ZoneReader { .. })
 }
 
 struct Build {
@@ -527,19 +526,51 @@ fn cases(dir: &Path) -> Vec<Case> {
         }
     }
 
-    // Operations that call the interpreter from compiled code, among native ones.
-    for adaa in [false, true] {
-        all.push(fx(if adaa { "shape_adaa" } else { "shape" }, |b, x, _| {
-            b.p.shape_tables = vec![vec![[-1., -0.8], [-0.2, -0.5], [0.3, 0.6], [1., 0.9]]];
-            let state_slot = b.slot(1);
-            let shaped = b.op(Shape {
-                state_slot,
-                table_idx: 0,
-                src: x,
-                adaa,
-            });
-            b.op(Tanh(shaped))
-        }));
+    // Shaper tables: a few points, many points (deeper bisection), points
+    // that are dropped or merged, a lone point and no usable point at all.
+    let many: Vec<[f32; 2]> = (0..97)
+        .map(|k| {
+            let x = k as f32 / 12. - 4.;
+            [x, (x * 1.7).sin() * 0.8]
+        })
+        .collect();
+    let tables = [
+        ("", vec![[-1., -0.8], [-0.2, -0.5], [0.3, 0.6], [1., 0.9]]),
+        ("_many", many),
+        (
+            "_ragged",
+            vec![
+                [0.5, 0.2],
+                [f32::NAN, 1.],
+                [-0.5, -0.4],
+                [0.5, 0.9],
+                [f32::INFINITY, 0.],
+                [-3., 0.1],
+            ],
+        ),
+        ("_point", vec![[0.25, -0.3]]),
+        ("_empty", vec![[f32::NAN, f32::NAN]]),
+    ];
+    for (suffix, points) in tables {
+        for adaa in [false, true] {
+            let name = format!("shape{suffix}{}", if adaa { "_adaa" } else { "" });
+            all.push(fx(&name, |b, x, y| {
+                b.p.shape_tables = vec![vec![[0., 0.]], points.clone()];
+                let state_slot = b.slot(1);
+                // Inputs past the table's ends, and steps that cross the ADAA
+                // threshold in both directions.
+                let src = b.scaled(x, 3.);
+                let slow = b.scaled(y, 1e-6);
+                let src = b.add(src, slow);
+                let shaped = b.op(Shape {
+                    state_slot,
+                    table_idx: 1,
+                    src,
+                    adaa,
+                });
+                b.op(Tanh(shaped))
+            }));
+        }
     }
     all.push(fx("bow", |b, x, y| {
         let state_slot = b.slot(1);
@@ -723,6 +754,79 @@ fn cases(dir: &Path) -> Vec<Case> {
             damping,
         })
     }));
+    // Inputs that land exactly on a point whose value is a negative zero, so a
+    // backend that interpolated there would return a positive zero.
+    all.push(fx("shape_on_point", |b, x, _| {
+        b.p.shape_tables = vec![vec![[-1., 0.5], [0., -0.], [1., 0.5]]];
+        let state_slot = b.slot(1);
+        // Zeros of the input's sign.
+        let src = b.scaled(x, 0.);
+        b.op(Shape {
+            state_slot,
+            table_idx: 0,
+            src,
+            adaa: false,
+        })
+    }));
+    // Long frames give every band its own cycle, so band blending runs; a
+    // moving position reads between frames.
+    let long = |f: fn(f32) -> f32| (0..2048).map(|i| f(i as f32 / 2048.)).collect::<Vec<_>>();
+    for warp_mode in [0, 1, 3] {
+        all.push(voice(&format!("wavetable_long_{warp_mode}"), |b| {
+            b.p.wavetables = vec![
+                vec![],
+                vec![
+                    long(|t| if t < 0.5 { 1. } else { -1. }),
+                    long(|t| 2. * t - 1.),
+                    long(|t| (t * 37.).sin() * 0.7),
+                ],
+                vec![long(|t| (t * std::f32::consts::TAU).sin())],
+            ];
+            let freq = b.op(NoteFreq);
+            let freq = b.scaled(freq, 3.);
+            let age = b.op(NoteAge);
+            let position = b.scaled(age, 40.);
+            let warp = b.param(0);
+            let read = |b: &mut Build, table_idx| {
+                let state_slot = b.slot(1);
+                b.op(Wavetable {
+                    state_slot,
+                    table_idx,
+                    freq,
+                    position,
+                    warp_mode,
+                    warp,
+                })
+            };
+            let wide = read(b, 1);
+            let lone = read(b, 2);
+            let empty = read(b, 0);
+            let x = b.add(wide, lone);
+            b.add(x, empty)
+        }));
+    }
+    // An effect's input drives the phase step, warp and position directly,
+    // including non-finite values.
+    for warp_mode in 0..=4 {
+        all.push(fx(&format!("wavetable_fx_{warp_mode}"), |b, x, y| {
+            b.p.wavetables = vec![vec![
+                long(|t| (t * std::f32::consts::TAU).sin()),
+                long(|t| 2. * t - 1.),
+            ]];
+            let state_slot = b.slot(1);
+            let freq = b.affine(x, 12_000., 6000.);
+            let warp = b.scaled(y, 20.);
+            let position = b.affine(y, 0.8, 0.5);
+            b.op(Wavetable {
+                state_slot,
+                table_idx: 0,
+                freq,
+                position,
+                warp_mode,
+                warp,
+            })
+        }));
+    }
     for warp_mode in 0..=4 {
         all.push(voice(&format!("wavetable_{warp_mode}"), |b| {
             let frame = |f: fn(f32) -> f32| (0..64).map(|i| f(i as f32 / 64.)).collect::<Vec<_>>();
@@ -1208,7 +1312,7 @@ fn every_variant_matches_the_interpreter() {
 }
 
 #[test]
-fn only_table_and_sample_operations_call_the_interpreter() {
+fn only_the_sample_reader_calls_the_interpreter() {
     let dir = tempfile::tempdir().unwrap();
     let mut native = BTreeSet::new();
     for case in cases(dir.path()) {
@@ -1231,7 +1335,7 @@ fn only_table_and_sample_operations_call_the_interpreter() {
                 .map(variant),
         );
     }
-    assert_eq!(native.len(), VARIANTS - 3, "native variants: {native:?}");
+    assert_eq!(native.len(), VARIANTS - 1, "native variants: {native:?}");
 }
 
 // Friction constants are resolved with `clamp`, which a NaN bound would turn

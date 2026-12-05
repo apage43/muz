@@ -4,14 +4,16 @@
 //! arenas the interpreter snapshots, delay lines included, so the two backends
 //! exchange state freely. Each lowering mirrors the interpreter's operation
 //! order exactly; transcendental functions reach the same maths-library entry
-//! points. Only the instructions that read wavetables, shaper tables or sample
-//! data call back into the interpreter, and they are counted in [`JitReport`].
-//! Delay lines are written natively after every instruction has run, in the
-//! same order as the interpreter's `finish`.
+//! points. Wavetables and shaper tables are read natively from the same
+//! flattened arrays. Only `ZoneReader`, which streams sample data, calls back
+//! into the interpreter, and it is counted in [`JitReport`]. Delay lines are
+//! written natively after every instruction has run, in the same order as the
+//! interpreter's `finish`.
 
 use crate::patch_interp::{
-    Backend, DELAY_HEADER, DelayLayout, DelayWritePlan, LINE, NodeState, PatchError, STRING_STRIDE,
-    StepContext, exponential_curve_scale, footprint, segment_seconds, validate,
+    Assets, BAND_SCALE, BANDS, Backend, BandSelection, DELAY_HEADER, DelayLayout, DelayWritePlan,
+    LINE, Level, NodeState, PatchError, STRING_STRIDE, StepContext, exponential_curve_scale,
+    footprint, segment_seconds, validate,
 };
 use cranelift_codegen::{
     ir::{
@@ -60,10 +62,15 @@ pub(crate) struct Frame {
     pub(crate) state: *mut f32,
     pub(crate) cursors: *mut u32,
     pub(crate) nodes: *mut NodeState,
+    pub(crate) bands: *mut BandSelection,
     pub(crate) params: *const f32,
     pub(crate) expression: *const f32,
     // Delay line placement, which follows the sample rate.
     pub(crate) delay: *const DelayLayout,
+    // The flattened wavetable and shaper tables.
+    pub(crate) waves: *const [f32; 4],
+    pub(crate) rows: *const [Level; BANDS],
+    pub(crate) shapes: *const f64,
     pub(crate) note: [f32; 4],
     pub(crate) target: f32,
     pub(crate) age: f32,
@@ -83,10 +90,15 @@ pub(crate) struct Arenas {
     pub(crate) state: usize,
     pub(crate) cursors: usize,
     pub(crate) nodes: usize,
+    pub(crate) bands: usize,
     pub(crate) params: usize,
     pub(crate) expression: usize,
     // Delay lines whose placement lies inside the state arena.
     pub(crate) delays: usize,
+    // Lengths of the flattened tables.
+    pub(crate) waves: usize,
+    pub(crate) rows: usize,
+    pub(crate) shapes: usize,
 }
 
 type Step = unsafe extern "C" fn(*mut f32, *mut c_void, *mut Frame);
@@ -190,6 +202,7 @@ impl Native {
         slots: &[usize],
         nodes: usize,
         writes: &[DelayWritePlan],
+        assets: &Assets,
     ) -> Result<Self, PatchError> {
         validate(p)?;
         if slots.len() != p.ops.len()
@@ -197,6 +210,8 @@ impl Native {
                 .iter()
                 .zip(slots)
                 .any(|(op, &slot)| footprint(op, p).node && slot >= nodes)
+            || assets.waves.tables.len() != p.wavetables.len()
+            || assets.shapes.tables.len() != p.shape_tables.len()
             || writes.iter().any(|w| {
                 w.slot >= usize::from(p.delay_line_slots)
                     || [w.input, w.feedback, w.damping]
@@ -300,6 +315,11 @@ impl Native {
             state: field(&mut b, ptr, offset_of!(Frame, state)),
             cursors: field(&mut b, ptr, offset_of!(Frame, cursors)),
             nodes: field(&mut b, ptr, offset_of!(Frame, nodes)),
+            bands: field(&mut b, ptr, offset_of!(Frame, bands)),
+            waves: field(&mut b, ptr, offset_of!(Frame, waves)),
+            rows: field(&mut b, ptr, offset_of!(Frame, rows)),
+            shapes: field(&mut b, ptr, offset_of!(Frame, shapes)),
+            assets,
             params: field(&mut b, ptr, offset_of!(Frame, params)),
             expression: field(&mut b, ptr, offset_of!(Frame, expression)),
             delay: field(&mut b, ptr, offset_of!(Frame, delay)),
@@ -369,6 +389,14 @@ impl Native {
                     },
                 cursors: usize::from(p.delay_line_slots),
                 nodes,
+                bands: p
+                    .ops
+                    .iter()
+                    .zip(slots)
+                    .filter(|(op, _)| matches!(op, PatchOp::Wavetable { .. }))
+                    .map(|(_, &slot)| slot + 1)
+                    .max()
+                    .unwrap_or(0),
                 params: count(|op| match op {
                     PatchOp::Param(idx) => Some(usize::from(idx.0)),
                     _ => None,
@@ -381,6 +409,9 @@ impl Native {
                     PatchOp::DelayRead { delay_slot, .. } => Some(usize::from(*delay_slot)),
                     _ => None,
                 }),
+                waves: assets.waves.data.len(),
+                rows: assets.waves.rows.len(),
+                shapes: assets.shapes.data.len(),
             },
             report,
         })
@@ -400,6 +431,10 @@ impl Backend for Native {
                 && have.state >= need.state
                 && have.cursors >= need.cursors
                 && have.nodes >= need.nodes
+                && have.bands >= need.bands
+                && have.waves == need.waves
+                && have.rows == need.rows
+                && have.shapes == need.shapes
                 && have.params >= need.params
                 && have.expression >= need.expression
                 && have.delays >= need.delays,
@@ -431,6 +466,11 @@ struct Gen<'a> {
     state: Value,
     cursors: Value,
     nodes: Value,
+    bands: Value,
+    waves: Value,
+    rows: Value,
+    shapes: Value,
+    assets: &'a Assets,
     params: Value,
     expression: Value,
     delay: Value,
@@ -1093,6 +1133,359 @@ impl Gen<'_> {
         self.b.ins().store(self.mem, value, self.cursors, offset);
     }
 
+    // `f32::min` and `f32::max` for operands that are never NaN.
+    fn min(&mut self, a: Value, b: Value) -> Value {
+        let less = self.lt(a, b);
+        self.sel(less, a, b)
+    }
+    fn max(&mut self, a: Value, b: Value) -> Value {
+        let more = self.gt(a, b);
+        self.sel(more, a, b)
+    }
+
+    // `warp_phase` in the interpreter for a fixed mode; `warp` is finite.
+    fn warp_phase(&mut self, p: Value, step: Value, mode: u8, warp: Value) -> (Value, Value) {
+        let one = self.k(1.);
+        let half = self.k(0.5);
+        let w = self.clamp_k(warp, -1., 1.);
+        let (phase, stretch) = match mode {
+            1 => {
+                let k = self.scale(0.85, w);
+                let top = self.add(one, k);
+                let bottom = self.sub(one, k);
+                let b = self.div(top, bottom);
+                let x = self.scale(2., p);
+                let u = self.sub(x, one);
+                let x = self.sub(b, one);
+                let magnitude = self.b.ins().fabs(u);
+                let x = self.mul(x, magnitude);
+                let den = self.add(one, x);
+                let x = self.mul(b, u);
+                let x = self.div(x, den);
+                let x = self.add(one, x);
+                let phase = self.mul(half, x);
+                let inverse = self.div(one, b);
+                let wider = self.max(b, inverse);
+                let four = self.k(4.);
+                (phase, self.min(wider, four))
+            }
+            2 => {
+                let ratio = self.clamp_k(warp, 1., 16.);
+                let x = self.mul(p, ratio);
+                (self.fract(x), ratio)
+            }
+            3 => {
+                let zero = self.k(0.);
+                let forward = self.ge(w, zero);
+                let x = self.add(one, w);
+                let ahead = self.mul(p, x);
+                let x = self.sub(one, p);
+                let y = self.sub(one, w);
+                let behind = self.mul(x, y);
+                let x = self.sel(forward, ahead, behind);
+                let x = self.sub(one, x);
+                let x = self.b.ins().fabs(x);
+                let folded = self.sub(one, x);
+                let mirrored = self.sub(one, folded);
+                let phase = self.sel(forward, folded, mirrored);
+                let magnitude = self.b.ins().fabs(w);
+                (phase, self.add(one, magnitude))
+            }
+            4 => {
+                let x = self.scale(0.45, w);
+                let split = self.add(half, x);
+                let x = self.mul(half, p);
+                let low = self.div(x, split);
+                let x = self.sub(p, split);
+                let x = self.mul(half, x);
+                let rest = self.sub(one, split);
+                let x = self.div(x, rest);
+                let high = self.add(half, x);
+                let early = self.lt(p, split);
+                let phase = self.sel(early, low, high);
+                let a = self.div(half, split);
+                let b = self.div(half, rest);
+                (phase, self.max(a, b))
+            }
+            // A phase inside the cycle is read as is; any other is wrapped,
+            // and the step is unchanged either way.
+            _ => {
+                let zero = self.k(0.);
+                let low = self.ge(p, zero);
+                let high = self.lt(p, one);
+                let inside = self.b.ins().band(low, high);
+                let wrapped = self.rem_euclid_one(p);
+                return (self.sel(inside, p, wrapped), step);
+            }
+        };
+        let phase = self.rem_euclid_one(phase);
+        let x = self.mul(step, stretch);
+        let limit = self.k(0.45);
+        (phase, self.min(x, limit))
+    }
+
+    // `Waves::read`: one cubic segment of the cycle `[offset, len]`.
+    fn cycle(&mut self, offset: Value, len: Value, phase: Value) -> Value {
+        let n = self.b.ins().fcvt_from_uint(F64, len);
+        let x = self.b.ins().fpromote(F64, phase);
+        let position = self.mul(x, n);
+        let whole = self.b.ins().fcvt_to_uint_sat(self.ptr, position);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, whole, len);
+        let zero = self.b.ins().iconst(self.ptr, 0);
+        let at = self.b.ins().select(inside, whole, zero);
+        let x = self.b.ins().fcvt_from_uint(F64, whole);
+        let x = self.sub(position, x);
+        let t = self.b.ins().fdemote(F32, x);
+        let x = self.b.ins().iadd(offset, at);
+        let x = self.b.ins().ishl_imm_u(x, 4);
+        let segment = self.b.ins().iadd(self.waves, x);
+        let [b, c1, c2, c3] = [0, 4, 8, 12].map(|k| self.b.ins().load(F32, self.mem, segment, k));
+        let x = self.mul(t, c3);
+        let x = self.add(c2, x);
+        let x = self.mul(t, x);
+        let x = self.add(c1, x);
+        let y = self.scale(0.5, t);
+        let x = self.mul(y, x);
+        self.add(b, x)
+    }
+
+    // `Waves::sample_frame`: frame `row` in the selected band.
+    fn wave_frame(&mut self, row: Value, phase: Value, index: Value, blend: Value) -> Value {
+        const LEVEL: i64 = size_of::<Level>() as i64;
+        let x = self
+            .b
+            .ins()
+            .imul_imm_u(row, (BANDS * size_of::<Level>()) as i64);
+        let x = self.b.ins().iadd(self.rows, x);
+        let y = self.b.ins().imul_imm_u(index, LEVEL);
+        let entry = self.b.ins().iadd(x, y);
+        let level = |this: &mut Self, at: i32| {
+            [offset_of!(Level, offset), offset_of!(Level, len)].map(|field| {
+                this.b
+                    .ins()
+                    .load(this.ptr, this.mem, entry, at + field as i32)
+            })
+        };
+        let [offset, len] = level(self, 0);
+        let a = self.cycle(offset, len, phase);
+        let out = self.var(F32, a);
+        let (second, mixed, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let flat = self.is_zero(blend);
+        self.b.ins().brif(flat, done, NO_ARGS, second, NO_ARGS);
+        self.b.switch_to_block(second);
+        let [next_offset, next_len] = level(self, LEVEL as i32);
+        let x = self.b.ins().icmp(IntCC::Equal, offset, next_offset);
+        let y = self.b.ins().icmp(IntCC::Equal, len, next_len);
+        let same = self.b.ins().band(x, y);
+        self.b.ins().brif(same, done, NO_ARGS, mixed, NO_ARGS);
+        self.b.switch_to_block(mixed);
+        let b = self.cycle(next_offset, next_len, phase);
+        let x = self.sub(b, a);
+        let x = self.mul(x, blend);
+        let y = self.add(a, x);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+        self.b.switch_to_block(done);
+        self.b.use_var(out)
+    }
+
+    // `Waves::sample` for table `table`, with the band kept in this
+    // instruction's selection.
+    fn wavetable(
+        &mut self,
+        i: usize,
+        table: usize,
+        phase: Value,
+        step: Value,
+        position: Value,
+    ) -> Value {
+        let (first, frames) = self.assets.waves.tables[table];
+        if frames == 0 {
+            return self.k(0.);
+        }
+        let memo = (self.slots[i] * size_of::<BandSelection>()) as i32;
+        let field = |name: usize| memo + name as i32;
+        let (at_step, at_blend, at_index) = (
+            field(offset_of!(BandSelection, step)),
+            field(offset_of!(BandSelection, blend)),
+            field(offset_of!(BandSelection, index)),
+        );
+        let (choose, chosen) = (self.b.create_block(), self.b.create_block());
+        let kept = self.b.ins().load(F32, self.mem, self.bands, at_step);
+        let stale = self.b.ins().fcmp(FloatCC::NotEqual, kept, step);
+        self.b.ins().brif(stale, choose, NO_ARGS, chosen, NO_ARGS);
+        self.b.switch_to_block(choose);
+        let x = self.scale(BAND_SCALE, step);
+        let x = self.call(Math::Log2, x);
+        let x = self.scale(2., x);
+        let one = self.k(1.);
+        let x = self.add(x, one);
+        let level = self.clamp_k(x, 0., (BANDS - 1) as f32);
+        let index = self.index_of(level);
+        let x = self.float_of(index);
+        let blend = self.sub(level, x);
+        self.b.ins().store(self.mem, step, self.bands, at_step);
+        self.b.ins().store(self.mem, blend, self.bands, at_blend);
+        self.b.ins().store(self.mem, index, self.bands, at_index);
+        self.b.ins().jump(chosen, NO_ARGS);
+        self.b.switch_to_block(chosen);
+        let index = self.b.ins().load(self.ptr, self.mem, self.bands, at_index);
+        let blend = self.b.ins().load(F32, self.mem, self.bands, at_blend);
+        let x = self.finite(position);
+        let x = self.clamp_k(x, 0., 1.);
+        let pos = self.scale((frames - 1) as f32, x);
+        let j = self.index_of(pos);
+        let x = self.float_of(j);
+        let frac = self.sub(pos, x);
+        let row = self.b.ins().iadd_imm_u(j, first as i64);
+        let a = self.wave_frame(row, phase, index, blend);
+        let out = self.var(F32, a);
+        let (between, done) = (self.b.create_block(), self.b.create_block());
+        let exact = self.is_zero(frac);
+        self.b.ins().brif(exact, done, NO_ARGS, between, NO_ARGS);
+        self.b.switch_to_block(between);
+        let next = self.b.ins().iadd_imm_u(j, 1);
+        let last = self.b.ins().iconst(self.ptr, (frames - 1) as i64);
+        let next = self.b.ins().umin(next, last);
+        let row = self.b.ins().iadd_imm_u(next, first as i64);
+        let b = self.wave_frame(row, phase, index, blend);
+        let x = self.sub(b, a);
+        let x = self.mul(x, frac);
+        let y = self.add(a, x);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+        self.b.switch_to_block(done);
+        self.b.use_var(out)
+    }
+
+    // `Shapes::evaluate` for table `table` at the `f64` value `x`: the value
+    // and the area under the shaper from its first point.
+    fn shape_at(&mut self, table: usize, x: Value) -> (Value, Value) {
+        let (offset, n) = self.assets.shapes.tables[table];
+        let base = self
+            .b
+            .ins()
+            .iadd_imm_u(self.shapes, (offset * size_of::<f64>()) as i64);
+        let point = |this: &mut Self, k: Value| {
+            let x = this.b.ins().ishl_imm_u(k, 4);
+            let at = this.b.ins().iadd(base, x);
+            [0, 8].map(|field| this.b.ins().load(F64, this.mem, at, field))
+        };
+        // The number of points at or left of `x`, by bisection.
+        let zero = self.b.ins().iconst(self.ptr, 0);
+        let count = self.b.ins().iconst(self.ptr, n as i64);
+        let lo = self.var(self.ptr, zero);
+        let hi = self.var(self.ptr, count);
+        let (head, body, exit) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.ins().jump(head, NO_ARGS);
+        self.b.switch_to_block(head);
+        let (low, high) = (self.b.use_var(lo), self.b.use_var(hi));
+        let open = self.b.ins().icmp(IntCC::UnsignedLessThan, low, high);
+        self.b.ins().brif(open, body, NO_ARGS, exit, NO_ARGS);
+        self.b.switch_to_block(body);
+        let sum = self.b.ins().iadd(low, high);
+        let mid = self.b.ins().ushr_imm_u(sum, 1);
+        let [px, _] = point(self, mid);
+        let left = self.b.ins().fcmp(FloatCC::LessThanOrEqual, px, x);
+        let after = self.b.ins().iadd_imm_u(mid, 1);
+        let low = self.b.ins().select(left, after, low);
+        let high = self.b.ins().select(left, high, mid);
+        self.b.def_var(lo, low);
+        self.b.def_var(hi, high);
+        self.b.ins().jump(head, NO_ARGS);
+        self.b.switch_to_block(exit);
+        let found = self.b.use_var(lo);
+        let none = self.b.ins().icmp_imm_u(IntCC::Equal, found, 0);
+        let before = self.b.ins().iadd_imm_s(found, -1);
+        let i = self.b.ins().select(none, zero, before);
+        let [start, a] = point(self, i);
+        let dx = self.sub(x, start);
+        let next = self.b.ins().iadd_imm_u(i, 1);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next, count);
+        let j = self.b.ins().select(more, next, i);
+        let [end, b] = point(self, j);
+        let rise = self.sub(b, a);
+        let rise = self.mul(rise, dx);
+        let run = self.sub(end, start);
+        let rise = self.div(rise, run);
+        let between = self.add(a, rise);
+        let nil = self.k64(0.);
+        let right = self.gt(dx, nil);
+        let inner = self.b.ins().band(more, right);
+        let y = self.sel(inner, between, a);
+        let k = self.b.ins().ishl_imm_u(i, 3);
+        let at = self.b.ins().iadd(base, k);
+        let area = self.b.ins().load(F64, self.mem, at, (2 * n * 8) as i32);
+        let half = self.k64(0.5);
+        let sum = self.add(a, y);
+        let x = self.mul(half, sum);
+        let x = self.mul(x, dx);
+        (y, self.add(area, x))
+    }
+
+    // `Shape` in the interpreter, with or without antiderivative antialiasing.
+    fn shape(&mut self, i: usize, table: usize, src: Value, adaa: bool) -> Value {
+        let x = self.finite(src);
+        let x = self.b.ins().fpromote(F64, x);
+        if !adaa {
+            let (y, _) = self.shape_at(table, x);
+            return self.b.ins().fdemote(F32, y);
+        }
+        let position =
+            (self.slots[i] * size_of::<NodeState>() + offset_of!(NodeState, position)) as i32;
+        let last = self.b.ins().load(F64, self.mem, self.nodes, position);
+        self.b.ins().store(self.mem, x, self.nodes, position);
+        let dx = self.sub(x, last);
+        let out = self.b.declare_var(F32);
+        let [first, rest, near, apart, done] = [(); 5].map(|_| self.b.create_block());
+        let started = self.load_node(i, 0);
+        let fresh = self.is_zero(started);
+        self.b.ins().brif(fresh, first, NO_ARGS, rest, NO_ARGS);
+
+        self.b.switch_to_block(first);
+        let one = self.k(1.);
+        self.store_node(i, 0, one);
+        let (y, _) = self.shape_at(table, x);
+        let y = self.b.ins().fdemote(F32, y);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(rest);
+        let magnitude = self.b.ins().fabs(dx);
+        let tiny = self.k64(1e-5);
+        let close = self.lt(magnitude, tiny);
+        self.b.ins().brif(close, near, NO_ARGS, apart, NO_ARGS);
+
+        self.b.switch_to_block(near);
+        let mid = self.add(x, last);
+        let half = self.k64(0.5);
+        let mid = self.mul(mid, half);
+        let (y, _) = self.shape_at(table, mid);
+        let y = self.b.ins().fdemote(F32, y);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(apart);
+        let (_, now) = self.shape_at(table, x);
+        let (_, then) = self.shape_at(table, last);
+        let y = self.sub(now, then);
+        let y = self.div(y, dx);
+        let y = self.b.ins().fdemote(F32, y);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+
+        self.b.switch_to_block(done);
+        self.b.use_var(out)
+    }
+
     fn k64(&mut self, x: f64) -> Value {
         self.b.ins().f64const(x)
     }
@@ -1721,7 +2114,29 @@ impl Gen<'_> {
                 delay_slot,
                 [at(excite), at(freq_hz), at(feedback), at(damping)],
             ),
-            Wavetable { .. } | Shape { .. } | ZoneReader { .. } => return None,
+            Shape {
+                table_idx,
+                src,
+                adaa,
+                ..
+            } => self.shape(i, usize::from(table_idx), at(src), adaa),
+            Wavetable {
+                state_slot,
+                table_idx,
+                freq,
+                position,
+                warp_mode,
+                warp,
+            } => {
+                let step = self.phase_step(at(freq), 0.45);
+                let phase = self.load_state(state_slot, 0);
+                let warp = self.finite(at(warp));
+                let (u, dt) = self.warp_phase(phase, step, warp_mode, warp);
+                let next = self.advance_phase(phase, step);
+                self.store_state(state_slot, 0, next);
+                self.wavetable(i, usize::from(table_idx), u, dt, at(position))
+            }
+            ZoneReader { .. } => return None,
         })
     }
 
@@ -1739,6 +2154,8 @@ impl Gen<'_> {
         let cursors = offset_of!(Frame, cursors) as i32;
         self.state = self.b.ins().load(self.ptr, self.mem, self.frame, state);
         self.cursors = self.b.ins().load(self.ptr, self.mem, self.frame, cursors);
+        let bands = offset_of!(Frame, bands) as i32;
+        self.bands = self.b.ins().load(self.ptr, self.mem, self.frame, bands);
         self.nodes = self.b.ins().load(self.ptr, self.mem, self.frame, nodes);
         value
     }

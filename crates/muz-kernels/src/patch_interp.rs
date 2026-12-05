@@ -10,12 +10,13 @@ use muz_rt::{
     AudioBlock, AudioKernel, SnapshotBlob, SnapshotError, SnapshotReader, SnapshotWriter,
 };
 use muz_types::*;
-use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::TAU;
 use std::path::Path;
 mod footprint;
+mod tables;
 mod tiles;
 pub(crate) use footprint::footprint;
+pub(crate) use tables::{BAND_SCALE, BANDS, BandSelection, Level, Shapes, Waves};
 use tiles::Tiles;
 
 pub(crate) const LINE: usize = 4096;
@@ -264,9 +265,9 @@ pub(crate) struct DelayLayout {
     pub(crate) offset: usize,
     pub(crate) len: usize,
 }
-struct Assets {
-    waves: Vec<Vec<MipFrame>>,
-    shapes: Vec<Shape>,
+pub(crate) struct Assets {
+    pub(crate) waves: Waves,
+    pub(crate) shapes: Shapes,
     zones: Vec<Zone>,
 }
 // One delay-line write, performed after every instruction of a sample has run.
@@ -381,167 +382,14 @@ impl Plan {
     }
 }
 
-struct Shape {
-    points: Vec<[f64; 2]>,
-    area: Vec<f64>,
-}
-impl Shape {
-    fn new(points: &[[f32; 2]]) -> Self {
-        let mut points: Vec<_> = points
-            .iter()
-            .filter(|p| p.iter().all(|x| x.is_finite()))
-            .map(|p| p.map(f64::from))
-            .collect();
-        points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        points.dedup_by(|a, b| a[0] == b[0]);
-        if points.is_empty() {
-            points.push([0., 0.]);
-        }
-        let mut area = vec![0.; points.len()];
-        for i in 1..points.len() {
-            area[i] = area[i - 1]
-                + (points[i][0] - points[i - 1][0]) * (points[i][1] + points[i - 1][1]) * 0.5;
-        }
-        Self { points, area }
-    }
-    fn evaluate(&self, x: f64) -> (f64, f64) {
-        let i = self.points.partition_point(|p| p[0] <= x).saturating_sub(1);
-        let [start, a] = self.points[i];
-        let dx = x - start;
-        let y = match self.points.get(i + 1) {
-            Some([end, b]) if dx > 0. => a + (b - a) * dx / (end - start),
-            _ => a,
-        };
-        (y, self.area[i] + 0.5 * (a + y) * dx)
-    }
-}
-
-// Harmonic limits for the half-octave bands.
-const MIP_MAX_HARMONIC: [usize; 19] = [
-    1023, 724, 512, 362, 256, 181, 128, 90, 64, 45, 32, 22, 16, 11, 8, 5, 4, 2, 1,
-];
-
-#[derive(Default, Clone, Copy)]
-struct BandSelection {
-    step: f32,
-    index: usize,
-    blend: f32,
-}
-
-struct MipFrame {
-    levels: Vec<Vec<[f32; 4]>>,
-    level_indices: [usize; MIP_MAX_HARMONIC.len()],
-}
-impl MipFrame {
-    fn new(samples: &[f32], planner: &mut FftPlanner<f32>) -> Self {
-        let n = samples.len().max(2);
-        let mut spectrum = vec![Complex32::default(); n];
-        for (bin, &sample) in spectrum.iter_mut().zip(samples) {
-            bin.re = finite(sample);
-        }
-        planner.plan_fft_forward(n).process(&mut spectrum);
-        let mut levels = Vec::new();
-        let mut level_indices = [0; MIP_MAX_HARMONIC.len()];
-        let mut previous = 0;
-        for (level, max_harmonic) in level_indices.iter_mut().zip(MIP_MAX_HARMONIC) {
-            let keep = (n / 2).min(max_harmonic);
-            if keep == previous {
-                *level = levels.len() - 1;
-                continue;
-            }
-            previous = keep;
-            *level = levels.len();
-            let length = n.min((keep * 4).next_power_of_two().max(64));
-            let mut band = vec![Complex32::default(); length];
-            band[0] = spectrum[0];
-            for k in 1..=keep {
-                band[k] = spectrum[k];
-                band[length - k] = spectrum[n - k];
-            }
-            planner.plan_fft_inverse(length).process(&mut band);
-            let cycle: Vec<_> = band.iter().map(|z| z.re / n as f32).collect();
-            let mut padded = Vec::with_capacity(length + 3);
-            padded.push(cycle[length - 1]);
-            padded.extend_from_slice(&cycle);
-            padded.extend_from_slice(&cycle[..2]);
-            levels.push(
-                padded
-                    .windows(4)
-                    .map(|w| {
-                        let [a, b, c, d]: [f32; 4] = w.try_into().unwrap();
-                        [b, c - a, 2. * a - 5. * b + 4. * c - d, 3. * (b - c) + d - a]
-                    })
-                    .collect(),
-            );
-        }
+impl Assets {
+    pub(crate) fn new(p: &PatchProgram) -> Self {
         Self {
-            levels,
-            level_indices,
+            waves: Waves::new(&p.wavetables),
+            shapes: Shapes::new(&p.shape_tables),
+            zones: p.sample_zones.iter().filter_map(Zone::load).collect(),
         }
     }
-    fn select_band(&self, step: f32, band_selection: &mut BandSelection) {
-        if band_selection.step != step {
-            // Finish fading each band before its highest partial reaches Nyquist.
-            let level = (2. * (step * (1024. / 0.48)).log2() + 1.)
-                .clamp(0., (MIP_MAX_HARMONIC.len() - 1) as f32);
-            let index = level as usize;
-            *band_selection = BandSelection {
-                step,
-                index,
-                blend: level - index as f32,
-            };
-        }
-    }
-    fn sample(&self, phase: f32, step: f32, band_selection: &mut BandSelection) -> f32 {
-        self.select_band(step, band_selection);
-        self.sample_band(phase, *band_selection)
-    }
-    #[inline]
-    fn sample_band(&self, phase: f32, band_selection: BandSelection) -> f32 {
-        let read = |wave: &[[f32; 4]]| {
-            let n = wave.len();
-            let position = f64::from(phase) * n as f64;
-            let whole = position as usize;
-            let i = if whole < n { whole } else { 0 };
-            let t = (position - whole as f64) as f32;
-            let [b, c1, c2, c3] = wave[i];
-            b + 0.5 * t * (c1 + t * (c2 + t * c3))
-        };
-        let i = band_selection.index;
-        let first = self.level_indices[i];
-        let a = read(&self.levels[first]);
-        if band_selection.blend == 0. {
-            return a;
-        }
-        let second = self.level_indices[i + 1];
-        if first == second {
-            return a;
-        }
-        let b = read(&self.levels[second]);
-        a + (b - a) * band_selection.blend
-    }
-}
-
-#[inline]
-fn table_sample(
-    table: &[MipFrame],
-    phase: f32,
-    step: f32,
-    position: f32,
-    band: &mut BandSelection,
-) -> f32 {
-    if table.is_empty() {
-        return 0.;
-    }
-    let pos = finite(position).clamp(0., 1.) * (table.len() - 1) as f32;
-    let j = pos as usize;
-    let frac = pos - j as f32;
-    let a = table[j].sample(phase, step, band);
-    if frac == 0. {
-        return a;
-    }
-    let b = table[(j + 1).min(table.len() - 1)].sample(phase, step, band);
-    a + (b - a) * frac
 }
 
 struct Zone {
@@ -830,9 +678,13 @@ impl StepContext<'_> {
             state: self.s.as_mut_ptr(),
             cursors: self.cursors.as_mut_ptr(),
             nodes: self.nodes.as_mut_ptr(),
+            bands: self.bands.as_mut_ptr(),
             params: self.params.as_ptr(),
             expression: self.c.expression.as_ptr(),
             delay: self.plan.delay.as_ptr(),
+            waves: self.assets.waves.data.as_ptr(),
+            rows: self.assets.waves.rows.as_ptr(),
+            shapes: self.assets.shapes.data.as_ptr(),
             note: self.c.note,
             target: self.c.target,
             age: self.c.age,
@@ -850,6 +702,7 @@ impl StepContext<'_> {
         frame.state = self.s.as_mut_ptr();
         frame.cursors = self.cursors.as_mut_ptr();
         frame.nodes = self.nodes.as_mut_ptr();
+        frame.bands = self.bands.as_mut_ptr();
     }
 
     pub(crate) fn arenas(&self, regs: usize) -> Arenas {
@@ -858,6 +711,7 @@ impl StepContext<'_> {
             state: self.s.len(),
             cursors: self.cursors.len(),
             nodes: self.nodes.len(),
+            bands: self.bands.len(),
             params: self.params.len(),
             expression: self.c.expression.len(),
             delays: self
@@ -866,6 +720,9 @@ impl StepContext<'_> {
                 .iter()
                 .take_while(|d| d.offset + DELAY_HEADER + d.len <= self.s.len())
                 .count(),
+            waves: self.assets.waves.data.len(),
+            rows: self.assets.waves.rows.len(),
+            shapes: self.assets.shapes.data.len(),
         }
     }
 
@@ -973,10 +830,15 @@ impl StepContext<'_> {
             } => {
                 let step = (finite(at(freq)) / rate).clamp(0., 0.45);
                 let phase = &mut s[state_slot as usize];
-                let table = &assets.waves[table_idx as usize];
                 let (u, dt) = warp_phase(*phase, step, warp_mode, finite(at(warp)));
                 *phase = advance_phase(*phase, step);
-                table_sample(table, u, dt, at(position), &mut bands[plan.slots[i]])
+                assets.waves.sample(
+                    usize::from(table_idx),
+                    u,
+                    dt,
+                    at(position),
+                    &mut bands[plan.slots[i]],
+                )
             }
             Shape {
                 table_idx,
@@ -984,10 +846,10 @@ impl StepContext<'_> {
                 adaa,
                 ..
             } => {
-                let shape = &assets.shapes[table_idx as usize];
+                let shape = |x| assets.shapes.evaluate(usize::from(table_idx), x);
                 let x = f64::from(finite(at(src)));
                 if !adaa {
-                    shape.evaluate(x).0 as f32
+                    shape(x).0 as f32
                 } else {
                     let state = &mut nodes[plan.slots[i]];
                     let last = state.position;
@@ -995,11 +857,11 @@ impl StepContext<'_> {
                     let dx = x - last;
                     if state.data[0] == 0. {
                         state.data[0] = 1.;
-                        shape.evaluate(x).0 as f32
+                        shape(x).0 as f32
                     } else if dx.abs() < 1e-5 {
-                        shape.evaluate((x + last) * 0.5).0 as f32
+                        shape((x + last) * 0.5).0 as f32
                     } else {
-                        ((shape.evaluate(x).1 - shape.evaluate(last).1) / dx) as f32
+                        ((shape(x).1 - shape(last).1) / dx) as f32
                     }
                 }
             }
@@ -1540,7 +1402,7 @@ pub type PatchJitKernel = PatchKernel<Native>;
 impl VoicePatchKernel {
     pub fn new(id: NodeId, rate: u32, p: PatchProgram) -> Result<Self, PatchError> {
         validate(&p)?;
-        build(id, rate, p, VoiceMode::Poly, |_, _| Ok(Interpreter))
+        build(id, rate, p, VoiceMode::Poly, |_, _, _| Ok(Interpreter))
     }
 }
 impl PatchJitKernel {
@@ -1555,8 +1417,8 @@ impl PatchJitKernel {
         mode: VoiceMode,
     ) -> Result<Self, PatchError> {
         validate(&p)?;
-        build(id, rate, p, mode, |p, plan| {
-            Native::compile(p, &plan.slots, plan.nodes, &plan.writes)
+        build(id, rate, p, mode, |p, plan, assets| {
+            Native::compile(p, &plan.slots, plan.nodes, &plan.writes, assets)
         })
     }
 
@@ -1664,7 +1526,7 @@ fn build<B: Backend>(
     rate: u32,
     p: PatchProgram,
     mode: VoiceMode,
-    backend: impl FnOnce(&PatchProgram, &Plan) -> Result<B, PatchError>,
+    backend: impl FnOnce(&PatchProgram, &Plan, &Assets) -> Result<B, PatchError>,
 ) -> Result<PatchKernel<B>, PatchError> {
     let factor = match p.oversample {
         2 => 2,
@@ -1672,21 +1534,8 @@ fn build<B: Backend>(
         _ => 1,
     };
     let plan = Plan::new(&p, rate.saturating_mul(factor));
-    let backend = backend(&p, &plan)?;
-    let mut fft = FftPlanner::new();
-    let assets = Assets {
-        waves: p
-            .wavetables
-            .iter()
-            .map(|table| table.iter().map(|f| MipFrame::new(f, &mut fft)).collect())
-            .collect(),
-        shapes: p
-            .shape_tables
-            .iter()
-            .map(|points| Shape::new(points))
-            .collect(),
-        zones: p.sample_zones.iter().filter_map(Zone::load).collect(),
-    };
+    let assets = Assets::new(&p);
+    let backend = backend(&p, &plan, &assets)?;
     let count = p
         .ops
         .iter()

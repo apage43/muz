@@ -2,6 +2,7 @@
 //! kernel that quietly interprets.
 
 use super::*;
+use crate::patch_interp::Assets;
 use crate::{PatchJitKernel, VoicePatchKernel};
 use muz_types::NodeId;
 
@@ -66,12 +67,12 @@ fn an_invalid_program_never_reaches_the_code_generator() {
         ..PatchProgram::default()
     };
     assert_eq!(
-        Native::compile(&p, &[0, 0], 0, &[]).err(),
+        Native::compile(&p, &[0, 0], 0, &[], &Assets::new(&p)).err(),
         Some(PatchError::InvalidProgram)
     );
     assert_eq!(
-        Native::compile(&p, &[0], 1, &[]).err(),
+        Native::compile(&p, &[0], 1, &[], &Assets::new(&p)).err(),
         Some(PatchError::InvalidProgram)
     );
-    assert!(Native::compile(&p, &[0, 0], 1, &[]).is_ok());
+    assert!(Native::compile(&p, &[0, 0], 1, &[], &Assets::new(&p)).is_ok());
 }

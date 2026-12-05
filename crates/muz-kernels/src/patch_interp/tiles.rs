@@ -150,7 +150,8 @@ impl Tiles {
                     && (warp_mode == 0 || scalar[warp as usize])
                     && (0. ..1.).contains(&frame.s[state_slot as usize]) =>
                 {
-                    let table = &frame.assets.waves[table_idx as usize];
+                    let waves = &frame.assets.waves;
+                    let (first, frames) = waves.tables[usize::from(table_idx)];
                     let phase = &mut frame.s[state_slot as usize];
                     let step = (finite(prior[freq as usize][0]) / frame.c.note[3]).clamp(0., 0.45);
                     let warp = finite(prior[warp as usize][0]);
@@ -166,31 +167,30 @@ impl Tiles {
                             warp_phase(p, step, warp_mode, warp).0
                         }
                     };
-                    if !table.is_empty() && (scalar[position as usize] || table.len() == 1) {
-                        let pos = finite(prior[position as usize][0]).clamp(0., 1.)
-                            * (table.len() - 1) as f32;
+                    if frames != 0 && (scalar[position as usize] || frames == 1) {
+                        let pos =
+                            finite(prior[position as usize][0]).clamp(0., 1.) * (frames - 1) as f32;
                         let index = pos as usize;
                         let blend = pos - index as f32;
-                        let a = &table[index];
-                        a.select_band(dt, band);
-                        let first = *band;
+                        let a = first + index;
+                        Waves::select_band(dt, band);
+                        let selected = *band;
                         if blend == 0. {
                             for v in dest {
-                                *v = a.sample_band(next_phase(), first);
+                                *v = waves.sample_frame(a, next_phase(), selected);
                             }
                         } else {
-                            let b = &table[(index + 1).min(table.len() - 1)];
-                            b.select_band(dt, band);
+                            let b = first + (index + 1).min(frames - 1);
                             for v in dest {
                                 let p = next_phase();
-                                let lo = a.sample_band(p, first);
-                                *v = lo + (b.sample_band(p, *band) - lo) * blend;
+                                let lo = waves.sample_frame(a, p, selected);
+                                *v = lo + (waves.sample_frame(b, p, selected) - lo) * blend;
                             }
                         }
                     } else {
                         for (k, v) in dest.iter_mut().enumerate() {
-                            *v = table_sample(
-                                table,
+                            *v = waves.sample(
+                                usize::from(table_idx),
                                 next_phase(),
                                 dt,
                                 prior[position as usize][k],
