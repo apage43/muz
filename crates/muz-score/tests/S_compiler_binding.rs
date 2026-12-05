@@ -357,6 +357,32 @@ fn music_that_does_not_fit_its_section_is_diagnosed() {
 }
 
 #[test]
+fn a_pattern_part_fills_every_occurrence_of_its_section() {
+    let ws = compile(
+        "piece p\nmeter 4/4\nform verse:1 chorus:1 verse:1 chorus:1\n\
+         let m = score { | c4:w | }\n\
+         part a in chorus : Poly = m\n",
+    )
+    .expect("compiles");
+    assert_eq!(notes(&ws, "a"), vec![(4.0, vec![60]), (12.0, vec![60])]);
+
+    // A pattern longer than its section would run into the next one.
+    let d = expect_code(
+        "piece p\nmeter 4/4\nform verse:1 chorus:1 verse:1 chorus:1\n\
+         let m = score { | c4:w | d4:w | e4:w | }\n\
+         part a in chorus : Poly = m\n",
+        "E0365",
+    );
+    assert!(d.message.contains("chorus#1") && d.message.contains("3 bars"), "{d:?}");
+    // Without `in`, the pattern must end with the form.
+    let d = expect_code(
+        "piece p\nmeter 4/4\nform a:1\nlet m = score { | c4:w | d4:w | }\npart x : Poly = m\n",
+        "E0365",
+    );
+    assert!(d.message.contains("the form"), "{d:?}");
+}
+
+#[test]
 fn one_part_has_one_voice_mode() {
     let d = expect_code(
         &format!(

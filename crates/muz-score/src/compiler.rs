@@ -771,6 +771,22 @@ fn section_id_at(spine: &FormSpine, tick: ScoreTick) -> Option<&str> {
         .map(|s| s.id.as_str())
 }
 
+fn gesture_at(g: &ScoreGesture) -> ScoreTick {
+    match g {
+        ScoreGesture::ControlChange { at, .. }
+        | ScoreGesture::PitchBend { at, .. }
+        | ScoreGesture::Keyswitch { at, .. } => *at,
+    }
+}
+
+fn gesture_at_mut(g: &mut ScoreGesture) -> &mut ScoreTick {
+    match g {
+        ScoreGesture::ControlChange { at, .. }
+        | ScoreGesture::PitchBend { at, .. }
+        | ScoreGesture::Keyswitch { at, .. } => at,
+    }
+}
+
 fn part_kind_name(kind: &PartKind) -> &'static str {
     match kind {
         PartKind::Poly => "Poly",
@@ -860,11 +876,27 @@ fn lower_part_decl(
     if let Some(pat_expr) = &p.pattern_expr {
         match eval.eval_in_module(mod_key, pat_expr, &BTreeMap::new()) {
             Ok(Value::Pattern(pat)) => {
-                let offset = p
-                    .section
-                    .as_ref()
-                    .and_then(|_| secs.first().map(|s| s.span.start))
-                    .unwrap_or(ScoreTick::ZERO);
+                // Where the pattern is placed: the start of every section
+                // occurrence the declaration owns, or once across the form.
+                let mut places: Vec<(TickSpan, String)> = Vec::new();
+                if p.section.is_some() {
+                    for sec in secs {
+                        if !levels.get(&sec.id).is_some_and(|l| *l > level) {
+                            places.push((sec.span, format!("section `{}`", sec.id)));
+                        }
+                    }
+                } else if let (Some(first), Some(last)) =
+                    (spine.sections.first(), spine.sections.last())
+                {
+                    let end = if open_end { OPEN_END } else { last.span.end };
+                    places.push((
+                        TickSpan {
+                            start: first.span.start,
+                            end,
+                        },
+                        "the form".to_owned(),
+                    ));
+                }
                 let mut sec_opts = VocalSynthOptions::default();
                 for m in &pat.modifiers {
                     if let PerformModifier::Vibrato {
@@ -890,29 +922,69 @@ fn lower_part_decl(
                         },
                     );
                 }
-                let (evs, metas, gestures) =
-                    lower_pattern_to_events(&pat, offset, &mut state.next_def_id);
-                entry.events.extend(evs.into_iter().filter(|ev| {
-                    let ScoreEvent::Voicing { at, .. } = ev;
-                    !outranked(*at)
-                }));
-                perf_entry.tone_meta.extend(metas);
-                perf_entry.gestures.extend(gestures);
+                // Modifiers belong to the declaration, not to each placement.
                 perf_entry.modifiers.extend(pat.modifiers.clone());
-                state.written_end = state
-                    .written_end
-                    .max(ScoreTick(offset.0 + pat.span_ticks));
+                let mut first_place = true;
+                for (span, place) in places {
+                    let offset = span.start;
+                    let (evs, mut metas, gestures) =
+                        lower_pattern_to_events(&pat, offset, &mut state.next_def_id);
+                    let mut dropped = false;
+                    for ev in evs {
+                        let ScoreEvent::Voicing { at, tones, .. } = &ev;
+                        if *at >= span.end {
+                            dropped = true;
+                            for t in tones {
+                                metas.remove(&t.id);
+                            }
+                        } else if !outranked(*at) {
+                            entry.events.push(ev);
+                        }
+                    }
+                    if dropped {
+                        let bar = spine
+                            .meter_at(&p.name.name, offset)
+                            .unwrap_or(Meter { beats: 4, unit: 4 })
+                            .bar_ticks()
+                            .0
+                            .max(1);
+                        let bars = |ticks: i64| ((ticks.max(0) + bar - 1) / bar) as u32;
+                        let issue = BindIssue::MusicPastSection {
+                            part: p.name.name.clone(),
+                            place,
+                            written_bars: bars(pat.span_ticks),
+                            place_bars: bars(span.end.0 - span.start.0),
+                            notes_lost: true,
+                        };
+                        report(issue, mod_key, pat_expr.span, diagnostics, eval);
+                    }
+                    perf_entry.tone_meta.extend(metas);
+                    perf_entry.gestures.extend(
+                        gestures
+                            .into_iter()
+                            .filter(|g| gesture_at(g) < span.end),
+                    );
+                    state.written_end = state
+                        .written_end
+                        .max(ScoreTick(offset.0 + pat.span_ticks));
 
-                let mut shifted_pat = Rc::unwrap_or_clone(pat);
-                if offset.0 > 0 {
+                    let mut shifted_pat = (*pat).clone();
+                    if !first_place {
+                        shifted_pat.modifiers.clear();
+                    }
+                    first_place = false;
                     for n in &mut shifted_pat.notes {
                         n.at_ticks += offset.0;
                     }
+                    shifted_pat.notes.retain(|n| {
+                        n.at_ticks < span.end.0 && !outranked(ScoreTick(n.at_ticks))
+                    });
+                    for g in &mut shifted_pat.gestures {
+                        *gesture_at_mut(g) = ScoreTick(gesture_at(g).0 + offset.0);
+                    }
+                    shifted_pat.gestures.retain(|g| gesture_at(g) < span.end);
+                    merge_part_pattern(&mut state.part_patterns, &p.name.name, shifted_pat);
                 }
-                shifted_pat
-                    .notes
-                    .retain(|n| !outranked(ScoreTick(n.at_ticks)));
-                merge_part_pattern(&mut state.part_patterns, &p.name.name, shifted_pat);
             }
             Ok(other) => push_unique(
                 diagnostics,
