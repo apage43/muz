@@ -861,24 +861,22 @@ fn report_placement(
         };
         report(issue, mod_key, src, diagnostics, eval);
     }
-    if let Some(&tick) = placed.chordless.first() {
-        let bar = spine
+    if let Some(&tick) = placed.chordless.first()
+        && let Some(sec) = spine
             .sections
             .iter()
             .find(|s| s.span.start <= tick && tick < s.span.end)
-            .map_or(1, |s| {
-                let bar = spine
-                    .meter_at(part, tick)
-                    .unwrap_or(s.meter)
-                    .bar_ticks()
-                    .0
-                    .max(1);
-                ((tick.0 - s.span.start.0) / bar + 1) as u32
-            });
+    {
+        let bar_ticks = spine
+            .meter_at(part, tick)
+            .unwrap_or(sec.meter)
+            .bar_ticks()
+            .0
+            .max(1);
         let issue = BindIssue::DegreeWithoutChord {
             part: part.to_owned(),
-            place: place.to_owned(),
-            bar,
+            section: sec.id.clone(),
+            bar: ((tick.0 - sec.span.start.0) / bar_ticks + 1) as u32,
         };
         report(issue, mod_key, src, diagnostics, eval);
     }

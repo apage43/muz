@@ -125,8 +125,7 @@ pub enum BindIssue {
     /// A `^n` degree note where the part has no chord.
     DegreeWithoutChord {
         part: String,
-        /// Where the note was placed, as a phrase: "section `a#1`", "the form".
-        place: String,
+        section: String,
         bar: u32,
     },
 }
@@ -344,8 +343,8 @@ impl BindIssue {
                     meter.beats, meter.unit
                 )
             }
-            Self::DegreeWithoutChord { part, place, bar } => format!(
-                "part `{part}` uses `^` degree notes in bar {bar} of {place}, where no chord is active; add `harmony` there or write pitches"
+            Self::DegreeWithoutChord { part, section, bar } => format!(
+                "part `{part}` uses `^` degree notes in bar {bar} of section `{section}`, where no chord is active; add `harmony` there or write pitches"
             ),
         }
     }
