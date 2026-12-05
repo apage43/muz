@@ -1003,6 +1003,11 @@ impl MainThreadHost {
         Ok(self.slot(handle)?.controller.spec().clone())
     }
 
+    /// The load-time record behind each `ParamIdx`.
+    pub fn param_slots(&mut self, handle: PluginHandle) -> Result<Arc<[ParamSlot]>, HostError> {
+        Ok(self.slot(handle)?.slots.clone())
+    }
+
     /// Activates the plugin and returns its audio-thread kernel.
     pub fn activate(
         &mut self,

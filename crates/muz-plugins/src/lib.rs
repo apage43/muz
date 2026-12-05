@@ -10,6 +10,7 @@ pub mod clap_host;
 pub mod config;
 pub mod editor;
 pub mod host;
+pub mod isolation;
 mod lru;
 pub mod midi;
 pub mod state;
@@ -33,6 +34,11 @@ pub use host::{
     PluginParamSummary, PluginProcessor, RenderMode, TimedEvent, inspect_plugin_params,
     parse_clap_param_key, plugin_input_fingerprint, resolve_external_automations,
     resolve_param_key, scan_plugin_paths,
+};
+pub use isolation::{
+    IsolatedPluginKernel, IsolationError, PLUGIN_HOST_BIN, PLUGIN_HOST_ENV, PLUGIN_ISOLATION_ENV,
+    PluginHealth, isolation_requested_from_env, isolation_requested_with, locate_plugin_host,
+    serve_plugin_host, serve_plugin_host_stdio,
 };
 pub use midi::{BendRange, KeyswitchMode};
 pub use state::{encode_nih_plug_state, read_state_file};
