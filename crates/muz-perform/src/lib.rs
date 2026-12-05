@@ -1,6 +1,7 @@
 //! Layer `P` (`muz-perform`): lowers `PartScore` + `FormSpine` into continuous
-//! `PerformedTone` and sample-accurate `GestureEvent` streams via bounded-radius
-//! performance functions and deterministic polyphonic voice allocation.
+//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier is
+//! lowered to a [`PerformProgram`] of bounded-radius ops over a columnar [`ToneTable`];
+//! voices are allocated deterministically.
 
 use muz_score::{PartScore, ScoreEvent, resolve_pitch};
 use muz_types::{DefId, FormSpine, ScoreTick, Seconds, StrumDirection, TickSpan, TieFrom};
@@ -414,7 +415,11 @@ mod tests {
     }
 }
 
+mod clock;
 mod gestures;
 mod program;
+mod table;
+pub use clock::*;
 pub use gestures::*;
 pub use program::*;
+pub use table::*;

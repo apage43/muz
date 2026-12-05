@@ -1032,7 +1032,8 @@ mod tests {
             assert_eq!(
                 PerformProgram {
                     radius: 1,
-                    ops: vec![op]
+                    ops: vec![op],
+                    ..Default::default()
                 }
                 .verify(),
                 Err(PerformError::NeighborOutOfRadius {
@@ -1044,7 +1045,8 @@ mod tests {
         assert!(
             PerformProgram {
                 radius: 1,
-                ops: vec![PerformOp::NeighborVelocitySmooth { weight: 0.5 }]
+                ops: vec![PerformOp::NeighborVelocitySmooth { weight: 0.5 }],
+                ..Default::default()
             }
             .verify()
             .is_ok()

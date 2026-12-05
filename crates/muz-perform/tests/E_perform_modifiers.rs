@@ -110,14 +110,18 @@ fn a_bad_modifier_fails_the_part_instead_of_disabling_the_others() {
     assert_eq!(err.code(), "E0358");
 
     // The program itself reports the operand it rejects.
-    let program = PerformProgram {
-        radius: 0,
-        ops: vec![PerformOp::Displace {
+    let program = PerformProgram::new(
+        vec![PerformOp::Displace {
             offset_seconds: f64::NAN,
         }],
-    };
+        Vec::new(),
+    );
     assert_eq!(
-        program.execute(&mut tones, &PartClock::new(&spine, "lead"), &mut Vec::new()),
+        program.execute(
+            &mut tones,
+            &PartClock::new(&spine, "lead"),
+            &mut Default::default()
+        ),
         Err(PerformError::InvalidOperand { op: "displace" })
     );
 }

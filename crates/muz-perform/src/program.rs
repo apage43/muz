@@ -1,29 +1,115 @@
-use super::PerformedTone;
+//! The performance program: every `with` modifier is lowered to a short list of ops over a
+//! columnar [`ToneTable`], in the order the modifiers are written.
+//!
+//! A program runs in stages. A *row op* runs over every row before the next op starts; it
+//! writes only its own row and reads other rows only within the program's neighbour
+//! radius, as they stood when the stage began. A *table op* (a sort, a reduction, or a
+//! modifier that adds rows) ends the stage: the next stage sees everything it did. The
+//! radius is computed from the ops when a program is built and checked by
+//! [`PerformProgram::verify`] before it runs; neighbour reads go through a window that
+//! cannot reach further.
+
+use crate::{PartClock, PerformedTone, ToneTable};
 use muz_score::{
     ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
 };
-use muz_types::{
-    CANONICAL_PPQ, DefId, FormSpine, GestureKind, Meter, ScoreTick, Seconds, TickSpan, TieFrom,
-};
+use muz_types::{CANONICAL_PPQ, DefId, FormSpine, GestureKind, ScoreTick, Seconds, TieFrom};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug)]
+/// A slice of a program's constant pool: `len` values from `start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// Number of per-row registers a stage has.
+pub const REGISTERS: usize = 8;
+
+/// Furthest a program may read from a row's own position.
+pub const MAX_RADIUS: u8 = 8;
+
+/// One instruction of a [`PerformProgram`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PerformOp {
+    // Row ops that read only their own row.
+    /// Moves the onset by up to `max_seconds`, by noise keyed on the seed and the tone's ids.
     HumanizeTiming { max_seconds: f64, seed: u64 },
+    /// Moves the velocity by up to `max_delta`, by noise keyed like `HumanizeTiming`.
     HumanizeVelocity { max_delta: f32, seed: u64 },
+    /// Delays the off-beat eighth of every beat to `ratio` of the beat.
     SwingEighths { ratio: f64 },
+    /// Delays the second of every pair of `grid_ticks` units to `ratio` of the pair.
     SwingGrid { ratio: f64, grid_ticks: i64 },
     Displace { offset_seconds: f64 },
+    /// Moves onsets by a sine of the position in the section.
     Rubato { amount_seconds: f64, period_beats: f64 },
+    /// Scales the sounding length.
     GateScale { factor: f64 },
+    /// Adds `boost` to the velocity of a tone on a bar line.
     AccentBarStart { boost: f32 },
+    /// Moves the onset by the `offsets` template entry for the tone's grid step.
+    GrooveTiming { offsets: ConstRange, grid_ticks: i64 },
+    /// Scales the velocity by the `scales` template entry for the tone's grid step.
+    GrooveVelocity { scales: ConstRange, grid_ticks: i64 },
+    /// Scales velocity along a ramp across the onset span measured by the last
+    /// [`PerformOp::OnsetSpan`].
+    RampVelocity { start_scale: f32, end_scale: f32 },
+    /// Emits pitch-bend gestures across each tone after `delay_s`.
+    Vibrato {
+        rate_hz: f64,
+        depth_cents: f64,
+        delay_s: f64,
+    },
+
+    // Row ops that read neighbouring rows.
+    /// Moves the velocity towards the mean of the rows either side, by `weight`.
     NeighborVelocitySmooth { weight: f32 },
+    /// Loads the velocity of the row `neighbor_offset` away (or the row's own, at an
+    /// edge) into a register.
     LoadVelocity { register: u8, neighbor_offset: i16 },
+    /// Moves the velocity towards a register by `weight`.
     MixVelocity { register: u8, weight: f32 },
+    /// Ties the row to the row before it when they belong to different voicings and the gap
+    /// between them is at most `max_gap_ticks`. Expects the table in onset order.
+    TieToPrevious { glide_s: f64, max_gap_ticks: i64 },
+
+    // Table ops.
+    /// Stable sort of the rows by onset.
+    SortByOnset,
+    /// Measures the earliest and latest onset, for [`PerformOp::RampVelocity`].
+    OnsetSpan,
+    /// Puts a grace note `grace_offset_s` before every row.
+    Flam {
+        grace_offset_s: f64,
+        velocity_scale: f32,
+        ordinal: u64,
+    },
+    /// Splits every row into `subdivisions` hits.
+    Roll {
+        subdivisions: u32,
+        start_vel_scale: f32,
+        end_vel_scale: f32,
+        ordinal: u64,
+    },
+    /// Appends a release tone at every row's note-off.
+    Releases {
+        pitch_offset: f64,
+        velocity_scale: f32,
+        duration_s: f64,
+        ordinal: u64,
+    },
+    /// Emits sustain-pedal gestures: down at each new onset, lifted just before it. Expects
+    /// the table in onset order.
+    Pedal {
+        cc: u8,
+        re_pedal_gap_s: f64,
+        half_pedal: f32,
+    },
 }
 
 impl PerformOp {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::HumanizeTiming { .. } => "humanize_timing",
             Self::HumanizeVelocity { .. } => "humanize_velocity",
@@ -33,10 +119,69 @@ impl PerformOp {
             Self::Rubato { .. } => "rubato",
             Self::GateScale { .. } => "gate_scale",
             Self::AccentBarStart { .. } => "accent_bar_start",
+            Self::GrooveTiming { .. } => "groove_timing",
+            Self::GrooveVelocity { .. } => "groove_velocity",
+            Self::RampVelocity { .. } => "ramp_velocity",
+            Self::Vibrato { .. } => "vibrato",
             Self::NeighborVelocitySmooth { .. } => "neighbor_velocity_smooth",
             Self::LoadVelocity { .. } => "load_velocity",
             Self::MixVelocity { .. } => "mix_velocity",
+            Self::TieToPrevious { .. } => "tie_to_previous",
+            Self::SortByOnset => "sort_by_onset",
+            Self::OnsetSpan => "onset_span",
+            Self::Flam { .. } => "flam",
+            Self::Roll { .. } => "roll",
+            Self::Releases { .. } => "releases",
+            Self::Pedal { .. } => "pedal",
         }
+    }
+
+    /// Whether the op works on the table as a whole, ending the current stage.
+    pub fn is_table_op(self) -> bool {
+        matches!(
+            self,
+            Self::SortByOnset
+                | Self::OnsetSpan
+                | Self::Flam { .. }
+                | Self::Roll { .. }
+                | Self::Releases { .. }
+                | Self::Pedal { .. }
+        )
+    }
+
+    /// Furthest row, counted from its own, that a row op reads (always non-negative; 0
+    /// for table ops, which see the whole table).
+    pub fn reach(self) -> i16 {
+        match self {
+            Self::NeighborVelocitySmooth { .. } | Self::TieToPrevious { .. } => 1,
+            Self::LoadVelocity {
+                neighbor_offset, ..
+            } => neighbor_offset.checked_abs().unwrap_or(i16::MAX),
+            _ => 0,
+        }
+    }
+
+    /// The signed row offset reported when the op reads beyond a radius.
+    fn offset(self) -> i16 {
+        match self {
+            Self::LoadVelocity {
+                neighbor_offset, ..
+            } => neighbor_offset,
+            _ => self.reach(),
+        }
+    }
+
+    /// Whether the op reads the tone's place in its bar and section.
+    fn reads_position(self) -> bool {
+        matches!(
+            self,
+            Self::SwingEighths { .. }
+                | Self::SwingGrid { .. }
+                | Self::Rubato { .. }
+                | Self::AccentBarStart { .. }
+                | Self::GrooveTiming { .. }
+                | Self::GrooveVelocity { .. }
+        )
     }
 }
 
@@ -47,11 +192,19 @@ pub enum PerformError {
         neighbor_offset: i16,
         radius: u8,
     },
+    /// A program declares a radius above [`MAX_RADIUS`].
+    RadiusTooLarge {
+        radius: u8,
+    },
     InvalidOperand {
         op: &'static str,
     },
     InvalidRegister(u8),
     UninitializedRegister(u8),
+    /// An op reads a measurement no earlier op in the program has taken.
+    UnmeasuredSpan {
+        op: &'static str,
+    },
     /// The part's score could not be lowered to tones.
     Lower(&'static str),
     /// A modifier carries a value the performance layer cannot honour as written.
@@ -69,9 +222,11 @@ impl PerformError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NeighborOutOfRadius { .. }
+            | Self::RadiusTooLarge { .. }
             | Self::InvalidOperand { .. }
             | Self::InvalidRegister(_)
-            | Self::UninitializedRegister(_) => "E0516",
+            | Self::UninitializedRegister(_)
+            | Self::UnmeasuredSpan { .. } => "E0516",
             Self::Lower(_) => "E0517",
             Self::Modifier(e) => e.code(),
             Self::OnsetBeforeStart { .. } => "E0518",
@@ -89,10 +244,17 @@ impl std::fmt::Display for PerformError {
                 f,
                 "performance op reads neighbour {neighbor_offset}, outside radius {radius}"
             ),
+            Self::RadiusTooLarge { radius } => write!(
+                f,
+                "performance program radius {radius} is above the limit of {MAX_RADIUS}"
+            ),
             Self::InvalidOperand { op } => write!(f, "performance op `{op}` has an invalid operand"),
             Self::InvalidRegister(r) => write!(f, "performance op uses register {r}, which does not exist"),
             Self::UninitializedRegister(r) => {
                 write!(f, "performance op reads register {r} before it is loaded")
+            }
+            Self::UnmeasuredSpan { op } => {
+                write!(f, "performance op `{op}` runs before the onset span is measured")
             }
             Self::Lower(msg) => f.write_str(msg),
             Self::Modifier(e) => e.fmt(f),
@@ -161,9 +323,22 @@ impl std::fmt::Display for PerformWarning {
 /// [`PerformWarning`]); asking for more than this is a [`PerformError`].
 pub const MAX_START_CLAMP_S: f64 = 0.05;
 
+/// A verified list of [`PerformOp`]s with the constants they refer to.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PerformProgram {
+    /// How far from its own row any op may read. [`PerformProgram::new`] sets it to the
+    /// furthest any op reads; [`PerformProgram::verify`] rejects an op that reads further.
     pub radius: u8,
     pub ops: Vec<PerformOp>,
+    /// Constant pool for ops that take a list (groove templates).
+    pub consts: Vec<f64>,
+}
+
+/// What performing a part's modifiers produced besides the edited tones.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PerformanceOutcome {
+    pub extra_gestures: Vec<(Seconds, GestureKind)>,
+    pub warnings: Vec<PerformWarning>,
 }
 
 fn mix64(mut bits: u64) -> u64 {
@@ -174,8 +349,8 @@ fn mix64(mut bits: u64) -> u64 {
 }
 
 /// Deterministic noise in `[-1, 1)` that depends only on the seed and the tone's own ids.
-fn noise(tone: &PerformedTone, seed: u64) -> f64 {
-    let bits = mix64(seed ^ tone.voicing_id.0.rotate_left(23) ^ tone.tone_id.0);
+fn noise(voicing_id: DefId, tone_id: DefId, seed: u64) -> f64 {
+    let bits = mix64(seed ^ voicing_id.0.rotate_left(23) ^ tone_id.0);
     (bits >> 11) as f64 / (1u64 << 52) as f64 - 1.
 }
 
@@ -187,133 +362,20 @@ fn derived_id(parent: DefId, ordinal: u64, role: u64, index: u64) -> DefId {
     DefId(bits | 1 << 63)
 }
 
-/// Where a tick sits in its bar and section.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BarPosition {
-    /// Ticks since the start of the bar.
-    pub in_bar: i64,
-    /// Length of the bar.
-    pub bar_ticks: i64,
-    /// Whole bars since the meter last changed, or since the section began.
-    pub bar_in_run: i64,
-    /// Ticks since the start of the section.
-    pub in_section: i64,
-}
-
-struct Bar {
-    start: i64,
-    len: i64,
-    index_in_run: i64,
-}
-
-struct SectionBars {
-    span: TickSpan,
-    bars: Vec<Bar>,
-}
-
-/// Bar lines of one part across the form, following section meters, meter changes inside a
-/// section and the part's own local meter. Swing, groove, rubato and bar accents read their
-/// phase from here, so a bar of odd length does not shift them in what follows.
-pub struct PartClock<'a> {
-    spine: &'a FormSpine,
-    sections: Vec<SectionBars>,
-}
-
-impl<'a> PartClock<'a> {
-    pub fn new(spine: &'a FormSpine, part_id: &str) -> Self {
-        let sections = spine
-            .sections
-            .iter()
-            .map(|sec| {
-                let local = spine
-                    .part_overrides
-                    .get(&(sec.id.clone(), part_id.to_owned()))
-                    .and_then(|scope| scope.local_meter);
-                let meter_at = |tick: i64| {
-                    local.unwrap_or_else(|| {
-                        let upto = sec.meter_changes.partition_point(|(t, _)| t.0 <= tick);
-                        upto.checked_sub(1)
-                            .map_or(sec.meter, |i| sec.meter_changes[i].1)
-                    })
-                };
-                let mut bars = Vec::new();
-                let mut start = sec.span.start.0;
-                let mut run: Option<(Meter, i64)> = None;
-                while start < sec.span.end.0 {
-                    let meter = meter_at(start);
-                    let mut len = meter.bar_ticks().0.max(1);
-                    // A meter change that lands inside a bar starts a new bar there.
-                    if local.is_none()
-                        && let Some((change, _)) =
-                            sec.meter_changes.iter().find(|(t, _)| t.0 > start)
-                        && change.0 < start + len
-                    {
-                        len = change.0 - start;
-                    }
-                    let index_in_run = match run {
-                        Some((m, n)) if m == meter => n + 1,
-                        _ => 0,
-                    };
-                    run = Some((meter, index_in_run));
-                    bars.push(Bar {
-                        start,
-                        len,
-                        index_in_run,
-                    });
-                    start += len;
-                }
-                SectionBars {
-                    span: sec.span,
-                    bars,
-                }
-            })
-            .collect();
-        Self { spine, sections }
-    }
-
-    /// Position of `tick` within its bar. A tick past the last section continues that
-    /// section's final bar grid; a spine with no sections is read as 4/4 from tick zero.
-    pub fn locate(&self, tick: ScoreTick) -> BarPosition {
-        // The last section starting at or before `tick` (the first one for a tick before it).
-        let upto = self.sections.partition_point(|s| s.span.start <= tick);
-        let section = self
-            .sections
-            .get(upto.saturating_sub(1))
-            .filter(|s| !s.bars.is_empty());
-        let Some(section) = section else {
-            let bar_ticks = 4 * CANONICAL_PPQ;
-            return BarPosition {
-                in_bar: tick.0.rem_euclid(bar_ticks),
-                bar_ticks,
-                bar_in_run: tick.0.div_euclid(bar_ticks),
-                in_section: tick.0,
-            };
-        };
-        let upto = section.bars.partition_point(|b| b.start <= tick.0);
-        let bar = &section.bars[upto.saturating_sub(1)];
-        let past = (tick.0 - bar.start).div_euclid(bar.len);
-        BarPosition {
-            in_bar: (tick.0 - bar.start).rem_euclid(bar.len),
-            bar_ticks: bar.len,
-            bar_in_run: bar.index_in_run + past,
-            in_section: tick.0 - section.span.start.0,
-        }
-    }
-}
-
-/// Moves a tone by `shift` seconds. A push that would start it before the piece does is
+/// Moves row `i` by `shift` seconds. A push that would start it before the piece does is
 /// cut short at time zero and reported, or refused when it asks for more than
 /// [`MAX_START_CLAMP_S`].
-fn shift_tone(
-    tone: &mut PerformedTone,
+fn shift_row(
+    table: &mut ToneTable,
+    i: usize,
     shift: f64,
     modifier: &'static str,
     warnings: &mut Vec<PerformWarning>,
 ) -> Result<(), PerformError> {
-    let onset = clamp_at_start(tone.onset.0 + shift, modifier, tone.tone_id, warnings)?;
-    let applied = onset - tone.onset.0;
-    tone.onset.0 = onset;
-    tone.release.0 += applied;
+    let onset = clamp_at_start(table.onset[i] + shift, modifier, table.tone_id[i], warnings)?;
+    let applied = onset - table.onset[i];
+    table.onset[i] = onset;
+    table.release[i] += applied;
     Ok(())
 }
 
@@ -341,42 +403,107 @@ fn clamp_at_start(
     Ok(0.0)
 }
 
+/// Rows a neighbour op may read: the table as it stood when the stage began, no further
+/// than `radius` rows from the row being written.
+struct Window<'a> {
+    rows: &'a ToneTable,
+    radius: u8,
+}
+
+impl Window<'_> {
+    /// Row `offset` away from `row`, or `None` past either end of the table.
+    fn at(&self, row: usize, offset: i16) -> Result<Option<usize>, PerformError> {
+        if offset.unsigned_abs() > u16::from(self.radius) {
+            return Err(PerformError::NeighborOutOfRadius {
+                neighbor_offset: offset,
+                radius: self.radius,
+            });
+        }
+        Ok(row
+            .checked_add_signed(offset.into())
+            .filter(|&j| j < self.rows.len()))
+    }
+}
+
+/// State a program carries from op to op.
+#[derive(Default)]
+struct Run {
+    /// Earliest and latest onset at the last [`PerformOp::OnsetSpan`]; `None` inside when
+    /// the table had fewer than two rows.
+    span: Option<Option<(f64, f64)>>,
+    /// Per-row registers of the current stage.
+    registers: Vec<[f32; REGISTERS]>,
+}
+
 impl PerformProgram {
+    /// A program over `ops`, with its radius set to the furthest any of them reads.
+    pub fn new(ops: Vec<PerformOp>, consts: Vec<f64>) -> Self {
+        let reach = ops.iter().map(|op| op.reach()).max().unwrap_or(0);
+        Self {
+            radius: u8::try_from(reach).unwrap_or(u8::MAX),
+            ops,
+            consts,
+        }
+    }
+
+    fn pool(&self, range: ConstRange) -> Option<&[f64]> {
+        let start = range.start as usize;
+        self.consts.get(start..start.checked_add(range.len as usize)?)
+    }
+
+    /// Checks the program before it runs: the radius is within [`MAX_RADIUS`] and no op
+    /// reads beyond it, every register is loaded in its stage before it is read, every
+    /// measurement is taken before it is used, and every operand is in range.
     pub fn verify(&self) -> Result<(), PerformError> {
-        let mut initialized = [false; 8];
+        if self.radius > MAX_RADIUS {
+            return Err(PerformError::RadiusTooLarge {
+                radius: self.radius,
+            });
+        }
+        let mut loaded = [false; REGISTERS];
+        let mut measured = false;
         for &op in &self.ops {
-            let offset = match op {
-                PerformOp::NeighborVelocitySmooth { .. } => 1,
-                PerformOp::LoadVelocity {
-                    neighbor_offset, ..
-                } => neighbor_offset,
-                _ => 0,
-            };
-            if offset.unsigned_abs() > self.radius.into() {
+            if op.reach() > i16::from(self.radius) {
                 return Err(PerformError::NeighborOutOfRadius {
-                    neighbor_offset: offset,
+                    neighbor_offset: op.offset(),
                     radius: self.radius,
                 });
             }
             match op {
                 PerformOp::LoadVelocity { register, .. } => {
-                    *initialized
+                    *loaded
                         .get_mut(register as usize)
                         .ok_or(PerformError::InvalidRegister(register))? = true
                 }
                 PerformOp::MixVelocity { register, .. } => {
-                    if !*initialized
+                    if !*loaded
                         .get(register as usize)
                         .ok_or(PerformError::InvalidRegister(register))?
                     {
                         return Err(PerformError::UninitializedRegister(register));
                     }
                 }
+                PerformOp::OnsetSpan => measured = true,
+                PerformOp::RampVelocity { .. } if !measured => {
+                    return Err(PerformError::UnmeasuredSpan { op: op.name() });
+                }
                 _ => {}
             }
+            // Registers belong to rows, and a table op moves or adds rows.
+            if op.is_table_op() {
+                loaded = [false; REGISTERS];
+            }
+            let finite_at_least = |v: f64, min: f64| v.is_finite() && v >= min;
+            let template = |range: ConstRange, grid_ticks: i64, min: f64| {
+                grid_ticks > 0
+                    && range.len > 0
+                    && self
+                        .pool(range)
+                        .is_some_and(|vals| vals.iter().all(|&v| finite_at_least(v, min)))
+            };
             let valid = match op {
                 PerformOp::HumanizeTiming { max_seconds: v, .. }
-                | PerformOp::GateScale { factor: v } => v.is_finite() && v >= 0.,
+                | PerformOp::GateScale { factor: v } => finite_at_least(v, 0.0),
                 PerformOp::SwingEighths { ratio } => (0.0..=1.0).contains(&ratio),
                 PerformOp::SwingGrid { ratio, grid_ticks } => {
                     (0.0..=1.0).contains(&ratio) && grid_ticks > 0
@@ -387,12 +514,68 @@ impl PerformProgram {
                     period_beats,
                 } => amount_seconds.is_finite() && period_beats.is_finite() && period_beats > 0.0,
                 PerformOp::HumanizeVelocity { max_delta, .. } => {
-                    max_delta.is_finite() && max_delta >= 0.
+                    finite_at_least(max_delta.into(), 0.0)
                 }
                 PerformOp::AccentBarStart { boost } => boost.is_finite(),
+                PerformOp::GrooveTiming {
+                    offsets,
+                    grid_ticks,
+                } => template(offsets, grid_ticks, f64::NEG_INFINITY),
+                PerformOp::GrooveVelocity { scales, grid_ticks } => {
+                    template(scales, grid_ticks, 0.0)
+                }
+                PerformOp::RampVelocity {
+                    start_scale,
+                    end_scale,
+                } => finite_at_least(start_scale.into(), 0.0) && finite_at_least(end_scale.into(), 0.0),
+                PerformOp::Vibrato {
+                    rate_hz,
+                    depth_cents,
+                    delay_s,
+                } => {
+                    finite_at_least(rate_hz, 0.01)
+                        && finite_at_least(depth_cents, 0.0)
+                        && finite_at_least(delay_s, 0.0)
+                }
                 PerformOp::NeighborVelocitySmooth { weight }
                 | PerformOp::MixVelocity { weight, .. } => (0.0..=1.0).contains(&weight),
-                PerformOp::LoadVelocity { .. } => true,
+                PerformOp::LoadVelocity { .. } | PerformOp::SortByOnset | PerformOp::OnsetSpan => {
+                    true
+                }
+                PerformOp::TieToPrevious {
+                    glide_s,
+                    max_gap_ticks,
+                } => finite_at_least(glide_s, 0.0) && max_gap_ticks >= 0,
+                PerformOp::Flam {
+                    grace_offset_s,
+                    velocity_scale,
+                    ..
+                } => finite_at_least(grace_offset_s, 0.0) && finite_at_least(velocity_scale.into(), 0.0),
+                PerformOp::Roll {
+                    subdivisions,
+                    start_vel_scale,
+                    end_vel_scale,
+                    ..
+                } => {
+                    (2..=256).contains(&subdivisions)
+                        && finite_at_least(start_vel_scale.into(), 0.0)
+                        && finite_at_least(end_vel_scale.into(), 0.0)
+                }
+                PerformOp::Releases {
+                    pitch_offset,
+                    velocity_scale,
+                    duration_s,
+                    ..
+                } => {
+                    pitch_offset.is_finite()
+                        && finite_at_least(velocity_scale.into(), 0.0)
+                        && finite_at_least(duration_s, 0.0)
+                }
+                PerformOp::Pedal {
+                    cc,
+                    re_pedal_gap_s,
+                    half_pedal,
+                } => cc <= 127 && finite_at_least(re_pedal_gap_s, 0.0) && (0.0..=1.0).contains(&half_pedal),
             };
             if !valid {
                 return Err(PerformError::InvalidOperand { op: op.name() });
@@ -401,112 +584,603 @@ impl PerformProgram {
         Ok(())
     }
 
-    /// Runs the program over `tones`. Positional ops (swing, rubato, bar accents) read each
-    /// tone's place in its bar and section from `clock`.
+    /// Runs the program over `tones`, which may gain rows and change order. Positional ops
+    /// (swing, groove, rubato, bar accents) read each tone's place in its bar and section
+    /// from `clock`.
     pub fn execute(
         &self,
-        tones: &mut [PerformedTone],
+        tones: &mut Vec<PerformedTone>,
         clock: &PartClock,
-        warnings: &mut Vec<PerformWarning>,
+        outcome: &mut PerformanceOutcome,
+    ) -> Result<(), PerformError> {
+        let mut table = ToneTable::from_tones(tones);
+        self.run(&mut table, clock, outcome)?;
+        *tones = table.into_tones(tones);
+        Ok(())
+    }
+
+    /// Runs the program over a tone table. Nothing runs unless [`PerformProgram::verify`]
+    /// accepts the program.
+    pub fn run(
+        &self,
+        table: &mut ToneTable,
+        clock: &PartClock,
+        outcome: &mut PerformanceOutcome,
     ) -> Result<(), PerformError> {
         self.verify()?;
+        let mut run = Run::default();
+        let mut next = 0;
+        while next < self.ops.len() {
+            if self.ops[next].is_table_op() {
+                self.table_op(self.ops[next], table, &mut run, outcome)?;
+                next += 1;
+                continue;
+            }
+            let end = self.ops[next..]
+                .iter()
+                .position(|op| op.is_table_op())
+                .map_or(self.ops.len(), |p| next + p);
+            self.stage(&self.ops[next..end], table, clock, &mut run, outcome)?;
+            next = end;
+        }
+        Ok(())
+    }
+
+    /// Runs a stage of row ops, one op at a time over every row.
+    #[allow(clippy::needless_range_loop)] // columns are indexed by row on purpose
+    fn stage(
+        &self,
+        ops: &[PerformOp],
+        table: &mut ToneTable,
+        clock: &PartClock,
+        run: &mut Run,
+        outcome: &mut PerformanceOutcome,
+    ) -> Result<(), PerformError> {
         let spine = clock.spine;
-        let prior: Vec<_> = if self.ops.iter().any(|op| {
-            matches!(
-                op,
-                PerformOp::LoadVelocity { .. } | PerformOp::NeighborVelocitySmooth { .. }
-            )
-        }) {
-            tones.iter().map(|t| t.velocity).collect()
+        let rows = table.len();
+        let snapshot = ops
+            .iter()
+            .any(|op| op.reach() > 0)
+            .then(|| table.clone());
+        let window = snapshot.as_ref().map(|rows| Window {
+            rows,
+            radius: self.radius,
+        });
+        let positions: Vec<_> = if ops.iter().any(|op| op.reads_position()) {
+            table.tick_start.iter().map(|&t| clock.locate(t)).collect()
         } else {
             Vec::new()
         };
-        for (i, t) in tones.iter_mut().enumerate() {
-            let mut registers = [0.0; 8];
-            let tick = t.tick_span.start;
-            let at = clock.locate(tick);
-            // Seconds between this tone's written tick and a tick `delta` later.
-            let seconds_from = |delta: i64| {
-                spine.ticks_to_seconds(ScoreTick(tick.0 + delta)).0
-                    - spine.ticks_to_seconds(tick).0
-            };
-            for &op in &self.ops {
-                match op {
-                    PerformOp::HumanizeTiming { max_seconds, seed } => {
+        if ops
+            .iter()
+            .any(|op| matches!(op, PerformOp::LoadVelocity { .. }))
+        {
+            run.registers = vec![[0.0; REGISTERS]; rows];
+        }
+        // Seconds between row `i`'s written tick and a tick `delta` later.
+        let seconds_from = |table: &ToneTable, i: usize, delta: i64| {
+            let tick = table.tick_start[i];
+            spine.ticks_to_seconds(ScoreTick(tick.0 + delta)).0 - spine.ticks_to_seconds(tick).0
+        };
+        let warnings = &mut outcome.warnings;
+        for &op in ops {
+            match op {
+                PerformOp::HumanizeTiming { max_seconds, seed } => {
+                    for i in 0..rows {
                         // Near time zero the jitter narrows to the room there is, which
                         // keeps it centred on the written onset instead of piling up at 0.
-                        let reach = max_seconds.min(t.onset.0.max(0.0));
-                        let shift = reach * noise(t, seed);
-                        t.onset.0 += shift;
-                        t.release.0 += shift;
-                    }
-                    PerformOp::HumanizeVelocity { max_delta, seed } => {
-                        t.velocity = (t.velocity + max_delta * noise(t, seed) as f32).clamp(0., 1.)
-                    }
-                    PerformOp::SwingEighths { ratio } => {
-                        if at.in_bar.rem_euclid(CANONICAL_PPQ) == CANONICAL_PPQ / 2 {
-                            let swung = (CANONICAL_PPQ as f64 * ratio).round() as i64;
-                            let shift = seconds_from(swung - CANONICAL_PPQ / 2);
-                            shift_tone(t, shift, "swing", warnings)?;
-                        }
-                    }
-                    PerformOp::SwingGrid { ratio, grid_ticks } => {
-                        let pair_ticks = grid_ticks * 2;
-                        if at.in_bar.rem_euclid(pair_ticks) == grid_ticks {
-                            let swung = (pair_ticks as f64 * ratio).round() as i64;
-                            let shift = seconds_from(swung - grid_ticks);
-                            shift_tone(t, shift, "swing", warnings)?;
-                        }
-                    }
-                    PerformOp::Displace { offset_seconds } => {
-                        shift_tone(t, offset_seconds, "displace", warnings)?;
-                    }
-                    PerformOp::Rubato {
-                        amount_seconds,
-                        period_beats,
-                    } => {
-                        let beats = at.in_section as f64 / CANONICAL_PPQ as f64;
-                        let phase = std::f64::consts::TAU * beats / period_beats;
-                        shift_tone(t, amount_seconds * phase.sin(), "rubato", warnings)?;
-                    }
-                    PerformOp::GateScale { factor } => {
-                        t.release.0 = t.onset.0 + (t.release.0 - t.onset.0).max(0.) * factor
-                    }
-                    PerformOp::AccentBarStart { boost } => {
-                        if at.in_bar == 0 {
-                            t.velocity = (t.velocity + boost).clamp(0., 1.);
-                        }
-                    }
-                    PerformOp::NeighborVelocitySmooth { weight } => {
-                        let neighbors = [i.checked_sub(1), Some(i + 1)];
-                        let mut sum = 0.;
-                        let mut count = 0;
-                        for v in neighbors.into_iter().flatten().filter_map(|n| prior.get(n)) {
-                            sum += v;
-                            count += 1;
-                        }
-                        if count > 0 {
-                            t.velocity += (sum / count as f32 - t.velocity) * weight;
-                        }
-                    }
-                    PerformOp::LoadVelocity {
-                        register,
-                        neighbor_offset,
-                    } => {
-                        registers[register as usize] = i
-                            .checked_add_signed(neighbor_offset as isize)
-                            .and_then(|j| prior.get(j))
-                            .copied()
-                            .unwrap_or(prior[i]);
-                    }
-                    PerformOp::MixVelocity { register, weight } => {
-                        t.velocity += (registers[register as usize] - t.velocity) * weight
+                        let reach = max_seconds.min(table.onset[i].max(0.0));
+                        let shift = reach * noise(table.voicing_id[i], table.tone_id[i], seed);
+                        table.onset[i] += shift;
+                        table.release[i] += shift;
                     }
                 }
+                PerformOp::HumanizeVelocity { max_delta, seed } => {
+                    for i in 0..rows {
+                        let n = noise(table.voicing_id[i], table.tone_id[i], seed);
+                        table.velocity[i] = (table.velocity[i] + max_delta * n as f32).clamp(0., 1.)
+                    }
+                }
+                PerformOp::SwingEighths { ratio } => {
+                    for i in 0..rows {
+                        if positions[i].in_bar.rem_euclid(CANONICAL_PPQ) == CANONICAL_PPQ / 2 {
+                            let swung = (CANONICAL_PPQ as f64 * ratio).round() as i64;
+                            let shift = seconds_from(table, i, swung - CANONICAL_PPQ / 2);
+                            shift_row(table, i, shift, "swing", warnings)?;
+                        }
+                    }
+                }
+                PerformOp::SwingGrid { ratio, grid_ticks } => {
+                    let pair_ticks = grid_ticks * 2;
+                    for i in 0..rows {
+                        if positions[i].in_bar.rem_euclid(pair_ticks) == grid_ticks {
+                            let swung = (pair_ticks as f64 * ratio).round() as i64;
+                            let shift = seconds_from(table, i, swung - grid_ticks);
+                            shift_row(table, i, shift, "swing", warnings)?;
+                        }
+                    }
+                }
+                PerformOp::Displace { offset_seconds } => {
+                    for i in 0..rows {
+                        shift_row(table, i, offset_seconds, "displace", warnings)?;
+                    }
+                }
+                PerformOp::Rubato {
+                    amount_seconds,
+                    period_beats,
+                } => {
+                    for i in 0..rows {
+                        let beats = positions[i].in_section as f64 / CANONICAL_PPQ as f64;
+                        let phase = std::f64::consts::TAU * beats / period_beats;
+                        shift_row(table, i, amount_seconds * phase.sin(), "rubato", warnings)?;
+                    }
+                }
+                PerformOp::GateScale { factor } => {
+                    for i in 0..rows {
+                        let length = (table.release[i] - table.onset[i]).max(0.);
+                        table.release[i] = table.onset[i] + length * factor;
+                    }
+                }
+                PerformOp::AccentBarStart { boost } => {
+                    for i in 0..rows {
+                        if positions[i].in_bar == 0 {
+                            table.velocity[i] = (table.velocity[i] + boost).clamp(0., 1.);
+                        }
+                    }
+                }
+                PerformOp::GrooveTiming {
+                    offsets,
+                    grid_ticks,
+                } => {
+                    let offsets = self.pool(offsets).unwrap_or_default();
+                    for i in 0..rows {
+                        let off = offsets[groove_slot(&positions[i], grid_ticks, offsets.len())];
+                        shift_row(table, i, off, "groove", warnings)?;
+                    }
+                }
+                PerformOp::GrooveVelocity { scales, grid_ticks } => {
+                    let scales = self.pool(scales).unwrap_or_default();
+                    for i in 0..rows {
+                        let sc = scales[groove_slot(&positions[i], grid_ticks, scales.len())] as f32;
+                        table.velocity[i] = (table.velocity[i] * sc).clamp(0.0, 1.0);
+                    }
+                }
+                PerformOp::RampVelocity {
+                    start_scale,
+                    end_scale,
+                } => {
+                    let Some((t0, t1)) = run.span.flatten() else {
+                        continue;
+                    };
+                    let span = (t1 - t0).max(1e-6);
+                    for i in 0..rows {
+                        let u = ((table.onset[i] - t0) / span).clamp(0.0, 1.0) as f32;
+                        let sc = start_scale + (end_scale - start_scale) * u;
+                        table.velocity[i] = (table.velocity[i] * sc).clamp(0.0, 1.0);
+                    }
+                }
+                PerformOp::Vibrato {
+                    rate_hz,
+                    depth_cents,
+                    delay_s,
+                } => {
+                    let depth_st = (depth_cents / 100.0) as f32;
+                    let step = (1.0 / (rate_hz * 8.0)).clamp(0.005, 0.025);
+                    for i in 0..rows {
+                        let (onset, release) = (table.onset[i], table.release[i]);
+                        if release - onset <= delay_s + 0.02 {
+                            continue;
+                        }
+                        let start = onset + delay_s;
+                        let mut cur = start;
+                        while cur < release {
+                            let elapsed = cur - start;
+                            let ramp = (elapsed / 0.12).clamp(0.0, 1.0) as f32;
+                            let semitones = depth_st
+                                * ramp
+                                * (std::f64::consts::TAU * rate_hz * elapsed).sin() as f32;
+                            outcome
+                                .extra_gestures
+                                .push((Seconds(cur), GestureKind::PitchBend { semitones }));
+                            cur += step;
+                        }
+                        outcome
+                            .extra_gestures
+                            .push((Seconds(release), GestureKind::PitchBend { semitones: 0.0 }));
+                    }
+                }
+                PerformOp::NeighborVelocitySmooth { weight } => {
+                    let window = window.as_ref().expect("snapshot for neighbour op");
+                    for i in 0..rows {
+                        let mut sum = 0.;
+                        let mut count = 0;
+                        for offset in [-1, 1] {
+                            if let Some(j) = window.at(i, offset)? {
+                                sum += window.rows.velocity[j];
+                                count += 1;
+                            }
+                        }
+                        if count > 0 {
+                            table.velocity[i] += (sum / count as f32 - table.velocity[i]) * weight;
+                        }
+                    }
+                }
+                PerformOp::LoadVelocity {
+                    register,
+                    neighbor_offset,
+                } => {
+                    let window = window.as_ref().expect("snapshot for neighbour op");
+                    for i in 0..rows {
+                        let j = window.at(i, neighbor_offset)?.unwrap_or(i);
+                        run.registers[i][register as usize] = window.rows.velocity[j];
+                    }
+                }
+                PerformOp::MixVelocity { register, weight } => {
+                    for i in 0..rows {
+                        let r = run.registers[i][register as usize];
+                        table.velocity[i] += (r - table.velocity[i]) * weight;
+                    }
+                }
+                PerformOp::TieToPrevious {
+                    glide_s,
+                    max_gap_ticks,
+                } => {
+                    let window = window.as_ref().expect("snapshot for neighbour op");
+                    let prev_rows = window.rows;
+                    for i in 0..rows {
+                        let Some(p) = window.at(i, -1)? else {
+                            continue;
+                        };
+                        if prev_rows.voicing_id[p] == table.voicing_id[i]
+                            || table.tie_from[i].is_some()
+                        {
+                            continue;
+                        }
+                        // Only consecutive notes are joined, never across a rest (which
+                        // would leave a note stuck on).
+                        let has_tick_spans = prev_rows.tick_end[p].0 > prev_rows.tick_start[p].0
+                            || table.tick_start[i].0 > 0;
+                        let within_gap = if has_tick_spans {
+                            table.tick_start[i].0 - prev_rows.tick_end[p].0 <= max_gap_ticks
+                        } else {
+                            let beat_s = (spine.ticks_to_seconds(ScoreTick(CANONICAL_PPQ)).0
+                                - spine.ticks_to_seconds(ScoreTick::ZERO).0)
+                                .max(0.05);
+                            let gap_beats = max_gap_ticks as f64 / CANONICAL_PPQ as f64;
+                            table.onset[i] - prev_rows.release[p] <= gap_beats * beat_s + 1e-6
+                        };
+                        if within_gap {
+                            table.tie_from[i] = Some(TieFrom {
+                                prev_tone: prev_rows.tone_id[p],
+                                glide: Seconds(glide_s),
+                            });
+                        }
+                    }
+                }
+                PerformOp::SortByOnset
+                | PerformOp::OnsetSpan
+                | PerformOp::Flam { .. }
+                | PerformOp::Roll { .. }
+                | PerformOp::Releases { .. }
+                | PerformOp::Pedal { .. } => unreachable!("table op inside a stage"),
             }
         }
         Ok(())
     }
+
+    /// Runs one op that works on the table as a whole.
+    fn table_op(
+        &self,
+        op: PerformOp,
+        table: &mut ToneTable,
+        run: &mut Run,
+        outcome: &mut PerformanceOutcome,
+    ) -> Result<(), PerformError> {
+        let warnings = &mut outcome.warnings;
+        match op {
+            PerformOp::SortByOnset => {
+                let mut order: Vec<usize> = (0..table.len()).collect();
+                order.sort_by(|&a, &b| table.onset[a].total_cmp(&table.onset[b]));
+                table.permute(&order);
+            }
+            PerformOp::OnsetSpan => {
+                let first = table.onset.iter().copied().reduce(f64::min);
+                let last = table.onset.iter().copied().reduce(f64::max);
+                run.span = Some(match (first, last) {
+                    (Some(t0), Some(t1)) if table.len() >= 2 => Some((t0, t1)),
+                    _ => None,
+                });
+            }
+            PerformOp::Flam {
+                grace_offset_s,
+                velocity_scale,
+                ordinal,
+            } => {
+                let mut out = ToneTable::with_capacity(table.len() * 2);
+                for i in 0..table.len() {
+                    out.push_row(table, i);
+                    let g = out.last();
+                    out.tone_id[g] = derived_id(table.tone_id[i], ordinal, 1, 0);
+                    out.voicing_id[g] = derived_id(table.tone_id[i], ordinal, 2, 0);
+                    let onset = clamp_at_start(
+                        table.onset[i] - grace_offset_s,
+                        "flam",
+                        out.tone_id[g],
+                        warnings,
+                    )?;
+                    out.onset[g] = onset;
+                    out.release[g] = table.onset[i].max(onset + 0.01);
+                    out.velocity[g] = (table.velocity[i] * velocity_scale).clamp(0.05, 1.0);
+                    out.tie_from[g] = None;
+                    out.push_row(table, i);
+                }
+                *table = out;
+            }
+            PerformOp::Roll {
+                subdivisions,
+                start_vel_scale,
+                end_vel_scale,
+                ordinal,
+            } => {
+                let n = subdivisions;
+                let mut out = ToneTable::with_capacity(table.len() * n as usize);
+                for i in 0..table.len() {
+                    let onset = table.onset[i];
+                    let step = (table.release[i] - onset).max(0.01) / n as f64;
+                    for k in 0..n {
+                        out.push_row(table, i);
+                        let h = out.last();
+                        if k > 0 {
+                            out.tone_id[h] = derived_id(table.tone_id[i], ordinal, 3, k.into());
+                            out.voicing_id[h] = derived_id(table.tone_id[i], ordinal, 4, k.into());
+                            out.tie_from[h] = None;
+                        }
+                        let u = k as f32 / (n - 1) as f32;
+                        let sc = start_vel_scale + (end_vel_scale - start_vel_scale) * u;
+                        out.onset[h] = onset + k as f64 * step;
+                        out.release[h] = onset + (k + 1) as f64 * step * 0.9;
+                        out.velocity[h] = (table.velocity[i] * sc).clamp(0.05, 1.0);
+                    }
+                }
+                *table = out;
+            }
+            PerformOp::Releases {
+                pitch_offset,
+                velocity_scale,
+                duration_s,
+                ordinal,
+            } => {
+                let mut extra = ToneTable::with_capacity(table.len());
+                for i in 0..table.len() {
+                    extra.push_row(table, i);
+                    let r = extra.last();
+                    extra.tone_id[r] = derived_id(table.tone_id[i], ordinal, 5, 0);
+                    extra.voicing_id[r] = derived_id(table.tone_id[i], ordinal, 6, 0);
+                    extra.onset[r] = table.release[i];
+                    extra.release[r] = table.release[i] + duration_s;
+                    extra.pitch[r] = table.pitch[i] + pitch_offset;
+                    extra.velocity[r] = (table.velocity[i] * velocity_scale).clamp(0.05, 1.0);
+                    extra.tie_from[r] = None;
+                }
+                for i in 0..extra.len() {
+                    table.push_row(&extra, i);
+                }
+            }
+            PerformOp::Pedal {
+                cc,
+                re_pedal_gap_s,
+                half_pedal,
+            } => {
+                let gestures = &mut outcome.extra_gestures;
+                let mut onsets: Vec<f64> = Vec::new();
+                for &on in &table.onset {
+                    if onsets
+                        .last()
+                        .is_none_or(|&prev| (on - prev).abs() > 0.01)
+                    {
+                        onsets.push(on);
+                    }
+                }
+                for (idx, &on) in onsets.iter().enumerate() {
+                    if idx > 0 {
+                        let lift_at = (on - re_pedal_gap_s).max(0.0);
+                        gestures.push((
+                            Seconds(lift_at),
+                            GestureKind::ControlChange { cc, value: 0.0 },
+                        ));
+                    }
+                    gestures.push((
+                        Seconds(on),
+                        GestureKind::ControlChange {
+                            cc,
+                            value: half_pedal,
+                        },
+                    ));
+                }
+                if let Some(last) = table.release.iter().copied().reduce(f64::max) {
+                    gestures.push((Seconds(last), GestureKind::ControlChange { cc, value: 0.0 }));
+                }
+            }
+            _ => unreachable!("row op run as a table op"),
+        }
+        Ok(())
+    }
+}
+
+/// Which entry of a groove template of `len` steps a tone at `at` takes. The template
+/// restarts on every bar line; one longer than the bar runs on across bars for as long as
+/// the meter stays the same.
+fn groove_slot(at: &crate::BarPosition, grid: i64, len: usize) -> usize {
+    let step = at.in_bar.div_euclid(grid);
+    let per_bar = (at.bar_ticks + grid - 1) / grid;
+    let len = len as i64;
+    let step = if len <= per_bar {
+        step
+    } else {
+        at.bar_in_run * per_bar + step
+    };
+    step.rem_euclid(len) as usize
+}
+
+fn grid_ticks(grid_beats: f64) -> i64 {
+    (grid_beats * CANONICAL_PPQ as f64).round().max(1.0) as i64
+}
+
+/// Lowers one `with` clause to a program, in written order. `ordinal_base` numbers the
+/// clause's modifiers for the ids of tones they add.
+///
+/// Strum and gate are not lowered: they shape the written voicings and are applied when
+/// the score is lowered to tones.
+pub fn lower_modifiers(
+    modifiers: &[PerformModifier],
+    ordinal_base: u64,
+) -> Result<PerformProgram, PerformError> {
+    let mut ops = Vec::new();
+    let mut consts: Vec<f64> = Vec::new();
+    let mut pool = |values: &mut dyn Iterator<Item = f64>| {
+        let start = consts.len() as u32;
+        consts.extend(values);
+        ConstRange {
+            start,
+            len: consts.len() as u32 - start,
+        }
+    };
+    for (index, m) in modifiers.iter().enumerate() {
+        m.check().map_err(PerformError::Modifier)?;
+        let ordinal = ordinal_base + index as u64;
+        match m {
+            PerformModifier::Strum { .. } | PerformModifier::Gate { .. } => {}
+            PerformModifier::Humanize {
+                timing_s,
+                velocity,
+                seed,
+            } => {
+                if *timing_s > 0.0 {
+                    ops.push(PerformOp::HumanizeTiming {
+                        max_seconds: *timing_s,
+                        seed: *seed,
+                    });
+                }
+                if *velocity > 0.0 {
+                    ops.push(PerformOp::HumanizeVelocity {
+                        max_delta: *velocity,
+                        seed: seed.wrapping_add(17),
+                    });
+                }
+            }
+            PerformModifier::Swing { ratio, grid_beats } => ops.push(PerformOp::SwingGrid {
+                ratio: *ratio,
+                grid_ticks: grid_ticks(*grid_beats),
+            }),
+            PerformModifier::Displace { offset_s } => ops.push(PerformOp::Displace {
+                offset_seconds: *offset_s,
+            }),
+            PerformModifier::Rubato {
+                amount_s,
+                period_beats,
+            } => ops.push(PerformOp::Rubato {
+                amount_seconds: *amount_s,
+                period_beats: *period_beats,
+            }),
+            PerformModifier::AccentBarStart { boost } => {
+                ops.push(PerformOp::AccentBarStart { boost: *boost })
+            }
+            PerformModifier::Groove {
+                timing_offsets_s,
+                velocity_scales,
+                grid_beats,
+            } => {
+                let grid = grid_ticks(*grid_beats);
+                if !timing_offsets_s.is_empty() {
+                    ops.push(PerformOp::GrooveTiming {
+                        offsets: pool(&mut timing_offsets_s.iter().copied()),
+                        grid_ticks: grid,
+                    });
+                }
+                if !velocity_scales.is_empty() {
+                    ops.push(PerformOp::GrooveVelocity {
+                        scales: pool(&mut velocity_scales.iter().map(|&v| f64::from(v))),
+                        grid_ticks: grid,
+                    });
+                }
+            }
+            PerformModifier::Dynamics {
+                start_scale,
+                end_scale,
+            } => {
+                // The hairpin runs from the earliest to the latest onset, whatever order
+                // earlier modifiers left the tones in.
+                ops.push(PerformOp::OnsetSpan);
+                ops.push(PerformOp::RampVelocity {
+                    start_scale: *start_scale,
+                    end_scale: *end_scale,
+                });
+            }
+            PerformModifier::Flam {
+                grace_offset_s,
+                velocity_scale,
+            } => ops.push(PerformOp::Flam {
+                grace_offset_s: *grace_offset_s,
+                velocity_scale: *velocity_scale,
+                ordinal,
+            }),
+            PerformModifier::Roll {
+                subdivisions,
+                start_vel_scale,
+                end_vel_scale,
+            } => ops.push(PerformOp::Roll {
+                subdivisions: *subdivisions,
+                start_vel_scale: *start_vel_scale,
+                end_vel_scale: *end_vel_scale,
+                ordinal,
+            }),
+            PerformModifier::Releases {
+                release_pitch_offset,
+                velocity_scale,
+                duration_s,
+            } => {
+                ops.push(PerformOp::Releases {
+                    pitch_offset: *release_pitch_offset,
+                    velocity_scale: *velocity_scale,
+                    duration_s: *duration_s,
+                    ordinal,
+                });
+                ops.push(PerformOp::SortByOnset);
+            }
+            PerformModifier::Slur { glide_s } => {
+                ops.push(PerformOp::SortByOnset);
+                ops.push(PerformOp::TieToPrevious {
+                    glide_s: *glide_s,
+                    // At most an eighth of a beat between one note's end and the next.
+                    max_gap_ticks: CANONICAL_PPQ / 8,
+                });
+            }
+            PerformModifier::Pedal {
+                cc,
+                re_pedal_gap_s,
+                half_pedal,
+            } => {
+                ops.push(PerformOp::SortByOnset);
+                ops.push(PerformOp::Pedal {
+                    cc: *cc,
+                    re_pedal_gap_s: *re_pedal_gap_s,
+                    half_pedal: *half_pedal,
+                });
+            }
+            PerformModifier::Vibrato {
+                rate_hz,
+                depth_cents,
+                delay_s,
+            } => ops.push(PerformOp::Vibrato {
+                rate_hz: *rate_hz,
+                depth_cents: *depth_cents,
+                delay_s: *delay_s,
+            }),
+        }
+    }
+    let program = PerformProgram::new(ops, consts);
+    program.verify()?;
+    Ok(program)
 }
 
 /// Complete lowered performance stream for a single part, including voice allocations,
@@ -521,21 +1195,15 @@ pub struct PerformedPart {
     pub warnings: Vec<PerformWarning>,
 }
 
-/// What performing a part's modifiers produced besides the edited tones.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PerformanceOutcome {
-    pub extra_gestures: Vec<(Seconds, GestureKind)>,
-    pub warnings: Vec<PerformWarning>,
-}
-
 /// Ordinal base for part-wide modifiers, apart from every scope's own numbering.
 const PART_WIDE_ORDINAL: u64 = 1 << 32;
 
 /// Executes all `.mz` `with ...` performance modifiers and attaches score-level & per-tone
 /// CC, PitchBend, Keyswitch, and MPE expression gestures.
 ///
-/// Each [`muz_score::ModifierScope`] is applied once, in written order, to the tones of the
-/// declaration it was written on; `perf.modifiers` then apply to every tone of the part.
+/// Each [`muz_score::ModifierScope`] is lowered to one [`PerformProgram`] and run once, in
+/// written order, over the tones of the declaration it was written on; `perf.modifiers`
+/// then run over every tone of the part.
 pub fn apply_part_performance(
     tones: &mut Vec<PerformedTone>,
     perf: &PartPerformanceData,
@@ -544,6 +1212,16 @@ pub fn apply_part_performance(
 ) -> Result<PerformanceOutcome, PerformError> {
     let clock = PartClock::new(spine, part_id);
     let mut outcome = PerformanceOutcome::default();
+    let mut perform = |tones: &mut Vec<PerformedTone>,
+                       modifiers: &[PerformModifier],
+                       ordinal_base: u64|
+     -> Result<(), PerformError> {
+        let program = lower_modifiers(modifiers, ordinal_base)?;
+        if program.ops.is_empty() {
+            return Ok(());
+        }
+        program.execute(tones, &clock, &mut outcome)
+    };
 
     let mut pending = std::mem::take(tones);
     for scope in &perf.scopes {
@@ -551,17 +1229,11 @@ pub fn apply_part_performance(
             .into_iter()
             .partition(|t| scope.tones.contains(&t.tone_id));
         pending = rest;
-        apply_modifiers(&mut scoped, &scope.modifiers, 0, &clock, &mut outcome)?;
+        perform(&mut scoped, &scope.modifiers, 0)?;
         tones.append(&mut scoped);
     }
     tones.append(&mut pending);
-    apply_modifiers(
-        tones,
-        &perf.modifiers,
-        PART_WIDE_ORDINAL,
-        &clock,
-        &mut outcome,
-    )?;
+    perform(tones, &perf.modifiers, PART_WIDE_ORDINAL)?;
 
     let extra_gestures = &mut outcome.extra_gestures;
 
@@ -608,322 +1280,6 @@ pub fn apply_part_performance(
     Ok(outcome)
 }
 
-/// Applies one clause to `tones` in written order. Pointwise timing and velocity
-/// modifiers are batched into a [`PerformProgram`], which is run before any modifier that
-/// adds tones or reads the clause's tones as a whole.
-fn apply_modifiers(
-    tones: &mut Vec<PerformedTone>,
-    modifiers: &[PerformModifier],
-    ordinal_base: u64,
-    clock: &PartClock,
-    outcome: &mut PerformanceOutcome,
-) -> Result<(), PerformError> {
-    let spine = clock.spine;
-    let mut ops: Vec<PerformOp> = Vec::new();
-    let flush = |ops: &mut Vec<PerformOp>,
-                 tones: &mut Vec<PerformedTone>,
-                 outcome: &mut PerformanceOutcome| {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let program = PerformProgram {
-            radius: 0,
-            ops: std::mem::take(ops),
-        };
-        program.execute(tones, clock, &mut outcome.warnings)
-    };
-    let by_onset = |tones: &mut Vec<PerformedTone>| {
-        tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
-    };
-
-    for (index, m) in modifiers.iter().enumerate() {
-        m.check().map_err(PerformError::Modifier)?;
-        let ordinal = ordinal_base + index as u64;
-        match m {
-            PerformModifier::Humanize {
-                timing_s,
-                velocity,
-                seed,
-            } => {
-                if *timing_s > 0.0 {
-                    ops.push(PerformOp::HumanizeTiming {
-                        max_seconds: *timing_s,
-                        seed: *seed,
-                    });
-                }
-                if *velocity > 0.0 {
-                    ops.push(PerformOp::HumanizeVelocity {
-                        max_delta: *velocity,
-                        seed: seed.wrapping_add(17),
-                    });
-                }
-                continue;
-            }
-            PerformModifier::Swing { ratio, grid_beats } => {
-                ops.push(PerformOp::SwingGrid {
-                    ratio: *ratio,
-                    grid_ticks: grid_ticks(*grid_beats),
-                });
-                continue;
-            }
-            PerformModifier::Displace { offset_s } => {
-                ops.push(PerformOp::Displace {
-                    offset_seconds: *offset_s,
-                });
-                continue;
-            }
-            PerformModifier::Rubato {
-                amount_s,
-                period_beats,
-            } => {
-                ops.push(PerformOp::Rubato {
-                    amount_seconds: *amount_s,
-                    period_beats: *period_beats,
-                });
-                continue;
-            }
-            PerformModifier::AccentBarStart { boost } => {
-                ops.push(PerformOp::AccentBarStart { boost: *boost });
-                continue;
-            }
-            // Strum and gate are applied when the score is lowered.
-            PerformModifier::Strum { .. } | PerformModifier::Gate { .. } => continue,
-            _ => flush(&mut ops, tones, outcome)?,
-        }
-        let extra_gestures = &mut outcome.extra_gestures;
-        match m {
-            PerformModifier::Groove {
-                timing_offsets_s,
-                velocity_scales,
-                grid_beats,
-            } => {
-                let grid = grid_ticks(*grid_beats);
-                for t in tones.iter_mut() {
-                    let at = clock.locate(t.tick_span.start);
-                    // The template restarts on every bar line; one longer than the bar
-                    // runs on across bars for as long as the meter stays the same.
-                    let step = at.in_bar.div_euclid(grid);
-                    let per_bar = (at.bar_ticks + grid - 1) / grid;
-                    let slot = |len: usize| {
-                        let len = len as i64;
-                        let step = if len <= per_bar {
-                            step
-                        } else {
-                            at.bar_in_run * per_bar + step
-                        };
-                        step.rem_euclid(len) as usize
-                    };
-                    if !timing_offsets_s.is_empty() {
-                        let off = timing_offsets_s[slot(timing_offsets_s.len())];
-                        shift_tone(t, off, "groove", &mut outcome.warnings)?;
-                    }
-                    if !velocity_scales.is_empty() {
-                        let sc = velocity_scales[slot(velocity_scales.len())];
-                        t.velocity = (t.velocity * sc).clamp(0.0, 1.0);
-                    }
-                }
-            }
-            PerformModifier::Dynamics {
-                start_scale,
-                end_scale,
-            } => {
-                // The hairpin runs from the earliest to the latest onset, whatever order
-                // earlier modifiers left the tones in.
-                let first = tones.iter().map(|t| t.onset.0).reduce(f64::min);
-                let last = tones.iter().map(|t| t.onset.0).reduce(f64::max);
-                if let (Some(t0), Some(t1)) = (first, last)
-                    && tones.len() >= 2
-                {
-                    let span = (t1 - t0).max(1e-6);
-                    for t in tones.iter_mut() {
-                        let u = ((t.onset.0 - t0) / span).clamp(0.0, 1.0) as f32;
-                        let sc = start_scale + (end_scale - start_scale) * u;
-                        t.velocity = (t.velocity * sc).clamp(0.0, 1.0);
-                    }
-                }
-            }
-            PerformModifier::Flam {
-                grace_offset_s,
-                velocity_scale,
-            } => {
-                let mut expanded = Vec::with_capacity(tones.len() * 2);
-                for t in tones.iter() {
-                    let mut grace = t.clone();
-                    grace.tone_id = derived_id(t.tone_id, ordinal, 1, 0);
-                    grace.voicing_id = derived_id(t.tone_id, ordinal, 2, 0);
-                    grace.onset = Seconds(clamp_at_start(
-                        t.onset.0 - *grace_offset_s,
-                        "flam",
-                        grace.tone_id,
-                        &mut outcome.warnings,
-                    )?);
-                    grace.release = Seconds(t.onset.0.max(grace.onset.0 + 0.01));
-                    grace.velocity = (t.velocity * *velocity_scale).clamp(0.05, 1.0);
-                    grace.tie_from = None;
-                    expanded.push(grace);
-                    expanded.push(t.clone());
-                }
-                *tones = expanded;
-            }
-            PerformModifier::Roll {
-                subdivisions,
-                start_vel_scale,
-                end_vel_scale,
-            } => {
-                let n = *subdivisions;
-                let mut expanded = Vec::with_capacity(tones.len() * n as usize);
-                for t in tones.iter() {
-                    let dur = (t.release.0 - t.onset.0).max(0.01);
-                    let step = dur / n as f64;
-                    for k in 0..n {
-                        let mut hit = t.clone();
-                        if k > 0 {
-                            hit.tone_id = derived_id(t.tone_id, ordinal, 3, k.into());
-                            hit.voicing_id = derived_id(t.tone_id, ordinal, 4, k.into());
-                            hit.tie_from = None;
-                        }
-                        let u = k as f32 / (n - 1) as f32;
-                        let sc = start_vel_scale + (end_vel_scale - start_vel_scale) * u;
-                        hit.onset = Seconds(t.onset.0 + k as f64 * step);
-                        hit.release = Seconds(t.onset.0 + (k + 1) as f64 * step * 0.9);
-                        hit.velocity = (t.velocity * sc).clamp(0.05, 1.0);
-                        expanded.push(hit);
-                    }
-                }
-                *tones = expanded;
-            }
-            PerformModifier::Releases {
-                release_pitch_offset,
-                velocity_scale,
-                duration_s,
-            } => {
-                let mut extra = Vec::with_capacity(tones.len());
-                for t in tones.iter() {
-                    let mut rel = t.clone();
-                    rel.tone_id = derived_id(t.tone_id, ordinal, 5, 0);
-                    rel.voicing_id = derived_id(t.tone_id, ordinal, 6, 0);
-                    rel.onset = t.release;
-                    rel.release = Seconds(t.release.0 + duration_s);
-                    rel.pitch_midi = t.pitch_midi + *release_pitch_offset;
-                    rel.velocity = (t.velocity * *velocity_scale).clamp(0.05, 1.0);
-                    rel.tie_from = None;
-                    extra.push(rel);
-                }
-                tones.extend(extra);
-                by_onset(tones);
-            }
-            PerformModifier::Slur { glide_s } => {
-                // Only tie/slur consecutive notes when the gap between previous note end
-                // and next note start is <= 0.125 beats (never across rests — avoids stuck notes).
-                const MAX_SLUR_GAP_TICKS: i64 = CANONICAL_PPQ / 8;
-                by_onset(tones);
-                for idx in 1..tones.len() {
-                    if tones[idx].voicing_id != tones[idx - 1].voicing_id
-                        && tones[idx].tie_from.is_none()
-                    {
-                        let prev = &tones[idx - 1];
-                        let has_tick_spans = prev.tick_span.end.0 > prev.tick_span.start.0
-                            || tones[idx].tick_span.start.0 > 0;
-                        let within_gap = if has_tick_spans {
-                            let gap_ticks = tones[idx].tick_span.start.0 - prev.tick_span.end.0;
-                            gap_ticks <= MAX_SLUR_GAP_TICKS
-                        } else {
-                            let beat_s = (spine
-                                .ticks_to_seconds(ScoreTick(CANONICAL_PPQ))
-                                .0
-                                - spine.ticks_to_seconds(ScoreTick::ZERO).0)
-                                .max(0.05);
-                            (tones[idx].onset.0 - prev.release.0) <= 0.125 * beat_s + 1e-6
-                        };
-                        if within_gap {
-                            let prev_id = prev.tone_id;
-                            tones[idx].tie_from = Some(TieFrom {
-                                prev_tone: prev_id,
-                                glide: Seconds(*glide_s),
-                            });
-                        }
-                    }
-                }
-            }
-            PerformModifier::Pedal {
-                cc,
-                re_pedal_gap_s,
-                half_pedal,
-            } => {
-                by_onset(tones);
-                let mut seen_onsets: Vec<f64> = Vec::new();
-                for t in tones.iter() {
-                    if seen_onsets
-                        .last()
-                        .is_none_or(|&prev| (t.onset.0 - prev).abs() > 0.01)
-                    {
-                        seen_onsets.push(t.onset.0);
-                    }
-                }
-                for (idx, &on) in seen_onsets.iter().enumerate() {
-                    if idx > 0 {
-                        let lift_at = (on - *re_pedal_gap_s).max(0.0);
-                        extra_gestures.push((
-                            Seconds(lift_at),
-                            GestureKind::ControlChange {
-                                cc: *cc,
-                                value: 0.0,
-                            },
-                        ));
-                    }
-                    extra_gestures.push((
-                        Seconds(on),
-                        GestureKind::ControlChange {
-                            cc: *cc,
-                            value: *half_pedal,
-                        },
-                    ));
-                }
-                if let Some(last_rel) = tones.iter().map(|t| t.release.0).reduce(f64::max) {
-                    extra_gestures.push((
-                        Seconds(last_rel),
-                        GestureKind::ControlChange {
-                            cc: *cc,
-                            value: 0.0,
-                        },
-                    ));
-                }
-            }
-            PerformModifier::Vibrato {
-                rate_hz,
-                depth_cents,
-                delay_s,
-            } => {
-                let depth_st = (*depth_cents / 100.0) as f32;
-                for t in tones.iter() {
-                    let dur = t.release.0 - t.onset.0;
-                    if dur <= *delay_s + 0.02 {
-                        continue;
-                    }
-                    let start = t.onset.0 + *delay_s;
-                    let step = (1.0 / (rate_hz * 8.0)).clamp(0.005, 0.025);
-                    let mut cur = start;
-                    while cur < t.release.0 {
-                        let elapsed = cur - start;
-                        let ramp = (elapsed / 0.12).clamp(0.0, 1.0) as f32;
-                        let semitones =
-                            depth_st * ramp * (std::f64::consts::TAU * rate_hz * elapsed).sin() as f32;
-                        extra_gestures.push((Seconds(cur), GestureKind::PitchBend { semitones }));
-                        cur += step;
-                    }
-                    extra_gestures.push((Seconds(t.release.0), GestureKind::PitchBend { semitones: 0.0 }));
-                }
-            }
-            _ => {}
-        }
-    }
-    flush(&mut ops, tones, outcome)
-}
-
-fn grid_ticks(grid_beats: f64) -> i64 {
-    (grid_beats * CANONICAL_PPQ as f64).round().max(1.0) as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,34 +1311,32 @@ mod tests {
                 weight: 1.,
             },
         ];
-        let program = PerformProgram {
-            radius: 1,
-            ops: copy.repeat(2),
-        };
+        let program = PerformProgram::new(copy.repeat(2), Vec::new());
+        assert_eq!(program.radius, 1);
         let spine = FormSpine::default();
         program
-            .execute(&mut tones, &PartClock::new(&spine, "p"), &mut Vec::new())
+            .execute(
+                &mut tones,
+                &PartClock::new(&spine, "p"),
+                &mut PerformanceOutcome::default(),
+            )
             .unwrap();
         assert_eq!(
             tones.iter().map(|t| t.velocity).collect::<Vec<_>>(),
             [1., 1., 0., 0.]
         );
         assert_eq!(
-            PerformProgram {
-                radius: 1,
-                ops: vec![copy[1]]
-            }
-            .verify(),
+            PerformProgram::new(vec![copy[1]], Vec::new()).verify(),
             Err(PerformError::UninitializedRegister(0))
         );
         assert_eq!(
-            PerformProgram {
-                radius: 1,
-                ops: vec![PerformOp::LoadVelocity {
+            PerformProgram::new(
+                vec![PerformOp::LoadVelocity {
                     register: 8,
                     neighbor_offset: 0
-                }]
-            }
+                }],
+                Vec::new()
+            )
             .verify(),
             Err(PerformError::InvalidRegister(8))
         );
