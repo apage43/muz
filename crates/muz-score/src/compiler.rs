@@ -2324,6 +2324,8 @@ fn compile_pass(
         }
     }
     diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
+    // `mz eval <file> <expr>`: the expression sees what the target file sees.
+    crate::eval_probe::run_pending(&mut eval, target_path, loaded_files);
 
     if !diagnostics.is_empty() {
         return Err(diagnostics);

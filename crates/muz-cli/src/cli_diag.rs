@@ -20,6 +20,15 @@ pub(crate) struct SourcePoint {
 /// source line where it starts (to the end of that line when the span runs
 /// on).
 pub fn render_diagnostics(diags: &[Diagnostic]) -> String {
+    render_diagnostics_with(diags, |_| None)
+}
+
+/// [`render_diagnostics`], taking the text of a file from `source` when it
+/// gives one (an expression that is in no file) and from disk otherwise.
+pub(crate) fn render_diagnostics_with(
+    diags: &[Diagnostic],
+    source: impl Fn(&str) -> Option<String>,
+) -> String {
     let mut out = String::new();
     for d in diags {
         let level = match d.severity {
@@ -28,14 +37,21 @@ pub fn render_diagnostics(diags: &[Diagnostic]) -> String {
             DiagnosticSeverity::Note => "note",
         };
         out.push_str(&format!("{level}[{}]: {}\n", d.code, d.message));
-        out.push_str(&render_location(&d.file, d.span));
+        let point = match source(&d.file) {
+            Some(src) => locate_in(&src, d.span),
+            None => locate(&d.file, d.span),
+        };
+        out.push_str(&render_point(&d.file, point));
     }
     out.trim_end().to_owned()
 }
 
 /// The `--> file:line:col` pointer and the underlined source line of `span`.
 pub(crate) fn render_location(file: &str, span: ByteSpan) -> String {
-    let point = locate(file, span);
+    render_point(file, locate(file, span))
+}
+
+fn render_point(file: &str, point: SourcePoint) -> String {
     let mut out = format!("  --> {}:{}:{}\n", file, point.line, point.col);
     if let Some(text) = point.text {
         let gutter = point.line.to_string().len().max(2);

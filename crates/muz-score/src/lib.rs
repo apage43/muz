@@ -7,6 +7,7 @@ pub mod binding;
 pub mod check_rules;
 pub mod compiler;
 pub mod eval;
+pub mod eval_probe;
 pub mod lens;
 pub mod lyrics;
 pub mod perf_meta;

@@ -1,5 +1,6 @@
 mod cli_check;
 mod cli_diag;
+mod cli_eval;
 mod cli_kernels;
 mod render_profile;
 use anyhow::{Context, Result, bail};
@@ -96,6 +97,8 @@ enum Command {
     /// Evaluate `.mz` expressions or inspect resolved score/performance structures
     Eval {
         path: PathBuf,
+        /// Print the value of this expression, evaluated in the piece's file
+        expr: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -273,8 +276,11 @@ fn main() -> Result<()> {
                 bail!("one or more verification checks failed");
             }
         }
-        Command::Eval { path, json } => {
-            let out = run_eval(&path, json)?;
+        Command::Eval { path, expr, json } => {
+            let out = match expr {
+                Some(expr) => cli_eval::run_eval_expr(&path, &expr, json)?,
+                None => run_eval(&path, json)?,
+            };
             println!("{out}");
         }
         Command::Fmt { check, paths } => {
@@ -548,23 +554,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         .chain(perform_warnings)
         .collect();
     let topo = ensure_renderable_topology(&ws);
-
-    let mut performed_by_part = BTreeMap::new();
-    for (part_id, part) in &ws.parts {
-        let tones = lower_part(part, &topo.spine)
-            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
-        let allocs = allocate_voices(&tones);
-        performed_by_part.insert(part_id.clone(), (tones, allocs));
-    }
-
-    let mut metrics = evaluate_static_checks(&StaticCheckInput {
-        topology: &topo,
-        parts: &ws.parts,
-        performed: &performed_by_part,
-        assertions: &ws.check_assertions,
-        root_dir: &ws.root_dir,
-    });
-    append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
+    let mut metrics = static_check_metrics(&ws, &topo)?;
 
     let references = cli_check::load_references(&opts.references, &topo, DEFAULT_SAMPLE_RATE)?;
 
@@ -751,6 +741,27 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
 
     let table = cli_check::metrics_table(&metrics, &topo.piece_name, resolved_section);
     Ok((table, failed))
+}
+
+/// The score and performance rules and `check <expr>` assertions of `ws`,
+/// judged on the topology that would be rendered.
+fn static_check_metrics(ws: &CompiledWorkspace, topo: &SessionTopology) -> Result<Vec<GateMetric>> {
+    let mut performed_by_part = BTreeMap::new();
+    for (part_id, part) in &ws.parts {
+        let tones = lower_part(part, &topo.spine)
+            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
+        let allocs = allocate_voices(&tones);
+        performed_by_part.insert(part_id.clone(), (tones, allocs));
+    }
+    let mut metrics = evaluate_static_checks(&StaticCheckInput {
+        topology: topo,
+        parts: &ws.parts,
+        performed: &performed_by_part,
+        assertions: &ws.check_assertions,
+        root_dir: &ws.root_dir,
+    });
+    append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
+    Ok(metrics)
 }
 
 fn append_monophonic_static_checks(
@@ -2663,8 +2674,14 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
 
 pub fn run_eval(path: &Path, json: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
+    // Failing checks are shown, not enforced: `mz check` is the gate.
+    let failing: Vec<GateMetric> = static_check_metrics(&ws, &ensure_renderable_topology(&ws))?
+        .into_iter()
+        .filter(|m| m.severity == GateSeverity::Fail)
+        .collect();
     if json {
-        let payload = build_eval_json(&ws)?;
+        let mut payload = build_eval_json(&ws)?;
+        payload["failing_checks"] = cli_check::metrics_to_json(&failing)?;
         return Ok(serde_json::to_string_pretty(&payload)?);
     }
 
@@ -2738,6 +2755,13 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
                 tr.send_gain_db,
                 tr.insert_nodes.len()
             ));
+        }
+    }
+    if !failing.is_empty() {
+        out.push_str("failing checks:\n");
+        for m in &failing {
+            out.push_str(&cli_check::metric_report(m));
+            out.push('\n');
         }
     }
     Ok(out.trim_end().to_owned())
