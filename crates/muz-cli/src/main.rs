@@ -2988,7 +2988,6 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
             .expect("a missing plugin must fail the render");
         assert_eq!(error.code(), "E0532", "{error}");
         assert!(error.is_missing_external_asset(), "{error:?}");
-
     }
 
     #[test]

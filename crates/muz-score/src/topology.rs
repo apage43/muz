@@ -15,8 +15,8 @@ use muz_syntax::*;
 use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, DefId, DeviceCategory,
     DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
-    GateDecl as TypeGateDecl, NodeId, PICKUP_SECTION_ID, ParamIdx, ScoreTick,
-    SectionSpine, SendRoute, SessionTopology, TickSpan, TrackBinding, VoiceMode,
+    GateDecl as TypeGateDecl, NodeId, PICKUP_SECTION_ID, ParamIdx, ScoreTick, SectionSpine,
+    SendRoute, SessionTopology, TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;

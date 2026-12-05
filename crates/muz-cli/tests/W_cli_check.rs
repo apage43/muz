@@ -66,9 +66,7 @@ fn failures_print_values_and_limits_with_units() {
     let out = run.all();
     assert!(!out.contains("Some("), "{out}");
     assert!(
-        out.contains(
-            "error[check:monophonic]: target `lead` failed: value 0.92 s, limit 0 s"
-        ),
+        out.contains("error[check:monophonic]: target `lead` failed: value 0.92 s, limit 0 s"),
         "{out}"
     );
     assert!(
