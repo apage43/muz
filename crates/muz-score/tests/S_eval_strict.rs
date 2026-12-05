@@ -1006,8 +1006,15 @@ fn automation_scope_must_name_a_real_section_and_bars() {
     let errors = compile_errors(&piece("automate t.g.gain_db in a#2: -12dB -> 0dB smooth"));
     assert_eq!(errors[0].code, "E0343", "{}", messages(&errors));
 
+    // Bar 0 is rejected by the parser (E0138) before evaluation.
+    let errors = compile_errors(&piece(
+        "automate t.g.gain_db in a [bars 0..2]: -12dB -> 0dB smooth",
+    ));
+    assert_eq!(errors.len(), 1, "0..2: {}", messages(&errors));
+    assert_eq!(errors[0].code, "E0138", "0..2: {}", messages(&errors));
+
     // Reversed, empty and overlong bar ranges.
-    for bars in ["3..1", "2..2", "0..2", "1..4"] {
+    for bars in ["3..1", "2..2", "1..4"] {
         let src = piece(&format!(
             "automate t.g.gain_db in a [bars {bars}]: -12dB -> 0dB smooth"
         ));
