@@ -459,7 +459,7 @@ fn verify(ws: &CompiledWorkspace, name: &str, source: &str) -> Result<(), PartIm
     let mut text = ws.sources.get(&target).cloned().unwrap_or_default();
     text.push('\n');
     text.push_str(source);
-    let compiled = recompile_with_sources(ws, &BTreeMap::from([(target, text)]))
+    let compiled = recompile_with_sources(&mut muz_score::CompileSession::new(), ws, &BTreeMap::from([(target, text)]))
         .map_err(|diagnostics| PartImportError::Compile { diagnostics })?;
     if !compiled.parts.contains_key(name) {
         return Err(PartImportError::Compile {

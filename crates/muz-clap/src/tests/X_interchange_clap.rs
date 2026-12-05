@@ -81,7 +81,7 @@ fn native_gain(at: usize, kind: GestureKind) -> Vec<f32> {
     kernel.reset(RATE);
     let input = vec![0.5_f32; FRAMES];
     let (mut left, mut right) = (vec![0.0_f32; FRAMES], vec![0.0_f32; FRAMES]);
-    kernel.process(
+    let _ = kernel.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -97,7 +97,6 @@ fn native_gain(at: usize, kind: GestureKind) -> Vec<f32> {
             sidechain: &[],
             outputs: &mut [&mut left, &mut right],
             frames: FRAMES,
-            sample_rate: RATE,
         },
     );
     left
