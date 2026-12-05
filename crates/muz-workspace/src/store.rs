@@ -787,15 +787,18 @@ impl CollaborationStore {
         Ok(Some(rel.components().collect()))
     }
 
-    /// The compile entry for `change`: its target, or for older records without one the root
-    /// directory when it is a spine-first project (`spine.mz` at the root), so buses declared
-    /// in the spine see the tracks that feed them from other files.
-    fn entry_for(&self, change: &ChangeRecord) -> Result<Option<PathBuf>> {
-        match self.check_target_file(change)? {
-            Some(rel) => Ok(Some(rel)),
-            None if self.root.join("spine.mz").is_file() => Ok(Some(PathBuf::new())),
-            None => Ok(None),
+    /// The project a `.mz` file belongs to: the directory holding it when that directory has a
+    /// `spine.mz` (a spine-first piece, compiled as one project so buses declared in the spine
+    /// see every track that feeds them), otherwise the file itself. Directories are returned
+    /// unchanged.
+    fn project_entry(&self, rel: &Path) -> PathBuf {
+        if rel.extension().is_some_and(|e| e == "mz") {
+            let dir = rel.parent().unwrap_or(Path::new(""));
+            if self.root.join(dir).join("spine.mz").is_file() {
+                return dir.to_path_buf();
+            }
         }
+        rel.to_path_buf()
     }
     /// Read a staged record, refusing ids that are superseded, discarded or unknown.
     fn staged(&self, state: &State, id: &str) -> Result<(ChangeRecord, String)> {
@@ -928,7 +931,7 @@ impl CollaborationStore {
     }
 
     fn resolve(&self, files: &[(PathBuf, Vec<u8>)], change: &ChangeRecord) -> Result<Vec<Update>> {
-        let target = self.entry_for(change)?;
+        let target = self.check_target_file(change)?;
         if let Some(rel) = &target
             && rel.extension().is_some_and(|e| e == "mz")
         {
@@ -939,8 +942,9 @@ impl CollaborationStore {
                 }
             );
         }
-        // Compile contexts by entry: the record's target (or the root of a spine-first project),
-        // or (older records elsewhere) each anchor file compiled as its own entry.
+        let target = target.map(|rel| self.project_entry(&rel));
+        // Compile contexts by entry: the record's target, or (older records) the project of each
+        // anchor file; a file of a spine-first piece compiles as its whole directory.
         let mut contexts: BTreeMap<PathBuf, CompiledWorkspace> = BTreeMap::new();
         let candidates: Vec<&PathBuf> = match &target {
             Some(rel) => {
@@ -1002,7 +1006,7 @@ impl CollaborationStore {
                     .into());
                 }
             };
-            let entry = target.clone().unwrap_or_else(|| file.clone());
+            let entry = target.clone().unwrap_or_else(|| self.project_entry(&file));
             if !contexts.contains_key(&entry) {
                 let ws = self.compile_entry(&entry)?;
                 contexts.insert(entry.clone(), ws);

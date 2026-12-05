@@ -72,9 +72,9 @@ pub struct ChangeRecord {
     /// What the record was staged against, relative to the collaboration root (`/`-separated):
     /// an entry `.mz` file, or a directory compiled as one project (`.` for the root itself).
     /// Apply compiles it and resolves anchors only among the files it loads, so two pieces in
-    /// one directory cannot collide. `None` (older records) compiles the root as one project
-    /// when it holds a `spine.mz`, and otherwise resolves anchors across every `.mz` file under
-    /// the root, compiling the declaring file on its own.
+    /// one directory cannot collide. A file in a directory holding a `spine.mz` compiles as that
+    /// whole directory (one spine-first piece). `None` (older records) resolves anchors across
+    /// every `.mz` file under the root and compiles the declaring file's piece.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_file: Option<String>,
     /// Bus ids whose controls this record may change even though more than one track feeds

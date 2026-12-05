@@ -68,24 +68,31 @@ fn track_edits_in_a_module_file_of_a_spine_project_apply() -> Result<()> {
 }
 
 #[test]
-fn a_spine_bus_fed_from_other_files_is_shared_for_records_without_a_target() -> Result<()> {
+fn a_spine_bus_fed_from_other_files_is_shared_whatever_file_the_record_targets() -> Result<()> {
     let dir = tempdir()?;
     let root = dir.path();
     spine_project(root)?;
     let store = CollaborationStore::open(root)?;
+    // A record staged against one part file still sees the whole spine-first piece.
+    for target in [None, Some("bass.mz"), Some("spine.mz")] {
+        let mut plain = record(root, &store, vec![param("band_bus", "gain_db", -1.0, -2.0)])?;
+        plain.target_file = target.map(str::to_owned);
+        store.stage_change(&plain)?;
+        let err = store.apply_staged_change(&plain.ulid, 1, None).unwrap_err();
+        assert!(
+            matches!(
+                store_error(&err),
+                StoreError::Param {
+                    source: LensEditError::Guard(LensError::SharedOwnerConflict { .. }),
+                    ..
+                }
+            ),
+            "{target:?}: {err:#}"
+        );
+        store.discard_staged_change(&plain.ulid)?;
+    }
     let plain = record(root, &store, vec![param("band_bus", "gain_db", -1.0, -2.0)])?;
     store.stage_change(&plain)?;
-    let err = store.apply_staged_change(&plain.ulid, 1, None).unwrap_err();
-    assert!(
-        matches!(
-            store_error(&err),
-            StoreError::Param {
-                source: LensEditError::Guard(LensError::SharedOwnerConflict { .. }),
-                ..
-            }
-        ),
-        "{err:#}"
-    );
     let mut acked = record(root, &store, vec![param("band_bus", "gain_db", -1.0, -2.0)])?;
     acked.acknowledged_shared_buses = vec!["band_bus".into()];
     store.replace_staged_change(&plain.ulid, &acked)?;
