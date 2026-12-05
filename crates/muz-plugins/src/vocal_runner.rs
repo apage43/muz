@@ -34,7 +34,7 @@ pub use phrases::{
     DEFAULT_PHRASE_GAP_S, MAX_PHRASE_SECONDS, PHRASE_PAD_LEAD_S, PHRASE_PAD_TAIL_S, VocalPhrase,
     WORKER_PROTOCOL_VERSION,
 };
-use phrases::{KeyContext, Pending, UnreadableFile, content_digest, file_digest};
+use phrases::{KeyContext, Pending, UnreadableFile, file_digest};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -1070,9 +1070,10 @@ impl VocalBackend {
             fields.push(path.as_os_str().as_encoded_bytes().to_vec());
             fields.push(tree_fingerprint(path)?);
         }
-        // The voice's whole profile entry: options only the worker reads count.
+        // Options only the worker reads. Standard fields already reach the
+        // request (the prompt by content), so its path stays out of the key.
         let profile = resolve_voice_entry_with(voice_id, piece_root, var)
-            .map(|(_, entry)| entry.to_string())
+            .map(|(_, entry)| worker_private_profile(&entry))
             .unwrap_or_default();
         fields.push(profile.into_bytes());
         let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
@@ -1081,6 +1082,7 @@ impl VocalBackend {
             digest: crate::lru::key_digest(&refs),
         })
     }
+
     /// An existing file is run as is (spaces allowed); `"builtin"` selects the
     /// built-in voice; anything else is split on whitespace into a program and
     /// arguments. No shell is involved.
@@ -1119,6 +1121,62 @@ impl VocalBackend {
     }
 }
 
+/// Voice profile keys that [`parse_voice_config_entry`] reads into the request.
+const STANDARD_PROFILE_KEYS: &[&str] = &[
+    "prompt_wav",
+    "prompt",
+    "prompt_text",
+    "text",
+    "control",
+    "control_mode",
+    "cfg",
+    "steps",
+    "seed",
+    "phrase_gap_s",
+];
+
+/// The profile entry without its standard keys, as canonical JSON (object
+/// keys sorted). Empty for a bare prompt path.
+fn worker_private_profile(entry: &serde_json::Value) -> String {
+    let serde_json::Value::Object(map) = entry else {
+        return String::new();
+    };
+    let private: BTreeMap<&String, &serde_json::Value> = map
+        .iter()
+        .filter(|(key, _)| !STANDARD_PROFILE_KEYS.contains(&key.as_str()))
+        .collect();
+    if private.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string(&private).unwrap_or_default()
+}
+
+/// Content digest of a fingerprinted file, memoized per process by path,
+/// size and modification time so a large model file is read once.
+fn memoized_file_digest(path: &Path) -> Result<Option<[u8; 32]>, VocalError> {
+    type Memo = std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, [u8; 32])>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    if let Some((len, modified)) = stamp
+        && let Ok(memo) = MEMO.lock()
+        && let Some(&(l, m, digest)) = memo.as_ref().and_then(|memo| memo.get(path))
+        && l == len
+        && m == modified
+    {
+        return Ok(Some(digest));
+    }
+    let digest = file_digest(path)?;
+    if let (Some((len, modified)), Some(digest)) = (stamp, digest)
+        && let Ok(mut memo) = MEMO.lock()
+    {
+        memo.get_or_insert_with(Memo::new)
+            .insert(path.to_path_buf(), (len, modified, digest));
+    }
+    Ok(digest)
+}
+
 /// Content fingerprint of a file, or of every file below a directory (by
 /// relative path, in sorted order). A missing path is an error: a configured
 /// fingerprint that hashes nothing would silently stop invalidating the cache.
@@ -1129,7 +1187,7 @@ fn tree_fingerprint(root: &Path) -> Result<Vec<u8>, VocalError> {
     };
     let meta = std::fs::metadata(root).map_err(|e| unreadable(root, e))?;
     if !meta.is_dir() {
-        let digest = file_digest(root)?
+        let digest = memoized_file_digest(root)?
             .ok_or_else(|| unreadable(root, io::Error::from(io::ErrorKind::NotFound)))?;
         return Ok(digest.to_vec());
     }
@@ -1151,7 +1209,7 @@ fn tree_fingerprint(root: &Path) -> Result<Vec<u8>, VocalError> {
     let mut fingerprint = Vec::with_capacity(files.len() * 64);
     for path in files {
         let relative = path.strip_prefix(root).unwrap_or(&path);
-        let digest = file_digest(&path)?
+        let digest = memoized_file_digest(&path)?
             .ok_or_else(|| unreadable(&path, io::Error::from(io::ErrorKind::NotFound)))?;
         fingerprint.extend_from_slice(&crate::lru::key_digest(&[
             relative.as_os_str().as_encoded_bytes(),
@@ -1788,18 +1846,50 @@ fn assemble(
     mix
 }
 
-/// The phrases `request` is synthesized in by an external backend.
-pub fn plan_vocal_phrases(request: &VocalSynthRequest) -> Result<Vec<VocalPhrase>, VocalError> {
+/// What a phrase key depends on besides the phrase: `identity` and the
+/// content of the prompt files `request` names.
+fn key_context<'a>(
+    request: &VocalSynthRequest,
+    identity: &'a VocalBackendIdentity,
+) -> Result<KeyContext<'a>, VocalError> {
+    Ok(KeyContext {
+        backend: &identity.digest,
+        prompt: phrases::prompt_fingerprint(request)?,
+    })
+}
+
+/// The phrases `request` is synthesized in by the backend `identity`
+/// describes, keyed as that backend caches them.
+pub fn plan_vocal_phrases_for(
+    request: &VocalSynthRequest,
+    identity: &VocalBackendIdentity,
+) -> Result<Vec<VocalPhrase>, VocalError> {
     validate(request)?;
-    Ok(phrases::plan(request))
+    Ok(phrases::plan(request, &key_context(request, identity)?))
+}
+
+/// The phrases `request` is synthesized in by the backend configured for
+/// `piece_root` ([`VocalBackend::try_resolve_for_piece`]).
+pub fn plan_vocal_phrases_for_piece(
+    request: &VocalSynthRequest,
+    piece_root: Option<&Path>,
+) -> Result<Vec<VocalPhrase>, VocalError> {
+    let resolution = VocalBackend::try_resolve_for_piece(piece_root)?;
+    let identity = resolution.backend.identity(&request.voice_id, piece_root)?;
+    plan_vocal_phrases_for(request, &identity)
+}
+
+/// The phrases `request` is synthesized in by the backend the environment
+/// configures, without a piece directory.
+pub fn plan_vocal_phrases(request: &VocalSynthRequest) -> Result<Vec<VocalPhrase>, VocalError> {
+    plan_vocal_phrases_for_piece(request, None)
 }
 
 /// Renders `request` through `backend`, memoized in `cache`. `fresh` skips the
 /// lookups and overwrites the entries.
 ///
-/// External backends are only asked for phrases missing from the cache. Without
-/// a backend, cached external phrases are used when they cover the whole track,
-/// and the built-in voice otherwise.
+/// External backends are only asked for phrases missing from the cache. The
+/// built-in voice renders the whole track and never plays external audio.
 pub fn synthesize_vocals_with(
     request: &VocalSynthRequest,
     cache: &VocalCache,
@@ -1819,8 +1909,19 @@ pub fn synthesize_vocals_with_piece(
     fresh: bool,
 ) -> Result<VocalRenderOutput, VocalError> {
     validate(request)?;
+    let VocalBackend::Command {
+        program,
+        args,
+        timeout,
+        name,
+        ..
+    } = backend
+    else {
+        return render_builtin(request, cache, fresh);
+    };
+    let identity = backend.identity(&request.voice_id, piece_root)?;
     let frames = request.total_frames as usize;
-    let phrases = phrases::plan(request);
+    let phrases = phrases::plan(request, &key_context(request, &identity)?);
     let mut audio = BTreeMap::new();
     if !fresh {
         for phrase in &phrases {
@@ -1839,52 +1940,49 @@ pub fn synthesize_vocals_with_piece(
         .collect();
     let all_cached = renders.iter().all(|r| r.cache_hit);
 
-    let external = match backend {
-        VocalBackend::Command {
-            program,
-            args,
-            timeout,
-        } => {
-            let staging = Staging::new(cache.root())?;
-            let mut jobs: Vec<Job<'_>> = Vec::new();
-            for (index, phrase) in phrases.iter().enumerate() {
-                let digest = &phrase.request.request_digest;
-                // Repeated phrases share one render.
-                if !audio.contains_key(digest)
-                    && !jobs.iter().any(|j| j.request.request_digest == *digest)
-                {
-                    jobs.push(Job {
-                        index,
-                        request: &phrase.request,
-                        output_path: staging.0.join(format!("{digest}.wav")),
-                    });
-                }
-            }
-            let command = Backend {
-                program,
-                args,
-                extra_env: worker_env_for_piece(cache, piece_root),
-                timeout: *timeout,
-            };
-            run_jobs(&command, cache, jobs, &mut audio)?;
-            true
+    let staging = Staging::new(cache.root())?;
+    let mut jobs: Vec<Job<'_>> = Vec::new();
+    for (index, phrase) in phrases.iter().enumerate() {
+        let digest = &phrase.request.request_digest;
+        // Repeated phrases share one render.
+        if !audio.contains_key(digest) && !jobs.iter().any(|j| j.request.request_digest == *digest)
+        {
+            jobs.push(Job {
+                index,
+                request: &phrase.request,
+                output_path: staging.0.join(format!("{digest}.wav")),
+            });
         }
-        VocalBackend::Builtin => !renders.is_empty() && all_cached,
-    };
-
-    if external {
-        // Never store the assembled track: it would shadow later phrase renders.
-        let (left, right) = assemble(frames, &phrases, &audio);
-        return Ok(VocalRenderOutput {
-            sample_rate: request.sample_rate,
-            left,
-            right,
-            source: VocalSource::ExternalBackend,
-            cache_hit: !renders.is_empty() && all_cached,
-            audio_path: None,
-            phrases: renders,
-        });
     }
+    let command = Backend {
+        program,
+        args,
+        name,
+        extra_env: worker_env_for_piece(cache, piece_root),
+        timeout: *timeout,
+    };
+    run_jobs(&command, cache, jobs, &mut audio)?;
+
+    // Never store the assembled track: it would shadow later phrase renders.
+    let (left, right) = assemble(frames, &phrases, &audio);
+    Ok(VocalRenderOutput {
+        sample_rate: request.sample_rate,
+        left,
+        right,
+        source: VocalSource::ExternalBackend,
+        cache_hit: !renders.is_empty() && all_cached,
+        audio_path: None,
+        phrases: renders,
+    })
+}
+
+/// The built-in voice's whole-track render, memoized in the isolated
+/// `builtin/` subdirectory.
+fn render_builtin(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+    fresh: bool,
+) -> Result<VocalRenderOutput, VocalError> {
     if !fresh && let Some(hit) = cache.lookup_builtin(request) {
         return Ok(hit);
     }
@@ -1906,23 +2004,43 @@ pub fn synthesize_vocals_with_piece(
     })
 }
 
-/// Non-blocking cache-first vocal assembly for live interactive playback (such as `mz desk`).
+/// Non-blocking cache-first vocal assembly for live interactive playback (such as `mz desk`),
+/// with the backend configured by the environment and no piece directory. See
+/// [`synthesize_vocals_cached_or_preview_for_piece`].
+pub fn synthesize_vocals_cached_or_preview(
+    request: &VocalSynthRequest,
+    cache_dir: Option<&Path>,
+) -> Result<VocalRenderOutput, VocalError> {
+    synthesize_vocals_cached_or_preview_for_piece(request, None, cache_dir)
+}
+
+/// Non-blocking cache-first vocal assembly for live interactive playback (such as `mz desk`)
+/// with the backend configured for `piece_root`.
 ///
-/// Never spawns an external synthesis backend and never writes to the external phrase LRU:
+/// Never spawns an external synthesis backend and never writes to the external phrase LRU.
+/// When an external backend is configured:
 /// - When every phrase is cached, returns the assembled external audio (`cache_hit: true`).
 /// - When some phrases are cached and others are missing, uses the cached external audio for
 ///   hits and fills only the missing phrases with fast in-memory built-in formant synthesis.
 /// - When no phrases are cached, renders the built-in formant preview (memoized only in the
 ///   isolated `builtin/` subdir).
-pub fn synthesize_vocals_cached_or_preview(
+///
+/// When the built-in voice is selected, only the built-in voice is heard.
+pub fn synthesize_vocals_cached_or_preview_for_piece(
     request: &VocalSynthRequest,
+    piece_root: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<VocalRenderOutput, VocalError> {
     let cache = match cache_dir {
         Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
         None => VocalCache::open_default_configured()?,
     };
-    synthesize_vocals_cached_or_preview_with(request, &cache)
+    let resolution = VocalBackend::try_resolve_for_piece(piece_root)?;
+    let identity = match &resolution.backend {
+        VocalBackend::Builtin => None,
+        backend => Some(backend.identity(&request.voice_id, piece_root)?),
+    };
+    synthesize_vocals_cached_or_preview_as(request, &cache, identity.as_ref())
 }
 
 /// Like [`synthesize_vocals_cached_or_preview`] using an explicit [`VocalCache`].
@@ -1930,9 +2048,28 @@ pub fn synthesize_vocals_cached_or_preview_with(
     request: &VocalSynthRequest,
     cache: &VocalCache,
 ) -> Result<VocalRenderOutput, VocalError> {
+    let resolution = VocalBackend::try_resolve_for_piece(None)?;
+    let identity = match &resolution.backend {
+        VocalBackend::Builtin => None,
+        backend => Some(backend.identity(&request.voice_id, None)?),
+    };
+    synthesize_vocals_cached_or_preview_as(request, cache, identity.as_ref())
+}
+
+/// Cache-first assembly of the phrases the external backend `identity`
+/// describes rendered; `None` is the built-in voice, which plays no cached
+/// external audio.
+pub fn synthesize_vocals_cached_or_preview_as(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+    identity: Option<&VocalBackendIdentity>,
+) -> Result<VocalRenderOutput, VocalError> {
     validate(request)?;
+    let Some(identity) = identity else {
+        return render_builtin(request, cache, false);
+    };
     let frames = request.total_frames as usize;
-    let phrases = phrases::plan(request);
+    let phrases = phrases::plan(request, &key_context(request, identity)?);
     let mut audio = BTreeMap::new();
     for phrase in &phrases {
         if let Some(hit) = cache.lookup_phrase(&phrase.request) {
@@ -1949,68 +2086,107 @@ pub fn synthesize_vocals_cached_or_preview_with(
         .collect();
     let any_cached = renders.iter().any(|r| r.cache_hit);
     let all_cached = !renders.is_empty() && renders.iter().all(|r| r.cache_hit);
-
-    if any_cached {
-        if !all_cached {
-            for phrase in &phrases {
-                let digest = &phrase.request.request_digest;
-                if !audio.contains_key(digest) {
-                    let mono = vocal_formant::render(&phrase.request);
-                    audio.insert(digest.clone(), (mono.clone(), mono));
-                }
+    if !any_cached {
+        return render_builtin(request, cache, false);
+    }
+    if !all_cached {
+        for phrase in &phrases {
+            let digest = &phrase.request.request_digest;
+            if !audio.contains_key(digest) {
+                let mono = vocal_formant::render(&phrase.request);
+                audio.insert(digest.clone(), (mono.clone(), mono));
             }
         }
-        let (left, right) = assemble(frames, &phrases, &audio);
-        return Ok(VocalRenderOutput {
-            sample_rate: request.sample_rate,
-            left,
-            right,
-            source: VocalSource::ExternalBackend,
-            cache_hit: all_cached,
-            audio_path: None,
-            phrases: renders,
-        });
     }
-
-    if let Some(hit) = cache.lookup_builtin(request) {
-        return Ok(hit);
-    }
-    let mono = vocal_formant::render(request);
-    let audio_path = cache.store_builtin(
-        &VocalCache::key(request),
-        request.sample_rate,
-        (&mono, &mono),
-        vocal_formant::VERSION,
-    )?;
+    let (left, right) = assemble(frames, &phrases, &audio);
     Ok(VocalRenderOutput {
         sample_rate: request.sample_rate,
-        left: mono.clone(),
-        right: mono,
-        source: VocalSource::BuiltinFormant,
-        cache_hit: false,
-        audio_path,
-        phrases: Vec::new(),
+        left,
+        right,
+        source: VocalSource::ExternalBackend,
+        cache_hit: all_cached,
+        audio_path: None,
+        phrases: renders,
     })
+}
+
+/// A render together with how its backend was chosen and, when the built-in
+/// voice replaced a failed external backend, that backend's failure.
+#[derive(Debug)]
+pub struct VocalSynthOutcome {
+    pub output: VocalRenderOutput,
+    pub resolution: VocalBackendResolution,
+    /// `Some` only under [`VocalFallbackPolicy::AllowBuiltin`]: the external
+    /// backend failed and `output` is the built-in voice.
+    pub backend_failure: Option<VocalError>,
+}
+
+/// Renders `request` with the backend configured for `piece_root`, cached
+/// under `cache_dir`. A configuration error is always an error. A failure of
+/// the external backend itself ([`VocalError::is_backend_failure`]) is an
+/// error unless `policy` allows the built-in voice, in which case the outcome
+/// carries the failure.
+pub fn synthesize_vocals_for_piece(
+    request: &VocalSynthRequest,
+    piece_root: Option<&Path>,
+    cache_dir: Option<&Path>,
+    fresh: bool,
+    policy: VocalFallbackPolicy,
+) -> Result<VocalSynthOutcome, VocalError> {
+    let cache = match cache_dir {
+        Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
+        None => VocalCache::open_default_configured()?,
+    };
+    let resolution = VocalBackend::try_resolve_for_piece(piece_root)?;
+    synthesize_vocals_resolved_with_policy(request, &cache, resolution, piece_root, fresh, policy)
+}
+
+/// [`synthesize_vocals_for_piece`] with an explicit cache and resolution.
+pub fn synthesize_vocals_resolved_with_policy(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+    resolution: VocalBackendResolution,
+    piece_root: Option<&Path>,
+    fresh: bool,
+    policy: VocalFallbackPolicy,
+) -> Result<VocalSynthOutcome, VocalError> {
+    match synthesize_vocals_with_piece(request, cache, &resolution.backend, piece_root, fresh) {
+        Ok(output) => Ok(VocalSynthOutcome {
+            output,
+            resolution,
+            backend_failure: None,
+        }),
+        Err(error) if error.is_backend_failure() && policy.allows_builtin() => {
+            let output = render_builtin(request, cache, fresh)?;
+            Ok(VocalSynthOutcome {
+                output,
+                resolution,
+                backend_failure: Some(error),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Renders `request` with the backend selected for `piece_root` (`$MZ_VOCAL_BACKEND` ->
 /// `$MZ_VOCAL_CONFIG` -> `<piece_root>/vocals.json` -> `$XDG_CONFIG_HOME/mz/vocals.json`),
 /// cached under `cache_dir` (default `$MZ_VOCAL_CACHE_DIR` or `$XDG_CACHE_HOME/mz/vocals`),
-/// returning both the rendered audio and backend resolution metadata.
+/// returning both the rendered audio and backend resolution metadata. Any
+/// failure, including the backend's, is an error.
 pub fn synthesize_vocals_resolved_for_piece(
     request: &VocalSynthRequest,
     piece_root: Option<&Path>,
     cache_dir: Option<&Path>,
     fresh: bool,
 ) -> Result<(VocalRenderOutput, VocalBackendResolution), VocalError> {
-    let cache = match cache_dir {
-        Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
-        None => VocalCache::open_default_configured()?,
-    };
-    let resolution = VocalBackend::resolve_for_piece(piece_root);
-    let output =
-        synthesize_vocals_with_piece(request, &cache, &resolution.backend, piece_root, fresh)?;
-    Ok((output, resolution))
+    let outcome = synthesize_vocals_for_piece(
+        request,
+        piece_root,
+        cache_dir,
+        fresh,
+        VocalFallbackPolicy::Error,
+    )?;
+    Ok((outcome.output, outcome.resolution))
 }
 
 /// Renders `request` with the backend selected by `$MZ_VOCAL_BACKEND` or
@@ -2026,8 +2202,7 @@ pub fn synthesize_vocals_resolved(
     synthesize_vocals_resolved_for_piece(request, None, cache_dir, fresh)
 }
 
-/// Renders `request` with the built-in formant synthesizer (for explicit
-/// fallback when an external vocal backend fails during graph preparation).
+/// Renders `request` with the built-in formant synthesizer.
 pub fn synthesize_vocals_builtin(
     request: &VocalSynthRequest,
     cache_dir: Option<&Path>,
@@ -2053,3 +2228,7 @@ pub fn synthesize_vocals(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod P_plugins_cache_identity;

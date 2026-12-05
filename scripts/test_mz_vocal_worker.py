@@ -8,6 +8,7 @@ Runs entirely offline with temporary directories and mocked SoulX/torch modules
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import sys
@@ -15,6 +16,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Tuple
 from unittest import mock
 
 import numpy as np
@@ -361,6 +363,49 @@ class TestSoftTailTrim(unittest.TestCase):
         wav = np.ones(int(0.5 * sr), dtype=np.float32)
         trimmed = worker.soft_tail_trim(wav, [0.5], [2], sr=sr)
         self.assertTrue(np.array_equal(trimmed, wav))
+
+
+class TestResponseProtocol(unittest.TestCase):
+    """Every response line carries the worker protocol version."""
+
+    def _run_main(self, request: Dict[str, Any], argv: Sequence[str] = ()) -> Tuple[Dict[str, Any], Optional[int]]:
+        out = io.StringIO()
+        code: Optional[int] = None
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(request))), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                worker.main(list(argv))
+            except SystemExit as exit_:
+                code = int(exit_.code or 0)
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, out.getvalue())
+        return json.loads(lines[0]), code
+
+    def test_batched_response_carries_protocol_and_accepts_any_configured_name(self) -> None:
+        request = {"protocol": 3, "backend": "my-singer", "sample_rate": 48000, "phrases": [{"id": "a"}]}
+        with mock.patch.object(worker, "run_soulx", return_value=["a"]) as run:
+            response, code = self._run_main(request)
+        run.assert_called_once()
+        self.assertIsNone(code)
+        self.assertEqual(response, {"protocol": worker.PROTOCOL_VERSION, "ok": True, "rendered": ["a"]})
+        self.assertEqual(worker.PROTOCOL_VERSION, 3)
+
+    def test_newer_protocol_is_refused_with_a_versioned_error(self) -> None:
+        request = {"protocol": 99, "backend": "x", "sample_rate": 48000, "phrases": [{"id": "a"}]}
+        with mock.patch.object(worker, "run_soulx") as run:
+            response, code = self._run_main(request)
+        run.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["protocol"], worker.PROTOCOL_VERSION)
+        self.assertIn("unsupported protocol 99", response["error"])
+
+    def test_failures_carry_protocol(self) -> None:
+        request = {"protocol": 3, "phrases": [{"id": "a"}]}
+        with mock.patch.object(worker, "run_soulx", side_effect=RuntimeError("no gpu")):
+            response, code = self._run_main(request)
+        self.assertEqual(code, 1)
+        self.assertEqual(response, {"protocol": worker.PROTOCOL_VERSION, "ok": False, "error": "no gpu"})
 
 
 class TestProtocolV2AndVramHygiene(unittest.TestCase):

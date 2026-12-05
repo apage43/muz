@@ -1218,7 +1218,7 @@ fn synthesize_vocal_requests_for_part(
                 last_resolution = Some(res);
                 outputs.push(out);
             }
-            Err(err) if fallback_to_builtin_on_err => {
+            Err(err) if fallback_to_builtin_on_err && err.is_backend_failure() => {
                 if !fell_back_on_error {
                     eprintln!(
                         "warning[vocal]: external vocal backend failed for `{part_id}` ({err}); falling back to built-in formant synth"
@@ -1460,7 +1460,7 @@ fn prepare_graph_with_schedule(
                     fresh_vocals,
                     CANONICAL_VOCAL_SAMPLE_RATE,
                     vocal_total_frames,
-                    true,
+                    muz_plugins::vocal_runner::VocalFallbackPolicy::from_env().allows_builtin(),
                 )
             })
             .and_then(|out| {
@@ -3159,7 +3159,7 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
         std::fs::write(
             &script,
             format!(
-                "read -r line\nprintf '{{\"ok\":true,\"audio_path\":\"{}/voice.wav\"}}\\n'\n",
+                "read -r line\nprintf '{{\"ok\":true,\"protocol\":3,\"audio_path\":\"{}/voice.wav\"}}\\n'\n",
                 dir.path().display()
             ),
         )

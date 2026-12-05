@@ -18,7 +18,7 @@ use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantia
 use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
 use muz_plugins::vocal_runner::{
     VocalBackendResolution, VocalFallbackReason, mix_vocal_renders, synthesize_vocals_builtin,
-    synthesize_vocals_cached_or_preview, synthesize_vocals_resolved_for_piece,
+    synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_resolved_for_piece,
 };
 use muz_plugins::{
     ActivationConfig, MainThreadHost, PluginHandle, VocalAudioBuffer, VocalPlaybackKernel,
@@ -550,7 +550,7 @@ fn synthesize_desk_vocal_requests(
                 last_resolution = Some(res);
                 outputs.push(out);
             }
-            Err(err) if fallback_to_builtin_on_err => {
+            Err(err) if fallback_to_builtin_on_err && err.is_backend_failure() => {
                 if !fell_back_on_error {
                     let msg = format!(
                         "external vocal backend failed for `{part_id}` ({err}); falling back to built-in formant synth"
@@ -586,13 +586,14 @@ fn synthesize_desk_vocal_requests(
 }
 
 fn load_desk_vocal_requests_cached_or_preview(
+    piece_root: Option<&Path>,
     requests: &[VocalSynthRequest],
     sample_rate: u32,
     total_frames: u64,
 ) -> Result<VocalRenderOutput> {
     let mut outputs = Vec::with_capacity(requests.len());
     for req in requests {
-        let out = synthesize_vocals_cached_or_preview(req, None)
+        let out = synthesize_vocals_cached_or_preview_for_piece(req, piece_root, None)
             .map_err(|e| anyhow::anyhow!("cached vocal preview failed: {e}"))?;
         outputs.push(out);
     }
@@ -702,11 +703,12 @@ fn instantiate_desk_kernels(
                         false,
                         CANONICAL_VOCAL_SAMPLE_RATE,
                         total_vocal_frames,
-                        true,
+                        muz_plugins::vocal_runner::VocalFallbackPolicy::from_env().allows_builtin(),
                         warnings,
                     )
                 } else {
                     load_desk_vocal_requests_cached_or_preview(
+                        Some(&ws.root_dir),
                         &reqs,
                         CANONICAL_VOCAL_SAMPLE_RATE,
                         total_vocal_frames,

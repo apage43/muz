@@ -6,7 +6,7 @@
 
 use crate::engine::{DEFAULT_SAMPLE_RATE, build_vocal_synth_requests_for_track};
 use muz_perform::lower_part_performed;
-use muz_plugins::vocal_runner::{VocalBackend, VocalCache, plan_vocal_phrases};
+use muz_plugins::vocal_runner::{VocalBackend, VocalCache, plan_vocal_phrases_for_piece};
 use muz_score::{CompiledWorkspace, ScoreEvent, resolve_pitch};
 use muz_types::{
     DeviceCategory, NodeId, ScoreTick, SessionTopology, VocalMode, VoiceMode,
@@ -329,7 +329,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 )
             {
                 for req in &reqs {
-                    if let Ok(planned) = plan_vocal_phrases(req) {
+                    if let Ok(planned) = plan_vocal_phrases_for_piece(req, Some(&ws.root_dir)) {
                         for ph in planned {
                             let sr = ph.request.sample_rate.max(1) as f64;
                             let start_s = ph.start_frame as f64 / sr;
@@ -565,7 +565,12 @@ track vocal = lead_vox -> vocal.synth() -> master
         assert_eq!(after.tracks[0].cached_count(), after.total_phrases());
 
         // 4. Live desk preview loader returns cached external audio without spawning the worker.
-        let preview = muz_plugins::synthesize_vocals_cached_or_preview(&reqs[0], None).unwrap();
+        let preview = muz_plugins::synthesize_vocals_cached_or_preview_for_piece(
+            &reqs[0],
+            Some(&ws.root_dir),
+            None,
+        )
+        .unwrap();
         assert_eq!(preview.source, muz_plugins::VocalSource::ExternalBackend);
         assert!(preview.cache_hit);
     }
@@ -607,7 +612,7 @@ echo run >> "{calls}"
 printf '%s' "$line" | grep -o '"output_path":"[^"]*"' | cut -d'"' -f4 |
 while read -r out; do cp "{wav}" "$out"; done
 ids=$(printf '%s' "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 | sed 's/.*/"&"/' | paste -sd, -)
-printf '{{"ok":true,"rendered":[%s]}}\n' "$ids"
+printf '{{"ok":true,"protocol":3,"rendered":[%s]}}\n' "$ids"
 "#,
                 calls = piece_dir.join("calls.log").display(),
                 wav = sample_wav.display(),
