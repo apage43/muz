@@ -205,3 +205,78 @@ fn E_kernels_dsp_reverb_silence_fast_path_matches_per_sample_path() {
     assert!(a[0][frames - 256..].iter().all(|&v| v == 0.));
     assert_eq!(a, b);
 }
+
+/// The pre-fix `fx.amp_crunch`: linear interpolation up to 4x, drop-sample decimation down.
+fn legacy_crunch(x: &[f32], drive: f32, tone_hz: f32) -> Vec<f32> {
+    let rate = RATE as f32;
+    let blend = -(-std::f32::consts::TAU * (tone_hz / (rate * 4.)).clamp(0.00001, 0.11)).exp_m1();
+    let (mut last, mut tone) = (0., 0.);
+    x.iter()
+        .map(|&v| {
+            for step in 1..=4 {
+                let input = last + (v - last) * step as f32 * 0.25;
+                tone += blend * ((drive * input).tanh() - tone);
+            }
+            last = v;
+            tone
+        })
+        .collect()
+}
+
+/// Largest in-band alias of a driven 5 kHz tone relative to its fundamental, in dB.
+/// Harmonics at 35, 45, 55 and 65 kHz fold to 13, 3, 7 and 17 kHz at 48 kHz.
+fn worst_alias_db(y: &[f32]) -> f64 {
+    let fundamental = tone_level(y, 5_000.);
+    let alias = [3_000., 7_000., 13_000., 17_000.]
+        .iter()
+        .map(|&hz| tone_level(y, hz))
+        .fold(0., f64::max);
+    20. * (alias / fundamental).log10()
+}
+
+#[test]
+fn E_kernels_dsp_amp_crunch_oversampling_rejects_aliases() {
+    let (drive, tone_hz) = (8., 20_000.);
+    let x = sine(16_384, 5_000., 0.8);
+    let mut k = instantiate_kernel(
+        &device("fx.amp_crunch", &[(0, drive), (1, tone_hz), (2, 0.)]),
+        RATE,
+    );
+    let [y, _] = render(&mut *k, &[], &x, &x);
+    let settled = &y[1_024..];
+    let legacy = legacy_crunch(&x, drive, tone_hz);
+    let (new_db, old_db) = (worst_alias_db(settled), worst_alias_db(&legacy[1_024..]));
+    assert!(
+        new_db < -70.,
+        "aliases at {new_db:.1} dB (legacy {old_db:.1} dB)"
+    );
+    assert!(
+        new_db < old_db - 30.,
+        "aliases at {new_db:.1} dB (legacy {old_db:.1} dB)"
+    );
+    // The 5 kHz fundamental itself passes the half-band filters essentially untouched.
+    assert!(tone_level(settled, 5_000.) > 0.5 * tone_level(&legacy[1_024..], 5_000.));
+}
+
+#[test]
+fn E_kernels_dsp_amp_crunch_reports_its_filter_latency() {
+    let mut k = instantiate_kernel(
+        &device("fx.amp_crunch", &[(0, 0.1), (1, 20_000.), (2, 0.)]),
+        RATE,
+    );
+    let mut x = vec![0.; 256];
+    x[0] = 1.;
+    let [y, _] = render(&mut *k, &[], &x, &x);
+    let peak = (0..y.len())
+        .max_by(|&a, &b| y[a].abs().total_cmp(&y[b].abs()))
+        .unwrap();
+    assert_eq!(k.latency_frames(), 24);
+    assert!((24..=25).contains(&peak), "impulse peak at {peak}");
+    // Once the filters drain, silence takes the settled fast path and the snapshot round-trips.
+    let silent = vec![0.; 1_024];
+    assert!(
+        render(&mut *k, &[], &silent, &silent)[0][256..]
+            .iter()
+            .all(|&v| v == 0.)
+    );
+}

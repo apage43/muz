@@ -31,6 +31,8 @@ impl Ramp {
 pub(crate) trait Dsp: State + Copy + Default + Send {
     const MAGIC: u32;
     const SIDECHAIN_CHANNELS: usize = 1;
+    /// Fixed processing delay reported to the graph for latency compensation.
+    const LATENCY_FRAMES: u32 = 0;
     fn event(&mut self, _event: GestureKind) {}
     fn settled(&self) -> bool {
         false
@@ -110,6 +112,9 @@ impl<D: Dsp> SnapshotBlob for Processor<D> {
 impl<D: Dsp> AudioKernel for Processor<D> {
     fn node_id(&self) -> NodeId {
         self.id
+    }
+    fn latency_frames(&self) -> u32 {
+        D::LATENCY_FRAMES
     }
     fn horizon(&self) -> RenderHorizon {
         RenderHorizon::ExactCheckpoint {

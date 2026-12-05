@@ -616,6 +616,11 @@ effect!(
         true
     }
 );
+/// The shared Kaiser half-band used by every 2x oversampling stage outside patches.
+pub(crate) fn halfband_taps() -> &'static [f32; FIR_TAPS] {
+    static TAPS: std::sync::OnceLock<[f32; FIR_TAPS]> = std::sync::OnceLock::new();
+    TAPS.get_or_init(drive_taps)
+}
 fn drive_taps() -> [f32; FIR_TAPS] {
     fn bessel(x: f64) -> f64 {
         let (mut sum, mut term) = (1., 1.);
