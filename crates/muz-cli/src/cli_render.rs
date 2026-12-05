@@ -1,0 +1,394 @@
+//! `mz render`, and the render plumbing `check --audio`, `stems`,
+//! `dawproject --stems` and `vocals` share: preparing a render, reporting
+//! its warnings and errors, and describing what it wrote.
+
+use crate::errors::Coded;
+use crate::{cli_daemon, cli_kernels, compile_or_report, render_diagnostics, render_profile};
+use anyhow::{Context, Result, bail};
+use muz_render::{
+    AudioFileKind, Checkpoints, DEFAULT_SAMPLE_RATE, Exactness, PluginHosting, PrepareOptions,
+    PreparedRender, RenderError, RenderOutput, RenderRequest, RenderWarning, SampleFormat,
+    SectionMode, VocalFallback, VocalPolicy, ensure_renderable_topology, write_audio_file,
+};
+use muz_score::CompiledWorkspace;
+use muz_types::{GateMetric, GateSeverity, SessionTopology};
+use std::path::{Path, PathBuf};
+
+/// `mz render` arguments.
+#[derive(Debug, clap::Args)]
+pub(crate) struct RenderCmd {
+    path: PathBuf,
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Render one section (e.g. `chorus#2`, or a name that occurs once),
+    /// sample-identical to the same frames of the full render
+    #[arg(long)]
+    section: Option<String>,
+    /// Re-synthesize vocals and re-render external plugins instead of reading their caches
+    #[arg(long)]
+    fresh: bool,
+    /// Audition the section from a cold start one second before it instead of rendering
+    /// it exactly: earlier notes are re-attacked and earlier tails are missing
+    #[arg(long, requires = "section")]
+    preview: bool,
+    /// Override export tail duration in seconds (defaults to piece `tail` declaration, or automatic silence detection)
+    #[arg(long)]
+    tail: Option<f64>,
+    /// When the external vocal backend is unavailable, sing vocal parts with the
+    /// built-in voice instead of failing; the output says the render used it
+    #[arg(long)]
+    allow_vocal_fallback: bool,
+    #[command(flatten)]
+    output: OutputFlags,
+    #[command(flatten)]
+    daemon: cli_daemon::DaemonFlags,
+}
+
+/// `mz render`.
+pub(crate) fn run(cmd: RenderCmd) -> Result<()> {
+    let args = RenderArgs {
+        out: cmd.out.as_deref(),
+        section: cmd.section.as_deref(),
+        fresh: cmd.fresh,
+        preview: cmd.preview,
+        tail: cmd.tail,
+        vocals: vocal_fallback(cmd.allow_vocal_fallback),
+        checkpoints: Checkpoints::Default,
+        output: cmd.output.audio(),
+        daemon: cmd.daemon.choice(),
+    };
+    println!("{}", run_render(&cmd.path, &args)?);
+    Ok(())
+}
+
+/// The vocal policy `--allow-vocal-fallback` asks for.
+pub(crate) fn vocal_fallback(allow: bool) -> VocalFallback {
+    if allow {
+        VocalFallback::AllowBuiltin
+    } else {
+        VocalFallback::Error
+    }
+}
+
+/// `mz plugin-host`: this executable, hosting one external plugin out of
+/// process for an offline render. Never another `mz` found on `PATH`: when
+/// this executable's path cannot be read, the render fails.
+pub(crate) fn plugin_host_command() -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("plugin-host");
+    Ok(command)
+}
+
+/// Code of the warning a render raises when the external vocal backend
+/// failed and the built-in voice sang instead (`--allow-vocal-fallback`).
+const VOCAL_FALLBACK_CODE: &str = "W0364";
+
+/// How many vocal parts a render sang with the built-in voice because the
+/// external backend failed, from the codes of its warnings.
+pub(crate) fn vocal_fallback_parts<'a>(codes: impl IntoIterator<Item = &'a str>) -> usize {
+    codes
+        .into_iter()
+        .filter(|&code| code == VOCAL_FALLBACK_CODE)
+        .count()
+}
+
+/// The failed-check row that marks a check render as a vocal fallback
+/// render: its acoustic measurements are of the built-in voice.
+pub(crate) fn vocal_fallback_metric(parts: usize, section: Option<&str>) -> GateMetric {
+    let mut metric = GateMetric::new(
+        "render.vocal_fallback",
+        "master",
+        parts as f64,
+        GateSeverity::Warn,
+    );
+    metric.section = section.map(str::to_owned);
+    metric
+}
+
+/// Reports a render failure with its code, once, keeping the typed error
+/// reachable as [`Coded<RenderError>`].
+pub(crate) fn render_error(error: RenderError) -> anyhow::Error {
+    anyhow::Error::new(Coded(error))
+}
+
+pub(crate) fn emit_render_warnings(warnings: &[RenderWarning]) {
+    for warning in warnings {
+        eprintln!("warning[{}]: {warning}", warning.code());
+    }
+}
+
+pub(crate) fn prepare_render(
+    ws: &CompiledWorkspace,
+    topology: SessionTopology,
+    vocals: VocalPolicy,
+    offline: bool,
+    audition: bool,
+    sample_rate: u32,
+) -> Result<PreparedRender> {
+    let options = PrepareOptions {
+        sample_rate,
+        offline,
+        vocals,
+        audition,
+        // Without a daemon, each plugin runs in its own `mz plugin-host`
+        // process, so a crashing plugin fails the render instead of `mz`.
+        plugin_hosting: PluginHosting::Isolated(plugin_host_command),
+        ..Default::default()
+    };
+    let prepared = PreparedRender::prepare(ws, topology, &options).map_err(|error| {
+        // A refused patch program is shown at the expression it came from.
+        if let RenderError::Device(kernel_error) = &error
+            && let Some(d) = cli_kernels::patch_rejection(ws, kernel_error)
+        {
+            eprintln!("{}", render_diagnostics(&[d]));
+        }
+        render_error(error)
+    })?;
+    emit_render_warnings(&prepared.warnings);
+    if matches!(std::env::var("MZ_PROFILE").as_deref(), Ok("1" | "full")) {
+        for (node, mode) in &prepared.plugin_modes {
+            eprintln!(
+                "node={} requested_offline={offline} accepted_mode={mode:?}",
+                node.0
+            );
+        }
+    }
+    Ok(prepared)
+}
+
+/// Says which frames a section render holds and whether they are exact.
+pub(crate) fn describe_section_render(output: &RenderOutput, sample_rate: u32) -> Option<String> {
+    let section = output.section.as_deref()?;
+    let seconds = |frame: u64| frame as f64 / f64::from(sample_rate);
+    let window = format!(
+        "frames {}..{} ({:.2}s..{:.2}s)",
+        output.start_frame,
+        output.end_frame,
+        seconds(output.start_frame),
+        seconds(output.end_frame)
+    );
+    Some(match output.exactness {
+        Exactness::Exact {
+            from_checkpoint: Some(frame),
+        } => format!(
+            "section `{section}`: exact, {window} of the full render (resumed from the checkpoint at {:.2}s)",
+            seconds(frame)
+        ),
+        Exactness::Exact {
+            from_checkpoint: None,
+        } => format!(
+            "section `{section}`: exact, {window} of the full render (rendered from the start of the piece)"
+        ),
+        Exactness::Preview { from_frame } => format!(
+            "section `{section}`: preview, not exact: {window} rendered from a cold start at {:.2}s (frame {from_frame}); notes struck before then are re-attacked there and anything ringing from earlier is missing",
+            seconds(from_frame)
+        ),
+    })
+}
+
+/// Options of `mz render`.
+#[derive(Debug, Default, Clone)]
+pub struct RenderArgs<'a> {
+    pub out: Option<&'a Path>,
+    pub section: Option<&'a str>,
+    /// Re-synthesize vocals and re-render external plugins instead of
+    /// reading their caches.
+    pub fresh: bool,
+    /// Audition the section from a cold start instead of rendering it exactly.
+    pub preview: bool,
+    /// Tail in seconds, replacing the piece's `tail` declaration.
+    pub tail: Option<f64>,
+    pub vocals: VocalFallback,
+    pub checkpoints: Checkpoints,
+    pub output: AudioOutput,
+    /// Where the render runs (default: in this process).
+    pub daemon: muz_workspace::DaemonChoice,
+}
+
+/// The sample rate a render runs and is written at, and the sample format of
+/// the WAV files it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioOutput {
+    pub sample_rate: u32,
+    pub format: SampleFormat,
+}
+
+impl Default for AudioOutput {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            format: SampleFormat::Float32,
+        }
+    }
+}
+
+/// `--sample-rate` / `--bit-depth`.
+#[derive(Debug, Clone, Copy, clap::Args)]
+pub struct OutputFlags {
+    /// Sample rate to render and write at, in Hz
+    #[arg(long, default_value_t = DEFAULT_SAMPLE_RATE, value_parser = clap::value_parser!(u32).range(8_000..=384_000))]
+    pub sample_rate: u32,
+    /// Sample format of the WAV files written: 16-bit integer (dithered),
+    /// 24-bit integer, or 32-bit float
+    #[arg(long, value_enum, default_value_t = BitDepth::Float32)]
+    pub bit_depth: BitDepth,
+}
+
+impl OutputFlags {
+    pub(crate) fn audio(self) -> AudioOutput {
+        AudioOutput {
+            sample_rate: self.sample_rate,
+            format: match self.bit_depth {
+                BitDepth::Int16 => SampleFormat::Int16,
+                BitDepth::Int24 => SampleFormat::Int24,
+                BitDepth::Float32 => SampleFormat::Float32,
+            },
+        }
+    }
+}
+
+/// `--bit-depth` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum BitDepth {
+    #[value(name = "16")]
+    Int16,
+    #[value(name = "24")]
+    Int24,
+    #[value(name = "32")]
+    Float32,
+}
+
+/// W0354 for each written file that clipped.
+pub(crate) fn emit_clipped(path: &Path, samples: u64, format: SampleFormat) {
+    if samples > 0 {
+        emit_render_warnings(&[RenderWarning::Clipped {
+            path: path.to_owned(),
+            samples,
+            bits: format.bits(),
+        }]);
+    }
+}
+
+pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
+    if args.preview && args.section.is_none() {
+        bail!("`--preview` auditions one section; name it with `--section`");
+    }
+    let mut daemon = cli_daemon::attach_render(&args.daemon, path, "render")?;
+    let ws = compile_or_report(path)?;
+    let mut topo = ensure_renderable_topology(&ws);
+    if let Some(tail) = args.tail {
+        if !(tail.is_finite() && tail >= 0.0) {
+            bail!("`--tail` must be a non-negative number of seconds, got {tail}");
+        }
+        topo.spine.tail_s = Some(tail);
+    }
+    let out_path = args
+        .out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(format!("{}.wav", topo.piece_name)));
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let vocals = VocalPolicy {
+        fresh: args.fresh,
+        fallback: args.vocals,
+        ..Default::default()
+    };
+
+    let request = match args.section {
+        Some(section) => RenderRequest::section(
+            section,
+            if args.preview {
+                SectionMode::Preview
+            } else {
+                SectionMode::Exact
+            },
+        ),
+        None => RenderRequest::full(),
+    }
+    .checkpoints(args.checkpoints.clone())
+    .fresh_stem_cache(args.fresh);
+    let rate = args.output.sample_rate;
+    let (output, piece_name, fallback_parts) = match daemon.as_mut() {
+        Some(session) => {
+            let piece_name = topo.piece_name.clone();
+            let (output, warnings) =
+                cli_daemon::render(session, &ws, args.tail, vocals, &request, rate)
+                    .map_err(cli_daemon::render_failure)?;
+            let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+            (output, piece_name, parts)
+        }
+        None => {
+            let profile = std::env::var("MZ_PROFILE").ok();
+            if let Some(mode) = profile
+                .as_deref()
+                .filter(|m| matches!(*m, "1" | "full" | "audition"))
+            {
+                let mut live =
+                    prepare_render(&ws, topo.clone(), vocals, false, mode == "audition", rate)?;
+                render_profile::measure(&mut live, mode != "1", mode == "audition")?;
+            }
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
+            let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
+            let offline_profile = profile.as_deref() == Some("offline");
+            if offline_profile {
+                prepared.executor.set_node_profiling(true);
+            }
+            let output = prepared.render(&request).map_err(render_error)?;
+            emit_render_warnings(&output.warnings);
+            if offline_profile {
+                render_profile::offline(&prepared.executor, &prepared.topology);
+            }
+            (output, prepared.topology.piece_name.clone(), parts)
+        }
+    };
+
+    let (left, right) = &output.master;
+    let format = args.output.format;
+    let clipped = write_audio_file(&out_path, AudioFileKind::Wav(format), rate, left, right)
+        .with_context(|| format!("failed writing WAV `{}`", out_path.display()))?;
+    emit_clipped(&out_path, clipped, format);
+    let peak = left
+        .iter()
+        .chain(right.iter())
+        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    let mut message = format!(
+        "rendered `{piece_name}` -> {} ({} frames @ {}Hz {}, {:.2}s, peak {:.4})",
+        out_path.display(),
+        left.len(),
+        rate,
+        describe_sample_format(format),
+        left.len() as f64 / f64::from(rate),
+        peak
+    );
+    if let Some(scope) = describe_section_render(&output, rate) {
+        message.push('\n');
+        message.push_str(&scope);
+    }
+    if let Some(note) = describe_vocal_fallback(fallback_parts) {
+        message.push('\n');
+        message.push_str(&note);
+    }
+    Ok(message)
+}
+
+/// Says that a render used the built-in voice for parts whose external
+/// vocal backend failed (`--allow-vocal-fallback`).
+pub(crate) fn describe_vocal_fallback(parts: usize) -> Option<String> {
+    (parts > 0).then(|| {
+        format!(
+            "vocal fallback: {parts} vocal part{} sung by the built-in voice because the external vocal backend failed (`--allow-vocal-fallback`)",
+            if parts == 1 { " was" } else { "s were" }
+        )
+    })
+}
+
+fn describe_sample_format(format: SampleFormat) -> &'static str {
+    match format {
+        SampleFormat::Int16 => "16-bit",
+        SampleFormat::Int24 => "24-bit",
+        SampleFormat::Float32 => "32-bit float",
+    }
+}

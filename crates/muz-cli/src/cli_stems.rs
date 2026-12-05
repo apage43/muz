@@ -1,0 +1,270 @@
+//! `mz stems`: render every track (and the chosen buses) of a piece, or of
+//! one section, to WAV and/or WavPack files as it renders.
+
+use crate::cli_render::{
+    AudioOutput, OutputFlags, describe_vocal_fallback, emit_clipped, emit_render_warnings,
+    prepare_render, render_error, vocal_fallback, vocal_fallback_parts,
+};
+use crate::{cli_daemon, compile_or_report};
+use anyhow::{Context, Result};
+use muz_render::{
+    AudioFileKind, Capture, CaptureFiles, Checkpoints, RenderError, RenderOutput, RenderRequest,
+    SampleFormat, SectionMode, Selection, VocalFallback, VocalPolicy, ensure_renderable_topology,
+};
+use muz_types::SessionTopology;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// `mz stems` arguments.
+#[derive(Debug, clap::Args)]
+pub(crate) struct StemsCmd {
+    path: PathBuf,
+    #[arg(short, long)]
+    out_dir: Option<PathBuf>,
+    /// Also export bus output stems (`bus_<id>.wav` and `bus_<id>.wv`) alongside track stems
+    #[arg(long, conflicts_with = "only")]
+    buses: bool,
+    /// Export only these tracks and buses (comma-separated or repeated ids)
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+    /// Export one section, sample-identical to the same frames of the full render
+    #[arg(long)]
+    section: Option<String>,
+    /// File format of each stem
+    #[arg(long, value_enum, default_value_t = StemFormat::Both)]
+    format: StemFormat,
+    /// When the external vocal backend is unavailable, sing vocal parts with the
+    /// built-in voice instead of failing; the output says the render used it
+    #[arg(long)]
+    allow_vocal_fallback: bool,
+    #[command(flatten)]
+    output: OutputFlags,
+    #[command(flatten)]
+    daemon: cli_daemon::DaemonFlags,
+}
+
+/// `mz stems`.
+pub(crate) fn run(cmd: StemsCmd) -> Result<()> {
+    let args = StemArgs {
+        out_dir: cmd.out_dir.as_deref(),
+        buses: cmd.buses,
+        only: &cmd.only,
+        section: cmd.section.as_deref(),
+        format: cmd.format,
+        vocals: vocal_fallback(cmd.allow_vocal_fallback),
+        checkpoints: Checkpoints::Default,
+        output: cmd.output.audio(),
+        daemon: cmd.daemon.choice(),
+    };
+    println!("{}", run_stems(&cmd.path, &args)?);
+    Ok(())
+}
+
+/// Audio formats `mz stems` writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum StemFormat {
+    /// WAV (32-bit float unless `--bit-depth` says otherwise).
+    Wav,
+    /// Lossless 32-bit float WavPack.
+    Wavpack,
+    /// Both, side by side.
+    #[default]
+    Both,
+}
+
+impl StemFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wav => "WAV",
+            Self::Wavpack => "WavPack",
+            Self::Both => "WavPack + WAV",
+        }
+    }
+}
+
+/// Options of `mz stems`.
+#[derive(Debug, Default, Clone)]
+pub struct StemArgs<'a> {
+    pub out_dir: Option<&'a Path>,
+    /// Every bus as well as every track (ignored with `only`).
+    pub buses: bool,
+    /// Just these tracks and buses.
+    pub only: &'a [String],
+    /// Just this section, rendered exactly.
+    pub section: Option<&'a str>,
+    pub format: StemFormat,
+    pub vocals: VocalFallback,
+    pub checkpoints: Checkpoints,
+    /// Sample rate, and the sample format of WAV stems (WavPack stems stay
+    /// 32-bit float).
+    pub output: AudioOutput,
+    /// Where the render runs (default: in this process).
+    pub daemon: muz_workspace::DaemonChoice,
+}
+
+/// Which track stems and bus outputs `mz stems` writes.
+fn stem_selection(topo: &SessionTopology, args: &StemArgs<'_>) -> Result<(Selection, Selection)> {
+    if args.only.is_empty() {
+        let buses = if args.buses {
+            Selection::All
+        } else {
+            Selection::None
+        };
+        return Ok((Selection::All, buses));
+    }
+    let mut tracks = BTreeSet::new();
+    let mut buses = BTreeSet::new();
+    for name in args.only {
+        let is_track = topo.tracks.iter().any(|t| &t.track_id == name);
+        let is_bus = topo.buses.iter().any(|b| &b.bus_id == name);
+        if !is_track && !is_bus {
+            let available = topo
+                .tracks
+                .iter()
+                .map(|t| t.track_id.clone())
+                .chain(topo.buses.iter().map(|b| b.bus_id.clone()))
+                .collect();
+            return Err(render_error(RenderError::UnknownCapture {
+                kind: "track or bus",
+                name: name.clone(),
+                available,
+            }));
+        }
+        if is_track {
+            tracks.insert(name.clone());
+        }
+        if is_bus {
+            buses.insert(name.clone());
+        }
+    }
+    Ok((Selection::Only(tracks), Selection::Only(buses)))
+}
+
+pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
+    let mut daemon = cli_daemon::attach_render(&args.daemon, path, "stems")?;
+    let ws = compile_or_report(path)?;
+    let topo = ensure_renderable_topology(&ws);
+    let (tracks, buses) = stem_selection(&topo, args)?;
+    let stems_dir = args
+        .out_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws.root_dir.join("stems"));
+    std::fs::create_dir_all(&stems_dir)?;
+
+    let vocals = VocalPolicy {
+        fresh: false,
+        fallback: args.vocals,
+        ..Default::default()
+    };
+    let request = match args.section {
+        Some(section) => RenderRequest::section(section, SectionMode::Exact),
+        None => RenderRequest::full(),
+    }
+    .stems(tracks.clone())
+    .buses(buses.clone())
+    .checkpoints(args.checkpoints.clone());
+    let rate = args.output.sample_rate;
+    // Each selected track and bus goes to its file(s) as it renders.
+    let wav = AudioFileKind::Wav(args.output.format);
+    let mut files = CaptureFiles::new(rate);
+    let chosen = |selection: &Selection, ids: Vec<String>| match selection {
+        Selection::None => Vec::new(),
+        Selection::All => ids,
+        Selection::Only(only) => only.iter().cloned().collect(),
+    };
+    let track_ids = chosen(
+        &tracks,
+        topo.tracks.iter().map(|t| t.track_id.clone()).collect(),
+    );
+    let bus_ids = chosen(
+        &buses,
+        topo.buses.iter().map(|b| b.bus_id.clone()).collect(),
+    );
+    let captures: Vec<(Capture, String)> = track_ids
+        .iter()
+        .map(|id| (Capture::Stem(id.clone()), id.clone()))
+        .chain(
+            bus_ids
+                .iter()
+                .map(|id| (Capture::Bus(id.clone()), format!("bus_{id}"))),
+        )
+        .collect();
+    for (capture, name) in &captures {
+        if args.format != StemFormat::Wav {
+            files.target(
+                capture.clone(),
+                stems_dir.join(format!("{name}.wv")),
+                AudioFileKind::Wavpack,
+            );
+        }
+        if args.format != StemFormat::Wavpack {
+            files.target(capture.clone(), stems_dir.join(format!("{name}.wav")), wav);
+        }
+    }
+    let (section, fallback_parts, written) = match daemon.as_mut() {
+        Some(session) => {
+            let (output, warnings) = cli_daemon::render(session, &ws, None, vocals, &request, rate)
+                .map_err(cli_daemon::render_failure)?;
+            let parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+            let RenderOutput {
+                section,
+                stems,
+                buses,
+                ..
+            } = output;
+            let mut sink = files;
+            for (capture, (l, r)) in stems
+                .into_iter()
+                .map(|(id, b)| (Capture::Stem(id), b))
+                .chain(buses.into_iter().map(|(id, b)| (Capture::Bus(id), b)))
+            {
+                muz_render::CaptureSink::append(&mut sink, &capture, &l, &r)
+                    .with_context(|| format!("failed writing {capture}"))?;
+            }
+            let written = sink.finish().context("failed writing stems")?;
+            (section, parts, written)
+        }
+        None => {
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
+            let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
+            let output = prepared
+                .render_streamed(&request, &mut files, &|_| true)
+                .map_err(render_error)?;
+            emit_render_warnings(&output.warnings);
+            let written = files.finish().context("failed writing stems")?;
+            (output.section, parts, written)
+        }
+    };
+    for file in &written {
+        let format = if file.path.extension().is_some_and(|e| e == "wav") {
+            args.output.format
+        } else {
+            SampleFormat::Float32
+        };
+        emit_clipped(&file.path, file.clipped, format);
+    }
+    let track_count = track_ids.len();
+    let bus_count = bus_ids.len();
+
+    let format = args.format.label();
+    let scope = section
+        .as_deref()
+        .map(|s| format!(" of section `{s}`"))
+        .unwrap_or_default();
+    let mut message = if bus_count == 0 {
+        format!(
+            "exported {track_count} {format} stem(s){scope} to {}",
+            stems_dir.display()
+        )
+    } else {
+        format!(
+            "exported {track_count} track + {bus_count} bus {format} stem(s){scope} to {}",
+            stems_dir.display()
+        )
+    };
+    if let Some(note) = describe_vocal_fallback(fallback_parts) {
+        message.push('\n');
+        message.push_str(&note);
+    }
+    Ok(message)
+}

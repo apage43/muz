@@ -1,691 +1,450 @@
-//! Presentation of `mz check` results: values with units, typed metric
-//! details as text, the report table, the summary line, and JSON that keeps
-//! non-finite measurements as such.
+//! `mz check`: compile a piece or part, perform it, and judge its static
+//! rules; with `--audio` (or anything that implies it) render it and judge
+//! the acoustic rules too. The report formatting lives in [`check_report`].
 
-use crate::cli_diag::{render_location, source_location};
-use anyhow::{Context, Result, bail};
-use muz_gates::{GateUnit, StereoSignal, metric_unit};
-use muz_score::CheckAssertionResult;
-use muz_types::{
-    CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateBound, GateCompareOp, GateDetail,
-    GateMetric, GateRule, GateSeverity, GateUnevaluated, SessionTopology, SourceLocation,
+use crate::check_report;
+use crate::cli_daemon;
+use crate::cli_render::{
+    emit_render_warnings, prepare_render, render_error, vocal_fallback, vocal_fallback_metric,
+    vocal_fallback_parts,
 };
-use std::collections::BTreeMap;
+use crate::{compile_workspace, render_diagnostics};
+use anyhow::{Context, Result, bail};
+use muz_gates::{
+    AcousticCheckInput, AudioMeasurements, StaticCheckInput, StereoSignal, attach_baseline_deltas,
+    evaluate_acoustic_checks, evaluate_static_checks,
+};
+use muz_render::{
+    Checkpoints, DEFAULT_SAMPLE_RATE, RenderOutput, RenderRequest, SectionMode, Selection,
+    VocalFallback, VocalPolicy, acoustic_bus_targets, ensure_renderable_topology,
+};
+use muz_score::CompiledWorkspace;
+use muz_types::{Diagnostic, DiagnosticSeverity, GateMetric, GateSeverity, SessionTopology};
+use muz_workspace::{DaemonChoice, DaemonMode, Session};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// The number of declared check rules: every rule of every `check <target>:`
-/// declaration plus every `check <expr>` assertion.
-pub(crate) fn rule_count(topology: &SessionTopology, assertions: &[CheckAssertionResult]) -> usize {
-    topology.gates.iter().map(|g| g.rules.len()).sum::<usize>() + assertions.len()
+/// `mz check` arguments.
+#[derive(Debug, clap::Args)]
+pub(crate) struct CheckCmd {
+    path: PathBuf,
+    /// Render audio through the exact RenderHorizon graph and run acoustic checks
+    #[arg(long)]
+    audio: bool,
+    /// Limit acoustic check rendering to a specific section (e.g. `chorus#1`); implies `--audio`
+    #[arg(long)]
+    section: Option<String>,
+    /// Compare metrics against a saved JSON baseline; implies `--audio`
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Save computed metrics as a JSON baseline; implies `--audio`
+    #[arg(long)]
+    save_baseline: Option<PathBuf>,
+    /// Emit structured JSON metrics instead of a human-readable summary/table
+    #[arg(long)]
+    json: bool,
+    /// Reference recording that `stem_null` rules on TARGET compare against
+    /// (repeatable); implies `--audio`
+    #[arg(long = "reference", value_name = "TARGET=WAV")]
+    references: Vec<String>,
+    /// When the external vocal backend is unavailable, sing vocal parts with the
+    /// built-in voice instead of failing; the report says the render used it
+    #[arg(long)]
+    allow_vocal_fallback: bool,
+    #[command(flatten)]
+    daemon: cli_daemon::DaemonFlags,
 }
 
-/// `n` followed by `noun`, pluralised with `s` unless `n == 1`.
-pub(crate) fn counted(n: usize, noun: &str) -> String {
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
-}
-
-fn trimmed(value: f64, decimals: usize) -> String {
-    let text = format!("{value:.decimals$}");
-    if text.contains('.') {
-        let text = text.trim_end_matches('0').trim_end_matches('.');
-        if text == "-0" {
-            "0".to_owned()
-        } else {
-            text.to_owned()
-        }
-    } else {
-        text
-    }
-}
-
-/// A non-finite number spelled out (`NaN`, `+inf`, `-inf`), or `None`.
-fn non_finite(value: f64) -> Option<&'static str> {
-    if value.is_nan() {
-        Some("NaN")
-    } else if value == f64::INFINITY {
-        Some("+inf")
-    } else if value == f64::NEG_INFINITY {
-        Some("-inf")
-    } else {
-        None
-    }
-}
-
-const PITCH_NAMES: [&str; 12] = [
-    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-];
-
-/// Scientific pitch name of a MIDI note number (60 is `C4`).
-fn pitch_name(midi: f64) -> Option<String> {
-    let n = midi.round();
-    if (midi - n).abs() > 1e-9 || !(0.0..=127.0).contains(&n) {
-        return None;
-    }
-    let n = n as i64;
-    Some(format!("{}{}", PITCH_NAMES[(n % 12) as usize], n / 12 - 1))
-}
-
-fn unit_suffix(unit: GateUnit) -> &'static str {
-    match unit {
-        GateUnit::Lufs => " LUFS",
-        GateUnit::Lu => " LU",
-        GateUnit::DbTp => " dBTP",
-        GateUnit::Db => " dB",
-        GateUnit::Seconds => " s",
-        GateUnit::MidiPitch => " st",
-        GateUnit::Notes | GateUnit::Rules | GateUnit::Count | GateUnit::Scalar => "",
-    }
-}
-
-/// `value` in `unit`: levels to two decimals, pitches with their name,
-/// counts as counts. Non-finite values are spelled out, never clamped.
-pub(crate) fn format_value(unit: GateUnit, value: f64) -> String {
-    if let Some(word) = non_finite(value) {
-        return match unit {
-            GateUnit::Notes | GateUnit::Rules | GateUnit::Count | GateUnit::Scalar => {
-                word.to_owned()
-            }
-            // An infinite level reads with its unit; NaN has none.
-            _ if value.is_nan() => word.to_owned(),
-            GateUnit::MidiPitch => word.to_owned(),
-            _ => format!("{word}{}", unit_suffix(unit)),
-        };
-    }
-    match unit {
-        GateUnit::Lufs | GateUnit::Lu | GateUnit::DbTp | GateUnit::Db => {
-            format!("{value:.2}{}", unit_suffix(unit))
-        }
-        GateUnit::Seconds => format!("{} s", trimmed(value, 3)),
-        GateUnit::MidiPitch => match pitch_name(value) {
-            Some(name) => format!("{name} (MIDI {})", trimmed(value, 0)),
-            None => format!("MIDI {}", trimmed(value, 2)),
-        },
-        GateUnit::Notes => counted(value.max(0.0) as usize, "note"),
-        GateUnit::Rules => counted(value.max(0.0) as usize, "rule"),
-        GateUnit::Count => trimmed(value, 3),
-        GateUnit::Scalar => trimmed(value, 6),
-    }
-}
-
-/// A signed change in `unit` (baseline deltas).
-pub(crate) fn format_delta(unit: GateUnit, delta: f64) -> String {
-    if let Some(word) = non_finite(delta) {
-        return word.to_owned();
-    }
-    match unit {
-        GateUnit::Lufs | GateUnit::Lu | GateUnit::DbTp | GateUnit::Db => {
-            // A loudness difference is in LU, whatever the absolute scale.
-            let suffix = match unit {
-                GateUnit::Lufs => " LU",
-                other => unit_suffix(other),
-            };
-            format!("{delta:+.2}{suffix}")
-        }
-        other => format!(
-            "{}{}{}",
-            if delta >= 0.0 { "+" } else { "" },
-            trimmed(delta, 3),
-            match other {
-                GateUnit::MidiPitch => " st",
-                GateUnit::Seconds => " s",
-                _ => "",
-            }
-        ),
-    }
-}
-
-fn op_text(op: GateCompareOp) -> &'static str {
-    match op {
-        GateCompareOp::Eq => "==",
-        GateCompareOp::NotEq => "!=",
-        GateCompareOp::Lt => "<",
-        GateCompareOp::LtEq => "<=",
-        GateCompareOp::Gt => ">",
-        GateCompareOp::GtEq => ">=",
-    }
-}
-
-/// The bound written on each check rule, by the rule's source location, so
-/// a limit prints as written (`< x`, `> x`, `a .. b`) rather than as the one
-/// number a [`GateMetric`] carries.
-#[derive(Default)]
-pub(crate) struct RuleBounds(Vec<(SourceLocation, GateBound)>);
-
-impl RuleBounds {
-    pub(crate) fn of(topology: &SessionTopology) -> Self {
-        let mut bounds = Vec::new();
-        for decl in &topology.gates {
-            for (rule, location) in decl.rules.iter().zip(&decl.rule_locations) {
-                if let Some(bound) = rule_bound(rule) {
-                    bounds.push((location.clone(), bound));
-                }
-            }
-        }
-        Self(bounds)
-    }
-
-    /// The bound of the rule that produced `m`, when `m` is located at one.
-    fn of_metric(&self, m: &GateMetric) -> Option<GateBound> {
-        let location = m.location.as_ref()?;
-        self.0
+/// `mz check`: prints the report, and fails when a check failed.
+pub(crate) fn run(cmd: CheckCmd) -> Result<()> {
+    let opts = CheckOptions {
+        audio: cmd.audio,
+        section: cmd.section.as_deref(),
+        baseline: cmd.baseline.as_deref(),
+        save_baseline: cmd.save_baseline.as_deref(),
+        json: cmd.json,
+        vocals: vocal_fallback(cmd.allow_vocal_fallback),
+        checkpoints: Checkpoints::Default,
+        references: cmd
+            .references
             .iter()
-            .find(|(at, _)| at == location)
-            .map(|(_, bound)| *bound)
-    }
-
-    /// The limit of `m` in `unit`: the written bound when it is known,
-    /// otherwise the metric's threshold.
-    fn limit(&self, m: &GateMetric, unit: GateUnit) -> Option<String> {
-        match self.of_metric(m) {
-            Some(bound) => Some(format_bound(unit, bound)),
-            None => m.threshold.map(|t| format_value(unit, t)),
-        }
-    }
-}
-
-fn rule_bound(rule: &GateRule) -> Option<GateBound> {
-    match rule {
-        GateRule::PitchRange { bound }
-        | GateRule::Lufs { bound, .. }
-        | GateRule::Lra { bound, .. }
-        | GateRule::TruePeak { bound, .. }
-        | GateRule::CrestFactor { bound, .. }
-        | GateRule::LtasBand { bound, .. }
-        | GateRule::MidSideRatio { bound, .. }
-        | GateRule::SubMonoCorr { bound, .. }
-        | GateRule::StemNull { bound, .. } => Some(*bound),
-        GateRule::Prosody { .. }
-        | GateRule::SampleOverrun
-        | GateRule::Monophonic { .. }
-        | GateRule::ZoneCoverage => None,
-    }
-}
-
-/// A bound as written, in `unit`: `< x`, `<= x`, `> x`, `>= x` or `a .. b`.
-pub(crate) fn format_bound(unit: GateUnit, bound: GateBound) -> String {
-    match bound {
-        GateBound::Ceiling { max, inclusive } => {
-            format!(
-                "{} {}",
-                if inclusive { "<=" } else { "<" },
-                format_value(unit, max)
-            )
-        }
-        GateBound::Floor { min, inclusive } => {
-            format!(
-                "{} {}",
-                if inclusive { ">=" } else { ">" },
-                format_value(unit, min)
-            )
-        }
-        GateBound::Window { min, max } => {
-            format!("{} .. {}", format_value(unit, min), format_value(unit, max))
-        }
-    }
-}
-
-fn unevaluated_reason(reason: GateUnevaluated) -> std::borrow::Cow<'static, str> {
-    let text = match reason {
-        GateUnevaluated::UnknownTarget => "the target is not a part, track, bus or `master`",
-        GateUnevaluated::NoBoundPart => "the target has no part bound to it",
-        GateUnevaluated::PartNotOnOneTrack => "the part does not play on exactly one track",
-        GateUnevaluated::NotRendered => "no audio was rendered for the target",
-        GateUnevaluated::InvalidAudio => {
-            "the render is empty, holds non-finite samples or has channels of different lengths"
-        }
-        GateUnevaluated::NotFinite => "the measurement is not a finite number",
-        GateUnevaluated::NoReference => {
-            "no reference signal was given (pass `--reference <target>=<file.wav>`)"
-        }
-        GateUnevaluated::NotZoneSampler => "the target has no `sampler.zones` instrument",
-        GateUnevaluated::SampleUnreadable => "the length of a zone's sample could not be read",
-        GateUnevaluated::NoNotes => "the target part has no notes",
-        GateUnevaluated::ReferenceLengthMismatch {
-            rendered_frames,
-            reference_frames,
-        } => {
-            return format!(
-                "the reference is {reference_frames} frames long and the render {rendered_frames}; render the reference the same way, with the same tail"
-            )
-            .into();
-        }
+            .map(|spec| check_report::parse_reference_spec(spec))
+            .collect::<Result<_>>()?,
+        daemon: cmd.daemon.choice(),
     };
-    text.into()
-}
-
-/// One `level[check:<gate>]: ...` report entry for a warning or failure,
-/// with its typed detail and the location of the rule that produced it.
-pub(crate) fn metric_report(m: &GateMetric, bounds: &RuleBounds) -> String {
-    let level = if m.severity == GateSeverity::Fail {
-        "error"
-    } else {
-        "warning"
-    };
-    let section = m
-        .section
-        .as_deref()
-        .map(|s| format!(" in section `{s}`"))
-        .unwrap_or_default();
-    let unit = metric_unit(m);
-    let mut extra = Vec::new();
-    let head = match &m.detail {
-        Some(GateDetail::Assertion {
-            message,
-            comparison,
-        }) => {
-            let what = message.as_deref().unwrap_or("assertion failed");
-            match comparison {
-                Some(c) => format!("{what}: `{} {} {}` is false", c.lhs, op_text(c.op), c.rhs),
-                None => format!("{what}: the `check` expression is false"),
-            }
-        }
-        Some(GateDetail::Unevaluated(reason)) if m.gate_id == "target.unresolved" => format!(
-            "target `{}`{section}: {} not checked: {}",
-            m.target,
-            format_value(unit, m.value),
-            unevaluated_reason(*reason)
-        ),
-        Some(GateDetail::Unevaluated(GateUnevaluated::NotFinite)) => format!(
-            "target `{}`{section}: measured {}: {}",
-            m.target,
-            format_value(unit, m.value),
-            unevaluated_reason(GateUnevaluated::NotFinite)
-        ),
-        Some(GateDetail::Unevaluated(reason)) => format!(
-            "target `{}`{section}: not checked: {}",
-            m.target,
-            unevaluated_reason(*reason)
-        ),
-        detail => {
-            if let Some(GateDetail::Notes(notes)) = detail {
-                for n in notes {
-                    let pitch = pitch_name(n.pitch_midi)
-                        .unwrap_or_else(|| format!("MIDI {}", trimmed(n.pitch_midi, 2)));
-                    extra.push(format!(
-                        "  = note at beat {}: {pitch}, velocity {}",
-                        trimmed(n.tick.0 as f64 / CANONICAL_PPQ as f64, 3),
-                        trimmed(f64::from(n.velocity), 2)
-                    ));
-                }
-            }
-            let verdict = if m.severity == GateSeverity::Fail {
-                "failed"
-            } else {
-                "warns"
-            };
-            match bounds.limit(m, unit) {
-                Some(limit) => format!(
-                    "target `{}`{section} {verdict}: value {}, limit {limit}",
-                    m.target,
-                    format_value(unit, m.value),
-                ),
-                None => format!(
-                    "target `{}`{section} {verdict}: value {}",
-                    m.target,
-                    format_value(unit, m.value)
-                ),
-            }
-        }
-    };
-    let mut out = format!("{level}[check:{}]: {head}", m.gate_id);
-    if let Some(loc) = &m.location {
-        out.push('\n');
-        out.push_str(render_location(&loc.file, loc.span).trim_end());
+    let (report, failed) = run_check_with_options(&cmd.path, &opts)?;
+    println!("{report}");
+    if failed {
+        bail!("one or more verification checks failed");
     }
-    for line in extra {
-        out.push('\n');
-        out.push_str(&line);
-    }
-    out
+    Ok(())
 }
 
-/// The `| Status | Target | Check | Value | Delta | Threshold |` report of
-/// an acoustic check run, values in their units.
-pub(crate) fn metrics_table(
-    metrics: &[GateMetric],
-    bounds: &RuleBounds,
-    piece: &str,
-    section: Option<&str>,
-) -> String {
-    let mut table = format!(
-        "check report: {piece} (section: {})\n",
-        section.unwrap_or("full")
-    );
-    table.push_str("| Status | Target | Check | Value | Delta | Threshold |\n");
-    table.push_str("| --- | --- | --- | --- | --- | --- |\n");
-    for m in metrics {
-        let badge = match m.severity {
-            GateSeverity::Pass => "PASS",
-            GateSeverity::Info => "INFO",
-            GateSeverity::Warn => "WARN",
-            GateSeverity::Fail => "FAIL",
-        };
-        let unit = metric_unit(m);
-        let delta = m
-            .baseline_delta
-            .map_or_else(|| "-".to_owned(), |d| format_delta(unit, d));
-        let threshold = bounds.limit(m, unit).unwrap_or_else(|| "-".to_owned());
-        // A rule that measured nothing has no value to show.
-        let value = match m.detail {
-            Some(GateDetail::Unevaluated(reason)) if reason != GateUnevaluated::NotFinite => {
-                "-".to_owned()
-            }
-            _ => format_value(unit, m.value),
-        };
-        table.push_str(&format!(
-            "| {badge:<4} | {} | {} | {value} | {delta} | {threshold} |\n",
-            m.target, m.gate_id,
-        ));
-    }
-    // Then why each warning or failure that carries a reason happened.
-    for m in metrics.iter().filter(|m| {
-        matches!(m.severity, GateSeverity::Warn | GateSeverity::Fail) && m.detail.is_some()
-    }) {
-        table.push_str(&metric_report(m, bounds));
-        table.push('\n');
-    }
-    table.trim_end().to_owned()
+#[derive(Debug, Default, Clone)]
+pub struct CheckOptions<'a> {
+    pub audio: bool,
+    pub section: Option<&'a str>,
+    pub baseline: Option<&'a Path>,
+    pub save_baseline: Option<&'a Path>,
+    pub json: bool,
+    pub vocals: VocalFallback,
+    /// Where exact section renders keep their checkpoints.
+    pub checkpoints: Checkpoints,
+    /// `stem_null` reference recordings by check target; implies `--audio`.
+    pub references: Vec<(String, PathBuf)>,
+    /// Where the check render runs (default: in this process).
+    pub daemon: DaemonChoice,
 }
 
-/// Diagnostics as `--json` rows: gate `compile.<code>`, target
-/// `<file>:<line>`, failing for errors and warning otherwise. They are not
-/// part of saved baselines.
-pub(crate) fn diagnostic_metrics(diags: &[Diagnostic]) -> Vec<GateMetric> {
-    diags
-        .iter()
-        .map(|d| {
-            let (line, _, _) = source_location(&d.file, d.span.start as usize);
-            let file = Path::new(&d.file)
-                .file_name()
-                .map_or_else(|| d.file.clone(), |n| n.to_string_lossy().into_owned());
-            let severity = if d.severity == DiagnosticSeverity::Error {
-                GateSeverity::Fail
-            } else {
-                GateSeverity::Warn
-            };
-            GateMetric {
-                gate_id: format!("compile.{}", d.code),
-                target: format!("{file}:{line}"),
-                section: None,
-                value: 1.0,
-                baseline_delta: None,
-                threshold: Some(0.0),
-                severity,
-                location: Some(SourceLocation {
-                    file: d.file.clone(),
-                    span: d.span,
-                }),
-                detail: None,
-            }
-        })
-        .collect()
-}
-
-const NUMBER_FIELDS: [&str; 3] = ["value", "threshold", "baseline_delta"];
-
-/// `metrics` as a JSON array. A non-finite `value`, `threshold` or
-/// `baseline_delta` is written as the string `"NaN"`, `"+inf"` or `"-inf"`
-/// (JSON has no such numbers), never clamped or dropped.
-pub(crate) fn metrics_to_json(metrics: &[GateMetric]) -> Result<serde_json::Value> {
-    let rows: Vec<MetricRow<'_>> = metrics.iter().map(MetricRow::from).collect();
-    Ok(serde_json::to_value(rows)?)
-}
-
-/// A number that JSON can hold, or its non-finite spelling.
-struct JsonNumber(f64);
-
-impl serde::Serialize for JsonNumber {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match non_finite(self.0) {
-            Some(word) => serializer.serialize_str(word),
-            None => serializer.serialize_f64(self.0),
-        }
-    }
-}
-
-/// A [`GateMetric`] in its own field order, with [`JsonNumber`]s.
-#[derive(serde::Serialize)]
-struct MetricRow<'a> {
-    gate_id: &'a str,
-    target: &'a str,
-    section: &'a Option<String>,
-    value: JsonNumber,
-    baseline_delta: Option<JsonNumber>,
-    threshold: Option<JsonNumber>,
-    severity: GateSeverity,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    location: Option<&'a SourceLocation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<&'a GateDetail>,
-}
-
-impl<'a> From<&'a GateMetric> for MetricRow<'a> {
-    fn from(m: &'a GateMetric) -> Self {
-        // Destructured without `..`, so a new field cannot be left out silently.
-        let GateMetric {
-            gate_id,
-            target,
-            section,
-            value,
-            baseline_delta,
-            threshold,
-            severity,
-            location,
-            detail,
-        } = m;
-        Self {
-            gate_id,
-            target,
-            section,
-            value: JsonNumber(*value),
-            baseline_delta: baseline_delta.map(JsonNumber),
-            threshold: threshold.map(JsonNumber),
-            severity: *severity,
-            location: location.as_ref(),
-            detail: detail.as_ref(),
-        }
-    }
-}
-
-/// [`metrics_to_json`] pretty-printed, fields in [`GateMetric`] order.
-pub(crate) fn metrics_json_string(metrics: &[GateMetric]) -> Result<String> {
-    let rows: Vec<MetricRow<'_>> = metrics.iter().map(MetricRow::from).collect();
-    Ok(serde_json::to_string_pretty(&rows)?)
-}
-
-fn non_finite_from_word(word: &str) -> Option<f64> {
-    match word {
-        "NaN" | "nan" => Some(f64::NAN),
-        "+inf" | "inf" | "Infinity" => Some(f64::INFINITY),
-        "-inf" | "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => None,
-    }
-}
-
-/// Reads metrics written by [`metrics_to_json`] (a saved baseline), turning
-/// the non-finite spellings back into numbers.
-pub(crate) fn metrics_from_json(raw: &str) -> Result<Vec<GateMetric>> {
-    let rows: Vec<serde_json::Value> = serde_json::from_str(raw)?;
-    let mut metrics = Vec::with_capacity(rows.len());
-    for (i, mut row) in rows.into_iter().enumerate() {
-        let mut restored: Vec<(&str, f64)> = Vec::new();
-        if let Some(obj) = row.as_object_mut() {
-            for field in NUMBER_FIELDS {
-                if let Some(serde_json::Value::String(word)) = obj.get(field) {
-                    let number = non_finite_from_word(word).with_context(|| {
-                        format!("metric {i}: `{field}` is `{word}`, not a number")
-                    })?;
-                    restored.push((field, number));
-                    obj.insert(field.to_owned(), serde_json::Value::from(0.0));
-                }
-            }
-        }
-        let mut m: GateMetric =
-            serde_json::from_value(row).with_context(|| format!("metric {i} is malformed"))?;
-        for (field, number) in restored {
-            match field {
-                "value" => m.value = number,
-                "threshold" => m.threshold = Some(number),
-                _ => m.baseline_delta = Some(number),
-            }
-        }
-        metrics.push(m);
-    }
-    Ok(metrics)
-}
-
-/// Parses a `--reference TARGET=WAV` argument.
-pub(crate) fn parse_reference_spec(spec: &str) -> Result<(String, PathBuf)> {
-    match spec.split_once('=') {
-        Some((target, path)) if !target.trim().is_empty() && !path.trim().is_empty() => {
-            Ok((target.trim().to_owned(), PathBuf::from(path)))
-        }
-        _ => bail!("`--reference {spec}`: expected `<target>=<file.wav>`"),
-    }
-}
-
-/// Reads the `stem_null` reference recordings, keyed by check target. A
-/// target with no `stem_null` rule, a second reference for one target, a
-/// file that cannot be read or a sample rate other than `sample_rate` is an
-/// error: a reference is never silently left unused.
-pub(crate) fn load_references(
-    specs: &[(String, PathBuf)],
-    topo: &SessionTopology,
-    sample_rate: u32,
-) -> Result<BTreeMap<String, StereoSignal>> {
-    let mut out = BTreeMap::new();
-    for (target, path) in specs {
-        let declared = topo.gates.iter().any(|decl| {
-            decl.target == *target
-                && decl
-                    .rules
-                    .iter()
-                    .any(|r| matches!(r, GateRule::StemNull { .. }))
-        });
-        if !declared {
-            bail!("`--reference {target}=...`: no `stem_null` rule is declared on `{target}`");
-        }
-        if out.contains_key(target) {
-            bail!("`--reference {target}=...` is given more than once");
-        }
-        let signal = read_wav_stereo(path, sample_rate)
-            .with_context(|| format!("reading `stem_null` reference `{}`", path.display()))?;
-        out.insert(target.clone(), signal);
-    }
-    Ok(out)
-}
-
-/// A mono or stereo WAV file as two channels of `f32` samples.
-fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-    if spec.sample_rate != sample_rate {
-        bail!(
-            "the file is at {} Hz and the render at {sample_rate} Hz",
-            spec.sample_rate
-        );
-    }
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let scale = 2f32.powi(i32::from(spec.bits_per_sample) - 1);
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / scale))
-                .collect::<Result<_, _>>()?
-        }
-    };
-    match spec.channels {
-        1 => Ok((samples.clone(), samples)),
-        2 => Ok(samples.chunks_exact(2).map(|f| (f[0], f[1])).unzip()),
-        n => bail!("the file has {n} channels; a reference is mono or stereo"),
+impl CheckOptions<'_> {
+    /// Whether the check renders audio: `--audio`, or an option that needs a render.
+    fn runs_audio(&self) -> bool {
+        self.audio
+            || self.section.is_some()
+            || self.baseline.is_some()
+            || self.save_baseline.is_some()
+            || !self.references.is_empty()
     }
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
-mod W_cli_check_tests {
-    use super::*;
+pub fn run_check(path: &Path) -> Result<String> {
+    let (report, failed) = run_check_with_options(path, &CheckOptions::default())?;
+    if failed {
+        bail!("static verification failed");
+    }
+    Ok(report)
+}
 
-    #[test]
-    fn non_finite_numbers_survive_a_json_round_trip() {
-        let mut m = GateMetric::new(
-            "telemetry.mid_side_db",
-            "master",
-            f64::NAN,
-            GateSeverity::Info,
-        );
-        m.threshold = Some(f64::INFINITY);
-        m.baseline_delta = Some(f64::NEG_INFINITY);
-        let finite = GateMetric::new("lufs", "master", -14.5, GateSeverity::Pass);
-        let text = metrics_json_string(&[m, finite.clone()]).unwrap();
-        assert!(text.contains("\"value\": \"NaN\""), "{text}");
-        assert!(text.contains("\"threshold\": \"+inf\""), "{text}");
-        assert!(text.contains("\"baseline_delta\": \"-inf\""), "{text}");
-        let back = metrics_from_json(&text).unwrap();
-        assert!(back[0].value.is_nan());
-        assert_eq!(back[0].threshold, Some(f64::INFINITY));
-        assert_eq!(back[0].baseline_delta, Some(f64::NEG_INFINITY));
-        assert_eq!(back[1], finite);
-        assert!(metrics_from_json(r#"[{"gate_id": "x", "value": "loud"}]"#).is_err());
+/// Runs `mz check` on `path`: the report, and whether a check failed.
+pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
+    let run_audio = opts.runs_audio();
+    // Warnings are printed once: in the report (or as `--json` rows) for a
+    // static check, on stderr beside an acoustic report table.
+    let warnings_to_stderr = run_audio && !opts.json;
+    let mut daemon = attach_check_daemon(opts, path, run_audio)?;
+    let ws = compile_workspace(path, warnings_to_stderr)?;
+    let perform_warnings = performance_warnings(&ws, warnings_to_stderr)?;
+    let mut compile_warnings: Vec<Diagnostic> = ws
+        .warnings
+        .iter()
+        .cloned()
+        .chain(perform_warnings)
+        .collect();
+    let topo = ensure_renderable_topology(&ws);
+    let mut metrics = static_check_metrics(&ws, &topo)?;
+    let references = check_report::load_references(&opts.references, &topo, DEFAULT_SAMPLE_RATE)?;
+
+    if !run_audio {
+        return static_report(&ws, &topo, metrics, &mut compile_warnings, opts.json);
     }
 
-    #[test]
-    fn values_read_in_their_units() {
-        assert_eq!(format_value(GateUnit::Lu, 6.0), "6.00 LU");
-        assert_eq!(format_value(GateUnit::Seconds, 0.015625), "0.016 s");
-        assert_eq!(format_value(GateUnit::MidiPitch, 61.0), "C#4 (MIDI 61)");
-        assert_eq!(format_value(GateUnit::Notes, 1.0), "1 note");
-        assert_eq!(format_value(GateUnit::Db, f64::INFINITY), "+inf dB");
-        assert_eq!(format_value(GateUnit::Db, f64::NAN), "NaN");
-        assert_eq!(format_delta(GateUnit::Lufs, -0.5), "-0.50 LU");
+    let (topo, section) =
+        run_check_render(&ws, topo, opts, daemon.as_mut(), &references, &mut metrics)?;
+    apply_baselines(opts, &mut metrics)?;
+    let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
+    if opts.json {
+        metrics.extend(check_report::diagnostic_metrics(&compile_warnings));
+        return Ok((check_report::metrics_json_string(&metrics)?, failed));
     }
+    let bounds = check_report::RuleBounds::of(&topo);
+    let table =
+        check_report::metrics_table(&metrics, &bounds, &topo.piece_name, section.as_deref());
+    Ok((table, failed))
+}
 
-    #[test]
-    fn limits_print_as_written_on_the_rule() {
-        let ceiling = GateBound::Ceiling {
-            max: -1.0,
-            inclusive: false,
-        };
-        let floor = GateBound::Floor {
-            min: 6.0,
-            inclusive: true,
-        };
-        let window = GateBound::Window { min: 6.0, max: 9.0 };
-        assert_eq!(format_bound(GateUnit::DbTp, ceiling), "< -1.00 dBTP");
-        assert_eq!(format_bound(GateUnit::Lu, floor), ">= 6.00 LU");
-        assert_eq!(format_bound(GateUnit::Lu, window), "6.00 LU .. 9.00 LU");
+/// The daemon session the check render runs in. Only the render of an
+/// acoustic check runs in the daemon, so a static check does not look for
+/// one; `--daemon` still requires one.
+fn attach_check_daemon(
+    opts: &CheckOptions<'_>,
+    path: &Path,
+    run_audio: bool,
+) -> Result<Option<Session>> {
+    if run_audio || opts.daemon.mode == DaemonMode::Require {
+        Ok(cli_daemon::attach_render(&opts.daemon, path, "check")?.filter(|_| run_audio))
+    } else {
+        Ok(None)
+    }
+}
 
-        // Looked up by the rule's location; a metric located elsewhere
-        // keeps its threshold.
-        let at = |start| SourceLocation {
-            file: "a.mz".to_owned(),
-            span: muz_types::ByteSpan {
-                start,
-                end: start + 4,
-            },
-        };
-        let mut decl = muz_types::GateDecl::new(
-            "master",
-            vec![GateRule::Lra {
-                bound: window,
-                scope: Default::default(),
-            }],
+/// What performing the parts refuses or changes unasked is reported like a
+/// compile diagnostic: errors stop the check, warnings join the report (and
+/// are printed now when `warnings_to_stderr`).
+fn performance_warnings(
+    ws: &CompiledWorkspace,
+    warnings_to_stderr: bool,
+) -> Result<Vec<Diagnostic>> {
+    let (errors, warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
+        muz_perform::performance_diagnostics(ws)
+            .into_iter()
+            .partition(|d| d.severity == DiagnosticSeverity::Error);
+    if warnings_to_stderr && !warnings.is_empty() {
+        eprintln!("{}", render_diagnostics(&warnings));
+    }
+    if !errors.is_empty() {
+        eprintln!("{}", render_diagnostics(&errors));
+        bail!("performance failed with {} diagnostic(s)", errors.len());
+    }
+    Ok(warnings)
+}
+
+/// The report of a check without a render: every device is built once, as
+/// the render would build it (a missing external asset is a warning, any
+/// other device that cannot be built an error), then the diagnostics, the
+/// rule rows and the summary line.
+fn static_report(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    mut metrics: Vec<GateMetric>,
+    compile_warnings: &mut Vec<Diagnostic>,
+    json: bool,
+) -> Result<(String, bool)> {
+    let (kernel_errors, kernel_warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
+        crate::cli_kernels::kernel_diagnostics(ws, topo, DEFAULT_SAMPLE_RATE)
+            .into_iter()
+            .partition(|d| d.severity == DiagnosticSeverity::Error);
+    compile_warnings.extend(kernel_warnings);
+    compile_warnings.extend(crate::cli_kernels::coverage_diagnostics(ws, topo));
+    let failed =
+        !kernel_errors.is_empty() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
+    if json {
+        metrics.extend(check_report::diagnostic_metrics(compile_warnings));
+        metrics.extend(check_report::diagnostic_metrics(&kernel_errors));
+        return Ok((check_report::metrics_json_string(&metrics)?, failed));
+    }
+    let mut lines = Vec::new();
+    let diagnostics: Vec<Diagnostic> = compile_warnings
+        .iter()
+        .chain(&kernel_errors)
+        .cloned()
+        .collect();
+    if !diagnostics.is_empty() {
+        lines.push(render_diagnostics(&diagnostics));
+    }
+    // Warnings first, then failures, each once.
+    let bounds = check_report::RuleBounds::of(topo);
+    for severity in [GateSeverity::Warn, GateSeverity::Fail] {
+        lines.extend(
+            metrics
+                .iter()
+                .filter(|m| m.severity == severity)
+                .map(|m| check_report::metric_report(m, &bounds)),
         );
-        decl.rule_locations = vec![at(10)];
-        let topology = SessionTopology {
-            gates: vec![decl],
-            ..Default::default()
-        };
-        let bounds = RuleBounds::of(&topology);
-        let mut m = GateMetric::new("lra", "master", 2.0, GateSeverity::Fail);
-        m.threshold = Some(6.0);
-        m.location = Some(at(10));
-        assert_eq!(
-            bounds.limit(&m, GateUnit::Lu).as_deref(),
-            Some("6.00 LU .. 9.00 LU")
-        );
-        m.location = Some(at(20));
-        assert_eq!(bounds.limit(&m, GateUnit::Lu).as_deref(), Some("6.00 LU"));
+    }
+    if !failed {
+        lines.push(static_summary(ws));
+    }
+    Ok((lines.join("\n"), failed))
+}
+
+/// The `ok: ...` line of a static check that passed.
+fn static_summary(ws: &CompiledWorkspace) -> String {
+    let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
+    format!(
+        "ok: {} ({}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {})",
+        ws.topology.piece_name,
+        check_report::counted(ws.loaded_files.len(), "file"),
+        ws.topology.spine.sections.len(),
+        ws.parts.len(),
+        total_voicings,
+        ws.patches.len(),
+        ws.topology.tracks.len(),
+        check_report::counted(
+            check_report::rule_count(&ws.topology, &ws.check_assertions),
+            "check rule"
+        ),
+    )
+}
+
+/// Renders the master, every track stem and the buses acoustic rules measure
+/// (a section exactly, through the checkpoint store), in the daemon when one
+/// is attached, and runs the acoustic checks on the result. A render that
+/// fails as a check (a non-finite sample: `render.non_finite`) adds its row
+/// and leaves no audio to measure. Returns the rendered topology and the
+/// resolved section id.
+fn run_check_render(
+    ws: &CompiledWorkspace,
+    topo: SessionTopology,
+    opts: &CheckOptions<'_>,
+    daemon: Option<&mut Session>,
+    references: &BTreeMap<String, StereoSignal>,
+    metrics: &mut Vec<GateMetric>,
+) -> Result<(SessionTopology, Option<String>)> {
+    let vocals = VocalPolicy {
+        fresh: false,
+        fallback: opts.vocals,
+        ..Default::default()
+    };
+    let bus_targets: BTreeSet<String> = acoustic_bus_targets(&topo).into_iter().collect();
+    let request = match opts.section {
+        Some(section) => RenderRequest::section(section, SectionMode::Exact),
+        None => RenderRequest::full(),
+    }
+    .stems(Selection::All)
+    .buses(Selection::Only(bus_targets))
+    .checkpoints(opts.checkpoints.clone());
+    let resolve = |topo: &SessionTopology| {
+        opts.section
+            .map(|s| muz_render::resolve_section(&topo.spine, s).map(str::to_owned))
+            .transpose()
+            .map_err(render_error)
+    };
+    let mut fallback_parts = 0;
+    let (rendered, topo, section_id) = match daemon {
+        Some(session) => {
+            let section_id = resolve(&topo)?;
+            let rendered = match cli_daemon::render(
+                session,
+                ws,
+                None,
+                vocals,
+                &request,
+                DEFAULT_SAMPLE_RATE,
+            ) {
+                Ok((output, warnings)) => {
+                    fallback_parts = vocal_fallback_parts(warnings.iter().map(|w| &*w.code));
+                    Some(output)
+                }
+                Err(error) => match error.as_failed_check(section_id.as_deref()) {
+                    Some(metric) => {
+                        eprintln!("error[{}]: {error}", error.code());
+                        metrics.push(metric);
+                        None
+                    }
+                    None => return Err(cli_daemon::render_failure(error)),
+                },
+            };
+            (rendered, topo, section_id)
+        }
+        None => {
+            let mut prepared = prepare_render(ws, topo, vocals, true, false, DEFAULT_SAMPLE_RATE)?;
+            fallback_parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
+            let section_id = resolve(&prepared.topology)?;
+            let rendered = match prepared.render(&request) {
+                Ok(output) => Some(output),
+                Err(error) => match error.as_failed_check(section_id.as_deref()) {
+                    Some(metric) => {
+                        eprintln!("error[{}]: {error}", error.code());
+                        metrics.push(metric);
+                        None
+                    }
+                    None => return Err(render_error(error)),
+                },
+            };
+            (rendered, prepared.topology.clone(), section_id)
+        }
+    };
+    if fallback_parts > 0 {
+        metrics.push(vocal_fallback_metric(fallback_parts, section_id.as_deref()));
+    }
+    if let Some(output) = rendered {
+        emit_render_warnings(&output.warnings);
+        measure_check_render(output, &topo, section_id.as_deref(), references, metrics);
+    }
+    Ok((topo, section_id))
+}
+
+/// `--baseline` adds each metric's change from the saved run;
+/// `--save-baseline` writes this run's metrics.
+fn apply_baselines(opts: &CheckOptions<'_>, metrics: &mut Vec<GateMetric>) -> Result<()> {
+    if let Some(bp) = opts.baseline {
+        let raw = std::fs::read_to_string(bp)
+            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
+        let prev = check_report::metrics_from_json(&raw)
+            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
+        attach_baseline_deltas(metrics, &prev);
+    }
+    if let Some(sp) = opts.save_baseline {
+        if let Some(parent) = sp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(sp, check_report::metrics_json_string(metrics)?)?;
+    }
+    Ok(())
+}
+
+/// The score and performance rules and `check <expr>` assertions of `ws`,
+/// judged on the topology that would be rendered.
+pub(crate) fn static_check_metrics(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+) -> Result<Vec<GateMetric>> {
+    // The score rules judge the parts as performed, `with` modifiers included.
+    let performed = muz_gates::performed_parts(ws, &topo.spine)
+        .map_err(|e| anyhow::anyhow!("error[{}]: {e}", e.code()))?;
+    Ok(evaluate_static_checks(&StaticCheckInput {
+        topology: topo,
+        parts: &ws.parts,
+        performed: &performed,
+        assertions: &ws.check_assertions,
+        root_dir: &ws.root_dir,
+    }))
+}
+
+/// The master telemetry rows every acoustic report carries, unless a rule
+/// already measured the same quantity on the master.
+const TELEMETRY_ROWS: [&str; 9] = [
+    "telemetry.lufs",
+    "telemetry.lra",
+    "telemetry.true_peak_dbtp",
+    "telemetry.crest_db",
+    "telemetry.ltas_2k_4k_db",
+    "telemetry.ltas_4k_8k_db",
+    "telemetry.ltas_8k_16k_db",
+    "telemetry.mid_side_db",
+    "telemetry.sub_150hz_corr",
+];
+
+/// Runs the acoustic checks on a check render and appends the master's
+/// telemetry rows.
+fn measure_check_render(
+    output: RenderOutput,
+    topo: &SessionTopology,
+    resolved_section: Option<&str>,
+    references: &BTreeMap<String, StereoSignal>,
+    metrics: &mut Vec<GateMetric>,
+) {
+    let RenderOutput {
+        master: (master_l, master_r),
+        mut stems,
+        buses,
+        ..
+    } = output;
+    // Buses are measured under their bus ids.
+    stems.extend(buses);
+
+    metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+        topology: topo,
+        section: resolved_section,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        master: (&master_l, &master_r),
+        stems: &stems,
+        references,
+    }));
+
+    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
+    let values = [
+        meas.integrated_lufs,
+        meas.lra_lu,
+        meas.true_peak_dbtp,
+        meas.crest_db,
+        meas.ltas_band_db(2_000.0, 4_000.0),
+        meas.ltas_band_db(4_000.0, 8_000.0),
+        meas.ltas_band_db(8_000.0, 16_000.0),
+        meas.mid_side_db,
+        meas.sub_mono_correlation(150.0),
+    ];
+    for (gate_id, value) in TELEMETRY_ROWS.into_iter().zip(values) {
+        if !metrics
+            .iter()
+            .any(|m| m.target == "master" && m.gate_id == gate_id)
+        {
+            let mut row = GateMetric::new(gate_id, "master", value, GateSeverity::Info);
+            row.section = resolved_section.map(str::to_owned);
+            metrics.push(row);
+        }
     }
 }

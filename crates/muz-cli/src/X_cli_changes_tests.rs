@@ -34,8 +34,14 @@ fn op(node: &str, param: &str, from: f32, to: f32) -> ParamOverrideOp {
 }
 
 fn stage(root: &Path, op: ParamOverrideOp) -> String {
-    let out =
-        crate::run_stage_param(root, "probe".into(), op, Some("p.mz".into()), Vec::new()).unwrap();
+    let out = crate::cli_collab::run_stage_param(
+        root,
+        "probe".into(),
+        op,
+        Some("p.mz".into()),
+        Vec::new(),
+    )
+    .unwrap();
     out.strip_prefix("staged change ").unwrap().to_owned()
 }
 
@@ -62,11 +68,11 @@ fn X_cli_changes_list_rebase_and_discard_stale_records() {
     assert!(!listed.contains("stale"), "{listed}");
     assert!(listed.contains("bass_trk gain_db -8 -> -9"), "{listed}");
 
-    crate::run_apply(root, &first).unwrap();
+    crate::cli_collab::run_apply(root, &first).unwrap();
     let listed = list(root, false, false).unwrap();
     assert_eq!(listed.matches(", stale").count(), 2, "{listed}");
     assert!(listed.contains("mz changes rebase"), "{listed}");
-    assert!(crate::run_apply(root, &second).is_err());
+    assert!(crate::cli_collab::run_apply(root, &second).is_err());
 
     let report = rebase(root, &no_daemon(root)).unwrap();
     assert!(report.contains("rebased 1 change(s)"), "{report}");
@@ -78,7 +84,7 @@ fn X_cli_changes_list_rebase_and_discard_stale_records() {
         .find_map(|l| l.trim().strip_prefix(&format!("{second} -> ")))
         .unwrap()
         .to_owned();
-    let applied = crate::run_apply(root, &restaged).unwrap();
+    let applied = crate::cli_collab::run_apply(root, &restaged).unwrap();
     assert!(applied.contains("-> revision 2"), "{applied}");
 
     // Nothing left to rebase but the clash, which still does not apply.
@@ -120,9 +126,9 @@ fn X_cli_reapplying_an_applied_record_says_so() {
     std::fs::write(root.join("p.mz"), PIECE).unwrap();
     let id = stage(root, op("bass_trk", "gain_db", -8.0, -9.0));
     assert_eq!(already_applied(root, &id).unwrap(), None);
-    let first = crate::run_apply(root, &id).unwrap();
+    let first = crate::cli_collab::run_apply(root, &id).unwrap();
     assert!(first.starts_with(&format!("applied change {id} -> revision 1")));
-    let again = crate::run_apply(root, &id).unwrap();
+    let again = crate::cli_collab::run_apply(root, &id).unwrap();
     assert_eq!(
         again,
         format!("change {id} is already applied; nothing to do (revision 1)")
@@ -134,7 +140,7 @@ fn X_cli_a_stage_refusal_for_a_directory_names_the_project() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("p.mz"), PIECE).unwrap();
-    let err = crate::run_stage_param(
+    let err = crate::cli_collab::run_stage_param(
         root,
         "probe".into(),
         op("lead_trk.studio", "cutoff", 900.0, -100.0),
@@ -155,7 +161,7 @@ fn X_cli_request_answers_read_without_debug_formatting() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("p.mz"), PIECE).unwrap();
-    let made = crate::run_request(
+    let made = crate::cli_collab::run_request(
         root,
         Some("which?".into()),
         &["A:first".into(), "B:second".into()],
@@ -172,9 +178,9 @@ fn X_cli_request_answers_read_without_debug_formatting() {
         .next()
         .unwrap()
         .to_owned();
-    let listed = crate::run_request(root, None, &[], None, None, None, false).unwrap();
+    let listed = crate::cli_collab::run_request(root, None, &[], None, None, None, false).unwrap();
     assert!(listed.contains("answers: none"), "{listed}");
-    let answered = crate::run_request(
+    let answered = crate::cli_collab::run_request(
         root,
         None,
         &[],
@@ -188,7 +194,7 @@ fn X_cli_request_answers_read_without_debug_formatting() {
         answered.ends_with(&format!("for request {request}: picked A")),
         "{answered}"
     );
-    let commented = crate::run_request(
+    let commented = crate::cli_collab::run_request(
         root,
         None,
         &[],
@@ -199,7 +205,7 @@ fn X_cli_request_answers_read_without_debug_formatting() {
     )
     .unwrap();
     assert!(commented.ends_with(": comment only"), "{commented}");
-    let listed = crate::run_request(root, None, &[], None, None, None, false).unwrap();
+    let listed = crate::cli_collab::run_request(root, None, &[], None, None, None, false).unwrap();
     assert!(listed.contains("answers: A, comment"), "{listed}");
     for text in [&answered, &commented, &listed] {
         assert!(!text.contains("Some(") && !text.contains("[\""), "{text}");
@@ -211,7 +217,7 @@ fn X_cli_a_record_staged_on_the_whole_project_names_no_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("p.mz"), PIECE).unwrap();
-    let out = crate::run_stage_param(
+    let out = crate::cli_collab::run_stage_param(
         root,
         "probe".into(),
         op("bass_trk", "gain_db", -8.0, -9.0),
@@ -234,7 +240,7 @@ fn X_cli_a_rebase_conflict_reads_its_reason_once() {
     std::fs::write(root.join("p.mz"), PIECE).unwrap();
     let first = stage(root, op("bass_trk", "gain_db", -8.0, -9.0));
     let clash = stage(root, op("bass_trk", "gain_db", -8.0, -10.0));
-    crate::run_apply(root, &first).unwrap();
+    crate::cli_collab::run_apply(root, &first).unwrap();
     let report = rebase(root, &no_daemon(root)).unwrap();
     let line = report
         .lines()

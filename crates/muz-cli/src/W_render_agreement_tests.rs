@@ -1,8 +1,11 @@
 //! The three offline entry points agree: `mz render`, the daemon worker's
 //! render job and the desk's bounce produce the same samples for one piece.
 
-use super::*;
+use crate::cli_render::{RenderArgs, run_render};
 use muz_proto::{DaemonRequest, DaemonResponse};
+use muz_render::DEFAULT_SAMPLE_RATE;
+use muz_score::compile_target;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
 /// Two bars with a tie over the bar line, modifiers, an insert, two tracks

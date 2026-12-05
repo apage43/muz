@@ -1,12 +1,39 @@
 //! `mz eval <file> <expr>`: one expression evaluated in the piece's target
 //! file, printed as `.mz` text or as JSON.
 
+use crate::check_report;
+use crate::cli_check::static_check_metrics;
 use crate::cli_diag::render_diagnostics_with;
+use crate::eval_json::build_eval_json;
+use crate::{compile_or_report, render_diagnostics};
 use anyhow::{Result, bail};
+use muz_render::ensure_renderable_topology;
+use muz_score::ScoreEvent;
 use muz_score::eval::{CurveInterp, CurveVal, DimHint, Value};
 use muz_score::eval_probe::{PROBE_FILE, ProbeOutcome, compile_and_probe};
 use muz_types::{CANONICAL_PPQ, Diagnostic};
-use std::path::Path;
+use muz_types::{DiagnosticSeverity, GateMetric, GateSeverity};
+use std::path::{Path, PathBuf};
+
+/// `mz eval` arguments.
+#[derive(Debug, clap::Args)]
+pub(crate) struct EvalCmd {
+    path: PathBuf,
+    /// Print the value of this expression, evaluated in the piece's file
+    expr: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+/// `mz eval`: one expression's value, or the resolved piece.
+pub(crate) fn run(cmd: EvalCmd) -> Result<()> {
+    let out = match cmd.expr {
+        Some(expr) => run_eval_expr(&cmd.path, &expr, cmd.json)?,
+        None => run_eval(&cmd.path, cmd.json)?,
+    };
+    println!("{out}");
+    Ok(())
+}
 
 /// Renders `diags`, reading `<eval>` spans from the expression text.
 fn render(diags: &[Diagnostic], expr: &str) -> String {
@@ -269,4 +296,114 @@ pub(crate) fn value_json(value: &Value, key: Option<muz_types::KeySignature>) ->
         Value::PatchRef { name, .. } => json!({ "kind": "patch", "name": name }),
         other => json!({ "kind": other.type_name() }),
     }
+}
+
+pub fn run_eval(path: &Path, json: bool) -> Result<String> {
+    let ws = compile_or_report(path)?;
+    // A part that cannot be performed is shown as `mz check` shows it: with its
+    // code and the `with` item that raised it.
+    let perform_errors: Vec<Diagnostic> = muz_perform::performance_diagnostics(&ws)
+        .into_iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .collect();
+    if !perform_errors.is_empty() {
+        eprintln!("{}", render_diagnostics(&perform_errors));
+        bail!(
+            "performance failed with {} diagnostic(s)",
+            perform_errors.len()
+        );
+    }
+    // Failing checks are shown, not enforced: `mz check` is the gate.
+    let topo = ensure_renderable_topology(&ws);
+    let bounds = check_report::RuleBounds::of(&topo);
+    let failing: Vec<GateMetric> = static_check_metrics(&ws, &topo)?
+        .into_iter()
+        .filter(|m| m.severity == GateSeverity::Fail)
+        .collect();
+    if json {
+        let mut payload = build_eval_json(&ws)?;
+        payload["failing_checks"] = check_report::metrics_to_json(&failing)?;
+        return Ok(serde_json::to_string_pretty(&payload)?);
+    }
+
+    let mut out = String::new();
+    let total_end = ws
+        .topology
+        .spine
+        .sections
+        .last()
+        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
+    let total_s = ws.topology.spine.ticks_to_seconds(total_end).0;
+    out.push_str(&format!(
+        "piece: {} ({:.2}s total)\n",
+        ws.topology.piece_name, total_s
+    ));
+    if let Some(key) = ws.topology.spine.key {
+        out.push_str(&format!("key: {:?} {:?}\n", key.root, key.mode));
+    }
+    out.push_str("sections:\n");
+    for sec in &ws.topology.spine.sections {
+        let s0 = ws.topology.spine.ticks_to_seconds(sec.span.start).0;
+        let s1 = ws.topology.spine.ticks_to_seconds(sec.span.end).0;
+        out.push_str(&format!(
+            "  - {:<12} {}/{}  {:.2}s..{:.2}s  ({} chords)\n",
+            sec.id,
+            sec.meter.beats,
+            sec.meter.unit,
+            s0,
+            s1,
+            sec.harmony.len()
+        ));
+    }
+    if !ws.parts.is_empty() {
+        out.push_str("parts:\n");
+        for (id, part) in &ws.parts {
+            let tone_count: usize = part
+                .events
+                .iter()
+                .map(|ev| match ev {
+                    ScoreEvent::Voicing { tones, .. } => tones.len(),
+                })
+                .sum();
+            out.push_str(&format!(
+                "  - {:<14} {} voicings, {} tones, {} syllables\n",
+                id,
+                part.events.len(),
+                tone_count,
+                part.syllables.len()
+            ));
+        }
+    }
+    if !ws.patches.is_empty() {
+        out.push_str("patches:\n");
+        for (name, cp) in &ws.patches {
+            out.push_str(&format!(
+                "  - {:<14} {} ops, {} state slots, {} delay slots\n",
+                name,
+                cp.program.ops.len(),
+                cp.program.state_f32_slots,
+                cp.program.delay_line_slots
+            ));
+        }
+    }
+    if !ws.topology.tracks.is_empty() {
+        out.push_str("tracks:\n");
+        for tr in &ws.topology.tracks {
+            out.push_str(&format!(
+                "  - {:<14} -> {} @ {:+.1}dB ({} inserts)\n",
+                tr.track_id,
+                tr.output_bus,
+                tr.send_gain_db,
+                tr.insert_nodes.len()
+            ));
+        }
+    }
+    if !failing.is_empty() {
+        out.push_str("failing checks:\n");
+        for m in &failing {
+            out.push_str(&check_report::metric_report(m, &bounds));
+            out.push('\n');
+        }
+    }
+    Ok(out.trim_end().to_owned())
 }

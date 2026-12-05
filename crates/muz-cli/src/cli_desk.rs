@@ -1,0 +1,100 @@
+//! `mz desk`: launch the companion UI, or run its headless
+//! `--check-render` / `--check-engine` checks.
+
+use crate::render_profile;
+use anyhow::{Result, bail};
+use muzdesk::{DeskLaunchOptions, run_check_engine, run_desk};
+use std::path::{Path, PathBuf};
+
+/// `mz desk` arguments.
+#[derive(Debug, clap::Args)]
+pub(crate) struct DeskCmd {
+    path: Option<PathBuf>,
+    #[arg(long)]
+    check_render: Option<PathBuf>,
+    #[arg(long)]
+    scene: Option<String>,
+    #[arg(long)]
+    check_engine: bool,
+    #[arg(long, default_value = "1680x980")]
+    size: String,
+    #[arg(long)]
+    silent: bool,
+    /// Play the desk keyboard from hardware MIDI: every hardware port, or the ports
+    /// whose name contains SOURCE
+    #[arg(long, value_name = "SOURCE", num_args = 0..=1, default_missing_value = "")]
+    midi_in: Option<String>,
+    /// Keep plugin renders in the desk process instead of the project's `mz-daemon`
+    #[arg(long)]
+    no_daemon: bool,
+}
+
+/// `mz desk`: the companion UI, or one of its headless checks.
+pub(crate) fn run(cmd: DeskCmd) -> Result<()> {
+    let (w, h) = parse_viewport_size(&cmd.size)?;
+    let check_engine = cmd.check_engine;
+    let opts = DeskLaunchOptions {
+        project_path: cmd.path.map(|p| p.to_string_lossy().into_owned()),
+        check_render_out: cmd
+            .check_render
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        scene: cmd.scene,
+        check_engine,
+        silent: cmd.silent || cmd.check_render.is_some() || check_engine,
+        viewport: (w, h),
+        scale: 1.0,
+        midi_input: cmd
+            .midi_in
+            .as_deref()
+            .map(muzdesk::MidiInputOptions::from_source_spec),
+        daemon: !cmd.no_daemon,
+    };
+    let profile = std::env::var("MZ_PROFILE");
+    if check_engine && matches!(profile.as_deref(), Ok("full" | "audition")) {
+        let path = opts.project_path.as_deref().map(Path::new);
+        let (ws, _, _) = muzdesk::engine::compile_default_or_target(path);
+        let profile = muzdesk::engine::profile_workspace(ws, profile.as_deref() == Ok("audition"))?;
+        render_profile::report_desk(profile);
+    } else if check_engine {
+        let rep = run_check_engine(&opts)?;
+        println!(
+            "desk check-engine ok: piece=`{}` frames={} master_peak={:.3} strip_peak={:.3} loop_wrap={} noodle_peak={:.3} cas_rev={} abx={} snd_fds={}",
+            rep.piece_name,
+            rep.frames_advanced,
+            rep.master_peak,
+            rep.max_strip_peak,
+            rep.loop_wrapped,
+            rep.paused_noodle_peak,
+            rep.cas_revision_after,
+            rep.abx_switched,
+            rep.snd_fd_count,
+        );
+    } else if let Some(report) = run_desk(opts)?
+        && let Some(out) = &cmd.check_render
+    {
+        println!(
+            "desk check-render ok: {}x{} scene=`{}` ({:?}, {} UI instances) -> {}",
+            report.width,
+            report.height,
+            report.scene,
+            report.backend,
+            report.instance_count,
+            out.display()
+        );
+    }
+    Ok(())
+}
+
+fn parse_viewport_size(spec: &str) -> Result<(u32, u32)> {
+    let (w_str, h_str) = spec
+        .split_once('x')
+        .or_else(|| spec.split_once('X'))
+        .ok_or_else(|| anyhow::anyhow!("invalid `--size {spec}` (expected WxH, e.g. 1680x980)"))?;
+    let w: u32 = w_str.parse()?;
+    let h: u32 = h_str.parse()?;
+    if w < 320 || h < 240 {
+        bail!("viewport `--size {spec}` too small (minimum 320x240)");
+    }
+    Ok((w, h))
+}

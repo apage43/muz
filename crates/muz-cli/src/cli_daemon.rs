@@ -8,7 +8,8 @@
 //! after the render (files, reports, measurements) is shared. An apply through the daemon is
 //! fenced by its edit lease.
 
-use crate::{Coded, HasCode, render_diagnostics};
+use crate::errors::{Coded, HasCode};
+use crate::render_diagnostics;
 use anyhow::Result;
 use muz_kernels::builtin_device_specs;
 use muz_plugins::PluginParamSummary;
@@ -143,14 +144,14 @@ pub(crate) fn attach_edit(
 /// in-process.
 pub(crate) fn apply(choice: &DaemonChoice, root: &Path, change_ulid: &str) -> Result<String> {
     let Some(mut session) = attach_edit(choice, root, "apply")? else {
-        return crate::run_apply(root, change_ulid);
+        return crate::cli_collab::run_apply(root, change_ulid);
     };
     if let Some(report) = crate::cli_changes::already_applied(root, change_ulid)? {
         return Ok(report);
     }
     let t0 = std::time::Instant::now();
     let revision = session.apply_change(change_ulid)?;
-    Ok(crate::apply_report(change_ulid, revision, t0))
+    Ok(crate::cli_collab::apply_report(change_ulid, revision, t0))
 }
 
 /// `mz devices inspect`: an external plugin is loaded in a daemon worker when a daemon runs,
@@ -167,12 +168,12 @@ pub(crate) fn devices_inspect(
     // A built-in device loads nothing, so it does not look for a daemon unless `--daemon`
     // requires one.
     if builtin && choice.mode != DaemonMode::Require {
-        return crate::run_devices_inspect(alias_or_path, json);
+        return crate::cli_devices::run_devices_inspect(alias_or_path, json);
     }
     let session = attach::attach(choice, AttachScope::Any, &label("devices inspect"))
         .map_err(attach_error)?;
     let Some(mut session) = session.filter(|_| !builtin) else {
-        return crate::run_devices_inspect(alias_or_path, json);
+        return crate::cli_devices::run_devices_inspect(alias_or_path, json);
     };
     match attach::inspect_plugin(&mut session, alias_or_path) {
         Ok(inspection) => {
@@ -189,7 +190,7 @@ pub(crate) fn devices_inspect(
                     is_stepped: p.is_stepped,
                 })
                 .collect();
-            crate::format_plugin_inspection(
+            crate::cli_devices::format_plugin_inspection(
                 alias_or_path,
                 &inspection.path,
                 &inspection.format,

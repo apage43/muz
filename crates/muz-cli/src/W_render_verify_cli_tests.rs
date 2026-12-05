@@ -1,7 +1,13 @@
 //! Variations on the CLI's render fixes: section-only and named-section check
 //! scopes, and stems of a middle section in both formats.
 
-use super::*;
+use crate::cli_check::{CheckOptions, run_check_with_options};
+use crate::cli_render::{RenderArgs, run_render};
+use crate::cli_stems::{StemArgs, StemFormat, run_stems};
+use muz_kernels::write_wav_stereo;
+use muz_render::{Checkpoints, RenderError};
+use muz_types::{GateMetric, GateSeverity};
+use std::path::{Path, PathBuf};
 
 fn read_wav(path: &Path) -> (Vec<f32>, Vec<f32>) {
     let mut reader = hound::WavReader::open(path).unwrap();
@@ -43,7 +49,7 @@ fn lufs_rows(piece: &Path, section: Option<&str>, store: &Path) -> (Vec<GateMetr
         },
     )
     .unwrap();
-    let rows: Vec<GateMetric> = crate::cli_check::metrics_from_json(&json).unwrap();
+    let rows: Vec<GateMetric> = crate::check_report::metrics_from_json(&json).unwrap();
     (
         rows.into_iter()
             .filter(|m| m.target == "master" && m.gate_id == "lufs")
@@ -181,7 +187,7 @@ fn non_finite_audio_fails_render_with_its_source_and_fails_check() {
     )
     .unwrap_err();
     let Some(RenderError::NonFinite { frame, source, .. }) = error
-        .downcast_ref::<crate::Coded<RenderError>>()
+        .downcast_ref::<crate::errors::Coded<RenderError>>()
         .map(|c| &c.0)
     else {
         panic!("{error:#}");
@@ -205,7 +211,7 @@ fn non_finite_audio_fails_render_with_its_source_and_fails_check() {
         )
         .expect("a check reports the render failure as a failed check");
         assert!(failed);
-        let rows: Vec<GateMetric> = crate::cli_check::metrics_from_json(&json).unwrap();
+        let rows: Vec<GateMetric> = crate::check_report::metrics_from_json(&json).unwrap();
         let row = rows
             .iter()
             .find(|m| m.gate_id == "render.non_finite")

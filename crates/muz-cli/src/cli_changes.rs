@@ -43,16 +43,19 @@ pub(crate) enum ChangesCommand {
 
 pub(crate) fn run(action: ChangesCommand) -> Result<String> {
     match action {
-        ChangesCommand::List { path, all, json } => {
-            list(&crate::resolve_collab_root(path.as_deref())?, all, json)
-        }
+        ChangesCommand::List { path, all, json } => list(
+            &crate::cli_collab::resolve_collab_root(path.as_deref())?,
+            all,
+            json,
+        ),
         ChangesCommand::Rebase { path, daemon } => rebase(
-            &crate::resolve_collab_root(path.as_deref())?,
+            &crate::cli_collab::resolve_collab_root(path.as_deref())?,
             &daemon.choice(),
         ),
-        ChangesCommand::Discard { change_ulid, path } => {
-            discard(&crate::resolve_collab_root(path.as_deref())?, &change_ulid)
-        }
+        ChangesCommand::Discard { change_ulid, path } => discard(
+            &crate::cli_collab::resolve_collab_root(path.as_deref())?,
+            &change_ulid,
+        ),
     }
 }
 

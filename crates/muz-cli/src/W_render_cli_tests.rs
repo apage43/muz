@@ -1,6 +1,13 @@
 //! `mz render`, `mz stems` and `mz check --audio` through muz-render.
 
-use super::*;
+use crate::cli_check::{CheckOptions, run_check_with_options};
+use crate::cli_render::{RenderArgs, run_render};
+use crate::cli_stems::{StemArgs, StemFormat, run_stems};
+use muz_kernels::write_wav_stereo;
+use muz_render::{Checkpoints, RenderError};
+use muz_types::{GateMetric, GateSeverity};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 const RATE: u32 = 48_000;
 
@@ -168,7 +175,7 @@ fn unknown_sections_are_typed_errors() {
     assert!(
         matches!(
             error
-                .downcast_ref::<crate::Coded<RenderError>>()
+                .downcast_ref::<crate::errors::Coded<RenderError>>()
                 .map(|c| &c.0),
             Some(RenderError::UnknownSection { .. })
         ),
@@ -211,7 +218,10 @@ fn check(piece: &Path, section: Option<&str>, checkpoints: &Path) -> (Vec<GateMe
         },
     )
     .unwrap();
-    (crate::cli_check::metrics_from_json(&json).unwrap(), failed)
+    (
+        crate::check_report::metrics_from_json(&json).unwrap(),
+        failed,
+    )
 }
 
 fn row<'a>(rows: &'a [GateMetric], target: &str, gate: &str) -> Option<&'a GateMetric> {
@@ -324,7 +334,7 @@ fn stems_export_selected_targets_sections_and_formats() {
     let error = stems(&full_dir, &only(&["drums"]), None, StemFormat::Both).unwrap_err();
     assert!(
         matches!(
-            error.downcast_ref::<crate::Coded<RenderError>>().map(|c| &c.0),
+            error.downcast_ref::<crate::errors::Coded<RenderError>>().map(|c| &c.0),
             Some(RenderError::UnknownCapture { name, .. }) if name == "drums"
         ),
         "{error:#}"
