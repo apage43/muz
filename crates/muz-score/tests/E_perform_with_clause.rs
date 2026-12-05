@@ -41,10 +41,10 @@ fn with_error(with: &str) -> (String, String) {
 
 #[test]
 fn a_with_item_that_is_not_a_modifier_is_an_error() {
-    assert_eq!(with_error("swing(62%), 42"), ("E0355".into(), "42".into()));
+    assert_eq!(with_error("swing(62%), 42"), ("E0353".into(), "42".into()));
     assert_eq!(
         with_error("swing(62%), \"loud\""),
-        ("E0355".into(), "\"loud\"".into())
+        ("E0353".into(), "\"loud\"".into())
     );
     // A record is a set of vocal synthesis options; any other key is a mistake.
     assert_eq!(
@@ -58,49 +58,50 @@ fn modifier_arguments_are_checked_by_name_count_and_unit() {
     let item = |text: &str| text.to_owned();
     assert_eq!(
         with_error("humanize(tmie = 30ms)"),
-        ("E0356".into(), item("humanize(tmie = 30ms)"))
+        ("E0323".into(), item("humanize(tmie = 30ms)"))
     );
     assert_eq!(
         with_error("humanize(time = 3ms, time = 4ms)"),
-        ("E0356".into(), item("humanize(time = 3ms, time = 4ms)"))
+        ("E0324".into(), item("humanize(time = 3ms, time = 4ms)"))
     );
     assert_eq!(
         with_error("humanize(3ms, time = 4ms)"),
-        ("E0356".into(), item("humanize(3ms, time = 4ms)"))
+        ("E0324".into(), item("humanize(3ms, time = 4ms)"))
     );
     assert_eq!(
         with_error("swing(62%, 0.5beats, 3)"),
-        ("E0356".into(), item("swing(62%, 0.5beats, 3)"))
+        ("E0325".into(), item("swing(62%, 0.5beats, 3)"))
     );
     // Beats must not leak into a time as raw ticks, nor a level into a ratio.
     assert_eq!(
         with_error("displace(0.5beats)"),
-        ("E0357".into(), item("displace(0.5beats)"))
+        ("E0346".into(), item("displace(0.5beats)"))
     );
     assert_eq!(
         with_error("humanize(time = 3ms, vel = -6dB)"),
-        ("E0357".into(), item("humanize(time = 3ms, vel = -6dB)"))
+        ("E0346".into(), item("humanize(time = 3ms, vel = -6dB)"))
     );
     assert_eq!(
         with_error("humanize(time = \"tight\")"),
-        ("E0357".into(), item("humanize(time = \"tight\")"))
+        ("E0327".into(), item("humanize(time = \"tight\")"))
     );
     assert_eq!(
         with_error("roll(2.5)"),
-        ("E0357".into(), item("roll(2.5)"))
+        ("E0347".into(), item("roll(2.5)"))
     );
     assert_eq!(
         with_error("strum(\"sideways\", 4ms)"),
-        ("E0357".into(), item("strum(\"sideways\", 4ms)"))
+        ("E0327".into(), item("strum(\"sideways\", 4ms)"))
     );
     // An unknown name, as a modifier or as an argument, is never dropped or defaulted.
     // Which error it is depends on how the evaluator reads unknown names.
     let (code, at) = with_error("swing(62%), bogus_modifier(3)");
-    assert!(matches!(code.as_str(), "E0355" | "E0359"), "{code}");
+    assert_eq!(code, "E0321");
     assert_eq!(at, "bogus_modifier(3)");
+    // The evaluator points at the innermost failure: the unbound name itself.
     let (code, at) = with_error("humanize(time = nosuchname)");
-    assert!(matches!(code.as_str(), "E0357" | "E0359"), "{code}");
-    assert_eq!(at, "humanize(time = nosuchname)");
+    assert_eq!(code, "E0320");
+    assert_eq!(at, "nosuchname");
 }
 
 #[test]
@@ -114,15 +115,17 @@ fn out_of_range_values_are_errors_not_clamps() {
         "pedal(cc = 200)",
         "pedal(level = 150%)",
         "rubato(20ms, 0beats)",
-        // Not finite: this used to switch off every timing modifier of the part.
-        "displace(exp(1000))",
     ] {
         let found = errors(&part_with(with));
         assert_eq!(found.len(), 1, "`{with}`: {found:#?}");
-        assert_eq!(found[0].0, "E0358", "`{with}`: {found:#?}");
+        assert_eq!(found[0].0, "E0347", "`{with}`: {found:#?}");
     }
+    // Not finite: this used to switch off every timing modifier of the part.
+    let found = errors(&part_with("displace(exp(1000))"));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].0, "E0335", "{found:#?}");
     let (_, message, _) = errors(&part_with("swing(162%)")).remove(0);
-    assert_eq!(message, "`swing` argument `ratio` is 1.62; expected 0 to 1");
+    assert_eq!(message, "`swing` `ratio` must be between 0 and 1, found 1.62");
 }
 
 #[test]
@@ -176,12 +179,12 @@ fn a_pattern_with_call_rejects_what_is_not_a_modifier() {
     let src = format!("{HEAD}part lead in a : Poly = seq([note(C4, 1beats)]).with(42)\n");
     let found = errors(&src);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert!(found[0].1.contains("not a modifier"), "{found:#?}");
+    assert!(found[0].1.contains("expects a modifier"), "{found:#?}");
 
     let src = format!("{HEAD}part lead in a : Poly = seq([note(C4, 1beats)]).with(swing(162%))\n");
     let found = errors(&src);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert!(found[0].1.contains("`swing` argument `ratio`"), "{found:#?}");
+    assert!(found[0].1.contains("`swing` `ratio`"), "{found:#?}");
 }
 
 #[test]
@@ -300,25 +303,25 @@ fn an_undefined_or_empty_automation_curve_is_an_error() {
     };
     // A misspelled curve function must not pass as "no automation".
     let (code, at) = one("automate t.instrument.cutoff_hz = no_such_function([[0, 0.0], [4, -12.0]])");
-    assert!(code == "E0350" || code == "E0351", "{code}");
+    assert_eq!(code, "E0321");
     assert_eq!(at, "no_such_function([[0, 0.0], [4, -12.0]])");
 
     assert_eq!(
         one("automate t.instrument.cutoff_hz = curve([])"),
-        ("E0352".into(), "curve([])".into())
+        ("E0339".into(), "curve([])".into())
     );
     assert_eq!(
         one("automate t.instrument.cutoff_hz = 800Hz"),
-        ("E0351".into(), "800Hz".into())
+        ("E0338".into(), "800Hz".into())
     );
     // A ramp endpoint that is not a number used to fall back to 0 or 1.
     assert_eq!(
         one("fn closed() = \"closed\"\nautomate t.instrument.cutoff_hz: closed() -> 1kHz linear"),
-        ("E0353".into(), "closed()".into())
+        ("E0327".into(), "closed()".into())
     );
     assert_eq!(
         one("fn pair() = [200Hz, 1kHz]\nautomate t.instrument.cutoff_hz: 200Hz -> pair() smooth"),
-        ("E0353".into(), "pair()".into())
+        ("E0338".into(), "pair()".into())
     );
 }
 
@@ -331,16 +334,16 @@ fn a_malformed_curve_is_an_error_not_a_silent_default() {
     };
     // A misspelled interpolation used to fall back to `linear`.
     let (code, message) = one("automate t.instrument.cutoff_hz = curve([[0, 200], [4, 900]], \"smoth\")");
-    assert_eq!(code, "E0350");
-    assert!(message.contains("\"smoth\""), "{message}");
+    assert_eq!(code, "E0327");
+    assert!(message.contains("interp"), "{message}");
     // A point that is not a pair of numbers used to be skipped or read as zero.
     assert_eq!(
         one("automate t.instrument.cutoff_hz = curve([[0, 200], [4]])").0,
-        "E0350"
+        "E0327"
     );
     assert_eq!(
         one("automate t.instrument.cutoff_hz = curve([[0, 200], [4, \"high\"]])").0,
-        "E0350"
+        "E0327"
     );
     assert_eq!(
         one("automate t.instrument.cutoff_hz = curve([[4, 200], [0, 900]])").0,
@@ -349,11 +352,11 @@ fn a_malformed_curve_is_an_error_not_a_silent_default() {
     // Positions are beats; seconds would be read as beats.
     assert_eq!(
         one("automate t.instrument.cutoff_hz = curve([[0s, 200], [2s, 900]])").0,
-        "E0354"
+        "E0346"
     );
     assert_eq!(
         one("automate t.instrument.cutoff_hz in a [bars 2..2]: 200Hz -> 1kHz").0,
-        "E0354"
+        "E0344"
     );
 }
 
@@ -406,12 +409,16 @@ fn strum_direction_is_a_word_even_when_up_and_down_are_bound() {
             step_s: 0.005
         }]
     );
-    // Through a pattern's `.with(...)` the word is still evaluated; a binding of that name
-    // is then an error rather than a strum in the other direction.
+    // Through a pattern's `.with(...)` the word is read from the syntax as well, so the
+    // binding cannot turn it into a strum in the other direction.
     let src = format!(
         "{HEAD}fn up(x) = x\npart lead in a : Poly = chord([C4, E4, G4], 4beats).with(strum(up 5ms))\n"
     );
-    let found = errors(&src);
-    assert_eq!(found.len(), 1, "{found:#?}");
-    assert!(found[0].1.contains("expects `up` or `down`"), "{found:#?}");
+    assert_eq!(
+        compile(&src).part_performance["lead"].scopes[0].modifiers,
+        vec![PerformModifier::Strum {
+            direction: muz_types::StrumDirection::Up,
+            step_s: 0.005
+        }]
+    );
 }

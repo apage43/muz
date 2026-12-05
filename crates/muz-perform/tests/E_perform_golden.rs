@@ -277,7 +277,7 @@ fn wide(modifiers: Vec<PerformModifier>) -> PartPerformanceData {
 const PIECE: &str = r#"piece golden
 meter 4/4, b: 3/4
 tempo 120bpm
-form a:2 b:1 a:1
+form a:2 b:1 a:2
 part lead in a : Poly {
   score { | c4:e d4:e e4:q [c4 e4 g4]:h | g4:e. a4:s b4:q r:q c5:q | }
   with swing(62%), accent_bar_start(10%), displace(3ms)

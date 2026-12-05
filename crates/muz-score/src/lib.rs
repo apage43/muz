@@ -21,7 +21,7 @@ pub use lens::{
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use perf_meta::{
-    CheckAssertionResult, ExpressCurve, ModifierArgKind, ModifierError, ModifierScope,
+    CheckAssertionResult, ExpressCurve, ModifierError, ModifierScope,
     PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta, articulation_effect,
     expression_lane_slot,
 };

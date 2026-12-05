@@ -193,7 +193,7 @@ impl Evaluator {
         const SCALE: Arg = Arg::Ratio(0.0, 2.0);
         const LEVEL: Arg = Arg::Ratio(0.0, 1.0);
         let n = name;
-        Ok(match name {
+        let modifier = match name {
             "gate" => PerformModifier::Gate {
                 ratio: self.modifier_value(
                     n,
@@ -288,9 +288,10 @@ impl Evaluator {
                     LEVEL,
                     0.6,
                 )?,
+                // Ranges the performance layer cannot honour are rejected by
+                // `PerformModifier::check`, never clamped here.
                 grid_beats: self
-                    .modifier_value(n, pos, named, Some(1), &["grid"], Arg::Beats, 0.5)?
-                    .max(0.0625),
+                    .modifier_value(n, pos, named, Some(1), &["grid"], Arg::Beats, 0.5)?,
             },
             "groove" => PerformModifier::Groove {
                 timing_offsets_s: self.modifier_list(
@@ -307,8 +308,7 @@ impl Evaluator {
                     .map(|v| v as f32)
                     .collect(),
                 grid_beats: self
-                    .modifier_value(n, pos, named, Some(2), &["grid"], Arg::Beats, 0.25)?
-                    .max(0.0625),
+                    .modifier_value(n, pos, named, Some(2), &["grid"], Arg::Beats, 0.25)?,
             },
             "displace" | "pocket" => PerformModifier::Displace {
                 offset_s: self.modifier_value(
@@ -332,8 +332,7 @@ impl Evaluator {
                     0.025,
                 )?,
                 period_beats: self
-                    .modifier_value(n, pos, named, Some(1), &["period"], Arg::Beats, 8.0)?
-                    .max(0.25),
+                    .modifier_value(n, pos, named, Some(1), &["period"], Arg::Beats, 8.0)?,
             },
             "flam" => PerformModifier::Flam {
                 grace_offset_s: self.modifier_value(
@@ -507,6 +506,25 @@ impl Evaluator {
                 boost: self.modifier_value(n, pos, named, Some(0), &["boost"], LEVEL, 0.12)? as f32,
             },
             other => unreachable!("`{other}` is listed in MODIFIER_NAMES"),
-        })
+        };
+        // What the performance layer cannot honour as written (a zero grid,
+        // a negative time) is an error here too, never clamped.
+        match modifier.check() {
+            Ok(()) => Ok(modifier),
+            Err(crate::perf_meta::ModifierError::OutOfRange {
+                modifier,
+                arg,
+                value,
+                min,
+                max,
+            }) => self.fail(EvalErrorKind::ArgumentRange {
+                callee: modifier.to_owned(),
+                name: arg.to_owned(),
+                value,
+                min,
+                max,
+            }),
+            Err(other) => Err(other.to_string()),
+        }
     }
 }

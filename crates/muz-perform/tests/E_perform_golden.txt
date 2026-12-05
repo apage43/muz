@@ -3079,13 +3079,25 @@ part keys
   tone 64 v65 [10560000..12480000] on=5.5 off=6.42 p=48.0 vel=0.4 tie=None
   tone 66 v65 [10560000..12480000] on=5.5 off=6.42 p=52.0 vel=0.4 tie=None
   tone 67 v65 [10560000..12480000] on=5.5 off=6.42 p=55.0 vel=0.4 tie=None
-  tone 68 v69 [12480000..14400000] on=6.48 off=6.5 p=50.0 vel=0.4 tie=None
-  tone 70 v71 [12480000..14400000] on=6.48 off=6.5 p=53.0 vel=0.4 tie=None
-  tone 72 v73 [12480000..14400000] on=6.48 off=6.5 p=57.0 vel=0.4 tie=None
-  tone 74 v75 [12480000..14400000] on=6.5 off=7.42 p=50.0 vel=0.8 tie=None
-  tone 76 v75 [12480000..14400000] on=6.5 off=7.42 p=53.0 vel=0.8 tie=None
-  tone 77 v75 [12480000..14400000] on=6.5 off=7.42 p=57.0 vel=0.8 tie=None
-  allocations [(0, false), (1, false), (2, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (11, false), (12, false), (13, false), (14, false), (15, false), (0, false), (2, false), (4, false), (1, false), (3, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (11, false), (12, false), (13, false), (14, false), (0, false), (2, false), (15, false), (1, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (11, false), (12, false)]
+  tone 68 v69 [12480000..14400000] on=6.48 off=6.5 p=50.0 vel=0.26666668 tie=None
+  tone 70 v71 [12480000..14400000] on=6.48 off=6.5 p=53.0 vel=0.26666668 tie=None
+  tone 72 v73 [12480000..14400000] on=6.48 off=6.5 p=57.0 vel=0.26666668 tie=None
+  tone 74 v75 [12480000..14400000] on=6.5 off=7.42 p=50.0 vel=0.53333336 tie=None
+  tone 76 v75 [12480000..14400000] on=6.5 off=7.42 p=53.0 vel=0.53333336 tie=None
+  tone 77 v75 [12480000..14400000] on=6.5 off=7.42 p=57.0 vel=0.53333336 tie=None
+  tone 78 v79 [14400000..15360000] on=7.48 off=7.5 p=52.0 vel=0.33333334 tie=None
+  tone 80 v81 [14400000..15360000] on=7.48 off=7.5 p=55.0 vel=0.33333334 tie=None
+  tone 82 v83 [14400000..15360000] on=7.48 off=7.5 p=59.0 vel=0.33333334 tie=None
+  tone 84 v85 [14400000..15360000] on=7.5 off=7.96 p=52.0 vel=0.6666667 tie=None
+  tone 86 v85 [14400000..15360000] on=7.5 off=7.96 p=55.0 vel=0.6666667 tie=None
+  tone 87 v85 [14400000..15360000] on=7.5 off=7.96 p=59.0 vel=0.6666667 tie=None
+  tone 88 v89 [16320000..18240000] on=8.48 off=8.5 p=48.0 vel=0.4 tie=None
+  tone 90 v91 [16320000..18240000] on=8.48 off=8.5 p=52.0 vel=0.4 tie=None
+  tone 92 v93 [16320000..18240000] on=8.48 off=8.5 p=55.0 vel=0.4 tie=None
+  tone 94 v95 [16320000..18240000] on=8.5 off=9.42 p=48.0 vel=0.8 tie=None
+  tone 96 v95 [16320000..18240000] on=8.5 off=9.42 p=52.0 vel=0.8 tie=None
+  tone 97 v95 [16320000..18240000] on=8.5 off=9.42 p=55.0 vel=0.8 tie=None
+  allocations [(0, false), (1, false), (2, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (11, false), (12, false), (13, false), (14, false), (15, false), (0, false), (2, false), (4, false), (1, false), (3, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (11, false), (12, false), (13, false), (14, false), (0, false), (2, false), (15, false), (1, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (11, false), (12, false), (13, false), (14, false), (0, false), (2, false), (1, false), (3, false), (15, false), (4, false), (5, false), (6, false), (7, false), (8, false)]
   gesture 0.0 ControlChange { cc: 64, value: 0.9 }
   gesture 0.97 ControlChange { cc: 64, value: 0.0 }
   gesture 1.0 ControlChange { cc: 64, value: 0.9 }
@@ -3097,7 +3109,11 @@ part keys
   gesture 5.5 ControlChange { cc: 64, value: 0.9 }
   gesture 6.47 ControlChange { cc: 64, value: 0.0 }
   gesture 6.5 ControlChange { cc: 64, value: 0.9 }
-  gesture 7.42 ControlChange { cc: 64, value: 0.0 }
+  gesture 7.47 ControlChange { cc: 64, value: 0.0 }
+  gesture 7.5 ControlChange { cc: 64, value: 0.9 }
+  gesture 8.47 ControlChange { cc: 64, value: 0.0 }
+  gesture 8.5 ControlChange { cc: 64, value: 0.9 }
+  gesture 9.42 ControlChange { cc: 64, value: 0.0 }
   warning clamped flam 0.02
   warning clamped flam 0.02
   warning clamped flam 0.02
@@ -3124,7 +3140,11 @@ part lead
   tone 36 v37 [12480000..14400000] on=6.503 off=7.423 p=60.0 vel=0.8 tie=None
   tone 38 v37 [12480000..14400000] on=6.503 off=7.423 p=64.0 vel=0.8 tie=None
   tone 39 v37 [12480000..14400000] on=6.503 off=7.423 p=67.0 vel=0.8 tie=None
-  allocations [(0, false), (1, false), (2, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (10, true), (10, true), (10, true), (10, true), (10, true), (11, false), (12, false), (13, false), (14, false), (15, false), (0, false)]
+  tone 40 v41 [14400000..15120000] on=7.503 off=7.848000000000001 p=67.0 vel=0.90000004 tie=None
+  tone 42 v43 [15120000..15360000] on=7.878 off=7.993 p=69.0 vel=0.8 tie=None
+  tone 44 v45 [15360000..16320000] on=8.003 off=8.463000000000001 p=71.0 vel=0.8 tie=None
+  tone 46 v47 [17280000..18240000] on=9.003 off=9.463000000000001 p=72.0 vel=0.8 tie=None
+  allocations [(0, false), (1, false), (2, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false), (10, true), (10, true), (10, true), (10, true), (10, true), (11, false), (12, false), (13, false), (14, false), (15, false), (0, false), (1, false), (2, false), (3, false), (4, false)]
   gesture 4.12 PitchBend { semitones: 0.0 }
   gesture 4.1450000000000005 PitchBend { semitones: 0.029462783 }
   gesture 4.170000000000001 PitchBend { semitones: 0.083333336 }

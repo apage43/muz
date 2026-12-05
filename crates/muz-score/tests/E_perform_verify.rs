@@ -34,24 +34,25 @@ fn compile(src: &str) -> CompiledWorkspace {
 fn a_non_modifier_inside_a_with_list_is_an_error() {
     assert_eq!(
         errors(&part_with("[swing(62%), 42]")),
-        [("E0355".to_owned(), "[swing(62%), 42]".to_owned())]
+        [("E0353".to_owned(), "[swing(62%), 42]".to_owned())]
     );
     assert_eq!(
         errors(&format!("fn tight() = 42\n{}", part_with("tight()"))),
-        [("E0355".to_owned(), "tight()".to_owned())]
+        [("E0353".to_owned(), "tight()".to_owned())]
     );
 }
 
 #[test]
 fn block_gate_and_ratio_ranges_are_errors() {
-    for with in ["gate(120%)", "gate(3%)", "humanize(vel = 200%)", "flam(30ms, -10%)"] {
+    // A block gate beyond the written length is the clause's own range check.
+    for with in ["gate(120%)", "gate(3%)"] {
         let found = errors(&part_with(with));
         assert_eq!(found, [("E0358".to_owned(), with.to_owned())], "`{with}`");
     }
-    assert_eq!(
-        errors(&part_with("humanize(seed = 1.5)")),
-        [("E0357".to_owned(), "humanize(seed = 1.5)".to_owned())]
-    );
+    for with in ["humanize(vel = 200%)", "flam(30ms, -10%)", "humanize(seed = 1.5)"] {
+        let found = errors(&part_with(with));
+        assert_eq!(found, [("E0347".to_owned(), with.to_owned())], "`{with}`");
+    }
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn an_override_clause_error_is_reported_once() {
     let src = format!(
         "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n}}\noverride a / lead [bars 1..2] {{\n  score {{ | c5:h d5:h | }}\n  with swing(162%)\n}}\n"
     );
-    assert_eq!(errors(&src), [("E0358".to_owned(), "swing(162%)".to_owned())]);
+    assert_eq!(errors(&src), [("E0347".to_owned(), "swing(162%)".to_owned())]);
 }
 
 const TRACK: &str = "part lead in a : Poly {\n  score { | c4:w | }\n}\ntrack t = lead -> synth.studio() -> master\n";
@@ -77,7 +78,7 @@ fn automation_in_an_unknown_section_or_occurrence_is_an_error() {
     ] {
         let found = errors(&automate(HEAD, line));
         assert_eq!(found.len(), 1, "`{line}`: {found:#?}");
-        assert_eq!(found[0].0, "E0354", "`{line}`: {found:#?}");
+        assert_eq!(found[0].0, "E0343", "`{line}`: {found:#?}");
         assert!(line.contains(&found[0].1), "`{line}`: span {:?}", found[0].1);
     }
 }
@@ -100,7 +101,7 @@ fn curve_positions_are_read_in_one_unit() {
     let line = "automate t.instrument.cutoff_hz = curve([[0beats, 200Hz], [2s, 1kHz]])";
     let found = errors(&automate(HEAD, line));
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert_eq!(found[0].0, "E0350");
+    assert_eq!(found[0].0, "E0342");
 }
 
 #[test]
