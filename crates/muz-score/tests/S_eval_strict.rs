@@ -724,6 +724,42 @@ fn an_error_inside_an_imported_function_points_at_both_files() {
 }
 
 #[test]
+fn automation_scope_must_name_a_real_section_and_bars() {
+    let piece = |automate: &str| {
+        format!(
+            "{PART}track t = p -> synth.studio() -> [fx(\"fx.gain\", {{ id: \"g\", gain_db: 0dB }})] -> master\n{automate}\n"
+        )
+    };
+    // `form a:2`: bars 1..3 is the whole section, end bar exclusive.
+    let ws = compile(&piece("automate t.g.gain_db in a [bars 1..3]: -12dB -> 0dB smooth"))
+        .unwrap_or_else(|e| panic!("{}", messages(&e)));
+    assert_eq!(ws.topology.automations.len(), 1);
+    compile(&piece("automate t.g.gain_db in a#1 [bars 2..3]: -12dB -> 0dB smooth"))
+        .unwrap_or_else(|e| panic!("{}", messages(&e)));
+
+    // An unknown section used to fall back to the first section.
+    let src = piece("automate t.g.gain_db in b [bars 1..2]: -12dB -> 0dB smooth");
+    let errors = compile_errors(&src);
+    assert_eq!(errors.len(), 1, "{}", messages(&errors));
+    assert_eq!(errors[0].code, "E0343");
+    assert!(errors[0].message.contains("unknown section `b`"), "{}", errors[0].message);
+    assert!(errors[0].message.contains("`a`"), "candidates: {}", errors[0].message);
+    let full = format!("{HEAD}{src}");
+    assert_eq!(&full[errors[0].span.start as usize..errors[0].span.end as usize], "b");
+    let errors = compile_errors(&piece("automate t.g.gain_db in a#2: -12dB -> 0dB smooth"));
+    assert_eq!(errors[0].code, "E0343", "{}", messages(&errors));
+
+    // Reversed, empty and overlong bar ranges.
+    for bars in ["3..1", "2..2", "0..2", "1..4"] {
+        let src = piece(&format!("automate t.g.gain_db in a [bars {bars}]: -12dB -> 0dB smooth"));
+        let errors = compile_errors(&src);
+        assert_eq!(errors.len(), 1, "{bars}: {}", messages(&errors));
+        assert_eq!(errors[0].code, "E0344", "{bars}: {}", messages(&errors));
+        assert!(errors[0].message.contains("has 2 bars"), "{}", errors[0].message);
+    }
+}
+
+#[test]
 fn has_and_get_are_lenient_for_every_value_with_fields() {
     // `std/automation.mz` takes a curve or a constant level; telling them apart
     // must not read `.points` of a number.

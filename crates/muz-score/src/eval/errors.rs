@@ -109,6 +109,18 @@ pub enum EvalErrorKind {
     AutomationEndpoint {
         found: &'static str,
     },
+    /// `automate ... in <section>` names no section of the form.
+    AutomationUnknownSection {
+        section: String,
+        candidates: Vec<String>,
+    },
+    /// `automate ... [bars a..b]` is empty, reversed or reaches past its section.
+    AutomationBars {
+        start: u32,
+        end: u32,
+        section: String,
+        bars: u32,
+    },
     UnknownDevice {
         type_id: String,
         candidates: Vec<String>,
@@ -149,6 +161,8 @@ impl EvalErrorKind {
             Self::UnknownDevice { .. } => "E0340",
             Self::UnknownDeviceParameter { .. } => "E0341",
             Self::DimensionMismatch { .. } => "E0342",
+            Self::AutomationUnknownSection { .. } => "E0343",
+            Self::AutomationBars { .. } => "E0344",
             Self::Other => return None,
         })
     }
@@ -159,7 +173,8 @@ impl EvalErrorKind {
             Self::UndefinedName { candidates, .. }
             | Self::UnknownFunction { candidates, .. }
             | Self::UnknownMethod { candidates, .. }
-            | Self::UnknownDevice { candidates, .. } => candidates,
+            | Self::UnknownDevice { candidates, .. }
+            | Self::AutomationUnknownSection { candidates, .. } => candidates,
             Self::UnknownArgument { accepted, .. } => accepted,
             Self::UnknownDeviceParameter { valid, .. } => valid,
             Self::MissingField { available, .. } => available,
@@ -255,6 +270,29 @@ impl EvalErrorKind {
             Self::AutomationEmptyCurve => "`automate` curve has no points".to_owned(),
             Self::AutomationEndpoint { found } => {
                 format!("`automate` ramp endpoint must be a number, found {found}")
+            }
+            Self::AutomationUnknownSection {
+                section,
+                candidates,
+            } => format!("`automate` names unknown section `{section}`{}", hint(candidates)),
+            Self::AutomationBars {
+                start,
+                end,
+                section,
+                bars,
+            } => {
+                let problem = if *start == 0 {
+                    "starts before bar 1"
+                } else if end <= start {
+                    "covers no bars"
+                } else {
+                    "reaches past the end of the section"
+                };
+                format!(
+                    "`automate` bars {start}..{end} {problem}: `{section}` has {bars} bar{} (the end bar is exclusive, so the whole section is 1..{})",
+                    if *bars == 1 { "" } else { "s" },
+                    bars + 1
+                )
             }
             Self::UnknownDevice {
                 type_id,

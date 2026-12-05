@@ -3733,6 +3733,20 @@ fn build_session_topology(
         };
         let (target_node, param) = (dev.node_id, pidx);
 
+        // The section and bars must exist: an unknown section used to fall back
+        // to the first one, and reversed or overlong bars to a wrong span.
+        if let Some(kind) = automation_scope_error(&spine, auto) {
+            let span = auto
+                .bars
+                .as_ref()
+                .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
+                .map(|b| b.span)
+                .or(auto.section.as_ref().map(|s| s.span))
+                .unwrap_or(auto.span);
+            diagnostics.push(automation_diagnostic(kind, mk, span));
+            continue;
+        }
+
         let is_beat_synced_time_param = (dev.spec.type_id == "fx.delay" && pidx == ParamIdx(0))
             || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
         let bpm_for_sync = eval.current_bpm();
@@ -4004,6 +4018,51 @@ struct MuteWindow {
     end_ticks: i64,
     ramp_ticks: i64,
     floor_db: f32,
+}
+
+/// Checks the `in <section>` and `[bars a..b]` scope of an `automate`.
+fn automation_scope_error(spine: &FormSpine, auto: &AutomateDecl) -> Option<crate::eval::EvalErrorKind> {
+    let sections = match &auto.section {
+        Some(sr) => {
+            let base_matches = |id: &str| id == sr.name || id.split('#').next() == Some(sr.name.as_str());
+            let found: Vec<&SectionSpine> = spine
+                .sections
+                .iter()
+                .filter(|s| match sr.occurrence {
+                    Some(k) => s.id == format!("{}#{k}", sr.name),
+                    None => base_matches(&s.id),
+                })
+                .collect();
+            if found.is_empty() {
+                let mut names: Vec<String> = spine.sections.iter().map(|s| s.id.clone()).collect();
+                names.extend(spine.sections.iter().filter_map(|s| s.id.split('#').next().map(str::to_owned)));
+                names.sort();
+                names.dedup();
+                let candidates =
+                    crate::eval::nearest_names(&sr.display_key(), names.iter().map(String::as_str));
+                return Some(crate::eval::EvalErrorKind::AutomationUnknownSection {
+                    section: sr.display_key(),
+                    candidates,
+                });
+            }
+            found
+        }
+        None => spine.sections.first().into_iter().collect(),
+    };
+    let bars = auto.bars.as_ref()?;
+    for sec in sections {
+        let bar_ticks = sec.meter.bar_ticks().0.max(1);
+        let count = ((sec.span.end.0 - sec.span.start.0).max(0) / bar_ticks) as u32;
+        if bars.start_bar == 0 || bars.end_bar <= bars.start_bar || bars.end_bar - 1 > count {
+            return Some(crate::eval::EvalErrorKind::AutomationBars {
+                start: bars.start_bar,
+                end: bars.end_bar,
+                section: sec.id.clone(),
+                bars: count,
+            });
+        }
+    }
+    None
 }
 
 /// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
