@@ -9,11 +9,18 @@ pub mod parser;
 
 pub use ast::*;
 pub use chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, parse_scientific_pitch};
-pub use cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, splice_token_span};
+pub use cst::{
+    SpliceError, SpliceErrorKind, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken,
+    splice_cst_span, splice_token_span,
+};
 pub use fmt::{format_cst, format_source};
 pub use parser::{ParseOutput, check_extension_and_legacy_guard, parse, parse_number_with_unit};
 
 pub const MZ_EXTENSION: &str = "mz";
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod D_store_lens_splice;
 
 #[cfg(test)]
 mod tests {
