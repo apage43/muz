@@ -186,6 +186,19 @@ pub enum StoreError {
         file: PathBuf,
         diagnostics: Vec<Diagnostic>,
     },
+    /// The file a commit would replace has other hard links (`links` in all). Replacing it by
+    /// rename would detach it from them, so nothing was written.
+    HardLinked {
+        file: PathBuf,
+        links: u64,
+    },
+    /// An extended attribute of the file a commit would replace could not be carried over to
+    /// the replacement, so nothing was written.
+    Xattr {
+        file: PathBuf,
+        name: String,
+        source: io::Error,
+    },
 }
 
 impl StoreError {
@@ -206,6 +219,8 @@ impl StoreError {
             Self::Score { .. } => "store.score_anchor",
             Self::BaseDoesNotCompile { .. } => "store.base_compile",
             Self::EditedProjectDoesNotCompile { .. } => "store.edited_compile",
+            Self::HardLinked { .. } => "store.hard_linked",
+            Self::Xattr { .. } => "store.xattr",
         }
     }
 }
@@ -290,6 +305,16 @@ impl fmt::Display for StoreError {
                 file.display(),
                 first_error(diagnostics)
             ),
+            Self::HardLinked { file, links } => write!(
+                f,
+                "{code}: {} has {links} hard links; replacing it would split them",
+                file.display()
+            ),
+            Self::Xattr { file, name, source } => write!(
+                f,
+                "{code}: {}: cannot copy extended attribute `{name}`: {source}",
+                file.display()
+            ),
         }
     }
 }
@@ -298,6 +323,7 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Param { source, .. } | Self::Score { source, .. } => Some(source),
+            Self::Xattr { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -350,17 +376,184 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
+fn same_device(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
+}
 
 /// A fully written and fsynced temporary file, removed on drop unless renamed away.
 struct Temp(PathBuf);
 impl Temp {
     fn write(dir: &Path, data: &[u8]) -> Result<Self> {
+        Self::write_like(dir, data, None)
+    }
+    /// Write `data` to a new temporary file in `dir`. With `like` (the file it will replace and
+    /// that file's metadata) the temporary file first takes that file's identity, see
+    /// [`copy_identity`].
+    fn write_like(dir: &Path, data: &[u8], like: Option<(&Path, &fs::Metadata)>) -> Result<Self> {
         let path = dir.join(format!(".tmp-{}", generate_ulid()));
         let mut file = File::create_new(&path)?;
         let temp = Self(path);
         file.write_all(data)?;
+        if let Some((like, meta)) = like {
+            copy_identity(&temp.0, like, meta)?;
+        }
         file.sync_all()?;
         Ok(temp)
+    }
+}
+
+/// Give `temp` the identity of `like`, the file it is about to replace by rename: its owner and
+/// group where the process may set them (a group it belongs to; any owner as root), its
+/// extended attributes (ACLs included), then its mode. The mode goes last so that `chown`
+/// cannot clear set-id bits and a read-only mode cannot block setting attributes.
+fn copy_identity(temp: &Path, like: &Path, meta: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let mine = fs::metadata(temp)?;
+    if (mine.uid(), mine.gid()) != (meta.uid(), meta.gid()) {
+        match chown(temp, Some(meta.uid()), Some(meta.gid())) {
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                if mine.gid() != meta.gid() {
+                    match chown(temp, None, Some(meta.gid())) {
+                        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
+                        other => other?,
+                    }
+                }
+            }
+            other => other?,
+        }
+    }
+    xattr::copy_all(like, temp)?;
+    fs::set_permissions(temp, meta.permissions())?;
+    Ok(())
+}
+
+/// Extended attributes through `libc`. Linux only; elsewhere there are none to copy.
+mod xattr {
+    use super::StoreError;
+    use std::{io, path::Path};
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn copy_all(from: &Path, to: &Path) -> anyhow::Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let cpath = |p: &Path| {
+            CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+        };
+        let (src, dst) = (cpath(from)?, cpath(to)?);
+        for name in names(&src)? {
+            let Some(value) = get(&src, &name)? else {
+                continue;
+            };
+            if get(&dst, &name).ok().flatten().as_ref() == Some(&value) {
+                continue;
+            }
+            // SAFETY: both strings are NUL-terminated and `value` outlives the call.
+            let set = unsafe {
+                libc::setxattr(
+                    dst.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            if set != 0 {
+                let source = io::Error::last_os_error();
+                let name = name.to_string_lossy().into_owned();
+                // Security labels and `trusted.` attributes can need privileges the process
+                // lacks; like ownership they are kept only where permitted. Any other failure
+                // (user attributes, ACLs) refuses the write.
+                let privileged = !name.starts_with("user.")
+                    && !name.starts_with("system.posix_acl")
+                    && matches!(
+                        source.raw_os_error(),
+                        Some(libc::EPERM | libc::EACCES | libc::ENOTSUP)
+                    );
+                if !privileged {
+                    return Err(StoreError::Xattr {
+                        file: from.to_owned(),
+                        name,
+                        source,
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn copy_all(_from: &Path, _to: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Names of the attributes set on `path` (none where the filesystem has no support).
+    #[cfg(target_os = "linux")]
+    fn names(path: &std::ffi::CStr) -> io::Result<Vec<std::ffi::CString>> {
+        loop {
+            // SAFETY: a NUL-terminated path and a null buffer of length 0 (size query).
+            let len = unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
+            if len < 0 {
+                let e = io::Error::last_os_error();
+                return match e.raw_os_error() {
+                    Some(libc::ENOTSUP) => Ok(Vec::new()),
+                    _ => Err(e),
+                };
+            }
+            let mut buf = vec![0u8; len as usize];
+            // SAFETY: `buf` is writable for `buf.len()` bytes.
+            let got = unsafe { libc::listxattr(path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            if got < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ERANGE) {
+                    continue;
+                }
+                return Err(e);
+            }
+            buf.truncate(got as usize);
+            return Ok(buf
+                .split(|b| *b == 0)
+                .filter(|n| !n.is_empty())
+                .filter_map(|n| std::ffi::CString::new(n).ok())
+                .collect());
+        }
+    }
+
+    /// The value of attribute `name` on `path`; `None` when it is not set.
+    #[cfg(target_os = "linux")]
+    fn get(path: &std::ffi::CStr, name: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            // SAFETY: NUL-terminated strings and a null buffer of length 0 (size query).
+            let len =
+                unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            if len < 0 {
+                let e = io::Error::last_os_error();
+                return match e.raw_os_error() {
+                    Some(libc::ENODATA | libc::ENOTSUP) => Ok(None),
+                    _ => Err(e),
+                };
+            }
+            let mut buf = vec![0u8; len as usize];
+            // SAFETY: `buf` is writable for `buf.len()` bytes.
+            let got = unsafe {
+                libc::getxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if got < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ERANGE) {
+                    continue;
+                }
+                return Err(e);
+            }
+            buf.truncate(got as usize);
+            return Ok(Some(buf));
+        }
     }
 }
 impl Drop for Temp {
@@ -539,22 +732,49 @@ impl CollaborationStore {
                 });
                 continue;
             }
-            let tmp = Temp::write(&tmp_dir, update.contents.as_bytes())?;
-            match fs::symlink_metadata(&dest) {
-                Ok(meta) => {
+            let (tmp, dest) = match fs::symlink_metadata(&dest) {
+                Ok(meta) if immutable => {
                     ensure!(meta.is_file(), "store.path");
-                    if immutable {
-                        ensure!(
-                            fs::read(&dest)? == update.contents.as_bytes(),
-                            "store.collision"
-                        );
-                        continue;
-                    }
-                    fs::set_permissions(&tmp.0, meta.permissions())?;
+                    ensure!(
+                        fs::read(&dest)? == update.contents.as_bytes(),
+                        "store.collision"
+                    );
+                    continue;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Ok(link) => {
+                    // Write through a symlink to the file it names, so the link stays a link.
+                    let target = if link.file_type().is_symlink() {
+                        fs::canonicalize(&dest)?
+                    } else {
+                        dest
+                    };
+                    let meta = fs::metadata(&target)?;
+                    ensure!(meta.is_file(), "store.path");
+                    let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+                    if links > 1 {
+                        let file = target.strip_prefix(&self.root).unwrap_or(&target);
+                        return Err(StoreError::HardLinked {
+                            file: file.to_owned(),
+                            links,
+                        }
+                        .into());
+                    }
+                    // Stage on the target's filesystem so the rename stays atomic.
+                    let dir = target.parent().unwrap();
+                    let dir = if same_device(dir, &tmp_dir)? {
+                        tmp_dir.as_path()
+                    } else {
+                        dir
+                    };
+                    let tmp =
+                        Temp::write_like(dir, update.contents.as_bytes(), Some((&target, &meta)))?;
+                    (tmp, target)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    (Temp::write(&tmp_dir, update.contents.as_bytes())?, dest)
+                }
                 Err(e) => return Err(e.into()),
-            }
+            };
             prepared.push(Prepared {
                 action: if immutable {
                     Action::Link(tmp)
@@ -580,9 +800,20 @@ impl CollaborationStore {
                         if e.raw_os_error() != Some(libc::EXDEV) {
                             return Err(e.into());
                         }
-                        // `.muzdesk/tmp` is on another filesystem: stage beside the target.
-                        let local = Temp::write(&parent, &fs::read(&temp.0)?)?;
-                        fs::set_permissions(&local.0, fs::metadata(&temp.0)?.permissions())?;
+                        // `.muzdesk/tmp` is on another mount: stage beside the target.
+                        let data = fs::read(&temp.0)?;
+                        let local = match fs::metadata(&file.dest) {
+                            Ok(meta) => {
+                                Temp::write_like(&parent, &data, Some((&file.dest, &meta)))?
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                let local = Temp::write(&parent, &data)?;
+                                let mode = fs::metadata(&temp.0)?.permissions();
+                                fs::set_permissions(&local.0, mode)?;
+                                local
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
                         fs::rename(&local.0, &file.dest)?;
                     }
                 }
@@ -1225,3 +1456,8 @@ mod D_store_lens_store;
 #[allow(non_snake_case)]
 #[path = "D_store_lens_verify.rs"]
 mod D_store_lens_verify;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "W_desk_store.rs"]
+mod W_desk_store;
