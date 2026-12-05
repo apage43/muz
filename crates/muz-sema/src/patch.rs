@@ -431,14 +431,15 @@ impl PatchErrorKind {
                     range_text(range.min, range.max)
                 )
             }
+            // The evaluator names the patch when it reports a call-site value.
             Self::ParamRange {
-                patch,
                 param,
                 value,
                 min,
                 max,
+                ..
             } => format!(
-                "parameter `{param}` of patch `{patch}` must be {}, found {value}",
+                "patch parameter `{param}` must be {}, found {value}",
                 range_text(*min, *max)
             ),
             Self::InvalidTable { op, arg, detail } => format!("`{op}` argument `{arg}`: {detail}"),
@@ -1266,11 +1267,12 @@ op_sig!(
         opt("v_bow", SIG_DIMLESS, 0.2),
         opt("force", SIG_DIMLESS, 0.5),
         opt("v_hr", SIG_DIMLESS, 0.0),
-        opt("z_eff", SIG_DIMLESS, 1.0),
-        opt("mu_s", K_DIMLESS, 0.8),
-        opt("mu_d", K_DIMLESS, 0.35),
-        opt("v0", K_DIMLESS, 0.02),
-        opt("noise", K_DIMLESS, 0.02),
+        // The junction clamps these to the ranges given.
+        within(opt("z_eff", SIG_DIMLESS, 1.0), 0.0, 1.0e4),
+        within(opt("mu_s", K_DIMLESS, 0.8), 0.0, 20.0),
+        within(opt("mu_d", K_DIMLESS, 0.35), 0.0, 10.0),
+        within(opt("v0", K_DIMLESS, 0.02), 0.0, 100.0),
+        within(opt("noise", K_DIMLESS, 0.02), 0.0, 0.5),
     ]
 );
 op_sig!(
@@ -1331,10 +1333,11 @@ op_sig!(
 op_sig!(
     ENV_ADSR,
     [
-        non_negative(opt("attack", K_SECONDS, 0.01)),
-        non_negative(opt("decay", K_SECONDS, 0.15)),
+        // `env.adsr` clamps its times to these ranges.
+        within(opt("attack", K_SECONDS, 0.01), 0.0, 30.0),
+        within(opt("decay", K_SECONDS, 0.15), 0.0, 60.0),
         within(opt("sustain", K_DIMLESS, 0.7), 0.0, 1.0),
-        non_negative(opt("release", K_SECONDS, 0.2)),
+        within(opt("release", K_SECONDS, 0.2), 0.0, 30.0),
         opt("one_shot", K_BOOL, 0.0),
     ]
 );
@@ -1368,7 +1371,8 @@ op_sig!(
     [
         req("zones", ArgKind::Table),
         opt("channel", K_DIMLESS, 0.0),
-        opt("speed", SIG_DIMLESS, 1.0),
+        // The reader clamps its playback speed to this range.
+        within(opt("speed", SIG_DIMLESS, 1.0), 0.0, 64.0),
     ]
 );
 op_sig!(

@@ -69,6 +69,48 @@ fn X_patch_duplicate_named_argument_is_reported_at_the_argument() {
     assert_eq!(errs.len(), 1, "{errs:#?}");
     assert_eq!(errs[0].code, "E0324", "{errs:#?}");
     assert_eq!(errs[0].span.start, at(track, "cutoff = 3kHz"), "{errs:#?}");
+
+    // A named argument repeating a positional one, and a patch value bound with `let`.
+    for (track, needle) in [
+        (
+            "track t = q -> p(500Hz, cutoff = 3kHz) -> master",
+            "cutoff = 3kHz",
+        ),
+        (
+            "let inst = p(mix = 20%, mix = 30%)\ntrack t = q -> inst -> master",
+            "mix = 30%",
+        ),
+    ] {
+        let errs = errors(track);
+        assert_eq!(errs.len(), 1, "{track}: {errs:#?}");
+        assert_eq!(errs[0].code, "E0324", "{track}: {errs:#?}");
+        assert_eq!(errs[0].span.start, at(track, needle), "{track}: {errs:#?}");
+    }
+}
+
+/// A call-site value that a compile-time operator slot reads is checked against that
+/// slot's range; the error names the patch and the operator argument.
+#[test]
+fn X_patch_call_site_value_read_by_a_compile_time_slot_is_range_checked() {
+    let src = format!(
+        "{HEAD}patch s(sus: Float = 0.5) : Instrument {{\n  \
+         node e = env.adsr(5ms, 50ms, sus, 100ms)\n  out stereo(osc.sine(note.freq) * e)\n}}\n\
+         track t = q -> s(sus = 3) -> master\n"
+    );
+    let errs = compile_source_str("probe.mz", &src).expect_err("sustain 3");
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].code, "E0246", "{errs:#?}");
+    assert!(errs[0].message.contains("patch `s`"), "{}", errs[0].message);
+    assert!(errs[0].message.contains("sustain"), "{}", errs[0].message);
+    // A bare number for a Ratio parameter is a fraction: 28 is not 28%.
+    let errs = errors("track t = q -> p(mix = 28) -> master");
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].code, "E0347", "{errs:#?}");
+    assert!(
+        !errs[0].message.contains("of patch"),
+        "the evaluator names the patch once: {}",
+        errs[0].message
+    );
 }
 
 /// A declared default outside its type's range is one error, at the default.

@@ -132,7 +132,7 @@ fn X_patch_parameter_defaults_are_range_checked() {
         let src =
             format!("patch p({param}) : Instrument {{\n  out stereo(osc.sine(note.freq))\n}}\n");
         let d = one_error(&src, "E0347", needle);
-        assert!(d.message.contains("patch `p`"), "{}", d.message);
+        assert!(d.message.contains("patch parameter"), "{}", d.message);
     }
     for param in [
         "mix: Ratio = 100%",
@@ -145,4 +145,66 @@ fn X_patch_parameter_defaults_are_range_checked() {
         let ds = diags(&src);
         assert!(ds.is_empty(), "{src}\n{ds:#?}");
     }
+}
+
+/// Times past what `env.adsr` honours (30 s attack and release, 60 s decay) and friction
+/// constants past what `bow_junction` honours are errors, not silent clamps.
+#[test]
+fn X_patch_values_past_an_operator_clamp_are_errors() {
+    let cases = [
+        (
+            "node e = env.adsr(45s, 50ms, 80%, 100ms)\n  out stereo(osc.sine(note.freq) * e)",
+            "45s",
+        ),
+        (
+            "node e = env.adsr(5ms, 100s, 80%, 100ms)\n  out stereo(osc.sine(note.freq) * e)",
+            "100s",
+        ),
+        (
+            "node e = env.adsr(5ms, 50ms, 80%, 40s)\n  out stereo(osc.sine(note.freq) * e)",
+            "40s",
+        ),
+        (
+            "node f = bow_junction(note.velocity, noise = 0.9)\n  out stereo(f)",
+            "0.9)",
+        ),
+        (
+            "node f = bow_junction(note.velocity, mu_s = 25)\n  out stereo(f)",
+            "25)",
+        ),
+    ];
+    for (body, needle) in cases {
+        one_error(&patch(body), "E0246", needle);
+    }
+    for body in [
+        "node e = env.adsr(30s, 60s, 80%, 30s)\n  out stereo(osc.sine(note.freq) * e)",
+        "node f = bow_junction(note.velocity, 0.2, 0.5, 0.08, 0.5, mu_s = 0.82, mu_d = 0.34, \
+         v0 = 0.02, noise = 0.025)\n  out stereo(f)",
+    ] {
+        let src = patch(body);
+        let ds = diags(&src);
+        assert!(ds.is_empty(), "{src}\n{ds:#?}");
+    }
+}
+
+/// A value reached through a patch-local or module constant is checked at the argument
+/// that reads it, and a compile-time slot reading a parameter is checked with the
+/// parameter's value.
+#[test]
+fn X_patch_constants_and_compile_time_parameters_are_range_checked() {
+    let src =
+        "patch p() : Instrument {\n  let d = 3\n  out stereo(osc.square(note.freq, duty = d))\n}\n";
+    one_error(src, "E0246", "d))");
+    let src = "let D = 3000\npatch p() : Instrument {\n  node src = noise.white()\n  \
+               node line = delay.read(0.01s, max_s = 0.05s)\n  delay.write(line, src, 0.5, D)\n  \
+               out stereo(line)\n}\n";
+    let d = one_error(src, "E0246", "D)\n");
+    assert!(
+        d.message.contains("not a cutoff frequency"),
+        "{}",
+        d.message
+    );
+    let src = "patch p(s: Float = 2) : Instrument {\n  node e = env.adsr(5ms, 50ms, s, 100ms)\n  \
+               out stereo(osc.sine(note.freq) * e)\n}\n";
+    one_error(src, "E0246", "s, 100ms");
 }
