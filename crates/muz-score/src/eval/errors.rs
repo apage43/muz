@@ -190,6 +190,10 @@ pub enum EvalErrorKind {
     ZoneWithoutPath {
         index: usize,
     },
+    /// A `with` item that is not a modifier.
+    NotAModifier {
+        found: &'static str,
+    },
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -231,6 +235,7 @@ impl EvalErrorKind {
             Self::AnnotationMismatch { .. } => "E0350",
             Self::DeviceRole { .. } => "E0351",
             Self::ZoneWithoutPath { .. } => "E0352",
+            Self::NotAModifier { .. } => "E0353",
             Self::Other => return None,
         })
     }
@@ -450,6 +455,9 @@ impl EvalErrorKind {
             } => format!("`{device}` is {found} and cannot be used as {expected}"),
             Self::ZoneWithoutPath { index } => format!(
                 "`sampler.zones` entry {index} has no sample `path`, so it could never sound"
+            ),
+            Self::NotAModifier { found } => format!(
+                "`with` expects a modifier, found a {found} value"
             ),
             Self::Other => String::new(),
         }

@@ -358,3 +358,73 @@ fn a_declared_return_type_is_checked_at_run_time() {
         messages(&errors)
     );
 }
+
+/// Evaluates `item` as a `with` item after binding the `fn`s of `prelude`,
+/// as `use "std/perform.mz"` binds its pattern functions.
+fn with_item(prelude: &str, item: &str) -> Result<Value, (String, Option<&'static str>)> {
+    let parsed = muz_syntax::parse("probe.mz", &format!("{prelude}\nlet probe = {item}\n"));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let mut eval = muz_score::eval::Evaluator::new(std::path::PathBuf::from("."));
+    eval.current_module = "probe.mz".to_owned();
+    let mut expr = None;
+    for it in &parsed.file.items {
+        match it {
+            muz_syntax::Item::Fn(fd) => {
+                let f = Value::function(
+                    fd.params.clone(),
+                    muz_score::eval::ClosureBody::Block {
+                        stmts: fd.body.clone(),
+                        tail: fd.tail.clone(),
+                    },
+                    "probe.mz".to_owned(),
+                    fd.return_ty.clone(),
+                );
+                eval.module_env_mut("probe.mz")
+                    .insert(fd.name.name.clone(), f);
+            }
+            muz_syntax::Item::Let(ld) => expr = Some(ld.value.clone()),
+            _ => {}
+        }
+    }
+    eval.eval_with_item("probe.mz", &expr.expect("item"))
+        .map_err(|m| (m, eval.take_error().and_then(|e| e.code())))
+}
+
+#[test]
+fn a_with_item_resolves_built_in_modifiers_first_and_must_be_a_modifier() {
+    // A pattern function named like a modifier, as std/perform.mz defines.
+    let shadow =
+        "fn flam(pattern, spread = 0.02) = pattern\nfn swing(pattern, amount = 0.6) = pattern";
+    for item in ["flam(25ms)", "swing(66%)"] {
+        assert!(
+            matches!(with_item(shadow, item), Ok(Value::Modifier(_))),
+            "{item}: {:?}",
+            with_item(shadow, item)
+        );
+    }
+    // Outside `with`, the binding still wins.
+    assert!(matches!(
+        with_item(shadow, "[flam(note(c4, 1beats))]"),
+        Err((_, Some("E0353")))
+    ));
+    for (item, wanted) in [
+        ("nosuch_mod(3)", "E0321"),
+        ("gate(72)", "E0347"),
+        ("humanize(tiem = 5ms)", "E0323"),
+        ("3", "E0353"),
+        ("note(c4, 1beats)", "E0353"),
+    ] {
+        match with_item("", item) {
+            Err((message, code)) => assert_eq!(code, Some(wanted), "{item}: {message}"),
+            Ok(v) => panic!("{item} should fail, got {v:?}"),
+        }
+    }
+    assert!(matches!(
+        with_item("fn feel() = [swing(60%), gate(90%)]", "feel()"),
+        Ok(Value::List(xs)) if xs.len() == 2
+    ));
+    assert!(matches!(
+        with_item("", "{ vibrato_rate_hz: 5Hz }"),
+        Ok(Value::Record(_))
+    ));
+}

@@ -1045,6 +1045,9 @@ pub struct Evaluator {
     entry_module: String,
     /// Spans of the calls in progress that are written in `entry_module`.
     entry_call_sites: Vec<ByteSpan>,
+    /// Set by `eval_with_item` for the call it evaluates: a built-in modifier
+    /// name resolves to the modifier even when a function shadows it.
+    builtin_modifier_first: bool,
     /// Declared dimension of each parameter of every `patch` by name; `None`
     /// when two loaded files declare patches of one name differently.
     patch_param_dims: BTreeMap<String, Option<Vec<DimHint>>>,
@@ -1072,6 +1075,7 @@ impl Evaluator {
             pending_error: None,
             entry_module: String::new(),
             entry_call_sites: Vec::new(),
+            builtin_modifier_first: false,
             patch_param_dims: BTreeMap::new(),
         }
     }
@@ -1387,6 +1391,40 @@ impl Evaluator {
 
     pub fn get_binding(&self, module_key: &str, name: &str) -> Option<&Value> {
         self.modules.get(module_key).and_then(|m| m.get(name))
+    }
+
+    /// Evaluates one item of a `with` clause in module `module_key`. A call
+    /// named after a built-in modifier (`flam(25ms)`) builds that modifier
+    /// even when an imported function of the same name is in scope, so
+    /// `use "std/perform.mz"` cannot shadow it. The item must evaluate to a
+    /// modifier, a list of modifiers or a record of vocal options; anything
+    /// else is an error (E0353) instead of being dropped.
+    pub fn eval_with_item(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
+        if let ExprKind::Call { callee, .. } = &expr.kind
+            && let ExprKind::Ident(name) = &callee.kind
+            && MODIFIER_NAMES.contains(&name.as_str())
+        {
+            self.builtin_modifier_first = true;
+        }
+        let result = self.eval_in_module(module_key, expr, &BTreeMap::new());
+        self.builtin_modifier_first = false;
+        let value = result?;
+        fn is_modifier_item(v: &Value) -> bool {
+            match v {
+                Value::Modifier(_) | Value::Record(_) => true,
+                Value::List(xs) => xs.iter().all(is_modifier_item),
+                _ => false,
+            }
+        }
+        if is_modifier_item(&value) {
+            return Ok(value);
+        }
+        let message = self.fail::<()>(EvalErrorKind::NotAModifier {
+            found: value.type_name(),
+        });
+        let message = message.unwrap_err();
+        self.locate_error(&message, expr.span);
+        Err(message)
     }
 
     pub fn eval_in_module(
@@ -2212,6 +2250,7 @@ impl Evaluator {
         args: &[CallArg],
         locals: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
+        let builtin_modifier_first = std::mem::take(&mut self.builtin_modifier_first);
         // 1. Check dotted builtin/device constructor names (`sampler.sfz`, `sampler.zones`, `fx.limiter`, `amp.crunch`, etc.)
         if let Some(dotted) = expr_dotted_name(callee) {
             let callee_name = Some(dotted.as_str());
@@ -2273,7 +2312,12 @@ impl Evaluator {
                 }
             }
 
-            // Check user-defined binding / patch in scope first!
+            // Check user-defined binding / patch in scope first, except for a
+            // modifier written in a `with` clause.
+            if builtin_modifier_first && MODIFIER_NAMES.contains(&dotted.as_str()) {
+                let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                return self.eval_builtin(&dotted, pos, named);
+            }
             if !dotted.contains('.') {
                 if let Some(val) = self.lookup_var(&dotted, locals) {
                     match val {
