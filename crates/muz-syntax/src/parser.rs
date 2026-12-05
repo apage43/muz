@@ -12,6 +12,10 @@ pub struct ParseOutput {
     pub cst: SyntaxNode,
     pub file: SourceFile,
     pub diagnostics: Vec<Diagnostic>,
+    /// The uppercase pitch-shaped words (`F1`, `Bb3`) the file binds as names, and so
+    /// reads as names everywhere in it; pass them to [`parse_expression`] to read an
+    /// expression as the file would.
+    pub pitch_names: std::collections::BTreeSet<String>,
 }
 
 /// Checks `.mz` extension and rejects legacy `.muz` v1 idioms (`phrase("...")`, `drum_grid("...")`).
@@ -103,11 +107,13 @@ pub fn parse(path: &str, src: &str) -> ParseOutput {
         file = parser.parse_source_file();
     }
     diagnostics.extend(std::mem::take(&mut parser.diagnostics));
+    let pitch_names = std::mem::take(&mut parser.name_words);
     let cst = parser.finish_root();
     ParseOutput {
         cst,
         file,
         diagnostics,
+        pitch_names,
     }
 }
 
@@ -150,12 +156,6 @@ pub fn parse_expression(
         }]),
         _ => Err(parser.diagnostics),
     }
-}
-
-/// True for an uppercase pitch spelling (`F1`, `Bb3`) that is also an identifier, so it
-/// can be bound as a name.
-pub fn is_pitch_shaped_name(word: &str) -> bool {
-    scan_uppercase_pitch_lit(word) == Some(word.len()) && word.bytes().all(is_ident_continue)
 }
 
 struct NodeBuilder {

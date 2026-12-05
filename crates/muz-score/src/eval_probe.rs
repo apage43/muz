@@ -5,8 +5,9 @@
 //! The expression is parsed on its own (file [`PROBE_FILE`]) and evaluated
 //! in a copy of the target module's scope, so diagnostics inside it point
 //! into the expression text and diagnostics in called functions point at
-//! their own files. A pitch-shaped word the scope binds as a name (`let F1 = ...`)
-//! is that name in the expression too, as it is in the file.
+//! their own files. A pitch-shaped word the target file binds as a name
+//! (`let F1 = ...`) is that name in the expression too, and any other is a pitch, as
+//! in the file.
 
 use crate::compiler::{CompiledWorkspace, compile_target};
 use crate::eval::{Evaluator, Value};
@@ -110,7 +111,12 @@ fn target_module(target_path: &Path, loaded_files: &[PathBuf]) -> Option<String>
 }
 
 /// Evaluates the pending probe, if any, once every declaration is evaluated.
-pub(crate) fn run_pending(eval: &mut Evaluator, target_path: &Path, loaded_files: &[PathBuf]) {
+pub(crate) fn run_pending(
+    eval: &mut Evaluator,
+    target_path: &Path,
+    loaded_files: &[PathBuf],
+    sources: &BTreeMap<PathBuf, String>,
+) {
     PENDING.with(|p| {
         let mut slot = p.borrow_mut();
         let Some(pending) = slot.as_mut() else {
@@ -119,12 +125,13 @@ pub(crate) fn run_pending(eval: &mut Evaluator, target_path: &Path, loaded_files
         let Some(module) = target_module(target_path, loaded_files) else {
             return;
         };
+        // The words the target file itself reads as names: one it imports but does not
+        // bind is a pitch there, and so here.
+        let names = sources
+            .get(Path::new(&module))
+            .map(|src| muz_syntax::parse(&module, src).pitch_names)
+            .unwrap_or_default();
         let scope = eval.module_env_mut(&module).clone();
-        let names: BTreeSet<String> = scope
-            .keys()
-            .filter(|name| muz_syntax::is_pitch_shaped_name(name))
-            .cloned()
-            .collect();
         *eval.module_env_mut(PROBE_FILE) = scope;
         let expr = match parse_probe(&pending.src, &names) {
             Ok(expr) => expr,

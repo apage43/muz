@@ -15,8 +15,7 @@ pub use cst::{
 };
 pub use fmt::{format_cst, format_source};
 pub use parser::{
-    ParseOutput, check_extension_and_legacy_guard, is_pitch_shaped_name, parse, parse_expression,
-    parse_number_with_unit,
+    ParseOutput, check_extension_and_legacy_guard, parse, parse_expression, parse_number_with_unit,
 };
 
 pub const MZ_EXTENSION: &str = "mz";

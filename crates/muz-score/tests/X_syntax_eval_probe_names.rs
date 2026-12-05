@@ -56,3 +56,27 @@ fn X_syntax_eval_reports_a_syntax_error_in_the_expression_text() {
     assert_eq!(diags[0].span.start, 8);
     assert_eq!(diags[0].span.end, 9);
 }
+
+#[test]
+fn X_syntax_eval_reads_a_word_the_file_does_not_bind_as_the_file_does() {
+    // `F1` is bound in an imported module, not in the file: the file reads it as the
+    // pitch, so `mz eval` does too.
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("lib.mz"), "let F1 = [1, 2]\n").expect("write");
+    let path = dir.path().join("piece.mz");
+    std::fs::write(
+        &path,
+        "piece probe\nuse \"lib.mz\"\nmeter 4/4\ntempo 120bpm\nform a:1\nlet y = F1\n\
+         part lead in a : Mono { score { | c4:w | } }\n\
+         track t = lead -> synth.studio() -> master\n",
+    )
+    .expect("write");
+    let describe = |expr: &str| {
+        compile_and_probe(&path, expr, |outcome| match outcome {
+            Err(diags) => format!("compile error {diags:?}"),
+            Ok(o) => format!("{:?}", o.value),
+        })
+    };
+    assert_eq!(describe("y"), describe("f1"));
+    assert_eq!(describe("F1"), describe("y"));
+}

@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 //! `parse_expression`: one expression, with the caller's pitch-shaped names.
 
-use muz_syntax::{ExprKind, is_pitch_shaped_name, parse_expression};
+use muz_syntax::{ExprKind, parse, parse_expression};
 use std::collections::BTreeSet;
 
 #[test]
@@ -35,10 +35,12 @@ fn X_syntax_parse_expression_takes_exactly_one_expression() {
 }
 
 #[test]
-fn X_syntax_pitch_shaped_names_are_identifiers() {
-    assert!(is_pitch_shaped_name("F1"));
-    assert!(is_pitch_shaped_name("Bb3"));
-    assert!(!is_pitch_shaped_name("F#1"));
-    assert!(!is_pitch_shaped_name("f1"));
-    assert!(!is_pitch_shaped_name("F1x"));
+fn X_syntax_parse_reports_the_pitch_shaped_words_a_file_binds() {
+    let out = parse(
+        "t.mz",
+        "let F1 = [1]\nfn f(Bb3) = Bb3\nlet y = G2\nlet F#1 = 2\n",
+    );
+    let want: BTreeSet<String> = ["Bb3".to_owned(), "F1".to_owned()].into();
+    assert_eq!(out.pitch_names, want);
+    assert!(parse("t.mz", "let y = F1\n").pitch_names.is_empty());
 }
