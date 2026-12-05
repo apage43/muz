@@ -61,6 +61,23 @@ fn S_patch_unsupported_forms_in_node_out_and_const_slots() {
 }
 
 #[test]
+fn S_patch_signal_division_by_a_constant_zero_is_error() {
+    has(
+        &wrap("  let r = 1s / 0\n  out stereo(osc.saw(note.freq) * (r / 1s))"),
+        "E0246",
+        "division by zero",
+    );
+    has(
+        &wrap("  out stereo(osc.saw(note.freq) / (2 - 2))"),
+        "E0246",
+        "division by zero",
+    );
+    // A parameter whose default is zero is not a constant divisor.
+    let src = "patch p(g: Float = 0) : Instrument {\n  out stereo(osc.saw(note.freq) / g)\n}\n";
+    assert!(diags(src).is_empty(), "{:#?}", diags(src));
+}
+
+#[test]
 fn S_patch_argument_binding_variations() {
     has(
         &wrap("  out stereo(osc.saw(note.freq, duty = 0.3))"),

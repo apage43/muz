@@ -2324,6 +2324,21 @@ impl<'a> PatchLowerer<'a> {
                 let sub_ctx = ctx.nested();
                 let (l_idx, l_dim) = self.lower_expr(lhs, sub_ctx);
                 let (r_idx, r_dim) = self.lower_expr(rhs, sub_ctx);
+                // A divisor that is zero whatever the parameters are is an error here too.
+                if *op == BinaryOp::Div
+                    && let Ok(c) = self.const_eval(rhs)
+                    && c.params.is_empty()
+                    && !c.unknown
+                    && c.value == 0.0
+                {
+                    self.report(
+                        PatchErrorKind::ConstDomain {
+                            op: "/".to_owned(),
+                            detail: "division by zero".to_owned(),
+                        },
+                        rhs.span,
+                    );
+                }
                 let checked = match op {
                     BinaryOp::Add | BinaryOp::Sub => check_add_sub(l_dim, r_dim),
                     BinaryOp::Mul => check_mul(l_dim, r_dim),
