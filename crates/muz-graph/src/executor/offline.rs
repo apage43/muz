@@ -379,6 +379,8 @@ fn run_chain(
                             &mut node.events,
                             &node.fader_params,
                             dezipper::ramp_frames(rate),
+                            node.slice.start_frame,
+                            origin,
                         );
                     }
                 }

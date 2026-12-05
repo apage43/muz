@@ -301,3 +301,179 @@ fn W_kernels_muting_an_edge_glides() {
     assert_eq!(out.0[8 * 256 - 1], 0.);
     assert_eq!(out.0[12 * 256 - 1], LEVEL);
 }
+
+/// Offline render of `start..start + frames` sending the fader `events` (timeline frame, kind).
+fn render_fader_events(
+    start: u64,
+    frames: usize,
+    events: &[(u64, GestureKind)],
+) -> (Vec<f32>, Vec<f32>) {
+    let mut exec = executor();
+    exec.try_render_with_events(
+        &muz_perform::TempoMap::new(&spine()),
+        RATE,
+        start,
+        frames,
+        |node, slice, out| {
+            if node != FADER {
+                return;
+            }
+            let span = slice.start_frame..slice.start_frame + u64::from(slice.frames);
+            for &(at, kind) in events {
+                if span.contains(&at) {
+                    out.push(GestureEvent {
+                        sample_offset: (at - slice.start_frame) as u32,
+                        kind,
+                    });
+                }
+            }
+        },
+        None,
+    )
+    .unwrap()
+}
+
+fn gain_set(value: f32) -> GestureKind {
+    GestureKind::ParamSet {
+        param: ParamIdx(bus_stereo::GAIN_DB as u16),
+        value,
+    }
+}
+
+fn gain_ramp(target: f32, duration_frames: u32) -> GestureKind {
+    GestureKind::ParamLinearRamp {
+        param: ParamIdx(bus_stereo::GAIN_DB as u16),
+        target,
+        duration_frames,
+    }
+}
+
+fn db(level_db: f32) -> f32 {
+    LEVEL * 10f32.powf(level_db / 20.)
+}
+
+/// Automation writes a ramp as a set of its starting value followed, at the same frame, by the
+/// ramp: the set anchors the ramp and must not become a glide, or the ramp starts from wherever
+/// the fader happened to be.
+#[test]
+fn W_kernels_an_automation_ramp_keeps_its_starting_value() {
+    let out = render_fader_events(
+        0,
+        8_192,
+        &[(1_000, gain_set(-40.)), (1_000, gain_ramp(0., 4_000))],
+    );
+    assert_eq!(out.0[999], LEVEL);
+    assert!(
+        (out.0[1_000] - db(-40.)).abs() < 1e-4,
+        "ramp start {}",
+        out.0[1_000]
+    );
+    assert!(
+        (out.0[3_000] - db(-20.)).abs() < 1e-3,
+        "ramp midpoint {}",
+        out.0[3_000]
+    );
+    assert!((out.0[5_100] - LEVEL).abs() < 1e-6);
+}
+
+/// The events at the first frame of a stream are its starting state (initial automation values,
+/// or the chase at a section or seek origin): there is nothing to glide from, so they apply at
+/// once, in a full render from frame zero and in a stream opened later.
+#[test]
+fn W_kernels_a_stream_starts_at_its_chased_fader_value() {
+    let full = render_fader_events(0, 2_048, &[(0, gain_set(-40.))]);
+    assert!((full.0[0] - db(-40.)).abs() < 1e-6, "{}", full.0[0]);
+    let later = render_fader_events(4_800, 2_048, &[(4_800, gain_set(-40.))]);
+    assert!((later.0[0] - db(-40.)).abs() < 1e-6, "{}", later.0[0]);
+    // A chased ramp in progress continues from its chased value.
+    let chased = render_fader_events(
+        4_800,
+        4_096,
+        &[(4_800, gain_set(-30.)), (4_800, gain_ramp(0., 3_000))],
+    );
+    assert!((chased.0[0] - db(-30.)).abs() < 1e-4, "{}", chased.0[0]);
+    assert!(
+        (chased.0[1_500] - db(-15.)).abs() < 1e-3,
+        "{}",
+        chased.0[1_500]
+    );
+    // A later step in the same stream still glides.
+    let stepped = render_fader_events(
+        4_800,
+        4_096,
+        &[(4_800, gain_set(-40.)), (6_000, gain_set(0.))],
+    );
+    assert!(largest_jump(&stepped) < CLICK, "{}", largest_jump(&stepped));
+}
+
+/// Real automation through the scheduled render (the parallel offline pipeline when it applies)
+/// and the block path: both start at the automated value, keep the ramp's shape, glide the
+/// stepped breakpoints, and agree sample for sample.
+#[test]
+fn W_kernels_scheduled_automation_glides_steps_and_keeps_ramps_on_every_path() {
+    let beat = |b: i64| ScoreTick(b * CANONICAL_PPQ);
+    let gain = ParamIdx(bus_stereo::GAIN_DB as u16);
+    let segment = |span: TickSpan, from: f32, to: f32, waypoints| AutomationSegment {
+        target_node: FADER,
+        node_path: "t.out".into(),
+        param: gain,
+        span,
+        from_value: from,
+        to_value: to,
+        smooth: false,
+        waypoints,
+    };
+    let automations = [
+        // A fade in from -40 dB over the first beat (24,000 frames at 120 bpm).
+        segment(
+            TickSpan {
+                start: beat(0),
+                end: beat(1),
+            },
+            -40.,
+            0.,
+            vec![],
+        ),
+        // Held breakpoints: -6 dB at beat 2, -20 dB at beat 3.
+        segment(
+            TickSpan {
+                start: beat(2),
+                end: beat(3),
+            },
+            -6.,
+            -20.,
+            vec![(beat(2), -6., false), (beat(3), -20., false)],
+        ),
+    ];
+    let spine = spine();
+    let schedule = muz_perform::GestureSchedule::new(&automations, &spine, RATE);
+    let frames = 80_000;
+    let scheduled = executor()
+        .try_render_scheduled(&schedule, RATE, 0, frames)
+        .unwrap();
+    let block = executor()
+        .try_render_with_events(
+            &schedule.tempo,
+            RATE,
+            0,
+            frames,
+            |id, slice, out| schedule.events_for_block(id, slice.start_frame, slice.frames, out),
+            None,
+        )
+        .unwrap();
+    assert!(scheduled == block, "the scheduled and block paths differ");
+    let out = scheduled;
+    assert!(
+        (out.0[0] - db(-40.)).abs() < 1e-5,
+        "fade start {}",
+        out.0[0]
+    );
+    assert!(
+        (out.0[12_000] - db(-20.)).abs() < 1e-3,
+        "fade midpoint {}",
+        out.0[12_000]
+    );
+    assert!(largest_jump(&out) < CLICK, "{}", largest_jump(&out));
+    assert!((out.0[48_000 + glide_frames() + 1] - db(-6.)).abs() < 1e-4);
+    assert!((out.0[72_000 + glide_frames() + 1] - db(-20.)).abs() < 1e-4);
+}

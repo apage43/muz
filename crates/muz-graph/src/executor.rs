@@ -992,6 +992,8 @@ impl GraphExecutor {
                         &mut node.events,
                         &node.fader_params,
                         self.ramp_frames,
+                        node.slice.start_frame,
+                        self.origin,
                     );
                 }
             }

@@ -79,16 +79,40 @@ pub(super) fn fader_params(spec: &DeviceSpec) -> Vec<ParamIdx> {
 }
 
 /// Turns each step of a fader or pan parameter into a glide of `frames` frames.
-pub(super) fn glide_fader_steps(events: &mut [GestureEvent], faders: &[ParamIdx], frames: u32) {
-    for event in events {
-        if let GestureKind::ParamSet { param, value } = event.kind
-            && faders.contains(&param)
-        {
-            event.kind = GestureKind::ParamLinearRamp {
-                param,
-                target: value,
-                duration_frames: frames,
-            };
+///
+/// `events` belong to the slice starting at timeline frame `slice_start`, in a stream that
+/// began at `origin`. Two kinds of set are not steps and stay sets:
+/// - a set at the stream's first frame is its starting state (initial automation, or the chase
+///   at a section or seek origin), with nothing to glide from;
+/// - a set followed at the same offset by a ramp of the same parameter is that ramp's starting
+///   value (automation writes every ramp this way); gliding it would start the ramp from
+///   wherever the parameter happened to be.
+pub(super) fn glide_fader_steps(
+    events: &mut [GestureEvent],
+    faders: &[ParamIdx],
+    frames: u32,
+    slice_start: u64,
+    origin: u64,
+) {
+    for i in 0..events.len() {
+        let GestureKind::ParamSet { param, value } = events[i].kind else {
+            continue;
+        };
+        let offset = events[i].sample_offset;
+        if !faders.contains(&param) || slice_start.saturating_add(offset.into()) == origin {
+            continue;
         }
+        let anchors_ramp = events[i + 1..]
+            .iter()
+            .take_while(|e| e.sample_offset == offset)
+            .any(|e| matches!(e.kind, GestureKind::ParamLinearRamp { param: p, .. } if p == param));
+        if anchors_ramp {
+            continue;
+        }
+        events[i].kind = GestureKind::ParamLinearRamp {
+            param,
+            target: value,
+            duration_frames: frames,
+        };
     }
 }
