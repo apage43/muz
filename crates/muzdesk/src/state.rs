@@ -6013,7 +6013,7 @@ fn build_timeline_clips(
 
         let perf = ws.part_performance.get(part_id);
         let vibrato = perf.and_then(|p| {
-            p.modifiers.iter().find_map(|m| match m {
+            p.all_modifiers().find_map(|m| match m {
                 PerformModifier::Vibrato {
                     rate_hz,
                     depth_cents,
@@ -6025,7 +6025,7 @@ fn build_timeline_clips(
             })
         });
         let slur_glide_s = perf.and_then(|p| {
-            p.modifiers.iter().find_map(|m| match m {
+            p.all_modifiers().find_map(|m| match m {
                 PerformModifier::Slur { glide_s } if *glide_s > 1e-4 => Some(*glide_s),
                 _ => None,
             })
@@ -6511,7 +6511,7 @@ pub fn build_automation_lanes(ws: &CompiledWorkspace, topo: &SessionTopology) ->
                 }
             }
             // Also materialize `PerformModifier::Pedal` as CC sustain pulses when no explicit CC exists
-            for m in &perf.modifiers {
+            for m in perf.all_modifiers() {
                 if let PerformModifier::Pedal { cc, half_pedal, .. } = m
                     && !cc_map.contains_key(cc)
                 {

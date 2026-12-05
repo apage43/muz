@@ -1617,6 +1617,16 @@ mod schema {
         pub is_sidechain: bool,
     }
 
+    /// One automation lane segment on a device parameter.
+    ///
+    /// `waypoints` holds `(tick, value, ramp)` breakpoints. A breakpoint with `ramp` set
+    /// moves to the next breakpoint's value across the span between them: in a straight
+    /// line, or eased in and out (smoothstep) when `smooth` is set. A breakpoint with
+    /// `ramp` clear holds its value and jumps at the next breakpoint (a step).
+    ///
+    /// With no `waypoints`, the segment is the two-point ramp `from_value` at `span.start`
+    /// to `to_value` at `span.end`, straight or eased by `smooth`. A step needs waypoints.
+    /// Ticks past the end of the form lie in the export tail and keep the final tempo.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct AutomationSegment {
         pub target_node: NodeId,
@@ -1628,6 +1638,13 @@ mod schema {
         pub smooth: bool,
         #[serde(default)]
         pub waypoints: Vec<(ScoreTick, f32, bool)>,
+    }
+
+    impl AutomationSegment {
+        /// Whether the segment leaves its first value by ramping rather than by a step.
+        pub fn ramps(&self) -> bool {
+            self.waypoints.first().is_none_or(|w| w.2)
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

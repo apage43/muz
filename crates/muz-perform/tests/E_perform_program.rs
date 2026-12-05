@@ -1,0 +1,364 @@
+//! The performance program: every modifier lowers to ops in written order, the neighbour
+//! radius is computed per program and enforced, and the program runs over a columnar table.
+#![allow(non_snake_case)]
+
+use muz_perform::{
+    ConstRange, MAX_RADIUS, PartClock, PerformError, PerformOp, PerformProgram, PerformedTone,
+    ToneTable, apply_part_performance, lower_modifiers,
+};
+use muz_score::{PartPerformanceData, PerformModifier};
+use muz_types::{
+    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, SectionSpine, Seconds, StrumDirection,
+    TempoCurve, TickSpan,
+};
+
+const BEAT: i64 = CANONICAL_PPQ;
+
+fn spine() -> FormSpine {
+    FormSpine {
+        sections: vec![SectionSpine {
+            id: "s".into(),
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(8 * BEAT),
+            },
+            meter: Meter { beats: 4, unit: 4 },
+            tempo: TempoCurve::ConstantBpm(120.0),
+            harmony: Vec::new(),
+            meter_changes: Vec::new(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn tone(id: u64, beat: i64) -> PerformedTone {
+    let start = ScoreTick(beat * BEAT);
+    PerformedTone {
+        tone_id: DefId(id),
+        voicing_id: DefId(100 + id),
+        tick_span: TickSpan {
+            start,
+            end: ScoreTick(start.0 + BEAT),
+        },
+        onset: Seconds(beat as f64 * 0.5),
+        release: Seconds(beat as f64 * 0.5 + 0.45),
+        pitch_midi: 60.0 + id as f64,
+        velocity: 0.8,
+        tie_from: None,
+        phones: vec![format!("ph{id}")],
+        lyric: format!("syl{id}"),
+    }
+}
+
+/// One of every modifier the language has.
+fn every_modifier() -> Vec<PerformModifier> {
+    vec![
+        PerformModifier::Strum {
+            direction: StrumDirection::Up,
+            step_s: 0.004,
+        },
+        PerformModifier::Gate { ratio: 0.9 },
+        PerformModifier::Humanize {
+            timing_s: 0.01,
+            velocity: 0.05,
+            seed: 1,
+        },
+        PerformModifier::Swing {
+            ratio: 0.6,
+            grid_beats: 0.5,
+        },
+        PerformModifier::Groove {
+            timing_offsets_s: vec![0.0, 0.01],
+            velocity_scales: vec![1.0, 0.9],
+            grid_beats: 0.25,
+        },
+        PerformModifier::Displace { offset_s: 0.002 },
+        PerformModifier::Rubato {
+            amount_s: 0.01,
+            period_beats: 4.0,
+        },
+        PerformModifier::Flam {
+            grace_offset_s: 0.02,
+            velocity_scale: 0.5,
+        },
+        PerformModifier::Roll {
+            subdivisions: 2,
+            start_vel_scale: 0.5,
+            end_vel_scale: 1.0,
+        },
+        PerformModifier::Dynamics {
+            start_scale: 0.5,
+            end_scale: 1.0,
+        },
+        PerformModifier::Pedal {
+            cc: 64,
+            re_pedal_gap_s: 0.04,
+            half_pedal: 1.0,
+        },
+        PerformModifier::Releases {
+            release_pitch_offset: 0.0,
+            velocity_scale: 0.4,
+            duration_s: 0.08,
+        },
+        PerformModifier::Vibrato {
+            rate_hz: 5.0,
+            depth_cents: 20.0,
+            delay_s: 0.1,
+        },
+        PerformModifier::Slur { glide_s: 0.03 },
+        PerformModifier::AccentBarStart { boost: 0.1 },
+    ]
+}
+
+#[test]
+fn every_modifier_lowers_to_ops_except_those_the_score_lowering_applies() {
+    for m in every_modifier() {
+        let program = lower_modifiers(std::slice::from_ref(&m), 0).unwrap();
+        let score_side = matches!(
+            m,
+            PerformModifier::Strum { .. } | PerformModifier::Gate { .. }
+        );
+        assert_eq!(program.ops.is_empty(), score_side, "{m:?} -> {:?}", program.ops);
+    }
+}
+
+#[test]
+fn ops_follow_the_written_order_of_the_modifiers() {
+    let groove = PerformModifier::Groove {
+        timing_offsets_s: vec![0.03, 0.0],
+        velocity_scales: Vec::new(),
+        grid_beats: 0.5,
+    };
+    let displace = PerformModifier::Displace { offset_s: -0.04 };
+    let flam = PerformModifier::Flam {
+        grace_offset_s: 0.02,
+        velocity_scale: 0.5,
+    };
+    let names = |modifiers: &[PerformModifier]| -> Vec<&str> {
+        lower_modifiers(modifiers, 0)
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| op.name())
+            .collect()
+    };
+    assert_eq!(
+        names(&[groove.clone(), flam.clone(), displace.clone()]),
+        ["groove_timing", "flam", "displace"]
+    );
+    assert_eq!(
+        names(&[displace.clone(), flam, groove.clone()]),
+        ["displace", "flam", "groove_timing"]
+    );
+
+    // And the order is observable: a push that the groove makes room for is not clamped.
+    let spine = spine();
+    let run = |modifiers: Vec<PerformModifier>| {
+        let mut tones = vec![tone(1, 0)];
+        let perf = PartPerformanceData {
+            modifiers,
+            ..Default::default()
+        };
+        let outcome = apply_part_performance(&mut tones, &perf, "p", &spine).unwrap();
+        (tones[0].onset.0, outcome.warnings.len())
+    };
+    let (onset, warned) = run(vec![groove.clone(), displace.clone()]);
+    assert!(onset.abs() < 1e-12 && warned == 1, "{onset} {warned}");
+    let (onset, warned) = run(vec![displace, groove]);
+    assert!((onset - 0.03).abs() < 1e-12 && warned == 1, "{onset} {warned}");
+}
+
+#[test]
+fn the_radius_is_computed_per_program_and_enforced() {
+    let pointwise = lower_modifiers(
+        &[
+            PerformModifier::Humanize {
+                timing_s: 0.01,
+                velocity: 0.1,
+                seed: 1,
+            },
+            PerformModifier::Releases {
+                release_pitch_offset: 0.0,
+                velocity_scale: 0.5,
+                duration_s: 0.1,
+            },
+        ],
+        0,
+    )
+    .unwrap();
+    assert_eq!(pointwise.radius, 0);
+    let slurred = lower_modifiers(&[PerformModifier::Slur { glide_s: 0.03 }], 0).unwrap();
+    assert_eq!(slurred.radius, 1);
+
+    // A program that claims a smaller radius than its ops read is refused before it runs.
+    let narrowed = PerformProgram {
+        radius: 0,
+        ..slurred.clone()
+    };
+    assert_eq!(
+        narrowed.verify(),
+        Err(PerformError::NeighborOutOfRadius {
+            neighbor_offset: 1,
+            radius: 0
+        })
+    );
+    let spine = spine();
+    let mut tones = vec![tone(1, 0), tone(2, 1)];
+    let before = tones.clone();
+    assert!(
+        narrowed
+            .execute(&mut tones, &PartClock::new(&spine, "p"), &mut Default::default())
+            .is_err()
+    );
+    assert_eq!(tones, before, "nothing runs when verification fails");
+
+    // The radius itself is bounded.
+    let far = PerformProgram::new(
+        vec![
+            PerformOp::LoadVelocity {
+                register: 0,
+                neighbor_offset: -(i16::from(MAX_RADIUS) + 1),
+            },
+            PerformOp::MixVelocity {
+                register: 0,
+                weight: 0.5,
+            },
+        ],
+        Vec::new(),
+    );
+    assert_eq!(far.radius, MAX_RADIUS + 1);
+    assert_eq!(
+        far.verify(),
+        Err(PerformError::RadiusTooLarge {
+            radius: MAX_RADIUS + 1
+        })
+    );
+    let within = PerformProgram::new(
+        vec![
+            PerformOp::LoadVelocity {
+                register: 0,
+                neighbor_offset: 2,
+            },
+            PerformOp::MixVelocity {
+                register: 0,
+                weight: 1.0,
+            },
+        ],
+        Vec::new(),
+    );
+    assert_eq!(within.radius, 2);
+    let mut tones: Vec<_> = (0..4).map(|i| tone(i, i as i64)).collect();
+    tones[3].velocity = 0.2;
+    within
+        .execute(&mut tones, &PartClock::new(&spine, "p"), &mut Default::default())
+        .unwrap();
+    let velocities: Vec<f32> = tones.iter().map(|t| t.velocity).collect();
+    for (got, want) in velocities.iter().zip([0.8, 0.2, 0.8, 0.2]) {
+        assert!((got - want).abs() < 1e-6, "{velocities:?}");
+    }
+}
+
+#[test]
+fn a_program_is_verified_as_a_whole() {
+    // A ramp needs the span measured first; registers do not survive a table op.
+    assert_eq!(
+        PerformProgram::new(
+            vec![PerformOp::RampVelocity {
+                start_scale: 0.5,
+                end_scale: 1.0
+            }],
+            Vec::new()
+        )
+        .verify(),
+        Err(PerformError::UnmeasuredSpan {
+            op: "ramp_velocity"
+        })
+    );
+    assert_eq!(
+        PerformProgram::new(
+            vec![
+                PerformOp::LoadVelocity {
+                    register: 1,
+                    neighbor_offset: 0
+                },
+                PerformOp::SortByOnset,
+                PerformOp::MixVelocity {
+                    register: 1,
+                    weight: 1.0
+                },
+            ],
+            Vec::new()
+        )
+        .verify(),
+        Err(PerformError::UninitializedRegister(1))
+    );
+    // A groove template must point into the constant pool and hold usable values.
+    let groove = |offsets: ConstRange, consts: Vec<f64>| {
+        PerformProgram::new(
+            vec![PerformOp::GrooveTiming {
+                offsets,
+                grid_ticks: BEAT / 2,
+            }],
+            consts,
+        )
+        .verify()
+    };
+    let invalid = Err(PerformError::InvalidOperand {
+        op: "groove_timing",
+    });
+    assert_eq!(groove(ConstRange { start: 0, len: 2 }, vec![0.01]), invalid);
+    assert_eq!(groove(ConstRange { start: 0, len: 0 }, vec![0.01]), invalid);
+    assert_eq!(groove(ConstRange { start: 0, len: 1 }, vec![f64::NAN]), invalid);
+    assert_eq!(groove(ConstRange { start: 0, len: 1 }, vec![0.01]), Ok(()));
+    assert_eq!(
+        PerformProgram::new(
+            vec![PerformOp::Roll {
+                subdivisions: 1,
+                start_vel_scale: 1.0,
+                end_vel_scale: 1.0,
+                ordinal: 0
+            }],
+            Vec::new()
+        )
+        .verify(),
+        Err(PerformError::InvalidOperand { op: "roll" })
+    );
+}
+
+#[test]
+fn the_tone_table_keeps_phones_and_lyrics_with_their_tones() {
+    let tones = vec![tone(1, 0), tone(2, 1)];
+    let table = ToneTable::from_tones(&tones);
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.onset, [0.0, 0.5]);
+    assert_eq!(table.clone().into_tones(&tones), tones);
+
+    // A tone a modifier adds carries the phones and lyric of the tone it came from, and
+    // reordering keeps every row's own.
+    let program = lower_modifiers(
+        &[
+            PerformModifier::Releases {
+                release_pitch_offset: 12.0,
+                velocity_scale: 0.5,
+                duration_s: 0.1,
+            },
+            PerformModifier::Displace { offset_s: 0.001 },
+        ],
+        0,
+    )
+    .unwrap();
+    let mut performed = tones.clone();
+    let spine = spine();
+    program
+        .execute(&mut performed, &PartClock::new(&spine, "p"), &mut Default::default())
+        .unwrap();
+    let rows: Vec<(f64, &str)> = performed
+        .iter()
+        .map(|t| (t.pitch_midi, t.lyric.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [(61.0, "syl1"), (73.0, "syl1"), (62.0, "syl2"), (74.0, "syl2")]
+    );
+    assert!(performed.iter().all(|t| t.phones == [format!("ph{}", t.lyric.trim_start_matches("syl"))]));
+}

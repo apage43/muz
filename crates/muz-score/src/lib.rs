@@ -21,8 +21,9 @@ pub use lens::{
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use perf_meta::{
-    CheckAssertionResult, ExpressCurve, PartPerformanceData, PerformModifier, ScoreGesture,
-    TonePerformanceMeta, articulation_effect, expression_lane_slot,
+    CheckAssertionResult, ExpressCurve, ModifierArgKind, ModifierError, ModifierScope,
+    PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta, articulation_effect,
+    expression_lane_slot,
 };
 
 use muz_types::{
@@ -856,7 +857,7 @@ check disjoint(base_motif, base_motif.shift(4beats))
         assert!(ws.check_assertions.iter().all(|c| c.passed));
         // Check part performance metadata (articulations, express, modifiers)
         let bass_perf = &ws.part_performance["bass"];
-        assert_eq!(bass_perf.modifiers.len(), 2);
+        assert_eq!(bass_perf.all_modifiers().count(), 2);
         assert!(bass_perf.tone_meta.values().any(|m| m.express.contains_key("brightness")));
         let lead_perf = &ws.part_performance["lead"];
         assert!(lead_perf.tone_meta.values().any(|m| m.keyswitch == Some(24) && m.bend_semitones == Some(-2.0) && !m.cc.is_empty()));

@@ -3,7 +3,9 @@
 
 use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
 use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
-use crate::perf_meta::{ExpressCurve, PerformModifier, ScoreGesture, articulation_effect};
+use crate::perf_meta::{
+    ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
+};
 use crate::PitchSpec;
 use crate::binding::{BindIssue, value_kind};
 use crate::score_lower::{
@@ -2238,6 +2240,19 @@ impl Evaluator {
         }
     }
 
+    /// Evaluates a call's arguments in `module_key` without resolving its callee, for
+    /// positions where the callee is fixed by the syntax (a built-in `with` modifier).
+    pub fn eval_call_args_in_module(
+        &mut self,
+        module_key: &str,
+        args: &[CallArg],
+    ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
+        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let res = self.eval_args(None, args, &BTreeMap::new());
+        self.current_module = prev;
+        res
+    }
+
     /// Evaluates call arguments. `callee` is the written function name, which
     /// decides where bare symbol words (`up`, `PolyLegato`, `smooth`) are read.
     fn eval_args(
@@ -2931,13 +2946,17 @@ impl Evaluator {
                 "with" => {
                     let p = Rc::make_mut(&mut p_rc);
                     for v in pos {
-                        if let Err(found) = apply_modifier_to_pattern(p, v) {
-                            return self.fail(EvalErrorKind::ArgumentType {
-                                callee: "pattern.with".to_owned(),
-                                name: "modifier".to_owned(),
-                                expected: "a modifier",
-                                found,
-                            });
+                        match apply_modifier_to_pattern(p, v) {
+                            Ok(()) => {}
+                            Err(ModifierError::NotAModifier { found }) => {
+                                return self.fail(EvalErrorKind::ArgumentType {
+                                    callee: "pattern.with".to_owned(),
+                                    name: "modifier".to_owned(),
+                                    expected: "a modifier",
+                                    found,
+                                });
+                            }
+                            Err(other) => return Err(other.to_string()),
                         }
                     }
                     Ok(Value::Pattern(p_rc))
@@ -3761,7 +3780,16 @@ impl Evaluator {
         match name {
             "curve" => {
                 let mut raw = Vec::new();
-                if let Some(Value::List(items)) = pos.first() {
+                // A malformed point list is an error, never a curve without points.
+                match pos.first().or_else(|| named.get("points")) {
+                    Some(Value::List(_)) => {}
+                    Some(other) => {
+                        let kind = wrong_type(name, "points", "a list of `[position, value]` pairs", other);
+                        return self.fail(kind);
+                    }
+                    None => return Err("`curve` expects a list of `[position, value]` points".to_owned()),
+                }
+                if let Some(Value::List(items)) = pos.first().or_else(|| named.get("points")) {
                     for it in items.iter() {
                         let point = match it {
                             Value::List(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
@@ -6955,13 +6983,15 @@ fn duration_spec_to_ticks(d: DurationSpec) -> i64 {
 }
 
 /// Applies a modifier, or a list of them, to `p`. Anything else is rejected
-/// with the name of the offending value's kind.
-fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), &'static str> {
+/// with the name of the offending value's kind, and a modifier the performance
+/// layer cannot honour as written is rejected by its own check.
+fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), ModifierError> {
     match v {
         Value::Modifier(m) => {
+            m.check()?;
             if let PerformModifier::Gate { ratio } = m {
                 for n in &mut p.notes {
-                    n.gate = (ratio as f32).clamp(0.01, 2.0);
+                    n.gate = ratio as f32;
                 }
             } else if let PerformModifier::Strum { direction, step_s } = m {
                 for n in &mut p.notes {
@@ -6977,7 +7007,9 @@ fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), &'stati
             }
             Ok(())
         }
-        other => Err(other.type_name()),
+        other => Err(ModifierError::NotAModifier {
+            found: other.type_name(),
+        }),
     }
 }
 

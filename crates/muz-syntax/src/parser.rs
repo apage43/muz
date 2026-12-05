@@ -3369,13 +3369,8 @@ impl<'a> Parser<'a> {
             let from = self.parse_additive_expr()?;
             self.expect_normal(SyntaxKind::Arrow, "`->`")?;
             let to = self.parse_additive_expr()?;
-            let smooth = if self.eat_normal(SyntaxKind::KwSmooth).is_some() {
-                true
-            } else {
-                self.eat_normal(SyntaxKind::KwLinear);
-                false
-            };
-            AutomateBody::Ramp { from, to, smooth }
+            let shape = self.parse_ramp_shape();
+            AutomateBody::Ramp { from, to, shape }
         };
         let span = self.finish_node();
         Some(AutomateDecl {
@@ -3385,6 +3380,25 @@ impl<'a> Parser<'a> {
             body,
             span,
         })
+    }
+
+    /// Optional shape word after an `automate` ramp: `linear`, `smooth` or `step`.
+    /// `step` is read by position, so it stays usable as an ordinary name elsewhere.
+    fn parse_ramp_shape(&mut self) -> RampShape {
+        if self.eat_normal(SyntaxKind::KwSmooth).is_some() {
+            return RampShape::Smooth;
+        }
+        if self.eat_normal(SyntaxKind::KwLinear).is_some() {
+            return RampShape::Linear;
+        }
+        // A shape word shares the ramp's line; a name on a later line starts the next item.
+        if !self.peek_is_newline_before_token()
+            && matches!(self.peek_normal(), Some((SyntaxKind::Ident, "step", _, _)))
+        {
+            self.bump_normal();
+            return RampShape::Step;
+        }
+        RampShape::Linear
     }
 
     fn parse_mute_decl(&mut self) -> Option<MuteDecl> {

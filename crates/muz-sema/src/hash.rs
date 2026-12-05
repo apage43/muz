@@ -393,11 +393,11 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
                 h.u8(0);
             }
             match &d.body {
-                AutomateBody::Ramp { from, to, smooth } => {
+                AutomateBody::Ramp { from, to, shape } => {
                     h.u8(1);
                     hash_expr(from, h);
                     hash_expr(to, h);
-                    h.u8(*smooth as u8);
+                    h.u8(*shape as u8);
                 }
                 AutomateBody::Curve(c) => {
                     h.u8(2);

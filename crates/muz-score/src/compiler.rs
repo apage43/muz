@@ -16,7 +16,7 @@ use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
 use crate::perf_meta::{
-    CheckAssertionResult, PartPerformanceData, PerformModifier,
+    CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
@@ -748,26 +748,6 @@ fn resolve_section_ref(spine: &FormSpine, sr: &SectionRef) -> Result<Vec<Section
     }
 }
 
-/// Sections an `automate` declaration names; without one, the first section
-/// of the form (not the pickup).
-fn automation_sections(
-    spine: &FormSpine,
-    sr: Option<&SectionRef>,
-    mod_key: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<SectionSpine> {
-    match sr {
-        None => {
-            let skip = usize::from(spine.pickup_section().is_some());
-            spine.sections.get(skip).cloned().into_iter().collect()
-        }
-        Some(sr) => resolve_section_ref(spine, sr).unwrap_or_else(|issue| {
-            push_unique(diagnostics, issue.diagnostic(mod_key, sr.span));
-            Vec::new()
-        }),
-    }
-}
-
 /// The ticks of `[bars start..end]` (end bar not included) in a bar table, or
 /// `None` when the range is reversed, empty or outside the table.
 fn bar_window(bars: &[Bar], start_bar: u32, end_bar: u32) -> Option<TickSpan> {
@@ -1057,8 +1037,9 @@ fn lower_part_decl(
                         },
                     );
                 }
-                // Modifiers belong to the declaration, not to each placement.
-                perf_entry.modifiers.extend(pat.modifiers.clone());
+                // The modifiers came from the pattern expression's `.with(...)` calls;
+                // each placement's notes take them exactly once.
+                let item_spans = vec![pat_expr.span; pat.modifiers.len()];
                 let mut first_place = true;
                 for (span, place, scope) in places {
                     let placement = Placement {
@@ -1089,10 +1070,21 @@ fn lower_part_decl(
                         ringing: rings,
                         ..
                     } = placed;
-                    entry.events.extend(events.into_iter().filter(|ev| {
-                        let ScoreEvent::Voicing { at, .. } = ev;
-                        !outranked(*at)
-                    }));
+                    let events: Vec<ScoreEvent> = events
+                        .into_iter()
+                        .filter(|ev| {
+                            let ScoreEvent::Voicing { at, .. } = ev;
+                            !outranked(*at)
+                        })
+                        .collect();
+                    perf_entry.push_scope(
+                        span,
+                        &events,
+                        pat.modifiers.clone(),
+                        mod_key,
+                        item_spans.clone(),
+                    );
+                    entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
                     ringing.extend(rings);
@@ -1175,6 +1167,15 @@ fn lower_part_decl(
             None
         })
     };
+    let clause_spans = if chunks.is_empty() {
+        Vec::new()
+    } else {
+        let (clause, clause_errors) = eval_with_clause(&p.body, mod_key, eval);
+        for d in clause_errors {
+            push_unique(diagnostics, d);
+        }
+        clause.spans
+    };
     for (span, covered, place, scope) in chunks {
         let local_meter = spine
             .meter_at(&p.name.name, span.start)
@@ -1209,17 +1210,28 @@ fn lower_part_decl(
                 },
             );
         }
-        entry.events.extend(lowered.events.into_iter().filter(|ev| {
-            let ScoreEvent::Voicing { at, .. } = ev;
-            !outranked(*at)
-        }));
+        let events: Vec<ScoreEvent> = lowered
+            .events
+            .into_iter()
+            .filter(|ev| {
+                let ScoreEvent::Voicing { at, .. } = ev;
+                !outranked(*at)
+            })
+            .collect();
+        perf_entry.push_scope(
+            span,
+            &events,
+            lowered.perf.modifiers,
+            mod_key,
+            clause_spans.clone(),
+        );
+        entry.events.extend(events);
         entry.syllables.extend(
             lowered
                 .syllables
                 .into_iter()
                 .filter(|s| !outranked(s.span.start)),
         );
-        perf_entry.modifiers.extend(lowered.perf.modifiers);
         perf_entry.tone_meta.extend(lowered.perf.tone_meta);
         perf_entry.gestures.extend(lowered.perf.gestures);
         ringing.extend(lowered.ringing);
@@ -1271,6 +1283,10 @@ fn apply_override(
         push_unique(diagnostics, d);
         None
     });
+    let (clause, clause_errors) = eval_with_clause(&ov.body, mod_key, eval);
+    for d in clause_errors {
+        push_unique(diagnostics, d);
+    }
     let lowered = lower_part_body(
         &ov.part.name,
         &ov.body,
@@ -1330,8 +1346,17 @@ fn apply_override(
             },
         );
     }
+    perf_entry.push_scope(
+        TickSpan {
+            start: win_start,
+            end: win_end,
+        },
+        &lowered.events,
+        lowered.perf.modifiers,
+        mod_key,
+        clause.spans,
+    );
     entry.events.extend(lowered.events);
-    perf_entry.modifiers.extend(lowered.perf.modifiers);
     perf_entry.tone_meta.extend(lowered.perf.tone_meta);
     perf_entry.gestures.extend(lowered.perf.gestures);
     state
@@ -2567,7 +2592,16 @@ fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk:
     let entry = map.entry(name.to_owned()).or_default();
     entry.notes.extend(chunk.notes);
     entry.gestures.extend(chunk.gestures);
-    entry.modifiers.extend(chunk.modifiers);
+    // Every occurrence of one declaration brings the same clause; the part's pattern value
+    // carries it once. A clause written twice in a row stays as written.
+    let already = !chunk.modifiers.is_empty()
+        && entry
+            .modifiers
+            .windows(chunk.modifiers.len())
+            .any(|w| w == chunk.modifiers.as_slice());
+    if !already {
+        entry.modifiers.extend(chunk.modifiers);
+    }
     entry.span_ticks = entry.span_ticks.max(chunk.span_ticks);
     entry.recompute_span();
 }
@@ -3300,20 +3334,13 @@ fn lower_part_body(
     let mut vocal_opts = VocalSynthOptions::default();
     let mut ringing = Vec::new();
 
-    // Evaluate all `with ...` modifiers through the pure evaluator!
-    let mut strum: Option<(StrumDirection, Seconds)> = None;
-    let mut default_gate = 0.92_f32;
-    for m in &body.modifiers {
-        if let Ok(val) = eval.eval_in_module(mod_key, m, &BTreeMap::new()) {
-            collect_modifier_value(
-                val,
-                &mut strum,
-                &mut default_gate,
-                &mut perf.modifiers,
-                &mut vocal_opts,
-            );
-        }
-    }
+    // The caller reports the clause's errors once per declaration; a section that recurs
+    // would otherwise repeat them for every occurrence.
+    let (with, _) = eval_with_clause(body, mod_key, eval);
+    let strum = with.strum;
+    let default_gate = with.gate.unwrap_or(0.92);
+    perf.modifiers = with.modifiers;
+    vocal_opts.merge_from(&with.vocal_opts);
 
     // Where the written bars end, whether or not they fit.
     let mut body_end = section_start;
@@ -3470,47 +3497,108 @@ fn lower_part_body(
     }
 }
 
-fn collect_modifier_value(
-    val: Value,
-    strum: &mut Option<(StrumDirection, Seconds)>,
-    default_gate: &mut f32,
-    modifiers: &mut Vec<PerformModifier>,
-    vocal_opts: &mut VocalSynthOptions,
-) {
+/// The evaluated `with` clause of one part or override body.
+#[derive(Default)]
+struct WithClause {
+    strum: Option<(StrumDirection, Seconds)>,
+    gate: Option<f32>,
+    modifiers: Vec<PerformModifier>,
+    /// Source span of the item each modifier came from, parallel to `modifiers`.
+    spans: Vec<ByteSpan>,
+    vocal_opts: VocalSynthOptions,
+}
+
+/// Evaluates the `with` items of `body`, returning the clause and one error per bad item.
+fn eval_with_clause(
+    body: &PartBody,
+    mod_key: &str,
+    eval: &mut Evaluator,
+) -> (WithClause, Vec<Diagnostic>) {
+    let mut clause = WithClause::default();
+    let mut errors = Vec::new();
+    for item in &body.modifiers {
+        let collected = eval_with_item(item, mod_key, eval).and_then(|val| {
+            collect_modifier_value(val, &mut clause).map_err(|e| Diagnostic {
+                code: e.code().to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mod_key.to_owned(),
+                span: item.span,
+                message: e.to_string(),
+            })
+        });
+        // A list item contributes several modifiers, all written at the item.
+        clause.spans.resize(clause.modifiers.len(), item.span);
+        if let Err(diagnostic) = collected {
+            errors.push(diagnostic);
+        }
+    }
+    (clause, errors)
+}
+
+/// Evaluates one `with` item. A call whose name is a built-in modifier resolves to that
+/// constructor even when the module binds the same name, so importing a library that
+/// defines `flam` or `roll` for patterns cannot change what `with flam(...)` means. The
+/// error carries the evaluator's code and the innermost span it knows.
+fn eval_with_item(item: &Expr, mod_key: &str, eval: &mut Evaluator) -> Result<Value, Diagnostic> {
+    eval.eval_with_item(mod_key, item)
+        .map_err(|msg| eval.error_diagnostic("E0359", mod_key, item.span, msg))
+}
+
+/// Adds one evaluated `with` item to `clause`. Anything that is not a modifier, a list of
+/// modifiers or a record of vocal synthesis options is an error.
+fn collect_modifier_value(val: Value, clause: &mut WithClause) -> Result<(), ModifierError> {
     match val {
         Value::Modifier(m) => {
+            m.check()?;
             match &m {
                 PerformModifier::Strum { direction, step_s } => {
-                    *strum = Some((*direction, Seconds(*step_s)));
+                    clause.strum = Some((*direction, Seconds(*step_s)));
                 }
                 PerformModifier::Gate { ratio } => {
-                    *default_gate = (*ratio as f32).clamp(0.05, 1.0);
+                    // A block's notes are lowered within their written length.
+                    if !(0.05..=1.0).contains(ratio) {
+                        return Err(ModifierError::OutOfRange {
+                            modifier: "gate",
+                            arg: "ratio",
+                            value: *ratio,
+                            min: 0.05,
+                            max: 1.0,
+                        });
+                    }
+                    clause.gate = Some(*ratio as f32);
                 }
                 PerformModifier::Vibrato {
                     rate_hz,
                     depth_cents,
                     delay_s,
                 } => {
-                    vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
-                    vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
-                    vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
+                    clause.vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
+                    clause.vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
+                    clause.vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
                 }
                 _ => {}
             }
-            modifiers.push(m);
+            clause.modifiers.push(m);
         }
         Value::Record(rec) => {
             for (k, v) in rec.iter() {
-                let _ = apply_vocal_synth_kv(vocal_opts, k, v);
+                if !apply_vocal_synth_kv(&mut clause.vocal_opts, k, v) {
+                    return Err(ModifierError::UnknownSynthOption { name: k.clone() });
+                }
             }
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                collect_modifier_value(x.clone(), strum, default_gate, modifiers, vocal_opts);
+                collect_modifier_value(x.clone(), clause)?;
             }
         }
-        _ => {}
+        other => {
+            return Err(ModifierError::NotAModifier {
+                found: value_kind(&other),
+            });
+        }
     }
+    Ok(())
 }
 
 fn record_section_voice_mode(
@@ -4640,26 +4728,30 @@ fn build_session_topology(
         let (target_node, param) = (dev.node_id, pidx);
         let alias = alias.map(|(_, a)| a);
 
-        // The section and bars must exist: an unknown section used to fall back
-        // to the first one, and reversed or overlong bars to a wrong span.
-        if let Some(kind) = automation_scope_error(&spine, auto) {
-            let span = auto
-                .bars
-                .as_ref()
-                .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
-                .map(|b| b.span)
-                .or(auto.section.as_ref().map(|s| s.span))
-                .unwrap_or(auto.span);
-            diagnostics.push(automation_diagnostic(kind, mk, span));
-            continue;
-        }
+        // The spans the declaration covers: each occurrence of its section, or
+        // the whole form when it names none, narrowed to its bars. An unknown
+        // section or a bar range outside it is an error, never a fallback.
+        let windows = match automation_windows(&spine, auto) {
+            Ok(windows) => windows,
+            Err(kind) => {
+                let span = auto
+                    .bars
+                    .as_ref()
+                    .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
+                    .map(|b| b.span)
+                    .or(auto.section.as_ref().map(|s| s.span))
+                    .unwrap_or(auto.span);
+                diagnostics.push(automation_diagnostic(kind, mk, span));
+                continue;
+            }
+        };
 
         let is_beat_synced_time_param = (dev.spec.type_id == "fx.delay" && pidx == ParamIdx(0))
             || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
         let bpm_for_sync = eval.current_bpm();
 
         match &auto.body {
-            AutomateBody::Ramp { from, to, smooth } => {
+            AutomateBody::Ramp { from, to, shape } => {
                 // An endpoint that fails to evaluate, or is not a number, is an
                 // error: a ramp never falls back to a default level.
                 let mut eval_endpoint = |expr: &Expr, eval: &mut Evaluator| -> Option<f32> {
@@ -4701,24 +4793,9 @@ fn build_session_topology(
                 let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
                     continue;
                 };
-                for sec in automation_sections(&spine, auto.section.as_ref(), mk, diagnostics) {
-                    let span = match &auto.bars {
-                        Some(r) => {
-                            let bars = sec.bars();
-                            let Some(window) = bar_window(&bars, r.start_bar, r.end_bar) else {
-                                let issue = BindIssue::BadBarRange {
-                                    start_bar: r.start_bar,
-                                    end_bar: r.end_bar,
-                                    section: sec.id.clone(),
-                                    section_bars: bars.len() as u32,
-                                };
-                                push_unique(diagnostics, issue.diagnostic(mk, r.span));
-                                continue;
-                            };
-                            window
-                        }
-                        None => sec.span,
-                    };
+                // `linear` and `smooth` ramp across the span; `step` holds and jumps at its end.
+                let ramps = *shape != RampShape::Step;
+                for &span in &windows {
                     automations.push(AutomationSegment {
                         target_node,
                         node_path: full_path.join("."),
@@ -4726,15 +4803,19 @@ fn build_session_topology(
                         span,
                         from_value,
                         to_value,
-                        smooth: *smooth,
-                        waypoints: Vec::new(),
+                        smooth: *shape == RampShape::Smooth,
+                        waypoints: vec![
+                            (span.start, from_value, ramps),
+                            (span.end, to_value, ramps),
+                        ],
                     });
                 }
             }
             AutomateBody::Curve(curve_expr) => {
-                // A misspelled curve function, a value that is not a curve and a
-                // curve without points are errors: none of them may leave the
-                // parameter silently unautomated or at zero.
+                // A misspelled curve function, a value that is not a curve, a
+                // curve without points and one that goes back in time are
+                // errors: none of them may leave the parameter silently
+                // unautomated or at zero.
                 let c = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
                     Ok(Value::Curve(c)) if !c.points.is_empty() => c,
                     Ok(Value::Curve(_)) => {
@@ -4760,83 +4841,90 @@ fn build_session_topology(
                         continue;
                     }
                 };
-                {
-                    let base_tick = auto
-                        .section
-                        .as_ref()
-                        .and_then(|sr| {
-                            automation_sections(&spine, Some(sr), mk, diagnostics)
-                                .first()
-                                .map(|s| s.span.start)
-                        })
-                        .unwrap_or(ScoreTick::ZERO);
-                    let ramp = c.interp != CurveInterp::Step;
-                    let is_smooth = c.interp == CurveInterp::Smooth;
-                    // Positions are score time: beats, or plain numbers of beats.
-                    if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
-                        diagnostics.push(automation_diagnostic(
-                            crate::eval::EvalErrorKind::ArgumentUnit {
-                                callee: "automate".to_owned(),
-                                name: "curve position".to_owned(),
-                                expected: "score time (`beats`) or a plain number of beats",
-                                found: c.x_dim.label(),
-                            },
-                            mk,
-                            curve_expr.span,
-                        ));
-                        continue;
-                    }
-                    // Values are read in the parameter's unit, like ramp endpoints.
-                    let mut waypoints: Vec<(ScoreTick, f32, bool)> = Vec::with_capacity(c.points.len());
-                    let mut failed = false;
-                    for &(x, y) in &c.points {
-                        let t = if c.x_dim == DimHint::Ticks {
-                            x.round() as i64
-                        } else {
-                            (x * CANONICAL_PPQ as f64).round() as i64
-                        };
-                        let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
-                            Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
-                        } else {
-                            let v = Value::Num { value: y, dim: c.y_dim };
-                            eval.automation_value(&dev.spec, param, param_name, alias, &v)
-                        };
-                        match value {
-                            Ok(y) if y.is_finite() => waypoints.push((ScoreTick(base_tick.0 + t), y, ramp)),
-                            Ok(_) => {
-                                diagnostics.push(automation_diagnostic(
-                                    crate::eval::EvalErrorKind::AutomationEndpoint {
-                                        found: "a non-finite number",
-                                    },
-                                    mk,
-                                    curve_expr.span,
-                                ));
-                                failed = true;
-                                break;
-                            }
-                            Err(msg) => {
-                                diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
-                                failed = true;
-                                break;
-                            }
+                if c.points.windows(2).any(|w| w[1].0 < w[0].0) {
+                    diagnostics.push(automation_diagnostic(
+                        crate::eval::EvalErrorKind::AutomationOutOfOrder,
+                        mk,
+                        curve_expr.span,
+                    ));
+                    continue;
+                }
+                let ramp = c.interp != CurveInterp::Step;
+                let is_smooth = c.interp == CurveInterp::Smooth;
+                // Positions are score time: beats, or plain numbers of beats.
+                if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
+                    diagnostics.push(automation_diagnostic(
+                        crate::eval::EvalErrorKind::ArgumentUnit {
+                            callee: "automate".to_owned(),
+                            name: "curve position".to_owned(),
+                            expected: "score time (`beats`) or a plain number of beats",
+                            found: c.x_dim.label(),
+                        },
+                        mk,
+                        curve_expr.span,
+                    ));
+                    continue;
+                }
+                // Values are read in the parameter's unit, like ramp endpoints.
+                let mut points: Vec<(i64, f32)> = Vec::with_capacity(c.points.len());
+                let mut failed = false;
+                for &(x, y) in &c.points {
+                    let t = if c.x_dim == DimHint::Ticks {
+                        x.round() as i64
+                    } else {
+                        (x * CANONICAL_PPQ as f64).round() as i64
+                    };
+                    let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
+                        Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
+                    } else {
+                        let v = Value::Num { value: y, dim: c.y_dim };
+                        eval.automation_value(&dev.spec, param, param_name, alias, &v)
+                    };
+                    match value {
+                        Ok(y) if y.is_finite() && x.is_finite() => points.push((t, y)),
+                        Ok(_) => {
+                            diagnostics.push(automation_diagnostic(
+                                crate::eval::EvalErrorKind::AutomationEndpoint {
+                                    found: "a non-finite number",
+                                },
+                                mk,
+                                curve_expr.span,
+                            ));
+                            failed = true;
+                            break;
+                        }
+                        Err(msg) => {
+                            diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                            failed = true;
+                            break;
                         }
                     }
-                    if failed {
+                }
+                if failed {
+                    continue;
+                }
+                // Positions count from the start of each window the declaration
+                // names: every occurrence of its section (and bar range), or the
+                // start of the form.
+                for window in &windows {
+                    let base_tick = window.start;
+                    let waypoints: Vec<(ScoreTick, f32, bool)> = points
+                        .iter()
+                        .map(|&(t, y)| (ScoreTick(base_tick.0 + t), y, ramp))
+                        .collect();
+                    let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) else {
                         continue;
-                    }
-                    let span = TickSpan {
-                        start: waypoints.first().map_or(base_tick, |w| w.0),
-                        end: waypoints.last().map_or(base_tick, |w| w.0),
                     };
-                    let from_value = waypoints.first().map_or(0.0, |w| w.1);
-                    let to_value = waypoints.last().map_or(from_value, |w| w.1);
                     automations.push(AutomationSegment {
                         target_node,
                         node_path: full_path.join("."),
                         param,
-                        span,
-                        from_value,
-                        to_value,
+                        span: TickSpan {
+                            start: first.0,
+                            end: last.0,
+                        },
+                        from_value: first.1,
+                        to_value: last.1,
                         smooth: is_smooth,
                         waypoints,
                     });
@@ -4986,11 +5074,20 @@ struct MuteWindow {
     floor_db: f32,
 }
 
-/// Checks the `in <section>` and `[bars a..b]` scope of an `automate`.
-fn automation_scope_error(spine: &FormSpine, auto: &AutomateDecl) -> Option<crate::eval::EvalErrorKind> {
-    let sections = match &auto.section {
+/// The spans an `automate` declaration covers: each occurrence of its section,
+/// or the whole form when it names none, narrowed to its `[bars a..b]` (bar `b`
+/// excluded). Bars come from the bar table, so they follow meter changes. An
+/// unknown section, or bars that are empty, reversed or reach past the span,
+/// is an error.
+fn automation_windows(
+    spine: &FormSpine,
+    auto: &AutomateDecl,
+) -> Result<Vec<TickSpan>, crate::eval::EvalErrorKind> {
+    // (span, bar table, name used in diagnostics)
+    let scopes: Vec<(TickSpan, Vec<Bar>, String)> = match &auto.section {
         Some(sr) => {
-            let base_matches = |id: &str| id == sr.name || id.split('#').next() == Some(sr.name.as_str());
+            let base_matches =
+                |id: &str| id == sr.name || id.split('#').next() == Some(sr.name.as_str());
             let found: Vec<&SectionSpine> = spine
                 .sections
                 .iter()
@@ -5001,33 +5098,60 @@ fn automation_scope_error(spine: &FormSpine, auto: &AutomateDecl) -> Option<crat
                 .collect();
             if found.is_empty() {
                 let mut names: Vec<String> = spine.sections.iter().map(|s| s.id.clone()).collect();
-                names.extend(spine.sections.iter().filter_map(|s| s.id.split('#').next().map(str::to_owned)));
+                names.extend(
+                    spine
+                        .sections
+                        .iter()
+                        .filter_map(|s| s.id.split('#').next().map(str::to_owned)),
+                );
                 names.sort();
                 names.dedup();
                 let candidates =
                     crate::eval::nearest_names(&sr.display_key(), names.iter().map(String::as_str));
-                return Some(crate::eval::EvalErrorKind::AutomationUnknownSection {
+                return Err(crate::eval::EvalErrorKind::AutomationUnknownSection {
                     section: sr.display_key(),
                     candidates,
                 });
             }
             found
+                .into_iter()
+                .map(|sec| (sec.span, sec.bars(), sec.id.clone()))
+                .collect()
         }
-        None => spine.sections.first().into_iter().collect(),
+        None => match (spine.sections.first(), spine.sections.last()) {
+            (Some(first), Some(last)) => vec![(
+                TickSpan {
+                    start: first.span.start,
+                    end: last.span.end,
+                },
+                // Bars count from the first bar after any pickup.
+                spine
+                    .sections
+                    .iter()
+                    .filter(|s| s.id != PICKUP_SECTION_ID)
+                    .flat_map(|s| s.bars())
+                    .collect(),
+                "the form".to_owned(),
+            )],
+            _ => Vec::new(),
+        },
     };
-    let bars = auto.bars.as_ref()?;
-    for sec in sections {
-        let count = sec.bars().len() as u32;
-        if bars.start_bar == 0 || bars.end_bar <= bars.start_bar || bars.end_bar - 1 > count {
-            return Some(crate::eval::EvalErrorKind::AutomationBars {
+    let Some(bars) = &auto.bars else {
+        return Ok(scopes.into_iter().map(|(span, _, _)| span).collect());
+    };
+    let mut windows = Vec::with_capacity(scopes.len());
+    for (_, table, name) in scopes {
+        let Some(window) = bar_window(&table, bars.start_bar, bars.end_bar) else {
+            return Err(crate::eval::EvalErrorKind::AutomationBars {
                 start: bars.start_bar,
                 end: bars.end_bar,
-                section: sec.id.clone(),
-                bars: count,
+                section: name,
+                bars: table.len() as u32,
             });
-        }
+        };
+        windows.push(window);
     }
-    None
+    Ok(windows)
 }
 
 /// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
@@ -5293,6 +5417,7 @@ fn split_kit_part_by_pads(
                 pad_part_id.clone(),
                 PartPerformanceData {
                     modifiers: perf.modifiers.clone(),
+                    scopes: perf.scopes.clone(),
                     tone_meta,
                     gestures: perf.gestures.clone(),
                 },

@@ -108,6 +108,8 @@ pub enum EvalErrorKind {
     },
     /// `automate target = <expr>` evaluated to a curve without points.
     AutomationEmptyCurve,
+    /// The points of an automation curve go back in time.
+    AutomationOutOfOrder,
     /// An automation ramp endpoint did not evaluate to a number.
     AutomationEndpoint {
         found: &'static str,
@@ -222,6 +224,7 @@ impl EvalErrorKind {
             Self::Failed { .. } => "E0337",
             Self::AutomationNotCurve { .. } | Self::AutomationEndpoint { .. } => "E0338",
             Self::AutomationEmptyCurve => "E0339",
+            Self::AutomationOutOfOrder => "E0354",
             Self::UnknownDevice { .. } => "E0340",
             Self::UnknownDeviceParameter { .. } => "E0341",
             Self::DimensionMismatch { .. } => "E0342",
@@ -349,6 +352,9 @@ impl EvalErrorKind {
                 format!("`automate` expects a curve, found {found}")
             }
             Self::AutomationEmptyCurve => "`automate` curve has no points".to_owned(),
+            Self::AutomationOutOfOrder => {
+                "`automate` curve points must be in time order".to_owned()
+            }
             Self::AutomationEndpoint { found } => {
                 format!("`automate` ramp endpoint must be a number, found {found}")
             }
