@@ -262,20 +262,20 @@ impl Zones {
             return None;
         }
         let vel = (velocity * 127.).round() as u8;
-        let matching: Vec<usize> = (0..self.zones.len())
-            .filter(|&z| {
-                let s = &self.zones[z].spec;
-                s.song_seconds.is_none()
-                    && (s.lokey..=s.hikey).contains(&key)
-                    && (s.lovel..=s.hivel).contains(&vel)
-            })
-            .collect();
-        if matching.is_empty() {
+        // Counted and picked without collecting: this runs on the audio thread.
+        let matching = (0..self.zones.len()).filter(|&z| {
+            let s = &self.zones[z].spec;
+            s.song_seconds.is_none()
+                && (s.lokey..=s.hikey).contains(&key)
+                && (s.lovel..=s.hivel).contains(&vel)
+        });
+        let n = matching.clone().count();
+        if n == 0 {
             return None;
         }
-        let pick = matching[(self.next % matching.len() as u64) as usize];
+        let pick = matching.clone().nth((self.next % n as u64) as usize);
         self.next = self.next.wrapping_add(1);
-        Some(pick)
+        pick
     }
 
     /// Joins voice `i` into zone `zone` without a new attack: the new zone starts as far

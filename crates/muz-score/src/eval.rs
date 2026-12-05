@@ -3036,7 +3036,7 @@ impl Evaluator {
                         "`flat_map_notes` requires a function argument".to_owned()
                     })?;
                     let orig_span = p_rc.span_ticks;
-                    let mut out = Vec::new();
+                    let mut out: Vec<modifiers::NotesPart> = Vec::new();
                     for n in &p_rc.notes {
                         let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
                         match res {
@@ -3049,7 +3049,9 @@ impl Evaluator {
                                                 Some(n),
                                                 "pattern.flat_map_notes",
                                             ) {
-                                                Ok(note) => out.push(note),
+                                                Ok(note) => {
+                                                    out.push(modifiers::NotesPart::Own(note))
+                                                }
                                                 Err(kind) => return self.fail(kind),
                                             }
                                         }
@@ -3064,13 +3066,18 @@ impl Evaluator {
                                     }
                                 }
                             }
-                            Value::Pattern(sub) => out.extend(sub.notes.iter().cloned()),
+                            // The pattern's own modifiers stay with its notes, inside
+                            // whatever reached the note it replaces.
+                            Value::Pattern(sub) => out.push(modifiers::NotesPart::Nested {
+                                pattern: sub,
+                                within: n.scope,
+                            }),
                             Value::Record(rec) => match PatternNote::from_record(
                                 &rec,
                                 Some(n),
                                 "pattern.flat_map_notes",
                             ) {
-                                Ok(note) => out.push(note),
+                                Ok(note) => out.push(modifiers::NotesPart::Own(note)),
                                 Err(kind) => return self.fail(kind),
                             },
                             Value::Null => {}
@@ -3085,7 +3092,7 @@ impl Evaluator {
                         }
                     }
                     let p = Rc::make_mut(&mut p_rc);
-                    p.notes = out;
+                    p.set_notes_nested(out);
                     p.span_ticks = orig_span;
                     p.recompute_span();
                     Ok(Value::Pattern(p_rc))

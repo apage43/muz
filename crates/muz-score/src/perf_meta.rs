@@ -508,6 +508,9 @@ pub enum LaneUnit {
     Pitch,
 }
 
+/// Straight pieces per smooth ramp when a cut smooth lane becomes linear.
+const SMOOTH_PIECES: usize = 32;
+
 /// A part-level control lane: a curve over score time, independent of the notes, that
 /// drives the parameter called `name` on the devices of every track that plays the part.
 /// It runs across notes, through the gaps between them and before the first one, and the
@@ -546,6 +549,35 @@ impl PartLane {
 
     /// Cuts the lane to `start..=end`, adding a breakpoint with the lane's value at each
     /// cut that falls between two breakpoints. A lane wholly outside is left empty.
+    /// Whether `tick` falls strictly inside a ramp between two different values.
+    fn cuts_a_ramp(&self, tick: ScoreTick) -> bool {
+        self.points
+            .windows(2)
+            .any(|w| w[0].0 < tick && tick < w[1].0 && w[0].1 != w[1].1)
+    }
+
+    /// Turns a smooth lane into a linear one that follows it: each smooth ramp becomes
+    /// [`SMOOTH_PIECES`] straight pieces.
+    fn linearize(&mut self) {
+        let mut points = Vec::with_capacity(self.points.len() * SMOOTH_PIECES);
+        for w in self.points.windows(2) {
+            let ((t0, v0), (t1, v1)) = (w[0], w[1]);
+            points.push((t0, v0));
+            if v0 == v1 || t1.0 - t0.0 < SMOOTH_PIECES as i64 {
+                continue;
+            }
+            for k in 1..SMOOTH_PIECES as i64 {
+                let tick = ScoreTick(t0.0 + (t1.0 - t0.0) * k / SMOOTH_PIECES as i64);
+                if let Some(v) = self.value_at(tick) {
+                    points.push((tick, v));
+                }
+            }
+        }
+        points.extend(self.points.last().copied());
+        self.points = points;
+        self.shape = LaneShape::Linear;
+    }
+
     pub fn clip(&mut self, start: ScoreTick, end: ScoreTick) {
         let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
             return;
@@ -554,6 +586,15 @@ impl PartLane {
             self.points.clear();
             return;
         }
+        // What is left of a smooth ramp cut part-way is not a smoothstep from the cut to
+        // the next breakpoint, so the lane becomes linear, its smooth ramps sampled densely
+        // (as finely as a renderer plays them).
+        if self.shape == LaneShape::Smooth && (self.cuts_a_ramp(start) || self.cuts_a_ramp(end)) {
+            self.linearize();
+        }
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            return;
+        };
         let head = (first.0 < start).then(|| self.value_at(start)).flatten();
         let tail = (last.0 > end).then(|| self.value_at(end)).flatten();
         self.points.retain(|p| p.0 >= start && p.0 <= end);

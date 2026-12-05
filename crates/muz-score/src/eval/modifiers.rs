@@ -83,6 +83,19 @@ pub struct PatternScope {
     pub source: Option<ModifierSource>,
 }
 
+/// What replaces one note of a pattern (see [`PatternVal::set_notes_nested`]).
+///
+/// [`PatternVal::set_notes_nested`]: super::PatternVal::set_notes_nested
+pub(super) enum NotesPart {
+    /// A note whose scope is one of the pattern's own.
+    Own(super::PatternNote),
+    /// A pattern standing in for a note that was in scope `within` of the pattern.
+    Nested {
+        pattern: std::rc::Rc<super::PatternVal>,
+        within: Option<u32>,
+    },
+}
+
 impl super::PatternVal {
     /// This pattern's notes, ready to join a pattern whose scopes are `scopes`. Its scopes
     /// are appended to `scopes`, and its own `modifiers`, if any, become one more scope
@@ -114,6 +127,63 @@ impl super::PatternVal {
                 ..n.clone()
             })
             .collect()
+    }
+
+    /// Replaces the pattern's notes with `parts`, in order. An [`NotesPart::Own`] note keeps
+    /// its scope in this pattern. A [`NotesPart::Nested`] pattern (one that replaces a note
+    /// in `flat_map_notes`) brings its own scopes and modifiers, nested inside the scope of
+    /// the note it replaces: its modifiers reach only its notes, and whatever reached the
+    /// replaced note reaches them afterwards.
+    pub(super) fn set_notes_nested(&mut self, parts: Vec<NotesPart>) {
+        // Nested scopes go before this pattern's own, so that every parent stays later
+        // than its children.
+        let mut nested: Vec<PatternScope> = Vec::new();
+        let mut roots: Vec<(usize, Option<u32>)> = Vec::new();
+        // Each note, and whether its scope indexes `nested` (else this pattern's scopes).
+        let mut notes: Vec<(super::PatternNote, bool)> = Vec::new();
+        for part in parts {
+            match part {
+                NotesPart::Own(n) => notes.push((n, false)),
+                NotesPart::Nested { pattern, within } => {
+                    let before = nested.len();
+                    let sub = pattern.notes_scoped_into(&mut nested, None);
+                    roots.extend(
+                        (before..nested.len())
+                            .filter(|&k| nested[k].parent.is_none())
+                            .map(|k| (k, within)),
+                    );
+                    for n in sub {
+                        if n.scope.is_some() {
+                            notes.push((n, true));
+                        } else {
+                            notes.push((super::PatternNote { scope: within, ..n }, false));
+                        }
+                    }
+                }
+            }
+        }
+        let shift = nested.len() as u32;
+        for (k, within) in roots {
+            nested[k].parent = within.map(|w| w + shift);
+        }
+        nested.extend(self.scopes.drain(..).map(|s| PatternScope {
+            parent: s.parent.map(|p| p + shift),
+            ..s
+        }));
+        self.scopes = nested;
+        self.notes = notes
+            .into_iter()
+            .map(|(n, in_nested)| {
+                if in_nested {
+                    n
+                } else {
+                    super::PatternNote {
+                        scope: n.scope.map(|s| s + shift),
+                        ..n
+                    }
+                }
+            })
+            .collect();
     }
 
     /// Every modifier of the pattern, scoped ones first.
