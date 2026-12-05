@@ -18,10 +18,45 @@ mod tiles;
 pub(crate) use footprint::footprint;
 use tiles::Tiles;
 
-const LINE: usize = 4096;
-pub(crate) const STRIDE: usize = LINE + 4;
+pub(crate) const LINE: usize = 4096;
+pub(crate) const STRIDE: usize = LINE + 1 + STRING_HEADER;
 
-// Delay memory holds the cursor, previous allpass input/output and damping memory.
+// A string line holds the previous allpass input and output, the damping
+// memory, then the samples. Its write cursor is kept outside the line.
+const STRING_HEADER: usize = 3;
+pub(crate) const STRING_STRIDE: usize = LINE + STRING_HEADER;
+// A delay line holds its damping memory, then the samples.
+pub(crate) const DELAY_HEADER: usize = 1;
+
+pub(crate) fn string_tick(
+    cursor: &mut u32,
+    line: &mut [f32],
+    excite: f32,
+    freq: f32,
+    feedback: f32,
+    damping: f32,
+    rate: f32,
+) -> f32 {
+    let at = *cursor as usize % LINE;
+    let delay = (rate / freq.max(1.)).clamp(2., (LINE - 1) as f32);
+    let tap = line[STRING_HEADER + (at + LINE - delay as usize) % LINE];
+    let frac = delay.fract();
+    let coeff = (1. - frac) / (1. + frac);
+    let y = if frac < 1e-5 {
+        tap
+    } else {
+        coeff * (tap - line[1]) + line[0]
+    };
+    line[0] = tap;
+    line[1] = y;
+    line[2] += (1. - damping.clamp(0., 0.999)) * (y - line[2]);
+    line[STRING_HEADER + at] = excite + feedback.clamp(-0.99999, 0.99999) * line[2];
+    *cursor = ((at + 1) % LINE) as u32;
+    y
+}
+
+// The waveguide device keeps each line as one `STRIDE` block whose first
+// element is the cursor, followed by a `string_tick` line.
 pub(crate) fn string_step(
     line: &mut [f32],
     excite: f32,
@@ -30,21 +65,17 @@ pub(crate) fn string_step(
     damping: f32,
     rate: f32,
 ) -> f32 {
-    let cursor = (line[0] as usize) % LINE;
-    let delay = (rate / freq.max(1.)).clamp(2., (LINE - 1) as f32);
-    let tap = line[4 + (cursor + LINE - delay as usize) % LINE];
-    let frac = delay.fract();
-    let coeff = (1. - frac) / (1. + frac);
-    let y = if frac < 1e-5 {
-        tap
-    } else {
-        coeff * (tap - line[2]) + line[1]
-    };
-    line[1] = tap;
-    line[2] = y;
-    line[3] += (1. - damping.clamp(0., 0.999)) * (y - line[3]);
-    line[4 + cursor] = excite + feedback.clamp(-0.99999, 0.99999) * line[3];
-    line[0] = ((cursor + 1) % LINE) as f32;
+    let mut cursor = line[0] as u32;
+    let y = string_tick(
+        &mut cursor,
+        &mut line[1..],
+        excite,
+        freq,
+        feedback,
+        damping,
+        rate,
+    );
+    line[0] = cursor as f32;
     y
 }
 
@@ -312,7 +343,7 @@ impl Plan {
         }
         let mut stride = p.state_f32_slots as usize;
         if legacy_delay {
-            stride += STRIDE * p.delay_line_slots as usize;
+            stride += STRING_STRIDE * p.delay_line_slots as usize;
         }
         let delay = lengths
             .into_iter()
@@ -322,7 +353,7 @@ impl Plan {
                     offset: stride,
                     len,
                 };
-                stride += len + 4;
+                stride += DELAY_HEADER + len;
                 layout
             })
             .collect();
@@ -768,6 +799,8 @@ pub(crate) struct StepContext<'a> {
     plan: &'a Plan,
     assets: &'a Assets,
     s: &'a mut [f32],
+    // Write cursors of this voice's delay lines and strings, by delay slot.
+    cursors: &'a mut [u32],
     nodes: &'a mut [NodeState],
     bands: &'a mut [BandSelection],
     pub(crate) params: &'a [f32],
@@ -784,6 +817,7 @@ impl StepContext<'_> {
     pub(crate) fn native_frame(&mut self) -> Frame {
         Frame {
             state: self.s.as_mut_ptr(),
+            cursors: self.cursors.as_mut_ptr(),
             nodes: self.nodes.as_mut_ptr(),
             params: self.params.as_ptr(),
             expression: self.c.expression.as_ptr(),
@@ -803,6 +837,7 @@ impl StepContext<'_> {
 
     pub(crate) fn refresh(&mut self, frame: &mut Frame) {
         frame.state = self.s.as_mut_ptr();
+        frame.cursors = self.cursors.as_mut_ptr();
         frame.nodes = self.nodes.as_mut_ptr();
     }
 
@@ -810,6 +845,7 @@ impl StepContext<'_> {
         Arenas {
             regs,
             state: self.s.len(),
+            cursors: self.cursors.len(),
             nodes: self.nodes.len(),
             params: self.params.len(),
             expression: self.c.expression.len(),
@@ -817,7 +853,7 @@ impl StepContext<'_> {
                 .plan
                 .delay
                 .iter()
-                .take_while(|d| d.offset + d.len + 4 <= self.s.len())
+                .take_while(|d| d.offset + DELAY_HEADER + d.len <= self.s.len())
                 .count(),
         }
     }
@@ -833,6 +869,7 @@ impl StepContext<'_> {
             plan,
             assets,
             s,
+            cursors,
             nodes,
             bands,
             params,
@@ -996,11 +1033,11 @@ impl StepContext<'_> {
                 max_s,
             } => {
                 let d = plan.delay[delay_slot as usize];
-                let line = &s[d.offset..d.offset + d.len + 4];
+                let line = &s[d.offset + DELAY_HEADER..d.offset + DELAY_HEADER + d.len];
                 let max = (max_s * rate).clamp(1., (d.len - 3) as f32);
                 let delay = (finite(at(delay_s)) * rate).clamp(1., max);
-                let cursor = line[0].to_bits() as usize % d.len;
-                let tap = |back: usize| line[4 + (cursor + d.len - back) % d.len];
+                let cursor = cursors[delay_slot as usize] as usize % d.len;
+                let tap = |back: usize| line[(cursor + d.len - back) % d.len];
                 let linear = || {
                     let whole = delay as usize;
                     tap(whole) + delay.fract() * (tap(whole + 1) - tap(whole))
@@ -1221,8 +1258,9 @@ impl StepContext<'_> {
                 freq_hz,
                 feedback,
                 damping,
-            } => string_step(
-                &mut s[usize::from(p.state_f32_slots) + delay_slot as usize * STRIDE..],
+            } => string_tick(
+                &mut cursors[usize::from(delay_slot)],
+                &mut s[usize::from(p.state_f32_slots) + usize::from(delay_slot) * STRING_STRIDE..],
                 at(excite),
                 at(freq_hz),
                 at(feedback),
@@ -1233,7 +1271,13 @@ impl StepContext<'_> {
     }
 
     fn finish(self, r: &[f32]) {
-        let Self { p, plan, s, .. } = self;
+        let Self {
+            p,
+            plan,
+            s,
+            cursors,
+            ..
+        } = self;
         for &DelayWritePlan {
             op,
             slot,
@@ -1248,17 +1292,18 @@ impl StepContext<'_> {
                 unreachable!()
             };
             let d = plan.delay[slot];
-            let line = &mut s[d.offset..d.offset + d.len + 4];
-            let cursor = line[0].to_bits() as usize % d.len;
+            let (memory, line) = s[d.offset..d.offset + DELAY_HEADER + d.len].split_at_mut(1);
+            let memory = &mut memory[0];
+            let cursor = cursors[slot] as usize % d.len;
             let returned = tap.map_or(0., |i| r[i]);
             // The fraction of the damping memory kept each sample, as for a
             // waveguide string: zero passes the returned signal unfiltered.
             let retain = finite(r[damping as usize]).clamp(0., 0.9999);
-            line[2] += (1. - retain) * (returned - line[2]);
-            line[4 + cursor] = finite(
-                finite(r[input]) + finite(r[feedback as usize]).clamp(-0.99999, 0.99999) * line[2],
+            *memory += (1. - retain) * (returned - *memory);
+            line[cursor] = finite(
+                finite(r[input]) + finite(r[feedback as usize]).clamp(-0.99999, 0.99999) * *memory,
             );
-            line[0] = f32::from_bits(((cursor + 1) % d.len) as u32);
+            cursors[slot] = ((cursor + 1) % d.len) as u32;
         }
     }
 }
@@ -1421,6 +1466,7 @@ pub struct Patch<B> {
     key_cursor: u32,
     clock: u64,
     memory: Vec<f32>,
+    cursors: Vec<u32>,
     nodes: Vec<NodeState>,
     bands: Vec<BandSelection>,
     frequencies: Vec<[(u32, f32); 2]>,
@@ -1446,6 +1492,7 @@ impl<B> State for Patch<B> {
             + self.key_cursor.bytes()
             + self.clock.bytes()
             + self.memory.bytes()
+            + self.cursors.bytes()
             + self.nodes.bytes()
             + self.expression.bytes()
             + self.up.bytes()
@@ -1460,6 +1507,7 @@ impl<B> State for Patch<B> {
         self.key_cursor.encode(w)?;
         self.clock.encode(w)?;
         self.memory.encode(w)?;
+        self.cursors.encode(w)?;
         self.nodes.encode(w)?;
         self.expression.encode(w)?;
         self.up.encode(w)?;
@@ -1474,6 +1522,7 @@ impl<B> State for Patch<B> {
         self.key_cursor.decode(r)?;
         self.clock.decode(r)?;
         self.memory.decode(r)?;
+        self.cursors.decode(r)?;
         self.nodes.decode(r)?;
         self.expression.decode(r)?;
         self.up.decode(r)?;
@@ -1691,6 +1740,7 @@ fn build<B: Backend>(
         .fold(0., f32::max);
     let voices = if p.is_fx || is_mono(&mode) { 1 } else { 16 };
     let memory = vec![0.; voices * plan.stride];
+    let cursors = vec![0; voices * usize::from(p.delay_line_slots)];
     let nodes = vec![NodeState::default(); voices * plan.nodes];
     let regs = vec![0.; p.ops.len()];
     Ok(PatchKernel(Engine::build(
@@ -1716,6 +1766,7 @@ fn build<B: Backend>(
             key_cursor: 0,
             clock: 0,
             memory,
+            cursors,
             nodes,
             expression: vec![f32::NAN; expression_stride * voices],
             expression_stride,
@@ -1801,6 +1852,7 @@ impl<B: Backend> Patch<B> {
         let ppq = CANONICAL_PPQ as f64;
         let frames = t.start_frame as f64 + subframe;
         let effective_rate = self.effective_rate;
+        let lines = usize::from(self.program.delay_line_slots);
         let mut mask = if self.program.is_fx {
             1
         } else {
@@ -1832,6 +1884,7 @@ impl<B: Backend> Patch<B> {
                 plan: &self.plan,
                 assets: &self.assets,
                 s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
+                cursors: &mut self.cursors[i * lines..(i + 1) * lines],
                 nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
                 bands: &mut self.bands[i * self.plan.wave_count..(i + 1) * self.plan.wave_count],
                 params,
@@ -1866,7 +1919,7 @@ impl<B: Backend> Patch<B> {
 }
 
 impl<B: Backend> Unit for Patch<B> {
-    const MAGIC: u32 = 0x50415435;
+    const MAGIC: u32 = 0x50415436;
     fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
         let frames = audio.frames;
         // Oversampled voices still have a decimation filter tail.
@@ -1919,6 +1972,7 @@ impl<B: Backend> Unit for Patch<B> {
         self.clock = 0;
         self.bend = 0.;
         self.memory.fill(0.);
+        self.cursors.fill(0);
         self.nodes.fill(NodeState::default());
         self.expression.fill(f32::NAN);
         self.up = Default::default();
@@ -1965,6 +2019,8 @@ impl<B: Backend> Unit for Patch<B> {
                 }
                 if !glide || retrigger {
                     self.memory[i * self.plan.stride..(i + 1) * self.plan.stride].fill(0.);
+                    let k = usize::from(self.program.delay_line_slots);
+                    self.cursors[i * k..(i + 1) * k].fill(0);
                     self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes]
                         .fill(NodeState::default());
                     self.notes[i].age = 0;
@@ -2163,6 +2219,9 @@ impl<B> Patch<B> {
     }
 }
 
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_cursor;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_footprint;

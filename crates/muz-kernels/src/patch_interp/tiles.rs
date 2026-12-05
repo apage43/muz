@@ -402,6 +402,8 @@ impl<B: Backend> Patch<B> {
                     plan: &self.plan,
                     assets: &self.assets,
                     s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
+                    // Tiled programs have no delay lines.
+                    cursors: &mut [],
                     nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
                     bands: &mut self.bands
                         [i * self.plan.wave_count..(i + 1) * self.plan.wave_count],
