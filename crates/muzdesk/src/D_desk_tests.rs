@@ -533,6 +533,35 @@ fn D_desk_poll_ingests_background_scans_without_reading_the_disk_itself() {
     st.shutdown();
 }
 
+#[test]
+fn D_desk_unreadable_collaboration_records_are_reported_not_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut st, _) = open_mix_piece(tmp.path());
+    let good = write_note(tmp.path(), "readable");
+    std::fs::write(
+        tmp.path().join(".muzdesk/notes/01BROKENNOTE.toml"),
+        "this is = = not toml",
+    )
+    .unwrap();
+
+    let snap = load_collab_snapshot(tmp.path()).unwrap();
+    assert_eq!(
+        snap.unreadable,
+        [PathBuf::from(".muzdesk/notes/01BROKENNOTE.toml")]
+    );
+    assert_eq!(snap.notes, [good.clone()]);
+
+    assert!(st.apply_collab_snapshot(snap.clone()));
+    let banner = st.error_banner.clone().expect("unreadable record reported");
+    assert!(banner.contains("01BROKENNOTE.toml"), "{banner}");
+    assert_eq!(st.notes, [good]);
+
+    // The same read again raises nothing new.
+    st.dismiss_error();
+    assert!(!st.apply_collab_snapshot(snap));
+    assert!(st.error_banner.is_none());
+}
+
 // ---------------------------------------------------------------- D8: A/B/X
 
 #[test]

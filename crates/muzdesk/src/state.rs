@@ -1243,6 +1243,8 @@ pub struct DeskState {
     pub collab_scanner: Option<CollabScanner>,
     /// Last store read failure already reported, so a failing rescan raises one banner, not one per second.
     pub collab_store_error: Option<CollabStoreError>,
+    /// Note, request and answer files the last read could not parse, already reported.
+    pub collab_unreadable: Vec<PathBuf>,
     pub waker: DeskWaker,
     pub last_status: String,
     pub error_banner: Option<String>,
@@ -1619,6 +1621,7 @@ impl DeskState {
             watcher: None,
             collab_scanner: None,
             collab_store_error: None,
+            collab_unreadable: Vec::new(),
             waker: DeskWaker(None),
             last_status: theme::sanitize_status_text(&status),
             error_banner: None,
@@ -1764,6 +1767,17 @@ impl DeskState {
                     changed = true;
                 }
             }
+        }
+        if self.collab_unreadable != snap.unreadable {
+            if let Some(first) = snap.unreadable.first() {
+                self.set_error(format!(
+                    "{} collaboration record file(s) could not be read, first {}",
+                    snap.unreadable.len(),
+                    first.display()
+                ));
+            }
+            self.collab_unreadable = snap.unreadable;
+            changed = true;
         }
         if self.notes != snap.notes {
             self.notes = snap.notes;
@@ -1929,6 +1943,7 @@ impl DeskState {
             self.answers.clear();
             self.changes.clear();
             self.collab_store_error = None;
+            self.collab_unreadable.clear();
             self.revision = if root.is_some() { 0 } else { 1 };
         }
         if let Some(dir) = &root {

@@ -46,6 +46,9 @@ pub struct CollabSnapshot {
     /// Oldest first.
     pub requests: Vec<RequestRecord>,
     pub answers: Vec<AnswerRecord>,
+    /// Note, request and answer files that could not be read or parsed (relative to the
+    /// project root). Never dropped silently: the desk reports them.
+    pub unreadable: Vec<PathBuf>,
 }
 
 fn read_store_view(root: &Path) -> Result<StoreView, CollabStoreError> {
@@ -74,34 +77,61 @@ pub fn load_collab_snapshot(root: &Path) -> Option<CollabSnapshot> {
         return None;
     }
     let store = read_store_view(root);
-    let mut notes = load_toml_dir::<NoteRecord>(&desk_dir.join("notes"));
+    let mut unreadable = Vec::new();
+    let mut notes = load_toml_dir::<NoteRecord>(root, "notes", &mut unreadable);
     notes.sort_by(|a, b| b.ulid.cmp(&a.ulid));
-    let mut requests = load_toml_dir::<RequestRecord>(&desk_dir.join("requests"));
+    let mut requests = load_toml_dir::<RequestRecord>(root, "requests", &mut unreadable);
     requests.sort_by(|a, b| a.ulid.cmp(&b.ulid));
-    let answers = load_toml_dir::<AnswerRecord>(&desk_dir.join("answers"));
+    let answers = load_toml_dir::<AnswerRecord>(root, "answers", &mut unreadable);
     Some(CollabSnapshot {
         epoch: 0,
         store,
         notes,
         requests,
         answers,
+        unreadable,
     })
 }
 
-fn load_toml_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Vec<T> {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// Records of one kind under `.muzdesk/<kind>/`. A missing directory holds no records; a
+/// directory or file that cannot be read, or a file that does not parse, is listed in
+/// `unreadable` instead of being skipped silently.
+fn load_toml_dir<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    kind: &str,
+    unreadable: &mut Vec<PathBuf>,
+) -> Vec<T> {
+    let rel_dir = Path::new(".muzdesk").join(kind);
+    let read = match std::fs::read_dir(root.join(&rel_dir)) {
+        Ok(read) => read,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            unreadable.push(rel_dir);
+            return Vec::new();
+        }
     };
-    let mut entries: Vec<PathBuf> = read
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-        .collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in read {
+        match entry {
+            Ok(entry) if entry.path().extension().is_some_and(|e| e == "toml") => {
+                entries.push(entry.path());
+            }
+            Ok(_) => {}
+            Err(_) => unreadable.push(rel_dir.clone()),
+        }
+    }
     entries.sort();
-    entries
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|raw| toml::from_str::<T>(&raw).ok())
-        .collect()
+    let mut records = Vec::with_capacity(entries.len());
+    for path in entries {
+        match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| toml::from_str::<T>(&raw).ok())
+        {
+            Some(record) => records.push(record),
+            None => unreadable.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf()),
+        }
+    }
+    records
 }
 
 /// Background `.muzdesk/` scanner: reads a [`CollabSnapshot`] every `interval` and whenever
