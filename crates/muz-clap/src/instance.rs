@@ -362,6 +362,7 @@ impl Muz2ClapInstance {
             voice_mode: VoiceMode::Poly,
             patch: None,
             asset_path: None,
+            param_specs: Vec::new(),
         };
         let mut instance = Self::from_state(kind, state, sample_rate)?;
         // A fresh device persists its full schema.

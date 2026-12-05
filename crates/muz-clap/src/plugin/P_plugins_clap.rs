@@ -115,6 +115,7 @@ fn state(type_id: &str) -> Vec<u8> {
         voice_mode: VoiceMode::Poly,
         patch: None,
         asset_path: None,
+        param_specs: Vec::new(),
     }
     .to_chunk()
     .unwrap()

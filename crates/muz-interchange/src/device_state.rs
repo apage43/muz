@@ -7,14 +7,15 @@
 //! u32 magic "MZDS" | u16 version | u16 reserved (0)
 //! str type_id
 //! u32 param_count | param_count * (u16 index, str name, u32 f32_bits)
-//! u32 tail_len | tail_len bytes of JSON (voice_mode, patch, asset_path)
+//! u32 tail_len | tail_len bytes of JSON (voice_mode, patch, asset_path,
+//!                 param_specs)
 //! str = u32 byte_len + UTF-8
 //! ```
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use muz_types::{
-    BUILTIN_DEVICES, DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale,
-    ParamSpec, PatchProgram, VoiceMode,
+    BUILTIN_DEVICES, DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamSpec,
+    PatchProgram, VoiceMode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,7 +24,7 @@ use std::{
 };
 
 pub const DEVICE_STATE_MAGIC: u32 = u32::from_le_bytes(*b"MZDS");
-pub const DEVICE_STATE_VERSION: u16 = 1;
+pub const DEVICE_STATE_VERSION: u16 = 2;
 
 /// Must equal `muz_clap::MUZ2_CLAP_INSTRUMENT_ID` (asserted by `muz-clap`).
 pub const MUZ2_INSTRUMENT_PLUGIN_ID: &str = "com.plausiblyreliable.muz2.instrument";
@@ -45,17 +46,41 @@ pub const NATIVE_DEVICE_TYPE_IDS: [&str; BUILTIN_DEVICES.len()] = {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceStateError {
-    BadMagic { found: u32 },
-    UnsupportedVersion { found: u16 },
+    BadMagic {
+        found: u32,
+    },
+    UnsupportedVersion {
+        found: u16,
+    },
     Truncated,
     TrailingBytes,
     InvalidUtf8,
     InvalidBase64,
-    Json { line: usize, column: usize },
-    NonFiniteParam { index: u16 },
-    DuplicateParam { index: u16 },
+    Json {
+        line: usize,
+        column: usize,
+    },
+    NonFiniteParam {
+        index: u16,
+    },
+    DuplicateParam {
+        index: u16,
+    },
     TooLarge,
-    TypeMismatch { expected: String, found: String },
+    TypeMismatch {
+        expected: String,
+        found: String,
+    },
+    /// A parameter of a device type outside the built-in catalogue has no
+    /// schema in [`DeviceState::param_specs`].
+    MissingParamSpec {
+        index: u16,
+    },
+    /// A built-in device type carries its own parameter schemas; the
+    /// catalogue's are its schema.
+    BuiltinParamSpecs {
+        type_id: String,
+    },
 }
 
 impl fmt::Display for DeviceStateError {
@@ -85,6 +110,10 @@ pub struct DeviceState {
     pub voice_mode: VoiceMode,
     pub patch: Option<PatchProgram>,
     pub asset_path: Option<String>,
+    /// The parameter schemas (scale, automatable, default) of a device type
+    /// outside the built-in catalogue, such as a patch, which `Muz2.clap`
+    /// cannot look up; empty for a built-in type.
+    pub param_specs: Vec<ParamSpec>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +121,7 @@ struct Tail {
     voice_mode: VoiceMode,
     patch: Option<PatchProgram>,
     asset_path: Option<String>,
+    param_specs: Vec<ParamSpec>,
 }
 
 impl DeviceState {
@@ -122,6 +152,11 @@ impl DeviceState {
             voice_mode: instance.voice_mode.clone(),
             patch: instance.patch.clone(),
             asset_path: instance.asset_path.clone(),
+            param_specs: if muz_types::builtin_device_spec(&instance.spec.type_id).is_some() {
+                Vec::new()
+            } else {
+                instance.spec.params.clone()
+            },
         }
     }
 
@@ -169,6 +204,30 @@ impl DeviceState {
                 return Err(DeviceStateError::DuplicateParam { index });
             }
         }
+        if muz_types::builtin_device_spec(&self.type_id).is_some() {
+            if !self.param_specs.is_empty() {
+                return Err(DeviceStateError::BuiltinParamSpecs {
+                    type_id: self.type_id.clone(),
+                });
+            }
+            return Ok(());
+        }
+        let mut specified = BTreeSet::new();
+        for spec in &self.param_specs {
+            if !spec.default_value.is_finite() {
+                return Err(DeviceStateError::NonFiniteParam {
+                    index: spec.index.0,
+                });
+            }
+            if !specified.insert(spec.index.0) {
+                return Err(DeviceStateError::DuplicateParam {
+                    index: spec.index.0,
+                });
+            }
+        }
+        if let Some(&index) = seen.difference(&specified).next() {
+            return Err(DeviceStateError::MissingParamSpec { index });
+        }
         Ok(())
     }
 
@@ -200,6 +259,7 @@ impl DeviceState {
             voice_mode: self.voice_mode.clone(),
             patch: self.patch.clone(),
             asset_path: self.asset_path.clone(),
+            param_specs: self.param_specs.clone(),
         })?;
         put_bytes(&mut out, &tail)?;
         Ok(out)
@@ -237,6 +297,7 @@ impl DeviceState {
             voice_mode: tail.voice_mode,
             patch: tail.patch,
             asset_path: tail.asset_path,
+            param_specs: tail.param_specs,
         };
         state.validate()?;
         Ok((state, r.pos))
@@ -266,13 +327,11 @@ impl DeviceState {
         muz2_tuning_is_lane(&self.type_id, self.patch.as_ref())
     }
 
-    /// The parameter schema `Muz2.clap` hosts this state with: the catalogue
-    /// schema of a built-in type; otherwise one synthesised from the state,
-    /// each parameter continuous over a range that holds its value, which
-    /// only a patch device can instantiate. `instrument` picks the plugin
-    /// kind's category for a synthesised schema. One definition for the
-    /// plugin and the exporter, which reports host automation the plugin
-    /// smooths.
+    /// The device schema `Muz2.clap` hosts this state with: the catalogue
+    /// schema of a built-in type; otherwise the state's own parameter
+    /// schemas, which only a patch device can instantiate, with `instrument`
+    /// picking the plugin kind's category. One definition for the plugin and
+    /// the exporter, which reports host automation the plugin smooths.
     pub fn host_spec(&self, instrument: bool) -> DeviceSpec {
         if let Some(spec) = muz_types::builtin_device_spec(&self.type_id) {
             return spec;
@@ -288,22 +347,7 @@ impl DeviceState {
             audio_in_channels,
             audio_out_channels: 2,
             sidechain_in_channels: 0,
-            params: self
-                .params
-                .iter()
-                .map(|(index, name, value)| ParamSpec {
-                    index: ParamIdx(*index),
-                    id: name.clone(),
-                    label: name.clone(),
-                    scale: ParamScale::Linear {
-                        min: value.min(0.0),
-                        max: value.max(1.0),
-                    },
-                    default_value: *value,
-                    automatable: true,
-                    per_voice: false,
-                })
-                .collect(),
+            params: self.param_specs.clone(),
             supports_exact_checkpoint: false,
         }
     }
