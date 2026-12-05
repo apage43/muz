@@ -469,7 +469,9 @@ fn an_override_must_name_a_real_section_part_and_bar_range() {
     expect_code(&ov("a#3 / lead"), "E0361");
     let d = expect_code(&ov("a / laed"), "E0362");
     assert!(d.message.contains("`lead`"), "{d:?}");
-    for range in ["[bars 3..2]", "[bars 0..1]", "[bars 2..2]", "[bars 4..7]"] {
+    // Bar 0 is rejected by the parser before binding.
+    expect_code(&ov("a / lead [bars 0..1]"), "E0138");
+    for range in ["[bars 3..2]", "[bars 2..2]", "[bars 4..7]"] {
         let d = expect_code(&ov(&format!("a / lead {range}")), "E0363");
         assert!(d.message.contains("1..5"), "{range}: {d:?}");
     }
@@ -729,7 +731,7 @@ fn a_piece_without_form_is_as_long_as_its_longest_part() {
 fn a_second_score_block_in_a_part_is_an_error() {
     let d = expect_code(
         "piece p\nform a:1\npart two : Poly {\n  score { | e5:w | }\n  score { | c3:w | }\n}\n",
-        "E0109",
+        "E0136",
     );
     assert!(d.message.contains("score"), "{d:?}");
 }

@@ -230,13 +230,13 @@ fn an_unknown_function_is_an_error_with_candidates() {
         }
     );
     // An instrument function sharing its name with a part used to render
-    // silence; the part binding hides the function, which is now an error.
+    // silence; declaring both names is now an error.
     let text = messages(&compile_errors(
         "fn x(level) = synth.studio(gain_db = level)\npart x in a {\n  score { | c4:w | c4:w | }\n}\n\
          track t = x -> x(-3dB) -> master\n",
     ));
     assert!(
-        text.contains("cannot call `x`: it is bound to a pattern value"),
+        text.contains("E0367 `x` is declared as a `fn` here and as a `part`"),
         "{text}"
     );
 }

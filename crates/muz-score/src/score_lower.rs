@@ -527,7 +527,9 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
         .filter_map(|mut g| {
             let at = gesture_at_mut(&mut g);
             at.0 += pl.start.0;
-            (*at < pl.end).then_some(g)
+            // A control at the very end (a pedal lift, a reset) still belongs
+            // to this place.
+            (*at <= pl.end).then_some(g)
         })
         .collect();
     build_events(pl, &mut out);

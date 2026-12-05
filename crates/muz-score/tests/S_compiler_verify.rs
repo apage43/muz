@@ -31,7 +31,7 @@ fn at<'a>(diags: &'a [Diagnostic], src: &str, text: &str) -> &'a Diagnostic {
 const AUTO_HEAD: &str = "piece auto\nmeter 4/4\nform a:2\n\
     fn boom(x) = \"s\".nosuch(x)\n\
     part p : Poly { score { | c4:w | c4:w | } }\n\
-    track t = p -> synth.studio -> fx(\"fx.gain\", { id: \"g\", gain_db: 0dB }) -> master\n";
+    track t = p -> synth.studio() -> fx(\"fx.gain\", { id: \"g\", gain_db: 0dB }) -> master\n";
 
 #[test]
 fn an_automation_curve_that_is_not_a_curve_is_an_error() {
@@ -52,7 +52,7 @@ fn an_empty_automation_curve_is_an_error() {
     let src = format!("{AUTO_HEAD}automate t.g.gain_db = curve([])\n");
     let diags = errors(&src);
     let d = at(&diags, &src, "curve([])");
-    assert_eq!(d.code, "E0388", "{d:?}");
+    assert_eq!(d.code, "E0339", "{d:?}");
     assert!(d.message.contains("no points"), "{}", d.message);
 }
 
@@ -60,10 +60,11 @@ fn an_empty_automation_curve_is_an_error() {
 fn an_automation_curve_that_fails_is_reported() {
     let src = format!("{AUTO_HEAD}automate t.g.gain_db = boom(1)\n");
     let diags = errors(&src);
+    // The evaluator reports the innermost failure: the unknown method inside `boom`.
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "E0302" && d.message.contains("nosuch")),
+            .any(|d| d.code == "E0322" && d.message.contains("nosuch")),
         "{diags:#?}"
     );
 }
@@ -72,8 +73,9 @@ fn an_automation_curve_that_fails_is_reported() {
 fn a_ramp_endpoint_that_fails_is_reported() {
     let src = format!("{AUTO_HEAD}automate t.g.gain_db in a [bars 1..2]: boom(1) -> -6dB\n");
     let diags = errors(&src);
-    let d = at(&diags, &src, "boom(1)");
-    assert_eq!(d.code, "E0302", "{d:?}");
+    // Reported at the innermost failure, the unknown method inside `boom`.
+    let d = at(&diags, &src, "\"s\".nosuch(x)");
+    assert_eq!(d.code, "E0322", "{d:?}");
 }
 
 #[test]
@@ -128,8 +130,8 @@ fn a_pattern_value_in_another_meter_matches_the_part_block() {
                let m = score { | c4:q. d4:q e4:q | e4:q. f4:q g4:q | }\n\
                part val in b : Poly = m\n\
                part blk in b : Poly { score { | c4:q. d4:q e4:q | e4:q. f4:q g4:q | } }\n\
-               track t = val -> synth.studio -> master\n\
-               track u = blk -> synth.studio -> master\n";
+               track t = val -> synth.studio() -> master\n\
+               track u = blk -> synth.studio() -> master\n";
     let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
     assert_eq!(onsets(&ws, "val"), onsets(&ws, "blk"));
     assert_eq!(onsets(&ws, "val")[3].0, 7.5);
@@ -142,7 +144,7 @@ fn a_pattern_value_in_another_meter_matches_the_part_block() {
     // A short bar that fills no declared meter is still padded and reported.
     let src = "piece short\nmeter 4/4\nform a:1\n\
                let m = score { | c4:q. d4:q e4:q | }\npart val : Poly = m\n\
-               track t = val -> synth.studio -> master\n";
+               track t = val -> synth.studio() -> master\n";
     let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
     assert!(
         ws.warnings.iter().any(|w| w.code == "W0301"),
@@ -158,8 +160,8 @@ fn two_declarations_of_a_part_for_one_section_warn() {
                part lead in a : Poly { score { | e4:w | } }\n\
                part pad : Poly { score { | g4:w | g4:w | } }\n\
                part pad in b : Poly { score { | a4:w | } }\n\
-               track t = lead -> synth.studio -> master\n\
-               track u = pad -> synth.studio -> master\n";
+               track t = lead -> synth.studio() -> master\n\
+               track u = pad -> synth.studio() -> master\n";
     let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
     let dup: Vec<_> = ws.warnings.iter().filter(|w| w.code == "W0316").collect();
     assert_eq!(dup.len(), 1, "{:#?}", ws.warnings);
