@@ -4394,17 +4394,34 @@ impl Evaluator {
                     }
                 };
                 let (_, sec, _) = self.resolve_section(sec_name)?;
-                let bar = named
-                    .get("bar")
-                    .or_else(|| pos.get(1))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0);
-                let beat = named
-                    .get("beat")
-                    .or_else(|| pos.get(2))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0);
+                let sec = sec.clone();
+                // `bar` is a whole bar number, `beat` a plain (possibly
+                // fractional) beat number within that bar.
+                let bar = self.modifier_value(name, &pos, &named, Some(1), &["bar"], Arg::Count(-1e6, 1e6), 1.0)?;
+                let beat = match named.get("beat").or_else(|| pos.get(2)) {
+                    None | Some(Value::Null) => 1.0,
+                    Some(Value::Num {
+                        value,
+                        dim: DimHint::None,
+                    }) => *value,
+                    Some(Value::Num { dim, .. }) => {
+                        return self.fail(EvalErrorKind::ArgumentUnit {
+                            callee: name.to_owned(),
+                            name: "beat".to_owned(),
+                            expected: "a plain beat number (`1` is the downbeat)",
+                            found: dim.label(),
+                        });
+                    }
+                    Some(other) => {
+                        let kind = wrong_type(name, "beat", "a plain beat number", other);
+                        return self.fail(kind);
+                    }
+                };
                 let bt = sec.meter.bar_ticks().0 as f64;
+                let beats_per_bar = bt / CANONICAL_PPQ as f64;
+                if beat >= 1.0 && beat >= beats_per_bar + 1.0 {
+                    return self.fail(EvalErrorKind::BeatOutsideBar { beat, beats_per_bar });
+                }
                 let tick = sec.span.start.0
                     + ((bar - 1.0) * bt).round() as i64
                     + ((beat - 1.0) * CANONICAL_PPQ as f64).round() as i64;

@@ -283,3 +283,25 @@ fn range_takes_whole_plain_numbers() {
     assert!(matches!(value("let x = range(1 .. 4)"), Value::List(xs) if xs.len() == 3));
     assert!(matches!(value("let x = range(3, 0, -1)"), Value::List(xs) if xs.len() == 3));
 }
+
+#[test]
+fn at_takes_a_whole_bar_and_a_beat_inside_it() {
+    // `form a:2` in 4/4: bar 1 beat 5 used to be bar 2 beat 1.
+    for (check, wanted) in [
+        ("check at(\"a\", 1, 5) == 4beats", "past the end of its bar"),
+        ("check at(\"a\", 3, 2) == 0beats", "outside section"),
+        ("check at(\"a\", 1.5, 1) == 2beats", "`at` `bar` must be"),
+        ("check at(\"a\", 1, 2beats) == 1beats", "plain beat number"),
+        ("check at(\"a\", 0, 1) == 0beats", "outside section"),
+    ] {
+        let errors = compile_errors(&format!("{PART}{check}\n"));
+        assert!(
+            messages(&errors).contains(wanted),
+            "{check}: {}",
+            messages(&errors)
+        );
+    }
+    compile_ok(&format!(
+        "{PART}check at(\"a\", 1, 4.5) == 3.5beats\ncheck at(\"a\", 2, 1) == 4beats\ncheck at(\"a\", 3, 1) == 8beats\n"
+    ));
+}

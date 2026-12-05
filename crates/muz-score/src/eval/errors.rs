@@ -119,6 +119,11 @@ pub enum EvalErrorKind {
         beat: f64,
         bars: u32,
     },
+    /// `at(section, bar, beat)` with a beat past the end of its bar.
+    BeatOutsideBar {
+        beat: f64,
+        beats_per_bar: f64,
+    },
     /// `automate ... in <section>` names no section of the form.
     AutomationUnknownSection {
         section: String,
@@ -218,7 +223,7 @@ impl EvalErrorKind {
             Self::DimensionMismatch { .. } => "E0342",
             Self::AutomationUnknownSection { .. } => "E0343",
             Self::AutomationBars { .. } => "E0344",
-            Self::PositionOutsideSection { .. } => "E0345",
+            Self::PositionOutsideSection { .. } | Self::BeatOutsideBar { .. } => "E0345",
             Self::ArgumentUnit { .. } => "E0346",
             Self::ArgumentRange { .. } => "E0347",
             Self::ParameterValue { .. } => "E0348",
@@ -351,6 +356,12 @@ impl EvalErrorKind {
                 "bar {bar} beat {beat} is outside section `{section}`, which has {bars} bar{} (bar {} beat 1 is its end)",
                 if *bars == 1 { "" } else { "s" },
                 bars + 1
+            ),
+            Self::BeatOutsideBar {
+                beat,
+                beats_per_bar,
+            } => format!(
+                "beat {beat} is past the end of its bar, which has {beats_per_bar} beats (use the next bar instead)"
             ),
             Self::AutomationUnknownSection {
                 section,
