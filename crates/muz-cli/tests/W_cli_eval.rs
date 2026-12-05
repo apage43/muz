@@ -117,3 +117,34 @@ fn a_directory_piece_evaluates_in_its_piece_file() {
     assert!(run.ok, "{}", run.all());
     assert_eq!(run.stdout.trim(), "-6dB");
 }
+
+#[test]
+fn curves_and_devices_print_their_contents() {
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    let curve = "curve([[0beats, 400Hz], [4beats, 2000Hz]])";
+    let run = p.mz(&["eval", "evals.mz", curve]);
+    assert!(run.ok, "{}", run.all());
+    assert_eq!(
+        run.stdout.trim(),
+        "<curve linear: [[0beats, 400Hz], [4beats, 2000Hz]]>"
+    );
+    let run = p.mz(&["eval", "--json", "evals.mz", curve]);
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    assert_eq!(value["points"], serde_json::json!([[0, 400], [4, 2000]]));
+
+    // Note fields stored as `f32` read as written, not as their widening.
+    let run = p.mz(&["eval", "--json", "evals.mz", "notes(lead)[0]"]);
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    assert_eq!(value["velocity"], serde_json::json!(0.8), "{value}");
+
+    let run = p.mz(&[
+        "eval",
+        "--json",
+        "evals.mz",
+        "synth.studio(cutoff_hz = 1234Hz)",
+    ]);
+    let value: serde_json::Value = serde_json::from_str(&run.stdout).expect(&run.all());
+    assert_eq!(value["type_id"], "synth.studio");
+    assert_eq!(value["params"]["cutoff_hz"], serde_json::json!(1234));
+}

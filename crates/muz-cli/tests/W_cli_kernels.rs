@@ -104,3 +104,31 @@ fn buildable_devices_add_nothing() {
     assert!(run.ok, "{}", run.all());
     assert!(!run.all().contains("E0500") && !run.all().contains("W0350"));
 }
+
+/// A device made by a helper function, among other inserts, is located at
+/// its own insert expression, not at the whole declaration.
+#[test]
+fn a_failing_insert_from_a_helper_points_at_its_insert() {
+    let p = Project::new();
+    p.write("ir.wav", "this is not a wav file");
+    let track = "fn hall() = fx(\"fx.convolution\", { ir: \"ir.wav\" })\n\
+                 track t = lead -> synth.studio() -> [eq(), hall(), comp()] -> master @ 0dB";
+    p.write("kern.mz", &piece_with(track));
+    let run = p.mz(&["check", "kern.mz"]);
+    assert!(!run.ok, "{}", run.all());
+    let line = track.lines().nth(1).unwrap();
+    let col = line.find("hall()").unwrap() + 1;
+    assert!(
+        run.stdout.contains(&format!("  --> kern.mz:13:{col}")),
+        "{}",
+        run.stdout
+    );
+    let pad = " ".repeat(col - 1);
+    assert!(
+        run.stdout
+            .lines()
+            .any(|l| l.trim_end() == format!("   | {pad}^^^^^^")),
+        "{}",
+        run.stdout
+    );
+}

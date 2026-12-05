@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail};
 use muz_gates::{GateUnit, StereoSignal, metric_unit};
 use muz_score::CheckAssertionResult;
 use muz_types::{
-    CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateCompareOp, GateDetail, GateMetric, GateRule,
-    GateSeverity, GateUnevaluated, SessionTopology, SourceLocation,
+    CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateBound, GateCompareOp, GateDetail,
+    GateMetric, GateRule, GateSeverity, GateUnevaluated, SessionTopology, SourceLocation,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -153,6 +153,85 @@ fn op_text(op: GateCompareOp) -> &'static str {
     }
 }
 
+/// The bound written on each check rule, by the rule's source location, so
+/// a limit prints as written (`< x`, `> x`, `a .. b`) rather than as the one
+/// number a [`GateMetric`] carries.
+#[derive(Default)]
+pub(crate) struct RuleBounds(Vec<(SourceLocation, GateBound)>);
+
+impl RuleBounds {
+    pub(crate) fn of(topology: &SessionTopology) -> Self {
+        let mut bounds = Vec::new();
+        for decl in &topology.gates {
+            for (rule, location) in decl.rules.iter().zip(&decl.rule_locations) {
+                if let Some(bound) = rule_bound(rule) {
+                    bounds.push((location.clone(), bound));
+                }
+            }
+        }
+        Self(bounds)
+    }
+
+    /// The bound of the rule that produced `m`, when `m` is located at one.
+    fn of_metric(&self, m: &GateMetric) -> Option<GateBound> {
+        let location = m.location.as_ref()?;
+        self.0
+            .iter()
+            .find(|(at, _)| at == location)
+            .map(|(_, bound)| *bound)
+    }
+
+    /// The limit of `m` in `unit`: the written bound when it is known,
+    /// otherwise the metric's threshold.
+    fn limit(&self, m: &GateMetric, unit: GateUnit) -> Option<String> {
+        match self.of_metric(m) {
+            Some(bound) => Some(format_bound(unit, bound)),
+            None => m.threshold.map(|t| format_value(unit, t)),
+        }
+    }
+}
+
+fn rule_bound(rule: &GateRule) -> Option<GateBound> {
+    match rule {
+        GateRule::PitchRange { bound }
+        | GateRule::Lufs { bound, .. }
+        | GateRule::Lra { bound, .. }
+        | GateRule::TruePeak { bound, .. }
+        | GateRule::CrestFactor { bound, .. }
+        | GateRule::LtasBand { bound, .. }
+        | GateRule::MidSideRatio { bound, .. }
+        | GateRule::SubMonoCorr { bound, .. }
+        | GateRule::StemNull { bound, .. } => Some(*bound),
+        GateRule::Prosody { .. }
+        | GateRule::SampleOverrun
+        | GateRule::Monophonic { .. }
+        | GateRule::ZoneCoverage => None,
+    }
+}
+
+/// A bound as written, in `unit`: `< x`, `<= x`, `> x`, `>= x` or `a .. b`.
+pub(crate) fn format_bound(unit: GateUnit, bound: GateBound) -> String {
+    match bound {
+        GateBound::Ceiling { max, inclusive } => {
+            format!(
+                "{} {}",
+                if inclusive { "<=" } else { "<" },
+                format_value(unit, max)
+            )
+        }
+        GateBound::Floor { min, inclusive } => {
+            format!(
+                "{} {}",
+                if inclusive { ">=" } else { ">" },
+                format_value(unit, min)
+            )
+        }
+        GateBound::Window { min, max } => {
+            format!("{} .. {}", format_value(unit, min), format_value(unit, max))
+        }
+    }
+}
+
 fn unevaluated_reason(reason: GateUnevaluated) -> &'static str {
     match reason {
         GateUnevaluated::UnknownTarget => "the target is not a part, track, bus or `master`",
@@ -174,7 +253,7 @@ fn unevaluated_reason(reason: GateUnevaluated) -> &'static str {
 
 /// One `level[check:<gate>]: ...` report entry for a warning or failure,
 /// with its typed detail and the location of the rule that produced it.
-pub(crate) fn metric_report(m: &GateMetric) -> String {
+pub(crate) fn metric_report(m: &GateMetric, bounds: &RuleBounds) -> String {
     let level = if m.severity == GateSeverity::Fail {
         "error"
     } else {
@@ -232,12 +311,11 @@ pub(crate) fn metric_report(m: &GateMetric) -> String {
             } else {
                 "warns"
             };
-            match m.threshold {
-                Some(t) => format!(
-                    "target `{}`{section} {verdict}: value {}, limit {}",
+            match bounds.limit(m, unit) {
+                Some(limit) => format!(
+                    "target `{}`{section} {verdict}: value {}, limit {limit}",
                     m.target,
                     format_value(unit, m.value),
-                    format_value(unit, t)
                 ),
                 None => format!(
                     "target `{}`{section} {verdict}: value {}",
@@ -261,7 +339,12 @@ pub(crate) fn metric_report(m: &GateMetric) -> String {
 
 /// The `| Status | Target | Check | Value | Delta | Threshold |` report of
 /// an acoustic check run, values in their units.
-pub(crate) fn metrics_table(metrics: &[GateMetric], piece: &str, section: Option<&str>) -> String {
+pub(crate) fn metrics_table(
+    metrics: &[GateMetric],
+    bounds: &RuleBounds,
+    piece: &str,
+    section: Option<&str>,
+) -> String {
     let mut table = format!(
         "check report: {piece} (section: {})\n",
         section.unwrap_or("full")
@@ -279,9 +362,7 @@ pub(crate) fn metrics_table(metrics: &[GateMetric], piece: &str, section: Option
         let delta = m
             .baseline_delta
             .map_or_else(|| "-".to_owned(), |d| format_delta(unit, d));
-        let threshold = m
-            .threshold
-            .map_or_else(|| "-".to_owned(), |t| format_value(unit, t));
+        let threshold = bounds.limit(m, unit).unwrap_or_else(|| "-".to_owned());
         // A rule that measured nothing has no value to show.
         let value = match m.detail {
             Some(GateDetail::Unevaluated(reason)) if reason != GateUnevaluated::NotFinite => {
@@ -298,7 +379,7 @@ pub(crate) fn metrics_table(metrics: &[GateMetric], piece: &str, section: Option
     for m in metrics.iter().filter(|m| {
         matches!(m.severity, GateSeverity::Warn | GateSeverity::Fail) && m.detail.is_some()
     }) {
-        table.push_str(&metric_report(m));
+        table.push_str(&metric_report(m, bounds));
         table.push('\n');
     }
     table.trim_end().to_owned()
@@ -404,9 +485,10 @@ impl<'a> From<&'a GateMetric> for MetricRow<'a> {
     }
 }
 
-/// [`metrics_to_json`] pretty-printed.
+/// [`metrics_to_json`] pretty-printed, fields in [`GateMetric`] order.
 pub(crate) fn metrics_json_string(metrics: &[GateMetric]) -> Result<String> {
-    Ok(serde_json::to_string_pretty(&metrics_to_json(metrics)?)?)
+    let rows: Vec<MetricRow<'_>> = metrics.iter().map(MetricRow::from).collect();
+    Ok(serde_json::to_string_pretty(&rows)?)
 }
 
 fn non_finite_from_word(word: &str) -> Option<f64> {
@@ -555,5 +637,53 @@ mod W_cli_check_tests {
         assert_eq!(format_value(GateUnit::Db, f64::INFINITY), "+inf dB");
         assert_eq!(format_value(GateUnit::Db, f64::NAN), "NaN");
         assert_eq!(format_delta(GateUnit::Lufs, -0.5), "-0.50 LU");
+    }
+
+    #[test]
+    fn limits_print_as_written_on_the_rule() {
+        let ceiling = GateBound::Ceiling {
+            max: -1.0,
+            inclusive: false,
+        };
+        let floor = GateBound::Floor {
+            min: 6.0,
+            inclusive: true,
+        };
+        let window = GateBound::Window { min: 6.0, max: 9.0 };
+        assert_eq!(format_bound(GateUnit::DbTp, ceiling), "< -1.00 dBTP");
+        assert_eq!(format_bound(GateUnit::Lu, floor), ">= 6.00 LU");
+        assert_eq!(format_bound(GateUnit::Lu, window), "6.00 LU .. 9.00 LU");
+
+        // Looked up by the rule's location; a metric located elsewhere
+        // keeps its threshold.
+        let at = |start| SourceLocation {
+            file: "a.mz".to_owned(),
+            span: muz_types::ByteSpan {
+                start,
+                end: start + 4,
+            },
+        };
+        let mut decl = muz_types::GateDecl::new(
+            "master",
+            vec![GateRule::Lra {
+                bound: window,
+                scope: Default::default(),
+            }],
+        );
+        decl.rule_locations = vec![at(10)];
+        let topology = SessionTopology {
+            gates: vec![decl],
+            ..Default::default()
+        };
+        let bounds = RuleBounds::of(&topology);
+        let mut m = GateMetric::new("lra", "master", 2.0, GateSeverity::Fail);
+        m.threshold = Some(6.0);
+        m.location = Some(at(10));
+        assert_eq!(
+            bounds.limit(&m, GateUnit::Lu).as_deref(),
+            Some("6.00 LU .. 9.00 LU")
+        );
+        m.location = Some(at(20));
+        assert_eq!(bounds.limit(&m, GateUnit::Lu).as_deref(), Some("6.00 LU"));
     }
 }

@@ -588,12 +588,13 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             lines.push(render_diagnostics(&diagnostics));
         }
         // Warnings first, then failures, each once.
+        let bounds = cli_check::RuleBounds::of(&topo);
         for severity in [GateSeverity::Warn, GateSeverity::Fail] {
             lines.extend(
                 metrics
                     .iter()
                     .filter(|m| m.severity == severity)
-                    .map(cli_check::metric_report),
+                    .map(|m| cli_check::metric_report(m, &bounds)),
             );
         }
         if failed {
@@ -742,7 +743,8 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         return Ok((cli_check::metrics_json_string(&metrics)?, failed));
     }
 
-    let table = cli_check::metrics_table(&metrics, &topo.piece_name, resolved_section);
+    let bounds = cli_check::RuleBounds::of(&topo);
+    let table = cli_check::metrics_table(&metrics, &bounds, &topo.piece_name, resolved_section);
     Ok((table, failed))
 }
 
@@ -2678,7 +2680,9 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
 pub fn run_eval(path: &Path, json: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
     // Failing checks are shown, not enforced: `mz check` is the gate.
-    let failing: Vec<GateMetric> = static_check_metrics(&ws, &ensure_renderable_topology(&ws))?
+    let topo = ensure_renderable_topology(&ws);
+    let bounds = cli_check::RuleBounds::of(&topo);
+    let failing: Vec<GateMetric> = static_check_metrics(&ws, &topo)?
         .into_iter()
         .filter(|m| m.severity == GateSeverity::Fail)
         .collect();
@@ -2763,7 +2767,7 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
     if !failing.is_empty() {
         out.push_str("failing checks:\n");
         for m in &failing {
-            out.push_str(&cli_check::metric_report(m));
+            out.push_str(&cli_check::metric_report(m, &bounds));
             out.push('\n');
         }
     }

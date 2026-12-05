@@ -73,7 +73,7 @@ fn failures_print_values_and_limits_with_units() {
     );
     assert!(
         out.contains(
-            "error[check:range]: target `lead` failed: value G4 (MIDI 67), limit C4 (MIDI 60)"
+            "error[check:range]: target `lead` failed: value G4 (MIDI 67), limit < C4 (MIDI 60)"
         ),
         "{out}"
     );
@@ -134,9 +134,17 @@ fn json_keeps_non_finite_measurements_and_baselines_read_them_back() {
         .find(|r| r["gate_id"] == "telemetry.mid_side_db")
         .expect("mid/side row");
     assert_eq!(mid_side["value"], "NaN", "{mid_side}");
-    // Rows keep the metric's field order.
-    let first = run.stdout.find("\"gate_id\"").unwrap();
-    assert!(first < run.stdout.find("\"value\"").unwrap());
+    // Rows keep the metric's field order (not alphabetical).
+    let order: Vec<usize> = [
+        "\"gate_id\"",
+        "\"target\"",
+        "\"value\"",
+        "\"baseline_delta\"",
+    ]
+    .iter()
+    .map(|key| run.stdout.find(key).unwrap())
+    .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{}", run.stdout);
 
     let text = p.mz(&["check", "--audio", "silent.mz"]);
     assert!(
@@ -166,7 +174,11 @@ fn json_keeps_non_finite_measurements_and_baselines_read_them_back() {
 #[test]
 fn lra_honours_a_floor_and_a_window() {
     let p = Project::new();
-    for (name, rule) in [("floor", "lra(> 6LU)"), ("window", "lra(6LU .. 9LU)")] {
+    // The limit column shows the bound as written, both ends of a window.
+    for (name, rule, limit) in [
+        ("floor", "lra(> 6LU)", "> 6.00 LU"),
+        ("window", "lra(6LU .. 9LU)", "6.00 LU .. 9.00 LU"),
+    ] {
         let src = piece(name, "c4:w", &format!("check master: {rule}\n"));
         p.write(&format!("{name}.mz"), &src);
         let run = p.mz(&["check", "--audio", &format!("{name}.mz")]);
@@ -177,6 +189,20 @@ fn lra_honours_a_floor_and_a_window() {
             .find(|l| l.contains("| lra |"))
             .unwrap_or_else(|| panic!("no lra row:\n{}", run.stdout));
         assert!(row.starts_with("| FAIL |"), "`{rule}`: {row}");
-        assert!(row.ends_with("| 6.00 LU |"), "`{rule}`: {row}");
+        assert!(row.ends_with(&format!("| {limit} |")), "`{rule}`: {row}");
     }
+}
+
+#[test]
+fn a_window_limit_prints_both_ends() {
+    let p = Project::new();
+    let src = piece("window", TONE, "check lead: range(64 .. 66)\n");
+    p.write("window.mz", &src);
+    let run = p.mz(&["check", "window.mz"]);
+    assert!(!run.ok);
+    assert!(
+        run.stdout.contains("limit E4 (MIDI 64) .. F#4 (MIDI 66)"),
+        "{}",
+        run.all()
+    );
 }

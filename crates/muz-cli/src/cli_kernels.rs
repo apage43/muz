@@ -10,7 +10,9 @@
 
 use muz_kernels::{KernelError, instantiate_kernel};
 use muz_score::CompiledWorkspace;
-use muz_types::{ByteSpan, DeviceInstanceSpec, Diagnostic, DiagnosticSeverity, SessionTopology};
+use muz_types::{
+    ByteSpan, DeviceInstanceSpec, Diagnostic, DiagnosticSeverity, NodeId, SessionTopology,
+};
 use std::collections::BTreeMap;
 
 /// A device that cannot be built.
@@ -65,15 +67,55 @@ fn route_decls(ws: &CompiledWorkspace) -> BTreeMap<String, RouteDecl> {
     decls
 }
 
-/// The file and span a device path (`track.slot`, `track.pad.slot`,
-/// `bus.slot`) maps back to.
+/// The insert position of device `node` on the track or bus `route`, and
+/// how many devices that route's inserts expanded to (its fader stages,
+/// `<route>.out` or the bus fader `<route>`, are not inserts).
+fn insert_position(topo: &SessionTopology, route: &str, node: NodeId) -> Option<(usize, usize)> {
+    let fader_out = format!("{route}.out");
+    let is_insert = |n: &NodeId| {
+        topo.devices
+            .iter()
+            .find(|d| d.node_id == *n)
+            .is_some_and(|d| d.path != route && d.path != fader_out)
+    };
+    let nodes = topo
+        .tracks
+        .iter()
+        .find(|t| t.track_id == route)
+        .map(|t| &t.insert_nodes)
+        .or_else(|| {
+            topo.buses
+                .iter()
+                .find(|b| b.bus_id == route)
+                .map(|b| &b.insert_nodes)
+        })?;
+    let inserts: Vec<NodeId> = nodes.iter().copied().filter(is_insert).collect();
+    let index = inserts.iter().position(|&n| n == node)?;
+    Some((index, inserts.len()))
+}
+
+/// Whether `text` holds `word` as a whole identifier (or quoted id).
+fn names(text: &str, word: &str) -> bool {
+    !word.is_empty()
+        && text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|token| token == word)
+}
+
+/// The file and span device `node` at `device_path` (`track.slot`,
+/// `track.pad.slot`, `bus.slot`) maps back to.
 fn device_location(
     decls: &BTreeMap<String, RouteDecl>,
     ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+    node: NodeId,
     device_path: &str,
 ) -> (String, ByteSpan) {
     let segments: Vec<&str> = device_path.split('.').collect();
-    let Some(decl) = segments.first().and_then(|route| decls.get(*route)) else {
+    let Some((route, decl)) = segments
+        .first()
+        .and_then(|route| decls.get(*route).map(|decl| (*route, decl)))
+    else {
         return (
             ws.target_path.to_string_lossy().into_owned(),
             ByteSpan::default(),
@@ -84,13 +126,19 @@ fn device_location(
     if segments.len() > 2 || segments.last() == Some(&"instrument") {
         return (decl.file.clone(), decl.instrument.unwrap_or(decl.span));
     }
-    // An insert: the one insert expression that names the device, or the
-    // only insert; otherwise the whole declaration.
+    // An insert: the expression at its position when each insert expression
+    // made one device; otherwise the one insert expression that names the
+    // device, or the only insert; otherwise the whole declaration.
+    if let Some((index, count)) = insert_position(topo, route, node)
+        && count == decl.inserts.len()
+    {
+        return (decl.file.clone(), decl.inserts[index].0);
+    }
     let slot = segments.get(1).copied().unwrap_or("");
     let naming: Vec<ByteSpan> = decl
         .inserts
         .iter()
-        .filter(|(_, text)| !slot.is_empty() && text.contains(slot))
+        .filter(|(_, text)| names(text, slot))
         .map(|(span, _)| *span)
         .collect();
     let span = match (naming.as_slice(), decl.inserts.as_slice()) {
@@ -141,7 +189,7 @@ pub(crate) fn kernel_diagnostics(
         }
         if let Err(err) = instantiate_kernel(&resolved, sample_rate) {
             let decls = decls.get_or_insert_with(|| route_decls(ws));
-            let (file, span) = device_location(decls, ws, err.device_path());
+            let (file, span) = device_location(decls, ws, topo, dev.node_id, err.device_path());
             out.push(kernel_diagnostic(&err, file, span));
         }
     }

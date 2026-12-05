@@ -3,7 +3,7 @@
 
 use crate::cli_diag::render_diagnostics_with;
 use anyhow::{Result, bail};
-use muz_score::eval::{DimHint, Value};
+use muz_score::eval::{CurveInterp, CurveVal, DimHint, Value};
 use muz_score::eval_probe::{PROBE_FILE, compile_and_probe};
 use muz_types::{CANONICAL_PPQ, Diagnostic};
 use std::path::Path;
@@ -53,6 +53,55 @@ fn number_text(value: f64) -> String {
         let text = format!("{value:.6}");
         text.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// A number as JSON: an integer when it is one, non-finite numbers as
+/// `"NaN"`/`"+inf"`/`"-inf"`, and a value stored as `f32` (note fields,
+/// device parameters) with its short `f32` spelling (`0.92`, not
+/// `0.9200000166893005`).
+fn number_json(n: f64) -> serde_json::Value {
+    if !n.is_finite() {
+        return serde_json::Value::from(number_text(n));
+    }
+    if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+        return serde_json::Value::from(n as i64);
+    }
+    let single = n as f32;
+    let n = if f64::from(single) == n {
+        single.to_string().parse().unwrap_or(n)
+    } else {
+        n
+    };
+    serde_json::Value::from(n)
+}
+
+fn interp_name(interp: CurveInterp) -> &'static str {
+    match interp {
+        CurveInterp::Linear => "linear",
+        CurveInterp::Smooth => "smooth",
+        CurveInterp::Step => "step",
+    }
+}
+
+/// A curve's points as `[position, value]` pairs in their units.
+fn curve_points(c: &CurveVal) -> Value {
+    Value::list(
+        c.points
+            .iter()
+            .map(|&(x, y)| {
+                Value::list(vec![
+                    Value::Num {
+                        value: x,
+                        dim: c.x_dim,
+                    },
+                    Value::Num {
+                        value: y,
+                        dim: c.y_dim,
+                    },
+                ])
+            })
+            .collect(),
+    )
 }
 
 /// A number in the unit it is written in: ticks read as quarter-note beats.
@@ -137,7 +186,11 @@ fn write_value(value: &Value, out: &mut String) {
             number_text(p.span_ticks as f64 / CANONICAL_PPQ as f64)
         )),
         Value::Device(d) => out.push_str(&format!("<device {}>", d.spec.type_id)),
-        Value::Curve(c) => out.push_str(&format!("<curve: {} points>", c.points.len())),
+        Value::Curve(c) => {
+            out.push_str(&format!("<curve {}: ", interp_name(c.interp)));
+            write_value(&curve_points(c), out);
+            out.push('>');
+        }
         Value::PatchRef { name, .. } => out.push_str(&format!("<patch {name}>")),
         other => out.push_str(&format!("<{}>", other.type_name())),
     }
@@ -151,16 +204,7 @@ pub(crate) fn value_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => J::Null,
         Value::Bool(b) => J::Bool(*b),
-        Value::Num { value, dim } => {
-            let (n, _) = number_in_unit(*value, *dim);
-            if !n.is_finite() {
-                J::from(number_text(n))
-            } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-                J::from(n as i64)
-            } else {
-                J::from(n)
-            }
-        }
+        Value::Num { value, dim } => number_json(number_in_unit(*value, *dim).0),
         Value::Str(s) => J::from(s.as_str()),
         Value::List(items) => J::Array(items.iter().map(value_json).collect()),
         Value::Record(fields) | Value::Module(fields) => J::Object(
@@ -183,8 +227,32 @@ pub(crate) fn value_json(value: &Value) -> serde_json::Value {
             "span_beats": p.span_ticks as f64 / CANONICAL_PPQ as f64,
             "notes": p.notes.iter().map(|n| value_json(&n.to_record())).collect::<Vec<_>>(),
         }),
-        Value::Device(d) => json!({ "kind": "device", "type_id": d.spec.type_id }),
-        Value::Curve(c) => json!({ "kind": "curve", "points": c.points }),
+        Value::Device(d) => {
+            let params: serde_json::Map<String, J> = d
+                .param_values
+                .iter()
+                .map(|(idx, v)| {
+                    let id = d
+                        .spec
+                        .params
+                        .iter()
+                        .find(|p| p.index == *idx)
+                        .map_or_else(|| format!("#{}", idx.0), |p| p.id.clone());
+                    (id, number_json(f64::from(*v)))
+                })
+                .collect();
+            json!({
+                "kind": "device",
+                "type_id": d.spec.type_id,
+                "params": params,
+                "asset_path": d.asset_path,
+            })
+        }
+        Value::Curve(c) => json!({
+            "kind": "curve",
+            "interp": interp_name(c.interp),
+            "points": value_json(&curve_points(c)),
+        }),
         Value::PatchRef { name, .. } => json!({ "kind": "patch", "name": name }),
         other => json!({ "kind": other.type_name() }),
     }
