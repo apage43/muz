@@ -550,7 +550,7 @@ pub(crate) fn resolve_import_with_env(
     if is_library_import(rel) {
         // The toolchain's copy wins; a different project file at the same
         // path is reported instead of replacing it.
-        if let Some(path) = probe_std_dir().or_else(probe_exe) {
+        if let Some(path) = probe_std_dir().or_else(probe_exe).or_else(probe_xdg) {
             let same =
                 |a: &Path, b: &Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
             let shadowed_by = probe_project().filter(|local| !same(local, &path));
@@ -559,7 +559,6 @@ pub(crate) fn resolve_import_with_env(
         return probe_project()
             .or_else(probe_root_ancestors)
             .or_else(probe_cwd)
-            .or_else(probe_xdg)
             .map(plain);
     }
 
@@ -2894,7 +2893,7 @@ fn lower_part_body(
             .iter()
             .map(|seg| seg.bars.len() * seg.repeat.max(1) as usize)
             .sum();
-        let mut splice_cut = false;
+        let mut music_cut = false;
         let mut cursor = section_start;
         let mut current_dur = ScoreTick(CANONICAL_PPQ);
         let mut current_vel = 0.80_f32;
@@ -2912,8 +2911,15 @@ fn lower_part_body(
                     bar_number += 1;
                     let bar_start = cursor;
                     let literal = literal_bar_ticks(bar, current_dur.0);
-                    for item in &bar.items {
+                    for (idx, item) in bar.items.iter().enumerate() {
                         if cursor >= section_end {
+                            // A bar that overruns the end loses its last items.
+                            if bar.items[idx..]
+                                .iter()
+                                .any(|i| !matches!(i, ScoreItem::Rest { .. }))
+                            {
+                                music_cut = true;
+                            }
                             break;
                         }
                         match item {
@@ -3055,7 +3061,7 @@ fn lower_part_body(
                                             if *at < section_end {
                                                 events.push(ev);
                                             } else {
-                                                splice_cut = true;
+                                                music_cut = true;
                                             }
                                         }
                                         perf.tone_meta.extend(metas);
@@ -3139,7 +3145,7 @@ fn lower_part_body(
         }
         body_end = body_end.max(cursor);
         // Bars that were never reached, or a splice that ran past the end.
-        if bar_number < total_bars || splice_cut {
+        if bar_number < total_bars || music_cut {
             let mut unreached = score
                 .segments
                 .iter()
@@ -3158,7 +3164,7 @@ fn lower_part_body(
                 written_bars: bars_in(cursor.0 - section_start.0)
                     + (total_bars - bar_number) as u32,
                 place_bars: bars_in(section_end.0 - section_start.0),
-                notes_lost: splice_cut || unreached.any(sounds),
+                notes_lost: music_cut || unreached.any(sounds),
             };
             report(issue, mod_key, score.span, diagnostics, eval);
         }

@@ -915,6 +915,24 @@ track lead = lead -> synth.studio -> mix.hp(80Hz) -> master @ -3dB
             Some(&xdg_dir),
         );
         assert_eq!(r_xdg.as_deref(), Some(f_xdg.as_path()));
+
+        // A project copy of a library module never replaces an installed one;
+        // it is reported as a shadow instead.
+        std::fs::create_dir_all(proj_dir.join("std")).unwrap();
+        let f_local = proj_dir.join("std").join("from_xdg.mz");
+        std::fs::write(&f_local, "let d = 40\n").unwrap();
+        let r_shadow = compiler::resolve_import_with_env(
+            "std/from_xdg.mz",
+            &proj_dir,
+            &proj_dir,
+            None,
+            None,
+            Some(&cwd_dir),
+            Some(&xdg_dir),
+        )
+        .expect("resolves");
+        assert_eq!(r_shadow.path, f_xdg);
+        assert_eq!(r_shadow.shadowed_by.as_deref(), Some(f_local.as_path()));
     }
 
     #[test]

@@ -367,6 +367,11 @@ fn music_that_does_not_fit_its_section_is_diagnosed() {
         ),
         "E0365",
     );
+    // An overlong last bar whose notes run past the end.
+    expect_code(
+        &format!("{FORM}part lead in verse#2 : Mono {{ score {{ | b3:w | b3:w c4:q | }} }}\n"),
+        "E0365",
+    );
     // Extra bars of rest lose nothing: a warning.
     let ws = compile(&format!(
         "{FORM}part lead in verse#2 : Mono {{ score {{ | b3:w | b3:w | r:w | }} }}\n"
