@@ -274,11 +274,11 @@ impl<'a> PartClock<'a> {
     /// Position of `tick` within its bar. A tick past the last section continues that
     /// section's final bar grid; a spine with no sections is read as 4/4 from tick zero.
     pub fn locate(&self, tick: ScoreTick) -> BarPosition {
+        // The last section starting at or before `tick` (the first one for a tick before it).
+        let upto = self.sections.partition_point(|s| s.span.start <= tick);
         let section = self
             .sections
-            .iter()
-            .find(|s| tick >= s.span.start && tick < s.span.end)
-            .or(self.sections.last())
+            .get(upto.saturating_sub(1))
             .filter(|s| !s.bars.is_empty());
         let Some(section) = section else {
             let bar_ticks = 4 * CANONICAL_PPQ;

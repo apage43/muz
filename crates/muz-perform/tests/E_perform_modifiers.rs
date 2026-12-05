@@ -227,6 +227,22 @@ fn bar_positions_follow_meter_changes_inside_a_section() {
     assert_eq!((at.in_bar, at.bar_in_run), (BEAT, 1));
     assert_eq!(clock.locate(ScoreTick(4 * BEAT)).bar_ticks, seven_eight);
 
+    // A tick before the first section reads that section's grid, not the last one's.
+    let mut late_start = spine.clone();
+    late_start.sections[0].span.start = ScoreTick(4 * BEAT);
+    late_start.sections[0].meter_changes.clear();
+    late_start.sections.push(SectionSpine {
+        id: "t".into(),
+        span: TickSpan {
+            start: late_start.sections[0].span.end,
+            end: ScoreTick(late_start.sections[0].span.end.0 + seven_eight),
+        },
+        meter: Meter { beats: 7, unit: 8 },
+        ..late_start.sections[0].clone()
+    });
+    let at = PartClock::new(&late_start, "lead").locate(ScoreTick(BEAT));
+    assert_eq!((at.in_bar, at.bar_ticks), (BEAT, 4 * BEAT));
+
     // The bar accent lands on the downbeat after the 7/8 bar, not a half-beat late.
     let perf = part_wide(vec![PerformModifier::AccentBarStart { boost: 0.1 }]);
     let mut tones = vec![tone(1, 0.0), tone(2, 0.0)];
