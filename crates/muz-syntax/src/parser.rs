@@ -1949,12 +1949,18 @@ impl<'a> Parser<'a> {
                     atoms.push(HarmonyAtom::RepeatPrev(tok.span));
                     continue;
                 }
-                // Scan chord symbol greedily up to whitespace, `|`, `}`, or comment
+                // Scan chord symbol greedily up to whitespace, `|`, `}`, or comment. Inside
+                // a parenthesized group spaces are part of it: `G7(b9, #11)`.
                 let s = self.pos;
+                let mut in_group = false;
                 while self.pos < self.src.len() {
                     let b = self.src.as_bytes()[self.pos];
-                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'}' | b'*') {
-                        break;
+                    match b {
+                        b'(' => in_group = true,
+                        b')' => in_group = false,
+                        b' ' | b'\t' if in_group => {}
+                        b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'}' | b'*' => break,
+                        _ => {}
                     }
                     if b == b'/'
                         && matches!(self.src.as_bytes().get(self.pos + 1), Some(b'/' | b'*'))
@@ -1962,6 +1968,10 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.pos += 1;
+                }
+                // An unclosed group does not take the spaces before the next bar line.
+                while self.pos > s && matches!(self.src.as_bytes()[self.pos - 1], b' ' | b'\t') {
+                    self.pos -= 1;
                 }
                 if self.pos == s {
                     break;

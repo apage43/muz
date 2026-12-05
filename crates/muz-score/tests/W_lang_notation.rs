@@ -114,3 +114,14 @@ fn pitch_shaped_names_bind_and_read_as_names() {
     // Score text keeps its own lexing: `F1` there is the note F1.
     assert_eq!(pitches(&ws, "x"), vec![29.0]);
 }
+
+#[test]
+fn parenthesized_chord_extensions_reach_the_harmony() {
+    // The reported shape: a minor chord with an added ninth, in a harmony block.
+    let src = "piece c\nmeter 4/4\nkey A minor\nform a:2\n\
+               harmony a = | Am(add9) | G7(b9, #11) |\n\
+               part x in a { score { | ^9:w | ^9:h ^11:h | } }\n";
+    let ws = ok(src);
+    // The added ninth of Am is B; the flat ninth and sharp eleventh of G7.
+    assert_eq!(pitches(&ws, "x"), vec![83.0, 80.0, 85.0]);
+}
