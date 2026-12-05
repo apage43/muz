@@ -1226,7 +1226,7 @@ op_sig!(
         req("waveform", ArgKind::Choice(ChoiceSet::Waveform)),
         non_negative(req("freq", SIG_HZ)),
         within(opt("duty", SIG_DIMLESS, 0.5), 0.0, 1.0),
-        opt("fm", SIG_DIMLESS, 0.0),
+        opt("fm", SIG_HZ, 0.0),
         opt("phase", SIG_DIMLESS, 0.0),
     ]
 );

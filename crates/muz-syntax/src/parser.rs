@@ -875,6 +875,19 @@ impl<'a> Parser<'a> {
         true
     }
 
+    /// E0141 for a statement line that begins with `+` or `-` and so does not continue the
+    /// expression on the line above.
+    fn report_discarded_sign_line(&mut self, expr: &Expr) {
+        let sign = &self.src[expr.span.start as usize..][..1];
+        self.error(
+            DiagCode::E0141,
+            expr.span,
+            format!(
+                "line starting with `{sign}` is parsed as a separate statement and discarded; move `{sign}` to the end of the previous line or wrap the expression in parentheses"
+            ),
+        );
+    }
+
     /// When the source just before `start` is a number with a `%` suffix (`10% 3`), a hint
     /// that `%` there was read as a percentage, not the remainder operator.
     fn percent_hint(&self, start: usize) -> &'static str {
@@ -1485,24 +1498,25 @@ impl<'a> Parser<'a> {
                     if let Some(expr) = self.parse_expr() {
                         let has_semi = self.eat_normal(SyntaxKind::Semi).is_some();
                         if !has_semi && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
+                            // A closing `+ b` line after other statements is the tail on its
+                            // own, not a continuation of the line above; unary plus there is
+                            // never wanted, so it is the same mistake as a discarded line.
+                            if !stmts.is_empty()
+                                && self.src.as_bytes()[expr.span.start as usize] == b'+'
+                                && self.token_starts_line(expr.span.start as usize)
+                            {
+                                self.report_discarded_sign_line(&expr);
+                            }
                             tail = Some(Box::new(expr));
                         } else {
                             // A line break ends a statement, so `let x = a` followed by a
                             // line `- b` is two statements and the second value is dropped.
                             // That is almost always a continuation written the wrong way.
-                            if let ExprKind::Unary {
-                                op: UnaryOp::Neg | UnaryOp::Pos,
-                                ..
-                            } = expr.kind
+                            // The sign may sit under a binary operator (`+ b * 0.25`), so
+                            // look at the statement's first character, not its top node.
+                            if matches!(self.src.as_bytes()[expr.span.start as usize], b'+' | b'-')
                             {
-                                let sign = &self.src[expr.span.start as usize..][..1];
-                                self.error(
-                                    DiagCode::E0141,
-                                    expr.span,
-                                    format!(
-                                        "line starting with `{sign}` is parsed as a separate statement and discarded; move `{sign}` to the end of the previous line or wrap the expression in parentheses"
-                                    ),
-                                );
+                                self.report_discarded_sign_line(&expr);
                             }
                             stmts.push(Stmt::Expr(expr));
                         }

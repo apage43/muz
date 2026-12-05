@@ -286,6 +286,16 @@ fn an_operator_at_the_start_of_a_line_does_not_continue_a_statement() {
     // A signed line that is not the block's value would be silently dropped: reported.
     let out = p("fn f(a) {\n  let x = a\n    - 1\n  x\n}\n");
     assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
+    // So is one whose sign sits under a binary operator, in a fn or a patch body.
+    let out = p("fn f(a, b) {\n  let x = a * 0.5\n    + b * 0.25\n  x\n}\n");
+    assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
+    let out = p(
+        "patch k() : Instrument {\n  node a = osc.sine(note.freq)\n  let sig = a * 0.5\n    + a * 0.25\n  out stereo(sig)\n}\n",
+    );
+    assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
+    // A closing `+` line would replace the block's value with its own: reported too.
+    let out = p("fn f(a, b) {\n  let x = a\n  + b\n}\n");
+    assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
     // At top level the stray comparator is reported instead of joining the `let`.
     let out = p("let u = 5\n  < 6\n");
     assert!(!out.diagnostics.is_empty());

@@ -371,7 +371,7 @@ patch phys_fx(amt: Ratio = 50%) : Fx {
 }
 
 patch full_inst() : Instrument {
-  node o1 = osc("saw", note.target_freq, duty = 0.5, fm = 0, phase = 0)
+  node o1 = osc("saw", note.target_freq, duty = 0.5, fm = 0Hz, phase = 0)
   node wt = wavetable([[0, 1, 0, -1], [0, 0.5, 0, -0.5]], freq = note.freq, position = note.brightness, warp_mode = "bend", warp = note.pressure)
   node bj = bow_junction(o1, note.expression, note.vel, wt, 1.0, mu_s = 0.8, mu_d = 0.35, v0 = 0.02, noise = 0.01)
   node zr = zone_reader([{ path: "a.wav", root_midi: 60 }], channel = 0, speed = 1.0)

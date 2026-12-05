@@ -59,11 +59,11 @@ fn slice_zones(path, bounds, opts = {}) {
   }
 }
 
-// Build evenly spaced beat-grid slice zones across an audio file (or `[start_s, end_s]`).
+// Build evenly spaced beat-grid slice zones across an audio file (or `start_s`/`end_s` bounds in seconds).
 fn grid_zones(path, slices = 16, opts = {}) {
   let info = audio_info(path)
-  let cfg = merge({ start_s: 0.0, end_s: info.duration_s }, opts)
-  let total = max(0.001, cfg.end_s - cfg.start_s)
+  let cfg = merge({ start_s: 0s, end_s: info.duration_s }, opts)
+  let total = max(1ms, cfg.end_s - cfg.start_s)
   let step = total / max(1, slices)
   let bounds = map(range(slices), fn(i) => [cfg.start_s + step * i, cfg.start_s + step * (i + 1)])
   slice_zones(path, bounds, opts)
