@@ -526,6 +526,24 @@ fn compile_warning_metrics(warnings: &[Diagnostic]) -> Vec<GateMetric> {
 
 pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
     let ws = compile_or_report(path)?;
+    // What performing the parts refuses or changes unasked is reported like a
+    // compile diagnostic: errors stop the check, warnings join the report.
+    let (perform_errors, perform_warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
+        muz_perform::performance_diagnostics(&ws)
+            .into_iter()
+            .partition(|d| d.severity == DiagnosticSeverity::Error);
+    if !perform_warnings.is_empty() {
+        eprintln!("{}", render_diagnostics(&perform_warnings));
+    }
+    if !perform_errors.is_empty() {
+        eprintln!("{}", render_diagnostics(&perform_errors));
+        bail!(
+            "performance failed with {} diagnostic(s)",
+            perform_errors.len()
+        );
+    }
+    let compile_warnings: Vec<Diagnostic> =
+        ws.warnings.iter().cloned().chain(perform_warnings).collect();
     let topo = ensure_renderable_topology(&ws);
     let run_audio = opts.audio
         || opts.section.is_some()
@@ -564,13 +582,13 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             .collect();
         let failed = !failures.is_empty();
         if opts.json {
-            metrics.extend(compile_warning_metrics(&ws.warnings));
+            metrics.extend(compile_warning_metrics(&compile_warnings));
             return Ok((serde_json::to_string_pretty(&metrics)?, failed));
         }
         let mut warn_lines = Vec::with_capacity(warnings.len() + 1);
-        if !ws.warnings.is_empty() {
+        if !compile_warnings.is_empty() {
             // Already on stderr from compilation; repeated here for the report.
-            warn_lines.push(render_diagnostics(&ws.warnings));
+            warn_lines.push(render_diagnostics(&compile_warnings));
         }
         for w in &warnings {
             let line = format_static_check_warning(w);
@@ -740,7 +758,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
 
     let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if opts.json {
-        metrics.extend(compile_warning_metrics(&ws.warnings));
+        metrics.extend(compile_warning_metrics(&compile_warnings));
         return Ok((serde_json::to_string_pretty(&metrics)?, failed));
     }
 
@@ -2508,7 +2526,7 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
                 .map(|(tick, value, smooth)| {
                     serde_json::json!({
                         "tick": tick.0,
-                        "time_s": spine.ticks_to_seconds(*tick).0,
+                        "time_s": muz_perform::ticks_to_seconds_through_tail(spine, *tick).0,
                         "value": value,
                         "smooth": smooth,
                     })
@@ -2520,8 +2538,10 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
                 "param": auto.param.0,
                 "start_tick": auto.span.start.0,
                 "end_tick": auto.span.end.0,
-                "start_s": spine.ticks_to_seconds(auto.span.start).0,
-                "end_s": spine.ticks_to_seconds(auto.span.end).0,
+                // Automation runs on through the export tail, so its times do
+                // not stop at the end of the form.
+                "start_s": muz_perform::ticks_to_seconds_through_tail(spine, auto.span.start).0,
+                "end_s": muz_perform::ticks_to_seconds_through_tail(spine, auto.span.end).0,
                 "from_value": auto.from_value,
                 "to_value": auto.to_value,
                 "smooth": auto.smooth,
@@ -3821,6 +3841,26 @@ automate vox.out.gain_db = curve([[0beats, -3.0dB], [4beats, 0.0dB]], "smooth")
     }
 
     #[test]
+    fn eval_json_automation_times_run_through_the_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("eval_tail.mz");
+        // The form is 8 beats (4 s); the last breakpoint is 4 beats past its end.
+        std::fs::write(
+            &src_path,
+            "piece eval_tail\nmeter 4/4\ntempo 120bpm\nform a:2\npart lead in a : Poly {\n  score { | c4:w | c4:w | }\n}\ntrack t = lead -> synth.studio() -> master\nautomate t.out.gain_db = curve([[0beats, 0.0dB], [8beats, 0.0dB], [12beats, -12.0dB]])\n",
+        )
+        .unwrap();
+        let raw = run_eval(&src_path, true).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let autos = val["timeline"]["automations"].as_array().unwrap();
+        assert_eq!(autos.len(), 1, "{autos:?}");
+        let wps = autos[0]["waypoints"].as_array().unwrap();
+        let last = wps.last().unwrap()["time_s"].as_f64().unwrap();
+        assert!((last - 6.0).abs() < 1e-6, "{wps:?}");
+        assert!((autos[0]["end_s"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{autos:?}");
+    }
+
+    #[test]
     fn stems_with_buses_exports_bus_wav_and_wv_alongside_tracks() {
         let tmp = tempfile::tempdir().unwrap();
         let src_path = tmp.path().join("stems_buses.mz");
@@ -3864,6 +3904,28 @@ track lead = p -> synth.studio() -> sub_bus
         let master_len = std::fs::metadata(buses_dir.join("bus_master.wav")).unwrap().len();
         assert_eq!(lead_len, sub_len, "bus stem length must match track stem length");
         assert_eq!(lead_len, master_len, "master bus stem length must match track stem length");
+    }
+
+    #[test]
+    fn static_check_reports_performance_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece = |with: &str| {
+            format!(
+                "piece perf_diag\nmeter 4/4\ntempo 120bpm\nform a:1\npart lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with {with}\n}}\ntrack lead_trk = lead -> synth.studio() -> master\n"
+            )
+        };
+        let warn_path = tmp.path().join("perf_warn.mz");
+        std::fs::write(&warn_path, piece("pocket(-4ms)")).unwrap();
+        let (report, failed) =
+            run_check_with_options(&warn_path, &CheckOptions::default()).unwrap();
+        assert!(!failed, "{report}");
+        assert!(report.contains("warning[W0358]: part `lead`"), "{report}");
+        assert!(report.contains("ok: perf_diag"), "{report}");
+
+        let err_path = tmp.path().join("perf_err.mz");
+        std::fs::write(&err_path, piece("pocket(-1s)")).unwrap();
+        let err = run_check_with_options(&err_path, &CheckOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("performance failed"), "{err}");
     }
 
     #[test]
