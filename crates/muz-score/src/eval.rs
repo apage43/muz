@@ -9,8 +9,9 @@ use crate::perf_meta::{
     ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
 };
 use crate::score_lower::{
-    BarGrid, DEFAULT_GATE, ScoreFrame, ScoreIssueKind, drum_lane_midi, drum_steps_fit,
-    is_articulation, unknown_annotation, unknown_drum_lane,
+    BarGrid, DEFAULT_FERMATA, DEFAULT_GATE, ScoreFrame, ScoreIssueKind, drum_lane_midi,
+    drum_steps_fit, fermata_articulation, fermata_factor, is_articulation, unknown_annotation,
+    unknown_drum_lane,
 };
 use muz_sema::{
     CompiledPatch, builtin_device_specs, expr_dotted_name, normalize_unit_value,
@@ -863,10 +864,14 @@ pub struct PatternVal {
 #[derive(Clone, Debug, Default)]
 pub struct DrumSource(Option<Rc<DrumBlocks>>);
 
+/// A `drums { }` block with the module it is written in and the local names
+/// it was read with (its step annotations may use them: `x@vel(level)`).
+type DrumBlockRef = (Rc<DrumsBlock>, String, Rc<BTreeMap<String, Value>>);
+
 #[derive(Debug)]
 pub struct DrumBlocks {
     /// Each block with the module it is written in, in order.
-    blocks: Vec<(Rc<DrumsBlock>, String)>,
+    blocks: Vec<DrumBlockRef>,
     /// The notes and span the blocks gave in the default meter.
     notes: Vec<PatternNote>,
     span_ticks: i64,
@@ -879,7 +884,7 @@ impl PartialEq for DrumSource {
 }
 
 impl DrumSource {
-    fn new(blocks: Vec<(Rc<DrumsBlock>, String)>, laid_out: &PatternVal) -> Self {
+    fn new(blocks: Vec<DrumBlockRef>, laid_out: &PatternVal) -> Self {
         Self(Some(Rc::new(DrumBlocks {
             blocks,
             notes: laid_out.notes.clone(),
@@ -1523,7 +1528,20 @@ impl Evaluator {
         let rest = length % expected;
         let whole_bars = length >= expected - TOLERANCE && rest.min(expected - rest) <= TOLERANCE;
         let fits = if literal.is_some() {
-            (length - expected).abs() <= TOLERANCE || (bar.items.len() == 1 && whole_bars)
+            (length - expected).abs() <= TOLERANCE
+                || (bar
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        !matches!(
+                            i,
+                            ScoreItem::Note { grace: true, .. }
+                                | ScoreItem::Chord { grace: true, .. }
+                        )
+                    })
+                    .count()
+                    == 1
+                    && whole_bars)
         } else {
             // A splice may span bars of other meters, which cannot be counted here.
             length == 0 || whole_bars || self.declared_bar_ticks.iter().any(|&t| t != expected)
@@ -2255,7 +2273,7 @@ impl Evaluator {
                 self.current_module.clone(),
             )),
             ExprKind::Score(sb) => self.eval_score_block(sb, locals),
-            ExprKind::Drums(db) => self.eval_drums_block(db).map(Value::pattern),
+            ExprKind::Drums(db) => self.eval_drums_block(db, locals).map(Value::pattern),
             ExprKind::Block { stmts, tail } => self.eval_block(stmts, tail.as_deref(), locals),
             ExprKind::If {
                 cond,
@@ -6848,92 +6866,137 @@ impl Evaluator {
         let mut in_slur = false;
 
         let mut bar_number = 0usize;
+        // Grace notes waiting for the note or chord they lead into.
+        let mut graces: Vec<(&[GlidingPitch], EvalNoteAnn, bool)> = Vec::new();
+        // An open `@<` / `@>`: where it starts, its starting level, and the first
+        // note it reaches.
+        let mut hairpin: Option<(i64, f32, usize)> = None;
         for seg in &score.segments {
-            for _ in 0..seg.repeat.max(1) {
+            for pass in 1..=seg.repeat.max(1) {
+                // The ending in force: from its marker to the next one or the
+                // end of the segment, its bars play only on its passes.
+                let mut ending: Option<&muz_syntax::Ending> = None;
                 for bar in &seg.bars {
+                    if let Some(e) = &bar.ending {
+                        ending = Some(e);
+                    }
+                    if ending.is_some_and(|e| !e.passes.contains(&pass)) {
+                        continue;
+                    }
                     bar_number += 1;
                     let bar_start = cursor;
                     let (meter, bar_ticks) = frame.grid.bar_at(bar_start, self.default_meter);
                     let literal = literal_bar_ticks(bar, current_dur);
                     for item in &bar.items {
+                        let (pitches, duration, annotations, slur_start, slur_end, grace) =
+                            match item {
+                                ScoreItem::Note {
+                                    pitch,
+                                    duration,
+                                    annotations,
+                                    slur_start,
+                                    slur_end,
+                                    grace,
+                                    ..
+                                } => (
+                                    std::slice::from_ref(pitch),
+                                    duration,
+                                    annotations,
+                                    *slur_start,
+                                    *slur_end,
+                                    *grace,
+                                ),
+                                ScoreItem::Chord {
+                                    pitches,
+                                    duration,
+                                    annotations,
+                                    slur_start,
+                                    slur_end,
+                                    grace,
+                                    ..
+                                } => (
+                                    pitches.as_slice(),
+                                    duration,
+                                    annotations,
+                                    *slur_start,
+                                    *slur_end,
+                                    *grace,
+                                ),
+                                ScoreItem::Rest { duration, .. } => {
+                                    self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+                                    if let Some(d) = duration {
+                                        current_dur = duration_spec_to_ticks(*d);
+                                    }
+                                    cursor += current_dur;
+                                    in_slur = false;
+                                    continue;
+                                }
+                                ScoreItem::Interpolation { .. } => {
+                                    self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+                                    (&[][..], &None, &Vec::new(), false, false, false)
+                                }
+                            };
                         match item {
-                            ScoreItem::Rest { duration, .. } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
-                                cursor += current_dur;
-                                in_slur = false;
-                            }
-                            ScoreItem::Note {
-                                pitch,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
+                            ScoreItem::Note { .. } | ScoreItem::Chord { .. } => {
                                 let ann = self.eval_note_annotations(
                                     annotations,
                                     current_vel,
                                     locals,
                                     frame,
                                 )?;
+                                if grace {
+                                    // A grace note takes no time and leaves the
+                                    // running duration and level alone.
+                                    graces.push((pitches, ann, in_slur || slur_start));
+                                    if slur_start {
+                                        in_slur = true;
+                                    }
+                                    if slur_end {
+                                        in_slur = false;
+                                    }
+                                    continue;
+                                }
+                                if let Some(d) = duration {
+                                    current_dur = duration_spec_to_ticks(*d);
+                                }
+                                if ann.level_set
+                                    && let Some((start_at, start_vel, first)) = hairpin.take()
+                                {
+                                    apply_hairpin(
+                                        &mut notes[first..],
+                                        (start_at, start_vel),
+                                        (cursor, ann.vel),
+                                    );
+                                }
                                 current_vel = ann.vel;
-                                self.push_gliding_pattern_notes(
-                                    std::slice::from_ref(pitch),
+                                let stolen = self.flush_graces(
+                                    &mut graces,
                                     cursor,
-                                    current_dur,
-                                    &ann,
-                                    in_slur,
+                                    Some(current_dur),
                                     frame,
                                     &mut notes,
                                 );
-                                if *slur_start {
-                                    in_slur = true;
-                                }
-                                if *slur_end {
-                                    in_slur = false;
-                                }
-                                cursor += current_dur;
-                            }
-                            ScoreItem::Chord {
-                                pitches,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
-                                let ann = self.eval_note_annotations(
-                                    annotations,
-                                    current_vel,
-                                    locals,
-                                    frame,
-                                )?;
-                                current_vel = ann.vel;
                                 self.push_gliding_pattern_notes(
                                     pitches,
-                                    cursor,
-                                    current_dur,
+                                    cursor + stolen,
+                                    current_dur - stolen,
                                     &ann,
                                     in_slur,
                                     frame,
                                     &mut notes,
                                 );
-                                if *slur_start {
+                                if ann.hairpin.is_some() {
+                                    hairpin = Some((cursor, ann.vel, notes.len()));
+                                }
+                                if slur_start {
                                     in_slur = true;
                                 }
-                                if *slur_end {
+                                if slur_end {
                                     in_slur = false;
                                 }
                                 cursor += current_dur;
                             }
+                            ScoreItem::Rest { .. } => {}
                             ScoreItem::Interpolation { expr, .. } => {
                                 let val = match self.eval_expr(expr, locals) {
                                     Ok(val) => val,
@@ -7021,6 +7084,7 @@ impl Evaluator {
                 }
             }
         }
+        self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
 
         Ok(PatternVal {
             notes,
@@ -7031,12 +7095,58 @@ impl Evaluator {
         })
     }
 
+    /// Sounds the grace notes waiting in `graces` from `at` on, each
+    /// [`GRACE_TICKS`] long, and returns the time they take from the note they
+    /// lead into (`room` long; `None` when nothing follows them). Together they
+    /// take at most half of that note.
+    fn flush_graces(
+        &mut self,
+        graces: &mut Vec<(&[GlidingPitch], EvalNoteAnn, bool)>,
+        at: i64,
+        room: Option<i64>,
+        frame: &ScoreFrame,
+        notes: &mut Vec<PatternNote>,
+    ) -> i64 {
+        if graces.is_empty() {
+            return 0;
+        }
+        let k = graces.len() as i64;
+        let each = match room {
+            Some(room) => GRACE_TICKS.min(room / (2 * k)).max(1),
+            None => GRACE_TICKS,
+        };
+        for (i, (pitches, ann, slur)) in graces.drain(..).enumerate() {
+            let first = notes.len();
+            self.push_gliding_pattern_notes(
+                pitches,
+                at + i as i64 * each,
+                each,
+                &ann,
+                slur,
+                frame,
+                notes,
+            );
+            for n in &mut notes[first..] {
+                n.tags.push(GRACE_TAG.to_owned());
+            }
+        }
+        if room.is_some() { each * k } else { 0 }
+    }
+
     /// Evaluates a first-class `drums { ... }` expression into a pattern. Its
     /// bars have the default meter until it is placed (see [`DrumSource`]).
-    pub fn eval_drums_block(&mut self, drums: &DrumsBlock) -> Result<PatternVal, String> {
+    pub fn eval_drums_block(
+        &mut self,
+        drums: &DrumsBlock,
+        locals: &BTreeMap<String, Value>,
+    ) -> Result<PatternVal, String> {
         let mut frame = ScoreFrame::value();
-        let mut pat = self.eval_drums_block_framed(drums, &mut frame)?;
-        let blocks = vec![(Rc::new(drums.clone()), self.current_module.clone())];
+        let mut pat = self.eval_drums_block_framed(drums, locals, &mut frame)?;
+        let blocks = vec![(
+            Rc::new(drums.clone()),
+            self.current_module.clone(),
+            Rc::new(locals.clone()),
+        )];
         pat.drum_source = DrumSource::new(blocks, &pat);
         Ok(pat)
     }
@@ -7055,7 +7165,7 @@ impl Evaluator {
         let blocks = source.blocks.clone();
         let mut notes = Vec::new();
         let mut offset = 0;
-        for (block, module) in &blocks {
+        for (block, module, locals) in &blocks {
             let grid = BarGrid::Placed {
                 spine,
                 part,
@@ -7064,7 +7174,7 @@ impl Evaluator {
             };
             let mut frame = ScoreFrame::placed(grid, DEFAULT_GATE, None);
             let prev = std::mem::replace(&mut self.current_module, module.clone());
-            let read = self.eval_drums_block_framed(block, &mut frame);
+            let read = self.eval_drums_block_framed(block, locals, &mut frame);
             self.current_module = prev;
             // The value was read once already, so its lanes are known; a block
             // that now fails keeps the default-meter layout.
@@ -7091,6 +7201,7 @@ impl Evaluator {
     pub fn eval_drums_block_framed(
         &mut self,
         drums: &DrumsBlock,
+        locals: &BTreeMap<String, Value>,
         frame: &mut ScoreFrame,
     ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
@@ -7109,80 +7220,111 @@ impl Evaluator {
                     self.score_warning(issue, lane.span);
                 }
             }
+            let group_bars = group.bar_count();
             for _ in 0..group.repeat.max(1) {
-                let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
-                let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
-                for lane in &group.lanes {
-                    let name = &lane.name.name;
-                    let Some(base_midi) = drum_lane_midi(name) else {
-                        if !frame.issues.iter().any(|i| i.span == lane.name.span) {
-                            frame.bind(lane.name.span, unknown_drum_lane(name))?;
+                for bar_index in 0..group_bars {
+                    let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
+                    let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
+                    for lane in &group.lanes {
+                        let name = &lane.name.name;
+                        let Some(base_midi) = drum_lane_midi(name) else {
+                            if !frame.issues.iter().any(|i| i.span == lane.name.span) {
+                                frame.bind(lane.name.span, unknown_drum_lane(name))?;
+                            }
+                            continue;
+                        };
+                        let lane_bars = lane.bars();
+                        // Every lane of a group has the same bars (E0148).
+                        let Some(steps) = lane_bars.get(bar_index) else {
+                            continue;
+                        };
+                        let first_step: usize =
+                            lane_bars[..bar_index].iter().map(|b| b.len()).sum();
+                        let n_steps = steps.len().max(1);
+                        // A value is laid out again in the meter where it is placed,
+                        // so it is checked there unless no meter of the piece fits.
+                        let fits_a_declared_meter = !frame.grid.is_placed()
+                            && self
+                                .declared_meters
+                                .iter()
+                                .any(|&m| drum_steps_fit(n_steps, m));
+                        if !drum_steps_fit(n_steps, meter) && !fits_a_declared_meter {
+                            let issue = BindIssue::UnevenDrumSteps {
+                                lane: name.clone(),
+                                steps: n_steps as u32,
+                                meter,
+                            };
+                            self.score_warning(issue, lane.span);
                         }
-                        continue;
-                    };
-                    let n_steps = lane.steps.len().max(1);
-                    // A value is laid out again in the meter where it is placed,
-                    // so it is checked there unless no meter of the piece fits.
-                    let fits_a_declared_meter = !frame.grid.is_placed()
-                        && self
-                            .declared_meters
-                            .iter()
-                            .any(|&m| drum_steps_fit(n_steps, m));
-                    if !drum_steps_fit(n_steps, meter) && !fits_a_declared_meter {
-                        let issue = BindIssue::UnevenDrumSteps {
-                            lane: name.clone(),
-                            steps: n_steps as u32,
-                            meter,
-                        };
-                        self.score_warning(issue, lane.span);
-                    }
-                    let step_ticks = (bar_ticks / n_steps as i64).max(1);
-                    for (idx, &(step_kind, _)) in lane.steps.iter().enumerate() {
-                        let (midi, vel) = match step_kind {
-                            DrumStepKind::Rest => continue,
-                            DrumStepKind::Hit => (base_midi, 0.80_f32),
-                            DrumStepKind::Accent => (base_midi, 0.96_f32),
-                            DrumStepKind::Open => {
-                                let open = if name.contains("hat") {
-                                    46.0
-                                } else {
-                                    base_midi
-                                };
-                                (open, 0.78_f32)
+                        let step_ticks = (bar_ticks / n_steps as i64).max(1);
+                        for (idx, &(step_kind, _)) in steps.iter().enumerate() {
+                            let (midi, mut vel) = match step_kind {
+                                DrumStepKind::Rest => continue,
+                                DrumStepKind::Hit => (base_midi, 0.80_f32),
+                                DrumStepKind::Accent => (base_midi, 0.96_f32),
+                                DrumStepKind::Open => {
+                                    let open = if name.contains("hat") {
+                                        46.0
+                                    } else {
+                                        base_midi
+                                    };
+                                    (open, 0.78_f32)
+                                }
+                                DrumStepKind::Ghost => (base_midi, 0.35_f32),
+                            };
+                            let anns = lane.annotations_of(first_step + idx);
+                            let mut flam = false;
+                            if !anns.is_empty() {
+                                let step =
+                                    self.eval_drum_step_annotations(anns, vel, locals, frame)?;
+                                vel = step.0;
+                                flam = step.1;
                             }
-                            DrumStepKind::Ghost => (base_midi, 0.35_f32),
-                        };
-                        let at = cursor + idx as i64 * step_ticks;
-                        let vg = match voicings.get(&at) {
-                            Some(vg) => *vg,
-                            None => {
-                                let vg = self.alloc_group();
-                                voicings.insert(at, vg);
-                                vg
+                            let mut at = cursor + idx as i64 * step_ticks;
+                            let hit = |at: i64, dur: i64, velocity: f32, vg: u64| PatternNote {
+                                at_ticks: at,
+                                dur_ticks: dur,
+                                pitch: PitchSpec::Midi(midi),
+                                velocity,
+                                gate: 0.9,
+                                tag: name.clone(),
+                                tags: vec![name.clone()],
+                                articulation: String::new(),
+                                glide_s: 0.0,
+                                slur: false,
+                                tie: false,
+                                strum: None,
+                                express: BTreeMap::new(),
+                                cc: Vec::new(),
+                                bend: None,
+                                ks: None,
+                                voicing_group: vg,
+                            };
+                            if flam {
+                                // The grace stroke sounds a flam gap before the
+                                // hit; at the very start of the block the hit
+                                // moves a gap later instead.
+                                let gap = FLAM_GAP_TICKS.min(step_ticks / 2).max(1);
+                                let grace_at = (at - gap).max(0);
+                                at = grace_at + gap;
+                                let level = (vel * FLAM_GRACE_LEVEL).clamp(0.0, 1.0);
+                                let mut grace = hit(grace_at, gap, level, self.alloc_group());
+                                grace.tags.push(GRACE_TAG.to_owned());
+                                notes.push(grace);
                             }
-                        };
-                        notes.push(PatternNote {
-                            at_ticks: at,
-                            dur_ticks: step_ticks,
-                            pitch: PitchSpec::Midi(midi),
-                            velocity: vel,
-                            gate: 0.9,
-                            tag: name.clone(),
-                            tags: vec![name.clone()],
-                            articulation: String::new(),
-                            glide_s: 0.0,
-                            slur: false,
-                            tie: false,
-                            strum: None,
-                            express: BTreeMap::new(),
-                            cc: Vec::new(),
-                            bend: None,
-                            ks: None,
-                            voicing_group: vg,
-                        });
+                            let vg = match voicings.get(&at) {
+                                Some(vg) => *vg,
+                                None => {
+                                    let vg = self.alloc_group();
+                                    voicings.insert(at, vg);
+                                    vg
+                                }
+                            };
+                            notes.push(hit(at, step_ticks, vel, vg));
+                        }
                     }
+                    cursor += bar_ticks;
                 }
-                cursor += bar_ticks;
             }
         }
         notes.sort_by_key(|n| n.at_ticks);
@@ -7193,6 +7335,80 @@ impl Evaluator {
             modifiers: Vec::new(),
             drum_source: Default::default(),
         })
+    }
+
+    /// The level of a drum step written with annotations (`x@pp`, `x@vel(70%)`)
+    /// and whether it is a flam (`x@flam`). `level` is the step's own level.
+    fn eval_drum_step_annotations(
+        &mut self,
+        anns: &[NoteAnnotation],
+        mut level: f32,
+        locals: &BTreeMap<String, Value>,
+        frame: &mut ScoreFrame,
+    ) -> Result<(f32, bool), String> {
+        let mut flam = false;
+        for ann in anns {
+            match ann {
+                NoteAnnotation::Dynamic { velocity, .. } => level = *velocity,
+                NoteAnnotation::Velocity { expr, .. } => {
+                    let Some(v) = self.annotation_arg(expr, locals, frame)? else {
+                        continue;
+                    };
+                    match v.as_f64() {
+                        Some(f) if (0.0..=1.0).contains(&f) => level = f as f32,
+                        Some(found) => {
+                            frame.bind(expr.span, BindIssue::VelocityOutOfRange { found })?
+                        }
+                        None => frame.bind(
+                            expr.span,
+                            BindIssue::AnnotationType {
+                                annotation: "vel",
+                                expected: "a number",
+                                found: value_kind(&v),
+                            },
+                        )?,
+                    }
+                }
+                NoteAnnotation::Articulation { name, args, span } if name == "flam" => {
+                    if args.is_empty() {
+                        flam = true;
+                    } else {
+                        let issue = BindIssue::AnnotationType {
+                            annotation: "flam",
+                            expected: "no arguments on a drum step",
+                            found: "arguments",
+                        };
+                        frame.bind(*span, issue)?;
+                    }
+                }
+                NoteAnnotation::Articulation { name, span, .. } => {
+                    let issue = BindIssue::UnknownAnnotation {
+                        name: name.clone(),
+                        candidates: crate::binding::nearest(
+                            name,
+                            DRUM_STEP_ANNOTATIONS.iter().copied(),
+                        ),
+                    };
+                    frame.bind(*span, issue)?;
+                }
+                NoteAnnotation::Glide { span, .. } | NoteAnnotation::Hairpin { span, .. } => {
+                    let name = match ann {
+                        NoteAnnotation::Glide { .. } => "glide",
+                        NoteAnnotation::Hairpin {
+                            kind: HairpinKind::Crescendo,
+                            ..
+                        } => "<",
+                        _ => ">",
+                    };
+                    let issue = BindIssue::UnknownAnnotation {
+                        name: name.to_owned(),
+                        candidates: Vec::new(),
+                    };
+                    frame.bind(*span, issue)?;
+                }
+            }
+        }
+        Ok((level, flam))
     }
 
     /// Adds a score-notation warning once per source span.
@@ -7220,6 +7436,8 @@ impl Evaluator {
             cc: Vec::new(),
             bend: None,
             ks: None,
+            level_set: false,
+            hairpin: None,
         };
         let wrong = |annotation: &'static str, expected: &'static str, found: &'static str| {
             BindIssue::AnnotationType {
@@ -7230,13 +7448,20 @@ impl Evaluator {
         };
         for ann in anns {
             match ann {
-                NoteAnnotation::Dynamic { velocity, .. } => out.vel = *velocity,
+                NoteAnnotation::Dynamic { velocity, .. } => {
+                    out.vel = *velocity;
+                    out.level_set = true;
+                }
+                NoteAnnotation::Hairpin { kind, .. } => out.hairpin = Some(*kind),
                 NoteAnnotation::Velocity { expr, .. } => {
                     let Some(v) = self.annotation_arg(expr, locals, frame)? else {
                         continue;
                     };
                     match v.as_f64() {
-                        Some(f) if (0.0..=1.0).contains(&f) => out.vel = f as f32,
+                        Some(f) if (0.0..=1.0).contains(&f) => {
+                            out.vel = f as f32;
+                            out.level_set = true;
+                        }
                         Some(found) => {
                             frame.bind(expr.span, BindIssue::VelocityOutOfRange { found })?
                         }
@@ -7304,6 +7529,39 @@ impl Evaluator {
                         }
                         None => frame.bind(*span, wrong("bend", "an interval", "no argument"))?,
                     },
+                    "fermata" => {
+                        let factor = match args.first() {
+                            None => Some(DEFAULT_FERMATA),
+                            Some(a) => {
+                                let Some(v) = self.annotation_arg(&a.value, locals, frame)? else {
+                                    continue;
+                                };
+                                match v.as_f64() {
+                                    Some(f) if f.is_finite() && f >= 1.0 && args.len() == 1 => {
+                                        Some(f)
+                                    }
+                                    _ => {
+                                        let found = if args.len() > 1 {
+                                            "more than one argument"
+                                        } else if v.as_f64().is_some() {
+                                            "a number below 1"
+                                        } else {
+                                            value_kind(&v)
+                                        };
+                                        frame.bind(
+                                            a.value.span,
+                                            wrong("fermata", "one number of at least 1", found),
+                                        )?;
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(f) = factor {
+                            out.articulations.retain(|a| fermata_factor(a).is_none());
+                            out.articulations.push(fermata_articulation(f));
+                        }
+                    }
                     other if is_articulation(other) => {
                         let (gscale, vscale, _) = articulation_effect(other);
                         out.gate_scale *= gscale;
@@ -7491,6 +7749,48 @@ struct EvalNoteAnn {
     cc: Vec<(u8, f32)>,
     bend: Option<f32>,
     ks: Option<u8>,
+    /// A dynamic or `@vel(...)` was written on the note.
+    level_set: bool,
+    /// `@<` or `@>` starts a hairpin at the note.
+    hairpin: Option<muz_syntax::HairpinKind>,
+}
+
+/// Length of one grace note (`c4:g`): a thirty-second note.
+pub const GRACE_TICKS: i64 = CANONICAL_PPQ / 8;
+
+/// Tag carried by every grace note, written (`c4:g`) or added by a drum `@flam`.
+pub const GRACE_TAG: &str = "grace";
+
+/// How far before its hit the grace stroke of a drum `x@flam` sounds: 0.04
+/// beats, the default of `std/perform.mz`'s `flam` (at most half a step).
+pub const FLAM_GAP_TICKS: i64 = CANONICAL_PPQ / 25;
+
+/// Level of a flam's grace stroke relative to its hit.
+pub const FLAM_GRACE_LEVEL: f32 = 0.5;
+
+/// Annotations a drum step may carry.
+const DRUM_STEP_ANNOTATIONS: &[&str] = &[
+    "flam", "vel", "velocity", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff",
+];
+
+/// Moves the level of `notes` (those inside a hairpin) along the line from
+/// `start` to `end` (each a tick and a level), by their onsets. A note keeps
+/// its own accent relative to the line: its level is scaled by the line's level
+/// at its onset over the level the hairpin started from.
+fn apply_hairpin(notes: &mut [PatternNote], start: (i64, f32), end: (i64, f32)) {
+    let (t0, v0) = start;
+    let (t1, v1) = end;
+    let span = (t1 - t0).max(1) as f64;
+    for n in notes {
+        let u = ((n.at_ticks - t0) as f64 / span).clamp(0.0, 1.0);
+        let line = v0 as f64 + (v1 as f64 - v0 as f64) * u;
+        let v = if v0 > 0.0 {
+            n.velocity as f64 * line / v0 as f64
+        } else {
+            line
+        };
+        n.velocity = v.clamp(0.0, 1.0) as f32;
+    }
 }
 
 /// Written length of a bar in ticks, given the duration carried into it; `None`
@@ -7499,6 +7799,7 @@ pub(crate) fn literal_bar_ticks(bar: &ScoreBar, mut current: i64) -> Option<i64>
     let mut total = 0;
     for item in &bar.items {
         match item {
+            ScoreItem::Note { grace: true, .. } | ScoreItem::Chord { grace: true, .. } => {}
             ScoreItem::Rest { duration, .. }
             | ScoreItem::Note { duration, .. }
             | ScoreItem::Chord { duration, .. } => {

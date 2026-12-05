@@ -2367,6 +2367,20 @@ fn compile_pass(
             score_lower::clip_incoming(&mut part.events, start);
         }
     }
+    // A fermata holds its note in every part at once: the tempo slows under it.
+    let holds: Vec<score_lower::Hold> = parts
+        .iter()
+        .flat_map(|(name, part)| {
+            let metas = part_performance.get(name).map(|p| &p.tone_meta);
+            metas
+                .map(|m| score_lower::fermata_holds(&part.events, m))
+                .unwrap_or_default()
+        })
+        .collect();
+    if !holds.is_empty() {
+        score_lower::apply_holds(&mut spine, &holds);
+        eval.spine = Some(spine.clone());
+    }
 
     if open_end {
         // Whole bars up to the end of the longest part; an empty piece keeps
@@ -3203,15 +3217,35 @@ fn build_form_spine(
 
 fn estimate_part_bars(p: &PartDecl) -> u32 {
     if let Some(sc) = &p.body.score {
+        // Bars of a repeat ending count only on the passes that play them.
         let total: u32 = sc
             .segments
             .iter()
-            .map(|s| s.bars.len() as u32 * s.repeat.max(1))
+            .map(|s| {
+                (1..=s.repeat.max(1))
+                    .map(|pass| {
+                        let mut ending = None;
+                        s.bars
+                            .iter()
+                            .filter(|b| {
+                                if let Some(e) = &b.ending {
+                                    ending = Some(e);
+                                }
+                                ending.is_none_or(|e| e.passes.contains(&pass))
+                            })
+                            .count() as u32
+                    })
+                    .sum::<u32>()
+            })
             .sum();
         return total.max(1);
     }
     if let Some(dr) = &p.body.drums {
-        let total: u32 = dr.groups.iter().map(|g| g.repeat.max(1)).sum();
+        let total: u32 = dr
+            .groups
+            .iter()
+            .map(|g| g.bar_count() as u32 * g.repeat.max(1))
+            .sum();
         return total.max(1);
     }
     4
@@ -3486,7 +3520,7 @@ fn lower_part_body(
                 "score",
             ),
             Err(drums) => (
-                eval.eval_drums_block_framed(drums, &mut frame),
+                eval.eval_drums_block_framed(drums, &BTreeMap::new(), &mut frame),
                 drums.span,
                 "drums",
             ),

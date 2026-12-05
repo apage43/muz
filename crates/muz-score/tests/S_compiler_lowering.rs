@@ -303,10 +303,10 @@ fn an_unknown_annotation_is_an_error() {
     let src = "piece ann\nmeter 4/4\nform a:1\npart p { score { | c4:w@stacato | } }\n";
     let d = expect_code(src, "E0377");
     assert!(d.message.contains("`staccato`"), "{}", d.message);
-    let src = "piece ann\nmeter 4/4\nform a:1\nlet m = score { | c4:w@fermata | }\npart p = m\n";
+    let src = "piece ann\nmeter 4/4\nform a:1\nlet m = score { | c4:w@sfz | }\npart p = m\n";
     let diags = compile(src).expect_err("unknown annotation in a value");
     assert!(
-        diags.iter().any(|d| d.message.contains("`@fermata`")),
+        diags.iter().any(|d| d.message.contains("`@sfz`")),
         "{diags:#?}"
     );
 }

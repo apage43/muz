@@ -66,6 +66,8 @@ pub enum SyntaxKind {
     RestLit,
     MuteLit,
     DrumStepLit,
+    /// The pass list of a repeat ending glued to a barline: `1` in `|1`, `1,3` in `|1,3`.
+    EndingLit,
 
     // Punctuation & operators
     LBrace,
@@ -146,6 +148,8 @@ pub enum SyntaxKind {
     ScoreNote,
     DrumsBlock,
     DrumLane,
+    /// One drum step with annotations glued to it (`x@pp`).
+    DrumStep,
     LyricsClause,
     WithClause,
     Interpolation,

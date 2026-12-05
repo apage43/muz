@@ -457,6 +457,18 @@ pub struct ScoreSegment {
 pub struct ScoreBar {
     pub items: Vec<ScoreItem>,
     pub span: ByteSpan,
+    /// `|1`, `|2` or `|1,3` written at the bar's opening barline: from this bar to the
+    /// next ending marker or the end of its `* N` segment, the bars play only on the
+    /// listed passes (a first or second ending, volta).
+    #[serde(default)]
+    pub ending: Option<Ending>,
+}
+
+/// The passes (counted from 1) on which the bars of a repeat ending play.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ending {
+    pub passes: Vec<u32>,
+    pub span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -511,6 +523,18 @@ pub enum NoteAnnotation {
         args: Vec<CallArg>,
         span: ByteSpan,
     },
+    /// `@<` (crescendo) or `@>` (decrescendo): the velocity moves from this note to the
+    /// next note carrying a dynamic or `@vel(...)`.
+    Hairpin {
+        kind: HairpinKind,
+        span: ByteSpan,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HairpinKind {
+    Crescendo,
+    Decrescendo,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -522,6 +546,10 @@ pub enum ScoreItem {
         slur_start: bool,
         slur_end: bool,
         span: ByteSpan,
+        /// Written `:g`: a grace note, taking no time of its own in the bar. It sounds
+        /// at the onset of the next note or chord and delays it.
+        #[serde(default)]
+        grace: bool,
     },
     Chord {
         pitches: Vec<GlidingPitch>,
@@ -530,6 +558,9 @@ pub enum ScoreItem {
         slur_start: bool,
         slur_end: bool,
         span: ByteSpan,
+        /// Written `:g`: a grace chord (see `Note`).
+        #[serde(default)]
+        grace: bool,
     },
     Rest {
         duration: Option<DurationSpec>,
@@ -555,6 +586,47 @@ pub struct DrumLane {
     pub name: Ident,
     pub steps: Vec<(DrumStepKind, ByteSpan)>,
     pub span: ByteSpan,
+    /// Barlines inside the lane (`kick: x . . . | x x x x`): the index into `steps`
+    /// of the first step of each bar after the first.
+    #[serde(default)]
+    pub barlines: Vec<usize>,
+    /// Annotations glued to a step (`x@pp`, `X@vel(70%)`, `x@flam`), by index into `steps`.
+    #[serde(default)]
+    pub step_annotations: Vec<(usize, Vec<NoteAnnotation>)>,
+}
+
+impl DrumLane {
+    /// The steps of each bar of the lane, split at its barlines.
+    pub fn bars(&self) -> Vec<&[(DrumStepKind, ByteSpan)]> {
+        let mut out = Vec::with_capacity(self.barlines.len() + 1);
+        let mut start = 0;
+        for &b in &self.barlines {
+            let b = b.clamp(start, self.steps.len());
+            out.push(&self.steps[start..b]);
+            start = b;
+        }
+        out.push(&self.steps[start..]);
+        out
+    }
+
+    /// The annotations glued to step `index`.
+    pub fn annotations_of(&self, index: usize) -> &[NoteAnnotation] {
+        self.step_annotations
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map_or(&[], |(_, a)| a.as_slice())
+    }
+}
+
+impl DrumGroup {
+    /// Bars the group lasts on one pass: those of its longest lane.
+    pub fn bar_count(&self) -> usize {
+        self.lanes
+            .iter()
+            .map(|l| l.barlines.len() + 1)
+            .max()
+            .unwrap_or(1)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
