@@ -83,17 +83,20 @@ fn piece(s: Scale) -> String {
         };
         for k in 0..s.sections {
             let a = t + k;
+            // Every third track voices its chord from the section's harmony.
+            let chord = if t % 3 == 0 {
+                "[^1 ^3 ^5]".to_owned()
+            } else {
+                format!("[{} {} {}]", pitch(a, 4), pitch(a + 2, 4), pitch(a + 4, 4))
+            };
             let _ = writeln!(
                 out,
                 "part p{t} in s{k} : Poly {{\n  score {{\n    \
-                 | {}:q {}:q {}:q {}:q | [{} {} {}]:h {}:h | * 4\n  }}\n  with {clause}\n}}\n",
+                 | {}:q {}:q {}:q {}:q | {chord}:h {}:h | * 4\n  }}\n  with {clause}\n}}\n",
                 pitch(a, 4),
                 pitch(a + 1, 4),
                 pitch(a + 2, 4),
                 pitch(a + 3, 4),
-                pitch(a, 4),
-                pitch(a + 2, 4),
-                pitch(a + 4, 4),
                 pitch(a + 2, 4),
             );
         }
@@ -322,6 +325,156 @@ fn W_query_scale_interpolated_bodies_key_on_the_group_counter() {
         "{:?}",
         s.last_report()
     );
+}
+
+/// A small deterministic generator for the property test.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+}
+
+/// One random edit of the generated piece: a note, an added note, a chord, whitespace,
+/// a `let` or `fn` value, a harmony bar, a clause, or an interpolation.
+fn random_edit(src: &str, rng: &mut Lcg) -> String {
+    let parts: Vec<usize> = src.match_indices("\npart p").map(|(i, _)| i + 1).collect();
+    let at = parts[rng.next(parts.len())];
+    let (head, tail) = src.split_at(at);
+    let pitch_now = |t: &str| {
+        NOTES
+            .iter()
+            .map(|n| format!("{n}4:q"))
+            .find(|p| t[..t.find("\n}").unwrap_or(t.len())].contains(p.as_str()))
+    };
+    match rng.next(9) {
+        0 => match pitch_now(tail) {
+            Some(p) => format!(
+                "{head}{}",
+                tail.replacen(&p, &format!("{}5:q", NOTES[rng.next(7)]), 1)
+            ),
+            None => src.to_owned(),
+        },
+        1 => match pitch_now(tail) {
+            Some(p) => format!(
+                "{head}{}",
+                tail.replacen(&p, &p.replace(":q", ":e c4:e"), 1)
+            ),
+            None => src.to_owned(),
+        },
+        2 => match pitch_now(tail) {
+            Some(p) => format!(
+                "{head}{}",
+                tail.replacen(&p, &format!("[{} g4]:q", &p[..2]), 1)
+            ),
+            None => src.to_owned(),
+        },
+        3 => {
+            let lines: Vec<&str> = src.split_inclusive('\n').collect();
+            let k = rng.next(lines.len());
+            let mut out = String::new();
+            for (i, l) in lines.iter().enumerate() {
+                if i == k {
+                    out.push_str(if rng.next(2) == 0 { "\n" } else { "  " });
+                }
+                out.push_str(l);
+            }
+            out
+        }
+        4 => {
+            let i = rng.next(SMALL.helpers);
+            let old = format!("let jitter_{i} = {}ms", 2 + i % 5);
+            src.replacen(&old, &format!("let jitter_{i} = {}ms", 11 + rng.next(5)), 1)
+        }
+        5 => {
+            let i = rng.next(SMALL.helpers);
+            let old = format!("fn soft_{i}() = {}%", 4 + i % 5);
+            src.replacen(&old, &format!("fn soft_{i}() = {}%", 20 + rng.next(5)), 1)
+        }
+        6 => {
+            let k = rng.next(SMALL.sections);
+            let old = format!("harmony s{k} = | C | Am | F | G | * 2");
+            src.replacen(&old, &format!("harmony s{k} = | C | Em | F | G | * 2"), 1)
+        }
+        7 => format!(
+            "{head}{}",
+            tail.replacen("humanize(time = 5ms", "humanize(time = 7ms", 1)
+        ),
+        _ => match pitch_now(tail) {
+            Some(p) => format!(
+                "{head}{}",
+                tail.replacen(&p, &format!("#{{note({}, 1beats)}}", &p[..2]), 1)
+            ),
+            None => src.to_owned(),
+        },
+    }
+}
+
+#[test]
+fn W_query_scale_property_session_after_random_edits_equals_cold_compile() {
+    let (mut steps, mut changed, mut lowered, mut replayed) = (0, 0, 0, 0);
+    for seed in 1..=3u64 {
+        let mut rng = Lcg(seed);
+        let mut src = format!("{}{GROUP_PROBE}", piece(SMALL));
+        let mut s = CompileSession::new();
+        s.compile_source_str("scale.mz", &src).unwrap();
+        for step in 0..14 {
+            let edited = random_edit(&src, &mut rng);
+            changed += usize::from(edited != src);
+            src = edited;
+            let warm = s.compile_source_str("scale.mz", &src);
+            let cold = compile_source_str("scale.mz", &src);
+            assert_eq!(
+                shown(&warm),
+                shown(&cold),
+                "seed {seed}, step {step}:\n{src}"
+            );
+            steps += 1;
+            if warm.is_ok() {
+                lowered += 1;
+                let all = SMALL.tracks * SMALL.sections * 3;
+                replayed += usize::from(s.last_report().part_bodies_recomputed.len() < all / 2);
+            }
+        }
+    }
+    // The edits are real, the compiles get as far as lowering, and the memo is used.
+    assert!(
+        changed * 4 > steps * 3,
+        "{changed} of {steps} edits changed the text"
+    );
+    assert!(
+        lowered * 2 > steps,
+        "{lowered} of {steps} compiles succeeded"
+    );
+    assert!(
+        replayed * 2 > lowered,
+        "{replayed} of {lowered} compiles replayed most bodies"
+    );
+}
+
+#[test]
+fn W_query_scale_a_body_that_warns_warns_on_every_compile() {
+    // Fewer words than notes: the lowering warns, so it is never replayed silently.
+    let src = format!(
+        "{}\npart sung in s1 : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | * 8 }}\n  \
+         lyrics \"la la\"\n}}\ntrack sung_t = sung -> tone_0() -> master\n",
+        piece(SMALL)
+    );
+    let mut s = CompileSession::new();
+    for _ in 0..3 {
+        let warm = s.compile_source_str("scale.mz", &src);
+        let cold = compile_source_str("scale.mz", &src);
+        assert_eq!(shown(&warm), shown(&cold));
+        assert!(!warm.unwrap().warnings.is_empty(), "the piece warns");
+        // A blank line above everything, so the next compile is not of the same text.
+        s.compile_source_str("scale.mz", &format!("\n{src}"))
+            .unwrap();
+    }
 }
 
 fn time<T>(f: impl FnOnce() -> T) -> (T, Duration) {
