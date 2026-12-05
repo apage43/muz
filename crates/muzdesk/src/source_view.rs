@@ -701,7 +701,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         .child(code_view)
 }
 
-/// Legacy single-line color helper retained for backwards compatibility.
+/// The colour of a line's first token, for one-colour previews of `.mz` lines.
 pub fn mz_line_color(line: &str) -> rune::Color {
     tokenize_mz_line(line)
         .into_iter()

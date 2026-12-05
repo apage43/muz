@@ -401,10 +401,6 @@ pub enum SourceTab {
     Changes,
 }
 
-/// Backwards-compatible aliases kept for public exports / tests.
-pub type DockMode = FlowMode;
-pub type RailTab = ReviewTab;
-
 /// Shared musical selection driving Sketch, Review note anchoring, Flow, and Source jump.
 /// Explicitly separated from `loop_span` / `looping`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

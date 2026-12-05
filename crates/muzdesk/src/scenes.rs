@@ -18,9 +18,6 @@ pub const SCENES: &[(&str, fn(&mut DeskState))] = &[
     ("review-abx", scene_review_abx),
     ("source-view", scene_source_view),
     ("switcher", scene_switcher),
-    // Backwards-compatible aliases
-    ("sketch-chord", scene_sketch_keys),
-    ("collab-abx", scene_review_abx),
 ];
 
 pub fn apply_scene(state: &mut DeskState, name: &str) -> bool {

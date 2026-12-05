@@ -206,7 +206,7 @@ pub fn bus_hue_dim(index: usize) -> Color {
     oklch(0.32, 0.07, hue)
 }
 
-/// Track bar/note hue (delegates to `bus_hue` for backwards compatibility).
+/// Track bar/note hue: tracks share the bus palette.
 pub fn track(index: usize) -> Color {
     bus_hue(index)
 }

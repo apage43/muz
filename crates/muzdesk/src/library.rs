@@ -66,16 +66,11 @@ impl DeskConfig {
     }
 }
 
-/// Read `$MUZ_LIBRARY` (falling back to `$MUZDESK_LIBRARY` for v1 compatibility).
+/// Read `$MUZ_LIBRARY`.
 pub fn env_library_var() -> Option<String> {
     std::env::var("MUZ_LIBRARY")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("MUZDESK_LIBRARY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
 }
 
 /// Expand leading `~/` against `$HOME`.

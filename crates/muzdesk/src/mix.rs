@@ -16,14 +16,6 @@ pub struct LiveMixState {
     pub muted_edges: BTreeSet<(NodeId, NodeId)>,
 }
 
-/// Backwards-compatible helper returning only the per-node [`LiveMixOverride`] map.
-pub fn compute_live_mix_overrides(
-    topo: &SessionTopology,
-    strips: &[StripInfo],
-) -> BTreeMap<NodeId, LiveMixOverride> {
-    compute_live_mix_state(topo, strips).overrides
-}
-
 /// Compute console-grade per-node [`LiveMixOverride`]s and directed `muted_edges`
 /// respecting track, stem-bus, and Aux/FX return-bus mute/solo semantics plus
 /// live `gain_db` and `pan` deltas.

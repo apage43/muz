@@ -39,9 +39,9 @@ pub use headless::{
 };
 pub use muz_kb::{MidiConnect, MidiInputOptions};
 pub use state::{
-    AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskLayout, DeskState, Dock, DockMode,
-    DrumBand, FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, RailTab, ReviewTab,
-    Selection, SketchHighlight, SourceTab, Stage, TimelineGeometry,
+    AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskLayout, DeskState, Dock, DrumBand,
+    FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, ReviewTab, Selection,
+    SketchHighlight, SourceTab, Stage, TimelineGeometry,
 };
 
 use anyhow::Result;
@@ -935,7 +935,7 @@ part lead_part in chorus : Poly {
             .position(|s| s.is_bus && s.id == "band_bus")
             .expect("band_bus strip");
         st.toggle_mute(bus_idx);
-        let ov = mix::compute_live_mix_overrides(&st.topology, &st.strips);
+        let ov = mix::compute_live_mix_state(&st.topology, &st.strips).overrides;
         for tr in &st.topology.tracks {
             if tr.output_bus == "band_bus" {
                 let out_node = tr
