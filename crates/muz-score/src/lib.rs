@@ -820,7 +820,7 @@ tempo 120bpm
 meter 4/4
 form main:2
 part lead = score { | C4:q E4:q G4:q C5:q | }
-track lead = lead -> synth.studio -> mix.hp(80Hz) -> master @ -3dB
+track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
 "#,
         )
         .unwrap();
@@ -1003,7 +1003,7 @@ bus verb = [mix.space()] -> master @ -6dB
 bus master = [fx("fx.gain", { id: "level", gain_db: 0dB })]
 
 track pno = pno
-  -> synth.studio
+  -> synth.studio()
   -> [
     fx("fx.gain", { id: "trim", gain_db: -3dB }),
     mix.gain(0dB).id("fade")
@@ -1602,7 +1602,7 @@ tempo 120bpm
 meter 4/4
 form main:1
 part p = score { | C4:w | }
-bus duck = [fx("fx.comp", { threshold_db: -18dB, sidechain: nonexistent_kick })] -> master
+bus duck = [fx("fx.comp", { threshold_db: -18dB, sidechain: "nonexistent_kick" })] -> master
 track t = p -> synth.studio() -> duck
 "#,
         );

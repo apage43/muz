@@ -166,6 +166,17 @@ fn parse_wav(bytes: &[u8], decode_samples: bool) -> Result<WavData, String> {
 
     let mut mono = Vec::new();
     if decode_samples {
+        // An encoding this reader cannot decode is an error; decoding it as
+        // silence would report "no onsets" for a file that has them.
+        if !matches!(
+            (format_tag, bits_per_sample),
+            (1, 8 | 16 | 24 | 32) | (3, 32)
+        ) {
+            return Err(format!(
+                "unsupported WAV sample encoding (format tag {format_tag}, {bits_per_sample}-bit); \
+                 supported: 8/16/24/32-bit PCM and 32-bit float"
+            ));
+        }
         mono.reserve(frames as usize);
         let ch = channels as usize;
         for f in 0..(frames as usize) {
@@ -190,7 +201,7 @@ fn parse_wav(bytes: &[u8], decode_samples: bool) -> Result<WavData, String> {
                         v as f32 / 2_147_483_648.0
                     }
                     (3, 32) => f32::from_le_bytes(data[off..off + 4].try_into().unwrap()),
-                    _ => 0.0,
+                    _ => unreachable!("the encoding was checked above"),
                 };
                 acc += s;
             }
@@ -199,4 +210,47 @@ fn parse_wav(bytes: &[u8], decode_samples: bool) -> Result<WavData, String> {
     }
 
     Ok(WavData { info, mono })
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod S_eval_tests {
+    use super::*;
+
+    fn wav(format_tag: u16, bits: u16, samples: &[u8]) -> Vec<u8> {
+        let block = bits / 8;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&format_tag.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&48_000u32.to_le_bytes());
+        out.extend_from_slice(&(48_000 * block as u32).to_le_bytes());
+        out.extend_from_slice(&block.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        out.extend_from_slice(samples);
+        out
+    }
+
+    #[test]
+    fn undecodable_sample_encoding_is_an_error_not_silence() {
+        // 64-bit float: the header is readable, the samples are not.
+        let bytes = wav(3, 64, &[0u8; 64]);
+        let info = parse_wav(&bytes, false).expect("header metadata is still readable");
+        assert_eq!(info.info.frames, 8);
+        let err = parse_wav(&bytes, true).err().expect("samples cannot be decoded");
+        assert!(err.contains("unsupported WAV sample encoding"), "{err}");
+
+        // A supported encoding still decodes.
+        let pcm: Vec<u8> = [0i16, 16_384, -16_384, 0]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let decoded = parse_wav(&wav(1, 16, &pcm), true).expect("16-bit PCM decodes");
+        assert_eq!(decoded.mono, vec![0.0, 0.5, -0.5, 0.0]);
+    }
 }

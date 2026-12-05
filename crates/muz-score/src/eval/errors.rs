@@ -1,0 +1,337 @@
+//! Typed evaluator errors: what failed, with which names, and where.
+//!
+//! Evaluator methods return `Result<Value, String>`. The structured form of the
+//! most recent failure is kept on the `Evaluator` and read with
+//! `Evaluator::take_error` / `Evaluator::take_error_span`. Message text is built
+//! here and nowhere else.
+
+use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
+
+/// Code of the warning raised by the `.mz` builtin `warn(message)`.
+pub const USER_WARNING_CODE: &str = "W0303";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EvalErrorKind {
+    UndefinedName {
+        name: String,
+        candidates: Vec<String>,
+    },
+    UnknownFunction {
+        name: String,
+        candidates: Vec<String>,
+    },
+    UnknownMethod {
+        receiver: &'static str,
+        name: String,
+        candidates: Vec<String>,
+    },
+    UnknownArgument {
+        callee: String,
+        name: String,
+        accepted: Vec<String>,
+    },
+    DuplicateArgument {
+        callee: String,
+        name: String,
+    },
+    TooManyArguments {
+        callee: String,
+        max: usize,
+        found: usize,
+    },
+    MissingArgument {
+        callee: String,
+        name: String,
+    },
+    ArgumentType {
+        callee: String,
+        name: String,
+        expected: &'static str,
+        found: &'static str,
+    },
+    NotCallable {
+        found: &'static str,
+    },
+    IndexOutOfRange {
+        index: i64,
+        len: usize,
+    },
+    NotIndexable {
+        found: &'static str,
+        index: &'static str,
+    },
+    MissingField {
+        field: String,
+        available: Vec<String>,
+    },
+    NoFields {
+        field: String,
+        found: &'static str,
+    },
+    OperandType {
+        op: &'static str,
+        lhs: &'static str,
+        rhs: Option<&'static str>,
+    },
+    DivisionByZero {
+        op: &'static str,
+    },
+    MathDomain {
+        function: &'static str,
+        value: f64,
+    },
+    ClampBounds {
+        lo: f64,
+        hi: f64,
+    },
+    /// `fail(message)` called from `.mz` code.
+    Failed {
+        message: String,
+    },
+    /// `automate target = <expr>` did not evaluate to a curve.
+    AutomationNotCurve {
+        found: &'static str,
+    },
+    /// `automate target = <expr>` evaluated to a curve without points.
+    AutomationEmptyCurve,
+    /// An automation ramp endpoint did not evaluate to a number.
+    AutomationEndpoint {
+        found: &'static str,
+    },
+    UnknownDevice {
+        type_id: String,
+        candidates: Vec<String>,
+    },
+    UnknownDeviceParameter {
+        device: String,
+        name: String,
+        valid: Vec<String>,
+    },
+    /// An error that has no structured form yet; only the message is known.
+    Other,
+}
+
+impl EvalErrorKind {
+    /// Diagnostic code, or `None` for `Other` (the caller keeps its own code).
+    pub fn code(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::UndefinedName { .. } => "E0320",
+            Self::UnknownFunction { .. } => "E0321",
+            Self::UnknownMethod { .. } => "E0322",
+            Self::UnknownArgument { .. } => "E0323",
+            Self::DuplicateArgument { .. } => "E0324",
+            Self::TooManyArguments { .. } => "E0325",
+            Self::MissingArgument { .. } => "E0326",
+            Self::ArgumentType { .. } => "E0327",
+            Self::NotCallable { .. } => "E0328",
+            Self::IndexOutOfRange { .. } => "E0329",
+            Self::NotIndexable { .. } => "E0330",
+            Self::MissingField { .. } => "E0331",
+            Self::NoFields { .. } => "E0332",
+            Self::OperandType { .. } => "E0333",
+            Self::DivisionByZero { .. } => "E0334",
+            Self::MathDomain { .. } => "E0335",
+            Self::ClampBounds { .. } => "E0336",
+            Self::Failed { .. } => "E0337",
+            Self::AutomationNotCurve { .. } | Self::AutomationEndpoint { .. } => "E0338",
+            Self::AutomationEmptyCurve => "E0339",
+            Self::UnknownDevice { .. } => "E0340",
+            Self::UnknownDeviceParameter { .. } => "E0341",
+            Self::Other => return None,
+        })
+    }
+
+    /// Nearest known names, when the failure is a misspelling.
+    pub fn candidates(&self) -> &[String] {
+        match self {
+            Self::UndefinedName { candidates, .. }
+            | Self::UnknownFunction { candidates, .. }
+            | Self::UnknownMethod { candidates, .. }
+            | Self::UnknownDevice { candidates, .. } => candidates,
+            Self::UnknownArgument { accepted, .. } => accepted,
+            Self::UnknownDeviceParameter { valid, .. } => valid,
+            Self::MissingField { available, .. } => available,
+            _ => &[],
+        }
+    }
+
+    pub fn message(&self) -> String {
+        fn hint(candidates: &[String]) -> String {
+            if candidates.is_empty() {
+                String::new()
+            } else {
+                format!("; did you mean `{}`?", candidates.join("`, `"))
+            }
+        }
+        fn listed(label: &str, names: &[String]) -> String {
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(" ({label}: {})", names.join(", "))
+            }
+        }
+        match self {
+            Self::UndefinedName { name, candidates } => {
+                format!("undefined name `{name}`{}", hint(candidates))
+            }
+            Self::UnknownFunction { name, candidates } => {
+                format!("unknown function `{name}`{}", hint(candidates))
+            }
+            Self::UnknownMethod {
+                receiver,
+                name,
+                candidates,
+            } => format!("unknown {receiver} method `{name}`{}", hint(candidates)),
+            Self::UnknownArgument {
+                callee,
+                name,
+                accepted,
+            } => format!(
+                "unknown argument `{name}` for `{callee}`{}",
+                listed("accepted", accepted)
+            ),
+            Self::DuplicateArgument { callee, name } => {
+                format!("argument `{name}` of `{callee}` is given more than once")
+            }
+            Self::TooManyArguments { callee, max, found } => format!(
+                "`{callee}` takes at most {max} positional argument{} but {found} were given",
+                if *max == 1 { "" } else { "s" }
+            ),
+            Self::MissingArgument { callee, name } => {
+                format!("`{callee}` is missing its `{name}` argument")
+            }
+            Self::ArgumentType {
+                callee,
+                name,
+                expected,
+                found,
+            } => format!("`{callee}` expects {expected} for `{name}`, found {found}"),
+            Self::NotCallable { found } => format!("cannot call a {found} value"),
+            Self::IndexOutOfRange { index, len } => {
+                format!("index {index} is out of range for a length of {len}")
+            }
+            Self::NotIndexable { found, index } => {
+                format!("cannot index a {found} value with a {index}")
+            }
+            Self::MissingField { field, available } => {
+                format!("no field `{field}`{}", listed("fields", available))
+            }
+            Self::NoFields { field, found } => {
+                format!("cannot read field `{field}` of a {found} value")
+            }
+            Self::OperandType { op, lhs, rhs } => match rhs {
+                Some(rhs) => format!("`{op}` cannot combine a {lhs} value and a {rhs} value"),
+                None => format!("`{op}` cannot apply to a {lhs} value"),
+            },
+            Self::DivisionByZero { op } => format!("{op} by zero"),
+            Self::MathDomain { function, value } => {
+                format!("`{function}` is undefined for {value}")
+            }
+            Self::ClampBounds { lo, hi } => {
+                format!("`clamp` lower bound {lo} is above its upper bound {hi}")
+            }
+            Self::Failed { message } => message.clone(),
+            Self::AutomationNotCurve { found } => {
+                format!("`automate` expects a curve, found {found}")
+            }
+            Self::AutomationEmptyCurve => "`automate` curve has no points".to_owned(),
+            Self::AutomationEndpoint { found } => {
+                format!("`automate` ramp endpoint must be a number, found {found}")
+            }
+            Self::UnknownDevice {
+                type_id,
+                candidates,
+            } => format!("unknown device `{type_id}`{}", hint(candidates)),
+            Self::UnknownDeviceParameter {
+                device,
+                name,
+                valid,
+            } => format!(
+                "unknown parameter `{name}` for device `{device}` (valid parameters: {})",
+                valid.join(", ")
+            ),
+            Self::Other => String::new(),
+        }
+    }
+}
+
+/// The most recent evaluation failure in structured form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalError {
+    pub kind: EvalErrorKind,
+    pub message: String,
+    /// Module key (source file) holding the innermost failing expression.
+    pub file: String,
+    /// Span of the innermost failing expression, inside `file`.
+    pub span: Option<ByteSpan>,
+    /// Module the evaluation was entered from.
+    pub entry_file: String,
+    /// Span of the innermost failing expression written in `entry_file`. It
+    /// equals `span` unless the failure happened inside an imported function.
+    pub entry_span: Option<ByteSpan>,
+}
+
+impl EvalError {
+    pub fn code(&self) -> Option<&'static str> {
+        self.kind.code()
+    }
+
+    /// Builds the diagnostic for this failure. It points at the caller's own
+    /// source when possible, and names the imported file otherwise.
+    pub fn to_diagnostic(
+        &self,
+        fallback_code: &str,
+        fallback_file: &str,
+        fallback_span: ByteSpan,
+    ) -> Diagnostic {
+        let (file, span) = match (self.entry_span, self.span) {
+            (Some(span), _) => (self.entry_file.clone(), span),
+            (None, Some(span)) => (self.file.clone(), span),
+            (None, None) => (fallback_file.to_owned(), fallback_span),
+        };
+        let message = if file != self.file && !self.file.is_empty() {
+            format!("{} (in `{}`)", self.message, self.file)
+        } else {
+            self.message.clone()
+        };
+        Diagnostic {
+            code: self.code().unwrap_or(fallback_code).to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file,
+            span,
+            message,
+        }
+    }
+}
+
+/// Up to three names from `pool` closest to `name`, nearest first.
+pub fn nearest_names<'a>(name: &str, pool: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let wanted = name.to_ascii_lowercase();
+    let limit = (wanted.chars().count() / 3).max(1);
+    let mut scored: Vec<(usize, &str)> = pool
+        .into_iter()
+        .filter(|c| *c != name && !c.is_empty())
+        .filter_map(|c| {
+            let d = edit_distance(&wanted, &c.to_ascii_lowercase());
+            (d <= limit).then_some((d, c))
+        })
+        .collect();
+    scored.sort();
+    scored.dedup();
+    scored.into_iter().take(3).map(|(_, c)| c.to_owned()).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut row = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitute = prev[j] + usize::from(ca != cb);
+            row.push(substitute.min(prev[j + 1] + 1).min(row[j] + 1));
+        }
+        prev = row;
+    }
+    prev[b.len()]
+}

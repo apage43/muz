@@ -11,7 +11,7 @@ use muz_sema::{
 };
 use muz_syntax::*;
 use muz_types::{
-    CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, Diagnostic,
+    ByteSpan, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, Diagnostic,
     DiagnosticSeverity, FormSpine,
     KitSpec, KitVoiceSource, KitVoiceSpec, Meter, NodeId, ParamIdx, ProceduralIrSpec,
     RackBranchSpec, RackModSource, RackModSpec, RackModTarget, RackSpec, SampleZoneSpec,
@@ -21,7 +21,44 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod errors;
+mod signatures;
+
+pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
+use signatures::Sig;
+
 const MAX_EVAL_DEPTH: usize = 128;
+
+/// Bare words read as symbols from the syntax, by the argument position that
+/// takes them. They are never looked up as names, so a binding called `up`
+/// cannot change `strum(up 4ms)`.
+fn symbol_word_for(
+    callee: Option<&str>,
+    arg_name: Option<&str>,
+    position: usize,
+    word: &str,
+) -> bool {
+    let callee = callee.map(|c| c.rsplit('.').next().unwrap_or(c));
+    let is_voice_mode = matches!(word, "Poly" | "Mono" | "MonoLegato" | "PolyLegato");
+    let is_direction = matches!(word, "up" | "down");
+    let is_interp = matches!(word, "linear" | "smooth" | "step");
+    match (callee, arg_name) {
+        (_, Some("voice_mode")) => is_voice_mode,
+        (Some("strum"), None | Some("direction" | "dir")) => is_direction,
+        (Some("curve"), Some("interp")) => is_interp,
+        (Some("curve"), None) => position == 1 && is_interp,
+        _ => false,
+    }
+}
+
+/// The error being carried out of the evaluation in progress.
+#[derive(Clone, Debug)]
+struct PendingError {
+    message: String,
+    kind: EvalErrorKind,
+    origin: Option<(String, ByteSpan)>,
+    entry_span: Option<ByteSpan>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DimHint {
@@ -591,6 +628,28 @@ impl Value {
         }
     }
 
+    /// Short name of the value's kind, for diagnostics.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Bool(_) => "bool",
+            Self::Num { .. } => "number",
+            Self::Str(_) => "string",
+            Self::List(_) => "list",
+            Self::Record(_) => "record",
+            Self::Range { .. } => "range",
+            Self::SendAt { .. } => "send",
+            Self::Closure(_) => "function",
+            Self::Module(_) => "module",
+            Self::Pattern(_) => "pattern",
+            Self::Device(_) => "device",
+            Self::Curve(_) => "curve",
+            Self::Ir(_) => "impulse response",
+            Self::Modifier(_) => "modifier",
+            Self::PatchRef { .. } => "patch",
+        }
+    }
+
     pub fn as_ticks(&self) -> Option<i64> {
         match self {
             Self::Num {
@@ -700,6 +759,14 @@ pub struct Evaluator {
     pub next_group_id: u64,
     part_patterns_by_name: BTreeMap<String, Rc<PatternVal>>,
     depth: usize,
+    /// Declared track, bus and part ids (plus `master`). A bare identifier that
+    /// is not bound but names one of these evaluates to its routing name.
+    routing_symbols: BTreeSet<String>,
+    pending_error: Option<PendingError>,
+    /// Module the evaluation in progress was entered from.
+    entry_module: String,
+    /// Spans of the calls in progress that are written in `entry_module`.
+    entry_call_sites: Vec<ByteSpan>,
 }
 
 impl Evaluator {
@@ -720,6 +787,114 @@ impl Evaluator {
             next_group_id: 1,
             part_patterns_by_name: BTreeMap::new(),
             depth: 0,
+            routing_symbols: BTreeSet::from(["master".to_owned()]),
+            pending_error: None,
+            entry_module: String::new(),
+            entry_call_sites: Vec::new(),
+        }
+    }
+
+    /// Declares a track, bus or part id so that forward and cross-file routing
+    /// references to it resolve.
+    pub fn declare_routing_symbol(&mut self, name: &str) {
+        self.routing_symbols.insert(name.to_owned());
+    }
+
+    /// Declares every track, bus and part id of `file`.
+    pub fn declare_routing_symbols(&mut self, file: &SourceFile) {
+        for item in &file.items {
+            match item {
+                Item::Track(t) => self.declare_routing_symbol(&t.name.name),
+                Item::Bus(b) => self.declare_routing_symbol(&b.name.name),
+                Item::Part(p) => self.declare_routing_symbol(&p.name.name),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn is_routing_symbol(&self, name: &str) -> bool {
+        self.routing_symbols.contains(name)
+    }
+
+    /// Records `kind` as the failure in progress and returns its message as the error.
+    fn fail<T>(&mut self, kind: EvalErrorKind) -> Result<T, String> {
+        let message = kind.message();
+        self.pending_error = Some(PendingError {
+            message: message.clone(),
+            kind,
+            origin: None,
+            entry_span: None,
+        });
+        Err(message)
+    }
+
+    /// Notes where an error is passing through, innermost expression first.
+    fn locate_error(&mut self, message: &str, span: ByteSpan) {
+        if self
+            .pending_error
+            .as_ref()
+            .is_none_or(|p| p.message != message)
+        {
+            self.pending_error = Some(PendingError {
+                message: message.to_owned(),
+                kind: EvalErrorKind::Other,
+                origin: None,
+                entry_span: None,
+            });
+        }
+        let in_entry = self.current_module == self.entry_module;
+        if let Some(p) = self.pending_error.as_mut() {
+            if p.origin.is_none() {
+                p.origin = Some((self.current_module.clone(), span));
+            }
+            if p.entry_span.is_none() && in_entry {
+                p.entry_span = Some(span);
+            }
+        }
+    }
+
+    /// Takes the structured form of the failure the last evaluation returned.
+    pub fn take_error(&mut self) -> Option<EvalError> {
+        let p = self.pending_error.take()?;
+        let (file, span) = match p.origin {
+            Some((file, span)) => (file, Some(span)),
+            None => (self.entry_module.clone(), None),
+        };
+        Some(EvalError {
+            kind: p.kind,
+            message: p.message,
+            file,
+            span,
+            entry_file: self.entry_module.clone(),
+            entry_span: p.entry_span,
+        })
+    }
+
+    /// Takes the span of the innermost failing expression written in the module
+    /// the last evaluation was entered from, so it pairs with that module's file.
+    pub fn take_error_span(&mut self) -> Option<ByteSpan> {
+        self.pending_error.take().and_then(|p| p.entry_span)
+    }
+
+    /// Builds the diagnostic for the failure the last evaluation returned.
+    /// `message` is the `Err` it returned; `code`, `file` and `span` are used
+    /// when the failure has no structured form or no span of its own.
+    pub fn error_diagnostic(
+        &mut self,
+        code: &str,
+        file: &str,
+        span: ByteSpan,
+        message: String,
+    ) -> Diagnostic {
+        match self.take_error() {
+            Some(err) if err.message == message => err.to_diagnostic(code, file, span),
+            _ => Diagnostic {
+                code: code.to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: file.to_owned(),
+                span,
+                message,
+            },
         }
     }
 
@@ -825,12 +1000,20 @@ impl Evaluator {
         expr: &Expr,
         locals: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
+        if self.depth == 0 {
+            self.pending_error = None;
+            self.entry_module = self.current_module.clone();
+            self.entry_call_sites.clear();
+        }
         if self.depth >= MAX_EVAL_DEPTH {
             return Err("maximum recursion depth exceeded in `.mz` evaluator".to_owned());
         }
         self.depth += 1;
         let result = self.eval_expr_inner(expr, locals);
         self.depth -= 1;
+        if let Err(message) = &result {
+            self.locate_error(message, expr.span);
+        }
         result
     }
 
@@ -953,10 +1136,165 @@ impl Evaluator {
             "pi" | "PI" => Some(Value::num(std::f64::consts::PI)),
             "tau" | "TAU" => Some(Value::num(std::f64::consts::TAU)),
             "null" | "none" => Some(Value::Null),
-            "Poly" | "Mono" | "MonoLegato" | "PolyLegato" | "down" | "up" => {
-                Some(Value::Str(name.to_owned()))
-            }
             _ => None,
+        }
+    }
+
+    /// Names a misspelled identifier could have meant: locals, module bindings
+    /// and routing ids.
+    fn name_candidates(&self, name: &str, locals: &BTreeMap<String, Value>) -> Vec<String> {
+        let module = self.modules.get(&self.current_module);
+        nearest_names(
+            name,
+            locals
+                .keys()
+                .chain(module.into_iter().flat_map(|m| m.keys()))
+                .chain(self.routing_symbols.iter())
+                .map(String::as_str)
+                .chain(["pi", "tau", "null"]),
+        )
+    }
+
+    /// Names a misspelled function could have meant: builtins, device
+    /// constructors and callable bindings.
+    fn function_candidates(&self, name: &str, locals: &BTreeMap<String, Value>) -> Vec<String> {
+        let mut pool: Vec<&str> = Vec::new();
+        let module = self.modules.get(&self.current_module);
+        for (k, v) in locals.iter().chain(module.into_iter().flatten()) {
+            if matches!(v, Value::Closure(_) | Value::PatchRef { .. }) {
+                pool.push(k.as_str());
+            }
+        }
+        for builtin in signatures::builtin_names() {
+            pool.push(builtin);
+        }
+        for type_id in self.builtins.keys() {
+            pool.push(type_id.as_str());
+            // Devices are also callable by their short surface name (`reverb`).
+            if let Some((_, short)) = type_id.split_once('.')
+                && resolve_builtin_type_id(short).is_some()
+            {
+                pool.push(short);
+            }
+        }
+        nearest_names(name, pool)
+    }
+
+    /// `base.field` for every value kind.
+    fn eval_field(&mut self, base: &Expr, base_val: Value, field: &str) -> Result<Value, String> {
+        match base_val {
+            Value::Module(m) => match m.get(field) {
+                Some(v) => Ok(v.clone()),
+                None => Err(format!("symbol `{field}` not found in imported module")),
+            },
+            Value::Record(r) => match r.get(field) {
+                Some(v) => Ok(v.clone()),
+                None => self.fail(EvalErrorKind::MissingField {
+                    field: field.to_owned(),
+                    available: r.keys().cloned().collect(),
+                }),
+            },
+            Value::Pattern(p) => match field {
+                "span" => Ok(Value::ticks(p.span_ticks)),
+                "notes" => Ok(Value::list(
+                    p.notes.iter().map(PatternNote::to_record).collect(),
+                )),
+                _ => {
+                    // A part or track id followed by a kit pad name is a routing
+                    // path (`sidechain: drums.kick`), even when a `part drums`
+                    // is bound as a pattern in the same scope.
+                    let prefix = self.part_pattern_name(&p).map(str::to_owned).or_else(|| {
+                        let dotted = expr_dotted_name(base)?;
+                        let id = dotted.rsplit('.').next().unwrap_or(&dotted);
+                        self.routing_symbols.contains(id).then(|| id.to_owned())
+                    });
+                    match prefix {
+                        Some(prefix) => Ok(Value::Str(format!("{prefix}.{field}"))),
+                        None => self.fail(EvalErrorKind::MissingField {
+                            field: field.to_owned(),
+                            available: vec!["span".to_owned(), "notes".to_owned()],
+                        }),
+                    }
+                }
+            },
+            Value::Curve(c) => match field {
+                "points" => Ok(Value::list(
+                    c.points
+                        .iter()
+                        .map(|(x, y)| {
+                            Value::list(vec![
+                                Value::Num {
+                                    value: *x,
+                                    dim: c.x_dim,
+                                },
+                                Value::num(*y),
+                            ])
+                        })
+                        .collect(),
+                )),
+                _ => self.fail(EvalErrorKind::MissingField {
+                    field: field.to_owned(),
+                    available: vec!["points".to_owned()],
+                }),
+            },
+            // A track, bus or part id followed by a kit pad name is a routing path.
+            Value::Str(prefix) if self.routing_symbols.contains(&prefix) => {
+                match self.part_patterns_by_name.get(&prefix) {
+                    Some(p) if field == "span" => Ok(Value::ticks(p.span_ticks)),
+                    Some(p) if field == "notes" => Ok(Value::list(
+                        p.notes.iter().map(PatternNote::to_record).collect(),
+                    )),
+                    _ => Ok(Value::Str(format!("{prefix}.{field}"))),
+                }
+            }
+            other => self.fail(EvalErrorKind::NoFields {
+                field: field.to_owned(),
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    /// `base[index]`: an out-of-range position or a missing key is an error;
+    /// `get(base, index, default)` is the lenient form.
+    fn eval_index(&mut self, b: Value, idx: Value) -> Result<Value, String> {
+        fn position(value: f64, len: usize) -> Result<usize, EvalErrorKind> {
+            let i = value.round() as i64;
+            let resolved = if i < 0 { len as i64 + i } else { i };
+            if resolved >= 0 && (resolved as usize) < len {
+                Ok(resolved as usize)
+            } else {
+                Err(EvalErrorKind::IndexOutOfRange { index: i, len })
+            }
+        }
+        match (b, idx) {
+            (Value::List(xs), Value::Range { start, end, .. }) => {
+                let len = xs.len() as isize;
+                let s = (start.round() as isize).clamp(0, len) as usize;
+                let e = (end.round() as isize).clamp(s as isize, len) as usize;
+                Ok(Value::list(xs[s..e].to_vec()))
+            }
+            (Value::List(xs), Value::Num { value, .. }) => match position(value, xs.len()) {
+                Ok(i) => Ok(xs[i].clone()),
+                Err(kind) => self.fail(kind),
+            },
+            (Value::Record(r), Value::Str(k)) => match r.get(&k) {
+                Some(v) => Ok(v.clone()),
+                None => self.fail(EvalErrorKind::MissingField {
+                    field: k,
+                    available: r.keys().cloned().collect(),
+                }),
+            },
+            (Value::Str(s), Value::Num { value, .. }) => {
+                let chars: Vec<char> = s.chars().collect();
+                match position(value, chars.len()) {
+                    Ok(i) => Ok(Value::Str(chars[i].to_string())),
+                    Err(kind) => self.fail(kind),
+                }
+            }
+            (b, idx) => self.fail(EvalErrorKind::NotIndexable {
+                found: b.type_name(),
+                index: idx.type_name(),
+            }),
         }
     }
 
@@ -984,93 +1322,39 @@ impl Evaluator {
                         value: midi,
                         dim: DimHint::Pitch,
                     })
-                } else {
-                    // Allow bare identifier as symbolic string (e.g. voice_mode = PolyLegato, sidechain = vocal)
+                } else if self.routing_symbols.contains(name) {
+                    // A declared track, bus or part id (`sidechain = vocal`,
+                    // `-> master`), possibly declared later or in another file.
                     Ok(Value::Str(name.clone()))
+                } else {
+                    let candidates = self.name_candidates(name, locals);
+                    self.fail(EvalErrorKind::UndefinedName {
+                        name: name.clone(),
+                        candidates,
+                    })
                 }
             }
             ExprKind::Field { base, field } => {
-                // Check dotted builtin/namespace device ref first only if base is unbound
-                let base_val = self.eval_expr(base, locals)?;
-                match base_val {
-                    Value::Module(m) => m.get(&field.name).cloned().ok_or_else(|| {
-                        format!("symbol `{}` not found in imported module", field.name)
-                    }),
-                    Value::Record(r) => Ok(r.get(&field.name).cloned().unwrap_or(Value::Null)),
-                    Value::Pattern(p) => match field.name.as_str() {
-                        "span" => Ok(Value::ticks(p.span_ticks)),
-                        "notes" => Ok(Value::list(
-                            p.notes.iter().map(PatternNote::to_record).collect(),
-                        )),
-                        _ => {
-                            // Allow dotted routing references like `sidechain: drums.kick` even
-                            // when a `part drums` is bound in the same module scope!
-                            if let Some(prefix) = self
-                                .part_pattern_name(&p)
-                                .map(str::to_owned)
-                                .or_else(|| expr_dotted_name(base))
-                            {
-                                Ok(Value::Str(format!("{prefix}.{}", field.name)))
-                            } else {
-                                Ok(Value::Null)
-                            }
-                        }
-                    },
-                    Value::Curve(c) => match field.name.as_str() {
-                        "points" => Ok(Value::list(
-                            c.points
-                                .iter()
-                                .map(|(x, y)| {
-                                    Value::list(vec![
-                                        Value::Num {
-                                            value: *x,
-                                            dim: c.x_dim,
-                                        },
-                                        Value::num(*y),
-                                    ])
-                                })
-                                .collect(),
-                        )),
-                        _ => Ok(Value::Null),
-                    },
-                    Value::Str(prefix) => Ok(Value::Str(format!("{prefix}.{}", field.name))),
-                    _ => Ok(Value::Null),
+                // `synth.studio` without its call parentheses is not a value.
+                if let Some(dotted) = expr_dotted_name(expr)
+                    && resolve_builtin_type_id(&dotted).is_some()
+                    && let Some(root) = dotted.split('.').next()
+                    && self.lookup_var(root, locals).is_none()
+                    && !self.routing_symbols.contains(root)
+                {
+                    let candidates = vec![format!("{dotted}()")];
+                    return self.fail(EvalErrorKind::UndefinedName {
+                        name: dotted,
+                        candidates,
+                    });
                 }
+                let base_val = self.eval_expr(base, locals)?;
+                self.eval_field(base, base_val, &field.name)
             }
             ExprKind::Index { base, index } => {
                 let b = self.eval_expr(base, locals)?;
                 let idx = self.eval_expr(index, locals)?;
-                match (b, idx) {
-                    (Value::List(xs), Value::Range { start, end, .. }) => {
-                        let len = xs.len() as isize;
-                        let s = (start.round() as isize).clamp(0, len) as usize;
-                        let e = (end.round() as isize).clamp(s as isize, len) as usize;
-                        Ok(Value::list(xs[s..e].to_vec()))
-                    }
-                    (Value::List(xs), Value::Num { value, .. }) => {
-                        let i = value.round() as isize;
-                        let resolved = if i < 0 { xs.len() as isize + i } else { i };
-                        if resolved >= 0 && (resolved as usize) < xs.len() {
-                            Ok(xs[resolved as usize].clone())
-                        } else {
-                            Ok(Value::Null)
-                        }
-                    }
-                    (Value::Record(r), Value::Str(k)) => {
-                        Ok(r.get(&k).cloned().unwrap_or(Value::Null))
-                    }
-                    (Value::Str(s), Value::Num { value, .. }) => {
-                        let i = value.round() as isize;
-                        let chars: Vec<char> = s.chars().collect();
-                        let resolved = if i < 0 { chars.len() as isize + i } else { i };
-                        if resolved >= 0 && (resolved as usize) < chars.len() {
-                            Ok(Value::Str(chars[resolved as usize].to_string()))
-                        } else {
-                            Ok(Value::Null)
-                        }
-                    }
-                    _ => Ok(Value::Null),
-                }
+                self.eval_index(b, idx)
             }
             ExprKind::Unary { op, expr } => {
                 let v = self.eval_expr(expr, locals)?;
@@ -1081,7 +1365,12 @@ impl Evaluator {
                             value: -value,
                             dim,
                         }),
-                        other => Ok(Value::num(-other.as_f64().unwrap_or(0.0))),
+                        Value::Bool(b) => Ok(Value::num(if b { -1.0 } else { 0.0 })),
+                        other => self.fail(EvalErrorKind::OperandType {
+                            op: "-",
+                            lhs: other.type_name(),
+                            rhs: None,
+                        }),
                     },
                     UnaryOp::Not => Ok(Value::Bool(!v.as_bool())),
                 }
@@ -1106,16 +1395,24 @@ impl Evaluator {
                     let lv = self.eval_expr(lhs, locals)?;
                     let rv = self.eval_expr(rhs, locals)?;
                     let target = match &lv {
-                        Value::Str(s) => s.clone(),
+                        Value::Str(s) => Some(s.clone()),
                         Value::Pattern(p) => self
                             .part_pattern_name(p)
                             .map(str::to_owned)
-                            .or_else(|| expr_dotted_name(lhs))
-                            .unwrap_or_default(),
-                        _ => expr_dotted_name(lhs).unwrap_or_default(),
+                            .or_else(|| expr_dotted_name(lhs)),
+                        _ => None,
                     };
-                    let gain_db = rv.as_f64().unwrap_or(0.0) as f32;
-                    return Ok(Value::SendAt { target, gain_db });
+                    let (Some(target), Value::Num { value, .. }) = (target, &rv) else {
+                        return self.fail(EvalErrorKind::OperandType {
+                            op: "@",
+                            lhs: lv.type_name(),
+                            rhs: Some(rv.type_name()),
+                        });
+                    };
+                    return Ok(Value::SendAt {
+                        target,
+                        gain_db: *value as f32,
+                    });
                 }
                 let lv = self.eval_expr(lhs, locals)?;
                 let rv = self.eval_expr(rhs, locals)?;
@@ -1126,8 +1423,15 @@ impl Evaluator {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
                     if let ExprKind::Spread(inner) = &it.kind {
-                        if let Value::List(xs) = self.eval_expr(inner, locals)? {
-                            out.extend(xs.iter().cloned());
+                        match self.eval_expr(inner, locals)? {
+                            Value::List(xs) => out.extend(xs.iter().cloned()),
+                            other => {
+                                return self.fail(EvalErrorKind::OperandType {
+                                    op: "...",
+                                    lhs: other.type_name(),
+                                    rhs: None,
+                                });
+                            }
                         }
                     } else {
                         out.push(self.eval_expr(it, locals)?);
@@ -1141,16 +1445,30 @@ impl Evaluator {
                 for entry in entries {
                     match entry {
                         RecordEntry::Field { key, value, .. } => {
-                            let val = self.eval_expr(value, locals)?;
+                            let val = match &value.kind {
+                                ExprKind::Ident(word)
+                                    if symbol_word_for(None, Some(key.as_str()), 0, word) =>
+                                {
+                                    Value::Str(word.clone())
+                                }
+                                _ => self.eval_expr(value, locals)?,
+                            };
                             map.insert(key.clone(), val);
                         }
-                        RecordEntry::Spread { expr, .. } => {
-                            if let Value::Record(src) = self.eval_expr(expr, locals)? {
+                        RecordEntry::Spread { expr, .. } => match self.eval_expr(expr, locals)? {
+                            Value::Record(src) => {
                                 for (k, v) in src.iter() {
                                     map.insert(k.clone(), v.clone());
                                 }
                             }
-                        }
+                            other => {
+                                return self.fail(EvalErrorKind::OperandType {
+                                    op: "...",
+                                    lhs: other.type_name(),
+                                    rhs: None,
+                                });
+                            }
+                        },
                     }
                 }
                 Ok(Value::record(map))
@@ -1177,11 +1495,50 @@ impl Evaluator {
                     Ok(Value::Null)
                 }
             }
-            ExprKind::Call { callee, args } => self.eval_call(callee, args, locals),
+            ExprKind::Call { callee, args } => {
+                // Calls written in the entry module are the places a `warn(...)`
+                // raised further down is reported at.
+                let tracked = self.current_module == self.entry_module;
+                if tracked {
+                    self.entry_call_sites.push(expr.span);
+                }
+                let result = self.eval_call(callee, args, locals);
+                if tracked {
+                    self.entry_call_sites.pop();
+                }
+                result
+            }
         }
     }
 
-    fn eval_binary(&self, op: BinaryOp, lv: Value, rv: Value) -> Result<Value, String> {
+    fn eval_binary(&mut self, op: BinaryOp, lv: Value, rv: Value) -> Result<Value, String> {
+        let symbol = match op {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Mod => "%",
+            BinaryOp::Lt => "<",
+            BinaryOp::LtEq => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::GtEq => ">=",
+            BinaryOp::Range => "..",
+            BinaryOp::Arrow => "->",
+            _ => "",
+        };
+        let mismatch = |lv: &Value, rv: &Value| EvalErrorKind::OperandType {
+            op: symbol,
+            lhs: lv.type_name(),
+            rhs: Some(rv.type_name()),
+        };
+        // Numbers, with `true`/`false` counting as 1 and 0.
+        let numbers = |lv: &Value, rv: &Value| -> Option<(f64, DimHint, f64, DimHint)> {
+            let dim = |v: &Value| match v {
+                Value::Num { dim, .. } => *dim,
+                _ => DimHint::None,
+            };
+            Some((lv.as_f64()?, dim(lv), rv.as_f64()?, dim(rv)))
+        };
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
@@ -1190,101 +1547,77 @@ impl Evaluator {
                     Rc::make_mut(&mut a).extend(b.iter().cloned());
                     Ok(Value::List(a))
                 }
-                (Value::Num { value: a, dim: da }, Value::Num { value: b, dim: db }) => {
-                    let dim = if da != DimHint::None { da } else { db };
-                    Ok(Value::Num {
-                        value: a + b,
-                        dim,
-                    })
-                }
-                (a, b) => Ok(Value::num(
-                    a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0),
-                )),
+                (a, b) => match numbers(&a, &b) {
+                    Some((x, da, y, db)) => Ok(Value::Num {
+                        value: x + y,
+                        dim: if da != DimHint::None { da } else { db },
+                    }),
+                    None => self.fail(mismatch(&a, &b)),
+                },
             },
-            BinaryOp::Sub => match (lv, rv) {
-                (Value::Num { value: a, dim: da }, Value::Num { value: b, dim: db }) => {
-                    let dim = if da != DimHint::None { da } else { db };
-                    Ok(Value::Num {
-                        value: a - b,
-                        dim,
-                    })
-                }
-                (a, b) => Ok(Value::num(
-                    a.as_f64().unwrap_or(0.0) - b.as_f64().unwrap_or(0.0),
-                )),
+            BinaryOp::Sub => match numbers(&lv, &rv) {
+                Some((x, da, y, db)) => Ok(Value::Num {
+                    value: x - y,
+                    dim: if da != DimHint::None { da } else { db },
+                }),
+                None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::Mul => match (lv, rv) {
-                (Value::Num { value: a, dim: da }, Value::Num { value: b, dim: db }) => {
-                    let dim = if da != DimHint::None { da } else { db };
-                    Ok(Value::Num {
-                        value: a * b,
-                        dim,
-                    })
-                }
                 (Value::Pattern(p), Value::Num { value: n, .. }) => {
                     Ok(Value::pattern(repeat_pattern(&p, n.round().max(0.0) as usize)))
                 }
-                (a, b) => Ok(Value::num(
-                    a.as_f64().unwrap_or(0.0) * b.as_f64().unwrap_or(0.0),
-                )),
+                (a, b) => match numbers(&a, &b) {
+                    Some((x, da, y, db)) => Ok(Value::Num {
+                        value: x * y,
+                        dim: if da != DimHint::None { da } else { db },
+                    }),
+                    None => self.fail(mismatch(&a, &b)),
+                },
             },
-            BinaryOp::Div => match (lv, rv) {
-                (Value::Num { value: a, dim: da }, Value::Num { value: b, dim: db }) => {
-                    let dim = if da == db {
+            BinaryOp::Div => match numbers(&lv, &rv) {
+                Some((_, _, y, _)) if y.abs() <= 1e-15 => {
+                    self.fail(EvalErrorKind::DivisionByZero { op: "division" })
+                }
+                Some((x, da, y, db)) => Ok(Value::Num {
+                    value: x / y,
+                    dim: if da == db {
                         DimHint::None
                     } else if da != DimHint::None {
                         da
                     } else {
                         db
-                    };
-                    Ok(Value::Num {
-                        value: if b.abs() > 1e-15 { a / b } else { 0.0 },
-                        dim,
-                    })
-                }
-                (a, b) => {
-                    let bv = b.as_f64().unwrap_or(1.0);
-                    Ok(Value::num(if bv.abs() > 1e-15 {
-                        a.as_f64().unwrap_or(0.0) / bv
-                    } else {
-                        0.0
-                    }))
-                }
+                    },
+                }),
+                None => self.fail(mismatch(&lv, &rv)),
             },
-            BinaryOp::Mod => {
-                let a = lv.as_f64().unwrap_or(0.0);
-                let b = rv.as_f64().unwrap_or(1.0);
-                Ok(Value::num(if b.abs() > 1e-15 {
-                    a.rem_euclid(b)
-                } else {
-                    0.0
-                }))
-            }
+            BinaryOp::Mod => match numbers(&lv, &rv) {
+                Some((_, _, y, _)) if y.abs() <= 1e-15 => {
+                    self.fail(EvalErrorKind::DivisionByZero { op: "modulo" })
+                }
+                Some((x, _, y, _)) => Ok(Value::num(x.rem_euclid(y))),
+                None => self.fail(mismatch(&lv, &rv)),
+            },
             BinaryOp::Eq => Ok(Value::Bool(lv.eq_val(&rv))),
             BinaryOp::NotEq => Ok(Value::Bool(!lv.eq_val(&rv))),
-            BinaryOp::Lt => Ok(Value::Bool(
-                lv.as_f64().unwrap_or(0.0) < rv.as_f64().unwrap_or(0.0),
-            )),
-            BinaryOp::LtEq => Ok(Value::Bool(
-                lv.as_f64().unwrap_or(0.0) <= rv.as_f64().unwrap_or(0.0),
-            )),
-            BinaryOp::Gt => Ok(Value::Bool(
-                lv.as_f64().unwrap_or(0.0) > rv.as_f64().unwrap_or(0.0),
-            )),
-            BinaryOp::GtEq => Ok(Value::Bool(
-                lv.as_f64().unwrap_or(0.0) >= rv.as_f64().unwrap_or(0.0),
-            )),
-            BinaryOp::Range | BinaryOp::Arrow => {
-                let dim = match &lv {
-                    Value::Num { dim, .. } => *dim,
-                    _ => DimHint::None,
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let ordering = match (&lv, &rv) {
+                    (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+                    _ => numbers(&lv, &rv).and_then(|(x, _, y, _)| x.partial_cmp(&y)),
                 };
-                Ok(Value::Range {
-                    start: lv.as_f64().unwrap_or(0.0),
-                    end: rv.as_f64().unwrap_or(0.0),
-                    dim,
-                })
+                let Some(ordering) = ordering else {
+                    return self.fail(mismatch(&lv, &rv));
+                };
+                Ok(Value::Bool(match op {
+                    BinaryOp::Lt => ordering.is_lt(),
+                    BinaryOp::LtEq => ordering.is_le(),
+                    BinaryOp::Gt => ordering.is_gt(),
+                    _ => ordering.is_ge(),
+                }))
             }
+            BinaryOp::Range | BinaryOp::Arrow => match numbers(&lv, &rv) {
+                Some((start, dim, end, _)) => Ok(Value::Range { start, end, dim }),
+                None => self.fail(mismatch(&lv, &rv)),
+            },
             BinaryOp::And | BinaryOp::Or | BinaryOp::SendAt => unreachable!(),
         }
     }
@@ -1330,17 +1663,31 @@ impl Evaluator {
         }
     }
 
+    /// Evaluates call arguments. `callee` is the written function name, which
+    /// decides where bare symbol words (`up`, `PolyLegato`, `smooth`) are read.
     fn eval_args(
         &mut self,
+        callee: Option<&str>,
         args: &[CallArg],
         locals: &BTreeMap<String, Value>,
     ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
         let mut pos = Vec::new();
         let mut named = BTreeMap::new();
         for a in args {
-            let v = self.eval_expr(&a.value, locals)?;
+            let arg_name = a.name.as_ref().map(|n| n.name.as_str());
+            let v = match &a.value.kind {
+                ExprKind::Ident(word) if symbol_word_for(callee, arg_name, pos.len(), word) => {
+                    Value::Str(word.clone())
+                }
+                _ => self.eval_expr(&a.value, locals)?,
+            };
             if let Some(n) = &a.name {
-                named.insert(n.name.clone(), v);
+                if named.insert(n.name.clone(), v).is_some() {
+                    return self.fail(EvalErrorKind::DuplicateArgument {
+                        callee: callee.unwrap_or("function").to_owned(),
+                        name: n.name.clone(),
+                    });
+                }
             } else {
                 pos.push(v);
             }
@@ -1356,6 +1703,7 @@ impl Evaluator {
     ) -> Result<Value, String> {
         // 1. Check dotted builtin/device constructor names (`sampler.sfz`, `sampler.zones`, `fx.limiter`, `amp.crunch`, etc.)
         if let Some(dotted) = expr_dotted_name(callee) {
+            let callee_name = Some(dotted.as_str());
             // Check if base is an imported module (`alias.func(...)`)
             if let ExprKind::Field { base, field } = &callee.kind {
                 if let ExprKind::Ident(root) = &base.kind {
@@ -1363,43 +1711,39 @@ impl Evaluator {
                         let target = m.get(&field.name).cloned().ok_or_else(|| {
                             format!("symbol `{}` not found in module `{root}`", field.name)
                         })?;
-                        let (pos, named) = self.eval_args(args, locals)?;
-                        return self.invoke_value(target, pos, named);
+                        let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                        return self.invoke_named(&dotted, target, pos, named);
                     }
                 }
                 // Check if this is a method call on an evaluated receiver (`pat.transpose(...)`, `xs.map(...)`, `c.value(...)`)
-                let is_builtin_ns = matches!(
-                    dotted.as_str(),
-                    "sampler.sfz"
-                        | "sampler.zones"
-                        | "sampler.dir"
-                        | "sampler.clean_strat"
-                        | "synth.studio"
-                        | "synth.drums"
-                        | "synth.kit"
-                        | "synth.waveguide"
-                        | "synth.bowed_string"
-                        | "vocal.synth"
-                        | "amp.crunch"
-                        | "bus.stereo"
-                ) || dotted.starts_with("fx.")
-                    || dotted.starts_with("filter.");
-                if !is_builtin_ns {
+                let is_device_constructor = resolve_builtin_type_id(&dotted).is_some()
+                    || signatures::DEVICE_CONSTRUCTORS.contains(&dotted.as_str());
+                if !is_device_constructor {
+                    // `fx.revreb(...)`: a misspelled device, unless `fx` is a value.
+                    if let Some((root, rest)) = dotted.split_once('.')
+                        && matches!(
+                            root,
+                            "fx" | "synth" | "sampler" | "vocal" | "amp" | "bus" | "filter"
+                        )
+                        && !rest.contains('.')
+                        && self.lookup_var(root, locals).is_none()
+                        && !self.routing_symbols.contains(root)
+                    {
+                        let candidates = self.device_candidates(&dotted);
+                        return self.fail(EvalErrorKind::UnknownDevice {
+                            type_id: dotted,
+                            candidates,
+                        });
+                    }
                     // Evaluate base and check if it's a method receiver or callable field
                     let base_val = self.eval_expr(base, locals)?;
                     match &base_val {
-                        Value::Pattern(_)
-                        | Value::List(_)
-                        | Value::Curve(_)
-                        | Value::Str(_)
-                        | Value::Device(_) => {
-                            let (pos, named) = self.eval_args(args, locals)?;
-                            return self.eval_method(base_val, &field.name, pos, named);
-                        }
                         Value::Record(r) => {
-                            let (pos, named) = self.eval_args(args, locals)?;
-                            if let Some(f @ Value::Closure(_)) = r.get(&field.name) {
-                                return self.invoke_value(f.clone(), pos, named);
+                            let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                            if let Some(f @ (Value::Closure(_) | Value::PatchRef { .. })) =
+                                r.get(&field.name)
+                            {
+                                return self.invoke_named(&dotted, f.clone(), pos, named);
                             }
                             return self.eval_method(base_val, &field.name, pos, named);
                         }
@@ -1407,10 +1751,13 @@ impl Evaluator {
                             let target = m.get(&field.name).cloned().ok_or_else(|| {
                                 format!("symbol `{}` not found in module", field.name)
                             })?;
-                            let (pos, named) = self.eval_args(args, locals)?;
-                            return self.invoke_value(target, pos, named);
+                            let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                            return self.invoke_named(&dotted, target, pos, named);
                         }
-                        _ => {}
+                        _ => {
+                            let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                            return self.eval_method(base_val, &field.name, pos, named);
+                        }
                     }
                 }
             }
@@ -1420,39 +1767,127 @@ impl Evaluator {
                 if let Some(val) = self.lookup_var(&dotted, locals) {
                     match val {
                         Value::Closure(_) | Value::PatchRef { .. } => {
-                            let (pos, named) = self.eval_args(args, locals)?;
-                            return self.invoke_value(val, pos, named);
+                            let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                            return self.invoke_named(&dotted, val, pos, named);
+                        }
+                        // A part, track or bus may share its name with a builtin
+                        // (`part pad`, `fx pad`): only reject values that leave no
+                        // builtin to call.
+                        other if !self.is_builtin_function(&dotted) => {
+                            return self.fail(EvalErrorKind::NotCallable {
+                                found: other.type_name(),
+                            });
                         }
                         _ => {}
                     }
                 }
+                if !self.is_builtin_function(&dotted) {
+                    let candidates = self.function_candidates(&dotted, locals);
+                    return self.fail(EvalErrorKind::UnknownFunction {
+                        name: dotted,
+                        candidates,
+                    });
+                }
             }
 
-            let (pos, named) = self.eval_args(args, locals)?;
+            let (pos, named) = self.eval_args(callee_name, args, locals)?;
             return self.eval_builtin(&dotted, pos, named);
         }
 
         // General expression callee (e.g. `(fn(x) => x + 1)(5)` or `arr[0](x)` or `pat.gate(0.8).transpose(2)`)
         if let ExprKind::Field { base, field } = &callee.kind {
             let base_val = self.eval_expr(base, locals)?;
-            let (pos, named) = self.eval_args(args, locals)?;
-            if let Value::Module(m) = base_val {
-                let target = m
-                    .get(&field.name)
-                    .cloned()
-                    .ok_or_else(|| format!("symbol `{}` not found in module", field.name))?;
-                return self.invoke_value(target, pos, named);
+            let (pos, named) = self.eval_args(Some(field.name.as_str()), args, locals)?;
+            match &base_val {
+                Value::Module(m) => {
+                    let target = m
+                        .get(&field.name)
+                        .cloned()
+                        .ok_or_else(|| format!("symbol `{}` not found in module", field.name))?;
+                    return self.invoke_named(&field.name, target, pos, named);
+                }
+                Value::Record(r) => {
+                    if let Some(f @ (Value::Closure(_) | Value::PatchRef { .. })) =
+                        r.get(&field.name)
+                    {
+                        return self.invoke_named(&field.name, f.clone(), pos, named);
+                    }
+                }
+                _ => {}
             }
             return self.eval_method(base_val, &field.name, pos, named);
         }
 
         let target = self.eval_expr(callee, locals)?;
-        let (pos, named) = self.eval_args(args, locals)?;
-        self.invoke_value(target, pos, named)
+        let (pos, named) = self.eval_args(None, args, locals)?;
+        self.invoke_named("function", target, pos, named)
     }
 
+    fn device_candidates(&self, name: &str) -> Vec<String> {
+        nearest_names(name, self.builtins.keys().map(String::as_str))
+    }
+
+    /// Checks a builtin call against its signature row. A string naming a
+    /// lowered part stands for that part's pattern where a pattern is expected.
+    fn check_signature(
+        &mut self,
+        sig: &'static Sig,
+        callee: &str,
+        pos: &mut [Value],
+        named: &mut BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        for (i, names) in signatures::params_of_kind(sig, "pattern") {
+            let slots = pos
+                .get_mut(i)
+                .into_iter()
+                .chain(named.iter_mut().filter(|(k, _)| names.contains(&k.as_str())).map(|(_, v)| v));
+            for slot in slots {
+                if let Value::Str(name) = slot
+                    && let Some(p) = self.part_patterns_by_name.get(name.as_str())
+                {
+                    *slot = Value::Pattern(p.clone());
+                }
+            }
+        }
+        match signatures::check_call(sig, callee, pos, named) {
+            Ok(()) => Ok(()),
+            Err(kind) => self.fail(kind),
+        }
+    }
+
+    /// True when `name` can be called without a binding: a builtin function, a
+    /// device constructor or a catalogue device.
+    fn is_builtin_function(&self, name: &str) -> bool {
+        signatures::builtin(name).is_some()
+            || signatures::DEVICE_CONSTRUCTORS.contains(&name)
+            || resolve_builtin_type_id(name).is_some()
+            || signatures::PATTERN_FUNCTION_FORMS.contains(&name)
+    }
+
+    /// Calls a function or patch value. Unknown or duplicated named arguments
+    /// and surplus positional arguments are errors.
     pub fn invoke_value(
         &mut self,
+        callee: Value,
+        pos: Vec<Value>,
+        named: BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
+        self.invoke_named("function", callee, pos, named)
+    }
+
+    /// Calls `func` the way builtins call their callbacks: `map` passes
+    /// `(item, index)` to functions that may only take `item`, so arguments
+    /// past the function's parameters are dropped.
+    fn invoke_callback(&mut self, func: Value, mut pos: Vec<Value>) -> Result<Value, String> {
+        if let Value::Closure(cl) = &func {
+            pos.truncate(cl.params.len());
+        }
+        self.invoke_named("function", func, pos, BTreeMap::new())
+    }
+
+    fn invoke_named(
+        &mut self,
+        callee_name: &str,
         callee: Value,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
@@ -1462,61 +1897,114 @@ impl Evaluator {
                 if self.depth >= MAX_EVAL_DEPTH {
                     return Err("maximum recursion depth exceeded".to_owned());
                 }
+                if pos.len() > cl.params.len() {
+                    return self.fail(EvalErrorKind::TooManyArguments {
+                        callee: callee_name.to_owned(),
+                        max: cl.params.len(),
+                        found: pos.len(),
+                    });
+                }
+                for name in named.keys() {
+                    match cl.params.iter().position(|p| p.name.name == *name) {
+                        Some(idx) if idx < pos.len() => {
+                            return self.fail(EvalErrorKind::DuplicateArgument {
+                                callee: callee_name.to_owned(),
+                                name: name.clone(),
+                            });
+                        }
+                        Some(_) => {}
+                        None => {
+                            return self.fail(EvalErrorKind::UnknownArgument {
+                                callee: callee_name.to_owned(),
+                                name: name.clone(),
+                                accepted: cl.params.iter().map(|p| p.name.name.clone()).collect(),
+                            });
+                        }
+                    }
+                }
+                let entered_at_top = self.depth == 0;
+                if entered_at_top {
+                    self.pending_error = None;
+                    self.entry_module = self.current_module.clone();
+                    self.entry_call_sites.clear();
+                }
                 self.depth += 1;
                 let prev_mod = std::mem::replace(&mut self.current_module, cl.module_key.clone());
-                let mut call_locals = cl.captured.clone();
-                for (idx, p) in cl.params.iter().enumerate() {
-                    let val = if let Some(v) = named.get(&p.name.name) {
-                        v.clone()
-                    } else if let Some(v) = pos.get(idx) {
-                        v.clone()
-                    } else if let Some(def) = &p.default {
-                        self.eval_expr(def, &call_locals)?
-                    } else {
-                        Value::Null
-                    };
-                    call_locals.insert(p.name.name.clone(), val);
-                }
-                let res = match &cl.body {
-                    ClosureBody::Expr(e) => self.eval_expr(e, &call_locals),
-                    ClosureBody::Block { stmts, tail } => {
-                        self.eval_block(stmts, tail.as_deref(), &call_locals)
-                    }
-                };
+                let res = self.invoke_closure_body(callee_name, &cl, &pos, &named);
                 self.current_module = prev_mod;
                 self.depth -= 1;
                 res
             }
             Value::PatchRef { name, compiled } => {
-                let mut param_values: Vec<(ParamIdx, f32)> = compiled
-                    .device_spec
+                let spec = &compiled.device_spec;
+                if pos.len() > spec.params.len() {
+                    return self.fail(EvalErrorKind::TooManyArguments {
+                        callee: name,
+                        max: spec.params.len(),
+                        found: pos.len(),
+                    });
+                }
+                let mut param_values: Vec<(ParamIdx, f32)> = spec
                     .params
                     .iter()
                     .map(|p| (p.index, p.default_value))
                     .collect();
                 let mut vm = None;
+                let mut given: BTreeSet<ParamIdx> = BTreeSet::new();
                 for (idx, v) in pos.iter().enumerate() {
-                    if let Some(ps) = compiled.device_spec.params.get(idx) {
-                        if let Some(f) = v.to_device_param_f32(&ps.id) {
-                            set_param(&mut param_values, ps.index, f);
-                        }
-                    }
+                    let ps = &spec.params[idx];
+                    let Some(f) = v.to_device_param_f32(&ps.id) else {
+                        return self.fail(EvalErrorKind::ArgumentType {
+                            callee: name,
+                            name: ps.id.clone(),
+                            expected: "a number",
+                            found: v.type_name(),
+                        });
+                    };
+                    given.insert(ps.index);
+                    set_param(&mut param_values, ps.index, f);
                 }
                 for (k, v) in &named {
                     if k == "voice_mode" {
                         vm = parse_voice_mode(v);
-                    } else if let Some(pidx) = resolve_param_idx(&compiled.device_spec, k) {
-                        let pid = compiled
-                            .device_spec
-                            .params
-                            .iter()
-                            .find(|p| p.index == pidx)
-                            .map(|p| p.id.as_str())
-                            .unwrap_or(k.as_str());
-                        if let Some(f) = v.to_device_param_f32(pid) {
-                            set_param(&mut param_values, pidx, f);
+                        if vm.is_none() {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: name,
+                                name: k.clone(),
+                                expected: "Poly, Mono, MonoLegato or PolyLegato",
+                                found: v.type_name(),
+                            });
                         }
+                        continue;
                     }
+                    let Some(pidx) = resolve_param_idx(spec, k) else {
+                        return self.fail(EvalErrorKind::UnknownArgument {
+                            callee: name,
+                            name: k.clone(),
+                            accepted: spec.params.iter().map(|p| p.id.clone()).collect(),
+                        });
+                    };
+                    if !given.insert(pidx) {
+                        return self.fail(EvalErrorKind::DuplicateArgument {
+                            callee: name,
+                            name: k.clone(),
+                        });
+                    }
+                    let pid = spec
+                        .params
+                        .iter()
+                        .find(|p| p.index == pidx)
+                        .map(|p| p.id.as_str())
+                        .unwrap_or(k.as_str());
+                    let Some(f) = v.to_device_param_f32(pid) else {
+                        return self.fail(EvalErrorKind::ArgumentType {
+                            callee: name,
+                            name: k.clone(),
+                            expected: "a number",
+                            found: v.type_name(),
+                        });
+                    };
+                    set_param(&mut param_values, pidx, f);
                 }
                 Ok(Value::Device(Rc::new(DeviceVal {
                     short_name: name,
@@ -1532,7 +2020,40 @@ impl Evaluator {
                     vocal_opts: None,
                 })))
             }
-            other => Err(format!("attempted to call non-callable value `{other:?}`")),
+            other => self.fail(EvalErrorKind::NotCallable {
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    fn invoke_closure_body(
+        &mut self,
+        callee_name: &str,
+        cl: &ClosureVal,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
+        let mut call_locals = cl.captured.clone();
+        for (idx, p) in cl.params.iter().enumerate() {
+            let val = if let Some(v) = named.get(&p.name.name) {
+                v.clone()
+            } else if let Some(v) = pos.get(idx) {
+                v.clone()
+            } else if let Some(def) = &p.default {
+                self.eval_expr(def, &call_locals)?
+            } else {
+                return self.fail(EvalErrorKind::MissingArgument {
+                    callee: callee_name.to_owned(),
+                    name: p.name.name.clone(),
+                });
+            };
+            call_locals.insert(p.name.name.clone(), val);
+        }
+        match &cl.body {
+            ClosureBody::Expr(e) => self.eval_expr(e, &call_locals),
+            ClosureBody::Block { stmts, tail } => {
+                self.eval_block(stmts, tail.as_deref(), &call_locals)
+            }
         }
     }
 
@@ -1541,8 +2062,36 @@ impl Evaluator {
         receiver: Value,
         method: &str,
         pos: Vec<Value>,
-        named: BTreeMap<String, Value>,
+        mut named: BTreeMap<String, Value>,
     ) -> Result<Value, String> {
+        let mut pos = pos;
+        let table = match &receiver {
+            Value::Pattern(_) => Some((signatures::PATTERN_METHODS, "pattern")),
+            Value::Curve(_) => Some((signatures::CURVE_METHODS, "curve")),
+            Value::Str(_) => Some((signatures::STRING_METHODS, "string")),
+            Value::Device(_) => Some((signatures::DEVICE_METHODS, "device")),
+            // List and record methods are the builtins of the same name.
+            Value::List(_) | Value::Record(_) => None,
+            other => {
+                return self.fail(EvalErrorKind::UnknownMethod {
+                    receiver: other.type_name(),
+                    name: method.to_owned(),
+                    candidates: Vec::new(),
+                });
+            }
+        };
+        if let Some((table, receiver_name)) = table {
+            let Some(sig) = signatures::method(table, method) else {
+                let candidates = nearest_names(method, table.iter().map(|s| s.name));
+                return self.fail(EvalErrorKind::UnknownMethod {
+                    receiver: receiver_name,
+                    name: method.to_owned(),
+                    candidates,
+                });
+            };
+            let callee = format!("{receiver_name}.{method}");
+            self.check_signature(sig, &callee, &mut pos, &mut named)?;
+        }
         match receiver {
             Value::Pattern(mut p_rc) => match method {
                 "gate" => {
@@ -1681,11 +2230,18 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut mapped = Vec::with_capacity(p_rc.notes.len());
                     for n in &p_rc.notes {
-                        let res = self.invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?;
+                        let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
                         match res {
                             Value::Record(rec) => mapped.push(PatternNote::from_record(&rec, Some(n))),
                             Value::Null => {}
-                            _ => mapped.push(n.clone()),
+                            other => {
+                                return self.fail(EvalErrorKind::ArgumentType {
+                                    callee: "pattern.map_notes".to_owned(),
+                                    name: "function result".to_owned(),
+                                    expected: "a note record or null",
+                                    found: other.type_name(),
+                                });
+                            }
                         }
                     }
                     let p = Rc::make_mut(&mut p_rc);
@@ -1702,18 +2258,36 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
-                        let res = self.invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?;
+                        let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
                         match res {
                             Value::List(items) => {
                                 for it in items.iter() {
-                                    if let Value::Record(rec) = it {
-                                        out.push(PatternNote::from_record(rec, Some(n)));
+                                    match it {
+                                        Value::Record(rec) => {
+                                            out.push(PatternNote::from_record(rec, Some(n)));
+                                        }
+                                        other => {
+                                            return self.fail(EvalErrorKind::ArgumentType {
+                                                callee: "pattern.flat_map_notes".to_owned(),
+                                                name: "function result".to_owned(),
+                                                expected: "a list of note records",
+                                                found: other.type_name(),
+                                            });
+                                        }
                                     }
                                 }
                             }
                             Value::Pattern(sub) => out.extend(sub.notes.iter().cloned()),
                             Value::Record(rec) => out.push(PatternNote::from_record(&rec, Some(n))),
-                            _ => {}
+                            Value::Null => {}
+                            other => {
+                                return self.fail(EvalErrorKind::ArgumentType {
+                                    callee: "pattern.flat_map_notes".to_owned(),
+                                    name: "function result".to_owned(),
+                                    expected: "note records, a pattern or null",
+                                    found: other.type_name(),
+                                });
+                            }
                         }
                     }
                     let p = Rc::make_mut(&mut p_rc);
@@ -1731,7 +2305,7 @@ impl Evaluator {
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
                         let keep = self
-                            .invoke_value(func.clone(), vec![n.to_record()], BTreeMap::new())?
+                            .invoke_callback(func.clone(), vec![n.to_record()])?
                             .as_bool();
                         if keep {
                             out.push(n.clone());
@@ -1746,10 +2320,14 @@ impl Evaluator {
                 "with" => {
                     let p = Rc::make_mut(&mut p_rc);
                     for v in pos {
-                        apply_modifier_to_pattern(p, v);
-                    }
-                    for (_, v) in named {
-                        apply_modifier_to_pattern(p, v);
+                        if let Err(found) = apply_modifier_to_pattern(p, v) {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: "pattern.with".to_owned(),
+                                name: "modifier".to_owned(),
+                                expected: "a modifier",
+                                found,
+                            });
+                        }
                     }
                     Ok(Value::Pattern(p_rc))
                 }
@@ -1757,7 +2335,7 @@ impl Evaluator {
                 "notes" => Ok(Value::list(
                     p_rc.notes.iter().map(PatternNote::to_record).collect(),
                 )),
-                other => Err(format!("unknown Pattern method `{other}`")),
+                other => Err(format!("pattern method `{other}` is not implemented")),
             },
             Value::Curve(c) => match method {
                 "value" | "at" => {
@@ -1776,10 +2354,15 @@ impl Evaluator {
                         .ok_or_else(|| "`curve.map` requires a function".to_owned())?;
                     let mut pts = Vec::with_capacity(c.points.len());
                     for &(x, y) in &c.points {
-                        let ny = self
-                            .invoke_value(f.clone(), vec![Value::num(y), Value::num(x)], BTreeMap::new())?
-                            .as_f64()
-                            .unwrap_or(y);
+                        let mapped = self.invoke_callback(f.clone(), vec![Value::num(y), Value::num(x)])?;
+                        let Some(ny) = mapped.as_f64() else {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: "curve.map".to_owned(),
+                                name: "function result".to_owned(),
+                                expected: "a number",
+                                found: mapped.type_name(),
+                            });
+                        };
                         pts.push((x, ny));
                     }
                     Ok(Value::curve(CurveVal {
@@ -1788,7 +2371,7 @@ impl Evaluator {
                         x_dim: c.x_dim,
                     }))
                 }
-                other => Err(format!("unknown Curve method `{other}`")),
+                other => Err(format!("curve method `{other}` is not implemented")),
             },
             Value::List(xs) => {
                 let mut all = vec![Value::List(xs)];
@@ -1831,7 +2414,7 @@ impl Evaluator {
                 "trim" => Ok(Value::Str(s.trim().to_owned())),
                 "to_lower" => Ok(Value::Str(s.to_ascii_lowercase())),
                 "to_upper" => Ok(Value::Str(s.to_ascii_uppercase())),
-                other => Err(format!("unknown String method `{other}`")),
+                other => Err(format!("string method `{other}` is not implemented")),
             },
             Value::Device(mut d_rc) => match method {
                 "id" => {
@@ -1867,18 +2450,49 @@ impl Evaluator {
                     }
                     Ok(Value::Device(d_rc))
                 }
-                other => Err(format!("unknown Device method `{other}`")),
+                other => Err(format!("device method `{other}` is not implemented")),
             },
-            other => Err(format!("cannot call method `{method}` on `{other:?}`")),
+            other => Err(format!("a {} value has no methods", other.type_name())),
         }
     }
 
     fn eval_builtin(
         &mut self,
         name: &str,
-        pos: Vec<Value>,
-        named: BTreeMap<String, Value>,
+        mut pos: Vec<Value>,
+        mut named: BTreeMap<String, Value>,
     ) -> Result<Value, String> {
+        // Pattern methods written as functions: `transpose(pattern, 12)`.
+        if signatures::PATTERN_FUNCTION_FORMS.contains(&name) {
+            if let Some(Value::Str(part)) = pos.first()
+                && let Some(p) = self.part_patterns_by_name.get(part.as_str())
+            {
+                pos[0] = Value::Pattern(p.clone());
+            }
+            if matches!(pos.first(), Some(Value::Pattern(_))) {
+                let pattern = pos.remove(0);
+                return self.eval_method(pattern, name, pos, named);
+            }
+            if signatures::builtin(name).is_none() {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: name.to_owned(),
+                    name: "pattern".to_owned(),
+                    expected: "a pattern",
+                    found: pos.first().map_or("nothing", Value::type_name),
+                });
+            }
+        }
+        if let Some(sig) = signatures::builtin(name) {
+            self.check_signature(sig, name, &mut pos, &mut named)?;
+        }
+        let wrong_type =
+            |callee: &str, arg: &str, expected: &'static str, found: &Value| EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: arg.to_owned(),
+                expected,
+                found: found.type_name(),
+            };
+
         // 1. Collection & higher-order builtins
         match name {
             "len" => {
@@ -1908,13 +2522,22 @@ impl Evaluator {
                     ),
                     _ => (0, 0, 1),
                 };
-                if step == 0 {
-                    return Ok(Value::list(Vec::new()));
+                let limit = 65_536;
+                let count = if step == 0 {
+                    i64::MAX
+                } else {
+                    ((end - start) as f64 / step as f64).ceil().max(0.0) as i64
+                };
+                if count > limit {
+                    // A zero step never ends; a longer list is a runaway.
+                    return self.fail(EvalErrorKind::MathDomain {
+                        function: "range",
+                        value: if step == 0 { 0.0 } else { count as f64 },
+                    });
                 }
                 let mut out = Vec::new();
                 let mut cur = start;
-                let limit = 65_536;
-                while ((step > 0 && cur < end) || (step < 0 && cur > end)) && out.len() < limit {
+                while (step > 0 && cur < end) || (step < 0 && cur > end) {
                     out.push(Value::num(cur as f64));
                     cur += step;
                 }
@@ -1926,15 +2549,17 @@ impl Evaluator {
                     (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
                         (xs.clone(), f.clone())
                     }
-                    _ => return Ok(Value::list(Vec::new())),
+                    (Some(other), _) => {
+                        let kind = wrong_type(name, "list", "a list", other);
+                        return self.fail(kind);
+                    }
+                    (None, _) => unreachable!("the signature requires two arguments"),
                 };
                 let mut out = Vec::with_capacity(xs.len());
                 for (idx, item) in xs.iter().enumerate() {
-                    out.push(self.invoke_value(
-                        func.clone(),
-                        vec![item.clone(), Value::num(idx as f64)],
-                        BTreeMap::new(),
-                    )?);
+                    out.push(
+                        self.invoke_callback(func.clone(), vec![item.clone(), Value::num(idx as f64)])?,
+                    );
                 }
                 return Ok(Value::list(out));
             }
@@ -1944,11 +2569,15 @@ impl Evaluator {
                     (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
                         (xs.clone(), f.clone())
                     }
-                    _ => return Ok(Value::list(Vec::new())),
+                    (Some(other), _) => {
+                        let kind = wrong_type(name, "list", "a list", other);
+                        return self.fail(kind);
+                    }
+                    (None, _) => unreachable!("the signature requires two arguments"),
                 };
                 let mut out = Vec::new();
                 for item in xs.iter() {
-                    match self.invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())? {
+                    match self.invoke_callback(func.clone(), vec![item.clone()])? {
                         Value::List(sub) => out.extend(sub.iter().cloned()),
                         other => out.push(other),
                     }
@@ -1961,12 +2590,16 @@ impl Evaluator {
                     (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
                         (xs.clone(), f.clone())
                     }
-                    _ => return Ok(Value::list(Vec::new())),
+                    (Some(other), _) => {
+                        let kind = wrong_type(name, "list", "a list", other);
+                        return self.fail(kind);
+                    }
+                    (None, _) => unreachable!("the signature requires two arguments"),
                 };
                 let mut out = Vec::new();
                 for item in xs.iter() {
                     if self
-                        .invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?
+                        .invoke_callback(func.clone(), vec![item.clone()])?
                         .as_bool()
                     {
                         out.push(item.clone());
@@ -1975,31 +2608,28 @@ impl Evaluator {
                 return Ok(Value::list(out));
             }
             "fold" | "reduce" => {
-                if pos.len() < 3 {
-                    return Ok(pos.get(1).cloned().unwrap_or(Value::Null));
-                }
-                let xs = match &pos[0] {
-                    Value::List(v) => v.clone(),
-                    _ => return Ok(pos[1].clone()),
+                let Value::List(xs) = pos[0].clone() else {
+                    unreachable!("the signature requires a list");
                 };
                 let mut acc = pos[1].clone();
                 let func = pos[2].clone();
                 for item in xs.iter() {
-                    acc = self.invoke_value(func.clone(), vec![acc, item.clone()], BTreeMap::new())?;
+                    acc = self.invoke_callback(func.clone(), vec![acc, item.clone()])?;
                 }
                 return Ok(acc);
             }
             "sort_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    _ => return Ok(pos.into_iter().next().unwrap_or_else(|| Value::list(Vec::new()))),
+                    _ => unreachable!("the signature requires a list and a function"),
                 };
                 let mut keyed: Vec<(f64, Value)> = Vec::with_capacity(xs.len());
                 for item in xs.iter() {
-                    let k = self
-                        .invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?
-                        .as_f64()
-                        .unwrap_or(0.0);
+                    let key = self.invoke_callback(func.clone(), vec![item.clone()])?;
+                    let Some(k) = key.as_f64() else {
+                        let kind = wrong_type(name, "key", "a number", &key);
+                        return self.fail(kind);
+                    };
                     keyed.push((k, item.clone()));
                 }
                 keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2008,26 +2638,30 @@ impl Evaluator {
             "group_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    _ => return Ok(Value::record(BTreeMap::new())),
+                    _ => unreachable!("the signature requires a list and a function"),
                 };
-                let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                // A list of groups, in the order each key is first seen, so the
+                // result composes with `map`, `filter` and `sort_by`.
+                let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+                let mut groups: Vec<Vec<Value>> = Vec::new();
                 for item in xs.iter() {
-                    let kv = self.invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?;
-                    let key = value_to_key(&kv);
-                    groups.entry(key).or_default().push(item.clone());
+                    let kv = self.invoke_callback(func.clone(), vec![item.clone()])?;
+                    let slot = *slots.entry(value_to_key(&kv)).or_insert_with(|| {
+                        groups.push(Vec::new());
+                        groups.len() - 1
+                    });
+                    groups[slot].push(item.clone());
                 }
-                return Ok(Value::record(
-                    groups.into_iter().map(|(k, v)| (k, Value::list(v))).collect(),
-                ));
+                return Ok(Value::list(groups.into_iter().map(Value::list).collect()));
             }
             "index_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    _ => return Ok(Value::record(BTreeMap::new())),
+                    _ => unreachable!("the signature requires a list and a function"),
                 };
                 let mut out = BTreeMap::new();
                 for item in xs.iter() {
-                    let kv = self.invoke_value(func.clone(), vec![item.clone()], BTreeMap::new())?;
+                    let kv = self.invoke_callback(func.clone(), vec![item.clone()])?;
                     out.insert(value_to_key(&kv), item.clone());
                 }
                 return Ok(Value::record(out));
@@ -2098,14 +2732,6 @@ impl Evaluator {
                 return Ok(Value::list(Vec::new()));
             }
             "slice" => {
-                if let Some(Value::Pattern(p)) = pos.first().cloned() {
-                    return self.eval_method(
-                        Value::Pattern(p),
-                        "slice",
-                        pos.into_iter().skip(1).collect(),
-                        named,
-                    );
-                }
                 if let Some(Value::List(xs)) = pos.first() {
                     let s = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as usize;
                     let e = pos
@@ -2123,7 +2749,7 @@ impl Evaluator {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
                     for x in xs.iter() {
                         if self
-                            .invoke_value(f.clone(), vec![x.clone()], BTreeMap::new())?
+                            .invoke_callback(f.clone(), vec![x.clone()])?
                             .as_bool()
                         {
                             return Ok(Value::Bool(true));
@@ -2136,7 +2762,7 @@ impl Evaluator {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
                     for x in xs.iter() {
                         if !self
-                            .invoke_value(f.clone(), vec![x.clone()], BTreeMap::new())?
+                            .invoke_callback(f.clone(), vec![x.clone()])?
                             .as_bool()
                         {
                             return Ok(Value::Bool(false));
@@ -2147,17 +2773,29 @@ impl Evaluator {
                 return Ok(Value::Bool(true));
             }
             "sum" => {
-                let s: f64 = match pos.first() {
-                    Some(Value::List(xs)) => xs.iter().filter_map(Value::as_f64).sum(),
-                    _ => 0.0,
-                };
-                return Ok(Value::num(s));
+                let mut total = 0.0;
+                let mut dim = DimHint::None;
+                if let Some(Value::List(xs)) = pos.first() {
+                    for x in xs.iter() {
+                        let Some(v) = x.as_f64() else {
+                            let kind = wrong_type(name, "item", "a number", x);
+                            return self.fail(kind);
+                        };
+                        if let Value::Num { dim: d, .. } = x
+                            && dim == DimHint::None
+                        {
+                            dim = *d;
+                        }
+                        total += v;
+                    }
+                }
+                return Ok(Value::Num { value: total, dim });
             }
             "find" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
                     for x in xs.iter() {
                         if self
-                            .invoke_value(f.clone(), vec![x.clone()], BTreeMap::new())?
+                            .invoke_callback(f.clone(), vec![x.clone()])?
                             .as_bool()
                         {
                             return Ok(x.clone());
@@ -2197,6 +2835,11 @@ impl Evaluator {
             "has" => {
                 let ok = match (pos.first(), pos.get(1)) {
                     (Some(Value::Record(m)), Some(Value::Str(k))) => m.contains_key(k),
+                    (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
+                        let i = value.round() as i64;
+                        let i = if i < 0 { i + xs.len() as i64 } else { i };
+                        i >= 0 && (i as usize) < xs.len()
+                    }
                     _ => false,
                 };
                 return Ok(Value::Bool(ok));
@@ -2206,6 +2849,14 @@ impl Evaluator {
                 let val = match (pos.first(), pos.get(1)) {
                     (Some(Value::Record(m)), Some(Value::Str(k))) => {
                         m.get(k).cloned().unwrap_or(def)
+                    }
+                    (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
+                        let i = value.round() as i64;
+                        let i = if i < 0 { i + xs.len() as i64 } else { i };
+                        usize::try_from(i)
+                            .ok()
+                            .and_then(|i| xs.get(i).cloned())
+                            .unwrap_or(def)
                     }
                     _ => def,
                 };
@@ -2223,6 +2874,50 @@ impl Evaluator {
             "float" | "num" => {
                 return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0)));
             }
+            "join" => {
+                let sep = pos.get(1).and_then(Value::as_str).unwrap_or("");
+                let parts: Vec<String> = match pos.first() {
+                    Some(Value::List(xs)) => xs.iter().map(value_to_key).collect(),
+                    _ => Vec::new(),
+                };
+                return Ok(Value::Str(parts.join(sep)));
+            }
+            "format" => {
+                let template = pos.first().and_then(Value::as_str).unwrap_or("");
+                return match format_template(template, &pos[1..]) {
+                    Ok(text) => Ok(Value::Str(text)),
+                    Err(kind) => self.fail(kind),
+                };
+            }
+            "warn" => {
+                let message = pos.first().and_then(Value::as_str).unwrap_or("").to_owned();
+                self.push_user_warning(message);
+                return Ok(Value::Null);
+            }
+            "fail" => {
+                let message = pos.first().and_then(Value::as_str).unwrap_or("").to_owned();
+                return self.fail(EvalErrorKind::Failed { message });
+            }
+            "rand" => {
+                let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+                for v in &pos {
+                    let word = match v {
+                        // `+ 0.0` folds `-0.0` into `0.0` so equal keys hash alike.
+                        Value::Num { value, .. } if value.is_finite() => (*value + 0.0).to_bits(),
+                        Value::Bool(b) => u64::from(*b),
+                        Value::Str(text) => text.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |h, b| {
+                            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
+                        }),
+                        other => {
+                            let kind = wrong_type(name, "key", "a number or string", other);
+                            return self.fail(kind);
+                        }
+                    };
+                    state = splitmix64(state ^ word);
+                }
+                // 53 random bits: a uniform value in [0, 1).
+                return Ok(Value::num((state >> 11) as f64 / (1u64 << 53) as f64));
+            }
             _ => {}
         }
 
@@ -2233,23 +2928,16 @@ impl Evaluator {
         };
         let merge_dim = |a: DimHint, b: DimHint| if a != DimHint::None { a } else { b };
         match name {
-            "min" => {
-                let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let b = pos.get(1).and_then(Value::as_f64).unwrap_or(a);
-                let dim = merge_dim(val_dim(pos.first()), val_dim(pos.get(1)));
-                return Ok(Value::Num {
-                    value: a.min(b),
-                    dim,
-                });
-            }
-            "max" => {
-                let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let b = pos.get(1).and_then(Value::as_f64).unwrap_or(a);
-                let dim = merge_dim(val_dim(pos.first()), val_dim(pos.get(1)));
-                return Ok(Value::Num {
-                    value: a.max(b),
-                    dim,
-                });
+            "min" | "max" => {
+                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`).
+                let mut value = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let mut dim = val_dim(pos.first());
+                for v in &pos[1..] {
+                    let x = v.as_f64().unwrap_or(value);
+                    value = if name == "min" { value.min(x) } else { value.max(x) };
+                    dim = merge_dim(dim, val_dim(Some(v)));
+                }
+                return Ok(Value::Num { value, dim });
             }
             "abs" => {
                 let dim = val_dim(pos.first());
@@ -2266,6 +2954,10 @@ impl Evaluator {
                     val_dim(pos.first()),
                     merge_dim(val_dim(pos.get(1)), val_dim(pos.get(2))),
                 );
+                // `f64::clamp` panics on these bounds.
+                if lo > hi || lo.is_nan() || hi.is_nan() {
+                    return self.fail(EvalErrorKind::ClampBounds { lo, hi });
+                }
                 return Ok(Value::Num {
                     value: x.clamp(lo, hi),
                     dim,
@@ -2283,25 +2975,36 @@ impl Evaluator {
             "tanh" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).tanh())),
             "exp" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).exp())),
             "exp2" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).exp2())),
-            "log" | "ln" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(1.0).max(1e-30).ln(),
-                ));
-            }
-            "log2" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(1.0).max(1e-30).log2(),
-                ));
+            "log" | "ln" | "log2" => {
+                let x = pos.first().and_then(Value::as_f64).unwrap_or(1.0);
+                if x.is_nan() || x <= 0.0 {
+                    let function = if name == "log2" { "log2" } else { "log" };
+                    return self.fail(EvalErrorKind::MathDomain { function, value: x });
+                }
+                return Ok(Value::num(if name == "log2" { x.log2() } else { x.ln() }));
             }
             "sqrt" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).max(0.0).sqrt(),
-                ));
+                let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                if x.is_nan() || x < 0.0 {
+                    return self.fail(EvalErrorKind::MathDomain {
+                        function: "sqrt",
+                        value: x,
+                    });
+                }
+                return Ok(Value::num(x.sqrt()));
             }
             "pow" => {
                 let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let b = pos.get(1).and_then(Value::as_f64).unwrap_or(1.0);
-                return Ok(Value::num(a.powf(b)));
+                let result = a.powf(b);
+                if result.is_nan() && !a.is_nan() && !b.is_nan() {
+                    // A negative base with a fractional exponent has no real value.
+                    return self.fail(EvalErrorKind::MathDomain {
+                        function: "pow",
+                        value: a,
+                    });
+                }
+                return Ok(Value::num(result));
             }
             "floor" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).floor())),
             "ceil" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).ceil())),
@@ -2309,7 +3012,10 @@ impl Evaluator {
             "mod" => {
                 let a = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let b = pos.get(1).and_then(Value::as_f64).unwrap_or(1.0);
-                return Ok(Value::num(if b.abs() > 1e-15 { a.rem_euclid(b) } else { 0.0 }));
+                if b.abs() <= 1e-15 {
+                    return self.fail(EvalErrorKind::DivisionByZero { op: "modulo" });
+                }
+                return Ok(Value::num(a.rem_euclid(b)));
             }
             "midi_to_hz" => {
                 let m = pos.first().and_then(Value::as_pitch_midi).unwrap_or(69.0);
@@ -2319,7 +3025,13 @@ impl Evaluator {
                 });
             }
             "hz_to_midi" => {
-                let hz = pos.first().and_then(Value::as_f64).unwrap_or(440.0).max(1e-6);
+                let hz = pos.first().and_then(Value::as_f64).unwrap_or(440.0);
+                if hz.is_nan() || hz <= 0.0 {
+                    return self.fail(EvalErrorKind::MathDomain {
+                        function: "hz_to_midi",
+                        value: hz,
+                    });
+                }
                 return Ok(Value::Num {
                     value: 69.0 + 12.0 * (hz / 440.0).log2(),
                     dim: DimHint::Pitch,
@@ -2330,7 +3042,15 @@ impl Evaluator {
                 return Ok(Value::num(10.0_f64.powf(db / 20.0)));
             }
             "lin_to_db" | "db_of" => {
-                let lin = pos.first().and_then(Value::as_f64).unwrap_or(1.0).max(1e-12);
+                let lin = pos.first().and_then(Value::as_f64).unwrap_or(1.0);
+                if lin.is_nan() || lin < 0.0 {
+                    return self.fail(EvalErrorKind::MathDomain {
+                        function: "lin_to_db",
+                        value: lin,
+                    });
+                }
+                // Silence reads as the -240 dB floor.
+                let lin = lin.max(1e-12);
                 return Ok(Value::Num {
                     value: 20.0 * lin.log10(),
                     dim: DimHint::Db,
@@ -2374,18 +3094,23 @@ impl Evaluator {
                 let mut x_dim = DimHint::None;
                 if let Some(Value::List(items)) = pos.first() {
                     for it in items.iter() {
-                        if let Value::List(pair) = it {
-                            if pair.len() >= 2 {
-                                if let Value::Num { dim, .. } = &pair[0] {
-                                    if x_dim == DimHint::None && *dim != DimHint::None {
-                                        x_dim = *dim;
-                                    }
-                                }
-                                let x = pair[0].as_f64().unwrap_or(0.0);
-                                let y = pair[1].as_f64().unwrap_or(0.0);
-                                pts.push((x, y));
+                        let point = match it {
+                            Value::List(pair) if pair.len() == 2 => {
+                                pair[0].as_f64().zip(pair[1].as_f64())
                             }
+                            _ => None,
+                        };
+                        let Some((x, y)) = point else {
+                            let kind = wrong_type(name, "point", "a `[position, value]` pair", it);
+                            return self.fail(kind);
+                        };
+                        if let Value::List(pair) = it
+                            && let Value::Num { dim, .. } = &pair[0]
+                            && x_dim == DimHint::None
+                        {
+                            x_dim = *dim;
                         }
+                        pts.push((x, y));
                     }
                 }
                 let interp_str = pos
@@ -2394,9 +3119,17 @@ impl Evaluator {
                     .and_then(Value::as_str)
                     .unwrap_or("linear");
                 let interp = match interp_str.to_ascii_lowercase().as_str() {
+                    "linear" => CurveInterp::Linear,
                     "smooth" => CurveInterp::Smooth,
                     "step" => CurveInterp::Step,
-                    _ => CurveInterp::Linear,
+                    _ => {
+                        return self.fail(EvalErrorKind::ArgumentType {
+                            callee: name.to_owned(),
+                            name: "interp".to_owned(),
+                            expected: "linear, smooth or step",
+                            found: "another string",
+                        });
+                    }
                 };
                 return Ok(Value::curve(CurveVal {
                     points: pts,
@@ -2698,10 +3431,16 @@ impl Evaluator {
                 }));
             }
             "chord" => {
-                let pitches: Vec<f64> = match pos.first().or_else(|| named.get("pitches")) {
-                    Some(Value::List(xs)) => xs.iter().filter_map(Value::as_pitch_midi).collect(),
-                    _ => Vec::new(),
-                };
+                let mut pitches: Vec<f64> = Vec::new();
+                if let Some(Value::List(xs)) = pos.first().or_else(|| named.get("pitches")) {
+                    for x in xs.iter() {
+                        let Some(midi) = x.as_pitch_midi() else {
+                            let kind = wrong_type(name, "pitches", "a list of pitches", x);
+                            return self.fail(kind);
+                        };
+                        pitches.push(midi);
+                    }
+                }
                 let dur_ticks = pos
                     .get(1)
                     .or_else(|| named.get("dur"))
@@ -2758,20 +3497,22 @@ impl Evaluator {
                 let mut gestures = Vec::new();
                 let mut modifiers = Vec::new();
                 for item in items {
-                    if let Value::Pattern(p) = item {
-                        let base_group = self.alloc_group();
-                        for mut n in p.notes.iter().cloned() {
-                            n.at_ticks += cursor;
-                            n.voicing_group = base_group.wrapping_add(n.voicing_group);
-                            notes.push(n);
-                        }
-                        for mut g in p.gestures.iter().cloned() {
-                            shift_gesture_mut(&mut g, cursor);
-                            gestures.push(g);
-                        }
-                        modifiers.extend(p.modifiers.iter().cloned());
-                        cursor += p.span_ticks;
+                    let Value::Pattern(p) = item else {
+                        let kind = wrong_type(name, "item", "a pattern", item);
+                        return self.fail(kind);
+                    };
+                    let base_group = self.alloc_group();
+                    for mut n in p.notes.iter().cloned() {
+                        n.at_ticks += cursor;
+                        n.voicing_group = base_group.wrapping_add(n.voicing_group);
+                        notes.push(n);
                     }
+                    for mut g in p.gestures.iter().cloned() {
+                        shift_gesture_mut(&mut g, cursor);
+                        gestures.push(g);
+                    }
+                    modifiers.extend(p.modifiers.iter().cloned());
+                    cursor += p.span_ticks;
                 }
                 return Ok(Value::pattern(PatternVal {
                     notes,
@@ -2790,12 +3531,14 @@ impl Evaluator {
                 let mut gestures = Vec::new();
                 let mut modifiers = Vec::new();
                 for item in items {
-                    if let Value::Pattern(p) = item {
-                        max_span = max_span.max(p.span_ticks);
-                        notes.extend(p.notes.iter().cloned());
-                        gestures.extend(p.gestures.iter().cloned());
-                        modifiers.extend(p.modifiers.iter().cloned());
-                    }
+                    let Value::Pattern(p) = item else {
+                        let kind = wrong_type(name, "item", "a pattern", item);
+                        return self.fail(kind);
+                    };
+                    max_span = max_span.max(p.span_ticks);
+                    notes.extend(p.notes.iter().cloned());
+                    gestures.extend(p.gestures.iter().cloned());
+                    modifiers.extend(p.modifiers.iter().cloned());
                 }
                 notes.sort_by_key(|n| n.at_ticks);
                 return Ok(Value::pattern(PatternVal {
@@ -2942,7 +3685,11 @@ impl Evaluator {
                             Value::Pattern(p) => {
                                 gestures.extend(p.gestures.iter().cloned());
                             }
-                            _ => {}
+                            other => {
+                                let kind =
+                                    wrong_type(name, "event", "a control record or pattern", other);
+                                return self.fail(kind);
+                            }
                         }
                     }
                 }
@@ -3195,20 +3942,10 @@ impl Evaluator {
                     .ok_or_else(|| {
                         "`part_lyrics(part)` requires a part or pattern argument".to_owned()
                     })?;
-                match target {
-                    Value::Pattern(p) => return Ok(Value::Str(extract_part_lyrics(p))),
-                    Value::Str(name) => {
-                        if let Some(Value::Pattern(p)) = self.lookup_var(name, &BTreeMap::new()) {
-                            return Ok(Value::Str(extract_part_lyrics(&p)));
-                        }
-                        return Err(format!("`part_lyrics`: unknown part `{name}`"));
-                    }
-                    _ => {
-                        return Err(
-                            "`part_lyrics(part)` expects a part or pattern value".to_owned(),
-                        );
-                    }
-                }
+                let Value::Pattern(p) = target else {
+                    unreachable!("the signature requires a pattern");
+                };
+                return Ok(Value::Str(extract_part_lyrics(p)));
             }
             "span" => {
                 let ticks = match pos.first() {
@@ -3229,11 +3966,13 @@ impl Evaluator {
                 let mut notes = Vec::new();
                 if let Some(Value::List(xs)) = pos.first() {
                     for x in xs.iter() {
-                        if let Value::Record(rec) = x {
-                            let mut n = PatternNote::from_record(rec, None);
-                            n.voicing_group = self.alloc_group();
-                            notes.push(n);
-                        }
+                        let Value::Record(rec) = x else {
+                            let kind = wrong_type(name, "notes", "a list of note records", x);
+                            return self.fail(kind);
+                        };
+                        let mut n = PatternNote::from_record(rec, None);
+                        n.voicing_group = self.alloc_group();
+                        notes.push(n);
                     }
                 }
                 notes.sort_by_key(|n| n.at_ticks);
@@ -3291,31 +4030,12 @@ impl Evaluator {
                 }
                 return Ok(Value::Bool(true));
             }
-            "transpose" | "repeat" | "express" | "tag" | "map_notes" | "flat_map_notes"
-            | "filter_notes" => {
-                if let Some(pat @ Value::Pattern(_)) = pos.first().cloned() {
-                    return self.eval_method(
-                        pat,
-                        name,
-                        pos.into_iter().skip(1).collect(),
-                        named,
-                    );
-                }
-            }
             _ => {}
         }
 
         // 6. Performance modifiers (used in `with ...` and `.with(...)`)
         match name {
             "gate" => {
-                if let Some(pat @ Value::Pattern(_)) = pos.first().cloned() {
-                    return self.eval_method(
-                        pat,
-                        "gate",
-                        pos.into_iter().skip(1).collect(),
-                        named,
-                    );
-                }
                 let ratio = pos
                     .first()
                     .or_else(|| named.get("ratio"))
@@ -3326,17 +4046,30 @@ impl Evaluator {
             "strum" => {
                 let mut dir = StrumDirection::Down;
                 let mut step_s = 0.004;
+                let direction = |v: &Value| match v.as_str() {
+                    Some("up") => Some(StrumDirection::Up),
+                    Some("down") => Some(StrumDirection::Down),
+                    _ => None,
+                };
                 for v in &pos {
-                    match v {
-                        Value::Str(s) if s == "up" => dir = StrumDirection::Up,
-                        Value::Str(s) if s == "down" => dir = StrumDirection::Down,
-                        Value::Num { value, .. } => step_s = *value,
-                        _ => {}
+                    match (direction(v), v) {
+                        (Some(d), _) => dir = d,
+                        (None, Value::Num { value, .. }) => step_s = *value,
+                        (None, Value::Null) => {}
+                        (None, other) => {
+                            let kind =
+                                wrong_type(name, "argument", "`up`, `down` or a step time", other);
+                            return self.fail(kind);
+                        }
                     }
                 }
-                if let Some(Value::Str(s)) = named.get("direction").or_else(|| named.get("dir")) {
-                    if s == "up" {
-                        dir = StrumDirection::Up;
+                if let Some(v) = named.get("direction").or_else(|| named.get("dir")) {
+                    match direction(v) {
+                        Some(d) => dir = d,
+                        None => {
+                            let kind = wrong_type(name, "direction", "`up` or `down`", v);
+                            return self.fail(kind);
+                        }
                     }
                 }
                 if let Some(v) = named.get("step").or_else(|| named.get("time")).and_then(Value::as_f64) {
@@ -3620,15 +4353,47 @@ impl Evaluator {
         // 7. First-class Device constructors (`fx`, `rack`, `kit`, `sampler.sfz`, `sampler.zones`, `plugin`, + all 40 builtins)
         match name {
             "fx" => {
-                let raw_id = pos
-                    .first()
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "`fx(type_id, params)` expects a device type_id string".to_owned())?;
+                let Some(Value::Str(raw_id)) = pos.first() else {
+                    let kind = match pos.first() {
+                        Some(other) => wrong_type(name, "type_id", "a device id string", other),
+                        None => EvalErrorKind::MissingArgument {
+                            callee: name.to_owned(),
+                            name: "type_id".to_owned(),
+                        },
+                    };
+                    return self.fail(kind);
+                };
                 let type_id = resolve_builtin_type_id(raw_id).unwrap_or(raw_id);
+                if !self.builtins.contains_key(type_id) {
+                    let candidates = self.device_candidates(raw_id);
+                    return self.fail(EvalErrorKind::UnknownDevice {
+                        type_id: raw_id.clone(),
+                        candidates,
+                    });
+                }
+                if pos.len() > 2 {
+                    return self.fail(EvalErrorKind::TooManyArguments {
+                        callee: name.to_owned(),
+                        max: 2,
+                        found: pos.len(),
+                    });
+                }
                 let mut merged = named;
-                if let Some(Value::Record(r)) = pos.get(1) {
-                    for (k, v) in r.iter() {
-                        merged.insert(k.clone(), v.clone());
+                match pos.get(1) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Record(r)) => {
+                        for (k, v) in r.iter() {
+                            if merged.insert(k.clone(), v.clone()).is_some() {
+                                return self.fail(EvalErrorKind::DuplicateArgument {
+                                    callee: raw_id.clone(),
+                                    name: k.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        let kind = wrong_type(name, "params", "a parameter record", other);
+                        return self.fail(kind);
                     }
                 }
                 return Ok(Value::Device(Rc::new(self.build_builtin_device(
@@ -3661,27 +4426,51 @@ impl Evaluator {
             )));
         }
 
-        // Fallback: treat unknown device call as custom DeviceVal (keeps backwards compatibility)
-        Ok(Value::Device(Rc::new(self.build_builtin_device(
-            name, pos, named,
-        )?)))
+        let candidates = self.function_candidates(name, &BTreeMap::new());
+        self.fail(EvalErrorKind::UnknownFunction {
+            name: name.to_owned(),
+            candidates,
+        })
+    }
+
+    /// Reports `warn(message)` at the caller's own source: the innermost call in
+    /// progress, written in the module the evaluation was entered from, that
+    /// led to the function raising the warning.
+    fn push_user_warning(&mut self, message: String) {
+        let sites = &self.entry_call_sites;
+        // When `warn(...)` itself is written in that module it is the innermost
+        // call; the call that reached its function is the one before it.
+        let own_call = usize::from(self.current_module == self.entry_module && sites.len() > 1);
+        let span = sites
+            .len()
+            .checked_sub(1 + own_call)
+            .map(|i| sites[i])
+            .unwrap_or_default();
+        let warning = Diagnostic {
+            code: USER_WARNING_CODE.to_owned(),
+            severity: DiagnosticSeverity::Warning,
+            file: self.entry_module.clone(),
+            span,
+            message,
+        };
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
     }
 
     fn build_builtin_device(
-        &self,
+        &mut self,
         type_id: &str,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<DeviceVal, String> {
-        let spec = self.builtins.get(type_id).cloned().unwrap_or_else(|| DeviceSpec {
-            type_id: type_id.to_owned(),
-            category: DeviceCategory::Instrument,
-            audio_in_channels: 0,
-            audio_out_channels: 2,
-            sidechain_in_channels: 0,
-            params: Vec::new(),
-            supports_exact_checkpoint: true,
-        });
+        let Some(spec) = self.builtins.get(type_id).cloned() else {
+            let candidates = self.device_candidates(type_id);
+            return self.fail(EvalErrorKind::UnknownDevice {
+                type_id: type_id.to_owned(),
+                candidates,
+            });
+        };
         let mut param_values: Vec<(ParamIdx, f32)> = spec
             .params
             .iter()
@@ -3756,23 +4545,35 @@ impl Evaluator {
                         )?;
                     }
                 }
+                Value::Null => param_pos += 1,
                 other => {
+                    let Some(p) = spec.params.get(param_pos) else {
+                        return self.fail(EvalErrorKind::TooManyArguments {
+                            callee: spec.type_id.clone(),
+                            max: spec.params.len(),
+                            found: param_pos + 1,
+                        });
+                    };
+                    let Some(f) = other.to_device_param_f32(&p.id) else {
+                        return self.fail(EvalErrorKind::ArgumentType {
+                            callee: spec.type_id.clone(),
+                            name: p.id.clone(),
+                            expected: "a number",
+                            found: other.type_name(),
+                        });
+                    };
                     if param_pos == 0
                         && matches!(spec.type_id.as_str(), "synth.studio" | "sampler.clean_strat")
                         && spec.params.len() > 1
                     {
-                        if let Some(f) = other.as_f64() {
-                            let idx = if f > 24.0 {
-                                ParamIdx(1)
-                            } else {
-                                spec.params[0].index
-                            };
-                            set_param(&mut param_values, idx, f as f32);
-                        }
-                    } else if let Some(p) = spec.params.get(param_pos) {
-                        if let Some(f) = other.to_device_param_f32(&p.id) {
-                            set_param(&mut param_values, p.index, f);
-                        }
+                        let idx = if f > 24.0 {
+                            ParamIdx(1)
+                        } else {
+                            spec.params[0].index
+                        };
+                        set_param(&mut param_values, idx, f);
+                    } else {
+                        set_param(&mut param_values, p.index, f);
                     }
                     param_pos += 1;
                 }
@@ -3819,7 +4620,7 @@ impl Evaluator {
 
     #[allow(clippy::too_many_arguments)]
     fn apply_device_kv(
-        &self,
+        &mut self,
         spec: &DeviceSpec,
         k: &str,
         v: &Value,
@@ -3981,8 +4782,18 @@ impl Evaluator {
                         .find(|p| p.index == pidx)
                         .map(|p| p.id.as_str())
                         .unwrap_or(other);
-                    if let Some(f) = v.to_device_param_f32(pid) {
-                        set_param(param_values, pidx, f);
+                    match v.to_device_param_f32(pid) {
+                        Some(f) => set_param(param_values, pidx, f),
+                        // `null` leaves the parameter at its default.
+                        None if matches!(v, Value::Null) => {}
+                        None => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: spec.type_id.clone(),
+                                name: other.to_owned(),
+                                expected: "a number",
+                                found: v.type_name(),
+                            });
+                        }
                     }
                 } else if spec.type_id == "vocal.synth" {
                     let valid_params: Vec<&str> =
@@ -3991,14 +4802,14 @@ impl Evaluator {
                         "unknown parameter `{other}` for device `vocal.synth` (valid parameters: prompt_wav, prompt_text, control_mode, cfg, steps, seed, phrase_gap_s, scoop_cents, fall_cents, voice, opts, {})",
                         valid_params.join(", ")
                     ));
-                } else if self.builtins.contains_key(&spec.type_id) {
-                    let valid_params: Vec<&str> =
-                        spec.params.iter().map(|p| p.id.as_str()).collect();
-                    return Err(format!(
-                        "unknown parameter `{other}` for device `{}` (valid parameters: {})",
-                        spec.type_id,
-                        valid_params.join(", ")
-                    ));
+                } else {
+                    // Catalogue devices and patches alike: a name that is not a
+                    // parameter is a mistake, never ignored.
+                    return self.fail(EvalErrorKind::UnknownDeviceParameter {
+                        device: spec.type_id.clone(),
+                        name: other.to_owned(),
+                        valid: spec.params.iter().map(|p| p.id.clone()).collect(),
+                    });
                 }
             }
         }
@@ -4006,7 +4817,7 @@ impl Evaluator {
     }
 
     fn build_rack_device(
-        &self,
+        &mut self,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<DeviceVal, String> {
@@ -4170,7 +4981,7 @@ impl Evaluator {
     }
 
     fn build_kit_device(
-        &self,
+        &mut self,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<DeviceVal, String> {
@@ -4226,7 +5037,7 @@ impl Evaluator {
     }
 
     fn build_sfz_device(
-        &self,
+        &mut self,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<DeviceVal, String> {
@@ -4334,7 +5145,7 @@ impl Evaluator {
     }
 
     fn build_zones_device(
-        &self,
+        &mut self,
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<DeviceVal, String> {
@@ -4938,6 +5749,84 @@ pub(crate) fn literal_bar_ticks(bar: &ScoreBar, mut current: i64) -> Option<i64>
     Some(total)
 }
 
+/// One step of the SplitMix64 generator: a fixed, platform-independent mixer.
+fn splitmix64(state: u64) -> u64 {
+    let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Fills `{}` and `{:.N}` placeholders of `template` with `args`, in order.
+/// `{{` and `}}` are literal braces.
+fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKind> {
+    let malformed = |found: &'static str| EvalErrorKind::ArgumentType {
+        callee: "format".to_owned(),
+        name: "template".to_owned(),
+        expected: "`{}` or `{:.N}` placeholders",
+        found,
+    };
+    let mut out = String::with_capacity(template.len());
+    let mut used = 0usize;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                out.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push('}');
+            }
+            '}' => return Err(malformed("an unmatched `}`")),
+            '{' => {
+                let mut spec = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(ch) => spec.push(ch),
+                        None => return Err(malformed("an unclosed `{`")),
+                    }
+                }
+                let Some(arg) = args.get(used) else {
+                    return Err(EvalErrorKind::MissingArgument {
+                        callee: "format".to_owned(),
+                        name: format!("argument {}", used + 1),
+                    });
+                };
+                used += 1;
+                if spec.is_empty() {
+                    out.push_str(&value_to_key(arg));
+                } else {
+                    let digits = spec
+                        .strip_prefix(":.")
+                        .and_then(|d| d.parse::<usize>().ok())
+                        .ok_or_else(|| malformed("another placeholder"))?;
+                    let Some(number) = arg.as_f64() else {
+                        return Err(EvalErrorKind::ArgumentType {
+                            callee: "format".to_owned(),
+                            name: format!("argument {used}"),
+                            expected: "a number",
+                            found: arg.type_name(),
+                        });
+                    };
+                    out.push_str(&format!("{number:.digits$}"));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if used < args.len() {
+        return Err(EvalErrorKind::TooManyArguments {
+            callee: "format".to_owned(),
+            max: used + 1,
+            found: args.len() + 1,
+        });
+    }
+    Ok(out)
+}
+
 fn duration_spec_to_ticks(d: DurationSpec) -> i64 {
     ScoreTick::from_beats_exact(d.beats_numer, d.beats_denom)
         .map(|t| t.0)
@@ -4948,7 +5837,9 @@ fn duration_spec_to_ticks(d: DurationSpec) -> i64 {
         })
 }
 
-fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) {
+/// Applies a modifier, or a list of them, to `p`. Anything else is rejected
+/// with the name of the offending value's kind.
+fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), &'static str> {
     match v {
         Value::Modifier(m) => {
             if let PerformModifier::Gate { ratio } = m {
@@ -4961,13 +5852,15 @@ fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) {
                 }
             }
             p.modifiers.push(m);
+            Ok(())
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                apply_modifier_to_pattern(p, x.clone());
+                apply_modifier_to_pattern(p, x.clone())?;
             }
+            Ok(())
         }
-        _ => {}
+        other => Err(other.type_name()),
     }
 }
 

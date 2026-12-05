@@ -628,6 +628,9 @@ impl<'a> ExprChecker<'a> {
                             DimType::Any
                         }
                     },
+                    // A factor of unknown dimension leaves the product unknown;
+                    // it must not be read as the other factor's dimension.
+                    BinaryOp::Mul if l_ty == DimType::Any || r_ty == DimType::Any => DimType::Any,
                     BinaryOp::Mul => match check_mul(l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
@@ -692,11 +695,26 @@ impl<'a> ExprChecker<'a> {
                 ) {
                     eff.uses_asset = true;
                 }
+                let mut arg_types = Vec::with_capacity(args.len());
                 for a in args {
-                    let (_, ae) = self.check_expr(&a.value);
+                    let (at, ae) = self.check_expr(&a.value);
                     eff = eff.union(ae);
+                    if a.name.is_none() {
+                        arg_types.push(at);
+                    }
                 }
                 let ty = match name.as_str() {
+                    // These keep the dimension of their arguments: `min(1beats, 2beats)`
+                    // is a duration. A bare number beside a dimensioned value adopts it.
+                    "min" | "max" | "clamp" | "abs" => {
+                        let mut dims = arg_types.iter().copied().filter(|t| *t != DimType::Scalar);
+                        match dims.next() {
+                            None if arg_types.is_empty() => DimType::Any,
+                            None => DimType::Scalar,
+                            Some(first) if dims.all(|t| t == first) => first,
+                            Some(_) => DimType::Any,
+                        }
+                    }
                     "detune" => DimType::Scalar,
                     "curve" => DimType::Curve,
                     "note" | "rest" | "chord" | "seq" | "stack" => DimType::Pattern,

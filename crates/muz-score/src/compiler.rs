@@ -566,6 +566,11 @@ fn compile_loaded_sources_with_imports(
 
     // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
     let mut eval = Evaluator::new(root_dir.clone());
+    // Track, bus and part ids of every loaded file are routing names from the
+    // start, so forward and cross-file references resolve.
+    for (_, analysis) in &analyses {
+        eval.declare_routing_symbols(&analysis.ast);
+    }
     if let Some((_, ref md)) = meter_decl {
         eval.default_meter = md.default;
     }
@@ -3734,20 +3739,37 @@ fn build_session_topology(
 
         match &auto.body {
             AutomateBody::Ramp { from, to, smooth } => {
-                let eval_endpoint = |expr: &Expr, default_val: f32, eval: &mut Evaluator| -> f32 {
-                    match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
+                // An endpoint that fails to evaluate, or is not a number, is an
+                // error: a ramp never falls back to a default level.
+                let mut eval_endpoint = |expr: &Expr, eval: &mut Evaluator| -> Option<f32> {
+                    let kind = match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
                         Ok(Value::Num {
                             value,
                             dim: DimHint::Ticks,
                         }) if is_beat_synced_time_param => {
-                            ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32
+                            return Some(
+                                ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32,
+                            );
                         }
-                        Ok(v) => v.as_f64().unwrap_or(default_val as f64) as f32,
-                        Err(_) => default_val,
-                    }
+                        Ok(Value::Num { value, .. }) if value.is_finite() => {
+                            return Some(value as f32);
+                        }
+                        Ok(other) => crate::eval::EvalErrorKind::AutomationEndpoint {
+                            found: other.type_name(),
+                        },
+                        Err(msg) => {
+                            diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                            return None;
+                        }
+                    };
+                    diagnostics.push(automation_diagnostic(kind, mk, expr.span));
+                    None
                 };
-                let from_value = eval_endpoint(from, 0.0, eval);
-                let to_value = eval_endpoint(to, 1.0, eval);
+                let from_value = eval_endpoint(from, eval);
+                let to_value = eval_endpoint(to, eval);
+                let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
+                    continue;
+                };
                 for sec in matching_sections(&spine, auto.section.as_ref()) {
                     let bt = sec.meter.bar_ticks();
                     let span = match &auto.bars {
@@ -3774,7 +3796,35 @@ fn build_session_topology(
                 }
             }
             AutomateBody::Curve(curve_expr) => {
-                if let Ok(Value::Curve(c)) = eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                // A misspelled curve function, a value that is not a curve and a
+                // curve without points are errors: none of them may leave the
+                // parameter silently unautomated or at zero.
+                let c = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                    Ok(Value::Curve(c)) if !c.points.is_empty() => c,
+                    Ok(Value::Curve(_)) => {
+                        diagnostics.push(automation_diagnostic(
+                            crate::eval::EvalErrorKind::AutomationEmptyCurve,
+                            mk,
+                            curve_expr.span,
+                        ));
+                        continue;
+                    }
+                    Ok(other) => {
+                        diagnostics.push(automation_diagnostic(
+                            crate::eval::EvalErrorKind::AutomationNotCurve {
+                                found: other.type_name(),
+                            },
+                            mk,
+                            curve_expr.span,
+                        ));
+                        continue;
+                    }
+                    Err(msg) => {
+                        diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                        continue;
+                    }
+                };
+                {
                     let base_tick = auto
                         .section
                         .as_ref()
@@ -3954,6 +4004,17 @@ struct MuteWindow {
     end_ticks: i64,
     ramp_ticks: i64,
     floor_db: f32,
+}
+
+/// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
+fn automation_diagnostic(kind: crate::eval::EvalErrorKind, file: &str, span: ByteSpan) -> Diagnostic {
+    Diagnostic {
+        code: kind.code().unwrap_or("E0302").to_owned(),
+        severity: DiagnosticSeverity::Error,
+        file: file.to_owned(),
+        span,
+        message: kind.message(),
+    }
 }
 
 fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
