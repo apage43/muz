@@ -3,6 +3,7 @@
 //! `Iso` / `Proj` / `Opaque` `put` lenses.
 
 pub mod audio_inspect;
+pub mod binding;
 pub mod compiler;
 pub mod eval;
 pub mod lens;
@@ -10,6 +11,7 @@ pub mod lyrics;
 pub mod perf_meta;
 pub mod pronunciation;
 
+pub use binding::{BindIssue, PartRole};
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
 pub use lens::{
     LensPutResult, apply_change_to_source, apply_change_to_workspace, put_opaque_override,

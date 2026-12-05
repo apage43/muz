@@ -1548,18 +1548,44 @@ impl<'a> Parser<'a> {
                     self.eat_normal(SyntaxKind::Eq);
                     local_harmony = self.parse_harmony_bars();
                 }
+                // A part body holds one block of each kind; a second one would
+                // replace the first, so it is rejected instead.
                 Some(SyntaxKind::KwScore) => {
-                    score = self.parse_score_block();
+                    let block = self.parse_score_block();
+                    match (&score, &block) {
+                        (Some(_), Some(second)) => self.error(
+                            "E0109",
+                            second.span,
+                            "unexpected second `score` block inside part body",
+                        ),
+                        _ => score = block,
+                    }
                 }
                 Some(SyntaxKind::KwDrums) => {
-                    drums = self.parse_drums_block();
+                    let block = self.parse_drums_block();
+                    match (&drums, &block) {
+                        (Some(_), Some(second)) => self.error(
+                            "E0109",
+                            second.span,
+                            "unexpected second `drums` block inside part body",
+                        ),
+                        _ => drums = block,
+                    }
                 }
                 Some(SyntaxKind::KwLyrics) => {
                     self.consume_trivia();
                     self.start_node(SyntaxKind::LyricsClause);
                     self.bump_normal();
                     if let Some((text, sp)) = self.expect_string_lit() {
-                        lyrics = Some((text, sp));
+                        if lyrics.is_some() {
+                            self.error(
+                                "E0109",
+                                sp,
+                                "unexpected second `lyrics` inside part body",
+                            );
+                        } else {
+                            lyrics = Some((text, sp));
+                        }
                     }
                     self.finish_node();
                 }
