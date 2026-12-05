@@ -1,0 +1,139 @@
+//! Variations on the CLI's render fixes: section-only and named-section check
+//! scopes, and stems of a middle section in both formats.
+
+use super::*;
+
+fn read_wav(path: &Path) -> (Vec<f32>, Vec<f32>) {
+    let mut reader = hound::WavReader::open(path).unwrap();
+    let samples: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+    let left = samples.iter().step_by(2).copied().collect();
+    let right = samples.iter().skip(1).step_by(2).copied().collect();
+    (left, right)
+}
+
+fn bits(samples: &[f32]) -> Vec<u32> {
+    samples.iter().map(|s| s.to_bits()).collect()
+}
+
+/// A loud bar, a silent bar and a loud bar. One loudness floor applies to
+/// every section render and never to the full piece; another applies only to
+/// renders of `quiet`.
+const SCOPED: &str = r#"piece scoped
+meter 4/4
+tempo 120bpm
+form loud:1 quiet:1 loud:1
+
+part keys : Poly {
+  score { | c4:w | r:w | e4:w | }
+}
+track keys = keys -> synth.studio(release = 1ms) -> master
+
+check master: lufs(> -40LUFS, scope = section), lufs(< -200LUFS, scope = "quiet")
+"#;
+
+fn lufs_rows(piece: &Path, section: Option<&str>, store: &Path) -> (Vec<GateMetric>, bool) {
+    let (json, failed) = run_check_with_options(
+        piece,
+        &CheckOptions {
+            audio: true,
+            section,
+            json: true,
+            checkpoints: Checkpoints::Dir(store.to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rows: Vec<GateMetric> = serde_json::from_str(&json).unwrap();
+    (
+        rows.into_iter()
+            .filter(|m| m.target == "master" && m.gate_id == "lufs")
+            .collect(),
+        failed,
+    )
+}
+
+#[test]
+fn section_and_named_section_scopes_pick_the_renders_they_judge() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = dir.path().join("scoped.mz");
+    let store = dir.path().join("checkpoints");
+    std::fs::write(&piece, SCOPED).unwrap();
+
+    // The full piece: neither rule applies.
+    let (rows, failed) = lufs_rows(&piece, None, &store);
+    assert!(rows.is_empty(), "{rows:#?}");
+    assert!(!failed);
+
+    // `loud#2` (a repeated name): the section floor applies and passes; the
+    // rule for `quiet` does not apply.
+    let (rows, failed) = lufs_rows(&piece, Some("loud#2"), &store);
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0].section.as_deref(), Some("loud#2"));
+    assert_eq!(rows[0].severity, GateSeverity::Pass);
+    assert!(!failed);
+
+    // `quiet`: both apply; the silent section fails the floor.
+    let (rows, failed) = lufs_rows(&piece, Some("quiet"), &store);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    assert!(rows.iter().all(|r| r.section.as_deref() == Some("quiet#1")));
+    assert!(failed);
+}
+
+#[test]
+fn stems_of_a_middle_section_match_the_full_render_in_both_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = dir.path().join("scoped.mz");
+    std::fs::write(&piece, SCOPED).unwrap();
+    let checkpoints = Checkpoints::Dir(dir.path().join("checkpoints"));
+    let only = vec!["keys".to_owned(), "master".to_owned()];
+    let full_dir = dir.path().join("full");
+    run_stems(
+        &piece,
+        &StemArgs {
+            out_dir: Some(&full_dir),
+            only: &only,
+            format: StemFormat::Wav,
+            checkpoints: checkpoints.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let section_dir = dir.path().join("loud2");
+    let message = run_stems(
+        &piece,
+        &StemArgs {
+            out_dir: Some(&section_dir),
+            only: &only,
+            section: Some("loud#2"),
+            format: StemFormat::Both,
+            checkpoints,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        message.contains("1 track + 1 bus WavPack + WAV stem(s) of section `loud#2`"),
+        "{message}"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&section_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["bus_master.wav", "bus_master.wv", "keys.wav", "keys.wv"]
+    );
+    // The last section takes the piece's tail; its first 96 000 frames are
+    // the full render's frames 192 000..288 000.
+    for name in ["keys.wav", "bus_master.wav"] {
+        let full = read_wav(&full_dir.join(name));
+        let section = read_wav(&section_dir.join(name));
+        assert!(section.0.len() >= 96_000, "{name}");
+        assert_eq!(
+            bits(&section.0),
+            bits(&full.0[192_000..192_000 + section.0.len()]),
+            "{name}"
+        );
+    }
+}

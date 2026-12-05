@@ -185,3 +185,112 @@ track t = p -> click() -> out @ 0dB
         "the last section and its tail are the same frames of the full render"
     );
 }
+
+/// A short decaying impulse response.
+fn write_ir(path: &Path, level: f32) {
+    let ir: Vec<f32> = (0..2_400)
+        .map(|i| level * (-(i as f32) / 300.0).exp() * if i % 7 == 0 { 1.0 } else { -0.3 })
+        .collect();
+    muz_kernels::write_wav_stereo(path, DEFAULT_SAMPLE_RATE, &ir, &ir).unwrap();
+}
+
+fn write_tone(path: &Path, level: f32) {
+    let rate = DEFAULT_SAMPLE_RATE as f32;
+    let tone: Vec<f32> = (0..DEFAULT_SAMPLE_RATE as usize * 3)
+        .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / rate).sin() * level)
+        .collect();
+    muz_kernels::write_wav_stereo(path, DEFAULT_SAMPLE_RATE, &tone, &tone).unwrap();
+}
+
+/// Editing an SFZ include, an SFZ region's sample or a convolution impulse
+/// response at its unchanged path changes the device's source digest, and an
+/// exact section then renders from the start instead of restoring a
+/// checkpoint taken with the old file.
+#[test]
+fn sfz_includes_region_samples_and_impulse_responses_key_the_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_tone(&root.join("tone.wav"), 0.5);
+    write_ir(&root.join("room.wav"), 0.5);
+    let regions = root.join("regions.sfz");
+    std::fs::write(&regions, "<region> sample=tone.wav pitch_keycenter=57\n").unwrap();
+    std::fs::write(
+        root.join("inst.sfz"),
+        "<group> lokey=0 hikey=127\n#include \"regions.sfz\"\n",
+    )
+    .unwrap();
+    let ws = compile(
+        root,
+        "sfz.mz",
+        r#"piece sfz_assets
+meter 4/4
+tempo 120bpm
+form a:1 b:1
+
+part p : Poly {
+  score { | r:h a3~:h | a3:h r:h | }
+}
+track t = p -> sampler.sfz("inst.sfz") -> [fx.convolution("room.wav")] -> master
+"#,
+    );
+    let topo = ensure_renderable_topology(&ws);
+    let digest_of = |type_id: &str| {
+        let device = topo
+            .devices
+            .iter()
+            .find(|d| d.spec.type_id == type_id)
+            .unwrap_or_else(|| panic!("no `{type_id}`"));
+        asset_source_digest(&muz_score::resolve_device_paths(device, &ws.root_dir))
+    };
+    let sfz = digest_of("sampler.sfz");
+    let ir = digest_of("fx.convolution");
+    assert_ne!(sfz, 0);
+    assert_ne!(ir, 0);
+
+    let store = Checkpoints::Dir(root.join("checkpoints"));
+    let section = || RenderRequest::section("b", SectionMode::Exact).checkpoints(store.clone());
+    let restored = |output: &RenderOutput| {
+        matches!(
+            output.exactness,
+            Exactness::Exact {
+                from_checkpoint: Some(_)
+            }
+        )
+    };
+    let first = prepare(&ws).render(&section()).unwrap();
+    assert!(first.checkpoints_written > 0);
+    assert!(
+        peak(&first.master.0[..2_400]) > 0.01,
+        "the held note sounds"
+    );
+    assert!(restored(&prepare(&ws).render(&section()).unwrap()));
+
+    // Each edit keeps the path; the digest moves and the store is not used.
+    std::fs::write(&regions, "<region> sample=tone.wav pitch_keycenter=45\n").unwrap();
+    let sfz_after_include = digest_of("sampler.sfz");
+    assert_ne!(sfz_after_include, sfz, "an include edit");
+    assert!(
+        !restored(&prepare(&ws).render(&section()).unwrap()),
+        "restored a checkpoint of the old include"
+    );
+
+    write_tone(&root.join("tone.wav"), 0.25);
+    assert_ne!(
+        digest_of("sampler.sfz"),
+        sfz_after_include,
+        "a region sample edit"
+    );
+    assert!(!restored(&prepare(&ws).render(&section()).unwrap()));
+
+    write_ir(&root.join("room.wav"), 0.25);
+    assert_ne!(digest_of("fx.convolution"), ir, "an impulse response edit");
+    let mut prepared = prepare(&ws);
+    let full = prepared.render(&RenderRequest::full()).unwrap();
+    let after_ir = prepared.render(&section()).unwrap();
+    assert!(!restored(&after_ir), "restored a checkpoint of the old IR");
+    let len = after_ir.master.0.len();
+    assert_eq!(
+        bits(&after_ir.master.0),
+        bits(&full.master.0[96_000..96_000 + len])
+    );
+}
