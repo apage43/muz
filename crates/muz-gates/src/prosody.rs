@@ -1,7 +1,10 @@
 use crate::metric;
 use muz_perform::PerformedTone;
 use muz_score::PartScore;
-use muz_types::{CANONICAL_PPQ, FormSpine, GateMetric, GateSeverity, ScoreTick};
+use muz_types::{
+    CANONICAL_PPQ, FormSpine, GateBound, GateDetail, GateMetric, GateNote, GateSeverity,
+    GateUnevaluated, ScoreTick,
+};
 
 use muz_score::pronunciation;
 pub use muz_score::pronunciation::{WordSyllable, lookup_word_phones, word_syllables};
@@ -269,19 +272,32 @@ pub fn check_part_prosody(
     ]
 }
 
-/// Report the performed pitch nearest to or furthest beyond its range boundary.
-pub fn check_pitch_range(
-    target: &str,
-    tones: &[PerformedTone],
-    min_midi: f64,
-    max_midi: f64,
-) -> Vec<GateMetric> {
-    let check = tones
-        .iter()
-        .map(|tone| crate::range_check(tone.pitch_midi, min_midi, max_midi))
-        .min_by(|a, b| a.margin.total_cmp(&b.margin));
-    check
-        .into_iter()
-        .map(|check| check.into_metric("range", target, None))
-        .collect()
+/// Report the performed pitch nearest to or furthest beyond the bound, with the
+/// limit it is measured against. A part with no notes cannot be judged and
+/// reports a warning.
+pub fn check_pitch_range(target: &str, tones: &[PerformedTone], bound: &GateBound) -> GateMetric {
+    let worst = tones.iter().min_by(|a, b| {
+        let key = |tone: &PerformedTone| {
+            (
+                bound.admits(tone.pitch_midi),
+                bound.margin(tone.pitch_midi),
+            )
+        };
+        let (a, b) = (key(a), key(b));
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    let Some(worst) = worst else {
+        let mut empty = metric("range", target, None, 0.0, None, GateSeverity::Warn);
+        empty.detail = Some(GateDetail::Unevaluated(GateUnevaluated::NoNotes));
+        return empty;
+    };
+    let mut result = crate::bound_metric("range", target, None, worst.pitch_midi, bound);
+    if result.severity == GateSeverity::Fail {
+        result.detail = Some(GateDetail::Notes(vec![GateNote {
+            tick: worst.tick_span.start,
+            pitch_midi: worst.pitch_midi,
+            velocity: worst.velocity,
+        }]));
+    }
+    result
 }

@@ -1,5 +1,7 @@
 use super::*;
-use muz_gates::{evaluate_acoustic_gates, evaluate_static_gates_with_tracks};
+use muz_gates::{
+    AcousticCheckInput, StaticCheckInput, evaluate_acoustic_checks, evaluate_static_checks,
+};
 use muz_graph::GraphExecutor;
 use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};
 use muz_perform::{allocate_voices, lower_part, lower_to_gestures};
@@ -148,7 +150,13 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
     }
     let gates = matches!(req, DaemonRequest::RunGates { .. });
     let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
-        evaluate_static_gates_with_tracks(&topo.gates, &topo.tracks, &ws.parts, &parts, &topo.spine)
+        evaluate_static_checks(&StaticCheckInput {
+            topology: &topo,
+            parts: &ws.parts,
+            performed: &parts,
+            assertions: &ws.check_assertions,
+            root_dir: &ws.root_dir,
+        })
     } else {
         Vec::new()
     };
@@ -267,26 +275,14 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
         let _ = plugin_host.unload(handle);
     }
     if gates {
-        metrics.extend(evaluate_acoustic_gates(
-            &topo.gates,
-            "master",
+        metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+            topology: &topo,
             section,
-            &left,
-            &right,
-            RATE,
-            None,
-        ));
-        for (id, (l, r)) in stems {
-            metrics.extend(evaluate_acoustic_gates(
-                &topo.gates,
-                &id,
-                section,
-                &l,
-                &r,
-                RATE,
-                None,
-            ));
-        }
+            sample_rate: RATE,
+            master: (&left, &right),
+            stems: &stems,
+            references: &BTreeMap::new(),
+        }));
         return Ok(DaemonResponse::GateReport { revision, metrics });
     }
     let DaemonRequest::RenderTarget { out_path, .. } = req else {
@@ -374,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn check_target_resolves_track_named_prosody_and_warns_unresolved() -> Result<()> {
+    fn check_target_resolves_track_named_prosody_and_rejects_unknown_target() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("vocal_check.mz");
         std::fs::write(
@@ -392,9 +388,9 @@ part lead_vox in verse#1 : Vocal(voice = "alto", mode = Melody) {
 track vocal = lead_vox -> vocal.synth() -> master
 
 check vocal: prosody(max_phrase = 5.0s)
-check missing_trk: prosody(max_phrase = 5.0s)
 "#,
         )?;
+        let source = std::fs::read_to_string(&file)?;
         let path = file.to_string_lossy().into_owned();
         let DaemonResponse::GateReport { metrics, .. } =
             execute(dir.path(), DaemonRequest::CheckTarget { path })?
@@ -408,11 +404,14 @@ check missing_trk: prosody(max_phrase = 5.0s)
         assert_eq!(stress.severity, muz_types::GateSeverity::Warn);
         assert_eq!(stress.value, 1.0);
 
-        let unresolved = metrics
-            .iter()
-            .find(|m| m.gate_id == "target.unresolved" && m.target == "missing_trk")
-            .expect("expected target.unresolved warning for `missing_trk`");
-        assert_eq!(unresolved.severity, muz_types::GateSeverity::Warn);
+        // A check on a target that does not exist no longer compiles.
+        let typo = dir.path().join("typo_check.mz");
+        std::fs::write(
+            &typo,
+            format!("{source}check missing_trk: prosody(max_phrase = 5.0s)\n"),
+        )?;
+        let path = typo.to_string_lossy().into_owned();
+        assert!(execute(dir.path(), DaemonRequest::CheckTarget { path }).is_err());
         Ok(())
     }
 }

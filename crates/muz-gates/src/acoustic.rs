@@ -3,7 +3,16 @@ use realfft::RealFftPlanner;
 use std::cell::OnceCell;
 use std::f64::consts::{PI, SQRT_2, TAU};
 
+/// Lowest level any decibel measurement reports. Digital silence and an empty
+/// spectral band read as this floor, and a ratio is held within plus or minus
+/// it, so finite audio always measures to a finite number.
+pub const DB_FLOOR: f64 = -240.0;
+
 /// Stereo render measurements. The Welch spectrum is computed on the first band query.
+///
+/// A render with a non-finite sample, with channels of different lengths or
+/// with a zero sample rate is not measurable: [`Self::is_valid`] is false and
+/// every measurement is NaN.
 pub struct AudioMeasurements<'a> {
     pub integrated_lufs: f64,
     pub lra_lu: f64,
@@ -37,7 +46,9 @@ impl<'a> AudioMeasurements<'a> {
         if !valid {
             return measurements;
         }
-        if let Ok(mut meter) = EbuR128::new(2, sample_rate, Mode::I | Mode::LRA | Mode::TRUE_PEAK)
+        // True peak comes from `peak_4x` below, so the meter's own true-peak
+        // resampler is left off.
+        if let Ok(mut meter) = EbuR128::new(2, sample_rate, Mode::I | Mode::LRA)
             && meter.add_frames_planar_f32(&[left, right]).is_ok()
         {
             measurements.integrated_lufs = meter.loudness_global().unwrap_or(f64::NAN);
@@ -63,10 +74,17 @@ impl<'a> AudioMeasurements<'a> {
         measurements.mid_side_db = if combined_power == 0.0 {
             0.0
         } else {
-            10.0 * (mid_power / side_power).log10()
+            // A mono render has no side energy and an anti-phase one no mid energy.
+            (10.0 * (mid_power / side_power).log10()).clamp(DB_FLOOR, -DB_FLOOR)
         };
-        measurements.true_peak_dbtp = 20.0 * peak_4x(left, right, sample_peak).log10();
+        measurements.true_peak_dbtp =
+            (20.0 * peak_4x(left, right, sample_peak).log10()).max(DB_FLOOR);
         measurements
+    }
+
+    /// False when the render cannot be measured; every measurement is then NaN.
+    pub fn is_valid(&self) -> bool {
+        self.valid
     }
 
     /// Band energy in dB relative to total unweighted stereo spectral energy.
@@ -77,6 +95,7 @@ impl<'a> AudioMeasurements<'a> {
         self.spectrum
             .get_or_init(|| Spectrum::welch(self.left, self.right, self.sample_rate))
             .band_db(f64::from(low_hz), f64::from(high_hz))
+            .max(DB_FLOOR)
     }
 
     pub fn ltas_third_octave_db(&self, center_hz: f32) -> f64 {

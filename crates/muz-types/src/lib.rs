@@ -622,6 +622,80 @@ mod schema {
         Fail,
     }
 
+    /// Where a declaration was written: source file plus byte span.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct SourceLocation {
+        pub file: String,
+        pub span: ByteSpan,
+    }
+
+    /// Comparison operator of a `check <lhs> <op> <rhs>` assertion.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum GateCompareOp {
+        Eq,
+        NotEq,
+        Lt,
+        LtEq,
+        Gt,
+        GtEq,
+    }
+
+    /// Both evaluated sides of a comparison assertion, rendered as `.mz` values.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GateComparison {
+        pub op: GateCompareOp,
+        pub lhs: String,
+        pub rhs: String,
+    }
+
+    /// Why a declared rule produced no measurement.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum GateUnevaluated {
+        /// The target is not a part, track, bus or `master` of the topology.
+        UnknownTarget,
+        /// A score rule was declared on a target that has no bound part.
+        NoBoundPart,
+        /// An acoustic rule was declared on a part that does not feed exactly one track.
+        PartNotOnOneTrack,
+        /// No rendered audio was supplied for the target.
+        NotRendered,
+        /// The render holds non-finite samples or channels of different lengths.
+        InvalidAudio,
+        /// The measurement is not a finite number (for example the loudness
+        /// of silence).
+        NotFinite,
+        /// `stem_null` was declared and no reference signal was supplied.
+        NoReference,
+        /// The rule needs a `sampler.zones` instrument and the target has none.
+        NotZoneSampler,
+        /// The length of a zone's sample could not be read.
+        SampleUnreadable,
+        /// The target part has no notes.
+        NoNotes,
+    }
+
+    /// One note named by a static check result.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct GateNote {
+        pub tick: ScoreTick,
+        pub pitch_midi: f64,
+        pub velocity: f32,
+    }
+
+    /// Typed context attached to a [`GateMetric`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum GateDetail {
+        /// `check <expr>`: the optional user message and, when the expression is a
+        /// comparison, both evaluated operands.
+        Assertion {
+            message: Option<String>,
+            comparison: Option<GateComparison>,
+        },
+        Unevaluated(GateUnevaluated),
+        /// The first offending notes of a static rule, in score order.
+        Notes(Vec<GateNote>),
+    }
+
     /// Structured metric record emitted by `muz-gates`; human formatting lives in `muz-cli` / `docs`.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct GateMetric {
@@ -632,6 +706,33 @@ mod schema {
         pub baseline_delta: Option<f64>,
         pub threshold: Option<f64>,
         pub severity: GateSeverity,
+        /// Where the rule or assertion that produced this metric was declared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub location: Option<SourceLocation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<GateDetail>,
+    }
+
+    impl GateMetric {
+        /// A metric with no section, baseline delta, threshold, location or detail.
+        pub fn new(
+            gate_id: impl Into<String>,
+            target: impl Into<String>,
+            value: f64,
+            severity: GateSeverity,
+        ) -> Self {
+            Self {
+                gate_id: gate_id.into(),
+                target: target.into(),
+                section: None,
+                value,
+                baseline_delta: None,
+                threshold: None,
+                severity,
+                location: None,
+                detail: None,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -865,23 +966,186 @@ mod schema {
     /// and evaluated by `muz-gates`.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub enum GateRule {
-        Prosody { max_phrase_s: f64 },
-        PitchRange { min_midi: f64, max_midi: f64 },
+        Prosody {
+            max_phrase_s: f64,
+        },
+        PitchRange {
+            bound: GateBound,
+        },
         SampleOverrun,
-        Monophonic { max_overlap_ticks: u64 },
-        LufsRange { min_lufs: f64, max_lufs: f64 },
-        LraMax { max_lu: f64 },
-        TruePeakMax { max_dbtp: f64 },
-        CrestFactorMin { min_db: f64 },
+        Monophonic {
+            max_overlap_ticks: u64,
+        },
+        /// Every note must fall inside a zone of the target's `sampler.zones` instrument.
+        ZoneCoverage,
+        Lufs {
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
+        Lra {
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
+        TruePeak {
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
+        CrestFactor {
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
         LtasBand {
             low_hz: f32,
             high_hz: f32,
-            min_db: f64,
-            max_db: f64,
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
         },
-        MidSideRatio { min_db: f64, max_db: f64 },
-        SubMonoCorr { cutoff_hz: f32, min_corr: f64 },
-        StemNull { max_diff_db: f64 },
+        MidSideRatio {
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
+        SubMonoCorr {
+            cutoff_hz: f32,
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
+        StemNull {
+            bound: GateBound,
+            #[serde(default)]
+            scope: GateScope,
+        },
+    }
+
+    impl GateRule {
+        /// Score and performance rules, evaluated without rendering.
+        pub fn is_static(&self) -> bool {
+            matches!(
+                self,
+                Self::Prosody { .. }
+                    | Self::PitchRange { .. }
+                    | Self::SampleOverrun
+                    | Self::Monophonic { .. }
+                    | Self::ZoneCoverage
+            )
+        }
+
+        /// The render scope of an acoustic rule; `None` for static rules.
+        pub fn scope(&self) -> Option<&GateScope> {
+            match self {
+                Self::Lufs { scope, .. }
+                | Self::Lra { scope, .. }
+                | Self::TruePeak { scope, .. }
+                | Self::CrestFactor { scope, .. }
+                | Self::LtasBand { scope, .. }
+                | Self::MidSideRatio { scope, .. }
+                | Self::SubMonoCorr { scope, .. }
+                | Self::StemNull { scope, .. } => Some(scope),
+                Self::Prosody { .. }
+                | Self::PitchRange { .. }
+                | Self::SampleOverrun
+                | Self::Monophonic { .. }
+                | Self::ZoneCoverage => None,
+            }
+        }
+    }
+
+    /// The comparator written on a numeric check rule: `< x` and `<= x` are
+    /// ceilings, `> x` and `>= x` floors, `a .. b` an inclusive window.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum GateBound {
+        Ceiling { max: f64, inclusive: bool },
+        Floor { min: f64, inclusive: bool },
+        Window { min: f64, max: f64 },
+    }
+
+    impl GateBound {
+        pub const fn at_most(max: f64) -> Self {
+            Self::Ceiling {
+                max,
+                inclusive: true,
+            }
+        }
+
+        pub const fn at_least(min: f64) -> Self {
+            Self::Floor {
+                min,
+                inclusive: true,
+            }
+        }
+
+        pub const fn window(min: f64, max: f64) -> Self {
+            Self::Window { min, max }
+        }
+
+        /// Whether `value` satisfies the bound. A NaN never does.
+        pub fn admits(&self, value: f64) -> bool {
+            match *self {
+                Self::Ceiling { max, inclusive } => value < max || (inclusive && value == max),
+                Self::Floor { min, inclusive } => value > min || (inclusive && value == min),
+                Self::Window { min, max } => value >= min && value <= max,
+            }
+        }
+
+        /// The limit `value` is closest to violating.
+        pub fn nearest_limit(&self, value: f64) -> f64 {
+            match *self {
+                Self::Ceiling { max, .. } => max,
+                Self::Floor { min, .. } => min,
+                Self::Window { min, max } => {
+                    if value - min < max - value {
+                        min
+                    } else {
+                        max
+                    }
+                }
+            }
+        }
+
+        /// Signed distance from `value` to [`Self::nearest_limit`]: negative
+        /// outside the bound.
+        pub fn margin(&self, value: f64) -> f64 {
+            match *self {
+                Self::Ceiling { max, .. } => max - value,
+                Self::Floor { min, .. } => value - min,
+                Self::Window { min, max } => (value - min).min(max - value),
+            }
+        }
+    }
+
+    /// Which renders an acoustic rule applies to.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum GateScope {
+        /// Full-piece and section renders alike.
+        #[default]
+        Any,
+        /// The full-piece render only.
+        Full,
+        /// Every section render, never the full piece.
+        Section,
+        /// Renders of one section: a bare name covers all its occurrences,
+        /// `name#k` exactly one.
+        NamedSection(String),
+    }
+
+    impl GateScope {
+        /// Whether a rule with this scope applies to a render of `section`
+        /// (`None` is the full piece).
+        pub fn applies_to(&self, section: Option<&str>) -> bool {
+            match (self, section) {
+                (Self::Any, _) | (Self::Full, None) | (Self::Section, Some(_)) => true,
+                (Self::NamedSection(want), Some(got)) => {
+                    want == got || (!want.contains('#') && got.split('#').next() == Some(want))
+                }
+                (Self::Full, Some(_)) | (Self::Section | Self::NamedSection(_), None) => false,
+            }
+        }
     }
 
     pub type CheckRule = GateRule;
@@ -889,10 +1153,33 @@ mod schema {
     pub type CheckMetric = GateMetric;
     pub type CheckSeverity = GateSeverity;
 
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     pub struct GateDecl {
         pub target: String,
         pub rules: Vec<GateRule>,
+        /// Where the `check <target>:` declaration was written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub location: Option<SourceLocation>,
+        /// Source location of each entry of `rules`, index for index. Empty for
+        /// declarations that were not lowered from source.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub rule_locations: Vec<SourceLocation>,
+    }
+
+    impl GateDecl {
+        pub fn new(target: impl Into<String>, rules: Vec<GateRule>) -> Self {
+            Self {
+                target: target.into(),
+                rules,
+                location: None,
+                rule_locations: Vec::new(),
+            }
+        }
+
+        /// The location of rule `index`, falling back to the declaration's own.
+        pub fn rule_location(&self, index: usize) -> Option<&SourceLocation> {
+            self.rule_locations.get(index).or(self.location.as_ref())
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

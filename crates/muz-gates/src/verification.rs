@@ -2,7 +2,7 @@ use super::*;
 use muz_perform::lower_part;
 use muz_score::{PitchSpec, ScoreEvent, SyllableSpan, ToneAtom};
 use muz_types::{
-    CANONICAL_PPQ, DefId, Meter, ScoreTick, SectionSpine, TempoCurve, TickSpan, TieFrom,
+    CANONICAL_PPQ, DefId, GateScope, Meter, ScoreTick, SectionSpine, TempoCurve, TickSpan, TieFrom,
 };
 use std::f64::consts::{FRAC_PI_4, TAU};
 use std::time::{Duration, Instant};
@@ -166,18 +166,20 @@ fn static_declarations_use_the_target_performance_and_return_typed_results() {
     let tones = lower_part(&part, &spine).unwrap();
     let parts = BTreeMap::from([(target.clone(), part)]);
     let performed = BTreeMap::from([(target.clone(), (tones, vec![]))]);
-    let decls = [GateDecl {
+    let decls = [GateDecl::new(
         target,
-        rules: vec![
+        vec![
             GateRule::Prosody { max_phrase_s: 1.0 },
             GateRule::PitchRange {
-                min_midi: 66.0,
-                max_midi: 72.0,
+                bound: GateBound::window(66.0, 72.0),
             },
             GateRule::SampleOverrun,
-            GateRule::TruePeakMax { max_dbtp: -1.0 },
+            GateRule::TruePeak {
+                bound: GateBound::at_most(-1.0),
+                scope: GateScope::Any,
+            },
         ],
-    }];
+    )];
     let metrics = evaluate_static_gates(&decls, &parts, &performed, &spine);
     assert_eq!(metrics.len(), 6);
     let range = find(&metrics, "range");
@@ -185,9 +187,12 @@ fn static_declarations_use_the_target_performance_and_return_typed_results() {
         (range.value, range.threshold, range.severity),
         (65.0, Some(66.0), GateSeverity::Fail)
     );
+    // This entry point has no devices, so the rule reports that it cannot run.
+    let overrun = find(&metrics, "sample.overrun");
+    assert_eq!(overrun.severity, GateSeverity::Warn);
     assert_eq!(
-        find(&metrics, "sample.overrun").severity,
-        GateSeverity::Info
+        overrun.detail,
+        Some(GateDetail::Unevaluated(GateUnevaluated::NotZoneSampler))
     );
 }
 
@@ -234,7 +239,8 @@ fn stereo_sine_has_expected_lufs_lra_crest_and_mid_side() {
     );
     assert!(audio.lra_lu.abs() < 0.1);
     assert!((audio.crest_db - 3.0103).abs() < 0.001);
-    assert_eq!(audio.mid_side_db, f64::INFINITY);
+    // No side energy: the ratio is held at the measurement ceiling.
+    assert_eq!(audio.mid_side_db, -DB_FLOOR);
 }
 
 #[test]
@@ -293,46 +299,55 @@ fn sub_correlation_filters_treble_and_stem_null_measures_rms_residual() {
 fn acoustic_declarations_match_target_and_apply_each_threshold() {
     let wave = sine(1000.0, 0.1, RATE as usize / 2);
     let right = vec![0.0; wave.len()];
+    let scope = GateScope::Any;
     let decls = [
-        GateDecl {
-            target: "other".into(),
-            rules: vec![GateRule::SampleOverrun],
-        },
-        GateDecl {
-            target: "mix".into(),
-            rules: vec![
-                GateRule::LufsRange {
-                    min_lufs: -24.0,
-                    max_lufs: -22.0,
+        GateDecl::new("other", vec![GateRule::SampleOverrun]),
+        GateDecl::new(
+            "mix",
+            vec![
+                GateRule::Lufs {
+                    bound: GateBound::window(-24.0, -22.0),
+                    scope: scope.clone(),
                 },
-                GateRule::LraMax { max_lu: 0.5 },
-                GateRule::TruePeakMax { max_dbtp: -21.0 },
-                GateRule::CrestFactorMin { min_db: 5.0 },
+                GateRule::Lra {
+                    bound: GateBound::at_most(0.5),
+                    scope: scope.clone(),
+                },
+                GateRule::TruePeak {
+                    bound: GateBound::at_most(-21.0),
+                    scope: scope.clone(),
+                },
+                GateRule::CrestFactor {
+                    bound: GateBound::at_least(5.0),
+                    scope: scope.clone(),
+                },
                 GateRule::LtasBand {
                     low_hz: 800.0,
                     high_hz: 1250.0,
-                    min_db: -1.0,
-                    max_db: 0.0,
+                    bound: GateBound::window(-1.0, 0.0),
+                    scope: scope.clone(),
                 },
                 GateRule::LtasBand {
                     low_hz: 4000.0,
                     high_hz: 8000.0,
-                    min_db: -6.0,
-                    max_db: 0.0,
+                    bound: GateBound::window(-6.0, 0.0),
+                    scope: scope.clone(),
                 },
                 GateRule::MidSideRatio {
-                    min_db: -1.0,
-                    max_db: 1.0,
+                    bound: GateBound::window(-1.0, 1.0),
+                    scope: scope.clone(),
                 },
                 GateRule::SubMonoCorr {
                     cutoff_hz: 150.0,
-                    min_corr: 0.9,
+                    bound: GateBound::at_least(0.9),
+                    scope: scope.clone(),
                 },
                 GateRule::StemNull {
-                    max_diff_db: -120.0,
+                    bound: GateBound::at_most(-120.0),
+                    scope,
                 },
             ],
-        },
+        ),
     ];
     let metrics = evaluate_acoustic_gates(
         &decls,
@@ -439,12 +454,12 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
         syllables: Vec::new(),
     };
     let ok_tones = lower_part(&ok_part, &spine).unwrap();
-    let decls = [GateDecl {
-        target: "bass".into(),
-        rules: vec![GateRule::Monophonic {
+    let decls = [GateDecl::new(
+        "bass",
+        vec![GateRule::Monophonic {
             max_overlap_ticks: 30_000,
         }],
-    }];
+    )];
     let metrics = evaluate_static_gates(
         &decls,
         &BTreeMap::from([("bass".into(), ok_part.clone())]),
@@ -568,35 +583,26 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
             extra_sends: Vec::new(),
         },
     ];
+    let compass = GateRule::PitchRange {
+        bound: GateBound::window(60.0, 72.0),
+    };
     let decls = vec![
-        GateDecl {
-            target: "vocal".into(),
-            rules: vec![
-                GateRule::Prosody { max_phrase_s: 5.0 },
-                GateRule::PitchRange {
-                    min_midi: 60.0,
-                    max_midi: 72.0,
-                },
-            ],
-        },
-        // Unresolved unknown target with static rule -> Warn
-        GateDecl {
-            target: "ghost_track".into(),
-            rules: vec![GateRule::Prosody { max_phrase_s: 5.0 }],
-        },
-        // Track binding with no part_id -> Warn
-        GateDecl {
-            target: "empty_trk".into(),
-            rules: vec![GateRule::PitchRange {
-                min_midi: 60.0,
-                max_midi: 72.0,
-            }],
-        },
+        GateDecl::new(
+            "vocal",
+            vec![GateRule::Prosody { max_phrase_s: 5.0 }, compass.clone()],
+        ),
+        // Unknown target with a score rule -> Fail
+        GateDecl::new("ghost_track", vec![GateRule::Prosody { max_phrase_s: 5.0 }]),
+        // Track binding with no part_id -> Fail
+        GateDecl::new("empty_trk", vec![compass]),
         // Acoustic-only bus check must NOT trigger `target.unresolved`
-        GateDecl {
-            target: "master".into(),
-            rules: vec![GateRule::TruePeakMax { max_dbtp: -1.0 }],
-        },
+        GateDecl::new(
+            "master",
+            vec![GateRule::TruePeak {
+                bound: GateBound::at_most(-1.0),
+                scope: GateScope::Any,
+            }],
+        ),
     ];
 
     let metrics = evaluate_static_gates_with_tracks(
@@ -624,9 +630,17 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
         .filter(|m| m.gate_id == "target.unresolved")
         .collect();
     assert_eq!(unresolved.len(), 2);
-    assert!(unresolved.iter().all(|m| m.severity == GateSeverity::Warn));
+    assert!(unresolved.iter().all(|m| m.severity == GateSeverity::Fail));
     assert_eq!(unresolved[0].target, "ghost_track");
+    assert_eq!(
+        unresolved[0].detail,
+        Some(GateDetail::Unevaluated(GateUnevaluated::UnknownTarget))
+    );
     assert_eq!(unresolved[1].target, "empty_trk");
+    assert_eq!(
+        unresolved[1].detail,
+        Some(GateDetail::Unevaluated(GateUnevaluated::NoBoundPart))
+    );
 
     // 2. Aligned English `lyrics "mu-sic"` (stressed Downbeat -> unstressed Offbeat) passes
     //    with `compared_stress=true` (Pass, NOT Info), and explicit stress-tagged lyrics

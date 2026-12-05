@@ -2,8 +2,8 @@ mod render_profile;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use muz_gates::{
-    AudioMeasurements, attach_baseline_deltas, evaluate_acoustic_gates,
-    evaluate_static_gates_with_tracks,
+    AcousticCheckInput, AudioMeasurements, StaticCheckInput, attach_baseline_deltas,
+    evaluate_acoustic_checks, evaluate_static_checks,
 };
 use muz_graph::{GraphExecutor, StereoBuffer};
 use muz_interchange::{InterchangeError, export_dawproject, export_smf};
@@ -506,6 +506,11 @@ fn compile_warning_metrics(warnings: &[Diagnostic]) -> Vec<GateMetric> {
                 baseline_delta: None,
                 threshold: Some(0.0),
                 severity: GateSeverity::Warn,
+                location: Some(muz_types::SourceLocation {
+                    file: d.file.clone(),
+                    span: d.span,
+                }),
+                detail: None,
             }
         })
         .collect()
@@ -527,13 +532,13 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         performed_by_part.insert(part_id.clone(), (tones, allocs));
     }
 
-    let mut metrics = evaluate_static_gates_with_tracks(
-        &topo.gates,
-        &topo.tracks,
-        &ws.parts,
-        &performed_by_part,
-        &topo.spine,
-    );
+    let mut metrics = evaluate_static_checks(&StaticCheckInput {
+        topology: &topo,
+        parts: &ws.parts,
+        performed: &performed_by_part,
+        assertions: &ws.check_assertions,
+        root_dir: &ws.root_dir,
+    });
     append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
 
     if !run_audio {
@@ -621,26 +626,16 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     )?;
     drop(prepared);
 
-    metrics.extend(evaluate_acoustic_gates(
-        &topo.gates,
-        "master",
-        resolved_section,
-        &master_l,
-        &master_r,
-        DEFAULT_SAMPLE_RATE,
-        None,
-    ));
-    for (track_id, (sl, sr)) in &stems {
-        metrics.extend(evaluate_acoustic_gates(
-            &topo.gates,
-            track_id,
-            resolved_section,
-            sl,
-            sr,
-            DEFAULT_SAMPLE_RATE,
-            None,
-        ));
-    }
+    // `stems` holds track outputs only: a rule on a bus fails as `target.unresolved`
+    // until bus outputs are captured into it under their bus ids.
+    metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+        topology: &topo,
+        section: resolved_section,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        master: (&master_l, &master_r),
+        stems: &stems,
+        references: &BTreeMap::new(),
+    }));
 
     // Always append core master acoustic telemetry rows so engineers have full visibility
     let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
@@ -652,6 +647,8 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         baseline_delta: None,
         threshold: None,
         severity: GateSeverity::Info,
+        location: None,
+        detail: None,
     };
     for (gid, val) in [
         ("telemetry.lufs", meas.integrated_lufs),
@@ -804,6 +801,8 @@ fn append_monophonic_static_checks(
                 baseline_delta: None,
                 threshold: Some(max_overlap_ticks as f64),
                 severity,
+                location: None,
+                detail: None,
             });
         }
     }
@@ -3422,12 +3421,12 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
                 syllables: Vec::new(),
             },
         );
-        let decls = vec![GateDecl {
-            target: "mono_lead".to_owned(),
-            rules: vec![GateRule::Monophonic {
+        let decls = vec![GateDecl::new(
+            "mono_lead",
+            vec![GateRule::Monophonic {
                 max_overlap_ticks: 120_000,
             }],
-        }];
+        )];
         let mut metrics = Vec::new();
         append_monophonic_static_checks(&decls, &[], &parts, &mut metrics);
         assert_eq!(metrics.len(), 1);
