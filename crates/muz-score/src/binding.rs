@@ -812,6 +812,21 @@ impl Scopes {
             if let Some(spine_key) = &input.implicit_spine
                 && let Some(target) = out.modules.get(spine_key)
             {
+                // The spine's declarations are part of every project file, so
+                // a file cannot quietly declare the same name again.
+                for (name, spine_kind) in target.exports() {
+                    if let Some(Binding::Own { kind, span, .. }) = scope.names.get(name) {
+                        issues.push(
+                            BindIssue::DuplicateName {
+                                name: name.clone(),
+                                first_kind: spine_kind.noun(),
+                                second_kind: kind.noun(),
+                                first_file: Some(spine_key.clone()),
+                            }
+                            .diagnostic(&input.key, *span),
+                        );
+                    }
+                }
                 import_into(&mut scope, spine_key, target);
             }
             // A part shares the project's namespace with the values of every

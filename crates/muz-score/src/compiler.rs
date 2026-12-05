@@ -1374,11 +1374,19 @@ fn compile_pass(
         })
         .collect();
     let scopes = Scopes::build(&module_inputs, &mut diagnostics);
+    // Parts read as values anywhere: by other parts, `let`s, checks or routing.
+    let mut parts_read: BTreeSet<String> = BTreeSet::new();
     for input in &module_inputs {
         for item in input.items {
             let mut free = FreeVars::default();
             free.item(item);
             scopes.check_uses(&input.key, &free, &mut diagnostics);
+            parts_read.extend(
+                free.names
+                    .keys()
+                    .filter(|n| scopes.reads_part(&input.key, n))
+                    .cloned(),
+            );
         }
     }
     let dep_graph = DepGraph::build(&scopes, &module_inputs);
@@ -1883,14 +1891,6 @@ fn compile_pass(
     // A later declaration of a part may read what the part holds so far.
     for (name, needs) in &mut part_needs {
         needs.parts.remove(name);
-    }
-    // Parts read as values by other parts or by `let` bindings.
-    let mut parts_read: BTreeSet<String> = BTreeSet::new();
-    for needs in part_needs.values() {
-        parts_read.extend(needs.parts.iter().cloned());
-    }
-    for (_, _, needs) in &deferred_lets {
-        parts_read.extend(needs.parts.iter().cloned());
     }
 
     let mut state = PartLowering {

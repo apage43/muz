@@ -95,6 +95,25 @@ fn spine_bindings_survive_a_use_in_the_spine() {
 }
 
 #[test]
+fn a_file_cannot_declare_a_spine_name_again() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "spine.mz", SHARED_SPINE);
+    write(
+        dir.path(),
+        "bass.mz",
+        "let riff = score { | e2:w | }\npart bass in a : Mono = riff\n",
+    );
+    for target in [dir.path().to_path_buf(), dir.path().join("bass.mz")] {
+        let diags = compile_target(&target).unwrap_err();
+        let d = diags.iter().find(|d| d.code == "E0367").expect("E0367");
+        assert!(
+            d.message.contains("`riff`") && d.message.contains("spine.mz"),
+            "{d:?}"
+        );
+    }
+}
+
+#[test]
 fn a_part_is_a_value_in_every_file_whatever_the_load_order() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spine.mz", "piece order\nmeter 4/4\nform a:1\n");
@@ -486,8 +505,10 @@ fn a_part_nothing_plays_is_a_warning() {
          part spare : Poly { score { | c4:w | } }\n\
          part motif : Poly { score { | c4:w | } }\n\
          part answer : Poly = motif.transpose(7st)\n\
+         part guide : Poly { score { | c4:w | } }\n\
          track t = lead -> synth.studio() -> master\n\
-         track u = answer -> synth.studio() -> master\n",
+         track u = answer -> synth.studio() -> master\n\
+         check len(notes(guide)) == 1\n",
     )
     .expect("compiles");
     let unrouted: Vec<&str> = ws
