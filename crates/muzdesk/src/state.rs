@@ -19,7 +19,8 @@ use crate::player::BounceClip;
 use crate::theme;
 use crate::vocals::{DeskVocals, extract_vocals};
 use crate::watcher::{WatchEvent, WorkspaceWatcher};
-use muz_kb::{KeyboardEvent, KeyboardState};
+use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions, MidiInputRouter, MidiRoute};
+use crate::midi_input::{MidiInputEvent, MidiInputLink};
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
     ShmTelemetrySnapshot, SketchCoordinateSpace,
@@ -53,6 +54,9 @@ pub struct DeskLaunchOptions {
     pub silent: bool,
     pub viewport: (u32, u32),
     pub scale: f32,
+    /// Hardware MIDI input for the keyboard path. Off unless set; refused in silent,
+    /// check-render and check-engine runs.
+    pub midi_input: Option<MidiInputOptions>,
 }
 
 impl Default for DeskLaunchOptions {
@@ -65,6 +69,7 @@ impl Default for DeskLaunchOptions {
             silent: false,
             viewport: (1680, 980),
             scale: 1.0,
+            midi_input: None,
         }
     }
 }
@@ -79,6 +84,7 @@ impl DeskLaunchOptions {
             silent: true,
             viewport: (width, height),
             scale: 1.0,
+            midi_input: None,
         }
     }
 
@@ -91,6 +97,7 @@ impl DeskLaunchOptions {
             silent: true,
             viewport: (1680, 980),
             scale: 1.0,
+            midi_input: None,
         }
     }
 
@@ -106,6 +113,11 @@ impl DeskLaunchOptions {
 
     pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
         self.viewport = (width, height);
+        self
+    }
+
+    pub fn with_midi_input(mut self, midi: MidiInputOptions) -> Self {
+        self.midi_input = Some(midi);
         self
     }
 }
@@ -1181,6 +1193,15 @@ pub struct DeskState {
     pub keyboard: KeyboardState,
     pub qwerty_armed: bool,
     pub noodle: NoodleBuffer,
+    /// Hardware MIDI input the session asked for; opened by `start_runtime`, never in a
+    /// silent session.
+    pub midi_input_request: Option<MidiInputOptions>,
+    /// The running hardware MIDI input, when one is open.
+    pub midi_input: Option<MidiInputLink>,
+    /// Routes hardware MIDI messages onto the keyboard path (sustain, retrigger, all-off).
+    pub midi_router: MidiInputRouter,
+    /// Hardware MIDI messages the keyboard path has no use for (pitch bend, other controllers).
+    pub midi_ignored: u64,
     /// Tracks whose compiled score notes are silenced while keeping their instrument, FX,
     /// sends, and live auditioning active (live play-through / noodling over the band).
     pub score_muted_tracks: BTreeSet<String>,
@@ -1576,6 +1597,10 @@ impl DeskState {
             sketch_marquee: None,
             sketch_marquee_base: Vec::new(),
             keyboard,
+            midi_input_request: None,
+            midi_input: None,
+            midi_router: MidiInputRouter::default(),
+            midi_ignored: 0,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
             score_muted_tracks: BTreeSet::new(),
@@ -1666,7 +1691,8 @@ impl DeskState {
                 }
             }
         }
-        self.restart_watcher(waker);
+        self.restart_watcher(waker.clone());
+        self.ensure_midi_input(waker);
     }
 
     pub fn restart_watcher(&mut self, waker: Option<Waker>) {
@@ -1696,6 +1722,8 @@ impl DeskState {
 
     pub fn shutdown(&mut self) {
         self.cancel_active_bg_job();
+        let _ = self.midi_router.release_all();
+        self.midi_input = None;
         if let Some(eng) = self.engine.take() {
             eng.shutdown();
         }
@@ -4770,7 +4798,99 @@ impl DeskState {
 
     pub fn panic_audition(&mut self) {
         let _ = self.keyboard.release_all();
+        let _ = self.midi_router.release_all();
+        self.keyboard.external_held.clear();
         self.noodle.panic(self.engine.as_ref());
+    }
+
+    // ---- Hardware MIDI Input ----
+
+    /// Open the hardware MIDI input the session asked for, unless one is already open.
+    /// A silent session never opens it; asking for it there is reported, not ignored.
+    pub fn ensure_midi_input(&mut self, waker: Option<Waker>) {
+        let Some(req) = self.midi_input_request.clone() else {
+            return;
+        };
+        if self.midi_input.is_some() {
+            return;
+        }
+        if self.silent {
+            self.midi_input_request = None;
+            self.set_error("Hardware MIDI input is off in a silent session");
+            return;
+        }
+        match MidiInputLink::open(&req, waker) {
+            Ok(link) => {
+                self.midi_router = MidiInputRouter::new(req.channel);
+                self.set_status(format!("MIDI input from {}", link.sources().join(", ")));
+                self.midi_input = Some(link);
+            }
+            Err(e) => {
+                self.midi_input_request = None;
+                self.set_error(e.to_string());
+            }
+        }
+    }
+
+    /// Route everything the hardware MIDI input queued onto the keyboard path. Returns
+    /// `true` when anything arrived.
+    pub fn poll_midi_input(&mut self) -> bool {
+        let Some(link) = self.midi_input.clone() else {
+            return false;
+        };
+        let events = link.drain();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            match ev {
+                MidiInputEvent::Message(msg) => match self.midi_router.route(msg) {
+                    MidiRoute::Events(kb_events) => {
+                        for kb in kb_events {
+                            self.play_midi_keyboard_event(kb);
+                        }
+                    }
+                    MidiRoute::OtherChannel => {}
+                    MidiRoute::Unsupported(msg) => {
+                        self.midi_ignored += 1;
+                        if self.midi_ignored == 1 {
+                            let kind = match msg {
+                                muz_kb::MidiMsg::PitchBend { .. } => "pitch bend".to_owned(),
+                                muz_kb::MidiMsg::Cc { controller, .. } => {
+                                    format!("controller {controller}")
+                                }
+                                _ => "message".to_owned(),
+                            };
+                            self.set_status(format!(
+                                "MIDI {kind} is not played by the desk keyboard"
+                            ));
+                        }
+                    }
+                },
+                MidiInputEvent::Failed(e) => {
+                    for kb in self.midi_router.release_all() {
+                        self.play_midi_keyboard_event(kb);
+                    }
+                    self.midi_input = None;
+                    self.midi_input_request = None;
+                    self.set_error(format!(
+                        "MIDI input stopped: {} failed (errno {})",
+                        e.func, e.errno
+                    ));
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    fn play_midi_keyboard_event(&mut self, ev: KeyboardEvent) {
+        match ev {
+            KeyboardEvent::NoteOn { pitch, .. } => self.keyboard.set_external_note(pitch, true),
+            KeyboardEvent::NoteOff { pitch } => self.keyboard.set_external_note(pitch, false),
+            KeyboardEvent::SustainPedal { .. } => {}
+        }
+        self.handle_kb_event(ev);
     }
 
     // ---- Sketch Controls ----
@@ -5537,6 +5657,11 @@ pub fn setup(s: &mut DeskState, waker: Waker) {
 /// `.muzdesk/` rescan, and 60fps audio telemetry.
 pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     let mut structural_change = false;
+
+    // 0. Route hardware MIDI input onto the keyboard path
+    if s.poll_midi_input() {
+        structural_change = true;
+    }
 
     // 1. Drain background worker completions (PieceCompiled, EngineLoadReady, Freeze, Render & Play, Measure CPU, A/B/X, Vocals)
     if s.poll_background_jobs() {

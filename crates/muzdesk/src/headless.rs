@@ -158,6 +158,10 @@ pub(crate) fn render_check_png_with(
 /// Run the full headless `--check-engine --silent` verification suite on `NullSink`
 /// (zero GUI windows, zero `/dev/snd` file descriptors).
 pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
+    ensure!(
+        opts.midi_input.is_none(),
+        "hardware MIDI input needs a live session; it is off with --check-engine"
+    );
     let target = opts.project_path.as_deref().map(Path::new);
     let (ws, _, _) = compile_default_or_target(target);
     let piece_name = ws.topology.piece_name.clone();

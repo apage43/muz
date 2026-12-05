@@ -1,11 +1,22 @@
 //! Embedded QWERTY piano & isomorphic performance keyboard controller,
 //! `FormSpine` scale/chord guide, visual key-cap layout model, Rune UI strip,
-//! and optional ALSA MIDI sequencer helper for `mz desk`.
+//! device-free MIDI decoding and routing, and optional ALSA MIDI sequencer helper for
+//! `mz desk`.
 
 pub mod keyboard;
 #[cfg(feature = "alsa-midi")]
 pub mod midi;
+pub mod midi_route;
 pub mod ui;
+
+pub use midi_route::{
+    MidiChannelFilter, MidiConnect, MidiInputOptions, MidiInputRouter, MidiMsg, MidiRoute,
+    MidiSourcePort, decode_raw_bytes,
+};
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod D_desk_midi_tests;
 
 pub use keyboard::{
     BaseOctave, ChordLatch, DEFAULT_BASE_OCTAVE, ISO_KEYS, InputOutcome, KeyCapLayout, KeyCapRect,

@@ -5,109 +5,17 @@
 //! `MidiIn::open` only in live interactive sessions.
 
 use crate::keyboard::{KeyboardEvent, VelocityLayer};
+use crate::midi_route::control_change;
+pub use crate::midi_route::{MidiMsg, MidiSourcePort, decode_raw_bytes};
+use alsa::Direction;
+use alsa::poll::Descriptors;
 use alsa::seq::{
     Addr, ClientIter, EvCtrl, EvNote, Event, EventType, PortCap, PortIter, PortSubscribe,
     PortSubscribeIter, PortType, QuerySubsType, Seq,
 };
 use std::ffi::CString;
-
-/// Decoded MIDI 1.0 channel message for external controller interchange.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MidiMsg {
-    NoteOn {
-        channel: u8,
-        pitch: u8,
-        velocity: u8,
-    },
-    NoteOff {
-        channel: u8,
-        pitch: u8,
-    },
-    Cc {
-        channel: u8,
-        controller: u8,
-        value: u8,
-    },
-    PitchBend {
-        channel: u8,
-        value: i16,
-    },
-    AllNotesOff {
-        channel: u8,
-    },
-}
-
-impl From<KeyboardEvent> for MidiMsg {
-    fn from(ev: KeyboardEvent) -> Self {
-        match ev {
-            KeyboardEvent::NoteOn { pitch, velocity } => Self::NoteOn {
-                channel: 0,
-                pitch,
-                velocity,
-            },
-            KeyboardEvent::NoteOff { pitch } => Self::NoteOff { channel: 0, pitch },
-            KeyboardEvent::SustainPedal { down } => Self::Cc {
-                channel: 0,
-                controller: 64,
-                value: if down { 127 } else { 0 },
-            },
-        }
-    }
-}
-
-/// Decode a raw MIDI 1.0 channel message packet (`2..=3` bytes) into a [`MidiMsg`].
-pub fn decode_raw_bytes(bytes: &[u8]) -> Option<MidiMsg> {
-    let status = *bytes.first()?;
-    if !(0x80..0xF0).contains(&status) {
-        return None;
-    }
-    let kind = status & 0xF0;
-    let channel = status & 0x0F;
-    let d1 = (*bytes.get(1)?) & 0x7F;
-    let d2 = bytes.get(2).copied().unwrap_or(0) & 0x7F;
-    match kind {
-        0x80 => Some(MidiMsg::NoteOff { channel, pitch: d1 }),
-        0x90 => {
-            if bytes.len() < 3 {
-                return None;
-            }
-            if d2 == 0 {
-                Some(MidiMsg::NoteOff { channel, pitch: d1 })
-            } else {
-                Some(MidiMsg::NoteOn {
-                    channel,
-                    pitch: d1,
-                    velocity: d2,
-                })
-            }
-        }
-        0xB0 => {
-            if bytes.len() < 3 {
-                return None;
-            }
-            if d1 == 120 || d1 == 123 {
-                Some(MidiMsg::AllNotesOff { channel })
-            } else {
-                Some(MidiMsg::Cc {
-                    channel,
-                    controller: d1,
-                    value: d2,
-                })
-            }
-        }
-        0xE0 => {
-            if bytes.len() < 3 {
-                return None;
-            }
-            let raw = ((d2 as i16) << 7) | (d1 as i16);
-            Some(MidiMsg::PitchBend {
-                channel,
-                value: raw - 8192,
-            })
-        }
-        _ => None,
-    }
-}
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Decode an ALSA sequencer [`Event`] into a [`MidiMsg`].
 pub fn decode_alsa_event(ev: &Event<'_>) -> Option<MidiMsg> {
@@ -139,15 +47,7 @@ pub fn decode_alsa_event(ev: &Event<'_>) -> Option<MidiMsg> {
             let channel = ctrl.channel & 0x0f;
             let controller = (ctrl.param & 0x7f) as u8;
             let value = ctrl.value.clamp(0, 127) as u8;
-            if controller == 120 || controller == 123 {
-                Some(MidiMsg::AllNotesOff { channel })
-            } else {
-                Some(MidiMsg::Cc {
-                    channel,
-                    controller,
-                    value,
-                })
-            }
+            Some(control_change(channel, controller, value))
         }
         EventType::Pitchbend => {
             let ctrl = ev.get_data::<EvCtrl>()?;
@@ -413,5 +313,158 @@ impl MidiIn {
             }
         }
         out
+    }
+
+    /// Readable sequencer ports of other clients (keyboards, controllers, software
+    /// sources), sorted by name. Listing opens nothing beyond this client's own sequencer.
+    pub fn sources(&self) -> Vec<MidiSourcePort> {
+        let mut out = Vec::new();
+        for client in ClientIter::new(&self.seq) {
+            let id = client.get_client();
+            if id == self.dest.client || id == 0 {
+                continue;
+            }
+            for port in PortIter::new(&self.seq, id) {
+                let cap = port.get_capability();
+                if !cap.contains(PortCap::READ | PortCap::SUBS_READ)
+                    || cap.contains(PortCap::NO_EXPORT)
+                {
+                    continue;
+                }
+                out.push(MidiSourcePort {
+                    client: id,
+                    port: port.get_port(),
+                    name: format!(
+                        "{} - {}",
+                        client.get_name().unwrap_or("MIDI"),
+                        port.get_name().unwrap_or("Output")
+                    ),
+                    hardware: port.get_type().contains(PortType::HARDWARE),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Subscribe this input port to `source`, so its events arrive here.
+    pub fn connect_from(&self, source: &MidiSourcePort) -> alsa::Result<()> {
+        let sub = PortSubscribe::empty()?;
+        sub.set_sender(Addr {
+            client: source.client,
+            port: source.port,
+        });
+        sub.set_dest(self.dest);
+        self.seq.subscribe_port(&sub)
+    }
+
+    /// Move this port onto a reader thread that waits on the sequencer and hands every
+    /// decoded message to `on_event`. The thread stops when the returned [`MidiReader`] is
+    /// dropped (within [`READER_WAKE_MS`]), or after reporting a sequencer failure.
+    pub fn spawn_reader<F>(self, mut on_event: F) -> std::io::Result<MidiReader>
+    where
+        F: FnMut(MidiReaderEvent) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let label = self.label();
+        let thread = std::thread::Builder::new()
+            .name("mz-midi-in".into())
+            .spawn(move || {
+                let mut fds = match (&self.seq, Some(Direction::Capture)).get() {
+                    Ok(fds) if !fds.is_empty() => fds,
+                    Ok(_) => {
+                        on_event(MidiReaderEvent::Failed(MidiReaderError {
+                            func: "snd_seq_poll_descriptors",
+                            errno: 0,
+                        }));
+                        return;
+                    }
+                    Err(e) => {
+                        on_event(MidiReaderEvent::Failed(MidiReaderError::from_alsa(&e)));
+                        return;
+                    }
+                };
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match alsa::poll::poll(&mut fds, READER_WAKE_MS) {
+                        Ok(0) => {}
+                        Ok(_) => {
+                            for msg in self.poll() {
+                                on_event(MidiReaderEvent::Message(msg));
+                            }
+                        }
+                        Err(e) if e.errno() == EINTR => {}
+                        Err(e) => {
+                            on_event(MidiReaderEvent::Failed(MidiReaderError::from_alsa(&e)));
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(MidiReader {
+            stop,
+            thread: Some(thread),
+            label,
+        })
+    }
+}
+
+/// Linux `EINTR`: a wait interrupted by a signal is retried, not reported.
+const EINTR: i32 = 4;
+
+/// How long the reader thread waits on the sequencer before rechecking its stop flag.
+pub const READER_WAKE_MS: i32 = 50;
+
+/// A sequencer failure that ended a [`MidiReader`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiReaderError {
+    pub func: &'static str,
+    pub errno: i32,
+}
+
+impl MidiReaderError {
+    fn from_alsa(e: &alsa::Error) -> Self {
+        Self {
+            func: e.func(),
+            errno: e.errno(),
+        }
+    }
+}
+
+/// What a [`MidiReader`] thread reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiReaderEvent {
+    Message(MidiMsg),
+    /// The sequencer failed; the reader has stopped.
+    Failed(MidiReaderError),
+}
+
+/// A running [`MidiIn`] reader thread; dropping it stops and joins the thread.
+pub struct MidiReader {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    label: String,
+}
+
+impl MidiReader {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl std::fmt::Debug for MidiReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MidiReader")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MidiReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }

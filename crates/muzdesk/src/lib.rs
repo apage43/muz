@@ -12,6 +12,7 @@ pub mod engine;
 pub mod headless;
 pub mod keys;
 pub mod lanes_view;
+pub mod midi_input;
 pub mod library;
 pub mod mix;
 pub mod mixer_view;
@@ -28,6 +29,7 @@ pub mod vocals;
 pub mod watcher;
 pub mod widgets;
 
+pub use muz_kb::{MidiConnect, MidiInputOptions};
 pub use headless::{
     EngineCheckReport, RenderBackend, RenderReport, count_dev_snd_fds, render_check_png,
     run_check_engine,
@@ -43,12 +45,16 @@ use std::path::Path;
 
 /// Entry point invoked by `mz desk`.
 pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
+    let silent = opts.silent || opts.check_render_out.is_some() || opts.check_engine;
+    if opts.midi_input.is_some() && silent {
+        anyhow::bail!(
+            "hardware MIDI input needs a live session; it is off with --silent, --check-render and --check-engine"
+        );
+    }
     if opts.check_engine {
         let _ = run_check_engine(&opts)?;
         return Ok(None);
     }
-
-    let silent = opts.silent || opts.check_render_out.is_some();
     if opts.check_render_out.is_some() {
         let state =
             DeskState::load_default_or_path(opts.project_path.as_deref().map(Path::new), silent);
@@ -56,8 +62,9 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
         return Ok(Some(report));
     }
 
-    let state =
+    let mut state =
         DeskState::load_shell_for_interactive(opts.project_path.as_deref().map(Path::new), silent);
+    state.midi_input_request = opts.midi_input.clone();
     let (w, h) = opts.viewport;
     let init_state = state;
     let spec = rune::AppSpec::<DeskState> {
@@ -84,6 +91,10 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod D_desk_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod D_desk_live_tests;
 
 #[cfg(test)]
 mod tests {
