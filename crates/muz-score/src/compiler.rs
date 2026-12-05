@@ -26,8 +26,8 @@ use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
     DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
     GateDecl as TypeGateDecl, KeySignature, LocalTonalScope, Meter, NodeId, PICKUP_SECTION,
-    PICKUP_SECTION_ID, ParamIdx, ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology,
-    SourceLocation, StrumDirection, TempoCurve, TickSpan, TrackBinding, VoiceMode,
+    PICKUP_SECTION_ID, ParamIdx, ScoreTick, SectionSpine, SendRoute, SessionTopology,
+    SourceLocation, TempoCurve, TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -3758,8 +3758,6 @@ fn lower_part_body(
     // The caller reports the clause's errors once per declaration; a section that recurs
     // would otherwise repeat them for every occurrence.
     let (with, _) = eval_with_clause(body, mod_key, eval);
-    let strum = with.strum;
-    let default_gate = with.gate.unwrap_or(0.92);
     perf.modifiers = with.modifiers;
     vocal_opts.merge_from(&with.vocal_opts);
 
@@ -3780,7 +3778,7 @@ fn lower_part_body(
     // pattern value and placed side by side.
     let blocks = (body.score.iter().map(Ok)).chain(body.drums.iter().map(Err));
     for block in blocks {
-        let mut frame = ScoreFrame::placed(grid, default_gate, strum);
+        let mut frame = ScoreFrame::placed(grid);
         let (read, src, kind) = match block {
             Ok(score) => (
                 eval.eval_score_block_framed(score, &BTreeMap::new(), &mut frame),
@@ -3958,8 +3956,6 @@ fn lower_part_body(
 /// The evaluated `with` clause of one part or override body.
 #[derive(Default)]
 struct WithClause {
-    strum: Option<(StrumDirection, Seconds)>,
-    gate: Option<f32>,
     modifiers: Vec<PerformModifier>,
     /// Source span of the item each modifier came from, parallel to `modifiers`.
     spans: Vec<ByteSpan>,
@@ -4008,33 +4004,15 @@ fn collect_modifier_value(val: Value, clause: &mut WithClause) -> Result<(), Mod
     match val {
         Value::Modifier(m) => {
             m.check()?;
-            match &m {
-                PerformModifier::Strum { direction, step_s } => {
-                    clause.strum = Some((*direction, Seconds(*step_s)));
-                }
-                PerformModifier::Gate { ratio } => {
-                    // A block's notes are lowered within their written length.
-                    if !(0.05..=1.0).contains(ratio) {
-                        return Err(ModifierError::OutOfRange {
-                            modifier: "gate",
-                            arg: "ratio",
-                            value: *ratio,
-                            min: 0.05,
-                            max: 1.0,
-                        });
-                    }
-                    clause.gate = Some(*ratio as f32);
-                }
-                PerformModifier::Vibrato {
-                    rate_hz,
-                    depth_cents,
-                    delay_s,
-                } => {
-                    clause.vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
-                    clause.vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
-                    clause.vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
-                }
-                _ => {}
+            if let PerformModifier::Vibrato {
+                rate_hz,
+                depth_cents,
+                delay_s,
+            } = &m
+            {
+                clause.vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
+                clause.vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
+                clause.vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
             }
             clause.modifiers.push(m);
         }
@@ -5840,7 +5818,6 @@ fn split_kit_part_by_pads(
         at: ScoreTick,
         dur: ScoreTick,
         gate: f32,
-        strum: Option<(StrumDirection, Seconds)>,
         tone: ToneAtom,
     }
 
@@ -5856,8 +5833,8 @@ fn split_kit_part_by_pads(
             at,
             dur,
             tones,
-            strum,
             gate,
+            ..
         } = ev;
         for tone in tones {
             let midi = match tone.pitch {
@@ -5873,7 +5850,6 @@ fn split_kit_part_by_pads(
                         at: *at,
                         dur: *dur,
                         gate: *gate,
-                        strum: *strum,
                         tone: tone.clone(),
                     });
                 }
@@ -5918,7 +5894,6 @@ fn split_kit_part_by_pads(
             at: it.at,
             dur: it.dur,
             tones: vec![it.tone],
-            strum: it.strum,
             gate: it.gate,
         });
     }

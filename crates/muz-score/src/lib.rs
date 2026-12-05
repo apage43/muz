@@ -29,14 +29,14 @@ pub use lens::{
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use memo::{CompileSession, RecompileReport, RecomputedBody, RecomputedPatch};
 pub use perf_meta::{
-    CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
+    ArgUnit, CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
     NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    articulation_effect, expression_lane_slot,
+    articulation_effect, expression_lane_slot, readable_number,
 };
 
 use muz_types::{
     BoundaryPolicy, ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError,
-    OccurrencePath, ScoreTick, Seconds, SemanticHash, StrumDirection, TickSpan, TieFrom,
+    OccurrencePath, ScoreTick, SemanticHash, TickSpan, TieFrom,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -174,7 +174,6 @@ pub enum ScoreEvent {
         at: ScoreTick,
         dur: ScoreTick,
         tones: Vec<ToneAtom>,
-        strum: Option<(StrumDirection, Seconds)>,
         gate: f32,
     },
 }
@@ -194,7 +193,6 @@ impl ScoreEvent {
                 at,
                 dur,
                 tones,
-                strum,
                 gate,
             } => {
                 mix(&voicing_id.0.to_le_bytes());
@@ -226,13 +224,6 @@ impl ScoreEvent {
                         mix(&tie.prev_tone.0.to_le_bytes());
                         mix(&tie.glide.0.to_bits().to_le_bytes());
                     }
-                }
-                if let Some((dir, s)) = strum {
-                    mix(&[match dir {
-                        StrumDirection::Down => 1,
-                        StrumDirection::Up => 2,
-                    }]);
-                    mix(&s.0.to_bits().to_le_bytes());
                 }
                 mix(&gate.to_bits().to_le_bytes());
             }
@@ -2547,7 +2538,6 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             glide_s: 0.0,
             slur,
             tie: false,
-            strum: None,
             express: BTreeMap::new(),
             cc: Vec::new(),
             bend: None,

@@ -6,7 +6,7 @@
 
 use super::errors::EvalErrorKind;
 use super::{DimHint, Evaluator, Value};
-use crate::perf_meta::PerformModifier;
+use crate::perf_meta::{ArgUnit, PerformModifier};
 use muz_types::{CANONICAL_PPQ, StrumDirection};
 use std::collections::BTreeMap;
 
@@ -28,6 +28,7 @@ pub const MODIFIER_NAMES: &[&str] = &[
     "vibrato",
     "slur",
     "accent_bar_start",
+    "smooth_velocity",
 ];
 
 /// What a modifier or pattern-builder argument means.
@@ -59,6 +60,19 @@ impl Arg {
             Self::Semitones => "an interval (`st`) or a plain number of semitones",
             Self::Ratio(..) => "a ratio (`%`) or a plain number",
             Self::Count(..) => "a whole number",
+        }
+    }
+
+    /// How a value read as this kind of argument is shown in a message.
+    fn unit(self) -> ArgUnit {
+        match self {
+            Self::Seconds => ArgUnit::Seconds,
+            Self::Beats => ArgUnit::Beats,
+            Self::Hz => ArgUnit::Hz,
+            Self::Cents => ArgUnit::Cents,
+            Self::Semitones => ArgUnit::Semitones,
+            Self::Ratio(..) => ArgUnit::Plain,
+            Self::Count(..) => ArgUnit::Whole,
         }
     }
 }
@@ -355,7 +369,7 @@ impl Evaluator {
         if !in_range {
             let (min, max) = match arg {
                 Arg::Ratio(min, max) | Arg::Count(min, max) => (min, max),
-                _ => (f64::MIN, f64::MAX),
+                _ => (f64::NEG_INFINITY, f64::INFINITY),
             };
             return self.fail(EvalErrorKind::ArgumentRange {
                 callee: callee.to_owned(),
@@ -363,6 +377,7 @@ impl Evaluator {
                 value: read,
                 min,
                 max,
+                unit: arg.unit(),
             });
         }
         Ok(read)
@@ -413,6 +428,102 @@ impl Evaluator {
             .collect()
     }
 
+    /// `strum`: a direction (`up`, `down`) and a step time, each at most once. Written
+    /// positionally the direction comes first (`strum(up 4ms)`, `strum(down, 4ms)`,
+    /// `strum(4ms)`); by keyword as `direction`/`dir` and `step`/`time`. Anything else,
+    /// such as a second step time or a number where the direction goes, is an error.
+    fn build_strum(
+        &mut self,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+    ) -> Result<PerformModifier, String> {
+        const N: &str = "strum";
+        let as_direction = |v: &Value| match v.as_str() {
+            Some("up") => Some(StrumDirection::Up),
+            Some("down") => Some(StrumDirection::Down),
+            _ => None,
+        };
+        let mut direction: Option<StrumDirection> = None;
+        let mut step: Option<f64> = None;
+        let given: Vec<&Value> = pos.iter().filter(|v| !matches!(v, Value::Null)).collect();
+        match given.as_slice() {
+            [] => {}
+            [only] => match as_direction(only) {
+                Some(d) => direction = Some(d),
+                None if matches!(only, Value::Num { .. }) => {
+                    step = Some(self.modifier_number(N, "step", only, Arg::Seconds)?);
+                }
+                None => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: N.to_owned(),
+                        name: "direction".to_owned(),
+                        expected: "`up`, `down` or a step time",
+                        found: only.type_name(),
+                    });
+                }
+            },
+            [first, second] => {
+                let Some(d) = as_direction(first) else {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: N.to_owned(),
+                        name: "direction".to_owned(),
+                        expected: "`up` or `down` before the step time",
+                        found: first.type_name(),
+                    });
+                };
+                direction = Some(d);
+                if !matches!(second, Value::Num { .. }) {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: N.to_owned(),
+                        name: "step".to_owned(),
+                        expected: Arg::Seconds.expected(),
+                        found: second.type_name(),
+                    });
+                }
+                step = Some(self.modifier_number(N, "step", second, Arg::Seconds)?);
+            }
+            _ => {
+                return self.fail(EvalErrorKind::TooManyArguments {
+                    callee: N.to_owned(),
+                    max: 2,
+                    found: given.len(),
+                });
+            }
+        }
+        if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["direction", "dir"]) {
+            if direction.is_some() {
+                return self.fail(EvalErrorKind::DuplicateArgument {
+                    callee: N.to_owned(),
+                    name: arg.to_owned(),
+                });
+            }
+            match as_direction(v) {
+                Some(d) => direction = Some(d),
+                None => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: N.to_owned(),
+                        name: arg.to_owned(),
+                        expected: "`up` or `down`",
+                        found: v.type_name(),
+                    });
+                }
+            }
+        }
+        if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["step", "time"]) {
+            if step.is_some() {
+                return self.fail(EvalErrorKind::DuplicateArgument {
+                    callee: N.to_owned(),
+                    name: arg.to_owned(),
+                });
+            }
+            step = Some(self.modifier_number(N, arg, v, Arg::Seconds)?);
+        }
+        Ok(PerformModifier::Strum {
+            direction: direction.unwrap_or(StrumDirection::Down),
+            step_s: step.unwrap_or(0.004),
+        })
+    }
+
     pub(super) fn build_modifier(
         &mut self,
         name: &str,
@@ -435,50 +546,7 @@ impl Evaluator {
                     0.92,
                 )?,
             },
-            "strum" => {
-                let mut direction = StrumDirection::Down;
-                let mut step_s = 0.004;
-                let as_direction = |v: &Value| match v.as_str() {
-                    Some("up") => Some(StrumDirection::Up),
-                    Some("down") => Some(StrumDirection::Down),
-                    _ => None,
-                };
-                for v in pos {
-                    match (as_direction(v), v) {
-                        (Some(d), _) => direction = d,
-                        (None, Value::Num { .. }) => {
-                            step_s = self.modifier_number(n, "step", v, Arg::Seconds)?;
-                        }
-                        (None, Value::Null) => {}
-                        (None, other) => {
-                            return self.fail(EvalErrorKind::ArgumentType {
-                                callee: n.to_owned(),
-                                name: "argument".to_owned(),
-                                expected: "`up`, `down` or a step time",
-                                found: other.type_name(),
-                            });
-                        }
-                    }
-                }
-                if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["direction", "dir"])
-                {
-                    match as_direction(v) {
-                        Some(d) => direction = d,
-                        None => {
-                            return self.fail(EvalErrorKind::ArgumentType {
-                                callee: n.to_owned(),
-                                name: arg.to_owned(),
-                                expected: "`up` or `down`",
-                                found: v.type_name(),
-                            });
-                        }
-                    }
-                }
-                if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["step", "time"]) {
-                    step_s = self.modifier_number(n, arg, v, Arg::Seconds)?;
-                }
-                PerformModifier::Strum { direction, step_s }
-            }
+            "strum" => self.build_strum(pos, named)?,
             "humanize" => PerformModifier::Humanize {
                 timing_s: self.modifier_value(
                     n,
@@ -756,6 +824,10 @@ impl Evaluator {
             "accent_bar_start" => PerformModifier::AccentBarStart {
                 boost: self.modifier_value(n, pos, named, Some(0), &["boost"], LEVEL, 0.12)? as f32,
             },
+            "smooth_velocity" => PerformModifier::SmoothVelocity {
+                weight: self.modifier_value(n, pos, named, Some(0), &["weight"], LEVEL, 0.5)?
+                    as f32,
+            },
             other => unreachable!("`{other}` is listed in MODIFIER_NAMES"),
         };
         // What the performance layer cannot honour as written (a zero grid,
@@ -768,12 +840,14 @@ impl Evaluator {
                 value,
                 min,
                 max,
+                unit,
             }) => self.fail(EvalErrorKind::ArgumentRange {
                 callee: modifier.to_owned(),
                 name: arg.to_owned(),
                 value,
                 min,
                 max,
+                unit,
             }),
             Err(other) => Err(other.to_string()),
         }

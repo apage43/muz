@@ -131,7 +131,6 @@ fn more_simultaneous_notes_than_voices_is_reported_and_stays_inside_the_cap() {
                 velocity: 0.8,
                 tie_from: None,
             }],
-            strum: None,
             gate: 1.0,
         })
         .collect();

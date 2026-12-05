@@ -46,12 +46,13 @@ fn a_non_modifier_inside_a_with_list_is_an_error() {
 
 #[test]
 fn block_gate_and_ratio_ranges_are_errors() {
-    // A block gate beyond the written length is the clause's own range check.
-    for with in ["gate(120%)", "gate(3%)"] {
-        let found = errors(&part_with(with));
-        assert_eq!(found, [("E0358".to_owned(), with.to_owned())], "`{with}`");
+    // A gate has one range wherever it is written: 1% to 200% of the written length.
+    for with in ["gate(120%)", "gate(3%)", "gate(200%)"] {
+        assert_eq!(errors(&part_with(with)), [], "`{with}`");
     }
     for with in [
+        "gate(300%)",
+        "gate(0.5%)",
         "humanize(vel = 200%)",
         "flam(30ms, -10%)",
         "humanize(seed = 1.5)",

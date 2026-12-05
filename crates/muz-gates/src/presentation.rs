@@ -15,8 +15,6 @@ pub enum GateUnit {
     /// A level or level ratio, dB.
     Db,
     Seconds,
-    /// Score ticks (`muz_types::CANONICAL_PPQ` per quarter note).
-    Ticks,
     /// A MIDI note number.
     MidiPitch,
     /// A count of notes.
@@ -43,7 +41,7 @@ fn gate_unit(gate_id: &str, target: &str) -> GateUnit {
         "crest" | "ms_ratio" | "stem_null" | "telemetry.crest_db" | "telemetry.mid_side_db" => {
             GateUnit::Db
         }
-        "monophonic" => GateUnit::Ticks,
+        "monophonic" => GateUnit::Seconds,
         "range" => GateUnit::MidiPitch,
         "prosody.max_phrase" | "prosody.consonant_cluster" => GateUnit::Seconds,
         "prosody.stress_meter" | "prosody.syllable_coda" => GateUnit::Count,
@@ -75,7 +73,7 @@ mod tests {
         assert_eq!(unit("ltas.2000-4000", "master"), GateUnit::Db);
         assert_eq!(unit("telemetry.ltas_2k_4k_db", "master"), GateUnit::Db);
         assert_eq!(unit("sub_mono_corr", "master"), GateUnit::Scalar);
-        assert_eq!(unit("monophonic", "lead"), GateUnit::Ticks);
+        assert_eq!(unit("monophonic", "lead"), GateUnit::Seconds);
         assert_eq!(unit("range", "lead"), GateUnit::MidiPitch);
         assert_eq!(unit("sample.overrun", "lead"), GateUnit::Notes);
         assert_eq!(unit("sample.overrun", "lead:voice#0"), GateUnit::Seconds);

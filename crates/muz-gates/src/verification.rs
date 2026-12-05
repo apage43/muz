@@ -48,7 +48,6 @@ fn vocal_fixture(bars: i64, word: &str) -> (PartScore, FormSpine) {
                     velocity: 1.0,
                     tie_from: None,
                 }],
-                strum: None,
                 gate: 1.0,
             });
             part.syllables.push(SyllableSpan {
@@ -435,7 +434,6 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
                     velocity: 0.8,
                     tie_from: None,
                 }],
-                strum: None,
                 gate: 1.0,
             },
             ScoreEvent::Voicing {
@@ -448,7 +446,6 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
                     velocity: 0.8,
                     tie_from: None,
                 }],
-                strum: None,
                 gate: 1.0,
             },
         ],
@@ -467,9 +464,15 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
         &BTreeMap::from([("bass".into(), (ok_tones, vec![]))]),
         &spine,
     );
+    // Overlaps and their tolerance are performed seconds: a beat is 0.5 s at 120 bpm.
+    let seconds = |ticks: i64| ticks as f64 / CANONICAL_PPQ as f64 * 0.5;
     let m = find(&metrics, "monophonic");
     assert_eq!(m.severity, GateSeverity::Pass);
-    assert_eq!(m.value, 20_000.0);
+    assert!((m.value - seconds(20_000)).abs() < 1e-9, "{m:?}");
+    assert!(
+        (m.threshold.unwrap() - seconds(30_000)).abs() < 1e-9,
+        "{m:?}"
+    );
 
     // Excessive overlap (240,000 ticks > 30,000) -> Fail
     let mut bad_part = ok_part;
@@ -483,7 +486,6 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
             velocity: 0.8,
             tie_from: None,
         }],
-        strum: None,
         gate: 1.0,
     });
     let bad_tones = lower_part(&bad_part, &spine).unwrap();
@@ -495,7 +497,10 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
     );
     let bm = find(&bad_metrics, "monophonic");
     assert_eq!(bm.severity, GateSeverity::Fail);
-    assert_eq!(bm.value, (CANONICAL_PPQ / 2) as f64);
+    assert!(
+        (bm.value - seconds(CANONICAL_PPQ / 2)).abs() < 1e-9,
+        "{bm:?}"
+    );
 }
 
 #[test]
@@ -532,7 +537,6 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
                 velocity: 0.9,
                 tie_from: None,
             }],
-            strum: None,
             gate: 1.0,
         },
         ScoreEvent::Voicing {
@@ -545,7 +549,6 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
                 velocity: 0.9,
                 tie_from: None,
             }],
-            strum: None,
             gate: 1.0,
         },
     ];

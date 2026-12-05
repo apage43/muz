@@ -20,7 +20,7 @@
 use crate::{PartClock, PerformedTone, ToneTable};
 use muz_score::perform_fn::FnFault;
 use muz_score::{
-    ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
+    ArgUnit, ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
 };
 use muz_types::{DefId, FormSpine, GestureKind, ScoreTick, Seconds, TieFrom};
 use std::collections::BTreeMap;
@@ -452,6 +452,14 @@ pub enum PerformOp {
     Sort {
         key: Column,
     },
+    /// Stable sort that gathers the rows sharing an `id` (groups in the order of their
+    /// first row) and orders each group by the stored column `key`, highest first when
+    /// `descending`.
+    Group {
+        id: IdColumn,
+        key: Column,
+        descending: bool,
+    },
     /// Replaces every row with `copies` copies of it, numbered by [`Column::Copy`].
     Expand {
         copies: u16,
@@ -464,6 +472,7 @@ impl PerformOp {
         match self {
             Self::Kernel(k) => k.label,
             Self::Sort { .. } => "sort",
+            Self::Group { .. } => "group",
             Self::Expand { .. } => "expand",
         }
     }
@@ -529,6 +538,14 @@ pub enum PerformError {
         fault: FnFault,
         tone_id: DefId,
     },
+    /// The op `op` left the note `tone_id` with a time (`field`: its onset or note-off)
+    /// that is not finite or lies further than [`MAX_PERFORMED_S`] from the start.
+    TimeOutOfRange {
+        op: &'static str,
+        tone_id: DefId,
+        field: &'static str,
+        value_s: f64,
+    },
 }
 
 impl PerformError {
@@ -554,6 +571,7 @@ impl PerformError {
             Self::Lower(_) => "E0517",
             Self::Modifier(e) => e.code(),
             Self::OnsetBeforeStart { .. } => "E0518",
+            Self::TimeOutOfRange { .. } => "E0519",
             Self::Fault { .. } => "E0555",
         }
     }
@@ -601,7 +619,17 @@ impl std::fmt::Display for PerformError {
                 modifier, onset_s, ..
             } => write!(
                 f,
-                "`{modifier}` moves a note to {onset_s:.3} s, before the start of the piece"
+                "`{modifier}` moves a note to {}, before the start of the piece",
+                ArgUnit::Seconds.show(*onset_s)
+            ),
+            Self::TimeOutOfRange {
+                op, field, value_s, ..
+            } => write!(
+                f,
+                "`{op}` moves a note's {field} to {}; a performed time must be finite and \
+                 within {} of the start",
+                ArgUnit::Seconds.show(*value_s),
+                ArgUnit::Seconds.show(MAX_PERFORMED_S)
             ),
         }
     }
@@ -632,6 +660,14 @@ pub enum PerformWarning {
         modifier: Option<usize>,
         warning: Box<PerformWarning>,
     },
+    /// Notes that start at or after `end_s`, where the render stops (the end of the form
+    /// plus its tail; `explicit_tail` when the piece declares one), and so are never
+    /// heard. `notes` holds `(tone_id, pitch_midi, onset_s)` of each, in onset order.
+    PastEnd {
+        notes: Vec<(DefId, f64, f64)>,
+        end_s: f64,
+        explicit_tail: bool,
+    },
 }
 
 impl PerformWarning {
@@ -639,6 +675,7 @@ impl PerformWarning {
         match self {
             Self::ClampedAtStart { .. } => "W0358",
             Self::VoiceStolen { .. } => "W0359",
+            Self::PastEnd { .. } => "W0357",
             Self::InClause { warning, .. } => warning.code(),
         }
     }
@@ -668,9 +705,68 @@ impl std::fmt::Display for PerformWarning {
                 crate::DEFAULT_MAX_VOICES
             ),
             Self::InClause { warning, .. } => warning.fmt(f),
+            Self::PastEnd {
+                notes,
+                end_s,
+                explicit_tail,
+            } => {
+                let count = notes.len();
+                write!(
+                    f,
+                    "{count} note{} start{} after the render ends at {} (the end of the form \
+                     plus {}) and {} never heard: ",
+                    if count == 1 { "" } else { "s" },
+                    if count == 1 { "s" } else { "" },
+                    ArgUnit::Seconds.show(*end_s),
+                    if *explicit_tail {
+                        "its `tail`".to_owned()
+                    } else {
+                        format!(
+                            "the default tail of {}",
+                            ArgUnit::Seconds.show(muz_types::DEFAULT_TAIL_SECONDS)
+                        )
+                    },
+                    if count == 1 { "is" } else { "are" },
+                )?;
+                for (i, (_, pitch, onset_s)) in notes.iter().take(MAX_NAMED_NOTES).enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(
+                        f,
+                        "{} at {}",
+                        pitch_name(*pitch),
+                        ArgUnit::Seconds.show(*onset_s)
+                    )?;
+                }
+                if count > MAX_NAMED_NOTES {
+                    write!(f, " and {} more", count - MAX_NAMED_NOTES)?;
+                }
+                Ok(())
+            }
         }
     }
 }
+
+/// Most notes a [`PerformWarning::PastEnd`] names.
+const MAX_NAMED_NOTES: usize = 3;
+
+/// A MIDI pitch as a note name (`C4`, `F#2`), or the number when it is not a key.
+fn pitch_name(midi: f64) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let key = midi.round();
+    if (key - midi).abs() > 1e-6 || !(0.0..=127.0).contains(&key) {
+        return format!("MIDI {}", muz_score::readable_number(midi));
+    }
+    let key = key as i64;
+    format!("{}{}", NAMES[(key % 12) as usize], key / 12 - 1)
+}
+
+/// Furthest from the start of the piece any performed onset or note-off may lie: a day.
+/// A modifier that moves a note further (or to a time that is not finite) is an error.
+pub const MAX_PERFORMED_S: f64 = 86_400.0;
 
 /// Largest amount by which a timing push may be cut short at the start of the piece.
 /// A micro-timing push on the first downbeat saturates at time zero (and is reported as a
@@ -1084,7 +1180,7 @@ impl PerformProgram {
                     let mut defined = after_init;
                     self.verify_section(&k.finish, Section::Finish, &mut defined, &mut globals)?;
                 }
-                PerformOp::Sort { key } => {
+                PerformOp::Sort { key } | PerformOp::Group { key, .. } => {
                     if !key.is_stored() {
                         return Err(PerformError::InvalidOperand { op: op.name() });
                     }
@@ -1248,17 +1344,36 @@ impl PerformProgram {
                     ran.map_err(|e| (origin, e))?
                 }
                 PerformOp::Sort { key } => {
-                    let keys: Vec<f64> = match key {
-                        Column::Onset => table.onset.clone(),
-                        Column::Release => table.release.clone(),
-                        Column::Pitch => table.pitch.clone(),
-                        Column::Velocity => table.velocity.iter().map(|&v| v.into()).collect(),
-                        Column::TickStart => table.tick_start.iter().map(|t| t.0 as f64).collect(),
-                        Column::TickEnd => table.tick_end.iter().map(|t| t.0 as f64).collect(),
-                        _ => unreachable!("verified sort key"),
-                    };
+                    let keys = sort_keys(table, *key);
                     let mut order: Vec<usize> = (0..table.len()).collect();
                     order.sort_by(|&a, &b| keys[a].total_cmp(&keys[b]));
+                    table.permute(&order);
+                    run.copy = order.iter().map(|&i| run.copy[i]).collect();
+                }
+                PerformOp::Group {
+                    id,
+                    key,
+                    descending,
+                } => {
+                    let keys = sort_keys(table, *key);
+                    let ids = match id {
+                        IdColumn::Tone => &table.tone_id,
+                        IdColumn::Voicing => &table.voicing_id,
+                    };
+                    // Each group sorts where its first row stands.
+                    let mut first: BTreeMap<DefId, usize> = BTreeMap::new();
+                    for (row, group) in ids.iter().enumerate() {
+                        first.entry(*group).or_insert(row);
+                    }
+                    let mut order: Vec<usize> = (0..table.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        let by_key = keys[a].total_cmp(&keys[b]);
+                        first[&ids[a]].cmp(&first[&ids[b]]).then(if *descending {
+                            by_key.reverse()
+                        } else {
+                            by_key
+                        })
+                    });
                     table.permute(&order);
                     run.copy = order.iter().map(|&i| run.copy[i]).collect();
                 }
@@ -1282,6 +1397,7 @@ impl PerformProgram {
                     run.copy = copy;
                 }
             }
+            check_times(table, op.name()).map_err(|e| (origin, e))?;
         }
         Ok(())
     }
@@ -1317,11 +1433,43 @@ impl PerformProgram {
     }
 }
 
+/// The values of a stored column, as `f64`s, for a sort.
+fn sort_keys(table: &ToneTable, key: Column) -> Vec<f64> {
+    match key {
+        Column::Onset => table.onset.clone(),
+        Column::Release => table.release.clone(),
+        Column::Pitch => table.pitch.clone(),
+        Column::Velocity => table.velocity.iter().map(|&v| v.into()).collect(),
+        Column::TickStart => table.tick_start.iter().map(|t| t.0 as f64).collect(),
+        Column::TickEnd => table.tick_end.iter().map(|t| t.0 as f64).collect(),
+        _ => unreachable!("verified sort key"),
+    }
+}
+
+/// Refuses a row whose onset or note-off `op` left non-finite or beyond
+/// [`MAX_PERFORMED_S`], so that a runaway modifier is an error instead of a note that is
+/// silently never heard.
+fn check_times(table: &ToneTable, op: &'static str) -> Result<(), PerformError> {
+    let columns = [("onset", &table.onset), ("note-off", &table.release)];
+    for (field, column) in columns {
+        if let Some(row) = column
+            .iter()
+            .position(|t| !(t.is_finite() && t.abs() <= MAX_PERFORMED_S))
+        {
+            return Err(PerformError::TimeOutOfRange {
+                op,
+                tone_id: table.tone_id[row],
+                field,
+                value_s: column[row],
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Lowers one `with` clause to a program, in written order. `ordinal_base` numbers the
 /// clause's modifiers for the ids of tones they add.
 ///
-/// Strum and gate are not lowered: they shape the written voicings and are applied (by
-/// [`crate::builtin::voicing`]) when the score is lowered to tones.
 pub fn lower_modifiers(
     modifiers: &[PerformModifier],
     ordinal_base: u64,
@@ -1345,7 +1493,15 @@ fn lower_modifiers_located(
         let ordinal = ordinal_base + index as u64;
         let lowered_from = ops.len();
         match m {
-            PerformModifier::Strum { .. } | PerformModifier::Gate { .. } => {}
+            PerformModifier::Strum { direction, step_s } => {
+                ops.extend(builtin::strum(*direction, *step_s));
+            }
+            PerformModifier::Gate { ratio } => ops.push(builtin::gate(*ratio)),
+            PerformModifier::SmoothVelocity { weight } => {
+                // Neighbours in time, whatever order earlier modifiers left the tones in.
+                ops.push(builtin::sort_by_onset());
+                ops.push(builtin::smooth_velocity(*weight));
+            }
             PerformModifier::Humanize {
                 timing_s,
                 velocity,

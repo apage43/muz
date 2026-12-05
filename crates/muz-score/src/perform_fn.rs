@@ -191,7 +191,12 @@ impl std::fmt::Display for FnFault {
             Self::PowDomain => f.write_str("`pow` of a negative base with a fractional exponent"),
             Self::Overflow => f.write_str("a result too large to represent"),
             Self::ClampBounds => f.write_str("`clamp` with its lower bound above the upper"),
-            Self::MissingNote(offset) => write!(f, "`notes[i {offset:+}]` is past the last note"),
+            Self::MissingNote(offset) if *offset < 0 => write!(
+                f,
+                "`notes[i - {}]` is before the first note",
+                offset.unsigned_abs()
+            ),
+            Self::MissingNote(offset) => write!(f, "`notes[i + {offset}]` is past the last note"),
             Self::NotFinite(field) => write!(f, "`{}` that is not finite", field.name()),
             Self::VelocityRange => f.write_str("a velocity outside 0 to 1"),
             Self::ReleaseBeforeOnset => f.write_str("a note-off before its onset"),

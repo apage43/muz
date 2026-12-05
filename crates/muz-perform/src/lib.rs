@@ -1,11 +1,12 @@
 //! Layer `P` (`muz-perform`): lowers `PartScore` + `FormSpine` into continuous
-//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier, and
-//! the gate and strum of the written voicings, is lowered to a [`PerformProgram`]: register
-//! code with a statically bounded neighbour radius over a columnar [`ToneTable`] (see
-//! [`program`] and [`builtin`]). Voices are allocated deterministically.
+//! `PerformedTone` and sample-accurate `GestureEvent` streams. Every `with` modifier
+//! (`gate` and `strum` included, in their written place), and the written timing of the
+//! voicings, is lowered to a [`PerformProgram`]: register code with a statically bounded
+//! neighbour radius over a columnar [`ToneTable`] (see [`program`] and [`builtin`]).
+//! Voices are allocated deterministically.
 
 use muz_score::{PartScore, ScoreEvent, resolve_pitch};
-use muz_types::{DefId, FormSpine, Seconds, StrumDirection, TickSpan, TieFrom};
+use muz_types::{DefId, FormSpine, Seconds, TickSpan, TieFrom};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,8 +26,8 @@ pub struct PerformedTone {
 
 pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, &'static str> {
     let mut tones_out = Vec::new();
-    // Per row: the gate, the rank in its strum, and the strum step.
-    let (mut gates, mut ranks, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+    // The written gate of each row.
+    let mut gates = Vec::new();
     for ev in &part.events {
         match ev {
             ScoreEvent::Voicing {
@@ -34,7 +35,6 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                 at,
                 dur,
                 tones,
-                strum,
                 gate,
             } => {
                 let full_end = at.checked_add(*dur)?;
@@ -47,14 +47,8 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                     ));
                 }
                 resolved.sort_by(|a, b| a.1.total_cmp(&b.1));
-                if let Some((StrumDirection::Up, _)) = strum {
-                    resolved.reverse();
-                }
-                let step_s = strum.map_or(0.0, |(_, s)| s.0);
-                for (rank, (t, pitch_midi)) in resolved.into_iter().enumerate() {
+                for (t, pitch_midi) in resolved {
                     gates.push(f64::from(*gate));
-                    ranks.push(rank as f64);
-                    steps.push(step_s);
                     tones_out.push(PerformedTone {
                         tone_id: t.id,
                         voicing_id: *voicing_id,
@@ -77,7 +71,7 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
     }
     if !tones_out.is_empty() {
         let mut consts = Vec::new();
-        let shape = builtin::voicing(&gates, &ranks, &steps, &mut consts);
+        let shape = builtin::voicing(&gates, &mut consts);
         PerformProgram::new(vec![shape], consts)
             .execute(
                 &mut tones_out,
@@ -138,6 +132,7 @@ pub fn lower_part_performed(
     tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
     let voices = allocate_voices_with(&tones, &VoicePolicy::default());
     let mut warnings = outcome.warnings;
+    warnings.extend(past_end(&tones, spine));
     warnings.extend(
         voices
             .stolen
@@ -155,6 +150,26 @@ pub fn lower_part_performed(
         tone_meta,
         extra_gestures: outcome.extra_gestures,
         warnings,
+    })
+}
+
+/// The notes of `tones` (in onset order) that start where the render of the piece has
+/// already stopped: at or after the end of the form plus its tail (the declared `tail`, or
+/// [`muz_types::DEFAULT_TAIL_SECONDS`]).
+fn past_end(tones: &[PerformedTone], spine: &FormSpine) -> Option<PerformWarning> {
+    let form_end = spine.sections.last()?.span.end;
+    let explicit = spine.tail_s.filter(|t| t.is_finite() && *t >= 0.0);
+    let end_s =
+        spine.ticks_to_seconds(form_end).0 + explicit.unwrap_or(muz_types::DEFAULT_TAIL_SECONDS);
+    let notes: Vec<_> = tones
+        .iter()
+        .filter(|t| t.onset.0 >= end_s)
+        .map(|t| (t.tone_id, t.pitch_midi, t.onset.0))
+        .collect();
+    (!notes.is_empty()).then_some(PerformWarning::PastEnd {
+        notes,
+        end_s,
+        explicit_tail: explicit.is_some(),
     })
 }
 
@@ -240,6 +255,10 @@ fn warning_source(
         PerformWarning::VoiceStolen { tone_id, by, .. } => perf
             .source_of(*tone_id)
             .or_else(|| perf.source_of(*by))
+            .map(|s| (s.file.clone(), s.span)),
+        PerformWarning::PastEnd { notes, .. } => notes
+            .iter()
+            .find_map(|(tone_id, ..)| perf.source_of(*tone_id))
             .map(|s| (s.file.clone(), s.span)),
     }
 }
@@ -430,7 +449,6 @@ mod tests {
                             tie_from: None,
                         },
                     ],
-                    strum: Some((StrumDirection::Down, Seconds(0.004))),
                     gate: 1.0,
                 },
                 ScoreEvent::Voicing {
@@ -466,7 +484,6 @@ mod tests {
                             }),
                         },
                     ],
-                    strum: Some((StrumDirection::Down, Seconds(0.004))),
                     gate: 0.9,
                 },
             ],

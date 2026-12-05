@@ -83,7 +83,6 @@ fn a_note_tied_into_the_span_is_an_incoming_sustain() {
         at: ScoreTick(at),
         dur: ScoreTick(bar),
         tones: vec![tone(id, tie)],
-        strum: None,
         gate: 1.0,
     };
     // `b4~:w | b4:w`: two events, the second tied from the first.

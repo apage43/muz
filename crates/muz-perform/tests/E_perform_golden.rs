@@ -267,6 +267,9 @@ fn write_part(out: &mut String, name: &str, part: &PerformedPart) {
                 format!("clamped {modifier} {lost_s:?}")
             }
             muz_perform::PerformWarning::VoiceStolen { at_s, .. } => format!("stolen {at_s:?}"),
+            muz_perform::PerformWarning::PastEnd { ref notes, .. } => {
+                format!("past end {}", notes.len())
+            }
             muz_perform::PerformWarning::InClause { .. } => unreachable!("cause"),
         };
         writeln!(out, "  warning {w}").unwrap();

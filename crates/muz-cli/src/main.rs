@@ -16,7 +16,7 @@ use muz_interchange::{
     DawProjectOptions, InterchangeError, export_dawproject_performed, export_smf_performed,
 };
 use muz_kernels::{builtin_device_specs, write_wav_stereo, write_wavpack_stereo};
-use muz_perform::{allocate_voices, lower_part, lower_part_performed};
+use muz_perform::lower_part_performed;
 use muz_plugins::{inspect_plugin_params, resolve_plugin};
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestCandidate,
@@ -31,8 +31,8 @@ use muz_render::{
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
 use muz_types::{
-    DeviceCategory, DeviceInstanceSpec, Diagnostic, DiagnosticSeverity, GateMetric, GateRule,
-    GateSeverity, NodeId, ParamIdx, ParamScale, SessionTopology, VoiceMode,
+    DeviceCategory, DeviceInstanceSpec, Diagnostic, DiagnosticSeverity, GateMetric, GateSeverity,
+    NodeId, ParamIdx, ParamScale, SessionTopology, VoiceMode,
 };
 use muz_workspace::{
     CANONICAL_VOCAL_SAMPLE_RATE, CollaborationStore, build_vocal_synth_requests,
@@ -739,22 +739,16 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
 /// The score and performance rules and `check <expr>` assertions of `ws`,
 /// judged on the topology that would be rendered.
 fn static_check_metrics(ws: &CompiledWorkspace, topo: &SessionTopology) -> Result<Vec<GateMetric>> {
-    let mut performed_by_part = BTreeMap::new();
-    for (part_id, part) in &ws.parts {
-        let tones = lower_part(part, &topo.spine)
-            .map_err(|e| anyhow::anyhow!("lowering part `{part_id}` failed: {e}"))?;
-        let allocs = allocate_voices(&tones);
-        performed_by_part.insert(part_id.clone(), (tones, allocs));
-    }
-    let mut metrics = evaluate_static_checks(&StaticCheckInput {
+    // The score rules judge the parts as performed, `with` modifiers included.
+    let performed = muz_gates::performed_parts(ws, &topo.spine)
+        .map_err(|e| anyhow::anyhow!("error[{}]: {e}", e.code()))?;
+    Ok(evaluate_static_checks(&StaticCheckInput {
         topology: topo,
         parts: &ws.parts,
-        performed: &performed_by_part,
+        performed: &performed,
         assertions: &ws.check_assertions,
         root_dir: &ws.root_dir,
-    });
-    append_monophonic_static_checks(&topo.gates, &topo.tracks, &ws.parts, &mut metrics);
-    Ok(metrics)
+    }))
 }
 
 /// Runs the acoustic checks on a check render and appends the master's
@@ -822,75 +816,6 @@ fn measure_check_render(
             .any(|m| m.target == "master" && m.gate_id == gid)
         {
             metrics.push(info_row(gid, val));
-        }
-    }
-}
-
-fn append_monophonic_static_checks(
-    decls: &[muz_types::GateDecl],
-    tracks: &[muz_types::TrackBinding],
-    parts: &BTreeMap<String, muz_score::PartScore>,
-    metrics: &mut Vec<GateMetric>,
-) {
-    for decl in decls {
-        let part = parts.get(&decl.target).or_else(|| {
-            tracks
-                .iter()
-                .find(|t| t.track_id == decl.target)
-                .and_then(|t| t.part_id.as_deref())
-                .and_then(|pid| parts.get(pid))
-        });
-        let Some(part) = part else {
-            continue;
-        };
-        for rule in &decl.rules {
-            let GateRule::Monophonic { max_overlap_ticks } = *rule else {
-                continue;
-            };
-            if metrics
-                .iter()
-                .any(|m| m.target == decl.target && m.gate_id == "monophonic")
-            {
-                continue;
-            }
-            let mut intervals: Vec<(i64, i64)> = Vec::new();
-            for ev in &part.events {
-                let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
-                let end = at.0.saturating_add(dur.0);
-                for _ in tones {
-                    intervals.push((at.0, end));
-                }
-            }
-            intervals.sort_unstable();
-            let mut max_overlap: u64 = 0;
-            let mut active_end: Option<i64> = None;
-            for (start, end) in intervals {
-                if let Some(prev_end) = active_end {
-                    if prev_end > start {
-                        let overlap = (prev_end - start) as u64;
-                        max_overlap = max_overlap.max(overlap);
-                    }
-                    active_end = Some(prev_end.max(end));
-                } else {
-                    active_end = Some(end);
-                }
-            }
-            let severity = if max_overlap > max_overlap_ticks {
-                GateSeverity::Fail
-            } else {
-                GateSeverity::Pass
-            };
-            metrics.push(GateMetric {
-                gate_id: "monophonic".to_owned(),
-                target: decl.target.clone(),
-                section: None,
-                value: max_overlap as f64,
-                baseline_delta: None,
-                threshold: Some(max_overlap_ticks as f64),
-                severity,
-                location: None,
-                detail: None,
-            });
         }
     }
 }
@@ -2016,6 +1941,19 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
 
 pub fn run_eval(path: &Path, json: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
+    // A part that cannot be performed is shown as `mz check` shows it: with its
+    // code and the `with` item that raised it.
+    let perform_errors: Vec<Diagnostic> = muz_perform::performance_diagnostics(&ws)
+        .into_iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .collect();
+    if !perform_errors.is_empty() {
+        eprintln!("{}", render_diagnostics(&perform_errors));
+        bail!(
+            "performance failed with {} diagnostic(s)",
+            perform_errors.len()
+        );
+    }
     // Failing checks are shown, not enforced: `mz check` is the gate.
     let topo = ensure_renderable_topology(&ws);
     let bounds = cli_check::RuleBounds::of(&topo);
@@ -2222,10 +2160,7 @@ mod W_render_verify_cli_tests;
 mod tests {
     use super::*;
     use muz_render::apply_extra_sends_and_bus_pan;
-    use muz_score::{PartScore, PitchSpec, ToneAtom};
-    use muz_types::{
-        AudioEdge, BusBinding, DefId, DeviceExtraSpec, DeviceSpec, GateDecl, ScoreTick, SendRoute,
-    };
+    use muz_types::{AudioEdge, BusBinding, DeviceExtraSpec, DeviceSpec, ScoreTick, SendRoute};
 
     #[test]
     fn native_device_catalogs_match() {
@@ -2800,56 +2735,6 @@ track lead_trk = lead -> synth.studio() -> [hp(80Hz)] -> master @ -3.0dB
             peak > 0.01,
             "expected audible signal through external plugin passthrough fallback, got {peak}"
         );
-
-        // Static monophonic overlap check catches overlapping notes
-        let mut parts = BTreeMap::new();
-        parts.insert(
-            "mono_lead".to_owned(),
-            PartScore {
-                part_id: "mono_lead".to_owned(),
-                events: vec![
-                    ScoreEvent::Voicing {
-                        voicing_id: DefId(1),
-                        at: ScoreTick(0),
-                        dur: ScoreTick(960_000),
-                        tones: vec![ToneAtom {
-                            id: DefId(10),
-                            pitch: PitchSpec::Midi(60.0),
-                            velocity: 0.8,
-                            tie_from: None,
-                        }],
-                        strum: None,
-                        gate: 1.0,
-                    },
-                    ScoreEvent::Voicing {
-                        voicing_id: DefId(2),
-                        at: ScoreTick(480_000),
-                        dur: ScoreTick(960_000),
-                        tones: vec![ToneAtom {
-                            id: DefId(11),
-                            pitch: PitchSpec::Midi(62.0),
-                            velocity: 0.8,
-                            tie_from: None,
-                        }],
-                        strum: None,
-                        gate: 1.0,
-                    },
-                ],
-                syllables: Vec::new(),
-            },
-        );
-        let decls = vec![GateDecl::new(
-            "mono_lead",
-            vec![GateRule::Monophonic {
-                max_overlap_ticks: 120_000,
-            }],
-        )];
-        let mut metrics = Vec::new();
-        append_monophonic_static_checks(&decls, &[], &parts, &mut metrics);
-        assert_eq!(metrics.len(), 1);
-        assert_eq!(metrics[0].gate_id, "monophonic");
-        assert_eq!(metrics[0].severity, GateSeverity::Fail);
-        assert!((metrics[0].value - 480_000.0).abs() < 1.0);
     }
 
     #[test]

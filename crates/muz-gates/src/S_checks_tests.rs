@@ -68,7 +68,6 @@ fn part(id: &str, notes: &[(f64, f64, f64)]) -> PartScore {
                     velocity: 0.8,
                     tie_from: None,
                 }],
-                strum: None,
                 gate: 1.0,
             })
             .collect(),
