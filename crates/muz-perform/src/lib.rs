@@ -103,62 +103,171 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
 /// Lowers a `PartScore` together with its [`muz_score::PartPerformanceData`] (running
 /// `with humanize/swing/groove/displace/rubato/flam/roll/dynamics/pedal/releases/vibrato/slur`
 /// and attaching MPE expressions, keyswitches, CCs, and pitch bends).
+///
+/// A modifier the layer cannot honour, or a failure to lower the score, is returned as a
+/// [`PerformError`]; nothing is skipped.
 pub fn lower_part_performed(
     part: &PartScore,
     perf: Option<&muz_score::PartPerformanceData>,
     spine: &FormSpine,
-) -> Result<PerformedPart, &'static str> {
-    let mut tones = lower_part(part, spine)?;
-    let (tone_meta, extra_gestures) = if let Some(p) = perf {
-        let extra = apply_part_performance(&mut tones, p, spine);
-        (p.tone_meta.clone(), extra)
-    } else {
-        (std::collections::BTreeMap::new(), Vec::new())
+) -> Result<PerformedPart, PerformError> {
+    let mut tones = lower_part(part, spine).map_err(PerformError::Lower)?;
+    let (tone_meta, outcome) = match perf {
+        Some(p) => (
+            p.tone_meta.clone(),
+            apply_part_performance(&mut tones, p, &part.part_id, spine)?,
+        ),
+        None => Default::default(),
     };
     tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
-    let allocations = allocate_voices(&tones);
+    let voices = allocate_voices_with(&tones, &VoicePolicy::default());
+    let mut warnings = outcome.warnings;
+    warnings.extend(
+        voices
+            .stolen
+            .iter()
+            .filter(|s| s.held)
+            .map(|s| PerformWarning::VoiceStolen {
+                tone_id: s.tone_id,
+                by: s.by,
+                at_s: s.at.0,
+            }),
+    );
     Ok(PerformedPart {
         tones,
-        allocations,
+        allocations: voices.allocations,
         tone_meta,
-        extra_gestures,
+        extra_gestures: outcome.extra_gestures,
+        warnings,
     })
 }
 
-/// Allocates polyphonic voices respecting both `voicing_id` sibling exclusion
-/// (eliminating strummed poly-legato chirps) and explicit `TieFrom` edges
-/// (supporting chord-to-chord string slides).
+/// Voice slots a part may use at once unless a caller says otherwise: the number of
+/// voices the built-in instruments keep.
+pub const DEFAULT_MAX_VOICES: u16 = 16;
+
+/// How a part's tones are given voice slots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoicePolicy {
+    /// Most voice slots the part may use at once. At least one is always used.
+    pub max_voices: u16,
+    /// How long a slot stays busy after its note-off while the release rings out. The
+    /// default is unbounded: a slot is reused only by stealing, once the cap is reached,
+    /// so a release is never cut while another slot is still unused.
+    pub release_tail: Seconds,
+}
+
+impl Default for VoicePolicy {
+    fn default() -> Self {
+        Self {
+            max_voices: DEFAULT_MAX_VOICES,
+            release_tail: Seconds(f64::INFINITY),
+        }
+    }
+}
+
+/// A tone whose voice slot was taken before its release tail had ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StolenVoice {
+    pub slot: u16,
+    /// The tone that lost the slot.
+    pub tone_id: DefId,
+    /// The tone that took it.
+    pub by: DefId,
+    pub at: Seconds,
+    /// Whether the tone was still held (before its note-off), not only ringing out.
+    pub held: bool,
+}
+
+/// Result of [`allocate_voices_with`]: `(voice_slot, is_glide)` per tone, in tone order,
+/// and every steal the cap forced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoiceAllocation {
+    pub allocations: Vec<(u16, bool)>,
+    pub stolen: Vec<StolenVoice>,
+}
+
+/// Allocates polyphonic voices under the default [`VoicePolicy`], respecting both
+/// `voicing_id` sibling exclusion (eliminating strummed poly-legato chirps) and explicit
+/// `TieFrom` edges (supporting chord-to-chord string slides).
 pub fn allocate_voices(tones: &[PerformedTone]) -> Vec<(u16, bool)> {
-    let mut voices: Vec<(u16, DefId, DefId, f64, Seconds)> = Vec::new();
-    let mut next_vid = 0_u16;
-    let mut out = Vec::with_capacity(tones.len());
+    allocate_voices_with(tones, &VoicePolicy::default()).allocations
+}
+
+/// Allocates a voice slot for every tone, in order of onset.
+///
+/// A tone tied from another continues in that tone's slot. Otherwise it takes, in order:
+/// the lowest slot that is free (its last note-off plus `release_tail` has passed); a new
+/// slot while fewer than `max_voices` exist; or a stolen one. Stealing prefers a slot that
+/// is already ringing out, the one released longest ago, and only then a held note, the
+/// one that started earliest; ties go to the lowest slot. A slot sounding another tone of
+/// the same voicing is stolen only when there is no other.
+pub fn allocate_voices_with(tones: &[PerformedTone], policy: &VoicePolicy) -> VoiceAllocation {
+    struct Slot {
+        voicing: DefId,
+        tone: DefId,
+        onset: f64,
+        release: f64,
+    }
+    let cap = usize::from(policy.max_voices.max(1));
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut out = VoiceAllocation {
+        allocations: Vec::with_capacity(tones.len()),
+        stolen: Vec::new(),
+    };
 
     for t in tones {
+        let sounding = Slot {
+            voicing: t.voicing_id,
+            tone: t.tone_id,
+            onset: t.onset.0,
+            release: t.release.0,
+        };
         if let Some(tie) = t.tie_from
-            && let Some(slot) = voices.iter_mut().find(|v| v.2 == tie.prev_tone)
+            && let Some(i) = slots.iter().position(|v| v.tone == tie.prev_tone)
         {
-            slot.1 = t.voicing_id;
-            slot.2 = t.tone_id;
-            slot.3 = t.pitch_midi;
-            slot.4 = t.release;
-            out.push((slot.0, true));
+            slots[i] = sounding;
+            out.allocations.push((i as u16, true));
             continue;
         }
-        if let Some(slot) = voices
-            .iter_mut()
-            .find(|v| v.1 != t.voicing_id && v.4.0 <= t.onset.0)
-        {
-            slot.1 = t.voicing_id;
-            slot.2 = t.tone_id;
-            slot.3 = t.pitch_midi;
-            slot.4 = t.release;
-            out.push((slot.0, false));
+        let free = slots.iter().position(|v| {
+            v.voicing != t.voicing_id && v.release + policy.release_tail.0 <= t.onset.0
+        });
+        let index = if let Some(i) = free {
+            i
+        } else if slots.len() < cap {
+            slots.push(sounding);
+            out.allocations.push((slots.len() as u16 - 1, false));
+            continue;
         } else {
-            let vid = next_vid;
-            next_vid = next_vid.saturating_add(1);
-            voices.push((vid, t.voicing_id, t.tone_id, t.pitch_midi, t.release));
-            out.push((vid, false));
-        }
+            // Released slots first (earliest note-off), then held ones (earliest onset).
+            let rank = |v: &Slot| {
+                let held = v.release > t.onset.0;
+                (held, if held { v.onset } else { v.release })
+            };
+            let pick = |same_voicing: bool| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| same_voicing || v.voicing != t.voicing_id)
+                    .min_by(|(_, a), (_, b)| {
+                        let (ra, rb) = (rank(a), rank(b));
+                        ra.0.cmp(&rb.0).then(ra.1.total_cmp(&rb.1))
+                    })
+                    .map(|(i, _)| i)
+            };
+            let i = pick(false).or_else(|| pick(true)).unwrap_or(0);
+            out.stolen.push(StolenVoice {
+                slot: i as u16,
+                tone_id: slots[i].tone,
+                by: t.tone_id,
+                at: t.onset,
+                held: slots[i].release > t.onset.0,
+            });
+            i
+        };
+        slots[index] = sounding;
+        out.allocations.push((index as u16, false));
     }
     out
 }

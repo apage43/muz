@@ -649,7 +649,7 @@ impl<'a> Builder<'a> {
                     self.report.approximated("automation.overlap", &path);
                 }
                 previous_end = a.span.end;
-                let ramp = a.smooth && a.span.end > a.span.start;
+                let ramp = a.ramps() && a.span.end > a.span.start;
                 points.push(real_point(
                     beats(a.span.start),
                     f64::from(a.from_value),

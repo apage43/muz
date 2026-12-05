@@ -8,8 +8,8 @@ use crate::eval::{
 };
 use crate::lyrics::{LyricMismatch, align_lyrics};
 use crate::perf_meta::{
-    CheckAssertionResult, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    articulation_effect,
+    CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier, ScoreGesture,
+    TonePerformanceMeta, articulation_effect, build_modifier, builtin_modifier_name, value_kind,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
@@ -934,10 +934,14 @@ fn compile_loaded_sources_with_imports(
                     }
                     let (evs, metas, gestures) =
                         lower_pattern_to_events(&pat, offset, &mut next_def_id);
+                    let pattern_span = TickSpan {
+                        start: offset,
+                        end: ScoreTick(offset.0 + pat.span_ticks),
+                    };
+                    perf_entry.push_scope(pattern_span, &evs, pat.modifiers.clone());
                     entry.events.extend(evs);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures);
-                    perf_entry.modifiers.extend(pat.modifiers.clone());
 
                     let mut shifted_pat = Rc::unwrap_or_clone(pat);
                     if offset.0 > 0 {
@@ -959,6 +963,7 @@ fn compile_loaded_sources_with_imports(
                 }
             }
         } else {
+            diagnostics.extend(eval_with_clause(&p.body, mod_key, &mut eval).1);
             let secs = matching_sections(&spine, p.section.as_ref());
             for sec in secs {
                 let local_meter = spine
@@ -985,9 +990,9 @@ fn compile_loaded_sources_with_imports(
                         synth_opts: sec_opts,
                     },
                 );
+                perf_entry.push_scope(sec.span, &evs, perf_chunk.modifiers);
                 entry.events.extend(evs);
                 entry.syllables.extend(syls);
-                perf_entry.modifiers.extend(perf_chunk.modifiers);
                 perf_entry.tone_meta.extend(perf_chunk.tone_meta);
                 perf_entry.gestures.extend(perf_chunk.gestures);
                 merge_part_pattern(&mut part_patterns, &p.name.name, pat_chunk);
@@ -1006,6 +1011,7 @@ fn compile_loaded_sources_with_imports(
     }
 
     for (mod_key, ov) in &override_decls {
+        diagnostics.extend(eval_with_clause(&ov.body, mod_key, &mut eval).1);
         let secs = matching_sections(&spine, Some(&ov.section));
         for sec in secs {
             let bar_ticks = spine
@@ -1089,8 +1095,12 @@ fn compile_loaded_sources_with_imports(
                     },
                 );
             }
+            let window = TickSpan {
+                start: win_start,
+                end: win_end,
+            };
+            perf_entry.push_scope(window, &evs, perf_chunk.modifiers);
             entry.events.extend(evs);
-            perf_entry.modifiers.extend(perf_chunk.modifiers);
             perf_entry.tone_meta.extend(perf_chunk.tone_meta);
             perf_entry.gestures.extend(perf_chunk.gestures);
             if !syls.is_empty() {
@@ -1353,7 +1363,11 @@ fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk:
     let entry = map.entry(name.to_owned()).or_default();
     entry.notes.extend(chunk.notes);
     entry.gestures.extend(chunk.gestures);
-    entry.modifiers.extend(chunk.modifiers);
+    for m in chunk.modifiers {
+        if !entry.modifiers.contains(&m) {
+            entry.modifiers.push(m);
+        }
+    }
     entry.span_ticks = entry.span_ticks.max(chunk.span_ticks);
     entry.recompute_span();
 }
@@ -1860,20 +1874,13 @@ fn lower_part_body(
     let mut pat_notes: Vec<PatternNote> = Vec::new();
     let mut vocal_opts = VocalSynthOptions::default();
 
-    // Evaluate all `with ...` modifiers through the pure evaluator!
-    let mut strum: Option<(StrumDirection, Seconds)> = None;
-    let mut default_gate = 0.92_f32;
-    for m in &body.modifiers {
-        if let Ok(val) = eval.eval_in_module(mod_key, m, &BTreeMap::new()) {
-            collect_modifier_value(
-                val,
-                &mut strum,
-                &mut default_gate,
-                &mut perf.modifiers,
-                &mut vocal_opts,
-            );
-        }
-    }
+    // The caller reports the clause's errors once per declaration; a section that recurs
+    // would otherwise repeat them for every occurrence.
+    let (with, _) = eval_with_clause(body, mod_key, eval);
+    let strum = with.strum;
+    let default_gate = with.gate.unwrap_or(0.92);
+    perf.modifiers = with.modifiers;
+    vocal_opts.merge_from(&with.vocal_opts);
 
     let bar_ticks = meter.bar_ticks();
 
@@ -2247,47 +2254,152 @@ fn lower_part_body(
     (events, syllables, perf, pat_val, vocal_opts)
 }
 
-fn collect_modifier_value(
-    val: Value,
-    strum: &mut Option<(StrumDirection, Seconds)>,
-    default_gate: &mut f32,
-    modifiers: &mut Vec<PerformModifier>,
-    vocal_opts: &mut VocalSynthOptions,
-) {
+/// The evaluated `with` clause of one part or override body.
+#[derive(Default)]
+struct WithClause {
+    strum: Option<(StrumDirection, Seconds)>,
+    gate: Option<f32>,
+    modifiers: Vec<PerformModifier>,
+    vocal_opts: VocalSynthOptions,
+}
+
+/// Evaluates the `with` items of `body`, returning the clause and one error per bad item.
+fn eval_with_clause(
+    body: &PartBody,
+    mod_key: &str,
+    eval: &mut Evaluator,
+) -> (WithClause, Vec<Diagnostic>) {
+    let mut clause = WithClause::default();
+    let mut errors = Vec::new();
+    for item in &body.modifiers {
+        let collected = eval_with_item(item, mod_key, eval).and_then(|val| {
+            collect_modifier_value(val, &mut clause).map_err(|e| (e.code(), e.to_string()))
+        });
+        if let Err((code, message)) = collected {
+            errors.push(Diagnostic {
+                code: code.to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: mod_key.to_owned(),
+                span: item.span,
+                message,
+            });
+        }
+    }
+    (clause, errors)
+}
+
+/// Evaluates one `with` item. A call whose name is a built-in modifier resolves to that
+/// constructor even when the module binds the same name, so importing a library that
+/// defines `flam` or `roll` for patterns cannot change what `with flam(...)` means.
+fn eval_with_item(
+    item: &Expr,
+    mod_key: &str,
+    eval: &mut Evaluator,
+) -> Result<Value, (&'static str, String)> {
+    let eval_error = |msg: String| ("E0359", format!("error evaluating `with` item: {msg}"));
+    if let ExprKind::Call { callee, args } = &item.kind
+        && let ExprKind::Ident(name) = &callee.kind
+        && let Some(modifier) = builtin_modifier_name(name)
+    {
+        let mut seen = BTreeSet::new();
+        for name in args.iter().filter_map(|a| a.name.as_ref()) {
+            if !seen.insert(name.name.as_str()) {
+                let repeated = ModifierError::DuplicateArgument {
+                    modifier,
+                    name: name.name.clone(),
+                };
+                return Err((repeated.code(), repeated.to_string()));
+            }
+        }
+        // `strum(up 4ms)`: the direction is a word of the syntax, so a binding that
+        // happens to be called `up` or `down` cannot change it.
+        let direction_word = |a: &CallArg| match &a.value.kind {
+            ExprKind::Ident(word) if modifier == "strum" && matches!(&**word, "up" | "down") => {
+                Some(Value::Str(word.clone()))
+            }
+            _ => None,
+        };
+        let evaluated: Vec<CallArg> = args
+            .iter()
+            .filter(|a| direction_word(a).is_none())
+            .cloned()
+            .collect();
+        let (mut pos, mut named) = eval
+            .eval_call_args_in_module(mod_key, &evaluated)
+            .map_err(eval_error)?;
+        for a in args {
+            if let Some(word) = direction_word(a) {
+                match &a.name {
+                    Some(name) => drop(named.insert(name.name.clone(), word)),
+                    None => pos.push(word),
+                }
+            }
+        }
+        if let Some(built) = build_modifier(modifier, &pos, &named) {
+            return built
+                .map(Value::Modifier)
+                .map_err(|e| (e.code(), e.to_string()));
+        }
+    }
+    eval.eval_in_module(mod_key, item, &BTreeMap::new())
+        .map_err(eval_error)
+}
+
+/// Adds one evaluated `with` item to `clause`. Anything that is not a modifier, a list of
+/// modifiers or a record of vocal synthesis options is an error.
+fn collect_modifier_value(val: Value, clause: &mut WithClause) -> Result<(), ModifierError> {
     match val {
         Value::Modifier(m) => {
+            m.check()?;
             match &m {
                 PerformModifier::Strum { direction, step_s } => {
-                    *strum = Some((*direction, Seconds(*step_s)));
+                    clause.strum = Some((*direction, Seconds(*step_s)));
                 }
                 PerformModifier::Gate { ratio } => {
-                    *default_gate = (*ratio as f32).clamp(0.05, 1.0);
+                    // A block's notes are lowered within their written length.
+                    if !(0.05..=1.0).contains(ratio) {
+                        return Err(ModifierError::OutOfRange {
+                            modifier: "gate",
+                            arg: "ratio",
+                            value: *ratio,
+                            min: 0.05,
+                            max: 1.0,
+                        });
+                    }
+                    clause.gate = Some(*ratio as f32);
                 }
                 PerformModifier::Vibrato {
                     rate_hz,
                     depth_cents,
                     delay_s,
                 } => {
-                    vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
-                    vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
-                    vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
+                    clause.vocal_opts.vibrato_rate_hz = Some(*rate_hz as f32);
+                    clause.vocal_opts.vibrato_depth_cents = Some(*depth_cents as f32);
+                    clause.vocal_opts.vibrato_delay_s = Some(*delay_s as f32);
                 }
                 _ => {}
             }
-            modifiers.push(m);
+            clause.modifiers.push(m);
         }
         Value::Record(rec) => {
             for (k, v) in rec.iter() {
-                let _ = apply_vocal_synth_kv(vocal_opts, k, v);
+                if !apply_vocal_synth_kv(&mut clause.vocal_opts, k, v) {
+                    return Err(ModifierError::UnknownSynthOption { name: k.clone() });
+                }
             }
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                collect_modifier_value(x.clone(), strum, default_gate, modifiers, vocal_opts);
+                collect_modifier_value(x.clone(), clause)?;
             }
         }
-        _ => {}
+        other => {
+            return Err(ModifierError::NotAModifier {
+                found: value_kind(&other),
+            });
+        }
     }
+    Ok(())
 }
 
 fn record_section_voice_mode(
@@ -3733,21 +3845,22 @@ fn build_session_topology(
         let bpm_for_sync = eval.current_bpm();
 
         match &auto.body {
-            AutomateBody::Ramp { from, to, smooth } => {
-                let eval_endpoint = |expr: &Expr, default_val: f32, eval: &mut Evaluator| -> f32 {
-                    match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
-                        Ok(Value::Num {
-                            value,
-                            dim: DimHint::Ticks,
-                        }) if is_beat_synced_time_param => {
-                            ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32
-                        }
-                        Ok(v) => v.as_f64().unwrap_or(default_val as f64) as f32,
-                        Err(_) => default_val,
+            AutomateBody::Ramp { from, to, shape } => {
+                let sync_bpm = is_beat_synced_time_param.then_some(bpm_for_sync);
+                let mut endpoint = |expr: &Expr| match automation_endpoint(expr, mk, sync_bpm, eval)
+                {
+                    Ok(value) => Some(value),
+                    Err(err) => {
+                        diagnostics.push(err.diagnostic(mk, expr.span));
+                        None
                     }
                 };
-                let from_value = eval_endpoint(from, 0.0, eval);
-                let to_value = eval_endpoint(to, 1.0, eval);
+                let (from_value, to_value) = (endpoint(from), endpoint(to));
+                let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
+                    continue;
+                };
+                // `linear` and `smooth` ramp across the span; `step` holds and jumps at its end.
+                let ramps = *shape != RampShape::Step;
                 for sec in matching_sections(&spine, auto.section.as_ref()) {
                     let bt = sec.meter.bar_ticks();
                     let span = match &auto.bars {
@@ -3768,49 +3881,73 @@ fn build_session_topology(
                         span,
                         from_value,
                         to_value,
-                        smooth: *smooth,
-                        waypoints: Vec::new(),
+                        smooth: *shape == RampShape::Smooth,
+                        waypoints: vec![
+                            (span.start, from_value, ramps),
+                            (span.end, to_value, ramps),
+                        ],
                     });
                 }
             }
             AutomateBody::Curve(curve_expr) => {
-                if let Ok(Value::Curve(c)) = eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
-                    let base_tick = auto
-                        .section
-                        .as_ref()
-                        .and_then(|sr| matching_sections(&spine, Some(sr)).first().map(|s| s.span.start))
-                        .unwrap_or(ScoreTick::ZERO);
-                    let ramp = c.interp != CurveInterp::Step;
-                    let is_smooth = c.interp == CurveInterp::Smooth;
-                    let waypoints: Vec<(ScoreTick, f32, bool)> = c
-                        .points
-                        .iter()
-                        .map(|&(x, y)| {
-                            let t = if c.x_dim == DimHint::Ticks {
-                                x.round() as i64
-                            } else {
-                                (x * CANONICAL_PPQ as f64).round() as i64
-                            };
-                            (ScoreTick(base_tick.0 + t), y as f32, ramp)
-                        })
-                        .collect();
-                    let span = TickSpan {
-                        start: waypoints.first().map_or(base_tick, |w| w.0),
-                        end: waypoints.last().map_or(base_tick, |w| w.0),
-                    };
-                    let from_value = waypoints.first().map_or(0.0, |w| w.1);
-                    let to_value = waypoints.last().map_or(from_value, |w| w.1);
-                    automations.push(AutomationSegment {
-                        target_node,
-                        node_path: full_path.join("."),
-                        param,
-                        span,
-                        from_value,
-                        to_value,
-                        smooth: is_smooth,
-                        waypoints,
-                    });
-                }
+                let curve = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                    Ok(Value::Curve(c)) if c.points.is_empty() => {
+                        Err(AutomationValueError::EmptyCurve)
+                    }
+                    Ok(Value::Curve(c))
+                        if c.points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) =>
+                    {
+                        Err(AutomationValueError::NotFinite)
+                    }
+                    Ok(Value::Curve(c)) => Ok(c),
+                    Ok(other) => Err(AutomationValueError::NotACurve {
+                        found: value_kind(&other),
+                    }),
+                    Err(msg) => Err(AutomationValueError::Eval(msg)),
+                };
+                // A value that is not a usable curve is reported, never read as "no automation".
+                let c = match curve {
+                    Ok(c) => c,
+                    Err(err) => {
+                        diagnostics.push(err.diagnostic(mk, curve_expr.span));
+                        continue;
+                    }
+                };
+                let base_tick = auto
+                    .section
+                    .as_ref()
+                    .and_then(|sr| matching_sections(&spine, Some(sr)).first().map(|s| s.span.start))
+                    .unwrap_or(ScoreTick::ZERO);
+                let ramp = c.interp != CurveInterp::Step;
+                let is_smooth = c.interp == CurveInterp::Smooth;
+                let waypoints: Vec<(ScoreTick, f32, bool)> = c
+                    .points
+                    .iter()
+                    .map(|&(x, y)| {
+                        let t = if c.x_dim == DimHint::Ticks {
+                            x.round() as i64
+                        } else {
+                            (x * CANONICAL_PPQ as f64).round() as i64
+                        };
+                        (ScoreTick(base_tick.0 + t), y as f32, ramp)
+                    })
+                    .collect();
+                let span = TickSpan {
+                    start: waypoints.first().map_or(base_tick, |w| w.0),
+                    end: waypoints.last().map_or(base_tick, |w| w.0),
+                };
+                let from_value = waypoints.first().map_or(0.0, |w| w.1);
+                let to_value = waypoints.last().map_or(from_value, |w| w.1);
+                automations.push(AutomationSegment {
+                    target_node,
+                    node_path: full_path.join("."),
+                    param,
+                    span,
+                    from_value,
+                    to_value,
+                    smooth: is_smooth,
+                    waypoints,
+                });
             }
         }
     }
@@ -3945,6 +4082,87 @@ fn build_session_topology(
         buses,
         automations,
         gates,
+    }
+}
+
+/// Why the value of an `automate` declaration was rejected.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AutomationValueError {
+    /// The expression failed to evaluate.
+    Eval(String),
+    /// `automate x = <expr>` evaluated to something other than a curve.
+    NotACurve { found: &'static str },
+    /// The curve has no points, so it sets no value.
+    EmptyCurve,
+    /// A ramp endpoint is not a number.
+    NotANumber { found: &'static str },
+    /// An endpoint or curve point is NaN or infinite.
+    NotFinite,
+}
+
+impl AutomationValueError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Eval(_) => "E0376",
+            Self::NotACurve { .. } => "E0377",
+            Self::EmptyCurve => "E0378",
+            Self::NotANumber { .. } | Self::NotFinite => "E0379",
+        }
+    }
+
+    fn diagnostic(&self, file: &str, span: ByteSpan) -> Diagnostic {
+        Diagnostic {
+            code: self.code().to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: file.to_owned(),
+            span,
+            message: self.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for AutomationValueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Eval(msg) => write!(f, "error evaluating automation value: {msg}"),
+            Self::NotACurve { found } => write!(f, "automation value is {found}, not a curve"),
+            Self::EmptyCurve => write!(f, "automation curve has no points"),
+            Self::NotANumber { found } => {
+                write!(f, "automation ramp endpoint is {found}, not a number")
+            }
+            Self::NotFinite => write!(f, "automation value is not finite"),
+        }
+    }
+}
+
+/// Evaluates one endpoint of an `automate x: a -> b` ramp. A beat length on a
+/// tempo-synced time parameter is converted to seconds at `sync_bpm`.
+fn automation_endpoint(
+    expr: &Expr,
+    mod_key: &str,
+    sync_bpm: Option<f64>,
+    eval: &mut Evaluator,
+) -> Result<f32, AutomationValueError> {
+    let value = match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Err(msg) => return Err(AutomationValueError::Eval(msg)),
+        Ok(Value::Num {
+            value,
+            dim: DimHint::Ticks,
+        }) if sync_bpm.is_some() => {
+            (value / CANONICAL_PPQ as f64) * 60.0 / sync_bpm.unwrap_or(120.0)
+        }
+        Ok(Value::Num { value, .. }) => value,
+        Ok(Value::Bool(on)) => f64::from(u8::from(on)),
+        Ok(other) => {
+            return Err(AutomationValueError::NotANumber {
+                found: value_kind(&other),
+            });
+        }
+    };
+    if value.is_finite() {
+        Ok(value as f32)
+    } else {
+        Err(AutomationValueError::NotFinite)
     }
 }
 
@@ -4208,6 +4426,7 @@ fn split_kit_part_by_pads(
                 pad_part_id.clone(),
                 PartPerformanceData {
                     modifiers: perf.modifiers.clone(),
+                    scopes: perf.scopes.clone(),
                     tone_meta,
                     gestures: perf.gestures.clone(),
                 },

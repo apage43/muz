@@ -1,0 +1,389 @@
+//! Automation shapes, automation and transport through the export tail, and the state
+//! chased on a seek.
+#![allow(non_snake_case)]
+
+use muz_perform::{
+    GestureSchedule, PerformedPart, PerformedTone, TempoMap, frame_to_transport_slice,
+    seconds_to_tick, ticks_to_seconds_through_tail,
+};
+use muz_score::{CompiledWorkspace, ExpressCurve, TonePerformanceMeta, compile_source_str};
+use muz_types::{
+    AutomationSegment, CANONICAL_PPQ, DefId, FormSpine, GestureEvent, GestureKind, Meter, NodeId,
+    ParamIdx, ScoreTick, SectionSpine, Seconds, TempoCurve, TickSpan, TieFrom, TransportSlice,
+};
+use std::collections::BTreeMap;
+
+const BEAT: i64 = CANONICAL_PPQ;
+const RATE: u32 = 1000;
+
+/// Two 4/4 bars at 120 bpm: the form ends at beat 8, 4 s in.
+const HEAD: &str = "piece auto\nmeter 4/4\ntempo 120bpm\nform a:2\npart lead in a : Poly {\n  score { | c4:w | c4:w | }\n}\ntrack t = lead -> synth.studio() -> master\n";
+
+fn compile(automate: &str) -> CompiledWorkspace {
+    compile_source_str("auto.mz", &format!("{HEAD}{automate}\n"))
+        .unwrap_or_else(|d| panic!("{d:#?}"))
+}
+
+/// The schedule of the piece's single automation lane, with its node and events.
+fn lane(automate: &str) -> (GestureSchedule, NodeId, Vec<GestureEvent>) {
+    let ws = compile(automate);
+    let topo = &ws.topology;
+    assert_eq!(topo.automations.len(), 1);
+    let node = topo.automations[0].target_node;
+    let schedule = GestureSchedule::new(&topo.automations, &topo.spine, RATE);
+    let mut events = Vec::new();
+    schedule.events_for_block(node, 0, 60 * RATE, &mut events);
+    (schedule, node, events)
+}
+
+fn chased(schedule: &GestureSchedule, node: NodeId, frame: u64) -> f32 {
+    schedule
+        .initial_state_at(node, frame)
+        .into_iter()
+        .find_map(|e| match e.kind {
+            GestureKind::ParamSet { value, .. } => Some(value),
+            _ => None,
+        })
+        .expect("a chased parameter value")
+}
+
+fn ramps(events: &[GestureEvent]) -> Vec<(u32, f32, u32)> {
+    events
+        .iter()
+        .filter_map(|e| match e.kind {
+            GestureKind::ParamLinearRamp {
+                target,
+                duration_frames,
+                ..
+            } => Some((e.sample_offset, target, duration_frames)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sets(events: &[GestureEvent]) -> Vec<(u32, f32)> {
+    events
+        .iter()
+        .filter_map(|e| match e.kind {
+            GestureKind::ParamSet { value, .. } => Some((e.sample_offset, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn linear_is_a_straight_ramp_across_the_span() {
+    for shape in ["linear", ""] {
+        let (schedule, node, events) = lane(&format!(
+            "automate t.instrument.cutoff_hz in a [bars 1..3]: 200Hz -> 1000Hz {shape}"
+        ));
+        assert_eq!(ramps(&events), [(0, 1000.0, 4000)], "`{shape}`");
+        for (frame, value) in [(1000, 400.0), (2000, 600.0), (3000, 800.0)] {
+            assert!((chased(&schedule, node, frame) - value).abs() < 1e-3);
+        }
+    }
+}
+
+#[test]
+fn smooth_eases_in_and_out() {
+    let (schedule, node, events) =
+        lane("automate t.instrument.cutoff_hz in a [bars 1..3]: 200Hz -> 1000Hz smooth");
+    assert!(ramps(&events).len() >= 8);
+    // smoothstep(1/4) = 0.15625, smoothstep(1/2) = 0.5, smoothstep(3/4) = 0.84375
+    for (frame, eased) in [(1000, 0.15625), (2000, 0.5), (3000, 0.84375)] {
+        let value = 200.0 + 800.0 * eased;
+        assert!((chased(&schedule, node, frame) - value).abs() < 2.0);
+    }
+}
+
+#[test]
+fn step_holds_the_first_value_and_jumps_at_the_end() {
+    let (schedule, node, events) =
+        lane("automate t.instrument.cutoff_hz in a [bars 1..3]: 200Hz -> 1000Hz step");
+    assert!(ramps(&events).is_empty());
+    assert_eq!(sets(&events), [(0, 200.0), (4000, 1000.0)]);
+    assert_eq!(chased(&schedule, node, 3999), 200.0);
+    assert_eq!(chased(&schedule, node, 4001), 1000.0);
+}
+
+#[test]
+fn a_two_point_segment_without_breakpoints_ramps() {
+    let spine = compile("").topology.spine;
+    let segment = |smooth| AutomationSegment {
+        target_node: NodeId(9),
+        node_path: "t.x".into(),
+        param: ParamIdx(0),
+        span: TickSpan {
+            start: ScoreTick(0),
+            end: ScoreTick(8 * BEAT),
+        },
+        from_value: 0.0,
+        to_value: 1.0,
+        smooth,
+        waypoints: Vec::new(),
+    };
+    let straight = GestureSchedule::new(&[segment(false)], &spine, RATE);
+    assert!((chased(&straight, NodeId(9), 1000) - 0.25).abs() < 1e-6);
+    let eased = GestureSchedule::new(&[segment(true)], &spine, RATE);
+    assert!((chased(&eased, NodeId(9), 1000) - 0.15625).abs() < 0.01);
+    assert!(segment(false).ramps());
+}
+
+#[test]
+fn automation_keeps_moving_through_the_export_tail() {
+    // The last breakpoint is 4 beats (2 s) past the end of the form.
+    let (schedule, node, events) = lane(
+        "automate t.instrument.cutoff_hz = curve([[0beats, 1000Hz], [8beats, 1000Hz], [12beats, 200Hz]])",
+    );
+    assert_eq!(
+        ramps(&events).last(),
+        Some(&(4000, 200.0, 2000)),
+        "a fade across the tail"
+    );
+    assert_eq!(sets(&events).last(), Some(&(6000, 200.0)));
+    assert!((chased(&schedule, node, 5000) - 600.0).abs() < 1e-3);
+    assert_eq!(schedule.last_event_frame(), Some(6000));
+}
+
+#[test]
+fn transport_position_keeps_moving_through_the_export_tail() {
+    let spine = compile("").topology.spine;
+    let ten_beats = ScoreTick(10 * BEAT);
+    assert_eq!(TempoMap::new(&spine).seconds_to_tick(Seconds(5.0)), ten_beats);
+    assert_eq!(seconds_to_tick(&spine, Seconds(5.0)), ten_beats);
+    assert_eq!(
+        ticks_to_seconds_through_tail(&spine, ScoreTick(12 * BEAT)),
+        Seconds(6.0)
+    );
+    // Inside the form nothing changes.
+    assert_eq!(
+        ticks_to_seconds_through_tail(&spine, ScoreTick(6 * BEAT)),
+        Seconds(3.0)
+    );
+    let slice = frame_to_transport_slice(&spine, RATE, 4500, 500);
+    assert_eq!((slice.start_tick, slice.end_tick), (ScoreTick(9 * BEAT), ten_beats));
+
+    // The tail carries on at the tempo the form ends with.
+    let slowing = FormSpine {
+        sections: vec![SectionSpine {
+            id: "s".into(),
+            span: TickSpan {
+                start: ScoreTick(0),
+                end: ScoreTick(4 * BEAT),
+            },
+            meter: Meter { beats: 4, unit: 4 },
+            tempo: TempoCurve::LinearRamp {
+                start_bpm: 120.0,
+                end_bpm: 60.0,
+            },
+            harmony: Vec::new(),
+            meter_changes: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let end_s = slowing.ticks_to_seconds(ScoreTick(4 * BEAT)).0;
+    let one_beat_on = ScoreTick(5 * BEAT);
+    assert_eq!(
+        ticks_to_seconds_through_tail(&slowing, one_beat_on),
+        Seconds(end_s + 1.0)
+    );
+    assert_eq!(
+        TempoMap::new(&slowing).seconds_to_tick(Seconds(end_s + 1.0)),
+        one_beat_on
+    );
+}
+
+fn tone(id: u64, onset: f64, release: f64, pitch: f64) -> PerformedTone {
+    PerformedTone {
+        tone_id: DefId(id),
+        voicing_id: DefId(100 + id),
+        tick_span: TickSpan::default(),
+        onset: Seconds(onset),
+        release: Seconds(release),
+        pitch_midi: pitch,
+        velocity: 0.75,
+        tie_from: None,
+        phones: Vec::new(),
+        lyric: String::new(),
+    }
+}
+
+/// A part with a long note, a shorter one over it, a slurred pair later on, a latched
+/// keyswitch, a mod wheel move, a sustain pedal that is later lifted, and a pitch bend.
+fn chase_part() -> PerformedPart {
+    let mut tied = tone(4, 3.5, 4.0, 67.0);
+    tied.tie_from = Some(TieFrom {
+        prev_tone: DefId(3),
+        glide: Seconds(0.03),
+    });
+    let mut tone_meta = BTreeMap::new();
+    tone_meta.insert(
+        DefId(1),
+        TonePerformanceMeta {
+            express: [("pressure".to_owned(), ExpressCurve::Scalar(0.5))].into(),
+            ..Default::default()
+        },
+    );
+    PerformedPart {
+        tones: vec![
+            tone(1, 0.0, 2.0, 60.0),
+            tone(2, 0.5, 1.0, 64.0),
+            tone(3, 3.0, 3.5, 65.0),
+            tied,
+        ],
+        allocations: vec![(0, false), (1, false), (2, false), (2, true)],
+        tone_meta,
+        extra_gestures: vec![
+            (Seconds(0.0), GestureKind::Keyswitch { key: 24 }),
+            (
+                Seconds(0.1),
+                GestureKind::ControlChange {
+                    cc: 64,
+                    value: 1.0,
+                },
+            ),
+            (Seconds(0.2), GestureKind::ControlChange { cc: 1, value: 0.7 }),
+            (Seconds(0.3), GestureKind::PitchBend { semitones: -2.0 }),
+            (
+                Seconds(2.5),
+                GestureKind::ControlChange {
+                    cc: 64,
+                    value: 0.0,
+                },
+            ),
+        ],
+        warnings: Vec::new(),
+    }
+}
+
+fn note_on(slot: u16, id: u64, pitch: f64) -> GestureKind {
+    GestureKind::NoteOn {
+        voice_slot: slot,
+        voicing_id: DefId(100 + id),
+        tone_id: DefId(id),
+        pitch_midi: pitch,
+        velocity: 0.75,
+    }
+}
+
+#[test]
+fn a_seek_chases_held_notes_controllers_bend_keyswitch_and_expression() {
+    let spine = compile("").topology.spine;
+    let node = NodeId(3);
+    let fade = AutomationSegment {
+        target_node: node,
+        node_path: "t.x".into(),
+        param: ParamIdx(5),
+        span: TickSpan {
+            start: ScoreTick(0),
+            end: ScoreTick(8 * BEAT),
+        },
+        from_value: 0.0,
+        to_value: 4.0,
+        smooth: false,
+        waypoints: Vec::new(),
+    };
+    let mut schedule = GestureSchedule::new(&[fade], &spine, RATE);
+    schedule.add_part(node, &chase_part());
+    let kinds = |frame| -> Vec<GestureKind> {
+        let state = schedule.initial_state_at(node, frame);
+        assert!(state.iter().all(|e| e.sample_offset == 0));
+        state.into_iter().map(|e| e.kind).collect()
+    };
+
+    assert!(kinds(0).is_empty(), "nothing precedes the start");
+
+    // 0.75 s: both notes are held, the pedal is down and the fade is under way.
+    assert_eq!(
+        kinds(750),
+        vec![
+            GestureKind::Keyswitch { key: 24 },
+            GestureKind::ControlChange { cc: 1, value: 0.7 },
+            GestureKind::ControlChange {
+                cc: 64,
+                value: 1.0
+            },
+            GestureKind::PitchBend { semitones: -2.0 },
+            GestureKind::ParamSet {
+                param: ParamIdx(5),
+                value: 0.75
+            },
+            GestureKind::ParamLinearRamp {
+                param: ParamIdx(5),
+                target: 4.0,
+                duration_frames: 3250
+            },
+            note_on(1, 2, 64.0),
+            note_on(0, 1, 60.0),
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param: ParamIdx(7),
+                value: 0.5
+            },
+        ]
+    );
+
+    // 1.5 s: the shorter note has ended.
+    let at_1500 = kinds(1500);
+    assert!(at_1500.contains(&note_on(0, 1, 60.0)));
+    assert!(!at_1500.iter().any(|k| *k == note_on(1, 2, 64.0)));
+
+    // 2.7 s: no note sounds and the pedal has been lifted; the keyswitch stays latched.
+    let at_2700 = kinds(2700);
+    assert!(!at_2700.iter().any(|k| matches!(k, GestureKind::NoteOn { .. })));
+    assert!(at_2700.contains(&GestureKind::ControlChange {
+        cc: 64,
+        value: 0.0
+    }));
+    assert!(at_2700.contains(&GestureKind::Keyswitch { key: 24 }));
+    assert!(
+        !at_2700
+            .iter()
+            .any(|k| matches!(k, GestureKind::VoiceExpression { .. }))
+    );
+
+    // 3.7 s: the slurred second note sounds on the first one's slot at its own pitch.
+    let at_3700 = kinds(3700);
+    let notes: Vec<_> = at_3700
+        .iter()
+        .filter(|k| matches!(k, GestureKind::NoteOn { .. }))
+        .collect();
+    assert_eq!(notes, [&note_on(2, 4, 67.0)]);
+}
+
+#[test]
+fn the_chase_fits_the_reserved_block_capacity_and_reaches_a_render_from_mid_piece() {
+    let spine = compile("").topology.spine;
+    let node = NodeId(3);
+    let mut schedule = GestureSchedule::new(&[], &spine, RATE);
+    schedule.add_part(node, &chase_part());
+
+    let mut block = Vec::with_capacity(schedule.block_capacity(node, 256));
+    let reserved = block.capacity();
+    for start in (0..4096).step_by(256) {
+        block.clear();
+        schedule.append_initial_state(node, start, &mut block);
+        schedule.events_for_block(node, start, 256, &mut block);
+        assert_eq!(block.capacity(), reserved, "no growth at frame {start}");
+    }
+
+    // A render that starts inside the long note begins with that note sounding.
+    let mut read = schedule.render_events();
+    let mut first = Vec::new();
+    let slice = |start_frame| TransportSlice {
+        start_tick: ScoreTick(0),
+        end_tick: ScoreTick(0),
+        start_frame,
+        frames: 256,
+    };
+    read(node, slice(1500), &mut first);
+    assert!(first.iter().any(|e| e.kind == note_on(0, 1, 60.0)));
+    // Later blocks of the same render are not chased again.
+    let mut second = Vec::new();
+    read(node, slice(1756), &mut second);
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e.kind, GestureKind::NoteOn { .. }))
+    );
+}

@@ -3,7 +3,9 @@
 
 use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
 use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
-use crate::perf_meta::{ExpressCurve, PerformModifier, ScoreGesture, articulation_effect};
+use crate::perf_meta::{
+    ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
+};
 use crate::PitchSpec;
 use muz_sema::{
     CompiledPatch, builtin_device_specs, expr_dotted_name, normalize_unit_value,
@@ -1330,6 +1332,19 @@ impl Evaluator {
         }
     }
 
+    /// Evaluates a call's arguments in `module_key` without resolving its callee, for
+    /// positions where the callee is fixed by the syntax (a built-in `with` modifier).
+    pub fn eval_call_args_in_module(
+        &mut self,
+        module_key: &str,
+        args: &[CallArg],
+    ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
+        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let res = self.eval_args(args, &BTreeMap::new());
+        self.current_module = prev;
+        res
+    }
+
     fn eval_args(
         &mut self,
         args: &[CallArg],
@@ -1746,10 +1761,10 @@ impl Evaluator {
                 "with" => {
                     let p = Rc::make_mut(&mut p_rc);
                     for v in pos {
-                        apply_modifier_to_pattern(p, v);
+                        apply_modifier_to_pattern(p, v).map_err(|e| e.to_string())?;
                     }
                     for (_, v) in named {
-                        apply_modifier_to_pattern(p, v);
+                        apply_modifier_to_pattern(p, v).map_err(|e| e.to_string())?;
                     }
                     Ok(Value::Pattern(p_rc))
                 }
@@ -3306,315 +3321,13 @@ impl Evaluator {
         }
 
         // 6. Performance modifiers (used in `with ...` and `.with(...)`)
-        match name {
-            "gate" => {
-                if let Some(pat @ Value::Pattern(_)) = pos.first().cloned() {
-                    return self.eval_method(
-                        pat,
-                        "gate",
-                        pos.into_iter().skip(1).collect(),
-                        named,
-                    );
-                }
-                let ratio = pos
-                    .first()
-                    .or_else(|| named.get("ratio"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.92);
-                return Ok(Value::Modifier(PerformModifier::Gate { ratio }));
-            }
-            "strum" => {
-                let mut dir = StrumDirection::Down;
-                let mut step_s = 0.004;
-                for v in &pos {
-                    match v {
-                        Value::Str(s) if s == "up" => dir = StrumDirection::Up,
-                        Value::Str(s) if s == "down" => dir = StrumDirection::Down,
-                        Value::Num { value, .. } => step_s = *value,
-                        _ => {}
-                    }
-                }
-                if let Some(Value::Str(s)) = named.get("direction").or_else(|| named.get("dir")) {
-                    if s == "up" {
-                        dir = StrumDirection::Up;
-                    }
-                }
-                if let Some(v) = named.get("step").or_else(|| named.get("time")).and_then(Value::as_f64) {
-                    step_s = v;
-                }
-                return Ok(Value::Modifier(PerformModifier::Strum {
-                    direction: dir,
-                    step_s,
-                }));
-            }
-            "humanize" => {
-                let timing_s = named
-                    .get("timing")
-                    .or_else(|| named.get("time"))
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.008);
-                let velocity = named
-                    .get("velocity")
-                    .or_else(|| named.get("vel"))
-                    .or_else(|| pos.get(1))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.06) as f32;
-                let seed = named
-                    .get("seed")
-                    .or_else(|| pos.get(2))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0) as u64;
-                return Ok(Value::Modifier(PerformModifier::Humanize {
-                    timing_s,
-                    velocity,
-                    seed,
-                }));
-            }
-            "swing" => {
-                let ratio = named
-                    .get("ratio")
-                    .or_else(|| named.get("amount"))
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.6);
-                let grid_beats = named
-                    .get("grid")
-                    .or_else(|| pos.get(1))
-                    .map(|v| match v {
-                        Value::Num {
-                            value,
-                            dim: DimHint::Ticks,
-                        } => value / CANONICAL_PPQ as f64,
-                        other => other.as_f64().unwrap_or(0.5),
-                    })
-                    .unwrap_or(0.5);
-                return Ok(Value::Modifier(PerformModifier::Swing {
-                    ratio: ratio.clamp(0.0, 1.0),
-                    grid_beats: grid_beats.max(0.0625),
-                }));
-            }
-            "groove" => {
-                let timing_offsets_s = extract_f64_list(
-                    named
-                        .get("timing")
-                        .or_else(|| named.get("offsets"))
-                        .or_else(|| pos.first()),
-                );
-                let velocity_scales = extract_f64_list(
-                    named
-                        .get("velocities")
-                        .or_else(|| named.get("vel"))
-                        .or_else(|| pos.get(1)),
-                )
-                .into_iter()
-                .map(|v| v as f32)
-                .collect();
-                let grid_beats = named
-                    .get("grid")
-                    .or_else(|| pos.get(2))
-                    .map(|v| match v {
-                        Value::Num {
-                            value,
-                            dim: DimHint::Ticks,
-                        } => value / CANONICAL_PPQ as f64,
-                        other => other.as_f64().unwrap_or(0.25),
-                    })
-                    .unwrap_or(0.25);
-                return Ok(Value::Modifier(PerformModifier::Groove {
-                    timing_offsets_s,
-                    velocity_scales,
-                    grid_beats: grid_beats.max(0.0625),
-                }));
-            }
-            "displace" | "pocket" => {
-                let offset_s = named
-                    .get("offset")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                return Ok(Value::Modifier(PerformModifier::Displace { offset_s }));
-            }
-            "rubato" => {
-                let amount_s = named
-                    .get("amount")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.025);
-                let period_beats = named
-                    .get("period")
-                    .or_else(|| pos.get(1))
-                    .map(|v| match v {
-                        Value::Num {
-                            value,
-                            dim: DimHint::Ticks,
-                        } => value / CANONICAL_PPQ as f64,
-                        other => other.as_f64().unwrap_or(8.0),
-                    })
-                    .unwrap_or(8.0);
-                return Ok(Value::Modifier(PerformModifier::Rubato {
-                    amount_s,
-                    period_beats: period_beats.max(0.25),
-                }));
-            }
-            "flam" => {
-                let grace_offset_s = named
-                    .get("offset")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.025);
-                let velocity_scale = named
-                    .get("velocity")
-                    .or_else(|| named.get("vel"))
-                    .or_else(|| pos.get(1))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.55) as f32;
-                return Ok(Value::Modifier(PerformModifier::Flam {
-                    grace_offset_s,
-                    velocity_scale,
-                }));
-            }
-            "roll" => {
-                let subdivisions = named
-                    .get("subdivisions")
-                    .or_else(|| named.get("count"))
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(4.0)
-                    .round()
-                    .max(2.0) as u32;
-                let start_vel_scale = named
-                    .get("start")
-                    .or_else(|| pos.get(1))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.5) as f32;
-                let end_vel_scale = named
-                    .get("end")
-                    .or_else(|| pos.get(2))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0) as f32;
-                return Ok(Value::Modifier(PerformModifier::Roll {
-                    subdivisions,
-                    start_vel_scale,
-                    end_vel_scale,
-                }));
-            }
-            "dynamics" => {
-                let (start_scale, end_scale) = if let Some(Value::Range { start, end, .. }) = pos.first() {
-                    (*start as f32, *end as f32)
-                } else {
-                    (
-                        named
-                            .get("start")
-                            .or_else(|| named.get("from"))
-                            .or_else(|| pos.first())
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.7) as f32,
-                        named
-                            .get("end")
-                            .or_else(|| named.get("to"))
-                            .or_else(|| pos.get(1))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(1.0) as f32,
-                    )
-                };
-                return Ok(Value::Modifier(PerformModifier::Dynamics {
-                    start_scale,
-                    end_scale,
-                }));
-            }
-            "pedal" => {
-                let cc = named
-                    .get("cc")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(64.0)
-                    .clamp(0.0, 127.0) as u8;
-                let re_pedal_gap_s = named
-                    .get("gap")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.04);
-                let half_pedal = named
-                    .get("level")
-                    .or_else(|| named.get("depth"))
-                    .or_else(|| pos.get(1))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0) as f32;
-                return Ok(Value::Modifier(PerformModifier::Pedal {
-                    cc,
-                    re_pedal_gap_s,
-                    half_pedal: half_pedal.clamp(0.0, 1.0),
-                }));
-            }
-            "releases" => {
-                let release_pitch_offset = named
-                    .get("offset")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let velocity_scale = named
-                    .get("velocity")
-                    .or_else(|| named.get("vel"))
-                    .or_else(|| pos.get(1))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.45) as f32;
-                let duration_s = named
-                    .get("dur")
-                    .or_else(|| named.get("duration"))
-                    .or_else(|| pos.get(2))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.08);
-                return Ok(Value::Modifier(PerformModifier::Releases {
-                    release_pitch_offset,
-                    velocity_scale,
-                    duration_s,
-                }));
-            }
-            "vibrato" => {
-                let rate_hz = named
-                    .get("rate")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(5.5);
-                let depth_cents = named
-                    .get("depth")
-                    .or_else(|| pos.get(1))
-                    .map(|v| match v {
-                        Value::Num {
-                            value,
-                            dim: DimHint::Semitones,
-                        } => value * 100.0,
-                        other => other.as_f64().unwrap_or(25.0),
-                    })
-                    .unwrap_or(25.0);
-                let delay_s = named
-                    .get("delay")
-                    .or_else(|| pos.get(2))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.18);
-                return Ok(Value::Modifier(PerformModifier::Vibrato {
-                    rate_hz,
-                    depth_cents,
-                    delay_s,
-                }));
-            }
-            "slur" => {
-                let glide_s = named
-                    .get("glide")
-                    .or_else(|| pos.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.035);
-                return Ok(Value::Modifier(PerformModifier::Slur { glide_s }));
-            }
-            "accent_bar_start" => {
-                let boost = pos
-                    .first()
-                    .or_else(|| named.get("boost"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.12) as f32;
-                return Ok(Value::Modifier(PerformModifier::AccentBarStart { boost }));
-            }
-            _ => {}
+        if let Some(built) = crate::perf_meta::build_modifier(name, &pos, &named) {
+            return built.map(Value::Modifier).map_err(|e| e.to_string());
+        }
+        if name == "gate"
+            && let Some(pat @ Value::Pattern(_)) = pos.first().cloned()
+        {
+            return self.eval_method(pat, "gate", pos.into_iter().skip(1).collect(), named);
         }
 
         // 7. First-class Device constructors (`fx`, `rack`, `kit`, `sampler.sfz`, `sampler.zones`, `plugin`, + all 40 builtins)
@@ -4948,12 +4661,13 @@ fn duration_spec_to_ticks(d: DurationSpec) -> i64 {
         })
 }
 
-fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) {
+fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), ModifierError> {
     match v {
         Value::Modifier(m) => {
+            m.check()?;
             if let PerformModifier::Gate { ratio } = m {
                 for n in &mut p.notes {
-                    n.gate = (ratio as f32).clamp(0.01, 2.0);
+                    n.gate = ratio as f32;
                 }
             } else if let PerformModifier::Strum { direction, step_s } = m {
                 for n in &mut p.notes {
@@ -4964,11 +4678,16 @@ fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) {
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                apply_modifier_to_pattern(p, x.clone());
+                apply_modifier_to_pattern(p, x.clone())?;
             }
         }
-        _ => {}
+        other => {
+            return Err(ModifierError::NotAModifier {
+                found: crate::perf_meta::value_kind(&other),
+            });
+        }
     }
+    Ok(())
 }
 
 fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
@@ -5512,13 +5231,6 @@ fn extract_vec_f32_2(val: Option<&Value>) -> Vec<[f32; 2]> {
         }
     }
     out
-}
-
-fn extract_f64_list(val: Option<&Value>) -> Vec<f64> {
-    match val {
-        Some(Value::List(xs)) => xs.iter().filter_map(Value::as_f64).collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn value_to_key(v: &Value) -> String {

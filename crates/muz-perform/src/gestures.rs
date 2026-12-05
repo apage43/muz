@@ -1,15 +1,87 @@
 use super::{PerformedPart, PerformedTone};
 use muz_score::{ExpressCurve, expression_lane_slot};
 use muz_types::{
-    AutomationSegment, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, ScoreTick, Seconds,
-    TransportSlice,
+    AutomationSegment, DefId, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, ScoreTick,
+    Seconds, TransportSlice,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Time-domain index over section boundaries and piecewise tempo breakpoints.
+///
+/// Past the end of the form the map carries on at the final tempo, so transport position
+/// and automation keep moving through the export tail.
 #[derive(Default)]
 pub struct TempoMap {
     segments: Vec<TempoSegment>,
+}
+
+/// Tempo assumed for a spine with no sections.
+const DEFAULT_BPM: f64 = 120.;
+
+/// The end of the form and the tempo that continues past it.
+#[derive(Clone, Copy)]
+struct Tail {
+    tick: ScoreTick,
+    seconds: f64,
+    bpm: f64,
+}
+
+impl Tail {
+    fn of(last: Option<&TempoSegment>) -> Self {
+        last.map_or(
+            Self {
+                tick: ScoreTick(0),
+                seconds: 0.,
+                bpm: DEFAULT_BPM,
+            },
+            |s| Self {
+                tick: s.end,
+                seconds: s.end_seconds,
+                bpm: (s.bpm + s.delta).max(1e-6),
+            },
+        )
+    }
+
+    fn seconds_at(self, tick: ScoreTick) -> f64 {
+        let beats = (tick.0 - self.tick.0) as f64 / muz_types::CANONICAL_PPQ as f64;
+        self.seconds + beats * 60. / self.bpm
+    }
+
+    fn tick_at(self, seconds: f64) -> ScoreTick {
+        let beats = (seconds - self.seconds) * self.bpm / 60.;
+        ScoreTick(self.tick.0 + (beats * muz_types::CANONICAL_PPQ as f64).round() as i64)
+    }
+}
+
+/// Tick-to-seconds conversion that carries on past the end of the form at the final tempo.
+struct TailClock<'a> {
+    spine: &'a FormSpine,
+    tail: Tail,
+}
+
+impl<'a> TailClock<'a> {
+    fn new(spine: &'a FormSpine) -> Self {
+        let mut last = None;
+        TempoMap::visit_segments(spine, |s| last = Some(s));
+        Self {
+            spine,
+            tail: Tail::of(last.as_ref()),
+        }
+    }
+
+    fn seconds(&self, tick: ScoreTick) -> Seconds {
+        if tick > self.tail.tick {
+            Seconds(self.tail.seconds_at(tick))
+        } else {
+            self.spine.ticks_to_seconds(tick)
+        }
+    }
+}
+
+/// Seconds at `tick`, carrying on past the end of the form at the final tempo, where
+/// [`FormSpine::ticks_to_seconds`] stops at the form's end.
+pub fn ticks_to_seconds_through_tail(spine: &FormSpine, tick: ScoreTick) -> Seconds {
+    TailClock::new(spine).seconds(tick)
 }
 // FormSpine uses mean BPM for section ramps and integrates piecewise ramps.
 enum TempoLaw {
@@ -118,7 +190,7 @@ impl TempoMap {
         }
         let i = self.segments.partition_point(|s| s.end_seconds < target.0);
         let Some(s) = self.segments.get(i) else {
-            return self.segments.last().map_or(ScoreTick(0), |s| s.end);
+            return Tail::of(self.segments.last()).tick_at(target.0);
         };
         s.tick_at(target)
     }
@@ -167,15 +239,15 @@ pub fn seconds_to_tick(spine: &FormSpine, target: Seconds) -> ScoreTick {
     if target.0 <= 0. {
         return ScoreTick(0);
     }
-    let mut result = ScoreTick(0);
-    let mut found = false;
+    let mut result = None;
+    let mut last = None;
     TempoMap::visit_segments(spine, |seg| {
-        if !found {
-            found = target.0 <= seg.end_seconds;
-            result = if found { seg.tick_at(target) } else { seg.end };
+        if result.is_none() && target.0 <= seg.end_seconds {
+            result = Some(seg.tick_at(target));
         }
+        last = Some(seg);
     });
-    result
+    result.unwrap_or_else(|| Tail::of(last.as_ref()).tick_at(target.0))
 }
 
 pub fn frame_to_transport_slice(
@@ -194,114 +266,93 @@ fn emit_automations(
     sample_rate: u32,
     mut emit: impl FnMut(u64, GestureKind),
 ) {
-    let frame = |t: Seconds| (t.0 * sample_rate as f64).round() as u64;
+    let clock = TailClock::new(spine);
+    let frame = |tick: ScoreTick| (clock.seconds(tick).0 * sample_rate as f64).round() as u64;
     for a in automations
         .iter()
         .filter(|a| target_node.is_none_or(|id| id == a.target_node))
     {
-        if !a.waypoints.is_empty() {
-            for (idx, &(tick, val, ramp)) in a.waypoints.iter().enumerate() {
-                let t0 = frame(spine.ticks_to_seconds(tick));
-                emit(
-                    t0,
-                    GestureKind::ParamSet {
-                        param: a.param,
-                        value: val,
-                    },
-                );
-                if ramp {
-                    if let Some(&(next_tick, next_val, _)) = a.waypoints.get(idx + 1) {
-                        let t1 = frame(spine.ticks_to_seconds(next_tick));
-                        if t1 > t0 {
-                            let total_frames = t1 - t0;
-                            if a.smooth && total_frames > 1 && (next_val - val).abs() > 1e-7 {
-                                // Subdivide smooth segments with Hermite smoothstep `t*t*(3 - 2*t)`
-                                // into dense linear ramp pieces (~10ms each, clamped to 8..=128).
-                                let target_step = (u64::from(sample_rate) / 100).max(1);
-                                let pieces = total_frames
-                                    .div_ceil(target_step)
-                                    .clamp(8, 128)
-                                    .min(total_frames) as usize;
-                                let mut prev_f = t0;
-                                let mut prev_v = val;
-                                for step in 1..=pieces {
-                                    let cur_f = if step == pieces {
-                                        t1
-                                    } else {
-                                        t0 + (total_frames * step as u64) / pieces as u64
-                                    };
-                                    if cur_f <= prev_f {
-                                        continue;
-                                    }
-                                    let u = (cur_f - t0) as f64 / total_frames as f64;
-                                    let s = u * u * (3.0 - 2.0 * u);
-                                    let target_v = (f64::from(val)
-                                        + (f64::from(next_val) - f64::from(val)) * s)
-                                        as f32;
-                                    if prev_f > t0 {
-                                        emit(
-                                            prev_f,
-                                            GestureKind::ParamSet {
-                                                param: a.param,
-                                                value: prev_v,
-                                            },
-                                        );
-                                    }
-                                    emit(
-                                        prev_f,
-                                        GestureKind::ParamLinearRamp {
-                                            param: a.param,
-                                            target: target_v,
-                                            duration_frames: (cur_f - prev_f)
-                                                .min(u32::MAX.into())
-                                                as u32,
-                                        },
-                                    );
-                                    prev_f = cur_f;
-                                    prev_v = target_v;
-                                }
-                            } else {
-                                emit(
-                                    t0,
-                                    GestureKind::ParamLinearRamp {
-                                        param: a.param,
-                                        target: next_val,
-                                        duration_frames: total_frames.min(u32::MAX.into()) as u32,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        let start = frame(spine.ticks_to_seconds(a.span.start));
-        let end = frame(spine.ticks_to_seconds(a.span.end));
-        emit(
-            start,
-            GestureKind::ParamSet {
-                param: a.param,
-                value: a.from_value,
-            },
-        );
-        if a.smooth && end > start {
-            emit(
-                start,
-                GestureKind::ParamLinearRamp {
-                    param: a.param,
-                    target: a.to_value,
-                    duration_frames: (end - start).min(u32::MAX.into()) as u32,
-                },
-            );
+        // With no breakpoints the segment is the two-point ramp across its span.
+        let two_point = [
+            (a.span.start, a.from_value, true),
+            (a.span.end, a.to_value, true),
+        ];
+        let waypoints: &[(ScoreTick, f32, bool)] = if a.waypoints.is_empty() {
+            &two_point
         } else {
+            &a.waypoints
+        };
+        for (idx, &(tick, val, ramp)) in waypoints.iter().enumerate() {
+            let t0 = frame(tick);
             emit(
-                end,
+                t0,
                 GestureKind::ParamSet {
                     param: a.param,
-                    value: a.to_value,
+                    value: val,
                 },
             );
+            // A breakpoint that does not ramp holds its value until the next one sets it.
+            let Some(&(next_tick, next_val, _)) = waypoints.get(idx + 1).filter(|_| ramp) else {
+                continue;
+            };
+            let t1 = frame(next_tick);
+            if t1 <= t0 {
+                continue;
+            }
+            let total_frames = t1 - t0;
+            if a.smooth && total_frames > 1 && (next_val - val).abs() > 1e-7 {
+                // Subdivide smooth segments with Hermite smoothstep `t*t*(3 - 2*t)`
+                // into dense linear ramp pieces (~10ms each, clamped to 8..=128).
+                let target_step = (u64::from(sample_rate) / 100).max(1);
+                let pieces = total_frames
+                    .div_ceil(target_step)
+                    .clamp(8, 128)
+                    .min(total_frames) as usize;
+                let mut prev_f = t0;
+                let mut prev_v = val;
+                for step in 1..=pieces {
+                    let cur_f = if step == pieces {
+                        t1
+                    } else {
+                        t0 + (total_frames * step as u64) / pieces as u64
+                    };
+                    if cur_f <= prev_f {
+                        continue;
+                    }
+                    let u = (cur_f - t0) as f64 / total_frames as f64;
+                    let s = u * u * (3.0 - 2.0 * u);
+                    let target_v =
+                        (f64::from(val) + (f64::from(next_val) - f64::from(val)) * s) as f32;
+                    if prev_f > t0 {
+                        emit(
+                            prev_f,
+                            GestureKind::ParamSet {
+                                param: a.param,
+                                value: prev_v,
+                            },
+                        );
+                    }
+                    emit(
+                        prev_f,
+                        GestureKind::ParamLinearRamp {
+                            param: a.param,
+                            target: target_v,
+                            duration_frames: (cur_f - prev_f).min(u32::MAX.into()) as u32,
+                        },
+                    );
+                    prev_f = cur_f;
+                    prev_v = target_v;
+                }
+            } else {
+                emit(
+                    t0,
+                    GestureKind::ParamLinearRamp {
+                        param: a.param,
+                        target: next_val,
+                        duration_frames: total_frames.min(u32::MAX.into()) as u32,
+                    },
+                );
+            }
         }
     }
 }
@@ -507,6 +558,187 @@ pub struct GestureSchedule {
     rate: u32,
     events: BTreeMap<NodeId, Vec<(u64, GestureKind)>>,
     lanes: BTreeMap<NodeId, BTreeMap<ParamIdx, Vec<AutomationPoint>>>,
+    chase: BTreeMap<NodeId, PartChase>,
+}
+
+/// A note as it sounds on one voice slot from `on` until `off`.
+struct HeldSpan {
+    on: u64,
+    off: u64,
+    slot: u16,
+    voicing: DefId,
+    tone: DefId,
+    pitch: f64,
+    velocity: f32,
+}
+
+/// Index of everything a part sends besides automation, so that a seek can restore what
+/// is in force at the new position without allocating: held notes, controller values,
+/// pitch bend, the latched keyswitch and per-voice expression.
+#[derive(Default)]
+struct PartChase {
+    /// Sorted by `on`.
+    spans: Vec<HeldSpan>,
+    /// `latest_off[i]` is the latest `off` among `spans[..=i]`.
+    latest_off: Vec<u64>,
+    controllers: BTreeMap<u8, Vec<(u64, f32)>>,
+    bends: Vec<(u64, f32)>,
+    keyswitches: Vec<(u64, u8)>,
+    expressions: BTreeMap<(u16, ParamIdx), Vec<(u64, f32)>>,
+    /// Most events a chase can append.
+    capacity: usize,
+}
+
+impl PartChase {
+    /// Builds the index from a node's events, sorted by frame.
+    fn new(events: &[(u64, GestureKind)]) -> Self {
+        let mut chase = Self::default();
+        let mut open: BTreeMap<u16, usize> = BTreeMap::new();
+        for &(frame, kind) in events {
+            match kind {
+                GestureKind::NoteOn {
+                    voice_slot,
+                    voicing_id,
+                    tone_id,
+                    pitch_midi,
+                    velocity,
+                }
+                | GestureKind::NoteGlide {
+                    voice_slot,
+                    voicing_id,
+                    tone_id,
+                    target_pitch_midi: pitch_midi,
+                    velocity,
+                    ..
+                } => {
+                    // A glide or a stolen slot ends whatever the slot was sounding.
+                    if let Some(prev) = open.insert(voice_slot, chase.spans.len()) {
+                        chase.spans[prev].off = frame;
+                    }
+                    chase.spans.push(HeldSpan {
+                        on: frame,
+                        off: u64::MAX,
+                        slot: voice_slot,
+                        voicing: voicing_id,
+                        tone: tone_id,
+                        pitch: pitch_midi,
+                        velocity,
+                    });
+                }
+                GestureKind::NoteOff {
+                    voice_slot,
+                    tone_id,
+                    ..
+                } => {
+                    if let Some(&i) = open.get(&voice_slot)
+                        && chase.spans[i].tone == tone_id
+                    {
+                        chase.spans[i].off = frame;
+                        open.remove(&voice_slot);
+                    }
+                }
+                GestureKind::ControlChange { cc, value } => {
+                    chase.controllers.entry(cc).or_default().push((frame, value))
+                }
+                GestureKind::PitchBend { semitones } => chase.bends.push((frame, semitones)),
+                GestureKind::Keyswitch { key } => chase.keyswitches.push((frame, key)),
+                GestureKind::VoiceExpression {
+                    voice_slot,
+                    param,
+                    value,
+                } => chase
+                    .expressions
+                    .entry((voice_slot, param))
+                    .or_default()
+                    .push((frame, value)),
+                GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => {}
+            }
+        }
+        let mut latest = 0;
+        chase.latest_off = chase
+            .spans
+            .iter()
+            .map(|s| {
+                latest = latest.max(s.off);
+                latest
+            })
+            .collect();
+        // Most spans sounding at once: +1 at each start, -1 at each end, ends first.
+        let mut edges: Vec<(u64, i32)> = chase
+            .spans
+            .iter()
+            .flat_map(|s| [(s.on, 1), (s.off, -1)])
+            .collect();
+        edges.sort_unstable();
+        let (mut sounding, mut most) = (0, 0);
+        for (_, step) in edges {
+            sounding += step;
+            most = most.max(sounding);
+        }
+        let lanes: BTreeSet<ParamIdx> = chase.expressions.keys().map(|k| k.1).collect();
+        chase.capacity = chase.controllers.len() + 2 + most as usize * (1 + lanes.len());
+        chase
+    }
+
+    /// Appends what is in force just before `frame`, in gesture-priority order.
+    fn append_state(&self, frame: u64, out: &mut Vec<GestureEvent>) {
+        fn last_before<T: Copy>(points: &[(u64, T)], frame: u64) -> Option<(u64, T)> {
+            points[..points.partition_point(|p| p.0 < frame)]
+                .last()
+                .copied()
+        }
+        let mut push = |kind| {
+            out.push(GestureEvent {
+                sample_offset: 0,
+                kind,
+            })
+        };
+        if let Some((_, key)) = last_before(&self.keyswitches, frame) {
+            push(GestureKind::Keyswitch { key });
+        }
+        for (&cc, points) in &self.controllers {
+            if let Some((_, value)) = last_before(points, frame) {
+                push(GestureKind::ControlChange { cc, value });
+            }
+        }
+        if let Some((_, semitones)) = last_before(&self.bends, frame) {
+            push(GestureKind::PitchBend { semitones });
+        }
+        let started = self.spans.partition_point(|s| s.on < frame);
+        let held = || {
+            self.spans[..started]
+                .iter()
+                .zip(&self.latest_off[..started])
+                .rev()
+                .take_while(|(_, latest)| **latest > frame)
+                .filter(|(s, _)| s.off > frame)
+                .map(|(s, _)| s)
+        };
+        for s in held() {
+            push(GestureKind::NoteOn {
+                voice_slot: s.slot,
+                voicing_id: s.voicing,
+                tone_id: s.tone,
+                pitch_midi: s.pitch,
+                velocity: s.velocity,
+            });
+        }
+        for s in held() {
+            let lanes = self
+                .expressions
+                .range((s.slot, ParamIdx(0))..=(s.slot, ParamIdx(u16::MAX)));
+            for (&(voice_slot, param), points) in lanes {
+                // Only expression sent to this note, not to an earlier one on its slot.
+                if let Some((_, value)) = last_before(points, frame).filter(|p| p.0 >= s.on) {
+                    push(GestureKind::VoiceExpression {
+                        voice_slot,
+                        param,
+                        value,
+                    });
+                }
+            }
+        }
+    }
 }
 
 struct AutomationPoint {
@@ -562,6 +794,7 @@ impl GestureSchedule {
         let list = self.events.entry(node).or_default();
         emit_performed(part, self.rate, |frame, kind| list.push((frame, kind)));
         list.sort_by_key(|(frame, kind)| (*frame, gesture_priority(kind)));
+        self.chase.insert(node, PartChase::new(list));
     }
 
     pub fn last_event_frame(&self) -> Option<u64> {
@@ -670,7 +903,7 @@ impl GestureSchedule {
         h
     }
 
-    /// Maximum simultaneous scratch demand including automation chase on a seek.
+    /// Maximum simultaneous scratch demand including the state chase on a seek.
     pub fn block_capacity(&self, node: NodeId, frames: u32) -> usize {
         let mut peak = 0;
         if let Some(list) = self.events.get(&node) {
@@ -683,6 +916,7 @@ impl GestureSchedule {
             }
         }
         peak + self.lanes.get(&node).map_or(0, |lanes| lanes.len() * 2)
+            + self.chase.get(&node).map_or(0, |chase| chase.capacity)
     }
 
     /// Appends events in `[start, start + frames)`, preserving simultaneous-event order.
@@ -728,7 +962,26 @@ impl GestureSchedule {
         out
     }
 
+    /// Appends, at offset 0, the state `node` is in just before `frame`: automation lanes
+    /// mid-ramp, then for its part the latched keyswitch, controller values (sustain
+    /// included), pitch bend, notes still held and their per-voice expression. Events at
+    /// `frame` itself are left to [`Self::events_for_block`]. Does not allocate beyond
+    /// [`Self::block_capacity`].
+    ///
+    /// A held note is restarted at `frame`, so its attack is heard again; restoring the
+    /// exact sound needs a kernel checkpoint.
     pub fn append_initial_state(&self, node: NodeId, frame: u64, out: &mut Vec<GestureEvent>) {
+        let chase = self.chase.get(&node);
+        let lanes_from = out.len();
+        if let Some(chase) = chase {
+            chase.append_state(frame, out);
+        }
+        // Keyswitch, controllers and bend come before parameters; notes come after.
+        let notes_from = out[lanes_from..]
+            .iter()
+            .position(|e| matches!(e.kind, GestureKind::NoteOn { .. }))
+            .map_or(out.len(), |i| lanes_from + i);
+        let moved = out.len() - notes_from;
         if let Some(lanes) = self.lanes.get(&node) {
             for (&param, points) in lanes {
                 let end = points.partition_point(|p| p.frame < frame);
@@ -758,6 +1011,7 @@ impl GestureSchedule {
                 }
             }
         }
+        out[notes_from..].rotate_left(moved);
     }
 }
 
@@ -846,7 +1100,7 @@ mod tests {
             span,
             from_value: 20.,
             to_value: 80.,
-            smooth: true,
+            smooth: false,
             waypoints: vec![],
         };
         let events = lower_to_gestures(&[], &[], &[a], Some(NodeId(2)), &spine, 1000, 0, 16);
@@ -939,7 +1193,7 @@ mod tests {
             span: spine.sections[0].span,
             from_value: 2.,
             to_value: 6.,
-            smooth: true,
+            smooth: false,
             waypoints: vec![],
         };
         let mut schedule = GestureSchedule::new(&[automation], &spine, 1000);

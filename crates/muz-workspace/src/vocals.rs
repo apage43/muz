@@ -183,7 +183,7 @@ pub fn build_vocal_synth_requests(
     let unsectioned_part_vibrato = (!has_section_modes)
         .then(|| {
             perf.and_then(|p| {
-                p.modifiers.iter().rev().find_map(|m| match m {
+                p.all_modifiers().rev().find_map(|m| match m {
                     PerformModifier::Vibrato {
                         rate_hz,
                         depth_cents,

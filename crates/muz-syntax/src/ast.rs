@@ -339,12 +339,24 @@ pub struct BusDecl {
     pub span: ByteSpan,
 }
 
+/// How `automate x: a -> b <shape>` moves from `a` to `b` across its span.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RampShape {
+    /// A straight line across the span (also the reading when no shape word is written).
+    #[default]
+    Linear,
+    /// An ease-in-out (smoothstep) ramp across the span.
+    Smooth,
+    /// Holds `a` for the span and jumps to `b` at its end.
+    Step,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutomateBody {
     Ramp {
         from: Expr,
         to: Expr,
-        smooth: bool,
+        shape: RampShape,
     },
     Curve(Expr),
 }
