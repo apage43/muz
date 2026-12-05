@@ -367,22 +367,25 @@ state!(
     }
 );
 
-/// Cached per-slot waveguide delay/filter coeffs updated at control rate (every 16 samples).
-#[derive(Default, Clone, Copy)]
-struct LoopCache {
-    valid: bool,
-    a_bridge: f64,
-    a_nut: f64,
-    a_tors: f64,
-    disp_c: f64,
-    d_bridge_h: f64,
-    d_nut_h: f64,
-    d_bridge_v: f64,
-    d_nut_v: f64,
-    d_tors: f64,
-    high_reg: f64,
-    beta: f64,
-}
+// Per-slot waveguide delay/filter coeffs updated at control rate (every 16 samples). They
+// are held between updates, so they are state: a checkpoint restored mid-note must resume
+// with the values the uninterrupted render holds, not recompute them out of phase.
+state!(
+    struct LoopCache {
+        valid: u32,
+        a_bridge: f64,
+        a_nut: f64,
+        a_tors: f64,
+        disp_c: f64,
+        d_bridge_h: f64,
+        d_nut_h: f64,
+        d_bridge_v: f64,
+        d_nut_v: f64,
+        d_tors: f64,
+        high_reg: f64,
+        beta: f64,
+    }
+);
 
 /// Full physical string slot: scalar core + delay lines.
 struct StringSlot {
@@ -397,7 +400,7 @@ struct StringSlot {
     corpus_g: Derived<[f32; 4]>,
     corpus_k: Derived<[f32; 4]>,
     corpus_gain: Derived<[f32; 4]>,
-    loop_cache: Derived<LoopCache>,
+    loop_cache: LoopCache,
 }
 
 impl StringSlot {
@@ -413,7 +416,7 @@ impl StringSlot {
             corpus_g: Derived([0.0; 4]),
             corpus_k: Derived([0.0; 4]),
             corpus_gain: Derived([0.0; 4]),
-            loop_cache: Derived(LoopCache::default()),
+            loop_cache: LoopCache::default(),
         }
     }
 
@@ -454,7 +457,7 @@ impl StringSlot {
         self.core.mode_s2 = [0.0; 4];
         self.core.env_energy = 0.0;
         self.core.pluck_lp = 0.0;
-        self.loop_cache.0.valid = false;
+        self.loop_cache.valid = 0;
     }
 
     fn ensure_corpus(&mut self, family_idx: usize, rate: f32) {
@@ -486,6 +489,7 @@ impl State for StringSlot {
     const SIZE: usize = 0;
     fn bytes(&self) -> usize {
         self.core.bytes()
+            + self.loop_cache.bytes()
             + self.bridge_h.bytes()
             + self.nut_h.bytes()
             + self.bridge_v.bytes()
@@ -494,6 +498,7 @@ impl State for StringSlot {
     }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         self.core.encode(w)?;
+        self.loop_cache.encode(w)?;
         self.bridge_h.encode(w)?;
         self.nut_h.encode(w)?;
         self.bridge_v.encode(w)?;
@@ -503,13 +508,13 @@ impl State for StringSlot {
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         self.core.decode(r)?;
+        self.loop_cache.decode(r)?;
         self.bridge_h.decode(r)?;
         self.nut_h.decode(r)?;
         self.bridge_v.decode(r)?;
         self.nut_v.decode(r)?;
         self.tors.decode(r)?;
         self.corpus_key.0 = (u32::MAX, 0);
-        self.loop_cache.0.valid = false;
         Ok(())
     }
 }
@@ -1127,7 +1132,7 @@ fn solve_thermal_bow(
 }
 
 impl Unit for BowedString {
-    const MAGIC: u32 = 0x424f5733; // "BOW3"
+    const MAGIC: u32 = 0x424f5734; // "BOW4"
 
     fn reset(&mut self, _rate: u32) {
         for s in &mut self.slots {
@@ -1467,7 +1472,7 @@ impl Unit for BowedString {
                 0.0
             };
 
-            if !slot.loop_cache.0.valid
+            if slot.loop_cache.valid == 0
                 || (slot.core.age_samples & 15) == 1
                 || slot.core.glide_remaining > 0
             {
@@ -1554,8 +1559,8 @@ impl Unit for BowedString {
                     - one_pole_phase_delay(a_tors, w0))
                 .clamp(2.0, (TORS_LEN - 5) as f64);
 
-                slot.loop_cache.0 = LoopCache {
-                    valid: true,
+                slot.loop_cache = LoopCache {
+                    valid: 1,
                     a_bridge,
                     a_nut,
                     a_tors,
@@ -1569,7 +1574,7 @@ impl Unit for BowedString {
                     beta,
                 };
             }
-            let lc = slot.loop_cache.0;
+            let lc = slot.loop_cache;
             let high_reg = lc.high_reg;
             let beta = lc.beta;
 
