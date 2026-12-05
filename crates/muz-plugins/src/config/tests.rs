@@ -231,8 +231,11 @@ fn invalid_entries_are_typed_and_isolated() {
 /// Setting this also loads each installed plugin of the local alias files.
 const SMOKE_ENV: &str = "MZ_PLUGIN_SMOKE";
 
-/// Passes trivially on machines without alias files.
+/// Reads this machine's alias files, so it runs only when asked for:
+/// `cargo test -p muz-plugins local_alias_files_resolve -- --ignored`. At least one alias
+/// must be configured.
 #[test]
+#[ignore = "machine-dependent: resolves the plugin aliases configured on this machine"]
 fn local_alias_files_resolve() {
     let configs = plugin_config_paths();
     let load = std::env::var_os(SMOKE_ENV).is_some();
@@ -252,4 +255,8 @@ fn local_alias_files_resolve() {
             }
         }
     }
+    assert!(
+        !seen.is_empty(),
+        "no plugin alias is configured in {configs:?}"
+    );
 }
