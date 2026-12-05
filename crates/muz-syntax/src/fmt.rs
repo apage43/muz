@@ -323,7 +323,7 @@ struct FlatTok<'a> {
 }
 
 fn flatten<'a>(node: &'a SyntaxNode, out: &mut Vec<FlatTok<'a>>) {
-    let is_note = node.kind == SyntaxKind::ScoreNote;
+    let is_note = matches!(node.kind, SyntaxKind::ScoreNote | SyntaxKind::DrumStep);
     let is_chord = node.kind == SyntaxKind::ScoreChord;
     let mut seen_first = false;
     let mut chord_closed = false;
@@ -625,6 +625,7 @@ fn is_modal(parent: SyntaxKind) -> bool {
             | SyntaxKind::ScoreNote
             | SyntaxKind::DrumsBlock
             | SyntaxKind::DrumLane
+            | SyntaxKind::DrumStep
     )
 }
 
@@ -678,6 +679,10 @@ fn needs_space(prev: &FlatTok<'_>, curr: &FlatTok<'_>, before_prev: Option<&Flat
 
     // Duration always attaches directly to its preceding note/chord/rest (`r:q`, `e5:h.`, `[^1]:e.`)
     if ck == SyntaxKind::DurationLit {
+        return false;
+    }
+    // A repeat ending is only read glued to its barline (`|1`, `|2`).
+    if ck == SyntaxKind::EndingLit {
         return false;
     }
 

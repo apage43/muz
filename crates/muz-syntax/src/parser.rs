@@ -81,10 +81,22 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
 }
 
 /// Parses a `.mz` source file into a lossless CST, typed AST, and diagnostics.
+///
+/// Lexing is binding-aware: an uppercase pitch-shaped word such as `F1` or
+/// `Bb3` written in a binding position (`let F1 = ...`, a parameter, a part)
+/// is a name, and every other `F1` in the file's expressions is that name too
+/// (an unbound one still reads as the pitch, like a lowercase `f1`). Such a
+/// file is parsed twice: once to find those names, once with them.
 pub fn parse(path: &str, src: &str) -> ParseOutput {
     let mut diagnostics = check_extension_and_legacy_guard(path, src);
     let mut parser = Parser::new(path, src);
-    let file = parser.parse_source_file();
+    let mut file = parser.parse_source_file();
+    if !parser.pitch_shaped_bindings.is_empty() {
+        let names = std::mem::take(&mut parser.pitch_shaped_bindings);
+        parser = Parser::new(path, src);
+        parser.name_words = names;
+        file = parser.parse_source_file();
+    }
     diagnostics.extend(std::mem::take(&mut parser.diagnostics));
     let cst = parser.finish_root();
     ParseOutput {
@@ -124,6 +136,11 @@ struct Parser<'a> {
     modal_errors_left: u32,
     /// An end-of-file error has been reported (see `eof_error_already_reported`).
     eof_reported: bool,
+    /// Uppercase pitch-shaped words (`F1`, `Bb3`) this file binds as names; they lex as
+    /// identifiers in normal mode. Score, drums and harmony text is not affected.
+    name_words: std::collections::BTreeSet<String>,
+    /// Uppercase pitch-shaped words met in a binding position during this pass.
+    pitch_shaped_bindings: std::collections::BTreeSet<String>,
 }
 
 /// Maximum diagnostics reported from one `score` or `drums` block.
@@ -151,6 +168,8 @@ impl<'a> Parser<'a> {
             allow_prefix_cmp: false,
             modal_errors_left: u32::MAX,
             eof_reported: false,
+            name_words: Default::default(),
+            pitch_shaped_bindings: Default::default(),
         }
     }
 
@@ -564,7 +583,9 @@ impl<'a> Parser<'a> {
 
         // Uppercase scientific pitch literal in normal mode (e.g. `G3`, `F5`, `F#4`, `Bb3`)
         if matches!(bytes[0], b'A'..=b'G') {
-            if let Some(len) = scan_uppercase_pitch_lit(rem) {
+            if let Some(len) = scan_uppercase_pitch_lit(rem)
+                && !self.name_words.contains(&rem[..len])
+            {
                 return Some((SyntaxKind::PitchLit, &rem[..len], start, start + len));
             }
         }
@@ -895,9 +916,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Expects a name in a binding position (let, fn, parameter, part, track, bus, asset,
-    /// patch, node, section, alias). Contextual keywords are accepted; reserved keywords and
-    /// uppercase pitch literals such as `F1` get one diagnostic and are still consumed as the
-    /// name so the declaration parses on without a cascade.
+    /// patch, node, section, alias). Contextual keywords are accepted, and so is an
+    /// identifier-shaped uppercase pitch word such as `F1` or `Bb3`: it is a name, and the
+    /// file is reparsed so its uses are names too (see [`parse`]). Reserved keywords and
+    /// pitch spellings that are not identifiers (`F#1`) get one diagnostic and are still
+    /// consumed as the name so the declaration parses on without a cascade.
     fn expect_binding_name(&mut self, what: &str) -> Option<Ident> {
         self.consume_trivia();
         let Some((kind, text, start, end)) = self.scan_normal_at(self.pos) else {
@@ -907,7 +930,9 @@ impl<'a> Parser<'a> {
             start: start as u32,
             end: end as u32,
         };
-        if kind == SyntaxKind::PitchLit {
+        if kind == SyntaxKind::PitchLit && text.bytes().all(is_ident_continue) {
+            self.pitch_shaped_bindings.insert(text.to_owned());
+        } else if kind == SyntaxKind::PitchLit {
             self.error(
                 "E0132",
                 span,
@@ -1924,12 +1949,18 @@ impl<'a> Parser<'a> {
                     atoms.push(HarmonyAtom::RepeatPrev(tok.span));
                     continue;
                 }
-                // Scan chord symbol greedily up to whitespace, `|`, `}`, or comment
+                // Scan chord symbol greedily up to whitespace, `|`, `}`, or comment. Inside
+                // a parenthesized group spaces are part of it: `G7(b9, #11)`.
                 let s = self.pos;
+                let mut in_group = false;
                 while self.pos < self.src.len() {
                     let b = self.src.as_bytes()[self.pos];
-                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'}' | b'*') {
-                        break;
+                    match b {
+                        b'(' => in_group = true,
+                        b')' => in_group = false,
+                        b' ' | b'\t' if in_group => {}
+                        b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'}' | b'*' => break,
+                        _ => {}
                     }
                     if b == b'/'
                         && matches!(self.src.as_bytes().get(self.pos + 1), Some(b'/' | b'*'))
@@ -1937,6 +1968,10 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.pos += 1;
+                }
+                // An unclosed group does not take the spaces before the next bar line.
+                while self.pos > s && matches!(self.src.as_bytes()[self.pos - 1], b' ' | b'\t') {
+                    self.pos -= 1;
                 }
                 if self.pos == s {
                     break;
@@ -2208,13 +2243,29 @@ impl<'a> Parser<'a> {
             return None;
         }
         let open = self.bump_normal()?;
+        let (start_tok, end_tok) = self.parse_bar_range_tokens()?;
+        let close = self.expect_normal(SyntaxKind::RBracket, "`]`")?;
+        self.bar_range(&open, &start_tok, &end_tok, &close)
+    }
+
+    /// `bars a..b` (or `a..b`) inside a bracket.
+    fn parse_bar_range_tokens(&mut self) -> Option<(SyntaxToken, SyntaxToken)> {
         self.eat_normal(SyntaxKind::KwBars);
         let start_tok = self.expect_normal(SyntaxKind::IntLit, "start bar number")?;
         self.expect_normal(SyntaxKind::DotDot, "`..`")?;
         let end_tok = self.expect_normal(SyntaxKind::IntLit, "end bar number")?;
-        let close = self.expect_normal(SyntaxKind::RBracket, "`]`")?;
-        let start_bar = self.parse_count(&start_tok, "start bar number")?;
-        let end_bar = self.parse_count(&end_tok, "end bar number")?;
+        Some((start_tok, end_tok))
+    }
+
+    fn bar_range(
+        &mut self,
+        open: &SyntaxToken,
+        start_tok: &SyntaxToken,
+        end_tok: &SyntaxToken,
+        close: &SyntaxToken,
+    ) -> Option<BarRange> {
+        let start_bar = self.parse_count(start_tok, "start bar number")?;
+        let end_bar = self.parse_count(end_tok, "end bar number")?;
         Some(BarRange {
             start_bar,
             end_bar,
@@ -2232,16 +2283,90 @@ impl<'a> Parser<'a> {
         let section = self.parse_section_ref()?;
         self.expect_normal(SyntaxKind::Slash, "`/`")?;
         let part = self.expect_binding_name("part name")?;
-        let bars = self.parse_bar_range_brackets();
+        let (bars, incoming) = self.parse_override_brackets();
         let body = self.parse_part_body()?;
         let span = self.finish_node();
         Some(OverrideDecl {
             section,
             part,
             bars,
+            incoming,
             body,
             span,
         })
+    }
+
+    /// The bracket after an override's target: `[bars a..b]`, `[bars a..b, incoming = clip]`
+    /// or `[incoming = clip]`.
+    fn parse_override_brackets(&mut self) -> (Option<BarRange>, IncomingSustains) {
+        let none = (None, IncomingSustains::Ring);
+        if self.peek_normal_kind() != Some(SyntaxKind::LBracket) {
+            return none;
+        }
+        let Some(open) = self.bump_normal() else {
+            return none;
+        };
+        let attribute_first = self
+            .peek_normal()
+            .is_some_and(|(kind, text, _, _)| kind == SyntaxKind::Ident && text == "incoming");
+        let range = if attribute_first {
+            None
+        } else {
+            match self.parse_bar_range_tokens() {
+                Some(tokens) => Some(tokens),
+                None => return none,
+            }
+        };
+        let incoming = if range.is_none() || self.eat_normal(SyntaxKind::Comma).is_some() {
+            self.parse_incoming_attribute()
+        } else {
+            IncomingSustains::Ring
+        };
+        let Some(close) = self.expect_normal(SyntaxKind::RBracket, "`]`") else {
+            return (None, incoming);
+        };
+        let bars = range.and_then(|(start, end)| self.bar_range(&open, &start, &end, &close));
+        (bars, incoming)
+    }
+
+    /// `incoming = ring` or `incoming = clip` inside an override's bracket.
+    fn parse_incoming_attribute(&mut self) -> IncomingSustains {
+        const EXPECTED: &str = "expected `incoming = ring` or `incoming = clip`";
+        let Some(name) = self.expect_ident_or_kw("override attribute") else {
+            return IncomingSustains::Ring;
+        };
+        if name.name != "incoming" {
+            self.error(
+                "E0144",
+                name.span,
+                format!("unknown override attribute `{}`; {EXPECTED}", name.name),
+            );
+            // Its value goes with it, so the bracket closes without a second error.
+            if self.eat_normal(SyntaxKind::Eq).is_some()
+                && self.peek_normal_kind() != Some(SyntaxKind::RBracket)
+            {
+                self.bump_normal();
+            }
+            return IncomingSustains::Ring;
+        }
+        if self.expect_normal(SyntaxKind::Eq, "`=`").is_none() {
+            return IncomingSustains::Ring;
+        }
+        let Some(value) = self.expect_ident_or_kw("incoming policy") else {
+            return IncomingSustains::Ring;
+        };
+        match value.name.as_str() {
+            "ring" => IncomingSustains::Ring,
+            "clip" => IncomingSustains::Clip,
+            other => {
+                self.error(
+                    "E0144",
+                    value.span,
+                    format!("unknown incoming policy `{other}`; {EXPECTED}"),
+                );
+                IncomingSustains::Ring
+            }
+        }
     }
 
     fn parse_part_body(&mut self) -> Option<PartBody> {
@@ -2494,12 +2619,156 @@ impl<'a> Parser<'a> {
         }
         self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
+        self.check_score_notation(&segments);
         Some(ScoreBlock { segments, span })
+    }
+
+    /// Checks the notation of a `score` block that spans items: a grace note must
+    /// be followed by a note or chord in its segment (E0145), an ending must name a
+    /// pass its segment plays (E0146), and a hairpin must reach a later dynamic (E0147).
+    fn check_score_notation(&mut self, segments: &[ScoreSegment]) {
+        let has_level = |anns: &[NoteAnnotation]| {
+            anns.iter().any(|a| {
+                matches!(
+                    a,
+                    NoteAnnotation::Dynamic { .. } | NoteAnnotation::Velocity { .. }
+                )
+            })
+        };
+        // A grace note keeps its own level, so it neither starts nor ends a hairpin.
+        fn annotations(item: &ScoreItem) -> Option<&[NoteAnnotation]> {
+            match item {
+                ScoreItem::Note {
+                    annotations,
+                    grace: false,
+                    ..
+                }
+                | ScoreItem::Chord {
+                    annotations,
+                    grace: false,
+                    ..
+                } => Some(annotations),
+                _ => None,
+            }
+        }
+        fn grace_hairpin(item: &ScoreItem) -> Option<ByteSpan> {
+            match item {
+                ScoreItem::Note {
+                    annotations,
+                    grace: true,
+                    ..
+                }
+                | ScoreItem::Chord {
+                    annotations,
+                    grace: true,
+                    ..
+                } => annotations.iter().find_map(|a| match a {
+                    NoteAnnotation::Hairpin { span, .. } => Some(*span),
+                    _ => None,
+                }),
+                _ => None,
+            }
+        }
+        let all: Vec<(usize, &ScoreItem)> = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(si, seg)| {
+                seg.bars
+                    .iter()
+                    .flat_map(move |b| b.items.iter().map(move |it| (si, it)))
+            })
+            .collect();
+        let mut grace: Option<ByteSpan> = None;
+        let mut grace_segment = 0;
+        for (k, &(si, item)) in all.iter().enumerate() {
+            if let Some(span) = grace
+                && si != grace_segment
+            {
+                self.grace_without_note(span);
+                grace = None;
+            }
+            match item {
+                ScoreItem::Note {
+                    grace: true, span, ..
+                }
+                | ScoreItem::Chord {
+                    grace: true, span, ..
+                } => {
+                    if grace.is_none() {
+                        grace = Some(*span);
+                        grace_segment = si;
+                    }
+                }
+                ScoreItem::Note { .. } | ScoreItem::Chord { .. } => grace = None,
+                ScoreItem::Rest { .. } | ScoreItem::Interpolation { .. } => {
+                    if let Some(span) = grace.take() {
+                        self.grace_without_note(span);
+                    }
+                }
+            }
+            if let Some(span) = grace_hairpin(item) {
+                self.modal_error(
+                    "E0147",
+                    span,
+                    "a hairpin starts on a note or chord, not on a grace note",
+                );
+            }
+            for ann in annotations(item).unwrap_or(&[]) {
+                let NoteAnnotation::Hairpin { span, .. } = ann else {
+                    continue;
+                };
+                let later = all[k + 1..]
+                    .iter()
+                    .any(|(_, it)| annotations(it).is_some_and(has_level));
+                let wraps = segments[si].repeat > 1
+                    && all
+                        .iter()
+                        .filter(|(s, _)| *s == si)
+                        .any(|(_, it)| annotations(it).is_some_and(has_level));
+                if !later && !wraps {
+                    self.modal_error(
+                        "E0147",
+                        *span,
+                        "hairpin has no dynamic to end on; mark a later note with a dynamic such as `@f` or `@vel(...)`",
+                    );
+                }
+            }
+        }
+        if let Some(span) = grace {
+            self.grace_without_note(span);
+        }
+        for seg in segments {
+            for bar in &seg.bars {
+                let Some(ending) = &bar.ending else {
+                    continue;
+                };
+                let repeat = seg.repeat.max(1);
+                if let Some(&pass) = ending.passes.iter().find(|p| **p > repeat) {
+                    self.modal_error(
+                        "E0146",
+                        ending.span,
+                        format!(
+                            "ending `{pass}` is never played: its bars repeat {repeat} time{}; write `* {pass}` or more after them",
+                            if repeat == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn grace_without_note(&mut self, span: ByteSpan) {
+        self.modal_error(
+            "E0145",
+            span,
+            "grace note has no note or chord after it to lead into",
+        );
     }
 
     fn parse_score_bar(&mut self) -> ScoreBar {
         self.consume_trivia();
         self.start_node(SyntaxKind::ScoreBar);
+        let ending = self.parse_ending_marker();
         let mut items = Vec::new();
         let mut pending_slur_open = false;
 
@@ -2604,7 +2873,62 @@ impl<'a> Parser<'a> {
             }
         }
         let span = self.finish_node();
-        ScoreBar { items, span }
+        ScoreBar {
+            items,
+            span,
+            ending,
+        }
+    }
+
+    /// The pass list of a repeat ending glued to the barline just read (`|1`, `|2`,
+    /// `|1,3`). Each pass is counted from 1; zero or an unreadable number is E0138.
+    fn parse_ending_marker(&mut self) -> Option<Ending> {
+        if self.pos == 0
+            || self.src.as_bytes()[self.pos - 1] != b'|'
+            || !self.remaining().starts_with(|c: char| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let s = self.pos;
+        let bytes = self.src.as_bytes();
+        let mut runs = Vec::new();
+        loop {
+            let run_start = self.pos;
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            runs.push((run_start, self.pos));
+            if bytes.get(self.pos) == Some(&b',')
+                && bytes.get(self.pos + 1).is_some_and(|b| b.is_ascii_digit())
+            {
+                self.pos += 1;
+                continue;
+            }
+            break;
+        }
+        let tok = self.push_token(SyntaxKind::EndingLit, s, self.pos);
+        let mut passes = Vec::new();
+        for (a, b) in runs {
+            match self.src[a..b].parse::<u32>() {
+                Ok(n) if n >= 1 => {
+                    if !passes.contains(&n) {
+                        passes.push(n);
+                    }
+                }
+                _ => self.modal_error(
+                    "E0138",
+                    tok.span,
+                    format!(
+                        "repeat ending pass must be a whole number from 1, found `{}`",
+                        &self.src[a..b]
+                    ),
+                ),
+            }
+        }
+        (!passes.is_empty()).then_some(Ending {
+            passes,
+            span: tok.span,
+        })
     }
 
     /// Consumes one malformed word in a modal block (at least one character, then up to the
@@ -2657,7 +2981,7 @@ impl<'a> Parser<'a> {
                 "expected `]` to close chord",
             );
         }
-        let duration = self.try_parse_duration();
+        let (duration, grace) = self.parse_duration_or_grace();
         let (slur_start, slur_end, annotations) = self.parse_post_note_modifiers();
         let span = self.finish_node();
         Some(ScoreItem::Chord {
@@ -2667,6 +2991,7 @@ impl<'a> Parser<'a> {
             slur_start,
             slur_end,
             span,
+            grace,
         })
     }
 
@@ -2676,7 +3001,7 @@ impl<'a> Parser<'a> {
             self.finish_node();
             return None;
         };
-        let duration = self.try_parse_duration();
+        let (duration, grace) = self.parse_duration_or_grace();
         let (slur_start, slur_end, annotations) = self.parse_post_note_modifiers();
         let span = self.finish_node();
         Some(ScoreItem::Note {
@@ -2686,7 +3011,20 @@ impl<'a> Parser<'a> {
             slur_start,
             slur_end,
             span,
+            grace,
         })
+    }
+
+    /// The duration after a note or chord, or `:g` marking it a grace note.
+    fn parse_duration_or_grace(&mut self) -> (Option<DurationSpec>, bool) {
+        let rem = self.remaining();
+        if rem.starts_with(":g") && !rem.as_bytes().get(2).is_some_and(|b| is_ident_continue(*b)) {
+            let s = self.pos;
+            self.pos += 2;
+            self.push_token(SyntaxKind::DurationLit, s, self.pos);
+            return (None, true);
+        }
+        (self.try_parse_duration(), false)
     }
 
     fn parse_post_note_modifiers(&mut self) -> (bool, bool, Vec<NoteAnnotation>) {
@@ -2723,6 +3061,23 @@ impl<'a> Parser<'a> {
         let at_start = self.pos;
         self.pos += 1;
         self.push_token(SyntaxKind::At, at_start, self.pos);
+        let hairpin = match self.remaining().as_bytes().first() {
+            Some(b'<') => Some((HairpinKind::Crescendo, SyntaxKind::Lt)),
+            Some(b'>') => Some((HairpinKind::Decrescendo, SyntaxKind::Gt)),
+            _ => None,
+        };
+        if let Some((kind, tok_kind)) = hairpin {
+            let s = self.pos;
+            self.pos += 1;
+            self.push_token(tok_kind, s, self.pos);
+            return Some(NoteAnnotation::Hairpin {
+                kind,
+                span: ByteSpan {
+                    start: at_start as u32,
+                    end: self.pos as u32,
+                },
+            });
+        }
         let name_start = self.pos;
         while self.pos < self.src.len() && is_ident_continue(self.src.as_bytes()[self.pos]) {
             self.pos += 1;
@@ -3106,6 +3461,23 @@ impl<'a> Parser<'a> {
         }
         self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
+        for group in &groups {
+            let bars = group.bar_count();
+            for lane in &group.lanes {
+                let own = lane.barlines.len() + 1;
+                if own != bars {
+                    self.modal_error(
+                        "E0148",
+                        lane.span,
+                        format!(
+                            "drum lane `{}` has {own} bar{} but its group has {bars}; give every lane of a group the same barlines",
+                            lane.name.name,
+                            if own == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
+            }
+        }
         Some(DrumsBlock { groups, span })
     }
 
@@ -3139,9 +3511,20 @@ impl<'a> Parser<'a> {
             );
         }
         let mut steps = Vec::new();
+        let mut barlines = Vec::new();
+        let mut step_annotations = Vec::new();
         loop {
             self.consume_inline_trivia();
             let rem = self.remaining();
+            if rem.starts_with('|') && !steps.is_empty() && self.barline_continues_lane() {
+                let ps = self.pos;
+                self.pos += 1;
+                self.push_token(SyntaxKind::Pipe, ps, self.pos);
+                if barlines.last() != Some(&steps.len()) {
+                    barlines.push(steps.len());
+                }
+                continue;
+            }
             if rem.is_empty()
                 || rem.starts_with('|')
                 || rem.starts_with('}')
@@ -3162,8 +3545,24 @@ impl<'a> Parser<'a> {
             };
             if let Some(kind) = step {
                 let ss = self.pos;
+                let annotated = rem.as_bytes().get(1) == Some(&b'@');
+                if annotated {
+                    self.start_node(SyntaxKind::DrumStep);
+                }
                 self.pos += 1;
                 let tok = self.push_token(SyntaxKind::DrumStepLit, ss, self.pos);
+                if annotated {
+                    let mut anns = Vec::new();
+                    while self.remaining().starts_with('@') {
+                        if let Some(ann) = self.parse_note_annotation() {
+                            anns.push(ann);
+                        }
+                    }
+                    self.finish_node();
+                    if !anns.is_empty() {
+                        step_annotations.push((steps.len(), anns));
+                    }
+                }
                 steps.push((kind, tok.span));
             } else {
                 let ss = self.pos;
@@ -3180,7 +3579,31 @@ impl<'a> Parser<'a> {
             }
         }
         let span = self.finish_node();
-        Some(DrumLane { name, steps, span })
+        Some(DrumLane {
+            name,
+            steps,
+            span,
+            barlines,
+            step_annotations,
+        })
+    }
+
+    /// Whether the `|` at the cursor, inside a drum lane, is a barline of that lane
+    /// (more steps follow on the line) rather than the end of its row (the line, the
+    /// group or the block ends, or another lane `name:` starts).
+    fn barline_continues_lane(&self) -> bool {
+        let rest = &self.remaining()[1..];
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let Some(&first) = rest.as_bytes().first() else {
+            return false;
+        };
+        if !matches!(first, b'x' | b'X' | b'o' | b'O' | b'g' | b'G' | b'.' | b'-') {
+            return false;
+        }
+        // `open_hat:` or `ghost :` starts another lane.
+        let word = rest.bytes().take_while(|b| is_ident_continue(*b)).count();
+        let after = rest[word..].trim_start_matches([' ', '\t']);
+        !(word > 0 && after.starts_with(':'))
     }
 
     // ========================================================================

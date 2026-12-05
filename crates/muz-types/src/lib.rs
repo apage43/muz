@@ -133,11 +133,6 @@ pub struct SemanticHash(pub u64);
 )]
 pub struct NodeId(pub u32);
 
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub struct PartId(pub u32);
-
 /// Dense compile-time/load-time parameter index; replaces string lookups in audio callbacks.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,

@@ -7,8 +7,9 @@ use crate::binding::{
 };
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
-    ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    ModifierSource, PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
+    ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DeviceVal, DimHint, Evaluator,
+    KitPadSourceVal, KitPadVal, ModifierSource, PatternNote, PatternVal, Value,
+    record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
@@ -18,7 +19,7 @@ use crate::score_lower::{
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
     CompiledPatch, DimType, ModuleAnalysis, PatchExternData, QueryDb, builtin_device_specs,
-    compile_patch_with_extern, normalize_unit_value,
+    compile_patch_with_extern,
 };
 use muz_syntax::*;
 use muz_types::{
@@ -596,7 +597,35 @@ enum PassOutcome {
 /// Section end used while measuring a piece without `form`: nothing is cut.
 const OPEN_END: ScoreTick = ScoreTick(i64::MAX / 4);
 
+/// Compiles on a thread with [`DEEP_EVAL_STACK_BYTES`] of stack, so `.mz`
+/// recursion may nest [`crate::eval::DEEP_CALL_LIMIT`] calls and runaway recursion ends in a
+/// diagnostic instead of overflowing the caller's stack.
 fn compile_loaded_sources_with_imports(
+    root_dir: PathBuf,
+    target_path: PathBuf,
+    loaded_files: Vec<PathBuf>,
+    sources: BTreeMap<PathBuf, String>,
+    import_map: BTreeMap<(PathBuf, String), PathBuf>,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    let spawned = std::thread::Builder::new()
+        .name("mz-eval".to_owned())
+        .stack_size(DEEP_EVAL_STACK_BYTES)
+        .spawn({
+            let target_path = target_path.clone();
+            move || compile_on_this_thread(root_dir, target_path, loaded_files, sources, import_map)
+        });
+    match spawned {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(e) => Err(vec![io_diag(
+            &target_path,
+            format!("could not start the evaluation thread: {e}"),
+        )]),
+    }
+}
+
+fn compile_on_this_thread(
     root_dir: PathBuf,
     target_path: PathBuf,
     loaded_files: Vec<PathBuf>,
@@ -843,6 +872,9 @@ struct PartLowering {
     ringing: BTreeMap<String, BTreeSet<DefId>>,
     /// Where the written music ends; sizes a piece without `form`.
     written_end: ScoreTick,
+    /// Per part, starts of `incoming = clip` overrides: notes held into them
+    /// stop there.
+    clips: BTreeMap<String, BTreeSet<ScoreTick>>,
 }
 
 /// One override applied to one section occurrence.
@@ -873,6 +905,42 @@ fn publish_part(
             eval.module_env_mut(key)
                 .insert(name.to_owned(), Value::Pattern(pat_rc.clone()));
         }
+    }
+}
+
+/// The end of the form; a piece without `form` has no end.
+fn form_end(spine: &FormSpine) -> i64 {
+    spine.sections.last().map_or(OPEN_END.0, |s| s.span.end.0)
+}
+
+/// The length of the music written for a place, from its start. A place that
+/// ends where the form ends may hold its last notes on into the tail: when
+/// everything written past the end is a note struck before the end and still
+/// sounding, the music ends at the end of the form and the notes keep their
+/// length. Anything else past the end counts, and so does a note held past the
+/// end of the tail, which the render would cut off.
+fn written_within_form(
+    placed_notes: &[PatternNote],
+    written: i64,
+    span: TickSpan,
+    spine: &FormSpine,
+) -> i64 {
+    // Rounding of uneven tuplets is not an overrun.
+    const TOLERANCE: i64 = 64;
+    let place_len = span.end.0 - span.start.0;
+    let form_end = spine.sections.last().map(|s| s.span.end);
+    let ends_the_form = span.end != OPEN_END && Some(span.end) == form_end;
+    let held = placed_notes.iter().any(|n| {
+        n.at_ticks < span.end.0 && n.at_ticks + n.dur_ticks >= span.start.0 + written - TOLERANCE
+    });
+    let tail_end = spine.tail_end_tick().0;
+    let within_tail = placed_notes
+        .iter()
+        .all(|n| n.at_ticks + n.dur_ticks <= tail_end + TOLERANCE);
+    if written > place_len && ends_the_form && held && within_tail {
+        place_len
+    } else {
+        written
     }
 }
 
@@ -929,16 +997,9 @@ fn report_score_issues(
 ) {
     for ScoreIssue { span, kind } in issues {
         match kind {
-            ScoreIssueKind::Eval(message) => push_unique(
-                diagnostics,
-                Diagnostic {
-                    code: "E0303".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mod_key.to_owned(),
-                    span,
-                    message,
-                },
-            ),
+            ScoreIssueKind::Eval(error) => {
+                push_unique(diagnostics, error.to_diagnostic("E0303", mod_key, span));
+            }
             ScoreIssueKind::Bind(issue) => report(issue, mod_key, span, diagnostics, eval),
         }
     }
@@ -1043,6 +1104,9 @@ fn lower_part_decl(
                     item_spans: vec![pat_expr.span; pat.modifiers.len()],
                 };
                 for (span, place, scope) in places {
+                    // A `drums { }` value takes the meters of the bars it is placed in.
+                    let relaid = eval.relayout_drums_at(&pat, spine, &p.name.name, span.start);
+                    let pat: &PatternVal = relaid.as_ref().unwrap_or(&*pat);
                     let placement = Placement {
                         part: &p.name.name,
                         scope: &scope,
@@ -1050,10 +1114,11 @@ fn lower_part_decl(
                         end: span.end,
                         spine,
                     };
-                    let placed = score_lower::place(&pat, &placement);
+                    let placed = score_lower::place(pat, &placement);
+                    let written = written_within_form(&placed.notes, pat.span_ticks, span, spine);
                     report_placement(
                         &placed,
-                        pat.span_ticks,
+                        written,
                         span,
                         &p.name.name,
                         &place,
@@ -1093,10 +1158,8 @@ fn lower_part_decl(
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
                     ringing.extend(rings);
-                    let filled = (span.start.0 + pat.span_ticks).min(span.end.0);
-                    state.written_end = state
-                        .written_end
-                        .max(ScoreTick(span.start.0 + pat.span_ticks));
+                    let filled = (span.start.0 + written).min(span.end.0);
+                    state.written_end = state.written_end.max(ScoreTick(span.start.0 + written));
                     let chunk = PatternVal {
                         notes: notes
                             .into_iter()
@@ -1106,12 +1169,14 @@ fn lower_part_decl(
                         gestures,
                         modifiers: pat.modifiers.clone(),
                         scopes: pat.scopes.clone(),
+                        drum_source: Default::default(),
                     };
                     merge_part_pattern(
                         &mut state.part_patterns,
                         &p.name.name,
                         chunk,
                         Some(source.clone()),
+                        form_end(spine),
                     );
                 }
             }
@@ -1251,6 +1316,7 @@ fn lower_part_decl(
             &p.name.name,
             pat_chunk,
             Some(clause_source),
+            form_end(spine),
         );
     }
 }
@@ -1286,6 +1352,19 @@ fn apply_override(
     entry.events.retain(|ev| match ev {
         ScoreEvent::Voicing { at, .. } => *at < win_start || *at >= win_end,
     });
+    // Notes struck before the window ring on into it unless the override
+    // says `incoming = clip`.
+    if ov.incoming == IncomingSustains::Clip {
+        score_lower::clip_incoming(&mut entry.events, win_start);
+        if let Some(pattern) = state.part_patterns.get_mut(&ov.part.name) {
+            score_lower::clip_incoming_notes(&mut pattern.notes, win_start);
+        }
+        state
+            .clips
+            .entry(ov.part.name.clone())
+            .or_default()
+            .insert(win_start);
+    }
     let local_meter = spine
         .meter_at(&ov.part.name, win_start)
         .unwrap_or(sec.meter);
@@ -1399,7 +1478,7 @@ fn apply_override(
     pv_entry.notes.extend(notes);
     pv_entry.notes.sort_by_key(|n| n.at_ticks);
     pv_entry.gestures.extend(lowered.pattern.gestures);
-    pv_entry.recompute_span();
+    pv_entry.recompute_span_within(form_end(spine));
 }
 
 fn compile_pass(
@@ -1669,6 +1748,8 @@ fn compile_pass(
 
     // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
     let mut eval = Evaluator::new(root_dir.to_path_buf());
+    // `compile_loaded_sources_with_imports` runs this on a deep-stack thread.
+    eval.use_deep_stack();
     // Track, bus and part ids of every loaded file are routing names from the
     // start, so forward and cross-file references resolve.
     for (_, analysis) in &analyses {
@@ -1692,14 +1773,21 @@ fn compile_pass(
         &mut eval,
         None,
     ));
-    let declared_meters = eval
+    let mut declared_meters: Vec<Meter> = Vec::new();
+    for m in eval
         .spine
         .iter()
         .flat_map(|spine| &spine.sections)
         .flat_map(|s| std::iter::once(s.meter).chain(s.meter_changes.iter().map(|&(_, m)| m)))
         .chain(part_decls.iter().filter_map(|(_, p)| p.body.local_meter))
-        .chain([eval.default_meter]);
-    eval.declared_bar_ticks = declared_meters.map(|m| m.bar_ticks().0).collect();
+        .chain([eval.default_meter])
+    {
+        if !declared_meters.contains(&m) {
+            declared_meters.push(m);
+        }
+    }
+    eval.declared_bar_ticks = declared_meters.iter().map(|m| m.bar_ticks().0).collect();
+    eval.declared_meters = declared_meters;
     // `let` bindings that read a part wait until that part is lowered.
     let mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)> = Vec::new();
     // `let` bindings without a value: their own error or that of one they read.
@@ -2164,6 +2252,7 @@ fn compile_pass(
         part_section_voice_modes: BTreeMap::new(),
         ringing: BTreeMap::new(),
         written_end: ScoreTick::ZERO,
+        clips: BTreeMap::new(),
     };
     let mut pending_parts: Vec<String> = part_order.clone();
     let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
@@ -2280,6 +2369,7 @@ fn compile_pass(
         part_section_voice_modes,
         written_end,
         ringing,
+        clips,
         ..
     } = state;
     for part in parts.values_mut() {
@@ -2297,6 +2387,26 @@ fn compile_pass(
                 score_lower::let_ring(&mut part.events, rings, ring_end);
             }
         }
+    }
+    // A note rung on into an `incoming = clip` override still stops at its start.
+    for part in parts.values_mut() {
+        for &start in clips.get(&part.part_id).into_iter().flatten() {
+            score_lower::clip_incoming(&mut part.events, start);
+        }
+    }
+    // A fermata holds its note in every part at once: the tempo slows under it.
+    let holds: Vec<score_lower::Hold> = parts
+        .iter()
+        .flat_map(|(name, part)| {
+            let metas = part_performance.get(name).map(|p| &p.tone_meta);
+            metas
+                .map(|m| score_lower::fermata_holds(&part.events, m))
+                .unwrap_or_default()
+        })
+        .collect();
+    if !holds.is_empty() {
+        score_lower::apply_holds(&mut spine, &holds);
+        eval.spine = Some(spine.clone());
     }
 
     if open_end {
@@ -2618,19 +2728,21 @@ fn try_as_sample_zones(xs: &[Value]) -> Option<Vec<muz_types::SampleZoneSpec>> {
 /// Adds one declaration's notes in one place to the part's pattern value. The chunk's
 /// modifiers (written at `source`) stay a scope of their own, reaching only its notes, so
 /// a part used as a pattern performs each declaration's clause on that declaration's notes
-/// once per place, as the part itself does.
+/// once per place, as the part itself does. A note held past `form_end` (into the tail)
+/// does not lengthen the part.
 fn merge_part_pattern(
     map: &mut BTreeMap<String, PatternVal>,
     name: &str,
     chunk: PatternVal,
     source: Option<ModifierSource>,
+    form_end: i64,
 ) {
     let entry = map.entry(name.to_owned()).or_default();
     let notes = chunk.notes_scoped_into(&mut entry.scopes, source);
     entry.notes.extend(notes);
     entry.gestures.extend(chunk.gestures);
     entry.span_ticks = entry.span_ticks.max(chunk.span_ticks);
-    entry.recompute_span();
+    entry.recompute_span_within(form_end);
 }
 
 /// Evaluates an expression of a spine declaration. A failure is reported
@@ -3135,15 +3247,35 @@ fn build_form_spine(
 
 fn estimate_part_bars(p: &PartDecl) -> u32 {
     if let Some(sc) = &p.body.score {
+        // Bars of a repeat ending count only on the passes that play them.
         let total: u32 = sc
             .segments
             .iter()
-            .map(|s| s.bars.len() as u32 * s.repeat.max(1))
+            .map(|s| {
+                (1..=s.repeat.max(1))
+                    .map(|pass| {
+                        let mut ending = None;
+                        s.bars
+                            .iter()
+                            .filter(|b| {
+                                if let Some(e) = &b.ending {
+                                    ending = Some(e);
+                                }
+                                ending.is_none_or(|e| e.passes.contains(&pass))
+                            })
+                            .count() as u32
+                    })
+                    .sum::<u32>()
+            })
             .sum();
         return total.max(1);
     }
     if let Some(dr) = &p.body.drums {
-        let total: u32 = dr.groups.iter().map(|g| g.repeat.max(1)).sum();
+        let total: u32 = dr
+            .groups
+            .iter()
+            .map(|g| g.bar_count() as u32 * g.repeat.max(1))
+            .sum();
         return total.max(1);
     }
     4
@@ -3328,14 +3460,9 @@ fn resolve_part_lyrics(
         span: expr.span,
         message,
     };
-    // The evaluator reads an unbound bare name as its own text; for lyrics that would sing
-    // the misspelled name of the shared text instead of reporting it.
-    if let ExprKind::Ident(name) = &expr.kind
-        && eval.get_binding(mod_key, name).is_none()
-    {
-        return Err(error(format!("undefined name `{name}` in `lyrics`")));
-    }
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    // A track, bus or part id is not text: a misspelled or wrong name anywhere in the
+    // expression is reported instead of being sung as the word it spells.
+    match eval.eval_text_in_module(mod_key, expr) {
         Ok(Value::Str(s)) => Ok(Some((s, expr.span))),
         Ok(other) => {
             let found = match other {
@@ -3349,7 +3476,7 @@ fn resolve_part_lyrics(
             };
             Err(error(format!("`lyrics` expects a string, found {found}")))
         }
-        Err(msg) => Err(error(msg)),
+        Err(msg) => Err(eval.error_diagnostic("E0303", mod_key, expr.span, msg)),
     }
 }
 
@@ -3428,7 +3555,7 @@ fn lower_part_body(
                 "score",
             ),
             Err(drums) => (
-                eval.eval_drums_block_framed(drums, &mut frame),
+                eval.eval_drums_block_framed(drums, &BTreeMap::new(), &mut frame),
                 drums.span,
                 "drums",
             ),
@@ -3438,13 +3565,7 @@ fn lower_part_body(
         let pat = match read {
             Ok(pat) => pat,
             Err(message) => {
-                let diag = Diagnostic {
-                    code: "E0303".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mod_key.to_owned(),
-                    span: src,
-                    message,
-                };
+                let diag = eval.error_diagnostic("E0303", mod_key, src, message);
                 push_unique(diagnostics, diag);
                 continue;
             }
@@ -3458,9 +3579,10 @@ fn lower_part_body(
             spine,
         };
         let placed = score_lower::place(&pat, &placement);
+        let written = written_within_form(&placed.notes, pat.span_ticks, span, spine);
         report_placement(
             &placed,
-            pat.span_ticks,
+            written,
             span,
             part_id,
             place,
@@ -3470,7 +3592,7 @@ fn lower_part_body(
             diagnostics,
             eval,
         );
-        body_end = body_end.max(ScoreTick(section_start.0 + pat.span_ticks));
+        body_end = body_end.max(ScoreTick(section_start.0 + written));
         events.extend(placed.events);
         perf.tone_meta.extend(placed.metas);
         perf.gestures.extend(placed.gestures);
@@ -3497,7 +3619,31 @@ fn lower_part_body(
             report(issue, mod_key, *span, diagnostics, eval);
         }
         let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
-        let (syllables, mismatch) = align_lyrics(lyr, &events, &bars);
+        // A grace note takes no syllable of its own: it sings the syllable of
+        // the note it leads into.
+        let is_grace = |ev: &ScoreEvent| {
+            let ScoreEvent::Voicing { tones, .. } = ev;
+            !tones.is_empty()
+                && tones.iter().all(|t| {
+                    perf.tone_meta
+                        .get(&t.id)
+                        .is_some_and(|m| m.tags.iter().any(|g| g == crate::eval::GRACE_TAG))
+                })
+        };
+        let sung: Vec<ScoreEvent> = events.iter().filter(|e| !is_grace(e)).cloned().collect();
+        let (mut syllables, mismatch) = align_lyrics(lyr, &sung, &bars);
+        for grace in events.iter().filter(|e| is_grace(e)) {
+            let ScoreEvent::Voicing { at, .. } = grace;
+            let led = sung.iter().find_map(|e| {
+                let ScoreEvent::Voicing { at: m, .. } = e;
+                (m >= at).then_some(*m)
+            });
+            if let Some(led) = led
+                && let Some(syl) = syllables.iter_mut().find(|s| s.span.start == led)
+            {
+                syl.span.start = syl.span.start.min(*at);
+            }
+        }
         if let Some(mismatch) = mismatch {
             let lowered = TickSpan {
                 start: section_start,
@@ -3554,8 +3700,9 @@ fn lower_part_body(
         gestures: perf.gestures.clone(),
         modifiers: perf.modifiers.clone(),
         scopes,
+        drum_source: Default::default(),
     };
-    pattern.recompute_span();
+    pattern.recompute_span_within(form_end(spine));
 
     BodyLowering {
         events,
@@ -4803,6 +4950,15 @@ fn build_session_topology(
             });
             continue;
         };
+        if let Some(fixed) = dev
+            .spec
+            .params
+            .iter()
+            .find(|p| p.index == pidx && !p.automatable)
+        {
+            diagnostics.push(fixed_param_automation(&mk, auto, &fixed.id, &dev.path));
+            continue;
+        }
         let (target_node, param) = (dev.node_id, pidx);
         let alias = alias.map(|(_, a)| a);
 
@@ -5242,6 +5398,33 @@ fn automation_windows(
 }
 
 /// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
+/// An `automate` aimed at a parameter that is fixed when its device is built
+/// (`ParamSpec::automatable` is false): the automation could never sound.
+/// Same code as automating a patch's compile-time parameter.
+fn fixed_param_automation(
+    file: &str,
+    auto: &AutomateDecl,
+    param: &str,
+    device: &str,
+) -> Diagnostic {
+    let span = match (auto.target_path.first(), auto.target_path.last()) {
+        (Some(first), Some(last)) => ByteSpan {
+            start: first.span.start,
+            end: last.span.end,
+        },
+        _ => auto.span,
+    };
+    Diagnostic {
+        code: "E0244".to_owned(),
+        severity: DiagnosticSeverity::Error,
+        file: file.to_owned(),
+        span,
+        message: format!(
+            "`{param}` of `{device}` is fixed when the device is built and cannot be automated; set it where the device is declared"
+        ),
+    }
+}
+
 fn automation_diagnostic(
     kind: crate::eval::EvalErrorKind,
     file: &str,
@@ -5603,13 +5786,7 @@ fn eval_or_report(
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(v) => Some(v),
         Err(msg) => {
-            diagnostics.push(Diagnostic {
-                code: "E0302".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mod_key.to_owned(),
-                span: expr.span,
-                message: msg,
-            });
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
             None
         }
     }
@@ -5634,7 +5811,10 @@ fn eval_fader_db(
             "E0309",
             "fader after `@` must evaluate to a finite level in dB".to_owned(),
         ),
-        Err(msg) => ("E0302", msg),
+        Err(msg) => {
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            return 0.0;
+        }
     };
     diagnostics.push(Diagnostic {
         code: code.to_owned(),
@@ -5747,11 +5927,6 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
         _ => {}
     }
     out
-}
-
-#[allow(dead_code)]
-fn _unused_helper(_: CurveVal, _: f64, _: UnitSuffix) -> f64 {
-    normalize_unit_value(0.0, UnitSuffix::None)
 }
 
 fn io_diag(path: &Path, message: String) -> Diagnostic {

@@ -198,6 +198,14 @@ pub enum EvalErrorKind {
     },
     /// A function in `with` position that cannot run per note.
     PerformFn(crate::perform_fn::PerformFnError),
+    /// More nested function calls than the evaluator allows: runaway recursion,
+    /// or an expression nested deeper than evaluation can follow.
+    RecursionLimit {
+        /// The function being entered when the limit was reached; empty when the
+        /// limit was the nesting of one expression.
+        function: String,
+        limit: usize,
+    },
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -242,6 +250,7 @@ impl EvalErrorKind {
             Self::ZoneWithoutPath { .. } => "E0352",
             Self::NotAModifier { .. } => "E0353",
             Self::PerformFn(e) => e.code(),
+            Self::RecursionLimit { .. } => "E0357",
             Self::Other => return None,
         })
     }
@@ -470,6 +479,12 @@ impl EvalErrorKind {
                 format!("`with` expects a modifier, found a {found} value")
             }
             Self::PerformFn(e) => e.to_string(),
+            Self::RecursionLimit { function, limit } if function.is_empty() => {
+                format!("expression nested more than {limit} levels deep")
+            }
+            Self::RecursionLimit { function, limit } => format!(
+                "calling `{function}` would nest more than {limit} function calls; a recursion that never reaches its base case?"
+            ),
             Self::Other => String::new(),
         }
     }

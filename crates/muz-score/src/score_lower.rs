@@ -25,9 +25,15 @@
 //! (`_4` by default) is the octave of the root; higher steps stack above it.
 //! `#` and `b` raise or lower the result by a semitone. The bass of a slash
 //! chord is not used. A degree note where no chord is active is an error.
+//!
+//! A pattern value keeps its degree notes until it is placed, so
+//! `m.transpose(12st)` moves each resolved degree pitch by an octave. Read
+//! before placement (`notes(m)`, `map_notes`, guards), a degree note has no
+//! chord and is the step of the piece's key (C major with no `key`): `^3` in A
+//! minor is C. A note record handed back with that same pitch keeps its degree.
 
 use crate::binding::{BindIssue, nearest};
-use crate::eval::{PatternNote, PatternVal};
+use crate::eval::{EvalError, PatternNote, PatternVal};
 use crate::perf_meta::{ScoreGesture, TonePerformanceMeta};
 use crate::{PitchSpec, ScoreEvent, ToneAtom};
 use muz_types::{
@@ -161,15 +167,16 @@ impl BarLines {
 /// A problem found while reading score notation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScoreIssueKind {
-    /// An expression inside the block failed to evaluate.
-    Eval(String),
+    /// An expression inside the block failed to evaluate; the evaluator's own
+    /// error, with its code and the failing expression's span.
+    Eval(Box<EvalError>),
     Bind(BindIssue),
 }
 
 impl ScoreIssueKind {
     pub fn message(&self) -> String {
         match self {
-            Self::Eval(message) => message.clone(),
+            Self::Eval(error) => error.message.clone(),
             Self::Bind(issue) => issue.message(),
         }
     }
@@ -218,6 +225,11 @@ impl<'a> ScoreFrame<'a> {
             collect: true,
             issues: Vec::new(),
         }
+    }
+
+    /// Whether problems are collected instead of failing at the first.
+    pub(crate) fn collects(&self) -> bool {
+        self.collect
     }
 
     /// Records a problem, or fails with it when problems are not collected.
@@ -274,6 +286,7 @@ const ANNOTATION_NAMES: &[&str] = &[
     "vel",
     "velocity",
     "glide",
+    "fermata",
     "ppp",
     "pp",
     "p",
@@ -283,6 +296,40 @@ const ANNOTATION_NAMES: &[&str] = &[
     "ff",
     "fff",
 ];
+
+/// How much longer a note marked `@fermata` is held: twice its written length.
+pub const DEFAULT_FERMATA: f64 = 2.0;
+
+/// The articulation text that carries a fermata of `factor` on a note:
+/// `fermata`, or `fermata(1.5)` for any other factor.
+pub fn fermata_articulation(factor: f64) -> String {
+    if factor == DEFAULT_FERMATA {
+        "fermata".to_owned()
+    } else {
+        format!("fermata({factor})")
+    }
+}
+
+/// The hold factor of one articulation name, when it is a fermata.
+pub fn fermata_factor(articulation: &str) -> Option<f64> {
+    let a = articulation.trim();
+    if a.eq_ignore_ascii_case("fermata") {
+        return Some(DEFAULT_FERMATA);
+    }
+    a.strip_prefix("fermata(")
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|f| f.trim().parse::<f64>().ok())
+        .filter(|f| f.is_finite() && *f >= 1.0)
+}
+
+/// The fermata of a note whose articulations are `articulation` (joined with
+/// `+`), if it has one.
+pub fn note_fermata(articulation: &str) -> Option<f64> {
+    articulation
+        .split('+')
+        .filter_map(fermata_factor)
+        .reduce(f64::max)
+}
 
 pub fn is_articulation(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -502,17 +549,15 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
             degree,
             accidental,
             octave,
+            shift_st,
         } = n.pitch
         {
             match pl.spine.chord_at(pl.part, at) {
                 Some(chord) => {
-                    n.pitch = PitchSpec::Midi(degree_midi(
-                        chord,
-                        pl.spine.key_at(at),
-                        degree,
-                        accidental,
-                        octave,
-                    ))
+                    n.pitch = PitchSpec::Midi(
+                        degree_midi(chord, pl.spine.key_at(at), degree, accidental, octave)
+                            + shift_st,
+                    )
                 }
                 None => {
                     out.chordless.push(at);
@@ -706,6 +751,33 @@ fn build_events(pl: &Placement, out: &mut Placed) {
     }
 }
 
+/// Cuts every voicing that starts before `start` and is still held at it so it
+/// ends at `start` (`override ... [incoming = clip]`). Its sounding part never
+/// grows: the gate is lowered when it would reach past `start`.
+pub(crate) fn clip_incoming(events: &mut [ScoreEvent], start: ScoreTick) {
+    for ev in events {
+        let ScoreEvent::Voicing { at, dur, gate, .. } = ev;
+        if *at < start && at.0 + dur.0 > start.0 {
+            let clipped = start.0 - at.0;
+            let sounding = (f64::from(*gate) * dur.0 as f64).min(clipped as f64);
+            *gate = (sounding / clipped as f64) as f32;
+            *dur = ScoreTick(clipped);
+        }
+    }
+}
+
+/// [`clip_incoming`] for the notes of a pattern value.
+pub(crate) fn clip_incoming_notes(notes: &mut [PatternNote], start: ScoreTick) {
+    for n in notes {
+        if n.at_ticks < start.0 && n.at_ticks + n.dur_ticks > start.0 {
+            let clipped = start.0 - n.at_ticks;
+            let sounding = (f64::from(n.gate) * n.dur_ticks as f64).min(clipped as f64);
+            n.gate = (sounding / clipped as f64) as f32;
+            n.dur_ticks = clipped;
+        }
+    }
+}
+
 /// Lets ringing voicings of one part sound on: each continues into a tone of
 /// the same pitch that starts where it ends (a tie across places), or else
 /// sounds until the part's next onset, or until `ring_end` when nothing
@@ -787,5 +859,118 @@ pub(crate) fn let_ring(events: &mut [ScoreEvent], ringing: &BTreeSet<DefId>, rin
                 }
             }
         }
+    }
+}
+
+/// A note held by a fermata: from `start` to `end`, time runs `factor` times
+/// slower.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold {
+    pub start: ScoreTick,
+    pub end: ScoreTick,
+    pub factor: f64,
+}
+
+/// The holds of the fermatas among `events`, whose tones' performance data
+/// is `metas`: each note marked `@fermata` holds for its written length.
+pub fn fermata_holds(
+    events: &[ScoreEvent],
+    metas: &BTreeMap<DefId, TonePerformanceMeta>,
+) -> Vec<Hold> {
+    let mut out = Vec::new();
+    for ScoreEvent::Voicing { at, dur, tones, .. } in events {
+        let factor = tones
+            .iter()
+            .filter_map(|t| metas.get(&t.id)?.articulation.as_deref())
+            .filter_map(note_fermata)
+            .reduce(f64::max);
+        if let Some(factor) = factor
+            && factor > 1.0
+            && dur.0 > 0
+        {
+            out.push(Hold {
+                start: *at,
+                end: ScoreTick(at.0 + dur.0),
+                factor,
+            });
+        }
+    }
+    out
+}
+
+/// Slows the tempo of `spine` under each hold, so that every part holds there
+/// together: the tempo in force is divided by the hold's factor from its start
+/// to its end. Where holds overlap the largest factor wins. Holds past the
+/// last section (in the tail) do not change the tempo.
+pub fn apply_holds(spine: &mut FormSpine, holds: &[Hold]) {
+    use muz_types::TempoCurve;
+    for sec in &mut spine.sections {
+        let (s, e) = (sec.span.start, sec.span.end);
+        let mut cuts: Vec<ScoreTick> = holds
+            .iter()
+            .filter(|h| h.end > s && h.start < e)
+            .flat_map(|h| [h.start.max(s), h.end.min(e)])
+            .collect();
+        if cuts.is_empty() {
+            continue;
+        }
+        let factor_at = |t: ScoreTick| {
+            holds
+                .iter()
+                .filter(|h| h.start <= t && t < h.end && t < e)
+                .map(|h| h.factor)
+                .fold(1.0_f64, f64::max)
+        };
+        // The section's tempo as breakpoints covering it from its start.
+        let points: Vec<(ScoreTick, f64, bool)> = match &sec.tempo {
+            TempoCurve::ConstantBpm(b) => vec![(s, *b, false)],
+            TempoCurve::LinearRamp { start_bpm, end_bpm } => {
+                vec![(s, *start_bpm, true), (e, *end_bpm, false)]
+            }
+            TempoCurve::PiecewisePoints(pts) if pts.is_empty() => vec![(s, 120.0, false)],
+            TempoCurve::PiecewisePoints(pts) => {
+                let mut v = Vec::with_capacity(pts.len() + 1);
+                if pts[0].0 > s {
+                    v.push((s, pts[0].1, false));
+                }
+                v.extend(pts.iter().copied());
+                v
+            }
+        };
+        let tempo_at = |t: ScoreTick| -> (f64, bool) {
+            let idx = points.partition_point(|p| p.0 <= t);
+            let Some(i) = idx.checked_sub(1) else {
+                return (points[0].1, false);
+            };
+            let (t0, b0, smooth) = points[i];
+            match points.get(i + 1) {
+                Some(&(t1, b1, _)) if smooth && t1 > t0 => (
+                    b0 + (b1 - b0) * (t.0 - t0.0) as f64 / (t1.0 - t0.0) as f64,
+                    true,
+                ),
+                Some(_) => (b0, smooth),
+                None => (b0, false),
+            }
+        };
+        cuts.extend(points.iter().map(|p| p.0));
+        cuts.sort();
+        cuts.dedup();
+        let mut out: Vec<(ScoreTick, f64, bool)> = Vec::with_capacity(cuts.len() + 4);
+        let mut prev: Option<(ScoreTick, f64, bool)> = None;
+        for &x in &cuts {
+            let (bpm, smooth) = tempo_at(x);
+            let f = factor_at(x);
+            // A ramp running into a change of factor ends at its own level,
+            // one tick before the change.
+            if let Some((px, pf, true)) = prev
+                && pf != f
+                && x.0 - 1 > px.0
+            {
+                out.push((ScoreTick(x.0 - 1), bpm / pf, false));
+            }
+            out.push((x, bpm / f, smooth));
+            prev = Some((x, f, smooth));
+        }
+        sec.tempo = TempoCurve::PiecewisePoints(out);
     }
 }

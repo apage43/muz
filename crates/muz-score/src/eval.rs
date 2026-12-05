@@ -9,8 +9,9 @@ use crate::perf_meta::{
     ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
 };
 use crate::score_lower::{
-    ScoreFrame, ScoreIssueKind, drum_lane_midi, drum_steps_fit, is_articulation,
-    unknown_annotation, unknown_drum_lane,
+    BarGrid, DEFAULT_FERMATA, DEFAULT_GATE, ScoreFrame, ScoreIssueKind, drum_lane_midi,
+    drum_steps_fit, fermata_articulation, fermata_factor, is_articulation, unknown_annotation,
+    unknown_drum_lane,
 };
 use muz_sema::{
     CompiledPatch, builtin_device_specs, expr_dotted_name, normalize_unit_value,
@@ -41,7 +42,19 @@ use modifiers::{Arg, MODIFIER_NAMES};
 pub use modifiers::{ModifierSource, PatternScope};
 use signatures::Sig;
 
-const MAX_EVAL_DEPTH: usize = 128;
+/// Function calls and expression levels one evaluation may nest on an
+/// ordinary thread (a test thread has 2 MiB of stack).
+const DEFAULT_CALL_LIMIT: usize = 64;
+const DEFAULT_EXPR_LIMIT: usize = 256;
+/// Function calls one evaluation may nest on a thread with
+/// [`DEEP_EVAL_STACK_BYTES`] of stack, where the compiler evaluates. A call
+/// takes up to about 20 KiB of stack and five to seven expression levels.
+pub const DEEP_CALL_LIMIT: usize = 5_000;
+/// Expression levels one evaluation may nest on the deep thread: a recursion
+/// is stopped by the call limit first, an absurdly nested expression by this.
+const DEEP_EXPR_LIMIT: usize = 80_000;
+/// Stack of the thread the compiler evaluates on.
+pub const DEEP_EVAL_STACK_BYTES: usize = 512 << 20;
 /// Most copies `pattern.repeat(n)` and `pattern * n` make.
 const MAX_REPEAT: f64 = 100_000.0;
 
@@ -123,17 +136,29 @@ impl DimHint {
 /// Dimension of `a <op> b` for two numbers, or `None` when the combination
 /// means nothing (`1s + 1Hz`, `2s * 3dB`, `2s / 1beats`). A plain number takes
 /// the other operand's dimension; a ratio scales one.
+///
+/// A pitch used as a number is its MIDI note number, a plain number: only an
+/// interval transposes it (`c4 + 2st` is a pitch), while `c4 - 45`, `c4 - a3`,
+/// `c4 * 0.5` and `c4 % 12` are plain numbers, whether the pitch came from a
+/// literal or from `notes(...)`.
 fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
     use DimHint::{Hz, Pitch, Ratio, Seconds, Semitones};
     let none = DimHint::None;
+    let plain = |d: DimHint| if d == Pitch { none } else { d };
     match op {
         BinaryOp::Add | BinaryOp::Sub => match (a, b) {
+            (Pitch, Semitones) => Some(Pitch),
+            (Semitones, Pitch) if op == BinaryOp::Add => Some(Pitch),
+            (Pitch, Pitch) => Some(none),
+            (Pitch, x) | (x, Pitch) if x == none => Some(none),
             _ if a == b => Some(a),
             (x, y) if y == none => Some(x),
             (x, y) if x == none => Some(y),
-            (Pitch, Semitones) | (Semitones, Pitch) => Some(Pitch),
             _ => None,
         },
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod if a == Pitch || b == Pitch => {
+            arithmetic_dim(op, plain(a), plain(b))
+        }
         BinaryOp::Mul => match (a, b) {
             (x, y) if y == none || y == Ratio => Some(x),
             (x, y) if x == none || x == Ratio => Some(y),
@@ -150,6 +175,70 @@ fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
         },
         BinaryOp::Mod => (b == none || b == a).then_some(a),
         _ => Some(none),
+    }
+}
+
+/// The operands of `lhs <op> rhs` with a plain number beside score time read
+/// as beats, as a range reads it: `1beats + 2` is three beats and
+/// `span(p) > 4` compares with four beats, never with four raw ticks.
+fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
+    let ticks = |v: &Value| {
+        matches!(
+            v,
+            Value::Num {
+                dim: DimHint::Ticks,
+                ..
+            }
+        )
+    };
+    let plain = |v: &Value| {
+        matches!(
+            v,
+            Value::Num {
+                dim: DimHint::None,
+                ..
+            }
+        )
+    };
+    let beats = |v: Value| match v {
+        Value::Num {
+            value,
+            dim: DimHint::None,
+        } => Value::Num {
+            value: value * CANONICAL_PPQ as f64,
+            dim: DimHint::None,
+        },
+        other => other,
+    };
+    let (scale_lhs, scale_rhs) = match op {
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
+        BinaryOp::Mod => (false, ticks(&lhs) && plain(&rhs)),
+        // A plain numerator is read in the denominator's unit.
+        BinaryOp::Div => (plain(&lhs) && ticks(&rhs), false),
+        _ => (false, false),
+    };
+    (
+        if scale_lhs { beats(lhs) } else { lhs },
+        if scale_rhs { beats(rhs) } else { rhs },
+    )
+}
+
+/// The magnitude of `v` among arguments whose shared dimension is `dim`: a
+/// plain number beside score time is a number of beats.
+fn in_common_dim(v: &Value, dim: DimHint) -> Option<f64> {
+    match v {
+        Value::Num {
+            value,
+            dim: DimHint::None,
+        } if dim == DimHint::Ticks => Some(value * CANONICAL_PPQ as f64),
+        other => other.as_f64(),
     }
 }
 
@@ -385,22 +474,42 @@ pub struct PatternNote {
 }
 
 impl PatternNote {
-    pub fn midi_or_default(&self) -> f64 {
+    /// The note's pitch as a MIDI note number. Before placement a `^n` degree
+    /// note has no chord, so it is read as a step of `key`, the piece's key
+    /// (C major when the piece declares none): `^3` in A minor is C.
+    pub fn midi_in_key(&self, key: Option<muz_types::KeySignature>) -> f64 {
         match self.pitch {
             PitchSpec::Midi(m) => m,
             PitchSpec::ChordDegree { degree, octave } => {
                 ((octave as i32 + 1) * 12 + (degree as i32) * 2) as f64
             }
-            // Before placement a degree has no chord; read it in C major.
             PitchSpec::Degree {
                 degree,
                 accidental,
                 octave,
-            } => muz_types::KeySignature {
-                root: muz_types::PitchClass::C,
-                mode: muz_types::KeyMode::Major,
+                shift_st,
+            } => {
+                key.unwrap_or(muz_types::KeySignature {
+                    root: muz_types::PitchClass::C,
+                    mode: muz_types::KeyMode::Major,
+                })
+                .degree_to_midi(degree as i16 - 1, accidental, octave)
+                    + shift_st
             }
-            .degree_to_midi(degree as i16 - 1, accidental, octave),
+        }
+    }
+
+    /// Moves the note by `semitones`. A `^n` degree note stays a degree note
+    /// and keeps following the chord where it is placed, moved by `semitones`.
+    pub fn transpose(&mut self, semitones: f64) {
+        match &mut self.pitch {
+            PitchSpec::Midi(m) => *m += semitones,
+            PitchSpec::Degree { shift_st, .. } => *shift_st += semitones,
+            // Pattern values never hold a chord-member index (a sketch
+            // coordinate): the evaluator reads a written `^n` as `Degree`.
+            PitchSpec::ChordDegree { .. } => {
+                debug_assert!(false, "a pattern note holds a sketch chord index")
+            }
         }
     }
 
@@ -408,7 +517,9 @@ impl PatternNote {
         self.at_ticks + ((self.dur_ticks as f64) * (self.gate as f64)).round() as i64
     }
 
-    pub fn to_record(&self) -> Value {
+    /// The note as a record; a degree note's `pitch` is read in `key` (see
+    /// [`PatternNote::midi_in_key`]).
+    pub fn to_record_in_key(&self, key: Option<muz_types::KeySignature>) -> Value {
         let mut m = BTreeMap::new();
         m.insert(
             "at".into(),
@@ -427,7 +538,7 @@ impl PatternNote {
         m.insert(
             "pitch".into(),
             Value::Num {
-                value: self.midi_or_default(),
+                value: self.midi_in_key(key),
                 dim: DimHint::Pitch,
             },
         );
@@ -513,11 +624,15 @@ impl PatternNote {
     /// Reads a note record returned to `callee` (`map_notes`, `from_notes`,
     /// ...). Fields it does not give keep the values of `fallback`. A field
     /// notes do not have, or a value of the wrong kind or dimension, is an
-    /// error: `{ keyswitch: 24 }` used to be ignored without a word.
+    /// error: `{ keyswitch: 24 }` used to be ignored without a word. A degree
+    /// note of `fallback` whose record comes back with the pitch it was read
+    /// as in `key` stays a degree note, so it still follows the chord where
+    /// it is placed.
     pub fn from_record(
         rec: &BTreeMap<String, Value>,
         fallback: Option<&Self>,
         callee: &str,
+        key: Option<muz_types::KeySignature>,
     ) -> Result<Self, EvalErrorKind> {
         let mut out = fallback.cloned().unwrap_or(Self {
             at_ticks: 0,
@@ -590,7 +705,12 @@ impl PatternNote {
             let Some(midi) = midi else {
                 return Err(wrong_kind("pitch", "a pitch or a MIDI note number", v));
             };
-            out.pitch = PitchSpec::Midi(midi);
+            let unchanged_degree = fallback.is_some_and(|f| {
+                matches!(f.pitch, PitchSpec::Degree { .. }) && f.midi_in_key(key) == midi
+            });
+            if !unchanged_degree {
+                out.pitch = PitchSpec::Midi(midi);
+            }
         }
         for field in ["velocity", "vel"] {
             if let Some(v) = given(field) {
@@ -742,9 +862,69 @@ pub struct PatternVal {
     /// Modifiers that reach only some notes: those of a pattern combined into this one
     /// (`seq`, `stack`, a splice, a part's declarations), each kept to its own notes.
     pub scopes: Vec<PatternScope>,
+    /// The `drums { }` blocks the value was read from, if any.
+    pub drum_source: DrumSource,
+}
+
+/// The `drums { }` blocks a pattern value was read from. A value alone lays its
+/// bars out in the piece's default meter; where it is placed, its bars take
+/// the meters of the place instead (`Evaluator::relayout_drums_at`). That
+/// applies only while the value's notes and span are still the ones the
+/// blocks gave (`* n`, `.repeat(n)` and `seq` of such values keep it; any
+/// other change of the notes keeps the default-meter layout). Not part of the
+/// value's identity: two patterns with equal notes are equal.
+#[derive(Clone, Debug, Default)]
+pub struct DrumSource(Option<Rc<DrumBlocks>>);
+
+/// A `drums { }` block with the module it is written in and the local names
+/// it was read with (its step annotations may use them: `x@vel(level)`).
+type DrumBlockRef = (Rc<DrumsBlock>, String, Rc<BTreeMap<String, Value>>);
+
+#[derive(Debug)]
+pub struct DrumBlocks {
+    /// Each block with the module it is written in, in order.
+    blocks: Vec<DrumBlockRef>,
+    /// The notes and span the blocks gave in the default meter.
+    notes: Vec<PatternNote>,
+    span_ticks: i64,
+}
+
+impl PartialEq for DrumSource {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl DrumSource {
+    fn new(blocks: Vec<DrumBlockRef>, laid_out: &PatternVal) -> Self {
+        Self(Some(Rc::new(DrumBlocks {
+            blocks,
+            notes: laid_out.notes.clone(),
+            span_ticks: laid_out.span_ticks,
+        })))
+    }
+
+    /// The blocks, when `pat` still holds exactly what they gave.
+    fn intact(&self, pat: &PatternVal) -> Option<&DrumBlocks> {
+        self.0
+            .as_deref()
+            .filter(|b| b.span_ticks == pat.span_ticks && b.notes == pat.notes)
+    }
 }
 
 impl PatternVal {
+    /// Like [`Self::recompute_span`], but a note sounding past `limit` (the end
+    /// of the form, into the tail) lengthens the span only up to `limit`.
+    pub fn recompute_span_within(&mut self, limit: i64) {
+        let max_end = self
+            .notes
+            .iter()
+            .map(|n| (n.at_ticks + n.dur_ticks).min(limit))
+            .max()
+            .unwrap_or(0);
+        self.span_ticks = self.span_ticks.max(max_end);
+    }
+
     pub fn recompute_span(&mut self) {
         let max_end = self
             .notes
@@ -1104,14 +1284,27 @@ pub struct Evaluator {
     pub default_meter: Meter,
     /// Bar lengths of every meter the piece declares anywhere, in ticks.
     pub declared_bar_ticks: BTreeSet<i64>,
+    /// Every meter the piece declares anywhere (form sections, meter changes,
+    /// part-local meters and the default).
+    pub declared_meters: Vec<Meter>,
     /// Non-fatal diagnostics collected while evaluating and lowering.
     pub warnings: Vec<Diagnostic>,
     pub next_group_id: u64,
     part_patterns_by_name: BTreeMap<String, Rc<PatternVal>>,
+    /// Nesting of the expressions and calls being evaluated.
     depth: usize,
+    /// Nesting of the function calls being evaluated.
+    call_depth: usize,
+    /// Most nested function calls and expression levels allowed; see
+    /// [`Evaluator::use_deep_stack`].
+    call_limit: usize,
+    expr_limit: usize,
     /// Declared track, bus and part ids (plus `master`). A bare identifier that
     /// is not bound but names one of these evaluates to its routing name.
     routing_symbols: BTreeSet<String>,
+    /// Set while evaluating text (`lyrics <expr>`): a routing id is not a value
+    /// there, so an unbound name is reported instead of read as its own text.
+    text_only: bool,
     pending_error: Option<PendingError>,
     /// Module the evaluation in progress was entered from.
     entry_module: String,
@@ -1139,17 +1332,30 @@ impl Evaluator {
             spine: None,
             default_meter: Meter { beats: 4, unit: 4 },
             declared_bar_ticks: BTreeSet::new(),
+            declared_meters: Vec::new(),
             warnings: Vec::new(),
             next_group_id: 1,
             part_patterns_by_name: BTreeMap::new(),
             depth: 0,
+            call_depth: 0,
+            call_limit: DEFAULT_CALL_LIMIT,
+            expr_limit: DEFAULT_EXPR_LIMIT,
             routing_symbols: BTreeSet::from(["master".to_owned()]),
+            text_only: false,
             pending_error: None,
             entry_module: String::new(),
             entry_call_sites: Vec::new(),
             builtin_modifier_first: false,
             patch_param_dims: BTreeMap::new(),
         }
+    }
+
+    /// Allows the nesting that fits a thread with [`DEEP_EVAL_STACK_BYTES`]
+    /// of stack ([`DEEP_CALL_LIMIT`] calls). Call only on such a thread; the
+    /// default limits fit an ordinary one.
+    pub fn use_deep_stack(&mut self) {
+        self.call_limit = DEEP_CALL_LIMIT;
+        self.expr_limit = DEEP_EXPR_LIMIT;
     }
 
     /// Declares a track, bus or part id so that forward and cross-file routing
@@ -1334,7 +1540,20 @@ impl Evaluator {
         let rest = length % expected;
         let whole_bars = length >= expected - TOLERANCE && rest.min(expected - rest) <= TOLERANCE;
         let fits = if literal.is_some() {
-            (length - expected).abs() <= TOLERANCE || (bar.items.len() == 1 && whole_bars)
+            (length - expected).abs() <= TOLERANCE
+                || (bar
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        !matches!(
+                            i,
+                            ScoreItem::Note { grace: true, .. }
+                                | ScoreItem::Chord { grace: true, .. }
+                        )
+                    })
+                    .count()
+                    == 1
+                    && whole_bars)
         } else {
             // A splice may span bars of other meters, which cannot be counted here.
             length == 0 || whole_bars || self.declared_bar_ticks.iter().any(|&t| t != expected)
@@ -1545,6 +1764,16 @@ impl Evaluator {
         res
     }
 
+    /// Evaluates `expr` in `module_key` where text is expected (`lyrics <expr>`):
+    /// a track, bus or part id written anywhere in it is an undefined name, not
+    /// the text of the id.
+    pub fn eval_text_in_module(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
+        let prev = std::mem::replace(&mut self.text_only, true);
+        let res = self.eval_in_module(module_key, expr, &BTreeMap::new());
+        self.text_only = prev;
+        res
+    }
+
     pub fn eval_expr(
         &mut self,
         expr: &Expr,
@@ -1555,8 +1784,11 @@ impl Evaluator {
             self.entry_module = self.current_module.clone();
             self.entry_call_sites.clear();
         }
-        if self.depth >= MAX_EVAL_DEPTH {
-            return Err("maximum recursion depth exceeded in `.mz` evaluator".to_owned());
+        if self.depth >= self.expr_limit {
+            return self.fail(EvalErrorKind::RecursionLimit {
+                function: String::new(),
+                limit: self.expr_limit,
+            });
         }
         self.depth += 1;
         let result = self.eval_expr_inner(expr, locals);
@@ -1575,6 +1807,11 @@ impl Evaluator {
                 pts.first().map_or(120.0, |(_, b, _)| *b)
             }
         }
+    }
+
+    /// The key a degree note is read in before it is placed: the piece's key.
+    pub fn unplaced_key(&self) -> Option<muz_types::KeySignature> {
+        self.spine.as_ref().and_then(|s| s.key)
     }
 
     pub fn current_bpm(&self) -> f64 {
@@ -1742,7 +1979,10 @@ impl Evaluator {
             Value::Pattern(p) => match field {
                 "span" => Ok(Value::ticks(p.span_ticks)),
                 "notes" => Ok(Value::list(
-                    p.notes.iter().map(PatternNote::to_record).collect(),
+                    p.notes
+                        .iter()
+                        .map(|n| n.to_record_in_key(self.unplaced_key()))
+                        .collect(),
                 )),
                 _ => {
                     // A part or track id followed by a kit pad name is a routing
@@ -1774,7 +2014,10 @@ impl Evaluator {
                 match self.part_patterns_by_name.get(&prefix) {
                     Some(p) if field == "span" => Ok(Value::ticks(p.span_ticks)),
                     Some(p) if field == "notes" => Ok(Value::list(
-                        p.notes.iter().map(PatternNote::to_record).collect(),
+                        p.notes
+                            .iter()
+                            .map(|n| n.to_record_in_key(self.unplaced_key()))
+                            .collect(),
                     )),
                     _ => Ok(Value::Str(format!("{prefix}.{field}"))),
                 }
@@ -1865,14 +2108,17 @@ impl Evaluator {
                 dim: DimHint::Pitch,
             }),
             ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name, locals) {
+                let routing_text = |v: &Value| matches!(v, Value::Str(s) if s == name);
+                if let Some(v) = self.lookup_var(name, locals)
+                    && !(self.text_only && routing_text(&v) && self.routing_symbols.contains(name))
+                {
                     Ok(v)
                 } else if let Some(midi) = parse_scientific_pitch(name) {
                     Ok(Value::Num {
                         value: midi,
                         dim: DimHint::Pitch,
                     })
-                } else if self.routing_symbols.contains(name) {
+                } else if !self.text_only && self.routing_symbols.contains(name) {
                     // A declared track, bus or part id (`sidechain = vocal`,
                     // `-> master`), possibly declared later or in another file.
                     Ok(Value::Str(name.clone()))
@@ -2034,7 +2280,7 @@ impl Evaluator {
                 self.current_module.clone(),
             )),
             ExprKind::Score(sb) => self.eval_score_block(sb, locals),
-            ExprKind::Drums(db) => self.eval_drums_block(db).map(Value::pattern),
+            ExprKind::Drums(db) => self.eval_drums_block(db, locals).map(Value::pattern),
             ExprKind::Block { stmts, tail } => self.eval_block(stmts, tail.as_deref(), locals),
             ExprKind::If {
                 cond,
@@ -2139,6 +2385,7 @@ impl Evaluator {
                 });
             }
         }
+        let (lv, rv) = plain_as_beats(op, lv, rv);
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
@@ -2602,8 +2849,11 @@ impl Evaluator {
     ) -> Result<Value, String> {
         match callee {
             Value::Closure(cl) => {
-                if self.depth >= MAX_EVAL_DEPTH {
-                    return Err("maximum recursion depth exceeded".to_owned());
+                if self.call_depth >= self.call_limit {
+                    return self.fail(EvalErrorKind::RecursionLimit {
+                        function: callee_name.to_owned(),
+                        limit: self.call_limit,
+                    });
                 }
                 if pos.len() > cl.params.len() {
                     return self.fail(EvalErrorKind::TooManyArguments {
@@ -2637,9 +2887,11 @@ impl Evaluator {
                     self.entry_call_sites.clear();
                 }
                 self.depth += 1;
+                self.call_depth += 1;
                 let prev_mod = std::mem::replace(&mut self.current_module, cl.module_key.clone());
                 let res = self.invoke_closure_body(callee_name, &cl, &pos, &named);
                 self.current_module = prev_mod;
+                self.call_depth -= 1;
                 self.depth -= 1;
                 res
             }
@@ -2869,9 +3121,7 @@ impl Evaluator {
                     )?;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
-                        if let PitchSpec::Midi(m) = &mut n.pitch {
-                            *m += st;
-                        }
+                        n.transpose(st);
                     }
                     Ok(Value::Pattern(p_rc))
                 }
@@ -2942,6 +3192,7 @@ impl Evaluator {
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
                         scopes: p_rc.scopes.clone(),
+                        drum_source: Default::default(),
                     }))
                 }
                 "lane" => self.lane_method(p_rc, &pos, &named),
@@ -3006,10 +3257,18 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut mapped = Vec::with_capacity(p_rc.notes.len());
                     for n in &p_rc.notes {
-                        let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let res = self.invoke_callback(
+                            func.clone(),
+                            vec![n.to_record_in_key(self.unplaced_key())],
+                        )?;
                         match res {
                             Value::Record(rec) => {
-                                match PatternNote::from_record(&rec, Some(n), "pattern.map_notes") {
+                                match PatternNote::from_record(
+                                    &rec,
+                                    Some(n),
+                                    "pattern.map_notes",
+                                    self.unplaced_key(),
+                                ) {
                                     Ok(note) => mapped.push(note),
                                     Err(kind) => return self.fail(kind),
                                 }
@@ -3038,7 +3297,10 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut out: Vec<modifiers::NotesPart> = Vec::new();
                     for n in &p_rc.notes {
-                        let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let res = self.invoke_callback(
+                            func.clone(),
+                            vec![n.to_record_in_key(self.unplaced_key())],
+                        )?;
                         match res {
                             Value::List(items) => {
                                 for it in items.iter() {
@@ -3048,6 +3310,7 @@ impl Evaluator {
                                                 rec,
                                                 Some(n),
                                                 "pattern.flat_map_notes",
+                                                self.unplaced_key(),
                                             ) {
                                                 Ok(note) => {
                                                     out.push(modifiers::NotesPart::Own(note))
@@ -3076,6 +3339,7 @@ impl Evaluator {
                                 &rec,
                                 Some(n),
                                 "pattern.flat_map_notes",
+                                self.unplaced_key(),
                             ) {
                                 Ok(note) => out.push(modifiers::NotesPart::Own(note)),
                                 Err(kind) => return self.fail(kind),
@@ -3105,7 +3369,10 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
-                        let kept = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let kept = self.invoke_callback(
+                            func.clone(),
+                            vec![n.to_record_in_key(self.unplaced_key())],
+                        )?;
                         let keep = self.condition("pattern.filter_notes", kept)?;
                         if keep {
                             out.push(n.clone());
@@ -3137,7 +3404,10 @@ impl Evaluator {
                 }
                 "span" => Ok(Value::ticks(p_rc.span_ticks)),
                 "notes" => Ok(Value::list(
-                    p_rc.notes.iter().map(PatternNote::to_record).collect(),
+                    p_rc.notes
+                        .iter()
+                        .map(|n| n.to_record_in_key(self.unplaced_key()))
+                        .collect(),
                 )),
                 other => Err(format!("pattern method `{other}` is not implemented")),
             },
@@ -3669,7 +3939,9 @@ impl Evaluator {
             }
             "has" => {
                 let ok = match (pos.first(), pos.get(1)) {
-                    (Some(v), Some(Value::Str(k))) => lenient_field(v, k).is_some(),
+                    (Some(v), Some(Value::Str(k))) => {
+                        lenient_field(v, k, self.unplaced_key()).is_some()
+                    }
                     (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
                         let i = value.round() as i64;
                         let i = if i < 0 { i + xs.len() as i64 } else { i };
@@ -3682,7 +3954,9 @@ impl Evaluator {
             "get" => {
                 let def = pos.get(2).cloned().unwrap_or(Value::Null);
                 let val = match (pos.first(), pos.get(1)) {
-                    (Some(v), Some(Value::Str(k))) => lenient_field(v, k).unwrap_or(def),
+                    (Some(v), Some(Value::Str(k))) => {
+                        lenient_field(v, k, self.unplaced_key()).unwrap_or(def)
+                    }
                     (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
                         let i = value.round() as i64;
                         let i = if i < 0 { i + xs.len() as i64 } else { i };
@@ -3765,9 +4039,11 @@ impl Evaluator {
         // dropping its unit: `sin(1s)`, `sqrt(4Hz)`, `midi_to_hz(1s)`.
         let accepted: Option<(&[DimHint], &'static str)> = match name {
             "sin" | "cos" | "tan" | "atan" | "atan2" | "tanh" | "exp" | "exp2" | "log" | "ln"
-            | "log2" | "sqrt" | "pow" | "lin_to_db" | "db_of" => {
-                Some((&[DimHint::Ratio], "a plain number or a ratio (`%`)"))
-            }
+            | "log2" | "sqrt" | "pow" | "lin_to_db" | "db_of" => Some((
+                // A pitch used as a number is its MIDI note number.
+                &[DimHint::Ratio, DimHint::Pitch],
+                "a plain number, a ratio (`%`) or a pitch",
+            )),
             "midi_to_hz" => Some((&[DimHint::Pitch], "a pitch or a plain MIDI note number")),
             "hz_to_midi" => Some((&[DimHint::Hz], "a frequency (`Hz`) or a plain number of Hz")),
             "db_to_lin" | "gain_of" => {
@@ -3796,18 +4072,22 @@ impl Evaluator {
         }
         match name {
             "min" | "max" => {
-                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`).
-                let mut value = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`);
+                // a plain number beside score time is a number of beats.
+                let function = if name == "min" { "min" } else { "max" };
                 let mut dim = val_dim(pos.first());
                 for v in &pos[1..] {
-                    let x = v.as_f64().unwrap_or(value);
+                    dim = self.common_dim(function, dim, val_dim(Some(v)))?;
+                }
+                let read = |v: &Value| in_common_dim(v, dim);
+                let mut value = pos.first().and_then(read).unwrap_or(0.0);
+                for v in &pos[1..] {
+                    let x = read(v).unwrap_or(value);
                     value = if name == "min" {
                         value.min(x)
                     } else {
                         value.max(x)
                     };
-                    let function = if name == "min" { "min" } else { "max" };
-                    dim = self.common_dim(function, dim, val_dim(Some(v)))?;
                 }
                 return Ok(Value::Num { value, dim });
             }
@@ -3819,11 +4099,12 @@ impl Evaluator {
                 });
             }
             "clamp" => {
-                let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let lo = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0);
-                let hi = pos.get(2).and_then(Value::as_f64).unwrap_or(1.0);
                 let bounds = self.common_dim("clamp", val_dim(pos.get(1)), val_dim(pos.get(2)))?;
                 let dim = self.common_dim("clamp", val_dim(pos.first()), bounds)?;
+                let read = |v: Option<&Value>| v.and_then(|v| in_common_dim(v, dim));
+                let x = read(pos.first()).unwrap_or(0.0);
+                let lo = read(pos.get(1)).unwrap_or(0.0);
+                let hi = read(pos.get(2)).unwrap_or(1.0);
                 // `f64::clamp` panics on these bounds.
                 if lo > hi || lo.is_nan() || hi.is_nan() {
                     return self.fail(EvalErrorKind::ClampBounds { lo, hi });
@@ -4399,6 +4680,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "rest" => {
@@ -4409,6 +4691,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "chord" => {
@@ -4451,6 +4734,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "seq" => {
@@ -4463,11 +4747,18 @@ impl Evaluator {
                 let mut gestures = Vec::new();
                 // Each item's modifiers stay with its own notes.
                 let mut scopes = Vec::new();
+                // A sequence of `drums { }` values is laid out again where it is
+                // placed, like each of them.
+                let mut drum_blocks = Some(Vec::new());
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
+                    match (p.drum_source.intact(p), drum_blocks.as_mut()) {
+                        (Some(src), Some(blocks)) => blocks.extend(src.blocks.iter().cloned()),
+                        _ => drum_blocks = None,
+                    }
                     let base_group = self.alloc_group();
                     for mut n in p.notes_scoped_into(&mut scopes, None) {
                         n.at_ticks += cursor;
@@ -4480,13 +4771,18 @@ impl Evaluator {
                     }
                     cursor += p.span_ticks;
                 }
-                return Ok(Value::pattern(PatternVal {
+                let mut out = PatternVal {
                     notes,
                     span_ticks: cursor,
                     gestures,
                     modifiers: Vec::new(),
                     scopes,
-                }));
+                    drum_source: Default::default(),
+                };
+                if let Some(blocks) = drum_blocks.filter(|b| !b.is_empty()) {
+                    out.drum_source = DrumSource::new(blocks, &out);
+                }
+                return Ok(Value::pattern(out));
             }
             "stack" => {
                 let items: &[Value] = match pos.first() {
@@ -4514,6 +4810,7 @@ impl Evaluator {
                     gestures,
                     modifiers: Vec::new(),
                     scopes,
+                    drum_source: Default::default(),
                 }));
             }
             "drums" => {
@@ -4603,6 +4900,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "lane" => return self.lane_builtin(&pos, &named),
@@ -4633,6 +4931,7 @@ impl Evaluator {
                     }],
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "cc_pattern" => {
@@ -4678,6 +4977,7 @@ impl Evaluator {
                     gestures,
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "bend_event" => {
@@ -4700,6 +5000,7 @@ impl Evaluator {
                     }],
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "ks_event" => {
@@ -4724,6 +5025,7 @@ impl Evaluator {
                     }],
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "section" => {
@@ -4985,7 +5287,10 @@ impl Evaluator {
             "notes" => {
                 if let Some(Value::Pattern(p)) = pos.first() {
                     return Ok(Value::list(
-                        p.notes.iter().map(PatternNote::to_record).collect(),
+                        p.notes
+                            .iter()
+                            .map(|n| n.to_record_in_key(self.unplaced_key()))
+                            .collect(),
                     ));
                 }
                 return Ok(Value::list(Vec::new()));
@@ -5001,7 +5306,7 @@ impl Evaluator {
                             let kind = wrong_type(name, "notes", "a list of note records", x);
                             return self.fail(kind);
                         };
-                        let mut n = match PatternNote::from_record(rec, None, "from_notes") {
+                        let mut n = match PatternNote::from_record(rec, None, "from_notes", None) {
                             Ok(n) => n,
                             Err(kind) => return self.fail(kind),
                         };
@@ -5032,6 +5337,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
+                    drum_source: Default::default(),
                 };
                 p.recompute_span();
                 return Ok(Value::pattern(p));
@@ -5509,8 +5815,8 @@ impl Evaluator {
         value: &Value,
     ) -> Result<f32, String> {
         if let Some(alias) = alias {
-            return match self.option_in_unit(&spec.type_id, written, units::ParamUnit::Db, value)? {
-                Some(db) => Ok(alias.apply(db) as f32),
+            return match self.option_in_unit(&spec.type_id, written, alias.unit(), value)? {
+                Some(x) => Ok(alias.apply(x) as f32),
                 None => self.fail(EvalErrorKind::AutomationEndpoint { found: "null" }),
             };
         }
@@ -5673,14 +5979,14 @@ impl Evaluator {
             "decay" | "decay_s" if spec.type_id == "fx.reverb" => {
                 let unit = units::ParamUnit::Seconds;
                 if let Some(seconds) = self.option_in_unit(&spec.type_id, k, unit, v)? {
-                    let feedback = (-6.9078 * 1423. / (seconds.max(0.01) * 48000.)).exp();
+                    let feedback = AutomationAlias::ReverbDecay.apply(seconds);
                     set_param(param_values, ParamIdx(0), feedback as f32);
                 }
             }
             "damping_hz" if spec.type_id == "fx.reverb" => {
                 let unit = units::ParamUnit::Hz;
                 if let Some(hz) = self.option_in_unit(&spec.type_id, k, unit, v)? {
-                    let pole = (-std::f64::consts::TAU * hz.max(0.) / 48000.).exp();
+                    let pole = AutomationAlias::ReverbDamping.apply(hz);
                     set_param(param_values, ParamIdx(1), pole as f32);
                 }
             }
@@ -6016,7 +6322,12 @@ impl Evaluator {
                 }
                 let dev = branch.devices.get(usize::from(*d))?;
                 let idx = resolve_param_idx(&dev.spec, p)?;
-                let ps = dev.spec.params.iter().find(|x| x.index == idx)?;
+                // A parameter fixed when the device is built cannot be modulated.
+                let ps = dev
+                    .spec
+                    .params
+                    .iter()
+                    .find(|x| x.index == idx && x.automatable)?;
                 Some((idx, ps.id.clone(), self.param_unit(&dev.spec, ps)))
             });
             let (Some((branch_index, device_index, _)), Some((param, param_id, target_unit))) =
@@ -6030,6 +6341,7 @@ impl Evaluator {
                             dev.spec
                                 .params
                                 .iter()
+                                .filter(|p| p.automatable)
                                 .map(move |p| format!("{b}.{d}.{}", p.id))
                         })
                     })
@@ -6607,97 +6919,142 @@ impl Evaluator {
         let mut in_slur = false;
 
         let mut bar_number = 0usize;
+        // Grace notes waiting for the note or chord they lead into.
+        let mut graces: Vec<(&[GlidingPitch], EvalNoteAnn, bool)> = Vec::new();
+        // An open `@<` / `@>`: where it starts, its starting level, and the first
+        // note it reaches.
+        let mut hairpin: Option<(i64, f32, usize)> = None;
         for seg in &score.segments {
-            for _ in 0..seg.repeat.max(1) {
+            for pass in 1..=seg.repeat.max(1) {
+                // The ending in force: from its marker to the next one or the
+                // end of the segment, its bars play only on its passes.
+                let mut ending: Option<&muz_syntax::Ending> = None;
                 for bar in &seg.bars {
+                    if let Some(e) = &bar.ending {
+                        ending = Some(e);
+                    }
+                    if ending.is_some_and(|e| !e.passes.contains(&pass)) {
+                        continue;
+                    }
                     bar_number += 1;
                     let bar_start = cursor;
                     let (meter, bar_ticks) = frame.grid.bar_at(bar_start, self.default_meter);
                     let literal = literal_bar_ticks(bar, current_dur);
                     for item in &bar.items {
+                        let (pitches, duration, annotations, slur_start, slur_end, grace) =
+                            match item {
+                                ScoreItem::Note {
+                                    pitch,
+                                    duration,
+                                    annotations,
+                                    slur_start,
+                                    slur_end,
+                                    grace,
+                                    ..
+                                } => (
+                                    std::slice::from_ref(pitch),
+                                    duration,
+                                    annotations,
+                                    *slur_start,
+                                    *slur_end,
+                                    *grace,
+                                ),
+                                ScoreItem::Chord {
+                                    pitches,
+                                    duration,
+                                    annotations,
+                                    slur_start,
+                                    slur_end,
+                                    grace,
+                                    ..
+                                } => (
+                                    pitches.as_slice(),
+                                    duration,
+                                    annotations,
+                                    *slur_start,
+                                    *slur_end,
+                                    *grace,
+                                ),
+                                ScoreItem::Rest { duration, .. } => {
+                                    self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+                                    if let Some(d) = duration {
+                                        current_dur = duration_spec_to_ticks(*d);
+                                    }
+                                    cursor += current_dur;
+                                    in_slur = false;
+                                    continue;
+                                }
+                                ScoreItem::Interpolation { .. } => {
+                                    self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
+                                    (&[][..], &None, &Vec::new(), false, false, false)
+                                }
+                            };
                         match item {
-                            ScoreItem::Rest { duration, .. } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
-                                cursor += current_dur;
-                                in_slur = false;
-                            }
-                            ScoreItem::Note {
-                                pitch,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
+                            ScoreItem::Note { .. } | ScoreItem::Chord { .. } => {
                                 let ann = self.eval_note_annotations(
                                     annotations,
                                     current_vel,
                                     locals,
                                     frame,
                                 )?;
+                                if grace {
+                                    // A grace note takes no time and leaves the
+                                    // running duration and level alone.
+                                    graces.push((pitches, ann, in_slur || slur_start));
+                                    if slur_start {
+                                        in_slur = true;
+                                    }
+                                    if slur_end {
+                                        in_slur = false;
+                                    }
+                                    continue;
+                                }
+                                if let Some(d) = duration {
+                                    current_dur = duration_spec_to_ticks(*d);
+                                }
+                                if ann.level_set
+                                    && let Some((start_at, start_vel, first)) = hairpin.take()
+                                {
+                                    apply_hairpin(
+                                        &mut notes[first..],
+                                        (start_at, start_vel),
+                                        (cursor, ann.vel),
+                                    );
+                                }
                                 current_vel = ann.vel;
-                                self.push_gliding_pattern_notes(
-                                    std::slice::from_ref(pitch),
+                                let stolen = self.flush_graces(
+                                    &mut graces,
                                     cursor,
-                                    current_dur,
-                                    &ann,
-                                    in_slur,
+                                    Some(current_dur),
                                     frame,
                                     &mut notes,
                                 );
-                                if *slur_start {
-                                    in_slur = true;
-                                }
-                                if *slur_end {
-                                    in_slur = false;
-                                }
-                                cursor += current_dur;
-                            }
-                            ScoreItem::Chord {
-                                pitches,
-                                duration,
-                                annotations,
-                                slur_start,
-                                slur_end,
-                                ..
-                            } => {
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
-                                let ann = self.eval_note_annotations(
-                                    annotations,
-                                    current_vel,
-                                    locals,
-                                    frame,
-                                )?;
-                                current_vel = ann.vel;
                                 self.push_gliding_pattern_notes(
                                     pitches,
-                                    cursor,
-                                    current_dur,
+                                    cursor + stolen,
+                                    current_dur - stolen,
                                     &ann,
                                     in_slur,
                                     frame,
                                     &mut notes,
                                 );
-                                if *slur_start {
+                                if ann.hairpin.is_some() {
+                                    hairpin = Some((cursor, ann.vel, notes.len()));
+                                }
+                                if slur_start {
                                     in_slur = true;
                                 }
-                                if *slur_end {
+                                if slur_end {
                                     in_slur = false;
                                 }
                                 cursor += current_dur;
                             }
+                            ScoreItem::Rest { .. } => {}
                             ScoreItem::Interpolation { expr, .. } => {
                                 let val = match self.eval_expr(expr, locals) {
                                     Ok(val) => val,
                                     Err(msg) => {
-                                        frame.issue(expr.span, ScoreIssueKind::Eval(msg))?;
+                                        self.score_eval_issue(frame, expr.span, msg)?;
                                         continue;
                                     }
                                 };
@@ -6781,6 +7138,7 @@ impl Evaluator {
                 }
             }
         }
+        self.flush_graces(&mut graces, cursor, None, frame, &mut notes);
 
         Ok(PatternVal {
             notes,
@@ -6788,13 +7146,113 @@ impl Evaluator {
             gestures,
             modifiers: Vec::new(),
             scopes,
+            drum_source: Default::default(),
         })
     }
 
-    /// Evaluates a first-class `drums { ... }` expression into a pattern.
-    pub fn eval_drums_block(&mut self, drums: &DrumsBlock) -> Result<PatternVal, String> {
+    /// Sounds the grace notes waiting in `graces` from `at` on, each
+    /// [`GRACE_TICKS`] long, and returns the time they take from the note they
+    /// lead into (`room` long; `None` when nothing follows them). Together they
+    /// take at most half of that note.
+    fn flush_graces(
+        &mut self,
+        graces: &mut Vec<(&[GlidingPitch], EvalNoteAnn, bool)>,
+        at: i64,
+        room: Option<i64>,
+        frame: &ScoreFrame,
+        notes: &mut Vec<PatternNote>,
+    ) -> i64 {
+        if graces.is_empty() {
+            return 0;
+        }
+        let k = graces.len() as i64;
+        let each = match room {
+            Some(room) => GRACE_TICKS.min(room / (2 * k)).max(1),
+            None => GRACE_TICKS,
+        };
+        for (i, (pitches, ann, slur)) in graces.drain(..).enumerate() {
+            let first = notes.len();
+            self.push_gliding_pattern_notes(
+                pitches,
+                at + i as i64 * each,
+                each,
+                &ann,
+                slur,
+                frame,
+                notes,
+            );
+            for n in &mut notes[first..] {
+                n.tags.push(GRACE_TAG.to_owned());
+            }
+        }
+        if room.is_some() { each * k } else { 0 }
+    }
+
+    /// Evaluates a first-class `drums { ... }` expression into a pattern. Its
+    /// bars have the default meter until it is placed (see [`DrumSource`]).
+    pub fn eval_drums_block(
+        &mut self,
+        drums: &DrumsBlock,
+        locals: &BTreeMap<String, Value>,
+    ) -> Result<PatternVal, String> {
         let mut frame = ScoreFrame::value();
-        self.eval_drums_block_framed(drums, &mut frame)
+        let mut pat = self.eval_drums_block_framed(drums, locals, &mut frame)?;
+        let blocks = vec![(
+            Rc::new(drums.clone()),
+            self.current_module.clone(),
+            Rc::new(locals.clone()),
+        )];
+        pat.drum_source = DrumSource::new(blocks, &pat);
+        Ok(pat)
+    }
+
+    /// `pat` laid out again in the bars `part` has from `start` on, when it is
+    /// a `drums { }` value whose notes are still the ones its blocks gave in
+    /// the default meter; `None` otherwise. Keeps the value's modifiers.
+    pub fn relayout_drums_at(
+        &mut self,
+        pat: &PatternVal,
+        spine: &FormSpine,
+        part: &str,
+        start: ScoreTick,
+    ) -> Option<PatternVal> {
+        // The blocks are read again without the modifier scopes of combined values; a
+        // value whose notes carry such scopes keeps its default-meter layout.
+        if !pat.scopes.is_empty() {
+            return None;
+        }
+        let source = pat.drum_source.intact(pat)?;
+        let blocks = source.blocks.clone();
+        let mut notes = Vec::new();
+        let mut offset = 0;
+        for (block, module, locals) in &blocks {
+            let grid = BarGrid::Placed {
+                spine,
+                part,
+                start: ScoreTick(start.0 + offset),
+                fallback: self.default_meter,
+            };
+            let mut frame = ScoreFrame::placed(grid, DEFAULT_GATE, None);
+            let prev = std::mem::replace(&mut self.current_module, module.clone());
+            let read = self.eval_drums_block_framed(block, locals, &mut frame);
+            self.current_module = prev;
+            // The value was read once already, so its lanes are known; a block
+            // that now fails keeps the default-meter layout.
+            let read = read.ok().filter(|_| frame.issues.is_empty())?;
+            notes.extend(read.notes.into_iter().map(|mut n| {
+                n.at_ticks += offset;
+                n
+            }));
+            offset += read.span_ticks;
+        }
+        Some(PatternVal {
+            notes,
+            span_ticks: offset,
+            gestures: pat.gestures.clone(),
+            modifiers: pat.modifiers.clone(),
+            scopes: Vec::new(),
+            drum_source: DrumSource::default(),
+        })
     }
 
     /// Reads `drums { ... }` notation into a pattern; the drum counterpart of
@@ -6804,6 +7262,7 @@ impl Evaluator {
     pub fn eval_drums_block_framed(
         &mut self,
         drums: &DrumsBlock,
+        locals: &BTreeMap<String, Value>,
         frame: &mut ScoreFrame,
     ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
@@ -6822,74 +7281,112 @@ impl Evaluator {
                     self.score_warning(issue, lane.span);
                 }
             }
+            let group_bars = group.bar_count();
             for _ in 0..group.repeat.max(1) {
-                let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
-                let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
-                for lane in &group.lanes {
-                    let name = &lane.name.name;
-                    let Some(base_midi) = drum_lane_midi(name) else {
-                        if !frame.issues.iter().any(|i| i.span == lane.name.span) {
-                            frame.bind(lane.name.span, unknown_drum_lane(name))?;
+                for bar_index in 0..group_bars {
+                    let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
+                    let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
+                    for lane in &group.lanes {
+                        let name = &lane.name.name;
+                        let Some(base_midi) = drum_lane_midi(name) else {
+                            if !frame.issues.iter().any(|i| i.span == lane.name.span) {
+                                frame.bind(lane.name.span, unknown_drum_lane(name))?;
+                            }
+                            continue;
+                        };
+                        let lane_bars = lane.bars();
+                        // Every lane of a group has the same bars (E0148).
+                        let Some(steps) = lane_bars.get(bar_index) else {
+                            continue;
+                        };
+                        let first_step: usize =
+                            lane_bars[..bar_index].iter().map(|b| b.len()).sum();
+                        let n_steps = steps.len().max(1);
+                        // A value is laid out again in the meter where it is placed,
+                        // so it is checked there unless no meter of the piece fits.
+                        let fits_a_declared_meter = !frame.grid.is_placed()
+                            && self
+                                .declared_meters
+                                .iter()
+                                .any(|&m| drum_steps_fit(n_steps, m));
+                        if !drum_steps_fit(n_steps, meter) && !fits_a_declared_meter {
+                            let issue = BindIssue::UnevenDrumSteps {
+                                lane: name.clone(),
+                                steps: n_steps as u32,
+                                meter,
+                            };
+                            self.score_warning(issue, lane.span);
                         }
-                        continue;
-                    };
-                    let n_steps = lane.steps.len().max(1);
-                    if !drum_steps_fit(n_steps, meter) {
-                        let issue = BindIssue::UnevenDrumSteps {
-                            lane: name.clone(),
-                            steps: n_steps as u32,
-                            meter,
-                        };
-                        self.score_warning(issue, lane.span);
-                    }
-                    let step_ticks = (bar_ticks / n_steps as i64).max(1);
-                    for (idx, &(step_kind, _)) in lane.steps.iter().enumerate() {
-                        let (midi, vel) = match step_kind {
-                            DrumStepKind::Rest => continue,
-                            DrumStepKind::Hit => (base_midi, 0.80_f32),
-                            DrumStepKind::Accent => (base_midi, 0.96_f32),
-                            DrumStepKind::Open => {
-                                let open = if name.contains("hat") {
-                                    46.0
-                                } else {
-                                    base_midi
-                                };
-                                (open, 0.78_f32)
+                        let step_ticks = (bar_ticks / n_steps as i64).max(1);
+                        for (idx, &(step_kind, _)) in steps.iter().enumerate() {
+                            let (midi, mut vel) = match step_kind {
+                                DrumStepKind::Rest => continue,
+                                DrumStepKind::Hit => (base_midi, 0.80_f32),
+                                DrumStepKind::Accent => (base_midi, 0.96_f32),
+                                DrumStepKind::Open => {
+                                    let open = if name.contains("hat") {
+                                        46.0
+                                    } else {
+                                        base_midi
+                                    };
+                                    (open, 0.78_f32)
+                                }
+                                DrumStepKind::Ghost => (base_midi, 0.35_f32),
+                            };
+                            let anns = lane.annotations_of(first_step + idx);
+                            let mut flam = false;
+                            if !anns.is_empty() {
+                                let step =
+                                    self.eval_drum_step_annotations(anns, vel, locals, frame)?;
+                                vel = step.0;
+                                flam = step.1;
                             }
-                            DrumStepKind::Ghost => (base_midi, 0.35_f32),
-                        };
-                        let at = cursor + idx as i64 * step_ticks;
-                        let vg = match voicings.get(&at) {
-                            Some(vg) => *vg,
-                            None => {
-                                let vg = self.alloc_group();
-                                voicings.insert(at, vg);
-                                vg
+                            let mut at = cursor + idx as i64 * step_ticks;
+                            let hit = |at: i64, dur: i64, velocity: f32, vg: u64| PatternNote {
+                                at_ticks: at,
+                                dur_ticks: dur,
+                                pitch: PitchSpec::Midi(midi),
+                                velocity,
+                                gate: 0.9,
+                                tag: name.clone(),
+                                tags: vec![name.clone()],
+                                articulation: String::new(),
+                                glide_s: 0.0,
+                                slur: false,
+                                tie: false,
+                                strum: None,
+                                express: BTreeMap::new(),
+                                cc: Vec::new(),
+                                bend: None,
+                                ks: None,
+                                voicing_group: vg,
+                                scope: None,
+                            };
+                            if flam {
+                                // The grace stroke sounds a flam gap before the
+                                // hit; at the very start of the block the hit
+                                // moves a gap later instead.
+                                let gap = FLAM_GAP_TICKS.min(step_ticks / 2).max(1);
+                                let grace_at = (at - gap).max(0);
+                                at = grace_at + gap;
+                                let level = (vel * FLAM_GRACE_LEVEL).clamp(0.0, 1.0);
+                                let mut grace = hit(grace_at, gap, level, self.alloc_group());
+                                grace.tags.push(GRACE_TAG.to_owned());
+                                notes.push(grace);
                             }
-                        };
-                        notes.push(PatternNote {
-                            at_ticks: at,
-                            dur_ticks: step_ticks,
-                            pitch: PitchSpec::Midi(midi),
-                            velocity: vel,
-                            gate: 0.9,
-                            tag: name.clone(),
-                            tags: vec![name.clone()],
-                            articulation: String::new(),
-                            glide_s: 0.0,
-                            slur: false,
-                            tie: false,
-                            strum: None,
-                            express: BTreeMap::new(),
-                            cc: Vec::new(),
-                            bend: None,
-                            ks: None,
-                            voicing_group: vg,
-                            scope: None,
-                        });
+                            let vg = match voicings.get(&at) {
+                                Some(vg) => *vg,
+                                None => {
+                                    let vg = self.alloc_group();
+                                    voicings.insert(at, vg);
+                                    vg
+                                }
+                            };
+                            notes.push(hit(at, step_ticks, vel, vg));
+                        }
                     }
+                    cursor += bar_ticks;
                 }
-                cursor += bar_ticks;
             }
         }
         notes.sort_by_key(|n| n.at_ticks);
@@ -6899,7 +7396,82 @@ impl Evaluator {
             gestures: Vec::new(),
             modifiers: Vec::new(),
             scopes: Vec::new(),
+            drum_source: Default::default(),
         })
+    }
+
+    /// The level of a drum step written with annotations (`x@pp`, `x@vel(70%)`)
+    /// and whether it is a flam (`x@flam`). `level` is the step's own level.
+    fn eval_drum_step_annotations(
+        &mut self,
+        anns: &[NoteAnnotation],
+        mut level: f32,
+        locals: &BTreeMap<String, Value>,
+        frame: &mut ScoreFrame,
+    ) -> Result<(f32, bool), String> {
+        let mut flam = false;
+        for ann in anns {
+            match ann {
+                NoteAnnotation::Dynamic { velocity, .. } => level = *velocity,
+                NoteAnnotation::Velocity { expr, .. } => {
+                    let Some(v) = self.annotation_arg(expr, locals, frame)? else {
+                        continue;
+                    };
+                    match v.as_f64() {
+                        Some(f) if (0.0..=1.0).contains(&f) => level = f as f32,
+                        Some(found) => {
+                            frame.bind(expr.span, BindIssue::VelocityOutOfRange { found })?
+                        }
+                        None => frame.bind(
+                            expr.span,
+                            BindIssue::AnnotationType {
+                                annotation: "vel",
+                                expected: "a number",
+                                found: value_kind(&v),
+                            },
+                        )?,
+                    }
+                }
+                NoteAnnotation::Articulation { name, args, span } if name == "flam" => {
+                    if args.is_empty() {
+                        flam = true;
+                    } else {
+                        let issue = BindIssue::AnnotationType {
+                            annotation: "flam",
+                            expected: "no arguments on a drum step",
+                            found: "arguments",
+                        };
+                        frame.bind(*span, issue)?;
+                    }
+                }
+                NoteAnnotation::Articulation { name, span, .. } => {
+                    let issue = BindIssue::UnknownAnnotation {
+                        name: name.clone(),
+                        candidates: crate::binding::nearest(
+                            name,
+                            DRUM_STEP_ANNOTATIONS.iter().copied(),
+                        ),
+                    };
+                    frame.bind(*span, issue)?;
+                }
+                NoteAnnotation::Glide { span, .. } | NoteAnnotation::Hairpin { span, .. } => {
+                    let name = match ann {
+                        NoteAnnotation::Glide { .. } => "glide",
+                        NoteAnnotation::Hairpin {
+                            kind: HairpinKind::Crescendo,
+                            ..
+                        } => "<",
+                        _ => ">",
+                    };
+                    let issue = BindIssue::UnknownAnnotation {
+                        name: name.to_owned(),
+                        candidates: Vec::new(),
+                    };
+                    frame.bind(*span, issue)?;
+                }
+            }
+        }
+        Ok((level, flam))
     }
 
     /// Adds a score-notation warning once per source span.
@@ -6927,6 +7499,8 @@ impl Evaluator {
             cc: Vec::new(),
             bend: None,
             ks: None,
+            level_set: false,
+            hairpin: None,
         };
         let wrong = |annotation: &'static str, expected: &'static str, found: &'static str| {
             BindIssue::AnnotationType {
@@ -6937,13 +7511,20 @@ impl Evaluator {
         };
         for ann in anns {
             match ann {
-                NoteAnnotation::Dynamic { velocity, .. } => out.vel = *velocity,
+                NoteAnnotation::Dynamic { velocity, .. } => {
+                    out.vel = *velocity;
+                    out.level_set = true;
+                }
+                NoteAnnotation::Hairpin { kind, .. } => out.hairpin = Some(*kind),
                 NoteAnnotation::Velocity { expr, .. } => {
                     let Some(v) = self.annotation_arg(expr, locals, frame)? else {
                         continue;
                     };
                     match v.as_f64() {
-                        Some(f) if (0.0..=1.0).contains(&f) => out.vel = f as f32,
+                        Some(f) if (0.0..=1.0).contains(&f) => {
+                            out.vel = f as f32;
+                            out.level_set = true;
+                        }
                         Some(found) => {
                             frame.bind(expr.span, BindIssue::VelocityOutOfRange { found })?
                         }
@@ -7011,6 +7592,39 @@ impl Evaluator {
                         }
                         None => frame.bind(*span, wrong("bend", "an interval", "no argument"))?,
                     },
+                    "fermata" => {
+                        let factor = match args.first() {
+                            None => Some(DEFAULT_FERMATA),
+                            Some(a) => {
+                                let Some(v) = self.annotation_arg(&a.value, locals, frame)? else {
+                                    continue;
+                                };
+                                match v.as_f64() {
+                                    Some(f) if f.is_finite() && f >= 1.0 && args.len() == 1 => {
+                                        Some(f)
+                                    }
+                                    _ => {
+                                        let found = if args.len() > 1 {
+                                            "more than one argument"
+                                        } else if v.as_f64().is_some() {
+                                            "a number below 1"
+                                        } else {
+                                            value_kind(&v)
+                                        };
+                                        frame.bind(
+                                            a.value.span,
+                                            wrong("fermata", "one number of at least 1", found),
+                                        )?;
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(f) = factor {
+                            out.articulations.retain(|a| fermata_factor(a).is_none());
+                            out.articulations.push(fermata_articulation(f));
+                        }
+                    }
                     other if is_articulation(other) => {
                         let (gscale, vscale, _) = articulation_effect(other);
                         out.gate_scale *= gscale;
@@ -7039,10 +7653,36 @@ impl Evaluator {
         match self.eval_expr(expr, locals) {
             Ok(v) => Ok(Some(v)),
             Err(msg) => {
-                frame.issue(expr.span, ScoreIssueKind::Eval(msg))?;
+                self.score_eval_issue(frame, expr.span, msg)?;
                 Ok(None)
             }
         }
+    }
+
+    /// Records an expression inside a score block that failed with `message`.
+    /// A part block keeps the evaluator's structured error (its code and the
+    /// failing expression's span) and goes on; a pattern value fails with it.
+    fn score_eval_issue(
+        &mut self,
+        frame: &mut ScoreFrame,
+        span: ByteSpan,
+        message: String,
+    ) -> Result<(), String> {
+        if !frame.collects() {
+            return Err(message);
+        }
+        let error = match self.take_error() {
+            Some(error) if error.message == message => error,
+            _ => EvalError {
+                kind: EvalErrorKind::Other,
+                message,
+                file: self.current_module.clone(),
+                span: Some(span),
+                entry_file: self.current_module.clone(),
+                entry_span: Some(span),
+            },
+        };
+        frame.issue(span, ScoreIssueKind::Eval(Box::new(error)))
     }
 
     /// Adds the notes of one note or chord. A pitch written `a~>b` glides: the
@@ -7070,6 +7710,7 @@ impl Evaluator {
                 degree: *degree,
                 accidental: *accidental,
                 octave: *octave,
+                shift_st: 0.0,
             },
         };
         let articulation = ann.articulations.join("+");
@@ -7172,6 +7813,48 @@ struct EvalNoteAnn {
     cc: Vec<(u8, f32)>,
     bend: Option<f32>,
     ks: Option<u8>,
+    /// A dynamic or `@vel(...)` was written on the note.
+    level_set: bool,
+    /// `@<` or `@>` starts a hairpin at the note.
+    hairpin: Option<muz_syntax::HairpinKind>,
+}
+
+/// Length of one grace note (`c4:g`): a thirty-second note.
+pub const GRACE_TICKS: i64 = CANONICAL_PPQ / 8;
+
+/// Tag carried by every grace note, written (`c4:g`) or added by a drum `@flam`.
+pub const GRACE_TAG: &str = "grace";
+
+/// How far before its hit the grace stroke of a drum `x@flam` sounds: 0.04
+/// beats, the default of `std/perform.mz`'s `flam` (at most half a step).
+pub const FLAM_GAP_TICKS: i64 = CANONICAL_PPQ / 25;
+
+/// Level of a flam's grace stroke relative to its hit.
+pub const FLAM_GRACE_LEVEL: f32 = 0.5;
+
+/// Annotations a drum step may carry.
+const DRUM_STEP_ANNOTATIONS: &[&str] = &[
+    "flam", "vel", "velocity", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff",
+];
+
+/// Moves the level of `notes` (those inside a hairpin) along the line from
+/// `start` to `end` (each a tick and a level), by their onsets. A note keeps
+/// its own accent relative to the line: its level is scaled by the line's level
+/// at its onset over the level the hairpin started from.
+fn apply_hairpin(notes: &mut [PatternNote], start: (i64, f32), end: (i64, f32)) {
+    let (t0, v0) = start;
+    let (t1, v1) = end;
+    let span = (t1 - t0).max(1) as f64;
+    for n in notes {
+        let u = ((n.at_ticks - t0) as f64 / span).clamp(0.0, 1.0);
+        let line = v0 as f64 + (v1 as f64 - v0 as f64) * u;
+        let v = if v0 > 0.0 {
+            n.velocity as f64 * line / v0 as f64
+        } else {
+            line
+        };
+        n.velocity = v.clamp(0.0, 1.0) as f32;
+    }
 }
 
 /// Written length of a bar in ticks, given the duration carried into it; `None`
@@ -7180,6 +7863,7 @@ pub(crate) fn literal_bar_ticks(bar: &ScoreBar, mut current: i64) -> Option<i64>
     let mut total = 0;
     for item in &bar.items {
         match item {
+            ScoreItem::Note { grace: true, .. } | ScoreItem::Chord { grace: true, .. } => {}
             ScoreItem::Rest { duration, .. }
             | ScoreItem::Note { duration, .. }
             | ScoreItem::Chord { duration, .. } => {
@@ -7226,14 +7910,18 @@ fn curve_points_value(c: &CurveVal) -> Value {
 /// `value.field` when the value has that field, for the lenient `has` and
 /// `get`: records, imported modules, a curve's `points` and a pattern's
 /// `span` and `notes`. Any other value has no fields.
-fn lenient_field(value: &Value, field: &str) -> Option<Value> {
+fn lenient_field(
+    value: &Value,
+    field: &str,
+    key: Option<muz_types::KeySignature>,
+) -> Option<Value> {
     match value {
         Value::Record(m) | Value::Module(m) => m.get(field).cloned(),
         Value::Curve(c) if field == "points" => Some(curve_points_value(c)),
         Value::Pattern(p) => match field {
             "span" => Some(Value::ticks(p.span_ticks)),
             "notes" => Some(Value::list(
-                p.notes.iter().map(PatternNote::to_record).collect(),
+                p.notes.iter().map(|n| n.to_record_in_key(key)).collect(),
             )),
             _ => None,
         },
@@ -7371,13 +8059,19 @@ fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
             gestures.push(g);
         }
     }
-    PatternVal {
+    let mut out = PatternVal {
         notes,
         span_ticks: p.span_ticks * n as i64,
         gestures,
         modifiers: p.modifiers.clone(),
         scopes: p.scopes.clone(),
+        drum_source: Default::default(),
+    };
+    if let Some(src) = p.drum_source.intact(p) {
+        let blocks = (0..n).flat_map(|_| src.blocks.iter().cloned()).collect();
+        out.drum_source = DrumSource::new(blocks, &out);
     }
+    out
 }
 
 fn shift_gesture_mut(g: &mut ScoreGesture, delta: i64) {
@@ -7945,24 +8639,50 @@ pub enum AutomationAlias {
     /// Written in dB, applied as linear gain: `fx.drive`'s `drive_db` sets
     /// its linear `drive` to `10^(dB/20)`, as it does when the device is built.
     DbToLinear,
+    /// `fx.reverb`'s `decay` / `decay_s`, a decay time in seconds, applied as
+    /// its `feedback`.
+    ReverbDecay,
+    /// `fx.reverb`'s `damping_hz`, a frequency, applied as its `damping` pole.
+    ReverbDamping,
+    /// `sampler.zones`' `release_ms`, applied as `release_s`.
+    MillisToSeconds,
 }
 
 impl AutomationAlias {
+    /// The unit the alias is written in.
+    pub(crate) fn unit(self) -> units::ParamUnit {
+        match self {
+            Self::DbToLinear => units::ParamUnit::Db,
+            Self::ReverbDecay => units::ParamUnit::Seconds,
+            Self::ReverbDamping => units::ParamUnit::Hz,
+            Self::MillisToSeconds => units::ParamUnit::Millis,
+        }
+    }
+
+    /// The parameter value for `value` written in the alias's unit; the same
+    /// conversion the device applies when it is built.
     pub fn apply(self, value: f64) -> f64 {
         match self {
             Self::DbToLinear => 10_f64.powf(value / 20.0),
+            Self::ReverbDecay => (-6.9078 * 1423. / (value.max(0.01) * 48000.)).exp(),
+            Self::ReverbDamping => (-std::f64::consts::TAU * value.max(0.) / 48000.).exp(),
+            Self::MillisToSeconds => value * 0.001,
         }
     }
 }
 
-/// The parameter an automation `name` written in another unit stands for.
+/// The parameter an automation `name` written in another unit stands for:
+/// every option a device accepts in its declaration in a unit of its own is
+/// automatable under the same name.
 pub fn automation_alias(spec: &DeviceSpec, name: &str) -> Option<(ParamIdx, AutomationAlias)> {
-    match (spec.type_id.as_str(), name) {
-        ("fx.drive", "drive_db") => {
-            resolve_param_idx(spec, "drive").map(|idx| (idx, AutomationAlias::DbToLinear))
-        }
-        _ => None,
-    }
+    let (param, alias) = match (spec.type_id.as_str(), name) {
+        ("fx.drive", "drive_db") => ("drive", AutomationAlias::DbToLinear),
+        ("fx.reverb", "decay" | "decay_s") => ("feedback", AutomationAlias::ReverbDecay),
+        ("fx.reverb", "damping_hz") => ("damping", AutomationAlias::ReverbDamping),
+        ("sampler.zones", "release_ms") => ("release_s", AutomationAlias::MillisToSeconds),
+        _ => return None,
+    };
+    resolve_param_idx(spec, param).map(|idx| (idx, alias))
 }
 
 pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {

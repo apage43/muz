@@ -107,6 +107,10 @@ pub enum PitchSpec {
         degree: i8,
         accidental: i8,
         octave: i8,
+        /// Semitones added to the resolved pitch: a `.transpose` applied to
+        /// the pattern before it was placed.
+        #[serde(default)]
+        shift_st: f64,
     },
 }
 
@@ -204,8 +208,10 @@ impl ScoreEvent {
                             degree,
                             accidental,
                             octave,
+                            shift_st,
                         } => {
                             mix(&[4, degree as u8, accidental as u8, octave as u8]);
+                            mix(&shift_st.to_bits().to_le_bytes());
                         }
                     }
                     mix(&t.velocity.to_bits().to_le_bytes());
@@ -260,13 +266,15 @@ pub fn resolve_pitch(
             degree,
             accidental,
             octave,
+            shift_st,
         } => {
             let chord = spine
                 .chord_at(part_id, tick)
                 .ok_or("no active chord at tick")?;
-            Ok(score_lower::degree_midi(
-                chord, spine.key, degree, accidental, octave,
-            ))
+            Ok(
+                score_lower::degree_midi(chord, spine.key_at(tick), degree, accidental, octave)
+                    + shift_st,
+            )
         }
     }
 }
@@ -1726,10 +1734,14 @@ track f = p -> synth.studio() -> master
                 Ok(_) => panic!("fader `{fader}` on a {target} must not compile"),
                 Err(d) => d,
             };
+            // The span is the failing expression inside the fader (`1.0 / zero`),
+            // or the whole fader when its value is not a level.
+            let at = src.find(&format!("@ {fader}")).expect("fader in source") + 2;
+            let within = at..at + fader.len();
             assert!(
-                diags
-                    .iter()
-                    .any(|d| { &src[d.span.start as usize..d.span.end as usize] == fader }),
+                diags.iter().any(|d| d.span.start < d.span.end
+                    && within.contains(&(d.span.start as usize))
+                    && d.span.end as usize <= within.end),
                 "no diagnostic spans `{fader}`: {diags:?}"
             );
         }
@@ -2555,6 +2567,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             gestures: Vec::new(),
             modifiers: Vec::new(),
             scopes: Vec::new(),
+            drum_source: Default::default(),
         };
         assert_eq!(extract_part_lyrics(&pat), "don't every ~ ~ farther away");
     }

@@ -192,7 +192,8 @@ fn score_annotation_and_splice_errors_are_reported() {
         "c4:q@bend(boom(1)) d4 e4 f4",
         "c4:q d4 #{ boom(1) } e4",
     ] {
-        let d = expect_code(&piece(bar), "E0303");
+        // The evaluator's own code (an unknown method), not a generic one.
+        let d = expect_code(&piece(bar), "E0322");
         assert!(d.message.contains("nosuch"), "{bar}: {d:?}");
     }
     // A literal of the wrong type is caught before evaluation; a bound one here.

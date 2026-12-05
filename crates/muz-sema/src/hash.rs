@@ -303,6 +303,7 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             } else {
                 h.u8(0);
             }
+            h.u8(d.incoming as u8);
             hash_part_body(&d.body, h);
         }
         Item::Track(d) => {
@@ -571,6 +572,7 @@ fn hash_part_body(body: &PartBody, h: &mut SemanticHasher) {
                 for it in &bar.items {
                     hash_score_item(it, h);
                 }
+                hash_bar_ending(bar, h);
             }
         }
     } else {
@@ -588,6 +590,7 @@ fn hash_part_body(body: &PartBody, h: &mut SemanticHasher) {
                 for (st, _) in &lane.steps {
                     h.u8(*st as u8);
                 }
+                hash_lane_extras(lane, h);
             }
         }
     } else {
@@ -608,6 +611,36 @@ fn hash_part_body(body: &PartBody, h: &mut SemanticHasher) {
     }
 }
 
+/// A repeat ending written on a bar (`|1`, `|2`); nothing when there is none.
+fn hash_bar_ending(bar: &muz_syntax::ScoreBar, h: &mut SemanticHasher) {
+    if let Some(ending) = &bar.ending {
+        h.u8(0xe1);
+        h.u32(ending.passes.len() as u32);
+        for p in &ending.passes {
+            h.u32(*p);
+        }
+    }
+}
+
+/// Barlines and step annotations of a drum lane; nothing when it has none.
+fn hash_lane_extras(lane: &muz_syntax::DrumLane, h: &mut SemanticHasher) {
+    if !lane.barlines.is_empty() {
+        h.u8(0xb1);
+        h.u32(lane.barlines.len() as u32);
+        for b in &lane.barlines {
+            h.u32(*b as u32);
+        }
+    }
+    if !lane.step_annotations.is_empty() {
+        h.u8(0xa1);
+        h.u32(lane.step_annotations.len() as u32);
+        for (i, anns) in &lane.step_annotations {
+            h.u32(*i as u32);
+            hash_annotations(anns, h);
+        }
+    }
+}
+
 fn hash_score_item(it: &ScoreItem, h: &mut SemanticHasher) {
     match it {
         ScoreItem::Note {
@@ -616,6 +649,7 @@ fn hash_score_item(it: &ScoreItem, h: &mut SemanticHasher) {
             annotations,
             slur_start,
             slur_end,
+            grace,
             ..
         } => {
             h.u8(1);
@@ -624,6 +658,9 @@ fn hash_score_item(it: &ScoreItem, h: &mut SemanticHasher) {
             hash_annotations(annotations, h);
             h.u8(*slur_start as u8);
             h.u8(*slur_end as u8);
+            if *grace {
+                h.u8(0x67);
+            }
         }
         ScoreItem::Chord {
             pitches,
@@ -631,6 +668,7 @@ fn hash_score_item(it: &ScoreItem, h: &mut SemanticHasher) {
             annotations,
             slur_start,
             slur_end,
+            grace,
             ..
         } => {
             h.u8(2);
@@ -642,6 +680,9 @@ fn hash_score_item(it: &ScoreItem, h: &mut SemanticHasher) {
             hash_annotations(annotations, h);
             h.u8(*slur_start as u8);
             h.u8(*slur_end as u8);
+            if *grace {
+                h.u8(0x67);
+            }
         }
         ScoreItem::Rest { duration, .. } => {
             h.u8(3);
@@ -726,6 +767,10 @@ fn hash_annotations(anns: &[NoteAnnotation], h: &mut SemanticHasher) {
                     }
                     hash_expr(&arg.value, h);
                 }
+            }
+            NoteAnnotation::Hairpin { kind, .. } => {
+                h.u8(5);
+                h.u8(*kind as u8);
             }
         }
     }
@@ -834,6 +879,7 @@ fn hash_expr(e: &Expr, h: &mut SemanticHasher) {
                     for it in &bar.items {
                         hash_score_item(it, h);
                     }
+                    hash_bar_ending(bar, h);
                 }
             }
         }
@@ -849,6 +895,7 @@ fn hash_expr(e: &Expr, h: &mut SemanticHasher) {
                     for (st, _) in &lane.steps {
                         h.u8(*st as u8);
                     }
+                    hash_lane_extras(lane, h);
                 }
             }
         }

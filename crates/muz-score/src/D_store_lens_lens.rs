@@ -278,7 +278,7 @@ fn multi_bar_override_writes_one_bar_per_barline_and_ties_across() {
     let text = render_score_override(&o, &ws(SONG).topology.spine).unwrap();
     assert_eq!(
         text,
-        "override verse#1 / lead [bars 2..4] {\n  score {\n    | c4:q r:h d4~:q |\n    | d4:q r:h. |\n  }\n}\n"
+        "override verse#1 / lead [bars 2..4, incoming = clip] {\n  score {\n    | c4:q r:h d4~:q |\n    | d4:q r:h. |\n  }\n}\n"
     );
     let (_, got) = applied_notes(SONG, &o);
     assert_eq!(got, vec![(BAR, Q, 60), (BAR + 3 * Q, 2 * Q, 62)]);
@@ -537,7 +537,10 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
     let results = apply_change_to_workspace_checked(&mut w, &change).unwrap();
     assert_eq!(results.len(), 2);
     let text = &w.sources[&w.target_path];
-    assert!(text.contains("gain = 65%") && text.contains("override a#1 / lead [bars 1..2]"));
+    assert!(
+        text.contains("gain = 65%")
+            && text.contains("override a#1 / lead [bars 1..2, incoming = clip]")
+    );
     let before = w.sources.clone();
     let bad = ChangeRecord::new(
         "01J00000000000000000000002",

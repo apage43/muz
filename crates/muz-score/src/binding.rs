@@ -549,8 +549,8 @@ impl FreeVars {
             ExprKind::Number { .. }
             | ExprKind::Bool(_)
             | ExprKind::StringLit(_)
-            | ExprKind::PitchLit { .. }
-            | ExprKind::Drums(_) => {}
+            | ExprKind::PitchLit { .. } => {}
+            ExprKind::Drums(drums) => self.drums(drums),
             ExprKind::Ident(name) => {
                 if !self.bound.iter().any(|b| b == name) {
                     self.names.entry(name.clone()).or_insert(expr.span);
@@ -654,23 +654,37 @@ impl FreeVars {
                 for item in &bar.items {
                     match item {
                         ScoreItem::Note { annotations, .. }
-                        | ScoreItem::Chord { annotations, .. } => {
-                            for ann in annotations {
-                                match ann {
-                                    NoteAnnotation::Dynamic { .. } => {}
-                                    NoteAnnotation::Velocity { expr, .. }
-                                    | NoteAnnotation::Glide { expr, .. } => self.expr(expr),
-                                    NoteAnnotation::Articulation { args, .. } => {
-                                        for a in args {
-                                            self.expr(&a.value);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        | ScoreItem::Chord { annotations, .. } => self.annotations(annotations),
                         ScoreItem::Rest { .. } => {}
                         ScoreItem::Interpolation { expr, .. } => self.expr(expr),
                     }
+                }
+            }
+        }
+    }
+
+    fn annotations(&mut self, annotations: &[NoteAnnotation]) {
+        for ann in annotations {
+            match ann {
+                NoteAnnotation::Dynamic { .. } | NoteAnnotation::Hairpin { .. } => {}
+                NoteAnnotation::Velocity { expr, .. } | NoteAnnotation::Glide { expr, .. } => {
+                    self.expr(expr)
+                }
+                NoteAnnotation::Articulation { args, .. } => {
+                    for a in args {
+                        self.expr(&a.value);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The expressions in the step annotations of a `drums` block (`x@vel(v)`).
+    pub fn drums(&mut self, drums: &muz_syntax::DrumsBlock) {
+        for group in &drums.groups {
+            for lane in &group.lanes {
+                for (_, anns) in &lane.step_annotations {
+                    self.annotations(anns);
                 }
             }
         }
@@ -692,6 +706,9 @@ impl FreeVars {
         }
         if let Some(score) = &body.score {
             self.score(score);
+        }
+        if let Some(drums) = &body.drums {
+            self.drums(drums);
         }
         for m in &body.modifiers {
             self.expr(m);
