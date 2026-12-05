@@ -76,6 +76,7 @@ fn an_exported_part_imports_back_to_the_same_notes() {
         &PartImportOptions {
             part: "lead",
             track: None,
+            channel: None,
         },
     )
     .unwrap();
@@ -101,6 +102,7 @@ fn notes_held_into_the_next_section_are_cut_and_reported() {
         &PartImportOptions {
             part: "lead",
             track: None,
+            channel: None,
         },
     )
     .unwrap();
@@ -127,7 +129,15 @@ fn import_refuses_what_it_cannot_write() {
     let (bytes, _) = smf_notes(&original, "lead_trk");
     let smf = read_smf(&bytes).unwrap();
     let import = |ws: &CompiledWorkspace, part: &str, track: Option<usize>| {
-        import_part(&smf, ws, &PartImportOptions { part, track })
+        import_part(
+            &smf,
+            ws,
+            &PartImportOptions {
+                part,
+                track,
+                channel: None,
+            },
+        )
     };
     assert!(matches!(
         import(&original, "lead", None),
@@ -187,6 +197,7 @@ fn import_issues(smf: &SmfImport, spine: &str) -> Vec<PartImportIssue> {
         &PartImportOptions {
             part: "lead",
             track: None,
+            channel: None,
         },
     )
     .unwrap()
@@ -270,6 +281,7 @@ fn a_meter_change_inside_a_section_is_refused() {
         &PartImportOptions {
             part: "lead",
             track: None,
+            channel: None,
         },
     );
     assert!(
@@ -279,5 +291,64 @@ fn a_meter_change_inside_a_section_is_refused() {
                 if section == "a#1"
         ),
         "{result:?}"
+    );
+}
+
+/// A format-0 file holds every instrument in one track, told apart by
+/// channel: notes on several channels are not merged into one part.
+#[test]
+fn notes_on_several_channels_need_a_channel() {
+    let mut smf = take(Vec::new(), Vec::new());
+    let track = &mut smf.tracks[0];
+    for note in track.notes.iter_mut().step_by(2) {
+        note.channel = 9;
+    }
+    track.controls.push(SmfControl {
+        at: ScoreTick(0),
+        channel: 0,
+        cc: 7,
+        value: 0.5,
+    });
+    let import = |channel: Option<u8>| {
+        import_part(
+            &smf,
+            &compile(SPINE),
+            &PartImportOptions {
+                part: "lead",
+                track: None,
+                channel,
+            },
+        )
+    };
+    assert_eq!(
+        import(None),
+        Err(PartImportError::SeveralChannels {
+            track: 0,
+            channels: vec![0, 9],
+        })
+    );
+    assert_eq!(
+        import(Some(3)),
+        Err(PartImportError::EmptyChannel {
+            track: 0,
+            channel: 3,
+        })
+    );
+    let drums = import(Some(9)).unwrap();
+    assert_eq!(drums.notes, 5);
+    // The controller is on the other channel.
+    assert!(
+        !drums
+            .issues
+            .iter()
+            .any(|i| matches!(i, PartImportIssue::Controllers { .. })),
+        "{:?}",
+        drums.issues
+    );
+    let keys = import(Some(0)).unwrap();
+    assert_eq!(keys.notes, 5);
+    assert!(
+        keys.issues
+            .contains(&PartImportIssue::Controllers { count: 1 })
     );
 }

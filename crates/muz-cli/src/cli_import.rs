@@ -9,7 +9,7 @@ use muz_interchange::{
     PartImportError, PartImportIssue, PartImportOptions, SmfReadIssue, import_part, read_smf_file,
 };
 use muz_types::{CANONICAL_PPQ, ScoreTick};
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ImportCommand {
@@ -30,6 +30,9 @@ pub(crate) struct MidiImportArgs {
     /// Track chunk to read, counted from 0 (default: the only track with notes)
     #[arg(long)]
     track: Option<usize>,
+    /// MIDI channel to read, 1 to 16 (default: the only channel with notes)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+    channel: Option<u8>,
     /// Write the part file here instead of printing it
     #[arg(short, long)]
     out: Option<PathBuf>,
@@ -137,6 +140,18 @@ fn error_text(error: &PartImportError) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        PartImportError::SeveralChannels { track, channels } => format!(
+            "track {track} holds notes on several channels ({}); choose one with `--channel`",
+            channels
+                .iter()
+                .map(|c| (u16::from(*c) + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        PartImportError::EmptyChannel { track, channel } => format!(
+            "track {track} holds no notes on channel {}",
+            u16::from(*channel) + 1
+        ),
         PartImportError::OutsideForm { at, key, form_end } => format!(
             "a note (MIDI {key}) starts at {}, outside the piece's form (which ends at {})",
             beats(*at),
@@ -162,6 +177,7 @@ fn run_import_midi(args: &MidiImportArgs) -> Result<String> {
         &PartImportOptions {
             part: &args.part,
             track: args.track,
+            channel: args.channel.map(|c| c - 1),
         },
     );
     let imported = match imported {
@@ -174,10 +190,18 @@ fn run_import_midi(args: &MidiImportArgs) -> Result<String> {
     let Some(out) = &args.out else {
         return Ok(imported.source);
     };
-    if out.exists() {
-        bail!("{} already exists", out.display());
-    }
-    std::fs::write(out, &imported.source)
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} already exists", out.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot write {}", out.display())),
+    };
+    file.write_all(imported.source.as_bytes())
         .with_context(|| format!("cannot write {}", out.display()))?;
     Ok(format!(
         "wrote part `{}` ({} notes from track {}) to {}",

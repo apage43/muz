@@ -16,7 +16,10 @@ use muz_score::{CompiledWorkspace, LensEditError, recompile_with_sources, render
 use muz_types::{
     BoundaryPolicy, Diagnostic, FormSpine, OccurrencePath, ScoreTick, SectionSpine, TempoCurve,
 };
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 /// What to import.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +29,9 @@ pub struct PartImportOptions<'a> {
     /// Track chunk to read (its position in the file). `None` picks the only
     /// track that holds notes.
     pub track: Option<usize>,
+    /// MIDI channel (`0..=15`) of the track to read. `None` reads the only
+    /// channel the track's notes are on.
+    pub channel: Option<u8>,
 }
 
 /// A written part file.
@@ -82,6 +88,11 @@ pub enum PartImportError {
     NoNotes,
     /// Several tracks hold notes; one must be chosen.
     SeveralTracks { tracks: Vec<usize> },
+    /// The track's notes are on several channels (a format-0 file holds
+    /// every instrument in one track); one must be chosen.
+    SeveralChannels { track: usize, channels: Vec<u8> },
+    /// The track holds no notes on the chosen channel.
+    EmptyChannel { track: usize, channel: u8 },
     /// A note starts outside the piece's form.
     OutsideForm {
         at: ScoreTick,
@@ -277,6 +288,24 @@ pub fn import_part(
         }
     };
     let track = &smf.tracks[index];
+    let channels: BTreeSet<u8> = track.notes.iter().map(|n| n.channel).collect();
+    let channel = match options.channel {
+        Some(channel) if !channels.contains(&channel) => {
+            return Err(PartImportError::EmptyChannel {
+                track: track.index,
+                channel,
+            });
+        }
+        Some(channel) => Some(channel),
+        None if channels.len() > 1 => {
+            return Err(PartImportError::SeveralChannels {
+                track: track.index,
+                channels: channels.into_iter().collect(),
+            });
+        }
+        None => None,
+    };
+    let on_channel = |c: u8| channel.is_none_or(|chosen| chosen == c);
     let spine = &ws.topology.spine;
     let form_end = spine
         .sections
@@ -286,13 +315,20 @@ pub fn import_part(
     let mut issues: Vec<PartImportIssue> = smf
         .issues
         .iter()
-        .filter(|issue| read_issue_track(issue) == Some(track.index))
+        .filter(|issue| {
+            let (issue_track, issue_channel) = read_issue_place(issue);
+            issue_track == track.index && issue_channel.is_none_or(on_channel)
+        })
         .cloned()
         .map(PartImportIssue::Read)
         .collect();
     tempo_and_meter_issues(smf, spine, form_end, &mut issues);
 
-    let mut sorted: Vec<&SmfNote> = track.notes.iter().collect();
+    let mut sorted: Vec<&SmfNote> = track
+        .notes
+        .iter()
+        .filter(|n| on_channel(n.channel))
+        .collect();
     sorted.sort_by_key(|n| (n.start, n.key));
     let mut zero_length = 0;
     let mut rounded = (0, 0.0_f32);
@@ -384,15 +420,21 @@ pub fn import_part(
             largest: rounded.1,
         });
     }
-    if !track.controls.is_empty() {
-        issues.push(PartImportIssue::Controllers {
-            count: track.controls.len(),
-        });
+    let controls = track
+        .controls
+        .iter()
+        .filter(|c| on_channel(c.channel))
+        .count();
+    if controls > 0 {
+        issues.push(PartImportIssue::Controllers { count: controls });
     }
-    if !track.pitch_bends.is_empty() {
-        issues.push(PartImportIssue::PitchBends {
-            count: track.pitch_bends.len(),
-        });
+    let bends = track
+        .pitch_bends
+        .iter()
+        .filter(|b| on_channel(b.channel))
+        .count();
+    if bends > 0 {
+        issues.push(PartImportIssue::PitchBends { count: bends });
     }
     verify(ws, name, &source)?;
     Ok(PartImport {
@@ -427,12 +469,13 @@ fn verify(ws: &CompiledWorkspace, name: &str, source: &str) -> Result<(), PartIm
     Ok(())
 }
 
-fn read_issue_track(issue: &SmfReadIssue) -> Option<usize> {
+/// The track, and the channel where there is one, of a read issue.
+fn read_issue_place(issue: &SmfReadIssue) -> (usize, Option<u8>) {
     match *issue {
-        SmfReadIssue::InexactTicks { track, .. }
-        | SmfReadIssue::UnterminatedNote { track, .. }
-        | SmfReadIssue::OrphanNoteOff { track, .. }
-        | SmfReadIssue::OverlappingSameKey { track, .. } => Some(track),
+        SmfReadIssue::InexactTicks { track, .. } => (track, None),
+        SmfReadIssue::UnterminatedNote { track, channel, .. }
+        | SmfReadIssue::OrphanNoteOff { track, channel, .. }
+        | SmfReadIssue::OverlappingSameKey { track, channel, .. } => (track, Some(channel)),
     }
 }
 
