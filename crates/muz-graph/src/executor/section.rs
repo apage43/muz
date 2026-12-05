@@ -149,6 +149,22 @@ impl Pcm {
             }
         }
     }
+    /// Removes the first `frames` frames of every buffer.
+    fn drop_front(&mut self, frames: usize) {
+        let trim = |(l, r): &mut StereoBuffer| {
+            l.drain(..frames.min(l.len()));
+            r.drain(..frames.min(r.len()));
+        };
+        trim(&mut self.master);
+        self.stems
+            .iter_mut()
+            .flat_map(|s| s.values_mut())
+            .for_each(trim);
+        self.nodes
+            .iter_mut()
+            .flat_map(|n| n.values_mut())
+            .for_each(trim);
+    }
     fn quiet_at(&self, i: usize, peak: f32) -> bool {
         let below = |(l, r): &StereoBuffer| {
             l.get(i).is_none_or(|x| x.abs() < peak) && r.get(i).is_none_or(|x| x.abs() < peak)
@@ -387,11 +403,11 @@ impl GraphExecutor {
                 }
             }
         }
-        // The body began on the block containing the range start.
+        // The body began on the block containing the range start; drop the
+        // frames before it in place rather than copying the whole range.
         let skip = (range.start - body_from) as usize;
-        let mut output = body.template();
-        output.extend(&body, skip..body.len());
-        drop(body);
+        let mut output = body;
+        output.drop_front(skip);
         let tail_frames = self.render_tail(schedule, rate, range.end, tail, &mut output)?;
         let Pcm {
             master,
