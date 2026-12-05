@@ -14,7 +14,10 @@ pub use cst::{
     splice_cst_span, splice_token_span,
 };
 pub use fmt::{format_cst, format_source};
-pub use parser::{ParseOutput, check_extension_and_legacy_guard, parse, parse_number_with_unit};
+pub use parser::{
+    ParseOutput, check_extension_and_legacy_guard, is_pitch_shaped_name, parse, parse_expression,
+    parse_number_with_unit,
+};
 
 pub const MZ_EXTENSION: &str = "mz";
 

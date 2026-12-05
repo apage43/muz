@@ -5,14 +5,15 @@
 //! The expression is parsed on its own (file [`PROBE_FILE`]) and evaluated
 //! in a copy of the target module's scope, so diagnostics inside it point
 //! into the expression text and diagnostics in called functions point at
-//! their own files.
+//! their own files. A pitch-shaped word the scope binds as a name (`let F1 = ...`)
+//! is that name in the expression too, as it is in the file.
 
 use crate::compiler::{CompiledWorkspace, compile_target};
 use crate::eval::{Evaluator, Value};
-use muz_syntax::{Expr, Item};
+use muz_syntax::Expr;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The file name diagnostics inside the probed expression carry. Their spans
@@ -22,10 +23,8 @@ pub const PROBE_FILE: &str = "<eval>";
 /// Code of a probe failure that has no more specific code.
 const PROBE_ERROR_CODE: &str = "E0303";
 
-const PREFIX: &str = "let __mz_eval__ = ";
-
 struct Pending {
-    expr: Expr,
+    src: String,
     result: Option<Result<Value, Diagnostic>>,
 }
 
@@ -40,47 +39,10 @@ pub struct ProbeOutcome {
     pub value: Result<Value, Diagnostic>,
 }
 
-fn shift(mut d: Diagnostic) -> Diagnostic {
-    if d.file == PROBE_FILE {
-        let at = |x: u32| x.saturating_sub(PREFIX.len() as u32);
-        d.span = ByteSpan {
-            start: at(d.span.start),
-            end: at(d.span.end),
-        };
-    }
-    d
-}
-
-/// Parses `src` as exactly one expression.
-fn parse_probe(src: &str) -> Result<Expr, Vec<Diagnostic>> {
-    let wrapped = format!("{PREFIX}{src}");
-    let parsed = muz_syntax::parse(PROBE_FILE, &wrapped);
-    let errors: Vec<Diagnostic> = parsed
-        .diagnostics
-        .into_iter()
-        .filter(|d| d.severity == DiagnosticSeverity::Error)
-        .map(|d| Diagnostic {
-            file: PROBE_FILE.to_owned(),
-            ..d
-        })
-        .map(shift)
-        .collect();
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    match parsed.file.items.as_slice() {
-        [Item::Let(ld)] => Ok(ld.value.clone()),
-        _ => Err(vec![Diagnostic {
-            code: PROBE_ERROR_CODE.to_owned(),
-            severity: DiagnosticSeverity::Error,
-            file: PROBE_FILE.to_owned(),
-            span: ByteSpan {
-                start: 0,
-                end: src.len() as u32,
-            },
-            message: "expected one expression".to_owned(),
-        }]),
-    }
+/// Parses `src` as exactly one expression, reading the pitch-shaped words in `names`
+/// as names.
+fn parse_probe(src: &str, names: &BTreeSet<String>) -> Result<Expr, Vec<Diagnostic>> {
+    muz_syntax::parse_expression(PROBE_FILE, src, names)
 }
 
 /// Compiles `path`, evaluates `expr` in its target module and hands the outcome to
@@ -102,23 +64,27 @@ pub fn compile_and_probe<R: Send>(
 }
 
 fn probe_on_this_thread(path: &Path, expr: &str) -> Result<ProbeOutcome, Vec<Diagnostic>> {
-    let expr = parse_probe(expr)?;
-    PENDING.with(|p| *p.borrow_mut() = Some(Pending { expr, result: None }));
+    // Syntax errors are reported before compiling; which words are names does not
+    // change whether the expression parses.
+    parse_probe(expr, &BTreeSet::new())?;
+    PENDING.with(|p| {
+        *p.borrow_mut() = Some(Pending {
+            src: expr.to_owned(),
+            result: None,
+        });
+    });
     let compiled = compile_target(path);
     let pending = PENDING.with(|p| p.borrow_mut().take());
     let workspace = compiled?;
-    let value = pending
-        .and_then(|p| p.result)
-        .unwrap_or_else(|| {
-            Err(Diagnostic {
-                code: PROBE_ERROR_CODE.to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: PROBE_FILE.to_owned(),
-                span: ByteSpan::default(),
-                message: "the piece compiled without reaching the expression".to_owned(),
-            })
+    let value = pending.and_then(|p| p.result).unwrap_or_else(|| {
+        Err(Diagnostic {
+            code: PROBE_ERROR_CODE.to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: PROBE_FILE.to_owned(),
+            span: ByteSpan::default(),
+            message: "the piece compiled without reaching the expression".to_owned(),
         })
-        .map_err(shift);
+    });
     Ok(ProbeOutcome { workspace, value })
 }
 
@@ -154,10 +120,21 @@ pub(crate) fn run_pending(eval: &mut Evaluator, target_path: &Path, loaded_files
             return;
         };
         let scope = eval.module_env_mut(&module).clone();
+        let names: BTreeSet<String> = scope
+            .keys()
+            .filter(|name| muz_syntax::is_pitch_shaped_name(name))
+            .cloned()
+            .collect();
         *eval.module_env_mut(PROBE_FILE) = scope;
-        let expr = &pending.expr;
+        let expr = match parse_probe(&pending.src, &names) {
+            Ok(expr) => expr,
+            Err(mut errors) => {
+                pending.result = Some(Err(errors.remove(0)));
+                return;
+            }
+        };
         let result = eval
-            .eval_in_module(PROBE_FILE, expr, &BTreeMap::new())
+            .eval_in_module(PROBE_FILE, &expr, &BTreeMap::new())
             .map_err(|message| {
                 eval.error_diagnostic(PROBE_ERROR_CODE, PROBE_FILE, expr.span, message)
             });

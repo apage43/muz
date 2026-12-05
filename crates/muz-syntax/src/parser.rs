@@ -111,6 +111,53 @@ pub fn parse(path: &str, src: &str) -> ParseOutput {
     }
 }
 
+/// Parses `src` as exactly one expression, such as the `EXPR` of `mz eval FILE EXPR`.
+///
+/// `names` are the uppercase pitch-shaped words (`F1`, `Bb3`) bound as names where the
+/// expression is evaluated: they lex as identifiers there, as in a file that binds them
+/// (see [`parse`]); every other such word is a pitch. Diagnostic spans are offsets into
+/// `src`.
+pub fn parse_expression(
+    path: &str,
+    src: &str,
+    names: &std::collections::BTreeSet<String>,
+) -> Result<Expr, Vec<Diagnostic>> {
+    let mut parser = Parser::new(path, src);
+    parser.name_words = names.clone();
+    let expr = parser.parse_expr();
+    parser.consume_trivia();
+    if let Some((_, text, start, end)) = parser.peek_normal().filter(|_| expr.is_some()) {
+        parser.error(
+            "E0102",
+            ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            },
+            format!("unexpected `{text}` after the expression; expected one expression"),
+        );
+    }
+    match expr {
+        Some(expr) if parser.diagnostics.is_empty() => Ok(expr),
+        _ if parser.diagnostics.is_empty() => Err(vec![Diagnostic {
+            code: "E0114".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: path.to_owned(),
+            span: ByteSpan {
+                start: 0,
+                end: src.len() as u32,
+            },
+            message: "expected one expression".to_owned(),
+        }]),
+        _ => Err(parser.diagnostics),
+    }
+}
+
+/// True for an uppercase pitch spelling (`F1`, `Bb3`) that is also an identifier, so it
+/// can be bound as a name.
+pub fn is_pitch_shaped_name(word: &str) -> bool {
+    scan_uppercase_pitch_lit(word) == Some(word.len()) && word.bytes().all(is_ident_continue)
+}
+
 struct NodeBuilder {
     kind: SyntaxKind,
     start: u32,
