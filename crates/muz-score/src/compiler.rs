@@ -892,28 +892,6 @@ struct OverrideStep {
     place: String,
 }
 
-/// Whether a later step of part `name` (a declaration's body and pattern expression, or
-/// an override's body) reads what the part holds so far, directly or through the
-/// `let`s and `fn`s it calls.
-fn reads_part_so_far(
-    name: &str,
-    mod_key: &str,
-    body: &PartBody,
-    pattern_expr: Option<&Expr>,
-    scopes: &Scopes,
-    dep_graph: &DepGraph,
-) -> bool {
-    let mut free = FreeVars::default();
-    free.part_body(body);
-    for e in pattern_expr.into_iter().chain(&body.lyrics_expr) {
-        free.expr(e);
-    }
-    dep_graph
-        .needs_of(scopes, mod_key, &free)
-        .parts
-        .contains(name)
-}
-
 /// Exposes a part as a first-class pattern value to every module of the piece.
 fn publish_part(
     name: &str,
@@ -922,13 +900,9 @@ fn publish_part(
     scopes: &Scopes,
     eval: &mut Evaluator,
 ) {
-    if let Some(pv) = state.part_patterns.get(name) {
-        publish_pattern(name, home, pv.clone(), scopes, eval);
-    }
-}
-
-/// [`publish_part`] with the pattern value given.
-fn publish_pattern(name: &str, home: &str, pv: PatternVal, scopes: &Scopes, eval: &mut Evaluator) {
+    let Some(pv) = state.part_patterns.get(name).cloned() else {
+        return;
+    };
     let pat_rc = Rc::new(pv);
     eval.register_part_pattern(name, &pat_rc);
     for (key, scope) in &scopes.modules {
@@ -1027,12 +1001,10 @@ fn lower_part_decl(
     let vm = part_kind_to_voice_mode(&p.kind);
     let level = section_level(p.section.as_ref());
     // A more specific declaration of the same part owns its section occurrences.
-    let can_be_outranked = levels.values().any(|l| *l > level);
     let outranked = |tick: ScoreTick| {
-        can_be_outranked
-            && section_id_at(spine, tick)
-                .and_then(|id| levels.get(id))
-                .is_some_and(|l| *l > level)
+        section_id_at(spine, tick)
+            .and_then(|id| levels.get(id))
+            .is_some_and(|l| *l > level)
     };
     let entry = state
         .parts
@@ -2286,27 +2258,10 @@ fn compile_pass(
             progressed = true;
             let no_levels = BTreeMap::new();
             let levels = part_levels.get(&name).unwrap_or(&no_levels);
-            // Publishing copies the part's whole pattern, so a step whose value nothing can
-            // observe is not published: one homed in a project module (the next publication
-            // overwrites every env it wrote) that no later step of this part reads.
-            let is_project = |m: &str| scopes.modules.get(m).is_some_and(|s| s.is_project);
-            let mut unpublished: Option<&str> = None;
             let mut ordinal = 0;
             for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
                 if p.name.name != name {
                     continue;
-                }
-                if let Some(home) = unpublished
-                    && reads_part_so_far(
-                        &name,
-                        mod_key,
-                        &p.body,
-                        p.pattern_expr.as_ref(),
-                        &scopes,
-                        &dep_graph,
-                    )
-                {
-                    publish_part(&name, home, &state, &scopes, &mut eval);
                 }
                 lower_part_decl(
                     &mut state,
@@ -2321,19 +2276,11 @@ fn compile_pass(
                     &mut diagnostics,
                     body_memo,
                 );
-                unpublished = is_project(mod_key).then_some(mod_key.as_str());
-                if unpublished.is_none() {
-                    publish_part(&name, mod_key, &state, &scopes, &mut eval);
-                }
+                publish_part(&name, mod_key, &state, &scopes, &mut eval);
                 ordinal += 1;
             }
             for step in override_steps.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
                 let (mod_key, ov) = &override_decls[step.decl];
-                if let Some(home) = unpublished
-                    && reads_part_so_far(&name, mod_key, &ov.body, None, &scopes, &dep_graph)
-                {
-                    publish_part(&name, home, &state, &scopes, &mut eval);
-                }
                 let ordinal = override_decls[..step.decl]
                     .iter()
                     .filter(|(_, o)| o.part.name == name)
@@ -2350,16 +2297,7 @@ fn compile_pass(
                     &mut diagnostics,
                     body_memo,
                 );
-                unpublished = is_project(mod_key).then_some(mod_key.as_str());
-                if unpublished.is_none() {
-                    publish_part(&name, mod_key, &state, &scopes, &mut eval);
-                }
-            }
-            // Nothing changes the part after its last step; its value moves to the envs.
-            if let Some(home) = unpublished
-                && let Some(pv) = state.part_patterns.remove(&name)
-            {
-                publish_pattern(&name, home, pv, &scopes, &mut eval);
+                publish_part(&name, mod_key, &state, &scopes, &mut eval);
             }
             lowered_parts.insert(name);
         }

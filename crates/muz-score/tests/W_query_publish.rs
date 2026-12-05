@@ -1,6 +1,5 @@
-//! A part is published to the piece's modules only when something can observe it. These
-//! guard that a later declaration (or override) of a part still reads what the part holds
-//! so far, directly or through a function, and that other parts see the whole part.
+//! A later declaration (or override) of a part reads what the part holds so far, directly
+//! or through a function, and other parts see the whole part.
 
 #![allow(non_snake_case)]
 

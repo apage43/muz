@@ -7,13 +7,15 @@
 //!   (`compile_patch_with_extern`);
 //! - the lowering of each part block body (`score`, `drums`, `lyrics`, `with`) into one
 //!   place, when every name the body reads is unbound in its module (so it can only mean a
-//!   built-in) or bound to plain data (numbers, strings, modifiers, lists and records of
-//!   them), and the lowering reported nothing. Its key is the declaration's semantic hash,
-//!   the place, the form spine and meters, and the values of the names it reads; a body
-//!   that reads a function, a pattern, a part or a routing id is lowered afresh. Every note takes the evaluator's next voicing-group id,
-//!   so a body is replayed with its group ids moved to where the counter now stands; a
-//!   body with `${...}` interpolations, whose ids need not move that way, also keys on the
-//!   counter.
+//!   built-in) or bound to plain data (numbers, modifiers, lists and records of them), no
+//!   string can reach a call or an access in it (a string naming a part reads that part's
+//!   pattern), and the lowering reported nothing. Its key is the declaration's semantic
+//!   hash, the place, the form spine and meters, and the values of the names it reads; a
+//!   body that reads a function, a pattern, a part, a string or a routing id is lowered
+//!   afresh. Every note takes the evaluator's next voicing-group id, so a body is replayed
+//!   with its group ids moved to where the counter now stands; a body with `#{...}`
+//!   interpolations or pattern literals, whose ids need not move that way, also keys on
+//!   the counter.
 //!
 //! Everything else the evaluator does (bindings, pattern-valued parts, routing, checks) is
 //! evaluated afresh on every compile, because the evaluator carries state across
@@ -34,7 +36,9 @@ use muz_sema::{
     CompiledPatch, DimType, ModuleAnalysis, PatchExternData, QueryDb, RecomputedDecl,
     RelocatableDiagnostics, compile_patch_with_extern, fingerprint_of, semantic_hash_of,
 };
-use muz_syntax::{Item, PartBody, PatchDecl, ScoreItem};
+use muz_syntax::{
+    Expr, ExprKind, HarmonyAtom, Item, NoteAnnotation, PartBody, PatchDecl, RecordEntry, ScoreItem,
+};
 use muz_types::{ByteSpan, Diagnostic, FormSpine, Meter, ScoreTick, SemanticHash};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -242,8 +246,174 @@ impl MemoBody {
 struct BodyDecl {
     hash: SemanticHash,
     body_end: u32,
-    /// The names the body reads and whether it has no interpolation, filled on first use.
-    reads: Option<(Vec<String>, bool)>,
+    /// What the body reads, filled on first use.
+    reads: Option<BodyReads>,
+}
+
+/// What one part block body reads, from its syntax.
+#[derive(Debug)]
+struct BodyReads {
+    /// The free names of its expressions.
+    names: Vec<String>,
+    /// Voicing groups are taken only by its own notes: no interpolation and no score or
+    /// drums literal in an expression, so a replay may move them uniformly.
+    plain: bool,
+    /// No string can reach a call or a field access (see [`InertWalk`]), so it cannot
+    /// read a part's pattern through a string naming it.
+    keyable: bool,
+}
+
+impl BodyReads {
+    fn of(body: &PartBody) -> Self {
+        let mut free = FreeVars::default();
+        free.part_body(body);
+        let mut walk = InertWalk::new();
+        if let Some((bars, _)) = &body.local_harmony {
+            for bar in bars {
+                for atom in &bar.atoms {
+                    if let HarmonyAtom::Interpolation(e) = atom {
+                        walk.expr(e, false);
+                    }
+                }
+            }
+        }
+        if let Some(score) = &body.score {
+            walk.score(score);
+        }
+        for m in &body.modifiers {
+            walk.expr(m, false);
+        }
+        let interpolates = body.score.iter().any(|score| {
+            score.segments.iter().any(|seg| {
+                seg.bars.iter().any(|bar| {
+                    bar.items
+                        .iter()
+                        .any(|i| matches!(i, ScoreItem::Interpolation { .. }))
+                })
+            })
+        });
+        Self {
+            names: free.names.into_keys().collect(),
+            plain: !interpolates && !walk.pattern_literal,
+            keyable: walk.inert,
+        }
+    }
+}
+
+/// Walks the expressions of a part body to decide whether [`strings_stay_inert`] holds.
+///
+/// The evaluator reads a lowered part's pattern through a string naming it, wherever a
+/// pattern is expected (`transpose("lead", 12st)`, `notes(name)`, `name.notes`). Such a
+/// read is not a name the memo key sees, so a body is memoised only when no string can
+/// reach a call argument, a method receiver, a field or an index base: it has no string
+/// literal, no call result flows into another call or access, and it has no block or
+/// lambda. Strings read through names are refused separately (they are not plain values).
+struct InertWalk {
+    inert: bool,
+    pattern_literal: bool,
+}
+
+impl InertWalk {
+    fn new() -> Self {
+        Self {
+            inert: true,
+            pattern_literal: false,
+        }
+    }
+
+    fn score(&mut self, score: &muz_syntax::ScoreBlock) {
+        for seg in &score.segments {
+            for bar in &seg.bars {
+                for item in &bar.items {
+                    match item {
+                        ScoreItem::Note { annotations, .. }
+                        | ScoreItem::Chord { annotations, .. } => {
+                            for ann in annotations {
+                                match ann {
+                                    NoteAnnotation::Dynamic { .. } => {}
+                                    NoteAnnotation::Velocity { expr, .. }
+                                    | NoteAnnotation::Glide { expr, .. } => self.expr(expr, false),
+                                    NoteAnnotation::Articulation { args, .. } => {
+                                        for a in args {
+                                            self.expr(&a.value, false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ScoreItem::Rest { .. } => {}
+                        ScoreItem::Interpolation { expr, .. } => self.expr(expr, false),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `flows`: the value of `e` is passed on to a call, a method, a field or an index.
+    fn expr(&mut self, e: &Expr, flows: bool) {
+        match &e.kind {
+            ExprKind::Number { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::PitchLit { .. }
+            | ExprKind::Ident(_) => {}
+            ExprKind::StringLit(_) | ExprKind::Lambda { .. } | ExprKind::Block { .. } => {
+                self.inert = false
+            }
+            ExprKind::Drums(_) => self.pattern_literal = true,
+            ExprKind::Score(score) => {
+                self.pattern_literal = true;
+                self.score(score);
+            }
+            ExprKind::Field { base, .. } => self.expr(base, true),
+            ExprKind::Index { base, index } => {
+                self.expr(base, true);
+                self.expr(index, true);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Spread(expr) => self.expr(expr, flows),
+            ExprKind::PrefixCmp { rhs, .. } => self.expr(rhs, flows),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs, flows);
+                self.expr(rhs, flows);
+            }
+            ExprKind::Call { callee, args } => {
+                if flows {
+                    self.inert = false;
+                }
+                match &callee.kind {
+                    ExprKind::Ident(_) => {}
+                    ExprKind::Field { base, .. } => self.expr(base, true),
+                    _ => self.inert = false,
+                }
+                for a in args {
+                    self.expr(&a.value, true);
+                }
+            }
+            ExprKind::List(items) => {
+                for i in items {
+                    self.expr(i, flows);
+                }
+            }
+            ExprKind::Record(entries) => {
+                for entry in entries {
+                    match entry {
+                        RecordEntry::Field { value, .. } => self.expr(value, flows),
+                        RecordEntry::Spread { expr, .. } => self.expr(expr, flows),
+                    }
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond, false);
+                self.expr(then_branch, flows);
+                if let Some(e) = else_branch {
+                    self.expr(e, flows);
+                }
+            }
+        }
+    }
 }
 
 /// Memo of part block body lowerings (see the module docs). Off unless a
@@ -330,22 +500,13 @@ impl BodyMemo {
             .get_mut(site.file)?
             .get_mut(&site.body.span.start)
             .filter(|d| d.body_end == site.body.span.end)?;
-        let (reads, plain) = decl.reads.get_or_insert_with(|| {
-            let mut free = FreeVars::default();
-            free.part_body(site.body);
-            let plain = !site.body.score.iter().any(|score| {
-                score.segments.iter().any(|seg| {
-                    seg.bars.iter().any(|bar| {
-                        bar.items
-                            .iter()
-                            .any(|i| matches!(i, ScoreItem::Interpolation { .. }))
-                    })
-                })
-            });
-            (free.names.into_keys().collect(), plain)
-        });
+        let reads = decl.reads.get_or_insert_with(|| BodyReads::of(site.body));
+        if !reads.keyable {
+            return None;
+        }
+        let plain = &reads.plain;
         let mut h = DefaultHasher::new();
-        for name in reads.iter() {
+        for name in reads.names.iter() {
             if eval.is_routing_symbol(name) {
                 return None;
             }
@@ -440,9 +601,10 @@ impl BodyMemo {
 const PLAIN_VALUE_BUDGET: usize = 256;
 
 /// Hashes `v` when it is plain data whose every effect on evaluation is its content:
-/// null, booleans, numbers with their dimension, strings, ranges, sends, modifiers, and
-/// lists and records of these. Returns false for anything else (functions, patterns,
-/// devices, curves, modules, patches) or past `budget` values.
+/// null, booleans, numbers with their dimension, ranges, sends, modifiers, and lists and
+/// records of these. Returns false for anything else (functions, patterns, devices,
+/// curves, modules, patches) or past `budget` values. A string is not plain: where a
+/// pattern is expected the evaluator reads the part it names.
 fn hash_plain_value(v: &Value, h: &mut DefaultHasher, budget: &mut usize) -> bool {
     if *budget == 0 {
         return false;
@@ -452,7 +614,6 @@ fn hash_plain_value(v: &Value, h: &mut DefaultHasher, budget: &mut usize) -> boo
         Value::Null => 0u8.hash(h),
         Value::Bool(b) => (1u8, b).hash(h),
         Value::Num { value, dim } => (2u8, value.to_bits(), format!("{dim:?}")).hash(h),
-        Value::Str(s) => (3u8, s).hash(h),
         Value::Range { start, end, dim } => {
             (4u8, start.to_bits(), end.to_bits(), format!("{dim:?}")).hash(h)
         }
