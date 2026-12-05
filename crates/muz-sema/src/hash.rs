@@ -590,6 +590,9 @@ fn hash_part_body(body: &PartBody, h: &mut SemanticHasher) {
     if let Some((lyr, _)) = &body.lyrics {
         h.u8(1);
         h.str(lyr);
+    } else if let Some(expr) = &body.lyrics_expr {
+        h.u8(2);
+        hash_expr(expr, h);
     } else {
         h.u8(0);
     }
