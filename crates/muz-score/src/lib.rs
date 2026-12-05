@@ -16,8 +16,12 @@ pub mod score_lower;
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
 pub use lens::{
-    LensPutResult, apply_change_to_source, apply_change_to_workspace, put_opaque_override,
-    put_param_iso, put_score_proj,
+    LensEditError, LensPutResult, OverrideWindow, apply_change_to_source,
+    apply_change_to_workspace, apply_change_to_workspace_checked, apply_mutation_checked,
+    bus_owner, incoming_sustaining_tones, outgoing_sustaining_tones, override_window,
+    put_opaque_override, put_param_checked,
+    put_param_iso, put_score_checked, put_score_proj, recompile_with_sources,
+    render_score_override, verify_param_written,
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use perf_meta::{
@@ -652,6 +656,8 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
             base_revision: 1,
             base_tree_digest: "sha256:demo".into(),
             summary: "raise crunch gain and override bar 1".into(),
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
             mutations: vec![
                 ChangeMutation::Param(param_op),
                 ChangeMutation::Score(score_op),

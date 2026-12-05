@@ -2347,6 +2347,8 @@ pub fn run_stage_param(
         base_revision: rev,
         base_tree_digest: digest,
         summary,
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
         mutations: vec![ChangeMutation::Param(ParamOverrideOp {
             node_path,
             param: ParamIdx(param_idx),

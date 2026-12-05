@@ -3731,6 +3731,8 @@ impl DeskState {
                 from_value,
                 to_value,
             })],
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
         };
         let staged = replaces.and_then(|old| self.stage_record(old.as_deref(), record));
         let record = match staged {

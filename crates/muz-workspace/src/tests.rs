@@ -26,6 +26,8 @@ fn change(root: &Path, mutations: Vec<ChangeMutation>) -> Result<ChangeRecord> {
         base_tree_digest: compute_mz_tree_digest(root)?,
         summary: String::new(),
         mutations,
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
     })
 }
 
@@ -181,7 +183,12 @@ fn rebase_preserves_history_and_reports_ambiguous_and_missing_anchors() -> Resul
     assert_eq!(ids.len(), 1);
     assert_eq!(conflicts, [missing.ulid, ambiguous.ulid]);
     assert_eq!(store.load_change(&ids[0])?.base_tree_digest, digest);
-    assert_eq!(fs::read(historical)?, old);
+    // The superseded record keeps its bytes, moved out of the staged directory.
+    assert!(!historical.exists());
+    let superseded = root
+        .join(".muzdesk/changes/superseded")
+        .join(format!("{}.toml", good.ulid));
+    assert_eq!(fs::read(superseded)?, old);
     assert!(store.apply_staged_change(&good.ulid, 1, None).is_err());
     assert!(store.rebase_changes(&digest)?.0.is_empty());
     store.apply_staged_change(&ids[0], 1, None)?;

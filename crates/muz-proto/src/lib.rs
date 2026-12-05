@@ -69,7 +69,43 @@ pub struct ChangeRecord {
     pub base_revision: u64,
     pub base_tree_digest: String,
     pub summary: String,
+    /// What the record was staged against, relative to the collaboration root (`/`-separated):
+    /// an entry `.mz` file, or a directory compiled as one project (`.` for the root itself).
+    /// Apply compiles it and resolves anchors only among the files it loads, so two pieces in
+    /// one directory cannot collide. Score mutations are checked against exactly this compile
+    /// (their `origin_hash`es come from it); parameter mutations of a file in a directory
+    /// holding a `spine.mz` are checked against that whole directory, so the shared-bus guard
+    /// sees every feeding track. `None` (older records) resolves anchors across every `.mz` file
+    /// under the root and compiles the declaring file's piece.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
+    /// Bus ids whose controls this record may change even though more than one track feeds
+    /// them. Apply refuses an edit to a shared bus that is not listed here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_shared_buses: Vec<String>,
+    // Kept last: TOML writes plain values before arrays of tables.
     pub mutations: Vec<ChangeMutation>,
+}
+
+impl ChangeRecord {
+    /// A record with no target file and no shared-bus acknowledgements.
+    pub fn new(
+        ulid: impl Into<String>,
+        base_revision: u64,
+        base_tree_digest: impl Into<String>,
+        summary: impl Into<String>,
+        mutations: Vec<ChangeMutation>,
+    ) -> Self {
+        Self {
+            ulid: ulid.into(),
+            base_revision,
+            base_tree_digest: base_tree_digest.into(),
+            summary: summary.into(),
+            mutations,
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -348,6 +384,36 @@ pub enum DaemonResponse {
         root: String,
     },
     TransportLeaseReleased,
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod D_store_lens_proto {
+    use super::*;
+
+    #[test]
+    fn change_records_round_trip_through_toml_with_and_without_target() {
+        let mut record = ChangeRecord::new(
+            "01J00000000000000000000001",
+            3,
+            "abc",
+            "raise",
+            vec![ChangeMutation::Param(ParamOverrideOp {
+                node_path: "pad_trk".into(),
+                param: ParamIdx(0),
+                param_id: "gain_db".into(),
+                from_value: -3.0,
+                to_value: -4.5,
+            })],
+        );
+        let legacy = toml::to_string(&record).unwrap();
+        assert!(!legacy.contains("target_file"), "{legacy}");
+        assert_eq!(toml::from_str::<ChangeRecord>(&legacy).unwrap(), record);
+        record.target_file = Some("pieces/a.mz".into());
+        record.acknowledged_shared_buses = vec!["band_bus".into()];
+        let text = toml::to_string(&record).unwrap();
+        assert_eq!(toml::from_str::<ChangeRecord>(&text).unwrap(), record);
+    }
 }
 
 #[cfg(test)]

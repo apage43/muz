@@ -299,6 +299,8 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
         base_revision: rev0,
         base_tree_digest: digest0,
         summary: "gtr.amp.gain 42% -> 58%".into(),
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
         mutations: vec![ChangeMutation::Param(ParamOverrideOp {
             node_path: "gtr.amp".into(),
             param: ParamIdx(0),
@@ -332,6 +334,8 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
         base_revision: rev1,
         base_tree_digest: digest1,
         summary: "chorus#1 / gtr_rhythm bar 1 override".into(),
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
         mutations: vec![ChangeMutation::Score(ScoreOverrideOp {
             part_id: "gtr_rhythm".into(),
             occurrence: OccurrencePath(vec!["chorus#1".into()]),

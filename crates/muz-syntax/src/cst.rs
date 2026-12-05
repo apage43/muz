@@ -311,17 +311,93 @@ impl SyntaxNode {
     }
 }
 
-/// Performs an `Iso` CST token splice: replaces only the exact byte span of a
-/// token while preserving 100% of surrounding comments and whitespace trivia.
+/// Replaces the bytes in `span` with `replacement`, keeping every other byte (comments and
+/// whitespace included). This is a plain byte-range replacement: it checks only that the span
+/// lies inside `src` on character boundaries. Use [`splice_cst_span`] when the span comes from a
+/// parse of `src` and must not cut through a token.
 pub fn splice_token_span(src: &str, span: ByteSpan, replacement: &str) -> Result<String, &'static str> {
-    let start = span.start as usize;
-    let end = span.end as usize;
-    if start > end || end > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(end) {
-        return Err("invalid byte span for CST token splice");
+    check_byte_span(src, span).map_err(|_| "invalid byte span for CST token splice")?;
+    Ok(splice_unchecked(src, span, replacement))
+}
+
+/// Why [`splice_cst_span`] refused a splice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpliceErrorKind {
+    /// The span is reversed or ends past the end of the source.
+    OutOfRange,
+    /// A span edge falls inside a multi-byte character.
+    NotCharBoundary,
+    /// A span edge falls inside a CST token.
+    InsideToken,
+    /// `cst` does not describe `src` (its text differs).
+    CstMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpliceError {
+    pub span: ByteSpan,
+    pub kind: SpliceErrorKind,
+}
+
+impl core::fmt::Display for SpliceError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let what = match self.kind {
+            SpliceErrorKind::OutOfRange => "is outside the source",
+            SpliceErrorKind::NotCharBoundary => "splits a character",
+            SpliceErrorKind::InsideToken => "cuts through a token",
+            SpliceErrorKind::CstMismatch => "was taken from a different parse",
+        };
+        write!(f, "edit span {}..{} {what}", self.span.start, self.span.end)
     }
+}
+
+impl std::error::Error for SpliceError {}
+
+fn check_byte_span(src: &str, span: ByteSpan) -> Result<(), SpliceErrorKind> {
+    let (start, end) = (span.start as usize, span.end as usize);
+    if start > end || end > src.len() {
+        return Err(SpliceErrorKind::OutOfRange);
+    }
+    if !src.is_char_boundary(start) || !src.is_char_boundary(end) {
+        return Err(SpliceErrorKind::NotCharBoundary);
+    }
+    Ok(())
+}
+
+fn splice_unchecked(src: &str, span: ByteSpan, replacement: &str) -> String {
+    let (start, end) = (span.start as usize, span.end as usize);
     let mut out = String::with_capacity(src.len() - (end - start) + replacement.len());
     out.push_str(&src[..start]);
     out.push_str(replacement);
     out.push_str(&src[end..]);
-    Ok(out)
+    out
+}
+
+/// Replaces `span` of `src` with `replacement`, where `cst` is the lossless tree parsed from
+/// `src`. Both edges of the span must fall on token boundaries, so a replacement covers whole
+/// tokens (an expression, an argument, a declaration) and an empty span inserts text between two
+/// tokens. Every byte outside the span, trivia included, is kept.
+pub fn splice_cst_span(
+    cst: &SyntaxNode,
+    src: &str,
+    span: ByteSpan,
+    replacement: &str,
+) -> Result<String, SpliceError> {
+    let err = |kind| SpliceError { span, kind };
+    check_byte_span(src, span).map_err(err)?;
+    if cst.span.start != 0 || cst.span.end as usize != src.len() {
+        return Err(err(SpliceErrorKind::CstMismatch));
+    }
+    let tokens = cst.tokens();
+    let on_boundary = |pos: u32| {
+        pos == 0
+            || pos as usize == src.len()
+            || tokens
+                .binary_search_by(|t| t.span.start.cmp(&pos))
+                .is_ok()
+    };
+    if !on_boundary(span.start) || !on_boundary(span.end) {
+        return Err(err(SpliceErrorKind::InsideToken));
+    }
+    Ok(splice_unchecked(src, span, replacement))
 }

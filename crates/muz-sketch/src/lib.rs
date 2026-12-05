@@ -38,6 +38,9 @@ pub enum SketchError {
     InvalidDuration(ScoreTick),
     NoteNotFound(u64),
     MissingAssetPath(ScoreOverrideMode),
+    /// The language has no construct that binds a recorded take to a part, so a take cannot be
+    /// staged as a source edit.
+    AssetTakeUnsupported(ScoreOverrideMode),
 }
 
 impl fmt::Display for SketchError {
@@ -56,6 +59,9 @@ impl fmt::Display for SketchError {
             Self::NoteNotFound(id) => write!(f, "sketch note {id} not found"),
             Self::MissingAssetPath(mode) => {
                 write!(f, "override mode {mode:?} requires an asset_rel_path")
+            }
+            Self::AssetTakeUnsupported(mode) => {
+                write!(f, "override mode {mode:?} cannot be written to source yet")
             }
         }
     }
@@ -384,33 +390,55 @@ pub struct IncomingSustain {
 }
 
 /// Detect all tones in `part_score` that begin strictly before `span.start` and
-/// ring past `span.start`.
+/// ring past `span.start`, by their length or through a tie into a note at or after
+/// `span.start` (the compiler splits a tied note into one event per segment). For a tie,
+/// `ends_at` is the end of the segment the tie continues into.
 pub fn detect_incoming_sustains(
     part_score: &PartScore,
     span: TickSpan,
     spine: &FormSpine,
 ) -> Vec<IncomingSustain> {
-    let mut out = Vec::new();
+    let mut out: Vec<IncomingSustain> = Vec::new();
+    let mut before = std::collections::BTreeMap::new();
     for ev in &part_score.events {
-        match ev {
-            ScoreEvent::Voicing {
-                at, dur, tones, ..
-            } => {
-                let ends_at = ScoreTick(at.0 + dur.0);
-                if *at < span.start && ends_at > span.start {
-                    for tone in tones {
-                        if let Ok(midi) = resolve_pitch(&tone.pitch, &part_score.part_id, *at, spine)
-                        {
-                            out.push(IncomingSustain {
-                                tone_id: tone.id,
-                                pitch_midi: midi,
-                                started_at: *at,
-                                ends_at,
-                                label: format_midi_name(midi),
-                            });
-                        }
-                    }
-                }
+        let ScoreEvent::Voicing {
+            at, dur, tones, ..
+        } = ev;
+        let ends_at = ScoreTick(at.0 + dur.0);
+        if *at >= span.start {
+            continue;
+        }
+        for tone in tones {
+            let Ok(midi) = resolve_pitch(&tone.pitch, &part_score.part_id, *at, spine) else {
+                continue;
+            };
+            let sustain = IncomingSustain {
+                tone_id: tone.id,
+                pitch_midi: midi,
+                started_at: *at,
+                ends_at,
+                label: format_midi_name(midi),
+            };
+            if ends_at > span.start {
+                out.push(sustain);
+            } else {
+                before.insert(tone.id, sustain);
+            }
+        }
+    }
+    for ev in &part_score.events {
+        let ScoreEvent::Voicing {
+            at, dur, tones, ..
+        } = ev;
+        if *at < span.start {
+            continue;
+        }
+        for tone in tones {
+            if let Some(tie) = tone.tie_from
+                && let Some(mut sustain) = before.remove(&tie.prev_tone)
+            {
+                sustain.ends_at = ScoreTick(at.0 + dur.0);
+                out.push(sustain);
             }
         }
     }
@@ -567,6 +595,9 @@ impl SketchRoll {
         {
             return Err(SketchError::MissingAssetPath(self.mode));
         }
+        if self.mode != ScoreOverrideMode::QuantizedScore {
+            return Err(SketchError::AssetTakeUnsupported(self.mode));
+        }
 
         Ok(ScoreOverrideOp {
             part_id: self.part_id.clone(),
@@ -588,14 +619,30 @@ impl SketchRoll {
         base_tree_digest: impl Into<String>,
         summary: impl Into<String>,
     ) -> Result<ChangeRecord, SketchError> {
+        self.to_change_record_for(ulid, base_revision, base_tree_digest, summary, None)
+    }
+
+    /// [`Self::to_change_record`] anchored to `target_file`, the entry `.mz` file or project
+    /// directory (relative to the collaboration root, `.` for the root) whose compile this roll
+    /// was hydrated from.
+    pub fn to_change_record_for(
+        &self,
+        ulid: impl Into<String>,
+        base_revision: u64,
+        base_tree_digest: impl Into<String>,
+        summary: impl Into<String>,
+        target_file: Option<String>,
+    ) -> Result<ChangeRecord, SketchError> {
         let op = self.to_score_override_op()?;
-        Ok(ChangeRecord {
-            ulid: ulid.into(),
+        let mut record = ChangeRecord::new(
+            ulid,
             base_revision,
-            base_tree_digest: base_tree_digest.into(),
-            summary: summary.into(),
-            mutations: vec![ChangeMutation::Score(op)],
-        })
+            base_tree_digest,
+            summary,
+            vec![ChangeMutation::Score(op)],
+        );
+        record.target_file = target_file;
+        Ok(record)
     }
 
     fn push_undo(&mut self) {
@@ -1247,92 +1294,26 @@ impl SketchRoll {
         rows
     }
 
-    /// Format a clean `.mz` `override` snippet preview for the CST inspector rail.
-    pub fn preview_mz_override(&self) -> String {
-        let occ = if self.occurrence.0.is_empty() {
-            "section#1".to_owned()
-        } else {
-            self.occurrence.0.join(".")
-        };
-        let meter = self
-            .spine
-            .meter_at(&self.part_id, self.span.start)
-            .unwrap_or(muz_types::Meter { beats: 4, unit: 4 });
-        let bar_ticks = meter.bar_ticks().0.max(1);
-        let start_bar = (self.span.start.0 / bar_ticks) + 1;
-        let end_bar = (((self.span.end.0 + bar_ticks - 1) / bar_ticks) + 1).max(start_bar + 1);
+    /// The exact `override` block applying this roll writes (see
+    /// [`muz_score::render_score_override`]), or why it cannot be staged or written.
+    pub fn try_preview_mz_override(&self) -> Result<String, String> {
+        let op = self.to_score_override_op().map_err(|e| e.to_string())?;
+        muz_score::render_score_override(&op, &self.spine).map_err(|e| e.to_string())
+    }
 
-        match self.mode {
-            ScoreOverrideMode::AssetMidiTake | ScoreOverrideMode::AssetAudioTake => {
-                let path = self.asset_rel_path.as_deref().unwrap_or("takes/live_take.mid");
-                format!(
-                    "asset take_{} = \"{path}\"\noverride {occ} / {} [bars {start_bar}..{end_bar}] {{\n  take(take_{})\n}}",
-                    self.part_id, self.part_id, self.part_id
-                )
-            }
-            ScoreOverrideMode::QuantizedScore => {
-                let mut tokens = Vec::new();
-                for note in self.notes.iter().take(6) {
-                    let dur_tok = duration_to_mz_suffix(note.atom.dur);
-                    let pitch_tok = match self.space {
-                        SketchCoordinateSpace::ChordDegree => format_chord_degree_mz(
-                            note.atom.coordinate,
-                            note.atom.accidental_semitones,
-                            self.spine.chord_at(&self.part_id, note.atom.at),
-                        ),
-                        _ => {
-                            let midi = resolve_atom_midi(
-                                &note.atom,
-                                self.space,
-                                &self.part_id,
-                                &self.spine,
-                            )
-                            .unwrap_or(60.0);
-                            format_midi_mz(midi)
-                        }
-                    };
-                    let vel_pct = (note.atom.velocity * 100.0).round() as u32;
-                    if vel_pct != 80 {
-                        tokens.push(format!("{pitch_tok}:{dur_tok}@vel({vel_pct}%)"));
-                    } else {
-                        tokens.push(format!("{pitch_tok}:{dur_tok}"));
-                    }
-                }
-                if tokens.is_empty() {
-                    tokens.push("r:w".into());
-                }
-                let line = tokens.join(" ");
-                format!(
-                    "override {occ} / {} [bars {start_bar}..{end_bar}] {{\n  score {{\n    | {line} |\n  }}\n}}",
-                    self.part_id
-                )
-            }
+    /// Preview text for the inspector rail: the block apply writes, or a `//` comment saying why
+    /// this roll cannot be written.
+    pub fn preview_mz_override(&self) -> String {
+        match self.try_preview_mz_override() {
+            Ok(text) => text.trim_end().to_owned(),
+            Err(reason) => format!("// cannot write this edit: {reason}"),
         }
     }
 }
 
-fn duration_to_mz_suffix(dur: ScoreTick) -> &'static str {
-    let t = dur.0;
-    if t >= CANONICAL_PPQ * 4 {
-        "w"
-    } else if t >= CANONICAL_PPQ * 3 {
-        "h."
-    } else if t >= CANONICAL_PPQ * 2 {
-        "h"
-    } else if t >= (CANONICAL_PPQ * 3) / 2 {
-        "q."
-    } else if t >= CANONICAL_PPQ {
-        "q"
-    } else if t >= (CANONICAL_PPQ * 3) / 4 {
-        "e."
-    } else if t >= CANONICAL_PPQ / 2 {
-        "e"
-    } else if t >= CANONICAL_PPQ / 3 {
-        "e/3"
-    } else {
-        "s"
-    }
-}
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod D_store_lens_sketch;
 
 #[cfg(test)]
 mod tests {
@@ -1620,20 +1601,19 @@ mod tests {
             roll.to_score_override_op(),
             Err(SketchError::MissingAssetPath(ScoreOverrideMode::AssetMidiTake))
         );
+        // With a path, takes are still refused: the language cannot bind a take to a part.
         roll.asset_rel_path = Some("takes/gtr_chorus_01.mid".into());
-        let midi_op = roll.to_score_override_op().unwrap();
-        assert_eq!(midi_op.mode, ScoreOverrideMode::AssetMidiTake);
         assert_eq!(
-            midi_op.asset_rel_path.as_deref(),
-            Some("takes/gtr_chorus_01.mid")
+            roll.to_score_override_op(),
+            Err(SketchError::AssetTakeUnsupported(ScoreOverrideMode::AssetMidiTake))
         );
-
         roll.mode = ScoreOverrideMode::AssetAudioTake;
-        roll.asset_rel_path = Some("takes/vox_chorus_01.wv".into());
-        let audio_op = roll.to_score_override_op().unwrap();
-        assert_eq!(audio_op.mode, ScoreOverrideMode::AssetAudioTake);
-        let restored_audio = SketchRoll::from_score_override_op(&audio_op, spine);
-        assert_eq!(restored_audio.to_score_override_op().unwrap(), audio_op);
+        assert_eq!(
+            roll.to_score_override_op(),
+            Err(SketchError::AssetTakeUnsupported(ScoreOverrideMode::AssetAudioTake))
+        );
+        assert!(roll.preview_mz_override().starts_with("// cannot write this edit"));
+        let _ = spine;
     }
 
     #[test]
@@ -1653,8 +1633,10 @@ mod tests {
         roll.add_note_midi(64.0, ScoreTick(0), ScoreTick(CANONICAL_PPQ), 0.8, true)
             .unwrap();
         let preview = roll.preview_mz_override();
-        assert!(preview.contains("override chorus#1 / gtr_rhythm [bars 1..3]"));
-        assert!(preview.contains("^1:q"));
+        assert_eq!(
+            preview,
+            "override chorus#1 / gtr_rhythm [bars 1..3] {\n  score {\n    | ^1_4:q r:h. |\n    | r:w |\n  }\n}"
+        );
     }
 
     #[test]
