@@ -542,7 +542,7 @@ fn W_kernels_instrument_profile_reads_coverage_and_lanes_without_decoding() {
         "a declared switch key no region uses"
     );
     // A `ks` of 25 is inside the declared range but selects no articulation.
-    assert_eq!(profile.keyswitches, [24]);
+    assert_eq!(profile.keyswitches.as_deref(), Some(&[24][..]));
     assert!(profile.keyswitch_selects(24) && !profile.keyswitch_selects(25));
     // Brightness is consumed (controller 74 is routed); vibrato and pressure are not.
     assert_eq!(

@@ -330,14 +330,32 @@ impl Spectrum {
     }
 }
 
-/// Stereo residual RMS in dBFS. Different frame layouts fail the null check.
-pub fn stem_null_diff_db(a_l: &[f32], a_r: &[f32], b_l: &[f32], b_r: &[f32]) -> f64 {
+/// A render and the reference it is nulled against have different lengths,
+/// so they cannot be compared sample by sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameCountMismatch {
+    pub rendered_frames: u64,
+    pub reference_frames: u64,
+}
+
+/// Stereo residual RMS in dBFS of the render `a` against the reference `b`
+/// (`+inf` when a sample is not finite). Different frame counts are a
+/// [`FrameCountMismatch`], not a measurement.
+pub fn stem_null_diff_db(
+    a_l: &[f32],
+    a_r: &[f32],
+    b_l: &[f32],
+    b_r: &[f32],
+) -> Result<f64, FrameCountMismatch> {
     let frames = a_l.len();
     if [a_r, b_l, b_r]
         .iter()
         .any(|channel| channel.len() != frames)
     {
-        return f64::INFINITY;
+        return Err(FrameCountMismatch {
+            rendered_frames: a_l.len().max(a_r.len()) as u64,
+            reference_frames: b_l.len().max(b_r.len()) as u64,
+        });
     }
     let power: f64 = a_l
         .iter()
@@ -346,8 +364,39 @@ pub fn stem_null_diff_db(a_l: &[f32], a_r: &[f32], b_l: &[f32], b_r: &[f32]) -> 
         .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
         .sum();
     if !power.is_finite() {
-        return f64::INFINITY;
+        return Ok(f64::INFINITY);
     }
     let rms = (power / (2.0 * frames.max(1) as f64)).sqrt();
-    20.0 * rms.max(1e-12).log10()
+    Ok(20.0 * rms.max(1e-12).log10())
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_stem_null_tests {
+    use super::*;
+
+    /// A reference of another length is a mismatch naming both frame counts
+    /// (render first), whichever channel is short; a non-finite residual
+    /// stays a measurement of `+inf`.
+    #[test]
+    fn X_render_a_length_mismatch_is_not_a_measurement() {
+        let a = [0.1_f32; 8];
+        assert_eq!(
+            stem_null_diff_db(&a, &a, &a[..5], &a[..5]),
+            Err(FrameCountMismatch {
+                rendered_frames: 8,
+                reference_frames: 5
+            })
+        );
+        assert_eq!(
+            stem_null_diff_db(&a[..3], &a[..3], &a, &a[..6]),
+            Err(FrameCountMismatch {
+                rendered_frames: 3,
+                reference_frames: 8
+            })
+        );
+        let mut b = a;
+        b[2] = f32::NAN;
+        assert_eq!(stem_null_diff_db(&a, &a, &b, &a), Ok(f64::INFINITY));
+    }
 }

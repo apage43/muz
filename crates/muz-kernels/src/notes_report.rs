@@ -105,17 +105,25 @@ pub struct InstrumentProfile {
     /// Per-note expression lanes (`EXPRESSION_LANES` indices) the instrument consumes,
     /// ascending; `None` for hosted plugins, which receive every lane.
     pub expression_lanes: Option<Vec<u16>>,
-    /// The articulation keyswitches of an SFZ program (each region's `sw_last` inside its
-    /// `sw_lokey..sw_hikey`), ascending; empty for every other instrument.
-    pub keyswitches: Vec<u8>,
+    /// The keys that select an articulation, ascending: an SFZ program's keyswitches (each
+    /// region's `sw_last` inside its `sw_lokey..sw_hikey`), the bowed string's articulation
+    /// keys; empty for an instrument without articulations; `None` for hosted plugins, which
+    /// receive every keyswitch.
+    pub keyswitches: Option<Vec<u8>>,
 }
+
+/// Keys `synth.bowed_string` reads as articulations: 0..=5 and C1..F1 (24..=29).
+const BOWED_STRING_KEYSWITCHES: [u8; 12] = [0, 1, 2, 3, 4, 5, 24, 25, 26, 27, 28, 29];
 
 impl InstrumentProfile {
     /// Whether a keyswitch (a per-note `ks` value or a keyswitch event) at `key` selects an
-    /// articulation. Any other key selects none: on a keyswitched program the notes after it
-    /// are silent until a declared key is struck, and on any other instrument it does nothing.
+    /// articulation. Any other key selects none: on a keyswitched program the keyswitched
+    /// regions stay silent until a declared key is struck, and on any other instrument it does
+    /// nothing. Always true for hosted plugins.
     pub fn keyswitch_selects(&self, key: u8) -> bool {
-        self.keyswitches.contains(&key)
+        self.keyswitches
+            .as_ref()
+            .is_none_or(|keys| keys.contains(&key))
     }
 
     /// The lanes of `used` this instrument ignores, ascending and without repeats.
@@ -141,7 +149,7 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         return Ok(InstrumentProfile {
             coverage: None,
             expression_lanes: Some(patch_expression_lanes(patch)),
-            keyswitches: Vec::new(),
+            keyswitches: Some(Vec::new()),
         });
     }
     let type_id = instance.spec.type_id.as_str();
@@ -182,7 +190,7 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         return Ok(InstrumentProfile {
             coverage: Some(SfzKernel::program_coverage(&program)),
             expression_lanes: Some(SfzKernel::program_lanes(&program)),
-            keyswitches: sfz_program_keyswitches(&program),
+            keyswitches: Some(sfz_program_keyswitches(&program)),
         });
     }
     let coverage = match type_id {
@@ -209,10 +217,14 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         }),
         _ => None,
     };
+    let keyswitches = match type_id {
+        "synth.bowed_string" => BOWED_STRING_KEYSWITCHES.to_vec(),
+        _ => Vec::new(),
+    };
     Ok(InstrumentProfile {
         coverage,
         expression_lanes: lanes,
-        keyswitches: Vec::new(),
+        keyswitches: Some(keyswitches),
     })
 }
 

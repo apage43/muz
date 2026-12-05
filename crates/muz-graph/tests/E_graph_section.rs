@@ -126,7 +126,6 @@ fn piece(variant: bool) -> Piece {
             output_bus: "master".into(),
             send_gain_db: 0.,
             pan: 0.,
-            mute: false,
             solo: false,
             extra_sends: vec![],
         });
@@ -294,7 +293,7 @@ fn the_material_crosses_the_boundary_and_a_cold_start_misses_it() {
     // boundary with no pre-roll (the whole-second case). The explicit
     // preview mode does exactly that and says so.
     let mut exec = executor(&piece);
-    let mut stems = BTreeMap::new();
+    let mut stems: BTreeMap<String, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
     let preview = exec
         .render_preview(
             &piece.schedule,
@@ -503,7 +502,7 @@ fn the_last_section_rings_out_like_the_full_render() {
     let piece = piece(false);
     let reference = reference(&piece);
     for tail in [tail_policy(&piece), TailPolicy::Fixed { frames: 30_000 }] {
-        let mut full_stems = BTreeMap::new();
+        let mut full_stems: BTreeMap<String, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
         let full = executor(&piece)
             .render_exact(
                 &piece.schedule,
@@ -528,7 +527,7 @@ fn the_last_section_rings_out_like_the_full_render() {
         let dir = tempfile::tempdir().unwrap();
         let store = CheckpointStore::open(dir.path(), 1 << 30).unwrap();
         for pass in ["cold", "warm"] {
-            let mut stems = BTreeMap::new();
+            let mut stems: BTreeMap<String, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
             let section = executor(&piece)
                 .render_exact(
                     &piece.schedule,

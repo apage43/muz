@@ -1080,6 +1080,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     continue;
                 };
                 let selected = s.selected_track == ti;
+                // Strips list the tracks first, in topology order.
+                let strip_muted = s.strips.get(ti).is_some_and(|strip| strip.mute);
                 let frozen = s.freeze_status_for(&tr.track_id) == FreezeStatus::Frozen;
                 let track_col = if is_folder {
                     group_color
@@ -1142,7 +1144,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .child(
                         el().size(3.5, (this_h - 14.0).max(12.0))
                             .radius(2.0)
-                            .fill(if tr.mute { track_dim } else { track_col }),
+                            .fill(if strip_muted { track_dim } else { track_col }),
                     )
                     .child(
                         body_bold(
@@ -1309,7 +1311,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                                         ms_toggle(
                                             format!("lane-M-{ti}"),
                                             true,
-                                            tr.mute,
+                                            strip_muted,
                                             &tr.track_id,
                                         )
                                         .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
@@ -1342,7 +1344,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     this_h,
                     track_col,
                     track_dim,
-                    tr.mute || score_muted,
+                    strip_muted || score_muted,
                     selected,
                     false,
                     lane_is_drum,

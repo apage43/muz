@@ -656,7 +656,6 @@ mod tests {
                     output_bus: "gtr_bus".into(),
                     send_gain_db: 0.0,
                     pan: -0.6, // Verify compiled pan is NOT double-attenuated!
-                    mute: false,
                     solo: false,
                     extra_sends: vec![SendRoute {
                         bus_id: "room_fx".into(),
@@ -672,7 +671,6 @@ mod tests {
                     output_bus: "master".into(),
                     send_gain_db: 0.0,
                     pan: 0.0,
-                    mute: false,
                     solo: false,
                     extra_sends: vec![SendRoute {
                         bus_id: "room_fx".into(),
@@ -688,7 +686,6 @@ mod tests {
                     output_bus: "master".into(),
                     send_gain_db: 0.0,
                     pan: 0.0,
-                    mute: false,
                     solo: false,
                     extra_sends: Vec::new(),
                 },

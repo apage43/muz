@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -33,27 +33,80 @@ pub fn write_wavpack_stereo(
     left: &[f32],
     right: &[f32],
 ) -> io::Result<()> {
-    if left.len() != right.len() || sample_rate == 0 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut w = BufWriter::new(File::create(path)?);
-    w.write_all(MAGIC)?;
-    let mut header = [0; 12];
-    header[..4].copy_from_slice(&sample_rate.to_le_bytes());
-    header[4..].copy_from_slice(&(left.len() as u64).to_le_bytes());
-    w.write_all(&header)?;
-    w.write_all(&crc32(&header).to_le_bytes())?;
-    let mut buf = Vec::with_capacity(BLOCK * 8);
-    for (l, r) in left.chunks(BLOCK).zip(right.chunks(BLOCK)) {
-        buf.clear();
-        for (&a, &b) in l.iter().zip(r) {
-            buf.extend(a.to_le_bytes());
-            buf.extend(b.to_le_bytes());
+    let mut w = WavpackWriter::create(path, sample_rate)?;
+    w.write(left, right)?;
+    w.finish()
+}
+
+/// A stereo file in the framing [`write_wavpack_stereo`] writes, written as the
+/// audio arrives: full blocks go to disk as soon as they fill, and
+/// [`Self::finish`] writes the last block and the frame count into the header.
+/// A writer dropped without finishing leaves a file that does not read back.
+pub struct WavpackWriter {
+    file: BufWriter<File>,
+    sample_rate: u32,
+    frames: u64,
+    /// Interleaved little-endian samples of the block being filled.
+    block: Vec<u8>,
+}
+
+impl WavpackWriter {
+    pub fn create(path: &Path, sample_rate: u32) -> io::Result<Self> {
+        if sample_rate == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        w.write_all(&crc32(&buf).to_le_bytes())?;
-        w.write_all(&buf)?;
+        let mut file = BufWriter::new(File::create(path)?);
+        file.write_all(MAGIC)?;
+        // The header is written again with the frame count on finishing.
+        file.write_all(&[0; 16])?;
+        Ok(Self {
+            file,
+            sample_rate,
+            frames: 0,
+            block: Vec::with_capacity(BLOCK * 8),
+        })
     }
-    w.flush()
+
+    /// Frames written so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Appends `left` and `right`, which must be of equal length.
+    pub fn write(&mut self, left: &[f32], right: &[f32]) -> io::Result<()> {
+        if left.len() != right.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for (&a, &b) in left.iter().zip(right) {
+            self.block.extend(a.to_le_bytes());
+            self.block.extend(b.to_le_bytes());
+            if self.block.len() == BLOCK * 8 {
+                self.flush_block()?;
+            }
+        }
+        self.frames += left.len() as u64;
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> io::Result<()> {
+        if !self.block.is_empty() {
+            self.file.write_all(&crc32(&self.block).to_le_bytes())?;
+            self.file.write_all(&self.block)?;
+            self.block.clear();
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.flush_block()?;
+        let mut header = [0; 12];
+        header[..4].copy_from_slice(&self.sample_rate.to_le_bytes());
+        header[4..].copy_from_slice(&self.frames.to_le_bytes());
+        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        self.file.write_all(&header)?;
+        self.file.write_all(&crc32(&header).to_le_bytes())?;
+        self.file.flush()
+    }
 }
 pub fn read_wavpack_stereo(path: &Path) -> io::Result<(u32, Vec<f32>, Vec<f32>)> {
     let mut r = BufReader::new(File::open(path)?);

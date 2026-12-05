@@ -311,22 +311,6 @@ fn backend_failure_falls_back_only_when_the_caller_allows_it() {
         ),
         Err(VocalError::InvalidRequest)
     ));
-
-    let env = |value: &'static str| {
-        move |name: &str| (name == VOCAL_ALLOW_FALLBACK_ENV).then(|| OsString::from(value))
-    };
-    assert_eq!(
-        VocalFallbackPolicy::from_env_with(env("1")),
-        VocalFallbackPolicy::AllowBuiltin
-    );
-    assert_eq!(
-        VocalFallbackPolicy::from_env_with(env("0")),
-        VocalFallbackPolicy::Error
-    );
-    assert_eq!(
-        VocalFallbackPolicy::from_env_with(|_| None),
-        VocalFallbackPolicy::Error
-    );
 }
 
 #[test]

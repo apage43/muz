@@ -2420,6 +2420,7 @@ name = "muz-render"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "hound",
  "muz-graph",
  "muz-kernels",
  "muz-perform",

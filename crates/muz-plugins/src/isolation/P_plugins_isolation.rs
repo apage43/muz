@@ -300,20 +300,9 @@ fn a_missing_host_executable_is_a_typed_error() {
     .err()
     .unwrap();
     assert!(
-        matches!(&error, IsolationError::Spawn { program, .. } if program == Path::new("/nonexistent/mz-plugin-host")),
+        matches!(&error, IsolationError::Spawn { program, .. } if program == std::path::Path::new("/nonexistent/mz-plugin-host")),
         "{error:?}"
     );
-}
-
-#[test]
-fn isolation_is_requested_by_environment() {
-    let var = |value: &'static str| {
-        move |name: &str| (name == PLUGIN_ISOLATION_ENV).then(|| value.into())
-    };
-    assert!(isolation_requested_with(var("1")));
-    assert!(isolation_requested_with(var("true")));
-    assert!(!isolation_requested_with(var("0")));
-    assert!(!isolation_requested_with(|_| None));
 }
 
 #[test]

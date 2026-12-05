@@ -1,20 +1,20 @@
 //! Building a render: performed events, kernels (external plugins, vocals,
 //! built-in devices), source digests and the executor.
 
+use crate::coverage::{CoverageKind, SwitchedKeys};
 use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
-use crate::{
-    PluginSubstitute, RenderError, RenderWarning, asset_source_digest, total_piece_frames,
-};
+use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
-use muz_kernels::{GainKernel, StudioSynthKernel, UnansweredNotes, instantiate_kernel_with_report};
+use muz_kernels::{GainKernel, UnansweredNotes, instantiate_kernel_with_report};
 use muz_perform::{GestureSchedule, PerformedPart, lower_part_performed};
 use muz_plugins::vocal_runner::{
     VocalFallbackPolicy, VocalRenderOutput, mix_vocal_renders, synthesize_vocals_builtin,
     synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_for_piece,
 };
 use muz_plugins::{
-    ActivationConfig, MainThreadHost, PluginController, PluginHandle, RenderMode, VocalAudioBuffer,
-    VocalPlaybackKernel, plugin_input_fingerprint, resolve_external_automations,
+    ActivationConfig, IsolatedPluginKernel, MainThreadHost, PluginController, PluginHandle,
+    PluginHealth, RenderMode, VocalAudioBuffer, VocalPlaybackKernel, locate_device_plugin,
+    plugin_input_fingerprint, resolve_external_automations,
 };
 use muz_proto::VocalSynthRequest;
 use muz_rt::AudioKernel;
@@ -33,21 +33,11 @@ pub enum VocalFallback {
     /// The failure fails the render.
     #[default]
     Error,
-    /// The built-in formant voice sings instead, with a warning.
+    /// The built-in formant voice sings instead, reported as
+    /// [`RenderWarning::VocalBackendFailed`] (`--allow-vocal-fallback`).
     AllowBuiltin,
     /// Every vocal part is sung by the built-in voice; no backend is asked.
     ForceBuiltin,
-}
-
-impl VocalFallback {
-    /// [`Self::AllowBuiltin`] when `MZ_VOCAL_ALLOW_FALLBACK` allows it.
-    pub fn from_env() -> Self {
-        if VocalFallbackPolicy::from_env().allows_builtin() {
-            Self::AllowBuiltin
-        } else {
-            Self::Error
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,6 +69,27 @@ pub enum PerformFailures {
 /// `None` loads the device normally.
 pub type PluginLoader = fn(&DeviceInstanceSpec) -> Option<Box<dyn PluginController>>;
 
+/// Builds the command that starts one out-of-process plugin host: a process
+/// that serves `muz_plugins::serve_plugin_host_stdio`, such as `mz
+/// plugin-host`; an error when the host program cannot be found (the path of
+/// the running executable cannot be read, for example).
+pub type PluginHostCommand = fn() -> std::io::Result<std::process::Command>;
+
+/// Where external plugin modules loaded from disk run.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PluginHosting {
+    /// In this process: the daemon's supervised worker (itself the crash
+    /// boundary) and live playback.
+    #[default]
+    InProcess,
+    /// Each plugin in its own child process, so a plugin that crashes, hangs
+    /// or breaks protocol fails the render with [`RenderError::Plugin`]
+    /// instead of taking the caller down. Every block is a blocking round
+    /// trip: for offline renders only (`mz render`, `mz stems` and `mz check
+    /// --audio` without a daemon).
+    Isolated(PluginHostCommand),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PrepareOptions {
     pub sample_rate: u32,
@@ -89,6 +100,8 @@ pub struct PrepareOptions {
     pub audition: bool,
     pub perform_failures: PerformFailures,
     pub plugin_loader: Option<PluginLoader>,
+    /// Where plugins that [`Self::plugin_loader`] does not supply run.
+    pub plugin_hosting: PluginHosting,
 }
 
 impl Default for PrepareOptions {
@@ -100,6 +113,7 @@ impl Default for PrepareOptions {
             audition: false,
             perform_failures: PerformFailures::default(),
             plugin_loader: None,
+            plugin_hosting: PluginHosting::default(),
         }
     }
 }
@@ -185,21 +199,17 @@ pub struct PreparedRender {
     pub(crate) plugin_labels: BTreeMap<NodeId, String>,
     /// Restart request flag of each active hosted plugin.
     pub(crate) restart_signals: BTreeMap<NodeId, Arc<AtomicBool>>,
+    /// Failure state of each plugin hosted out of process.
+    pub(crate) plugin_health: Vec<(NodeId, PluginHealth)>,
     /// Nodes playing synthesized (or previewed) vocals.
     pub vocal_nodes: BTreeSet<NodeId>,
     /// Each sampled instrument's count of the notes nothing in it answered, by
     /// device path.
     pub(crate) unanswered: Vec<(String, UnansweredNotes)>,
-}
-
-/// True when `dev` is hosted from an external plugin bundle rather than built in.
-pub fn is_external_plugin_device(dev: &DeviceInstanceSpec) -> bool {
-    dev.plugin_bundle_id
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-        || dev.spec.category == DeviceCategory::ExternalPlugin
-        || dev.spec.type_id.starts_with("plugin.")
-        || dev.spec.type_id == "plugin"
+    /// Each instrument's keys struck after a keyswitch that selects none of
+    /// its articulations, by device path, to name the keyswitch when those
+    /// notes go unanswered.
+    pub(crate) switched: BTreeMap<String, SwitchedKeys>,
 }
 
 fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
@@ -281,7 +291,7 @@ pub fn synthesize_vocal_part(
 }
 
 impl PreparedRender {
-    /// Performs every unmuted part of `topology` (a topology from
+    /// Performs every part of `topology` (a topology from
     /// [`crate::ensure_renderable_topology`], possibly adjusted by the
     /// caller), builds every kernel and compiles the graph.
     pub fn prepare(
@@ -298,7 +308,7 @@ impl PreparedRender {
         }
 
         let mut performed: BTreeMap<NodeId, PerformedPart> = BTreeMap::new();
-        for tr in topology.tracks.iter().filter(|tr| !tr.mute) {
+        for tr in &topology.tracks {
             if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
                 && let Some(part) = ws.parts.get(part_id)
             {
@@ -324,57 +334,75 @@ impl PreparedRender {
             }
         }
 
-        let instrument_nodes: BTreeSet<NodeId> = topology
-            .tracks
-            .iter()
-            .filter_map(|t| t.instrument_node)
-            .collect();
-        let substitute_for = |dev: &DeviceInstanceSpec| {
-            if instrument_nodes.contains(&dev.node_id) || dev.spec.audio_in_channels == 0 {
-                PluginSubstitute::BuiltinSynth
-            } else {
-                PluginSubstitute::Passthrough
-            }
+        // Nothing stands in for an external plugin that cannot be used.
+        let plugin_error = |dev: &DeviceInstanceSpec, failure| RenderError::Plugin {
+            node: dev.path.clone(),
+            reference: plugin_reference_label(dev).to_owned(),
+            failure,
         };
-
+        let activation = ActivationConfig {
+            sample_rate: rate,
+            max_block_frames: 256,
+            offline: options.offline,
+        };
         let mut plugins = PluginSession {
             host: MainThreadHost::new(),
             handles: BTreeMap::new(),
         };
+        let mut isolated: BTreeMap<NodeId, IsolatedPluginKernel> = BTreeMap::new();
         let mut plugin_labels = BTreeMap::new();
         let mut resolved_devs: BTreeMap<NodeId, DeviceInstanceSpec> = BTreeMap::new();
         // External plugins load first so their parameter tables exist before
         // automation targets on them are resolved.
         for dev in &topology.devices {
             let resolved = muz_score::resolve_device_paths(dev, &ws.root_dir);
-            if is_external_plugin_device(&resolved) {
+            if resolved.is_external_plugin() {
                 plugin_labels.insert(dev.node_id, plugin_reference_label(&resolved).to_owned());
-                let loaded = match options.plugin_loader.and_then(|load| load(&resolved)) {
-                    Some(controller) => plugins.host.attach(controller).map_err(|e| e.to_string()),
-                    None => plugins
-                        .host
-                        .load_device(&resolved)
-                        .map_err(|e| e.to_string()),
-                };
-                match loaded {
-                    Ok(handle) => {
+                let supplied = options.plugin_loader.and_then(|load| load(&resolved));
+                match (supplied, options.plugin_hosting) {
+                    (Some(controller), _) => {
+                        let handle = plugins
+                            .host
+                            .attach(controller)
+                            .map_err(|e| plugin_error(dev, PluginFailure::Load(e.into())))?;
                         plugins.handles.insert(dev.node_id, handle);
                     }
-                    Err(message) => warnings.push(RenderWarning::PluginUnavailable {
-                        node: dev.path.clone(),
-                        reference: plugin_reference_label(dev).to_owned(),
-                        message,
-                        substitute: substitute_for(dev),
-                    }),
+                    (None, PluginHosting::InProcess) => {
+                        let handle = plugins
+                            .host
+                            .load_device(&resolved)
+                            .map_err(|e| plugin_error(dev, PluginFailure::Load(e)))?;
+                        plugins.handles.insert(dev.node_id, handle);
+                    }
+                    (None, PluginHosting::Isolated(command)) => {
+                        // A plugin that is not installed is named as such
+                        // before any host process starts.
+                        locate_device_plugin(&resolved)
+                            .map_err(|e| plugin_error(dev, PluginFailure::Load(e)))?;
+                        let command = command().map_err(|e| {
+                            plugin_error(dev, PluginFailure::HostCommand(Arc::new(e)))
+                        })?;
+                        let kernel = IsolatedPluginKernel::spawn_command(
+                            command,
+                            &resolved,
+                            activation,
+                            dev.node_id,
+                            0,
+                        )
+                        .map_err(|e| plugin_error(dev, PluginFailure::Isolated(Arc::new(e))))?;
+                        isolated.insert(dev.node_id, kernel);
+                    }
                 }
             }
             resolved_devs.insert(dev.node_id, resolved);
         }
-        for message in resolve_external_automations(
-            &mut plugins.host,
-            &plugins.handles,
-            &mut topology.automations,
-        ) {
+        let (host, handles) = (&mut plugins.host, &plugins.handles);
+        for message in resolve_external_automations(&mut topology.automations, |node, key| {
+            match handles.get(&node) {
+                Some(&handle) => Some(host.resolve_param(handle, key)),
+                None => isolated.get(&node).map(|kernel| kernel.resolve_param(key)),
+            }
+        }) {
             warnings.push(RenderWarning::PluginAutomation { message });
         }
 
@@ -389,7 +417,7 @@ impl PreparedRender {
         for dev in &topology.devices {
             let mut digest = schedule.node_event_digest(dev.node_id);
             if let Some(resolved) = resolved_devs.get(&dev.node_id) {
-                let extra = if is_external_plugin_device(resolved) {
+                let extra = if resolved.is_external_plugin() {
                     plugin_input_fingerprint(resolved, rate, options.offline)
                 } else {
                     asset_source_digest(resolved)
@@ -409,54 +437,36 @@ impl PreparedRender {
         let vocal_total_frames = vocal_piece_frames(&topology, CANONICAL_VOCAL_SAMPLE_RATE);
         let mut plugin_modes = Vec::new();
         let mut restart_signals = BTreeMap::new();
+        let mut plugin_health = Vec::new();
         let mut vocal_nodes = BTreeSet::new();
         let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
         let mut unanswered = Vec::new();
         for dev in &topology.devices {
             let resolved = &resolved_devs[&dev.node_id];
-            if is_external_plugin_device(resolved) {
-                if let Some(&handle) = plugins.handles.get(&dev.node_id) {
-                    let config = ActivationConfig {
-                        sample_rate: rate,
-                        max_block_frames: 256,
-                        offline: options.offline,
-                    };
-                    match plugins
-                        .host
-                        .activate_in_mode(handle, config, dev.node_id, 0)
-                    {
-                        Ok(mut hosted) => {
-                            plugin_modes.push((
-                                dev.node_id,
-                                plugins.host.render_mode(handle).ok().flatten(),
-                            ));
-                            hosted.set_meter_map(&topology.spine);
-                            if let Some(flag) = hosted.restart_signal() {
-                                restart_signals.insert(dev.node_id, flag);
-                            }
-                            kernels.insert(dev.node_id, Box::new(hosted));
-                            continue;
-                        }
-                        Err(err) => warnings.push(RenderWarning::PluginActivation {
-                            node: dev.path.clone(),
-                            reference: plugin_reference_label(dev).to_owned(),
-                            message: err.to_string(),
-                            substitute: substitute_for(dev),
-                        }),
-                    }
-                    // A plugin that failed to activate is not kept loaded.
-                    if let Some(handle) = plugins.handles.remove(&dev.node_id) {
-                        let _ = plugins.host.unload(handle);
-                    }
+            if resolved.is_external_plugin() {
+                if let Some(mut kernel) = isolated.remove(&dev.node_id) {
+                    kernel.set_meter_map(&topology.spine);
+                    let health = kernel.health();
+                    health
+                        .check()
+                        .map_err(|e| plugin_error(dev, PluginFailure::Isolated(e)))?;
+                    plugin_health.push((dev.node_id, health));
+                    plugin_modes.push((dev.node_id, None));
+                    kernels.insert(dev.node_id, Box::new(kernel));
+                    continue;
                 }
-                let mut substitute: Box<dyn AudioKernel> = match substitute_for(dev) {
-                    PluginSubstitute::BuiltinSynth => {
-                        Box::new(StudioSynthKernel::new(dev.node_id, rate))
-                    }
-                    PluginSubstitute::Passthrough => Box::new(GainKernel::new(dev.node_id, 1.0)),
-                };
-                substitute.reset(rate);
-                kernels.insert(dev.node_id, substitute);
+                // Every external plugin was loaded above or failed preparing.
+                let handle = plugins.handles[&dev.node_id];
+                let mut hosted = plugins
+                    .host
+                    .activate_in_mode(handle, activation, dev.node_id, 0)
+                    .map_err(|e| plugin_error(dev, PluginFailure::Activate(e)))?;
+                plugin_modes.push((dev.node_id, plugins.host.render_mode(handle).ok().flatten()));
+                hosted.set_meter_map(&topology.spine);
+                if let Some(flag) = hosted.restart_signal() {
+                    restart_signals.insert(dev.node_id, flag);
+                }
+                kernels.insert(dev.node_id, Box::new(hosted));
                 continue;
             }
 
@@ -545,6 +555,19 @@ impl PreparedRender {
             kernels.insert(dev.node_id, kernel);
         }
 
+        // What each instrument does not do with what its part sends it. Keys
+        // nothing answers are left to the render's own count of the notes it
+        // played into silence (W0369), which covers the rendered window only
+        // and would otherwise say the same thing twice.
+        let coverage = crate::coverage::coverage(ws, &topology, &performed);
+        warnings.extend(
+            coverage
+                .issues
+                .into_iter()
+                .filter(|issue| !matches!(issue.kind, CoverageKind::UnansweredKeys { .. }))
+                .map(RenderWarning::Coverage),
+        );
+
         let audition = options.audition.then(|| {
             AuditionCache::attach(
                 &topology,
@@ -567,8 +590,23 @@ impl PreparedRender {
             plugin_modes,
             plugin_labels,
             restart_signals,
+            plugin_health,
             vocal_nodes,
             unanswered,
+            switched: coverage.switched,
+        })
+    }
+
+    /// The first plugin hosted out of process that has failed, as the
+    /// render's error.
+    pub(crate) fn plugin_failure(&self) -> Option<RenderError> {
+        self.plugin_health.iter().find_map(|(node, health)| {
+            let failure = health.failure()?;
+            Some(RenderError::Plugin {
+                node: self.node_path(*node),
+                reference: self.plugin_labels.get(node).cloned().unwrap_or_default(),
+                failure: PluginFailure::Isolated(failure),
+            })
         })
     }
 

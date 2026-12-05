@@ -178,4 +178,4 @@ pub use physical::{DelayKernel, ReverbKernel, WaveguideKernel};
 pub use rack::{RackBranch, RackKernel};
 pub use sfz::SfzKernel;
 pub use sfz_parse::{SfzParseError, SfzParseErrorKind, SfzSampleError};
-pub use wavpack::{read_wavpack_stereo, write_wavpack_stereo};
+pub use wavpack::{WavpackWriter, read_wavpack_stereo, write_wavpack_stereo};

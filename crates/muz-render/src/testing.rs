@@ -1,6 +1,7 @@
 //! Test doubles for render callers (cargo feature `testing`): an in-process
 //! external plugin that delays its input by the latency it reports and can
-//! change that latency and ask for a restart the way a hosted plugin does.
+//! change that latency and ask for a restart the way a hosted plugin does, or
+//! crash the process while rendering the way a broken plugin does.
 
 use muz_plugins::{
     Activation, ActivationConfig, EditorError, HostError, ParamMapping, ParamSlot,
@@ -18,6 +19,7 @@ pub struct FakePlugin {
     activations: AtomicU32,
     restart: Arc<AtomicBool>,
     refuse_activation: AtomicBool,
+    crash: Arc<AtomicBool>,
 }
 
 static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
@@ -58,6 +60,12 @@ impl FakePlugin {
     /// reactivated does.
     pub fn refuse_activation(&self) {
         self.refuse_activation.store(true, Ordering::Release);
+    }
+
+    /// Makes the plugin abort the whole process the next time it processes
+    /// a block, as a plugin that crashes does.
+    pub fn crash_while_rendering(&self) {
+        self.crash.store(true, Ordering::Release);
     }
 }
 
@@ -122,6 +130,7 @@ impl PluginController for FakeController {
                 delay,
                 lines: [delay_line(delay), delay_line(delay)],
                 attached: self.attached.clone(),
+                crash: self.plugin.crash.clone(),
             }),
             latency_frames: delay as u32,
             bend_by_expression: false,
@@ -158,6 +167,7 @@ struct DelayProcessor {
     delay: usize,
     lines: [VecDeque<f32>; 2],
     attached: Arc<AtomicBool>,
+    crash: Arc<AtomicBool>,
 }
 
 impl PluginProcessor for DelayProcessor {
@@ -169,6 +179,9 @@ impl PluginProcessor for DelayProcessor {
     }
 
     fn process(&mut self, block: PluginBlock<'_, '_>) {
+        if self.crash.load(Ordering::Acquire) {
+            std::process::abort();
+        }
         let audio = block.audio;
         for (channel, line) in self.lines.iter_mut().enumerate() {
             for i in block.offset..block.offset + block.frames {

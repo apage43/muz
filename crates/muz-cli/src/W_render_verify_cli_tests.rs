@@ -180,7 +180,9 @@ fn non_finite_audio_fails_render_with_its_source_and_fails_check() {
         },
     )
     .unwrap_err();
-    let Some(RenderError::NonFinite { frame, source, .. }) = error.downcast_ref::<RenderError>()
+    let Some(RenderError::NonFinite { frame, source, .. }) = error
+        .downcast_ref::<crate::Coded<RenderError>>()
+        .map(|c| &c.0)
     else {
         panic!("{error:#}");
     };

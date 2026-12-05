@@ -1,12 +1,35 @@
 //! Typed render errors and warnings. Codes come from the muz-render range
-//! (E0520-E0539, W0360-W0369); message text is built here and nowhere else.
+//! (E0520-E0539, W0362-W0369), plus the instrument coverage warnings
+//! W0351-W0353 whose text `coverage.rs` builds and the clipped-file warning
+//! W0354; other message text is built here and nowhere else.
 
+use crate::{Capture, CoverageIssue};
 use muz_graph::{CheckpointIssue, CheckpointIssueKind, GraphError, GraphOutput};
 use muz_kernels::KernelError;
 use muz_perform::PerformError;
 use muz_plugins::vocal_runner::{VocalError, VocalFallbackReason};
+use muz_plugins::{HostError, IsolationError, PluginError};
 use muz_types::{GateMetric, GateSeverity, NodeId};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// How an external plugin failed. Nothing stands in for a plugin that
+/// failed: the render fails.
+#[derive(Clone, Debug)]
+pub enum PluginFailure {
+    /// The plugin could not be resolved or loaded in this process (an alias
+    /// no `plugins.json` names, a module that is not there, a module that
+    /// does not load).
+    Load(PluginError),
+    /// The plugin loaded in this process but could not be activated.
+    Activate(HostError),
+    /// The plugin was hosted out of process and its host could not start,
+    /// could not load it, or crashed, hung or broke protocol while rendering.
+    Isolated(Arc<IsolationError>),
+    /// The command that starts an out-of-process plugin host could not be
+    /// built (the host program could not be found).
+    HostCommand(Arc<std::io::Error>),
+}
 
 /// Why a render could not be produced.
 #[derive(Debug)]
@@ -54,6 +77,20 @@ pub enum RenderError {
     PluginRestart { node: String, message: String },
     /// The caller's progress callback stopped the render.
     Cancelled,
+    /// An external plugin could not be used. `reference` is its bundle id,
+    /// alias or path.
+    Plugin {
+        node: String,
+        reference: String,
+        failure: PluginFailure,
+    },
+    /// The capture sink could not take a capture (`None`: could not start
+    /// the captures over for a restarted render), a file that could not be
+    /// written for example.
+    Capture {
+        capture: Option<Capture>,
+        error: std::io::Error,
+    },
 }
 
 impl RenderError {
@@ -71,6 +108,8 @@ impl RenderError {
             Self::LatencyUnsettled { .. } => "E0529",
             Self::PluginRestart { .. } => "E0530",
             Self::Cancelled => "E0531",
+            Self::Plugin { .. } => "E0532",
+            Self::Capture { .. } => "E0533",
         }
     }
 
@@ -78,7 +117,14 @@ impl RenderError {
     /// machine (an uninstalled sample pack), which `mz check` reports as a
     /// warning.
     pub fn is_missing_external_asset(&self) -> bool {
-        matches!(self, Self::Device(e) if e.is_missing_external_asset())
+        match self {
+            Self::Device(e) => e.is_missing_external_asset(),
+            Self::Plugin {
+                failure: PluginFailure::Load(e),
+                ..
+            } => e.is_not_on_this_machine(),
+            _ => false,
+        }
     }
 
     /// A check render that produced a non-finite sample is a failed check
@@ -159,6 +205,43 @@ impl std::fmt::Display for RenderError {
                 write!(f, "restarting plugin `{node}` failed: {message}")
             }
             Self::Cancelled => write!(f, "the render was cancelled"),
+            Self::Capture {
+                capture: Some(capture),
+                error,
+            } => write!(f, "writing {capture} failed: {error}"),
+            Self::Capture {
+                capture: None,
+                error,
+            } => write!(f, "starting the captures over failed: {error}"),
+            Self::Plugin {
+                node,
+                reference,
+                failure,
+            } => {
+                write!(f, "external plugin `{reference}` on `{node}` ")?;
+                match failure {
+                    PluginFailure::Load(e) if e.is_not_on_this_machine() => {
+                        write!(f, "is not installed on this machine ({e})")
+                    }
+                    PluginFailure::Load(e) => write!(f, "could not be loaded ({e})"),
+                    PluginFailure::Activate(e) => write!(f, "failed to activate ({e})"),
+                    PluginFailure::HostCommand(e) => write!(
+                        f,
+                        "could not be hosted: the plugin host program could not be found ({e})"
+                    ),
+                    PluginFailure::Isolated(e) => match &**e {
+                        IsolationError::Spawn { program, source } => write!(
+                            f,
+                            "could not be hosted: starting `{} plugin-host` failed ({source})",
+                            program.display()
+                        ),
+                        IsolationError::Load { detail } => {
+                            write!(f, "could not be loaded ({detail})")
+                        }
+                        other => write!(f, "failed in its isolated plugin host ({other})"),
+                    },
+                }
+            }
         }
     }
 }
@@ -171,32 +254,9 @@ impl From<KernelError> for RenderError {
     }
 }
 
-/// What stands in for an external plugin that could not be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PluginSubstitute {
-    /// The built-in synth plays the part.
-    BuiltinSynth,
-    /// Audio passes through at unity gain.
-    Passthrough,
-}
-
 /// Something about the render the caller should report.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderWarning {
-    /// An external plugin could not be loaded; `substitute` renders instead.
-    PluginUnavailable {
-        node: String,
-        reference: String,
-        message: String,
-        substitute: PluginSubstitute,
-    },
-    /// An external plugin loaded but could not be activated.
-    PluginActivation {
-        node: String,
-        reference: String,
-        message: String,
-        substitute: PluginSubstitute,
-    },
     /// An automation target on an external plugin could not be resolved.
     PluginAutomation { message: String },
     /// A part with lyrics was sung by the built-in formant voice.
@@ -233,14 +293,36 @@ pub enum RenderWarning {
         device: String,
         count: u64,
         keys: Vec<u8>,
+        /// When some of those keys are mapped but were struck after a
+        /// keyswitch that selects no articulation: which.
+        keyswitch: Option<KeyswitchMiss>,
     },
+    /// A track's instrument does not do something its part asks for.
+    Coverage(CoverageIssue),
+    /// `samples` samples written to the `bits`-bit integer file `path` were
+    /// beyond full scale and stored at full scale.
+    Clipped {
+        path: PathBuf,
+        samples: u64,
+        bits: u16,
+    },
+}
+
+/// Unanswered notes on keys the program maps, struck after keyswitches that
+/// select none of its articulations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyswitchMiss {
+    /// The keyswitches, ascending.
+    pub switches: Vec<u8>,
+    /// The mapped keys struck after them, ascending.
+    pub keys: Vec<u8>,
+    /// The program's keyswitches, ascending.
+    pub articulations: Vec<u8>,
 }
 
 impl RenderWarning {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::PluginUnavailable { .. } => "W0360",
-            Self::PluginActivation { .. } => "W0361",
             Self::PluginAutomation { .. } => "W0362",
             Self::VocalBuiltin { .. } => "W0363",
             Self::VocalBackendFailed { .. } => "W0364",
@@ -249,40 +331,15 @@ impl RenderWarning {
             Self::PartNotPerformed { .. } => "W0367",
             Self::VocalPreviewUnavailable { .. } => "W0368",
             Self::UnansweredNotes { .. } => "W0369",
+            Self::Coverage(issue) => issue.code(),
+            Self::Clipped { .. } => "W0354",
         }
-    }
-}
-
-fn substitute(s: PluginSubstitute) -> &'static str {
-    match s {
-        PluginSubstitute::BuiltinSynth => "the built-in synth",
-        PluginSubstitute::Passthrough => "unity passthrough",
     }
 }
 
 impl std::fmt::Display for RenderWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PluginUnavailable {
-                node,
-                reference,
-                message,
-                substitute: s,
-            } => write!(
-                f,
-                "external plugin `{reference}` on `{node}` is unavailable ({message}); rendering {} instead",
-                substitute(*s)
-            ),
-            Self::PluginActivation {
-                node,
-                reference,
-                message,
-                substitute: s,
-            } => write!(
-                f,
-                "external plugin `{reference}` on `{node}` failed to activate ({message}); rendering {} instead",
-                substitute(*s)
-            ),
             Self::PluginAutomation { message } => write!(f, "{message}"),
             Self::VocalBuiltin { part, reason } => match reason {
                 VocalFallbackReason::UnconfiguredBackend { checked_config } => {
@@ -355,14 +412,47 @@ impl std::fmt::Display for RenderWarning {
                 device,
                 count,
                 keys,
+                keyswitch,
+            } => {
+                let join = |keys: &[u8]| {
+                    keys.iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                write!(
+                    f,
+                    "`{device}` has no sample for {count} note{} it was sent, so {} silent (MIDI {})",
+                    if *count == 1 { "" } else { "s" },
+                    if *count == 1 { "it is" } else { "they are" },
+                    join(keys)
+                )?;
+                if let Some(miss) = keyswitch {
+                    let one = miss.switches.len() == 1;
+                    write!(
+                        f,
+                        ": MIDI {} {} mapped, but struck after keyswitch{} {}, which select{} no articulation (the program's keyswitches are {})",
+                        join(&miss.keys),
+                        if miss.keys.len() == 1 { "is" } else { "are" },
+                        if one { "" } else { "es" },
+                        join(&miss.switches),
+                        if one { "s" } else { "" },
+                        join(&miss.articulations),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Coverage(issue) => write!(f, "{issue}"),
+            Self::Clipped {
+                path,
+                samples,
+                bits,
             } => write!(
                 f,
-                "`{device}` has no sample for {count} note{} it was sent, so they are silent (MIDI {})",
-                if *count == 1 { "" } else { "s" },
-                keys.iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "{samples} sample{} written to `{}` exceeded {bits}-bit full scale and {} clipped; a 32-bit float file keeps them",
+                if *samples == 1 { "" } else { "s" },
+                path.display(),
+                if *samples == 1 { "was" } else { "were" },
             ),
         }
     }

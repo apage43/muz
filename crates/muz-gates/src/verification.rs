@@ -288,12 +288,8 @@ fn sub_correlation_filters_treble_and_stem_null_measures_rms_residual() {
     let audio = AudioMeasurements::new(&left, &right, RATE);
     assert!(audio.sub_mono_correlation(150.0) < -0.98);
     assert!(audio.sub_mono_correlation(24000.0) > 0.75);
-    assert!(stem_null_diff_db(&left, &right, &left, &right) <= -240.0);
-    assert!((stem_null_diff_db(&[0.0], &[0.0], &[0.1], &[0.1]) + 20.0).abs() < 1e-6);
-    assert_eq!(
-        stem_null_diff_db(&left, &right, &left[1..], &right),
-        f64::INFINITY
-    );
+    assert!(stem_null_diff_db(&left, &right, &left, &right).unwrap() <= -240.0);
+    assert!((stem_null_diff_db(&[0.0], &[0.0], &[0.1], &[0.1]).unwrap() + 20.0).abs() < 1e-6);
 }
 
 #[test]
@@ -567,7 +563,6 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
             output_bus: "master".into(),
             send_gain_db: 0.0,
             pan: 0.0,
-            mute: false,
             solo: false,
             extra_sends: Vec::new(),
         },
@@ -579,7 +574,6 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
             output_bus: "master".into(),
             send_gain_db: 0.0,
             pan: 0.0,
-            mute: false,
             solo: false,
             extra_sends: Vec::new(),
         },

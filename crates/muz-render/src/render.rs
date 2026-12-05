@@ -1,16 +1,20 @@
 //! Render requests: the full piece, an exact section, or a section preview.
 
+use crate::capture::{Capture, CaptureSink, MemoryCaptures};
+use crate::coverage::SwitchedKeys;
 use crate::error::render_failure;
 use crate::{
-    PreparedRender, RenderError, RenderWarning, bus_output_node, piece_tail_policy,
+    KeyswitchMiss, PreparedRender, RenderError, RenderWarning, bus_output_node, piece_tail_policy,
     resolve_section, song_end_frame, total_piece_frames,
 };
 use muz_graph::{
-    CheckpointStore, GraphError, RangeRender, RangeRequest, RangeStart, StereoBuffer, TailPolicy,
+    CheckpointStore, GraphError, GraphOutput, RangeRender, RangeRequest, RangeStart, StereoBuffer,
+    TailPolicy,
 };
 use muz_plugins::stem_cache::DEFAULT_STEM_CACHE_BYTES;
 use muz_plugins::{StemCache, StemKey};
 use muz_types::NodeId;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -180,6 +184,8 @@ pub struct RenderOutput {
     /// The resolved section id, for a section render.
     pub section: Option<String>,
     pub master: StereoBuffer,
+    /// The requested captures, from [`PreparedRender::render`]; empty from
+    /// [`PreparedRender::render_streamed`], whose sink received them.
     pub stems: BTreeMap<String, StereoBuffer>,
     pub buses: BTreeMap<String, StereoBuffer>,
     pub nodes: BTreeMap<NodeId, StereoBuffer>,
@@ -227,10 +233,30 @@ impl PreparedRender {
 
     /// [`Self::render`], reporting progress to `monitor` as it goes; a
     /// `false` from `monitor` stops the render with
-    /// [`RenderError::Cancelled`].
+    /// [`RenderError::Cancelled`]. The captures are collected in memory.
     pub fn render_monitored(
         &mut self,
         request: &RenderRequest,
+        monitor: &dyn Fn(RenderProgress) -> bool,
+    ) -> Result<RenderOutput, RenderError> {
+        let mut memory = MemoryCaptures::default();
+        let mut output = self.render_streamed(request, &mut memory, monitor)?;
+        output.stems = memory.stems;
+        output.buses = memory.buses;
+        output.nodes = memory.nodes;
+        Ok(output)
+    }
+
+    /// [`Self::render_monitored`], handing the requested stems, buses and
+    /// nodes to `sink` while they render instead of collecting them: the
+    /// returned output's capture maps are empty and only the master is held
+    /// whole. Memory for captures stays bounded by the stretch rendered at a
+    /// time (and the stem cache's copy of an external plugin rendered for
+    /// the first time), whatever the length of the piece.
+    pub fn render_streamed(
+        &mut self,
+        request: &RenderRequest,
+        sink: &mut dyn CaptureSink,
         monitor: &dyn Fn(RenderProgress) -> bool,
     ) -> Result<RenderOutput, RenderError> {
         let rate = self.sample_rate;
@@ -308,17 +334,13 @@ impl PreparedRender {
         let (stem_cache, mut missed) =
             self.freeze_cached_stems(&request.stem_cache, request.fresh_stem_cache, full_frames);
         if !missed.is_empty() && partial {
-            let mut captured: BTreeMap<NodeId, StereoBuffer> = missed
-                .iter()
-                .map(|(id, _)| (*id, Default::default()))
-                .collect();
+            let router = RefCell::new(Router::keeping(missed.iter().map(|(id, _)| *id)));
             self.run(
                 0..full_frames,
                 TailPolicy::None,
                 SectionMode::Exact,
                 None,
-                None,
-                Some(&mut captured),
+                Some(&router),
                 &|frame| {
                     monitor(RenderProgress {
                         frame: 0,
@@ -326,30 +348,18 @@ impl PreparedRender {
                     })
                 },
             )?;
+            let mut kept = router.into_inner().keep;
             for (node, key) in std::mem::take(&mut missed) {
-                if let Some((mut l, mut r)) = captured.remove(&node) {
-                    l.resize(key.frames, 0.0);
-                    r.resize(key.frames, 0.0);
+                if let Some(mut stem) = kept.remove(&node) {
+                    stem.0.resize(key.frames, 0.0);
+                    stem.1.resize(key.frames, 0.0);
                     if let Some(cache) = &stem_cache {
-                        let _ = cache.put(&key, &(l.clone(), r.clone()));
+                        let _ = cache.put(&key, &stem);
                     }
-                    self.executor.set_frozen_stem(node, Arc::new((l, r)));
+                    self.executor.set_frozen_stem(node, Arc::new(stem));
                 }
             }
         }
-
-        let mut uses: BTreeMap<NodeId, usize> = BTreeMap::new();
-        for node in bus_nodes
-            .iter()
-            .map(|(_, n)| *n)
-            .chain(missed.iter().map(|(n, _)| *n))
-            .chain(request.nodes.iter().copied())
-        {
-            *uses.entry(node).or_default() += 1;
-        }
-        let mut captures: BTreeMap<NodeId, StereoBuffer> =
-            uses.keys().map(|&n| (n, Default::default())).collect();
-        let mut stems = BTreeMap::new();
 
         let store = match (partial, mode, &request.checkpoints) {
             (true, SectionMode::Exact, Checkpoints::Default) => {
@@ -369,51 +379,29 @@ impl PreparedRender {
             }
             _ => None,
         };
+        let router = RefCell::new(Router {
+            tracks: tracks.into_iter().collect(),
+            buses: bus_nodes,
+            requested: request.nodes.iter().copied().collect(),
+            ..Router::keeping(missed.iter().map(|(id, _)| *id))
+        });
+        router.borrow_mut().sink = Some(sink);
         let rendered = self.run(
             range.clone(),
             tail,
             mode,
             store.as_ref(),
-            (!tracks.is_empty()).then_some(&mut stems),
-            (!captures.is_empty()).then_some(&mut captures),
+            Some(&router),
             &|frame| monitor(RenderProgress { frame, last_frame }),
         )?;
-
+        let mut kept = router.into_inner().keep;
         for (node, key) in &missed {
-            if let (Some(cache), Some((l, r))) = (&stem_cache, captures.get(node)) {
-                let mut l = l.clone();
-                let mut r = r.clone();
+            if let (Some(cache), Some((mut l, mut r))) = (&stem_cache, kept.remove(node)) {
                 l.resize(key.frames, 0.0);
                 r.resize(key.frames, 0.0);
                 let _ = cache.put(key, &(l, r));
             }
         }
-        let mut take = |node: NodeId, captures: &mut BTreeMap<NodeId, StereoBuffer>| {
-            let left = uses.get_mut(&node).map(|n| {
-                *n -= 1;
-                *n
-            });
-            match left {
-                Some(0) => captures.remove(&node),
-                _ => captures.get(&node).cloned(),
-            }
-        };
-        for (node, _) in &missed {
-            take(*node, &mut captures);
-        }
-        let mut buses = BTreeMap::new();
-        for (id, node) in &bus_nodes {
-            if let Some(buffer) = take(*node, &mut captures) {
-                buses.insert(id.clone(), buffer);
-            }
-        }
-        let mut nodes = BTreeMap::new();
-        for &node in &request.nodes {
-            if let Some(buffer) = take(node, &mut captures) {
-                nodes.insert(node, buffer);
-            }
-        }
-        stems.retain(|id, _| tracks.contains(id));
 
         warnings.extend(
             rendered
@@ -426,18 +414,26 @@ impl PreparedRender {
             self.unanswered
                 .iter()
                 .filter(|(_, notes)| notes.count() > 0)
-                .map(|(device, notes)| RenderWarning::UnansweredNotes {
-                    device: device.clone(),
-                    count: notes.count(),
-                    keys: notes.keys(),
+                .map(|(device, notes)| {
+                    let keys = notes.keys();
+                    let keyswitch = self
+                        .switched
+                        .get(device)
+                        .and_then(|switched| keyswitch_miss(switched, &keys));
+                    RenderWarning::UnansweredNotes {
+                        device: device.clone(),
+                        count: notes.count(),
+                        keys,
+                        keyswitch,
+                    }
                 }),
         );
         Ok(RenderOutput {
             section,
             master: rendered.master,
-            stems,
-            buses,
-            nodes,
+            stems: BTreeMap::new(),
+            buses: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             start_frame: range.start,
             end_frame: range.end,
             tail_frames: rendered.tail_frames,
@@ -516,15 +512,13 @@ impl PreparedRender {
     /// Restart requests are polled wherever the executor reports progress;
     /// a requested restart abandons the attempt there, reactivates the
     /// plugin, recompensates the graph and renders again.
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         range: Range<u64>,
         tail: TailPolicy,
         mode: SectionMode,
         store: Option<&CheckpointStore>,
-        mut stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-        mut nodes: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
+        router: Option<&RefCell<Router<'_>>>,
         monitor: &dyn Fn(u64) -> bool,
     ) -> Result<RangeRender, RenderError> {
         let rate = self.sample_rate;
@@ -533,18 +527,32 @@ impl PreparedRender {
         loop {
             attempt += 1;
             let signals = &self.restart_signals;
+            let health = &self.plugin_health;
+            // A plugin whose isolated host failed stops the render at once.
             let progress = |frame: u64| {
-                monitor(frame) && !signals.values().any(|flag| flag.load(Ordering::Acquire))
+                monitor(frame)
+                    && !signals.values().any(|flag| flag.load(Ordering::Acquire))
+                    && !health.iter().any(|(_, h)| h.failure().is_some())
             };
+            let mut stems = router.map(StemView);
+            let mut nodes = router.map(NodeView);
             let mut request = RangeRequest::new(range.clone())
                 .tail(tail)
                 .progress(&progress);
-            if let Some(stems) = stems.as_deref_mut() {
-                stems.clear();
+            if let Some(router) = router {
+                router.borrow_mut().restart()?;
+                let router = router.borrow();
+                if router.tracks.is_empty() {
+                    stems = None;
+                }
+                if router.nodes().is_empty() {
+                    nodes = None;
+                }
+            }
+            if let Some(stems) = stems.as_mut() {
                 request = request.stems(stems);
             }
-            if let Some(nodes) = nodes.as_deref_mut() {
-                nodes.values_mut().for_each(|b| *b = Default::default());
+            if let Some(nodes) = nodes.as_mut() {
                 request = request.node_captures(nodes);
             }
             let result = match mode {
@@ -557,9 +565,22 @@ impl PreparedRender {
                         .render_preview(&self.schedule, rate, request, pre_roll)
                 }
             };
+            if let Some(error) = self.plugin_failure() {
+                return Err(error);
+            }
             // A failure of its own is reported as it is, not hidden behind a
             // restart that happens to fail too.
             let result = match result {
+                Err(GraphError::CaptureFailed { output }) => {
+                    let failed = router.and_then(|router| router.borrow_mut().error.take());
+                    return Err(match failed {
+                        Some((capture, error)) => RenderError::Capture {
+                            capture: Some(capture),
+                            error,
+                        },
+                        None => RenderError::Render(GraphError::CaptureFailed { output }),
+                    });
+                }
                 Err(error)
                     if !matches!(error, GraphError::Cancelled | GraphError::LatencyChanged(_)) =>
                 {
@@ -583,6 +604,134 @@ impl PreparedRender {
             }
         }
     }
+}
+
+/// Routes the executor's stems and node outputs while a render runs: the
+/// selected stems, bus outputs and requested nodes to the caller's sink, and
+/// the outputs of external plugins rendered for the stem cache into memory.
+struct Router<'s> {
+    /// Track stems to hand on.
+    tracks: BTreeSet<String>,
+    /// Bus ids and the nodes whose outputs they are.
+    buses: Vec<(String, NodeId)>,
+    /// Nodes whose outputs to hand on as [`Capture::Node`].
+    requested: BTreeSet<NodeId>,
+    /// Nodes whose whole output is kept here.
+    keep: BTreeMap<NodeId, StereoBuffer>,
+    sink: Option<&'s mut dyn CaptureSink>,
+    /// The first capture the sink refused, and why.
+    error: Option<(Capture, std::io::Error)>,
+}
+
+impl<'s> Router<'s> {
+    fn keeping(nodes: impl IntoIterator<Item = NodeId>) -> Self {
+        Self {
+            tracks: BTreeSet::new(),
+            buses: Vec::new(),
+            requested: BTreeSet::new(),
+            keep: nodes.into_iter().map(|n| (n, Default::default())).collect(),
+            sink: None,
+            error: None,
+        }
+    }
+
+    fn nodes(&self) -> Vec<NodeId> {
+        let mut nodes: BTreeSet<NodeId> = self.keep.keys().copied().collect();
+        nodes.extend(self.buses.iter().map(|(_, n)| *n));
+        nodes.extend(self.requested.iter().copied());
+        nodes.into_iter().collect()
+    }
+
+    /// Starts every capture over, for a new attempt at the render.
+    fn restart(&mut self) -> Result<(), RenderError> {
+        self.keep.values_mut().for_each(|b| *b = Default::default());
+        self.error = None;
+        match self.sink.as_deref_mut().map(|sink| sink.restart()) {
+            Some(Err(error)) => Err(RenderError::Capture {
+                capture: None,
+                error,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn send(&mut self, capture: Capture, left: &[f32], right: &[f32]) -> bool {
+        let Some(sink) = self.sink.as_deref_mut() else {
+            return true;
+        };
+        match sink.append(&capture, left, right) {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some((capture, error));
+                false
+            }
+        }
+    }
+}
+
+/// The router as the executor's stem sink.
+struct StemView<'r, 's>(&'r RefCell<Router<'s>>);
+
+impl muz_graph::CaptureSink for StemView<'_, '_> {
+    fn append(&mut self, output: &GraphOutput, left: &[f32], right: &[f32]) -> bool {
+        let mut router = self.0.borrow_mut();
+        match output {
+            GraphOutput::Stem(track) if router.tracks.contains(track) => {
+                router.send(Capture::Stem(track.clone()), left, right)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// The router as the executor's node capture sink.
+struct NodeView<'r, 's>(&'r RefCell<Router<'s>>);
+
+impl muz_graph::CaptureSink for NodeView<'_, '_> {
+    fn nodes(&self) -> Vec<NodeId> {
+        self.0.borrow().nodes()
+    }
+    fn append(&mut self, output: &GraphOutput, left: &[f32], right: &[f32]) -> bool {
+        let GraphOutput::Node(node) = output else {
+            return true;
+        };
+        let mut router = self.0.borrow_mut();
+        if let Some(buffer) = router.keep.get_mut(node) {
+            buffer.0.extend_from_slice(left);
+            buffer.1.extend_from_slice(right);
+        }
+        let buses: Vec<String> = router
+            .buses
+            .iter()
+            .filter(|(_, n)| n == node)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for bus in buses {
+            if !router.send(Capture::Bus(bus), left, right) {
+                return false;
+            }
+        }
+        !router.requested.contains(node) || router.send(Capture::Node(*node), left, right)
+    }
+}
+
+/// The unanswered `keys` that were struck after a keyswitch selecting no
+/// articulation, with those keyswitches.
+fn keyswitch_miss(switched: &SwitchedKeys, keys: &[u8]) -> Option<KeyswitchMiss> {
+    let mapped: Vec<u8> = keys
+        .iter()
+        .copied()
+        .filter(|key| switched.keys.contains_key(key))
+        .collect();
+    let switches: BTreeSet<u8> = mapped
+        .iter()
+        .flat_map(|key| switched.keys[key].iter().copied())
+        .collect();
+    (!mapped.is_empty()).then(|| KeyswitchMiss {
+        switches: switches.into_iter().collect(),
+        keys: mapped,
+        articulations: switched.articulations.clone(),
+    })
 }
 
 fn open_store(dir: PathBuf, warnings: &mut Vec<RenderWarning>) -> Option<CheckpointStore> {

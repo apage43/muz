@@ -213,6 +213,10 @@ pub enum PluginError {
         config: PathBuf,
         issue: AliasIssue,
     },
+    /// The alias or path resolved to a module file that does not exist.
+    ModuleMissing {
+        path: PathBuf,
+    },
     /// The module loaded but lists no usable plugin.
     NoPluginInModule {
         path: PathBuf,
@@ -244,6 +248,16 @@ impl std::fmt::Display for PluginError {
 }
 
 impl std::error::Error for PluginError {}
+
+impl PluginError {
+    /// True when the plugin is simply not installed on this machine (an
+    /// alias no `plugins.json` names, or a module file that does not exist),
+    /// which `mz check` reports as a warning: the piece is fine where the
+    /// plugin is installed.
+    pub fn is_not_on_this_machine(&self) -> bool {
+        matches!(self, Self::UnknownAlias { .. } | Self::ModuleMissing { .. })
+    }
+}
 
 impl From<HostError> for PluginError {
     fn from(error: HostError) -> Self {
@@ -527,6 +541,20 @@ fn device_reference(instance: &DeviceInstanceSpec) -> Result<ResolvedPlugin, Plu
     // With a path, the bundle id selects the plugin inside it.
     if path.is_some() && resolved.plugin_id.is_none() {
         resolved.plugin_id = id.filter(|&id| id != resolved.reference).map(str::to_owned);
+    }
+    Ok(resolved)
+}
+
+/// The plugin module a compiled device names, resolved through the alias
+/// files, without loading it: [`PluginError::ModuleMissing`] when the module
+/// file is not there. `mz check` uses this to report a plugin that is not on
+/// this machine without running third-party code.
+pub fn locate_device_plugin(instance: &DeviceInstanceSpec) -> Result<ResolvedPlugin, PluginError> {
+    let resolved = device_reference(instance)?;
+    if !resolved.path.exists() {
+        return Err(PluginError::ModuleMissing {
+            path: resolved.path,
+        });
     }
     Ok(resolved)
 }
@@ -838,7 +866,7 @@ impl MainThreadHost {
         &mut self,
         instance: &DeviceInstanceSpec,
     ) -> Result<PluginHandle, PluginError> {
-        let resolved = device_reference(instance)?;
+        let resolved = locate_device_plugin(instance)?;
         let options = PluginDeviceOptions::from_instance(instance, &resolved);
         self.load_configured(&resolved, &options)
     }
@@ -1351,31 +1379,27 @@ impl MainThreadHost {
 /// Resolves compile-time placeholder parameter indices (`UNRESOLVED_EXTERNAL_PARAM`) on
 /// `AutomationSegment`s targeting loaded external plugins using the parameter key suffix of
 /// `AutomationSegment::node_path` (e.g. `voice.chimera.Breath` -> `"Breath"` or `p766560352`).
+/// `resolve(node, key)` looks a key up on the plugin hosting `node` (in this process or in an
+/// isolated child), or is `None` when `node` hosts no plugin.
 /// Returns human-readable warnings for any parameter keys that could not be resolved.
 pub fn resolve_external_automations(
-    host: &mut MainThreadHost,
-    handles: &BTreeMap<NodeId, PluginHandle>,
     automations: &mut [muz_types::AutomationSegment],
+    mut resolve: impl FnMut(NodeId, &str) -> Option<Result<ParamIdx, PluginError>>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     for seg in automations.iter_mut() {
-        let Some(&handle) = handles.get(&seg.target_node) else {
-            continue;
-        };
         if seg.param != muz_types::UNRESOLVED_EXTERNAL_PARAM {
             continue;
         }
         let key = seg.node_path.rsplit('.').next().unwrap_or("").trim();
-        if key.is_empty() {
-            warnings.push(format!(
+        match resolve(seg.target_node, key) {
+            None => {}
+            Some(_) if key.is_empty() => warnings.push(format!(
                 "automation target `{}` is missing a parameter name",
                 seg.node_path
-            ));
-            continue;
-        }
-        match host.resolve_param(handle, key) {
-            Ok(idx) => seg.param = idx,
-            Err(err) => warnings.push(format!(
+            )),
+            Some(Ok(idx)) => seg.param = idx,
+            Some(Err(err)) => warnings.push(format!(
                 "automation target `{}`: parameter `{key}` could not be resolved on external plugin ({err})",
                 seg.node_path
             )),

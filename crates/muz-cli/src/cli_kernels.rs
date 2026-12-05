@@ -2,13 +2,16 @@
 //! would build is instantiated once, so a device that cannot be built is
 //! found before anything renders.
 //!
-//! A missing external asset (an uninstalled pack, an absent sample or IR) is
-//! a warning, because the piece is fine on a machine that has it. Every other
-//! `KernelError` is an error. Each diagnostic points at the declaration of
-//! the track or bus the device belongs to (the instrument expression for
-//! instruments and kit pads).
+//! A missing external asset (an uninstalled pack, an absent sample or IR, an
+//! external plugin that is not installed) is a warning, because the piece is
+//! fine on a machine that has it. Every other `KernelError` is an error.
+//! External plugins are only located, never loaded: loading runs third-party
+//! code. Each diagnostic points at the declaration of the track or bus the
+//! device belongs to (the instrument expression for instruments and kit
+//! pads).
 
 use muz_kernels::{KernelError, instantiate_kernel};
+use muz_plugins::{PluginError, locate_device_plugin};
 use muz_score::CompiledWorkspace;
 use muz_types::{
     ByteSpan, DeviceInstanceSpec, Diagnostic, DiagnosticSeverity, NodeId, SessionTopology,
@@ -172,8 +175,49 @@ fn kernel_diagnostic(err: &KernelError, file: String, span: ByteSpan) -> Diagnos
     }
 }
 
-/// Instantiates every device of `topo` that `skip` does not exclude, at
-/// `sample_rate`, and reports each one that cannot be built.
+/// W0350 for an external plugin that is not on this machine; E0500 for one
+/// that cannot be resolved for another reason (no reference, a broken alias
+/// file).
+fn plugin_diagnostic(
+    dev: &DeviceInstanceSpec,
+    err: &PluginError,
+    file: String,
+    span: ByteSpan,
+) -> Diagnostic {
+    let reference = dev
+        .plugin_bundle_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| dev.asset_path.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or(&dev.spec.type_id);
+    let (code, severity, message) = if err.is_not_on_this_machine() {
+        (
+            MISSING_ASSET_CODE,
+            DiagnosticSeverity::Warning,
+            format!(
+                "external plugin `{reference}` on `{}` is not installed on this machine ({err}), so `mz render` fails until it is",
+                dev.path
+            ),
+        )
+    } else {
+        (
+            KERNEL_ERROR_CODE,
+            DiagnosticSeverity::Error,
+            format!(
+                "external plugin `{reference}` on `{}` cannot be resolved ({err})",
+                dev.path
+            ),
+        )
+    };
+    Diagnostic {
+        code: code.to_owned(),
+        severity,
+        file,
+        span,
+        message,
+    }
+}
+
 /// E0249 at the patch expression whose instruction the engine refused, when `err` is a
 /// refused `patch` program. Every instance of a patch has its declaration's
 /// instruction layout, so the declaration's compiled program locates it.
@@ -185,17 +229,23 @@ pub(crate) fn patch_rejection(ws: &CompiledWorkspace, err: &KernelError) -> Opti
     Some(compiled.engine_rejection(error.op(), &format!("{error:?}")))
 }
 
+/// Instantiates every built-in device of `topo` at `sample_rate`, locates
+/// every external plugin, and reports each device that cannot be built.
 pub(crate) fn kernel_diagnostics(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
     sample_rate: u32,
-    skip: impl Fn(&DeviceInstanceSpec) -> bool,
 ) -> Vec<Diagnostic> {
     let mut decls = None;
     let mut out = Vec::new();
     for dev in &topo.devices {
         let resolved = muz_score::resolve_device_paths(dev, &ws.root_dir);
-        if skip(&resolved) {
+        if resolved.is_external_plugin() {
+            if let Err(err) = locate_device_plugin(&resolved) {
+                let decls = decls.get_or_insert_with(|| route_decls(ws));
+                let (file, span) = device_location(decls, ws, topo, dev.node_id, &dev.path);
+                out.push(plugin_diagnostic(&resolved, &err, file, span));
+            }
             continue;
         }
         if let Err(err) = instantiate_kernel(&resolved, sample_rate) {
@@ -209,6 +259,33 @@ pub(crate) fn kernel_diagnostics(
         }
     }
     out
+}
+
+/// What each track's instrument does not do with what its part sends it
+/// (W0351-W0353: expression lanes it ignores, keyswitches that select none of
+/// its articulations, keys nothing answers), at the instrument expression.
+pub(crate) fn coverage_diagnostics(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+) -> Vec<Diagnostic> {
+    let issues = muz_render::instrument_coverage(ws, topo);
+    if issues.is_empty() {
+        return Vec::new();
+    }
+    let decls = route_decls(ws);
+    issues
+        .iter()
+        .map(|issue| {
+            let (file, span) = device_location(&decls, ws, topo, issue.node, &issue.device);
+            Diagnostic {
+                code: issue.code().to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                file,
+                span,
+                message: issue.to_string(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -241,7 +318,7 @@ mod tests {
                 *max_s = 1.0e6;
             }
         }
-        let diags = kernel_diagnostics(&ws, &topo, 48_000, |_| false);
+        let diags = kernel_diagnostics(&ws, &topo, 48_000);
         assert_eq!(diags.len(), 1, "{diags:#?}");
         let d = &diags[0];
         assert_eq!(d.code, "E0249", "{d:#?}");

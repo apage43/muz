@@ -32,22 +32,20 @@ pub use host::{
     MainThreadHost, NoteExpressionKind, NoteRef, ParamEvent, ParamMapping, ParamSlot, PluginBlock,
     PluginController, PluginDeviceOptions, PluginError, PluginEvent, PluginFormat, PluginHandle,
     PluginParamSummary, PluginProcessor, PluginRestart, RenderMode, TimedEvent,
-    inspect_plugin_params, parse_clap_param_key, plugin_input_fingerprint,
+    inspect_plugin_params, locate_device_plugin, parse_clap_param_key, plugin_input_fingerprint,
     resolve_external_automations, resolve_param_key, scan_plugin_paths,
 };
 pub use isolation::{
-    IsolatedPluginKernel, IsolationError, PLUGIN_HOST_BIN, PLUGIN_HOST_ENV, PLUGIN_ISOLATION_ENV,
-    PluginHealth, isolation_requested_from_env, isolation_requested_with, locate_plugin_host,
-    serve_plugin_host, serve_plugin_host_stdio,
+    IsolatedPluginKernel, IsolationError, PluginHealth, serve_plugin_host, serve_plugin_host_stdio,
 };
 pub use midi::{BendRange, KeyswitchMode};
 pub use state::{encode_nih_plug_state, read_state_file};
 pub use stem_cache::{StemCache, StemCacheError, StemKey, StemRender, StereoStem};
 pub use vocal_playback::{VocalAudioBuffer, VocalPlaybackKernel};
 pub use vocal_runner::{
-    DEFAULT_VOCAL_CACHE_BYTES, ResolvedVoiceConfig, VOCAL_ALLOW_FALLBACK_ENV, VOCAL_BACKEND_ENV,
-    VOCAL_CACHE_DIR_ENV, VOCAL_CACHE_MAX_BYTES_ENV, VOCAL_CONFIG_ENV, VOCAL_PIECE_ROOT_ENV,
-    VocalBackend, VocalBackendIdentity, VocalBackendOrigin, VocalBackendResolution, VocalCache,
+    DEFAULT_VOCAL_CACHE_BYTES, ResolvedVoiceConfig, VOCAL_BACKEND_ENV, VOCAL_CACHE_DIR_ENV,
+    VOCAL_CACHE_MAX_BYTES_ENV, VOCAL_CONFIG_ENV, VOCAL_PIECE_ROOT_ENV, VocalBackend,
+    VocalBackendIdentity, VocalBackendOrigin, VocalBackendResolution, VocalCache,
     VocalConfigProblem, VocalError, VocalFallbackPolicy, VocalFallbackReason, VocalPhrase,
     VocalPhraseRender, VocalRenderOutput, VocalSource, VocalSynthOutcome, WORKER_PROTOCOL_VERSION,
     default_vocal_cache_dir, default_vocal_cache_max_bytes, discover_piece_vocal_config,

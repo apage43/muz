@@ -17,8 +17,9 @@ use std::ops::Range;
 const TAIL_CHUNK: u64 = 4096;
 /// Discarded prefix audio is rendered in pieces of at most this many frames.
 const PREFIX_CHUNK: u64 = 1 << 20;
-/// With a progress callback, rendering stops to report at least this often
-/// (a multiple of the block size, and long enough for the parallel pipeline).
+/// With a progress callback or captures, rendering stops at least this often
+/// to report and to hand the captured audio on (a multiple of the block size,
+/// and long enough for the parallel pipeline).
 const PROGRESS_CHUNK: u64 = 1 << 16;
 const MAGIC: &[u8; 8] = b"MZCKPT01";
 
@@ -42,15 +43,57 @@ pub enum TailPolicy {
     },
 }
 
+/// Receives a range render's track stems or node outputs while it renders,
+/// in timeline order, a stretch of at most 65 536 frames at a time, so a long
+/// render never holds a whole capture. A map collects them in memory.
+pub trait CaptureSink {
+    /// The nodes whose outputs to capture, when the sink takes node captures.
+    fn nodes(&self) -> Vec<NodeId> {
+        Vec::new()
+    }
+    /// Appends `left` and `right` (of equal length) to `output`
+    /// ([`GraphOutput::Stem`] or [`GraphOutput::Node`]). Returning `false`
+    /// stops the render with [`GraphError::CaptureFailed`]; the sink keeps
+    /// the reason.
+    fn append(&mut self, output: &GraphOutput, left: &[f32], right: &[f32]) -> bool;
+}
+
+fn append_to(buffer: &mut StereoBuffer, left: &[f32], right: &[f32]) {
+    buffer.0.extend_from_slice(left);
+    buffer.1.extend_from_slice(right);
+}
+
+/// Collects every track stem.
+impl CaptureSink for BTreeMap<String, StereoBuffer> {
+    fn append(&mut self, output: &GraphOutput, left: &[f32], right: &[f32]) -> bool {
+        if let GraphOutput::Stem(track) = output {
+            append_to(self.entry(track.clone()).or_default(), left, right);
+        }
+        true
+    }
+}
+
+/// Collects the outputs of the nodes it holds keys for.
+impl CaptureSink for BTreeMap<NodeId, StereoBuffer> {
+    fn nodes(&self) -> Vec<NodeId> {
+        self.keys().copied().collect()
+    }
+    fn append(&mut self, output: &GraphOutput, left: &[f32], right: &[f32]) -> bool {
+        if let GraphOutput::Node(node) = output {
+            append_to(self.entry(*node).or_default(), left, right);
+        }
+        true
+    }
+}
+
 /// A timeline range to render, its tail, and which outputs to capture.
 pub struct RangeRequest<'a> {
     pub range: Range<u64>,
     pub tail: TailPolicy,
-    /// Track stems are appended here (every track, as in the other offline
-    /// entry points).
-    pub stems: Option<&'a mut BTreeMap<String, StereoBuffer>>,
-    /// The listed nodes' outputs are appended here.
-    pub node_captures: Option<&'a mut BTreeMap<NodeId, StereoBuffer>>,
+    /// Every track's stem goes here (as in the other offline entry points).
+    pub stems: Option<&'a mut dyn CaptureSink>,
+    /// The outputs of the sink's [`CaptureSink::nodes`] go here.
+    pub node_captures: Option<&'a mut dyn CaptureSink>,
     /// Called with the timeline frame reached, at least every 65 536 frames
     /// of prefix and range and every 4096 frames of tail; returning `false`
     /// stops the render with [`GraphError::Cancelled`]. Reporting does not
@@ -71,11 +114,11 @@ impl<'a> RangeRequest<'a> {
         self.tail = tail;
         self
     }
-    pub fn stems(mut self, stems: &'a mut BTreeMap<String, StereoBuffer>) -> Self {
+    pub fn stems(mut self, stems: &'a mut dyn CaptureSink) -> Self {
         self.stems = Some(stems);
         self
     }
-    pub fn node_captures(mut self, captures: &'a mut BTreeMap<NodeId, StereoBuffer>) -> Self {
+    pub fn node_captures(mut self, captures: &'a mut dyn CaptureSink) -> Self {
         self.node_captures = Some(captures);
         self
     }
@@ -102,7 +145,8 @@ pub enum RangeStart {
 pub struct RangeRender {
     /// Master for the range followed by the kept tail.
     pub master: StereoBuffer,
-    /// Frames of `master` (and of each stem and capture) past the range end.
+    /// Frames of `master` (and of each stem and capture sent to the sinks)
+    /// past the range end.
     pub tail_frames: u64,
     pub start: RangeStart,
     /// Checkpoints written to the store by this render.
@@ -142,42 +186,6 @@ impl Pcm {
     fn len(&self) -> usize {
         self.master.0.len()
     }
-    /// Appends frames `range` of `chunk`.
-    fn extend(&mut self, chunk: &Pcm, range: Range<usize>) {
-        let copy = |dest: &mut StereoBuffer, source: &StereoBuffer| {
-            let end = range.end.min(source.0.len());
-            let start = range.start.min(end);
-            dest.0.extend_from_slice(&source.0[start..end]);
-            dest.1.extend_from_slice(&source.1[start..end]);
-        };
-        copy(&mut self.master, &chunk.master);
-        if let (Some(dest), Some(source)) = (self.stems.as_mut(), chunk.stems.as_ref()) {
-            for (name, buffer) in source {
-                copy(dest.entry(name.clone()).or_default(), buffer);
-            }
-        }
-        if let (Some(dest), Some(source)) = (self.nodes.as_mut(), chunk.nodes.as_ref()) {
-            for (id, buffer) in source {
-                copy(dest.entry(*id).or_default(), buffer);
-            }
-        }
-    }
-    /// Removes the first `frames` frames of every buffer.
-    fn drop_front(&mut self, frames: usize) {
-        let trim = |(l, r): &mut StereoBuffer| {
-            l.drain(..frames.min(l.len()));
-            r.drain(..frames.min(r.len()));
-        };
-        trim(&mut self.master);
-        self.stems
-            .iter_mut()
-            .flat_map(|s| s.values_mut())
-            .for_each(trim);
-        self.nodes
-            .iter_mut()
-            .flat_map(|n| n.values_mut())
-            .for_each(trim);
-    }
     fn quiet_at(&self, i: usize, peak: f32) -> bool {
         let below = |(l, r): &StereoBuffer| {
             l.get(i).is_none_or(|x| x.abs() < peak) && r.get(i).is_none_or(|x| x.abs() < peak)
@@ -185,6 +193,52 @@ impl Pcm {
         below(&self.master)
             && self.stems.iter().flat_map(|s| s.values()).all(below)
             && self.nodes.iter().flat_map(|n| n.values()).all(below)
+    }
+}
+
+/// Where a range render's output goes: the master into memory, stems and
+/// node captures to their sinks as each stretch is rendered.
+struct Output<'s, 'a> {
+    master: StereoBuffer,
+    stems: Option<&'s mut (dyn CaptureSink + 'a)>,
+    nodes: Option<&'s mut (dyn CaptureSink + 'a)>,
+}
+impl Output<'_, '_> {
+    /// An empty chunk of the shape this output captures.
+    fn template(&self) -> Pcm {
+        Pcm::empty_like(
+            self.stems.is_some(),
+            self.nodes.as_ref().map(|sink| sink.nodes()),
+        )
+    }
+    /// Hands on frames `range` of `chunk`.
+    fn extend(&mut self, chunk: &Pcm, range: Range<usize>) -> Result<(), GraphError> {
+        fn slice<'b>((l, r): &'b StereoBuffer, range: &Range<usize>) -> (&'b [f32], &'b [f32]) {
+            let end = range.end.min(l.len()).min(r.len());
+            let start = range.start.min(end);
+            (&l[start..end], &r[start..end])
+        }
+        let (l, r) = slice(&chunk.master, &range);
+        append_to(&mut self.master, l, r);
+        let send = |sink: &mut dyn CaptureSink, output: GraphOutput, buffer: &StereoBuffer| {
+            let (l, r) = slice(buffer, &range);
+            if sink.append(&output, l, r) {
+                Ok(())
+            } else {
+                Err(GraphError::CaptureFailed { output })
+            }
+        };
+        if let (Some(sink), Some(source)) = (self.stems.as_deref_mut(), chunk.stems.as_ref()) {
+            for (name, buffer) in source {
+                send(sink, GraphOutput::Stem(name.clone()), buffer)?;
+            }
+        }
+        if let (Some(sink), Some(source)) = (self.nodes.as_deref_mut(), chunk.nodes.as_ref()) {
+            for (id, buffer) in source {
+                send(sink, GraphOutput::Node(*id), buffer)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -366,13 +420,14 @@ impl GraphExecutor {
             node_captures,
             progress,
         } = request;
+        let capturing = stems.is_some() || node_captures.is_some();
         let body_from = block_floor(range.start).max(position);
         let mut issues = Vec::new();
         let mut written = 0;
         let mut stops = cuts.clone();
         stops.insert(body_from);
         stops.insert(range.end);
-        if progress.is_some() {
+        if progress.is_some() || capturing {
             let mut at = (position / PROGRESS_CHUNK + 1) * PROGRESS_CHUNK;
             while at < range.end {
                 stops.insert(at);
@@ -384,12 +439,21 @@ impl GraphExecutor {
             Some(progress) if !progress(frame) => Err(GraphError::Cancelled),
             _ => Ok(()),
         };
-        let mut body = Pcm::empty_like(
-            stems.is_some(),
-            node_captures
-                .as_ref()
-                .map(|captures| captures.keys().copied().collect()),
-        );
+        // The master is held whole: sized for the range (and a fixed tail)
+        // up front rather than grown by doubling.
+        let frames = (range.end - range.start).saturating_add(match tail {
+            TailPolicy::Fixed { frames } => frames,
+            _ => 0,
+        }) as usize;
+        let mut output = Output {
+            master: (Vec::with_capacity(frames), Vec::with_capacity(frames)),
+            stems,
+            nodes: node_captures,
+        };
+        let template = output.template();
+        // The body begins on the block containing the range start; the frames
+        // before the range start are not handed on.
+        let mut skip = (range.start - body_from) as usize;
         for stop in stops {
             if stop <= body_from {
                 while position < stop {
@@ -398,8 +462,10 @@ impl GraphExecutor {
                     position = to;
                 }
             } else {
-                let chunk = self.render_chunk(schedule, rate, position, stop, &body.template())?;
-                body.extend(&chunk, 0..chunk.len());
+                let chunk = self.render_chunk(schedule, rate, position, stop, &template)?;
+                let from = skip.min(chunk.len());
+                skip -= from;
+                output.extend(&chunk, from..chunk.len())?;
                 position = stop;
             }
             report(stop)?;
@@ -429,34 +495,10 @@ impl GraphExecutor {
                 }
             }
         }
-        // The body began on the block containing the range start; drop the
-        // frames before it in place rather than copying the whole range.
-        let skip = (range.start - body_from) as usize;
-        let mut output = body;
-        output.drop_front(skip);
         let tail_frames =
             self.render_tail(schedule, rate, range.end, tail, &mut output, &report)?;
-        let Pcm {
-            master,
-            stems: rendered_stems,
-            nodes: rendered_nodes,
-        } = output;
-        if let (Some(dest), Some(source)) = (stems, rendered_stems) {
-            for (name, (l, r)) in source {
-                let target = dest.entry(name).or_default();
-                target.0.extend(l);
-                target.1.extend(r);
-            }
-        }
-        if let (Some(dest), Some(source)) = (node_captures, rendered_nodes) {
-            for (id, (l, r)) in source {
-                let target = dest.entry(id).or_default();
-                target.0.extend(l);
-                target.1.extend(r);
-            }
-        }
         Ok(RangeRender {
-            master,
+            master: output.master,
             tail_frames,
             start: RangeStart::Beginning,
             checkpoints_written: written,
@@ -502,7 +544,7 @@ impl GraphExecutor {
         rate: u32,
         end: u64,
         tail: TailPolicy,
-        output: &mut Pcm,
+        output: &mut Output<'_, '_>,
         report: &dyn Fn(u64) -> Result<(), GraphError>,
     ) -> Result<u64, GraphError> {
         let (limit, silence) = match tail {
@@ -517,10 +559,11 @@ impl GraphExecutor {
         };
         let mut done = 0;
         let mut quiet = 0u64;
+        let template = output.template();
         while done < limit {
             let from = end.saturating_add(done);
             let frames = (limit - done).min(TAIL_CHUNK);
-            let chunk = self.render_chunk(schedule, rate, from, from + frames, output)?;
+            let chunk = self.render_chunk(schedule, rate, from, from + frames, &template)?;
             let mut keep = frames as usize;
             let mut stop = false;
             if let Some((quiet_from, quiet_frames, peak)) = silence {
@@ -540,7 +583,7 @@ impl GraphExecutor {
                     }
                 }
             }
-            output.extend(&chunk, 0..keep);
+            output.extend(&chunk, 0..keep)?;
             done += keep as u64;
             report(end.saturating_add(done))?;
             if stop {

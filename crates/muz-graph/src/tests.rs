@@ -221,7 +221,6 @@ fn sidechain_is_isolated_from_main_and_stems() {
         output_bus: String::new(),
         send_gain_db: 0.,
         pan: 0.,
-        mute: false,
         solo: false,
         extra_sends: vec![],
     });
@@ -366,7 +365,6 @@ fn frozen_downstream_stem_prunes_upstream_slot_needed() {
         output_bus: "master".into(),
         send_gain_db: 0.0,
         pan: 0.0,
-        mute: false,
         solo: false,
         extra_sends: Vec::new(),
     }];

@@ -813,10 +813,16 @@ fn device_instances_overlay_alias_defaults() {
 
     let mut host = MainThreadHost::new();
     named.plugin_bundle_id = Some("/nonexistent/Missing.clap".into());
-    assert!(matches!(
-        host.load_device(&named),
-        Err(PluginError::Host(HostError::MissingEntryPoint { .. }))
-    ));
+    // A module that is not there is reported as such, before anything loads.
+    let missing = host.load_device(&named).unwrap_err();
+    assert_eq!(
+        missing,
+        PluginError::ModuleMissing {
+            path: PathBuf::from("/nonexistent/Missing.clap")
+        }
+    );
+    assert!(missing.is_not_on_this_machine());
+    assert_eq!(locate_device_plugin(&named), Err(missing));
     assert!(matches!(
         inspect_plugin_params("/nonexistent/Missing.vst3"),
         Err(PluginError::Host(HostError::MissingEntryPoint { .. }))
@@ -873,9 +879,9 @@ fn voice_expression_legato_notes_nih_state_automations_and_meter_map() {
             waypoints: Vec::new(),
         },
     ];
-    let mut handles = BTreeMap::new();
-    handles.insert(NodeId(7), handle);
-    let warnings = resolve_external_automations(&mut host, &handles, &mut autos);
+    let warnings = resolve_external_automations(&mut autos, |node, key| {
+        (node == NodeId(7)).then(|| host.resolve_param(handle, key))
+    });
     assert_eq!(autos[0].param, ParamIdx(1));
     assert_eq!(autos[1].param, ParamIdx(0));
     assert_eq!(autos[2].param, muz_types::UNRESOLVED_EXTERNAL_PARAM);

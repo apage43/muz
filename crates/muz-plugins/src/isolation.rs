@@ -1,7 +1,7 @@
 //! Out-of-process plugin hosting for offline renders.
 //!
-//! [`IsolatedPluginKernel`] runs one external plugin in a child process (the
-//! `mz-plugin-host` executable, which calls [`serve_plugin_host_stdio`]) and
+//! [`IsolatedPluginKernel`] runs one external plugin in a child process (`mz
+//! plugin-host`, which calls [`serve_plugin_host_stdio`]) and
 //! exchanges one framed message per block with it over pipes. A plugin that
 //! crashes, hangs or garbles the protocol takes only the child down: the kernel
 //! renders silence from then on and records an [`IsolationError`] in its
@@ -24,22 +24,14 @@ use muz_types::{
     TransportSlice,
 };
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Environment variable naming the plugin host executable.
-pub const PLUGIN_HOST_ENV: &str = "MZ_PLUGIN_HOST";
-/// File name of the plugin host executable looked up beside the current one.
-pub const PLUGIN_HOST_BIN: &str = "mz-plugin-host";
-/// Environment variable that, set to `1`, asks offline renders to host
-/// external plugins out of process ([`isolation_requested_from_env`]).
-pub const PLUGIN_ISOLATION_ENV: &str = "MZ_PLUGIN_ISOLATION";
 /// Longest wait for the child to load and activate the plugin.
 pub const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest wait for one block.
@@ -56,11 +48,6 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Why an out-of-process plugin could not start or stopped working.
 #[derive(Debug)]
 pub enum IsolationError {
-    /// No plugin host executable at `$MZ_PLUGIN_HOST` or beside the current
-    /// executable.
-    HostNotFound {
-        searched: Vec<PathBuf>,
-    },
     Spawn {
         program: PathBuf,
         source: io::Error,
@@ -124,45 +111,6 @@ impl PluginHealth {
             *slot = Some(Arc::new(error));
         }
     }
-}
-
-/// Whether `$MZ_PLUGIN_ISOLATION` asks for out-of-process plugins.
-pub fn isolation_requested_from_env() -> bool {
-    isolation_requested_with(|name| std::env::var_os(name))
-}
-
-/// Deterministic variant of [`isolation_requested_from_env`].
-pub fn isolation_requested_with(var: impl Fn(&str) -> Option<OsString>) -> bool {
-    var(PLUGIN_ISOLATION_ENV)
-        .and_then(|v| v.into_string().ok())
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
-/// The plugin host executable: `$MZ_PLUGIN_HOST`, else `mz-plugin-host`
-/// beside the current executable.
-pub fn locate_plugin_host() -> Result<PathBuf, IsolationError> {
-    let mut searched = Vec::new();
-    if let Some(path) = std::env::var_os(PLUGIN_HOST_ENV).filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Ok(path);
-        }
-        searched.push(path);
-    }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    {
-        // Test binaries live one level below the executables.
-        for dir in [dir.clone(), dir.join("..")] {
-            let path = dir.join(PLUGIN_HOST_BIN);
-            if path.is_file() {
-                return Ok(path);
-            }
-            searched.push(path);
-        }
-    }
-    Err(IsolationError::HostNotFound { searched })
 }
 
 // ----------------------------------------------------------------------------
@@ -372,20 +320,11 @@ pub struct IsolatedPluginKernel {
 }
 
 impl IsolatedPluginKernel {
-    /// Hosts the plugin `device` names in a new [`locate_plugin_host`] child,
-    /// loaded with its state and parameters and activated with `config`.
-    pub fn spawn_default(
-        device: &DeviceInstanceSpec,
-        config: ActivationConfig,
-        node_id: NodeId,
-        input_digest: u64,
-    ) -> Result<Self, IsolationError> {
-        let program = locate_plugin_host()?;
-        Self::spawn_command(Command::new(program), device, config, node_id, input_digest)
-    }
-
-    /// Like [`Self::spawn_default`] with an explicit host command; its
-    /// `stdin`, `stdout` and `stderr` are replaced by pipes.
+    /// Hosts the plugin `device` names in a child started from `command` (a
+    /// process that calls [`serve_plugin_host_stdio`], such as `mz
+    /// plugin-host`), loaded with its state and parameters and activated with
+    /// `config`. The command's `stdin`, `stdout` and `stderr` are replaced by
+    /// pipes.
     pub fn spawn_command(
         mut command: Command,
         device: &DeviceInstanceSpec,

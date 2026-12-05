@@ -606,7 +606,6 @@ fn interrupted_glides_continue_from_the_reached_pitch() {
         output_bus: "master".into(),
         send_gain_db: 0.,
         pan: 0.,
-        mute: false,
         solo: false,
         extra_sends: Vec::new(),
     });

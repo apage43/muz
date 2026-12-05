@@ -8,7 +8,7 @@
 //! after the render (files, reports, measurements) is shared. An apply through the daemon is
 //! fenced by its edit lease.
 
-use crate::render_diagnostics;
+use crate::{Coded, HasCode, render_diagnostics};
 use anyhow::Result;
 use muz_kernels::builtin_device_specs;
 use muz_plugins::PluginParamSummary;
@@ -51,8 +51,19 @@ fn label(command: &str) -> String {
 
 /// Reports an attach failure with its code, keeping the typed error in the chain.
 pub(crate) fn attach_error(error: AttachError) -> anyhow::Error {
-    let message = format!("error[{}]: {error}", error.code());
-    anyhow::Error::new(error).context(message)
+    anyhow::Error::new(Coded(error))
+}
+
+impl HasCode for AttachError {
+    fn code(&self) -> &str {
+        AttachError::code(self)
+    }
+}
+
+impl HasCode for DaemonRenderError {
+    fn code(&self) -> &str {
+        DaemonRenderError::code(self)
+    }
 }
 
 /// The daemon session that renders `path` for `command`, or `None` to render in this
@@ -83,18 +94,19 @@ fn print_warnings(warnings: &[JobWarning]) {
 
 /// Runs `request` on `ws` in the daemon's worker. Warnings, and the diagnostic of a refused
 /// patch program, are printed where the in-process path prints them; the returned output
-/// carries no warnings of its own.
+/// carries no warnings of its own, and the warnings come back beside it.
 pub(crate) fn render(
     session: &mut Session,
     ws: &CompiledWorkspace,
     tail_s: Option<f64>,
     vocals: VocalPolicy,
     request: &RenderRequest,
-) -> Result<RenderOutput, DaemonRenderError> {
-    match attach::render(session, ws, tail_s, vocals, request) {
+    sample_rate: u32,
+) -> Result<(RenderOutput, Vec<JobWarning>), DaemonRenderError> {
+    match attach::render_watched(session, ws, tail_s, vocals, request, sample_rate, &|_| true) {
         Ok(rendered) => {
             print_warnings(&rendered.warnings);
-            Ok(rendered.output)
+            Ok((rendered.output, rendered.warnings))
         }
         Err(error) => {
             if let DaemonRenderError::Failed(failure) = &error {
@@ -113,10 +125,7 @@ pub(crate) fn render(
 pub(crate) fn render_failure(error: DaemonRenderError) -> anyhow::Error {
     match error {
         DaemonRenderError::Attach(error) => attach_error(error),
-        failed => {
-            let message = format!("error[{}]: {failed}", failed.code());
-            anyhow::Error::new(failed).context(message)
-        }
+        failed => anyhow::Error::new(Coded(failed)),
     }
 }
 

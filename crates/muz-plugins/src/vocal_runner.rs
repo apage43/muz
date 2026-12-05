@@ -54,9 +54,6 @@ pub const VOCAL_CONFIG_ENV: &str = "MZ_VOCAL_CONFIG";
 pub const VOCAL_CACHE_DIR_ENV: &str = "MZ_VOCAL_CACHE_DIR";
 /// Optional environment variable overriding the shared vocal cache size budget in bytes.
 pub const VOCAL_CACHE_MAX_BYTES_ENV: &str = "MZ_VOCAL_CACHE_MAX_BYTES";
-/// Environment variable that, set to `1`, lets a render replace a failed
-/// external vocal backend with the built-in voice ([`VocalFallbackPolicy`]).
-pub const VOCAL_ALLOW_FALLBACK_ENV: &str = "MZ_VOCAL_ALLOW_FALLBACK";
 /// Environment variable passed to external vocal workers naming the active piece root directory.
 pub const VOCAL_PIECE_ROOT_ENV: &str = "MZ_PIECE_ROOT";
 /// Default external vocal phrase cache budget (8 GiB).
@@ -198,26 +195,6 @@ pub enum VocalFallbackPolicy {
 }
 
 impl VocalFallbackPolicy {
-    /// [`Self::AllowBuiltin`] when `$MZ_VOCAL_ALLOW_FALLBACK` is `1`, `true`
-    /// or `yes`, else [`Self::Error`].
-    pub fn from_env() -> Self {
-        Self::from_env_with(|name| std::env::var_os(name))
-    }
-
-    /// Deterministic variant of [`Self::from_env`] reading variables via `var`.
-    pub fn from_env_with(var: impl Fn(&str) -> Option<OsString>) -> Self {
-        let allowed = var(VOCAL_ALLOW_FALLBACK_ENV)
-            .and_then(|v| v.into_string().ok())
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
-        if allowed {
-            Self::AllowBuiltin
-        } else {
-            Self::Error
-        }
-    }
-
     pub fn allows_builtin(self) -> bool {
         self == Self::AllowBuiltin
     }

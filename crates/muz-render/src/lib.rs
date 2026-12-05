@@ -11,6 +11,8 @@
 //! [`RenderWarning`]s.
 
 mod assets;
+mod capture;
+mod coverage;
 mod error;
 mod prepare;
 mod render;
@@ -21,10 +23,15 @@ mod topology;
 pub mod vocals;
 
 pub use assets::asset_source_digest;
-pub use error::{PluginSubstitute, RenderError, RenderWarning};
+pub use capture::{
+    AudioFileKind, AudioFileWriter, Capture, CaptureFiles, CaptureSink, MemoryCaptures,
+    SampleFormat, WrittenFile, write_audio_file,
+};
+pub use coverage::{CoverageIssue, CoverageKind, instrument_coverage};
+pub use error::{KeyswitchMiss, PluginFailure, RenderError, RenderWarning};
 pub use prepare::{
-    LivePlugins, LiveRender, PerformFailures, PluginLoader, PrepareOptions, PreparedRender,
-    VocalFallback, VocalPolicy, is_external_plugin_device, synthesize_vocal_part,
+    LivePlugins, LiveRender, PerformFailures, PluginHostCommand, PluginHosting, PluginLoader,
+    PrepareOptions, PreparedRender, VocalFallback, VocalPolicy, synthesize_vocal_part,
 };
 pub use render::{
     Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOutput, RenderProgress, RenderRequest,
@@ -35,8 +42,7 @@ pub use timeline::{
     explicit_tail_seconds, piece_tail_policy, song_end_frame, total_piece_frames,
 };
 pub use topology::{
-    acoustic_bus_targets, apply_extra_sends_and_bus_pan, bus_output_node,
-    ensure_renderable_topology, resolve_section,
+    acoustic_bus_targets, bus_output_node, ensure_renderable_topology, resolve_section,
 };
 
 #[cfg(test)]
@@ -50,3 +56,15 @@ mod W_render_live_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod W_render_verify_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_plugin_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_coverage_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_capture_tests;

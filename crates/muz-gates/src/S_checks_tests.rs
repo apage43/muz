@@ -110,7 +110,6 @@ fn track(id: &str, part: Option<&str>, node: Option<u32>) -> TrackBinding {
         output_bus: "master".into(),
         send_gain_db: 0.0,
         pan: 0.0,
-        mute: false,
         solo: false,
         extra_sends: Vec::new(),
     }
@@ -277,7 +276,7 @@ fn every_acoustic_rule_honours_floor_ceiling_and_window() {
         ),
         (
             "stem_null",
-            stem_null_diff_db(&left, &right, &reference.0, &reference.1),
+            stem_null_diff_db(&left, &right, &reference.0, &reference.1).unwrap(),
             |bound, scope| GateRule::StemNull { bound, scope },
         ),
     ];

@@ -93,6 +93,11 @@ pub enum GraphError {
     },
     /// A range render's progress callback asked it to stop.
     Cancelled,
+    /// A range render's capture sink refused the audio of `output` (it keeps
+    /// the reason, a write that failed for example).
+    CaptureFailed {
+        output: GraphOutput,
+    },
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {
@@ -155,7 +160,7 @@ impl CompiledGraph {
                     prefix_digest: 0,
                     max_interval_frames: 48000,
                 }
-            } else if d.spec.category == DeviceCategory::ExternalPlugin {
+            } else if d.is_external_plugin() {
                 RenderHorizon::OpaqueCachedStem { input_digest: 0 }
             } else if d.spec.type_id == "fx.gain" {
                 RenderHorizon::ExactFiniteHistory { frames: 0 }

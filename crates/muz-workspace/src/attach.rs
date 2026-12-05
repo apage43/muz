@@ -841,26 +841,6 @@ impl From<AttachError> for DaemonRenderError {
     }
 }
 
-/// Runs `request` on `ws` (with `tail_s` and `vocals` as the in-process render would apply
-/// them) in the daemon's worker and reads the captures back.
-pub fn render(
-    session: &mut Session,
-    ws: &CompiledWorkspace,
-    tail_s: Option<f64>,
-    vocals: VocalPolicy,
-    request: &RenderRequest,
-) -> Result<DaemonRender, DaemonRenderError> {
-    render_watched(
-        session,
-        ws,
-        tail_s,
-        vocals,
-        request,
-        muz_render::DEFAULT_SAMPLE_RATE,
-        &|_| true,
-    )
-}
-
 /// The file in a render job's capture directory where the worker publishes its progress.
 ///
 /// It is a telemetry region (`muz_workspace::shm`) with the worker as its writer: `playing`
@@ -911,8 +891,9 @@ pub fn read_render_progress(capture_dir: &Path) -> io::Result<Option<DaemonRende
     }))
 }
 
-/// [`render`], reading the worker's progress while it runs and handing each read to `watch`.
-/// When `watch` returns `false` the render is cancelled: the connection is closed, the daemon
+/// Runs `request` on `ws` (with `tail_s` and `vocals` as the in-process render would apply
+/// them) at `sample_rate` in the daemon's worker and reads the captures back, reading the
+/// worker's progress while it runs and handing each read to `watch`. When `watch` returns `false` the render is cancelled: the connection is closed, the daemon
 /// stops the worker, and the result is [`DaemonRenderError::Cancelled`].
 pub fn render_watched(
     session: &mut Session,
