@@ -3871,19 +3871,58 @@ fn build_session_topology(
                         .unwrap_or(ScoreTick::ZERO);
                     let ramp = c.interp != CurveInterp::Step;
                     let is_smooth = c.interp == CurveInterp::Smooth;
-                    let waypoints: Vec<(ScoreTick, f32, bool)> = c
-                        .points
-                        .iter()
-                        .map(|&(x, y)| {
-                            let t = if c.x_dim == DimHint::Ticks {
-                                x.round() as i64
-                            } else {
-                                (x * CANONICAL_PPQ as f64).round() as i64
-                            };
-                            let y = alias.map_or(y, |a| a.apply(y));
-                            (ScoreTick(base_tick.0 + t), y as f32, ramp)
-                        })
-                        .collect();
+                    // Positions are score time: beats, or plain numbers of beats.
+                    if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
+                        diagnostics.push(automation_diagnostic(
+                            crate::eval::EvalErrorKind::ArgumentUnit {
+                                callee: "automate".to_owned(),
+                                name: "curve position".to_owned(),
+                                expected: "score time (`beats`) or a plain number of beats",
+                                found: c.x_dim.label(),
+                            },
+                            mk,
+                            curve_expr.span,
+                        ));
+                        continue;
+                    }
+                    // Values are read in the parameter's unit, like ramp endpoints.
+                    let mut waypoints: Vec<(ScoreTick, f32, bool)> = Vec::with_capacity(c.points.len());
+                    let mut failed = false;
+                    for &(x, y) in &c.points {
+                        let t = if c.x_dim == DimHint::Ticks {
+                            x.round() as i64
+                        } else {
+                            (x * CANONICAL_PPQ as f64).round() as i64
+                        };
+                        let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
+                            Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
+                        } else {
+                            let v = Value::Num { value: y, dim: c.y_dim };
+                            eval.automation_value(&dev.spec, param, param_name, alias, &v)
+                        };
+                        match value {
+                            Ok(y) if y.is_finite() => waypoints.push((ScoreTick(base_tick.0 + t), y, ramp)),
+                            Ok(_) => {
+                                diagnostics.push(automation_diagnostic(
+                                    crate::eval::EvalErrorKind::AutomationEndpoint {
+                                        found: "a non-finite number",
+                                    },
+                                    mk,
+                                    curve_expr.span,
+                                ));
+                                failed = true;
+                                break;
+                            }
+                            Err(msg) => {
+                                diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
                     let span = TickSpan {
                         start: waypoints.first().map_or(base_tick, |w| w.0),
                         end: waypoints.last().map_or(base_tick, |w| w.0),

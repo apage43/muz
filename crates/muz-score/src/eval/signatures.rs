@@ -470,6 +470,7 @@ mod S_eval_tests {
                 points: vec![(0.0, 0.0)],
                 interp: Default::default(),
                 x_dim: Default::default(),
+                y_dim: Default::default(),
             }),
             _ => Value::num(60.0),
         };
@@ -497,6 +498,7 @@ mod S_eval_tests {
                     points: vec![(0.0, 0.0)],
                     interp: Default::default(),
                     x_dim: Default::default(),
+                    y_dim: Default::default(),
                 }),
             ),
             (STRING_METHODS, Value::Str("text".to_owned())),

@@ -107,6 +107,54 @@ impl DimHint {
     }
 }
 
+/// Dimension of `a <op> b` for two numbers, or `None` when the combination
+/// means nothing (`1s + 1Hz`, `2s * 3dB`, `1 / 2dB`). A plain number takes
+/// the other operand's dimension; a ratio scales one.
+fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
+    use DimHint::{Hz, Pitch, Ratio, Seconds, Semitones};
+    let none = DimHint::None;
+    match op {
+        BinaryOp::Add | BinaryOp::Sub => match (a, b) {
+            _ if a == b => Some(a),
+            (x, y) if y == none => Some(x),
+            (x, y) if x == none => Some(y),
+            (Pitch, Semitones) | (Semitones, Pitch) => Some(Pitch),
+            _ => None,
+        },
+        BinaryOp::Mul => match (a, b) {
+            (x, y) if y == none || y == Ratio => Some(x),
+            (x, y) if x == none || x == Ratio => Some(y),
+            (Hz, Seconds) | (Seconds, Hz) => Some(none),
+            _ => None,
+        },
+        BinaryOp::Div => match (a, b) {
+            _ if a == b => Some(none),
+            (x, y) if y == none || y == Ratio => Some(x),
+            (x, Seconds) if x == none => Some(Hz),
+            (x, Hz) if x == none => Some(Seconds),
+            _ => None,
+        },
+        BinaryOp::Mod => (b == none || b == a).then_some(a),
+        _ => Some(none),
+    }
+}
+
+/// The one dimension shared by every dimensioned entry of `dims` (plain
+/// numbers aside), or the first two that differ.
+fn uniform_dim(dims: impl IntoIterator<Item = DimHint>) -> Result<DimHint, (DimHint, DimHint)> {
+    let mut found = DimHint::None;
+    for d in dims {
+        if d == DimHint::None || d == found {
+            continue;
+        }
+        if found != DimHint::None {
+            return Err((found, d));
+        }
+        found = d;
+    }
+    Ok(found)
+}
+
 /// The numeric dimension a type annotation names; `None` for plain numbers
 /// and for types that are not numbers.
 fn dim_of_type(name: &str) -> DimHint {
@@ -242,7 +290,12 @@ pub enum CurveInterp {
 pub struct CurveVal {
     pub points: Vec<(f64, f64)>,
     pub interp: CurveInterp,
+    /// Dimension of every position. In a score-time curve a position
+    /// written as a plain number is stored in ticks, read as beats.
     pub x_dim: DimHint,
+    /// Dimension of every value; a plain-number value is only mixed with
+    /// dimensions whose stored magnitude it equals (`0`, `-3` with `dB`).
+    pub y_dim: DimHint,
 }
 
 impl CurveVal {
@@ -1760,6 +1813,9 @@ impl Evaluator {
             BinaryOp::Arrow => "->",
             _ => "",
         };
+        // Operands were checked above, so a pair of numbers always has a
+        // result dimension; `true`/`false` carry none.
+        let result_dim = |da: DimHint, db: DimHint| arithmetic_dim(op, da, db).unwrap_or(DimHint::None);
         let mismatch = |lv: &Value, rv: &Value| EvalErrorKind::OperandType {
             op: symbol,
             lhs: lv.type_name(),
@@ -1773,9 +1829,24 @@ impl Evaluator {
             };
             Some((lv.as_f64()?, dim(lv), rv.as_f64()?, dim(rv)))
         };
+        // Arithmetic on two numbers with dimensions must make sense
+        // (`1s + 1Hz`, `c4 + 3s` and `2s * 3dB` are errors); see
+        // `arithmetic_dim`. Code that wants raw magnitudes strips the
+        // dimension with `float(x)` first.
+        if matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+        ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
+            && arithmetic_dim(op, *da, *db).is_none()
+        {
+            return self.fail(EvalErrorKind::DimensionMismatch {
+                function: symbol,
+                lhs: da.label(),
+                rhs: db.label(),
+            });
+        }
         // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`) is an
-        // error; a plain number compares with anything. Arithmetic is not
-        // checked here: library hashes mix dimensions on purpose.
+        // error; a plain number compares with anything.
         if matches!(
             op,
             BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
@@ -1805,7 +1876,7 @@ impl Evaluator {
                 (a, b) => match numbers(&a, &b) {
                     Some((x, da, y, db)) => Ok(Value::Num {
                         value: x + y,
-                        dim: if da != DimHint::None { da } else { db },
+                        dim: result_dim(da, db),
                     }),
                     None => self.fail(mismatch(&a, &b)),
                 },
@@ -1813,7 +1884,7 @@ impl Evaluator {
             BinaryOp::Sub => match numbers(&lv, &rv) {
                 Some((x, da, y, db)) => Ok(Value::Num {
                     value: x - y,
-                    dim: if da != DimHint::None { da } else { db },
+                    dim: result_dim(da, db),
                 }),
                 None => self.fail(mismatch(&lv, &rv)),
             },
@@ -1824,7 +1895,7 @@ impl Evaluator {
                 (a, b) => match numbers(&a, &b) {
                     Some((x, da, y, db)) => Ok(Value::Num {
                         value: x * y,
-                        dim: if da != DimHint::None { da } else { db },
+                        dim: result_dim(da, db),
                     }),
                     None => self.fail(mismatch(&a, &b)),
                 },
@@ -1835,13 +1906,7 @@ impl Evaluator {
                 }
                 Some((x, da, y, db)) => Ok(Value::Num {
                     value: x / y,
-                    dim: if da == db {
-                        DimHint::None
-                    } else if da != DimHint::None {
-                        da
-                    } else {
-                        db
-                    },
+                    dim: result_dim(da, db),
                 }),
                 None => self.fail(mismatch(&lv, &rv)),
             },
@@ -1849,7 +1914,10 @@ impl Evaluator {
                 Some((_, _, y, _)) if y.abs() <= 1e-15 => {
                     self.fail(EvalErrorKind::DivisionByZero { op: "modulo" })
                 }
-                Some((x, _, y, _)) => Ok(Value::num(x.rem_euclid(y))),
+                Some((x, da, y, db)) => Ok(Value::Num {
+                    value: x.rem_euclid(y),
+                    dim: result_dim(da, db),
+                }),
                 None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::Eq => Ok(Value::Bool(lv.eq_val(&rv))),
@@ -2665,9 +2733,14 @@ impl Evaluator {
                         .next()
                         .ok_or_else(|| "`curve.map` requires a function".to_owned())?;
                     let mut pts = Vec::with_capacity(c.points.len());
+                    let mut dims = Vec::with_capacity(c.points.len());
                     for &(x, y) in &c.points {
-                        let mapped = self.invoke_callback(f.clone(), vec![Value::num(y), Value::num(x)])?;
-                        let Some(ny) = mapped.as_f64() else {
+                        let args = vec![
+                            Value::Num { value: y, dim: c.y_dim },
+                            Value::Num { value: x, dim: c.x_dim },
+                        ];
+                        let mapped = self.invoke_callback(f.clone(), args)?;
+                        let Value::Num { value: ny, dim } = mapped else {
                             return self.fail(EvalErrorKind::ArgumentType {
                                 callee: "curve.map".to_owned(),
                                 name: "function result".to_owned(),
@@ -2676,11 +2749,23 @@ impl Evaluator {
                             });
                         };
                         pts.push((x, ny));
+                        dims.push(dim);
                     }
+                    let y_dim = match uniform_dim(dims) {
+                        Ok(d) => d,
+                        Err((lhs, rhs)) => {
+                            return self.fail(EvalErrorKind::DimensionMismatch {
+                                function: "curve.map",
+                                lhs: lhs.label(),
+                                rhs: rhs.label(),
+                            });
+                        }
+                    };
                     Ok(Value::curve(CurveVal {
                         points: pts,
                         interp: c.interp,
                         x_dim: c.x_dim,
+                        y_dim,
                     }))
                 }
                 other => Err(format!("curve method `{other}` is not implemented")),
@@ -3402,29 +3487,64 @@ impl Evaluator {
         // 3. Curves
         match name {
             "curve" => {
-                let mut pts = Vec::new();
-                let mut x_dim = DimHint::None;
+                let mut raw = Vec::new();
                 if let Some(Value::List(items)) = pos.first() {
                     for it in items.iter() {
                         let point = match it {
-                            Value::List(pair) if pair.len() == 2 => {
-                                pair[0].as_f64().zip(pair[1].as_f64())
-                            }
+                            Value::List(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
+                                (Value::Num { value: x, dim: dx }, Value::Num { value: y, dim: dy }) => {
+                                    Some((*x, *dx, *y, *dy))
+                                }
+                                _ => None,
+                            },
                             _ => None,
                         };
-                        let Some((x, y)) = point else {
+                        let Some(point) = point else {
                             let kind = wrong_type(name, "point", "a `[position, value]` pair", it);
                             return self.fail(kind);
                         };
-                        if let Value::List(pair) = it
-                            && let Value::Num { dim, .. } = &pair[0]
-                            && x_dim == DimHint::None
-                        {
-                            x_dim = *dim;
-                        }
-                        pts.push((x, y));
+                        raw.push(point);
                     }
                 }
+                // Every position, and every value, shares one dimension. A
+                // plain position in a score-time curve is beats; a plain value
+                // beside times is ambiguous (seconds or milliseconds?).
+                let x_dim = match uniform_dim(raw.iter().map(|p| p.1)) {
+                    Ok(d) => d,
+                    Err((lhs, rhs)) => return self.fail(EvalErrorKind::DimensionMismatch {
+                        function: "curve",
+                        lhs: lhs.label(),
+                        rhs: rhs.label(),
+                    }),
+                };
+                let y_dim = match uniform_dim(raw.iter().map(|p| p.3)) {
+                    Ok(d) => d,
+                    Err((lhs, rhs)) => return self.fail(EvalErrorKind::DimensionMismatch {
+                        function: "curve",
+                        lhs: lhs.label(),
+                        rhs: rhs.label(),
+                    }),
+                };
+                if matches!(y_dim, DimHint::Seconds | DimHint::Ticks)
+                    && raw.iter().any(|p| p.3 == DimHint::None && p.2 != 0.0)
+                {
+                    return self.fail(EvalErrorKind::DimensionMismatch {
+                        function: "curve",
+                        lhs: y_dim.label(),
+                        rhs: DimHint::None.label(),
+                    });
+                }
+                let pts: Vec<(f64, f64)> = raw
+                    .iter()
+                    .map(|&(x, dx, y, _)| {
+                        let x = if x_dim == DimHint::Ticks && dx == DimHint::None {
+                            x * CANONICAL_PPQ as f64
+                        } else {
+                            x
+                        };
+                        (x, y)
+                    })
+                    .collect();
                 let interp_str = pos
                     .get(1)
                     .or_else(|| named.get("interp"))
@@ -3447,6 +3567,7 @@ impl Evaluator {
                     points: pts,
                     interp,
                     x_dim,
+                    y_dim,
                 }));
             }
             "curve_value" => {
@@ -3473,6 +3594,38 @@ impl Evaluator {
             "curve_add" | "curve_mul" => {
                 if let (Some(Value::Curve(a)), Some(b)) = (pos.first(), pos.get(1)) {
                     let is_add = name == "curve_add";
+                    let op = if is_add { BinaryOp::Add } else { BinaryOp::Mul };
+                    let (b_x_dim, b_y_dim) = match b {
+                        Value::Curve(bc) => (bc.x_dim, bc.y_dim),
+                        Value::Num { dim, .. } => (a.x_dim, *dim),
+                        _ => (a.x_dim, DimHint::None),
+                    };
+                    let mismatch = |lhs: DimHint, rhs: DimHint| EvalErrorKind::DimensionMismatch {
+                        function: if is_add { "curve_add" } else { "curve_mul" },
+                        lhs: lhs.label(),
+                        rhs: rhs.label(),
+                    };
+                    let Ok(x_dim) = uniform_dim([a.x_dim, b_x_dim]) else {
+                        return self.fail(mismatch(a.x_dim, b_x_dim));
+                    };
+                    let Some(y_dim) = arithmetic_dim(op, a.y_dim, b_y_dim) else {
+                        return self.fail(mismatch(a.y_dim, b_y_dim));
+                    };
+                    // Plain positions beside score time are beats.
+                    let in_x_dim = |c: &CurveVal| -> CurveVal {
+                        let mut c = c.clone();
+                        if x_dim == DimHint::Ticks && c.x_dim == DimHint::None {
+                            for p in &mut c.points {
+                                p.0 *= CANONICAL_PPQ as f64;
+                            }
+                        }
+                        c
+                    };
+                    let a = &in_x_dim(a);
+                    let b = &match b {
+                        Value::Curve(bc) => Value::curve(in_x_dim(bc)),
+                        other => other.clone(),
+                    };
                     let mut xs: Vec<f64> = a.points.iter().map(|p| p.0).collect();
                     if let Value::Curve(bc) = b {
                         xs.extend(bc.points.iter().map(|p| p.0));
@@ -3493,7 +3646,8 @@ impl Evaluator {
                     return Ok(Value::curve(CurveVal {
                         points: pts,
                         interp: a.interp,
-                        x_dim: a.x_dim,
+                        x_dim,
+                        y_dim,
                     }));
                 }
                 return Ok(Value::Null);
@@ -6136,8 +6290,6 @@ fn splitmix64(state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Fills `{}` and `{:.N}` placeholders of `template` with `args`, in order.
-/// `{{` and `}}` are literal braces.
 /// A curve's breakpoints as `[[x, y], ...]`, the value of `curve.points`.
 fn curve_points_value(c: &CurveVal) -> Value {
     Value::list(
@@ -6149,7 +6301,10 @@ fn curve_points_value(c: &CurveVal) -> Value {
                         value: *x,
                         dim: c.x_dim,
                     },
-                    Value::num(*y),
+                    Value::Num {
+                        value: *y,
+                        dim: c.y_dim,
+                    },
                 ])
             })
             .collect(),
@@ -6172,6 +6327,8 @@ fn lenient_field(value: &Value, field: &str) -> Option<Value> {
     }
 }
 
+/// Fills `{}` and `{:.N}` placeholders of `template` with `args`, in order.
+/// `{{` and `}}` are literal braces.
 fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKind> {
     let malformed = |found: &'static str| EvalErrorKind::ArgumentType {
         callee: "format".to_owned(),
