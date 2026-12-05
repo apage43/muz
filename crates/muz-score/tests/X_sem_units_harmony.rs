@@ -224,7 +224,7 @@ fn patch_arguments_are_range_checked_against_their_declared_type() {
     let d = expect_code(&src, "E0347");
     assert_eq!(d.span.start as usize, src.find("28").unwrap(), "{d:#?}");
     assert!(d.message.contains("between 0 and 1"), "{}", d.message);
-    let src = format!("{ROUTED}{TONE}track t = p -> tone(cutoff = 30kHz) -> master\n");
+    let src = format!("{ROUTED}{TONE}track t = p -> tone(cutoff = -5Hz) -> master\n");
     expect_code(&src, "E0347");
     // In range, a sub-audio modulation rate included.
     ok(&format!(

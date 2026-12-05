@@ -161,12 +161,9 @@ fn a_magnitude_of_score_time_is_a_number_of_beats() {
 
 #[test]
 fn a_range_error_shows_its_bounds_as_written() {
-    let src = format!(
-        "{ROUTED}patch tone(dt: Time = 10ms) : Instrument {{\nnode o = osc.saw(note.freq)\nout stereo(o)\n}}\n\
-         track t = p -> tone(dt = 20s) -> master\n"
-    );
+    let src = format!("{ROUTED}track t = p -> synth.studio(resonance = 40) -> master\n");
     let d = expect_code(&src, "E0347");
-    assert!(d.message.contains("between 0.0005 and 10"), "{}", d.message);
+    assert!(d.message.contains("between 0.1 and 30"), "{}", d.message);
 }
 
 // ------------------------------------------------- pattern values and meters

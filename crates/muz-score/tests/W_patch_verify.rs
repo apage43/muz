@@ -103,23 +103,17 @@ fn W_patch_verify_fx_patch_calls_compile_their_instances() {
 
 #[test]
 fn W_patch_verify_call_site_delay_longer_than_the_cap_is_E0246_at_the_argument() {
-    // `t` itself is inside its `Time` range; the buffer it asks for is not.
     let body = "patch slap(t: Time = 50ms) : Fx {\n  \
-                node d = delay.read(t, max_s = t * 2)\n  \
+                node d = delay.read(t, max_s = t)\n  \
                 delay.write(d, audio.in_l, feedback = 0.0, damping = 0.0)\n  \
                 out stereo(audio.in_l + d, audio.in_r + d)\n}\n\
-                track t = q -> synth.studio() -> slap(t = 6s) -> master\n";
+                track t = q -> synth.studio() -> slap(t = 30s) -> master\n";
     let errs = errors(body);
     assert_eq!(errs.len(), 1, "{errs:#?}");
     assert_eq!(errs[0].code, "E0246", "{errs:#?}");
     assert!(errs[0].message.starts_with("patch `slap`:"), "{errs:#?}");
     // The error sits in the patch body, so it is reported at the call.
-    assert_eq!(errs[0].span.start, at(body, "slap(t = 6s)"), "{errs:#?}");
-    // A call-site value past the declared type's range is E0347 at the argument.
-    let body = body.replace("t = 6s", "t = 30s");
-    let errs = errors(&body);
-    assert_eq!(errs[0].code, "E0347", "{errs:#?}");
-    assert_eq!(errs[0].span.start, at(&body, "30s"), "{errs:#?}");
+    assert_eq!(errs[0].span.start, at(body, "slap(t = 30s)"), "{errs:#?}");
 }
 
 #[test]

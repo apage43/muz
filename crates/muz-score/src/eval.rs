@@ -5970,11 +5970,14 @@ impl Evaluator {
                 valid: valid(),
             });
         }
-        // A value outside a parameter's range would be clamped by the engine
-        // or a host, so `gain_db = 500dB` is a typo, not +24 dB. A patch
-        // parameter's range is the scale its declared type gives it
-        // (`muz_sema::compile_patch`), checked the same way.
+        // A value outside a catalogue parameter's range would be clamped by
+        // the engine, so `gain_db = 500dB` is a typo, not +24 dB. A patch
+        // parameter's scale is a nominal knob range, not a limit: its values
+        // are checked against the range its declared type can mean when the
+        // patch instance is compiled (`muz_sema::compile_patch_instance`).
+        let catalogued = self.builtins.contains_key(&spec.type_id);
         let bounds = match param.scale {
+            _ if !catalogued => None,
             muz_types::ParamScale::Linear { min, max } => Some((min, max)),
             muz_types::ParamScale::LogHz { min_hz, max_hz } => Some((min_hz, max_hz)),
             muz_types::ParamScale::Decibel { min_db, max_db } => Some((min_db, max_db)),
