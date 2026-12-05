@@ -153,3 +153,131 @@ fn import_refuses_what_it_cannot_write() {
         Err(PartImportError::OutsideForm { .. })
     ));
 }
+
+/// One track of quarter notes on beats 0 to 9, with the given tempo and
+/// meter events.
+fn take(tempo: Vec<SmfTempo>, meters: Vec<SmfMeter>) -> SmfImport {
+    let beat = |b: i64| ScoreTick(b * CANONICAL_PPQ);
+    SmfImport {
+        format: 1,
+        ticks_per_beat: 960,
+        tempo,
+        meters,
+        tracks: vec![SmfTrack {
+            index: 0,
+            notes: (0..10)
+                .map(|b| SmfNote {
+                    channel: 0,
+                    key: 60,
+                    velocity: 0.8,
+                    start: beat(b),
+                    end: beat(b + 1),
+                })
+                .collect(),
+            ..SmfTrack::default()
+        }],
+        issues: Vec::new(),
+    }
+}
+
+fn import_issues(smf: &SmfImport, spine: &str) -> Vec<PartImportIssue> {
+    import_part(
+        smf,
+        &compile(spine),
+        &PartImportOptions {
+            part: "lead",
+            track: None,
+        },
+    )
+    .unwrap()
+    .issues
+}
+
+/// The file's tempo and meter are compared with the piece's wherever either
+/// changes, and a file without a tempo or time signature plays at the
+/// Standard MIDI File defaults (120 bpm, 4/4).
+#[test]
+fn tempo_and_meter_differences_are_reported_wherever_they_begin() {
+    let at = |beats: i64| ScoreTick(beats * CANONICAL_PPQ);
+    let tempo = |bpm: f64| SmfTempo {
+        at: at(0),
+        micros_per_beat: (60e6 / bpm) as u32,
+    };
+    // No tempo event: the file plays at 120 bpm, the piece at 100.
+    assert_eq!(
+        import_issues(&take(Vec::new(), Vec::new()), SPINE),
+        [PartImportIssue::Tempo {
+            at: at(0),
+            file_bpm: 120.0,
+        }]
+    );
+    // The same tempo at the start: nothing to report.
+    assert!(import_issues(&take(vec![tempo(100.0)], Vec::new()), SPINE).is_empty());
+    // The piece slows down in `b`; the file does not.
+    let slower = SPINE.replace("tempo 100bpm", "tempo 100bpm, b: 80bpm");
+    assert_eq!(
+        import_issues(&take(vec![tempo(100.0)], Vec::new()), &slower),
+        [PartImportIssue::Tempo {
+            at: at(8),
+            file_bpm: 100.0,
+        }]
+    );
+    // The piece is in 3/4 from `b`; the file stays in 4/4.
+    let waltz = SPINE.replace("meter 4/4", "meter 4/4, b: 3/4");
+    assert_eq!(
+        import_issues(&take(vec![tempo(100.0)], Vec::new()), &waltz),
+        [PartImportIssue::Meter {
+            at: at(8),
+            beats: 4,
+            unit: 4,
+        }]
+    );
+    // The file starts in 3/4 and turns to 4/4 where the piece turns to 3/4.
+    let meter = |beats: i64, n: u8| SmfMeter {
+        at: at(beats),
+        beats: n,
+        unit: 4,
+    };
+    assert_eq!(
+        import_issues(
+            &take(vec![tempo(100.0)], vec![meter(0, 3), meter(8, 4)]),
+            &waltz
+        ),
+        [
+            PartImportIssue::Meter {
+                at: at(0),
+                beats: 3,
+                unit: 4,
+            },
+            PartImportIssue::Meter {
+                at: at(8),
+                beats: 4,
+                unit: 4,
+            },
+        ]
+    );
+}
+
+/// The lens writer lays a section out in one bar length, so a section whose
+/// meter changes inside it is refused as a typed write error, not written
+/// on the wrong bars.
+#[test]
+fn a_meter_change_inside_a_section_is_refused() {
+    let mixed = SPINE.replace("meter 4/4", "meter 4/4, a#1 [bar 2]: 3/4");
+    let result = import_part(
+        &take(Vec::new(), Vec::new()),
+        &compile(&mixed),
+        &PartImportOptions {
+            part: "lead",
+            track: None,
+        },
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(PartImportError::Write { section, error: muz_score::LensEditError::SpanNotBarAligned { .. } })
+                if section == "a#1"
+        ),
+        "{result:?}"
+    );
+}

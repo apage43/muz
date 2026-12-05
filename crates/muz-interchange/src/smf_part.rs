@@ -167,6 +167,63 @@ fn piece_bpm(spine: &FormSpine, at: ScoreTick) -> Option<f64> {
     }
 }
 
+/// Where the file's tempo or meter differs from the piece's: compared at the
+/// start, at every change in the file and at every change in the piece, with
+/// the Standard MIDI File defaults (120 bpm, 4/4) before the file's first
+/// event. A difference is reported where it begins.
+fn tempo_and_meter_issues(
+    smf: &SmfImport,
+    spine: &FormSpine,
+    form_end: ScoreTick,
+    issues: &mut Vec<PartImportIssue>,
+) {
+    let mut points: Vec<ScoreTick> = vec![ScoreTick::ZERO];
+    points.extend(smf.tempo.iter().map(|t| t.at));
+    points.extend(smf.meters.iter().map(|m| m.at));
+    for section in &spine.sections {
+        points.push(section.span.start);
+        points.extend(section.meter_changes.iter().map(|(at, _)| *at));
+    }
+    points.retain(|&at| at >= ScoreTick::ZERO && at < form_end);
+    points.sort();
+    points.dedup();
+
+    let mut tempo_before = None;
+    let mut meter_before = None;
+    for at in points {
+        let file_bpm = smf
+            .tempo
+            .iter()
+            .rfind(|t| t.at <= at)
+            .map_or(SMF_DEFAULT_BPM, |t| t.bpm());
+        let piece = piece_bpm(spine, at);
+        let now = (file_bpm, piece);
+        if piece.is_none_or(|bpm| (bpm - file_bpm).abs() > 1e-3) && tempo_before != Some(now) {
+            issues.push(PartImportIssue::Tempo { at, file_bpm });
+        }
+        tempo_before = Some(now);
+
+        let (beats, unit) = smf
+            .meters
+            .iter()
+            .rfind(|m| m.at <= at)
+            .map_or(SMF_DEFAULT_METER, |m| (m.beats, m.unit));
+        let piece = section_at(spine, at).map(|s| s.meter_from(at));
+        let now = (beats, unit, piece);
+        let differs = piece
+            .is_none_or(|m| u16::from(m.beats) != u16::from(beats) || u16::from(m.unit) != unit);
+        if differs && meter_before != Some(now) {
+            issues.push(PartImportIssue::Meter { at, beats, unit });
+        }
+        meter_before = Some(now);
+    }
+}
+
+/// The tempo a Standard MIDI File plays at before its first tempo event.
+const SMF_DEFAULT_BPM: f64 = 120.0;
+/// The meter a Standard MIDI File is in before its first time signature.
+const SMF_DEFAULT_METER: (u8, u16) = (4, 4);
+
 fn section_at(spine: &FormSpine, at: ScoreTick) -> Option<&SectionSpine> {
     spine
         .sections
@@ -233,30 +290,7 @@ pub fn import_part(
         .cloned()
         .map(PartImportIssue::Read)
         .collect();
-    for tempo in &smf.tempo {
-        if tempo.at < form_end
-            && piece_bpm(spine, tempo.at).is_none_or(|bpm| (bpm - tempo.bpm()).abs() > 1e-3)
-        {
-            issues.push(PartImportIssue::Tempo {
-                at: tempo.at,
-                file_bpm: tempo.bpm(),
-            });
-        }
-    }
-    for meter in &smf.meters {
-        let piece = section_at(spine, meter.at).map(|s| s.meter_from(meter.at));
-        if meter.at < form_end
-            && piece.is_none_or(|m| {
-                u16::from(m.beats) != u16::from(meter.beats) || u16::from(m.unit) != meter.unit
-            })
-        {
-            issues.push(PartImportIssue::Meter {
-                at: meter.at,
-                beats: meter.beats,
-                unit: meter.unit,
-            });
-        }
-    }
+    tempo_and_meter_issues(smf, spine, form_end, &mut issues);
 
     let mut sorted: Vec<&SmfNote> = track.notes.iter().collect();
     sorted.sort_by_key(|n| (n.start, n.key));
