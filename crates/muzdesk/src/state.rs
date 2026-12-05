@@ -1367,6 +1367,10 @@ pub struct DeskState {
     pub desk_jobs_in_flight: usize,
     /// Status line of the desk worker's running command (applying, compiling, updating).
     pub desk_progress: Option<String>,
+    /// Fader and pan source values as they were before a refresh (an apply elsewhere, a source
+    /// change before staging) moved them, until the next source is installed: a fader still
+    /// at its earlier source value is untouched and follows the installed source.
+    pub source_values_before_refresh: SourceValues,
     pub live: LiveBindings,
     pub engine: Option<EngineHandle>,
     pub watcher: Option<WorkspaceWatcher>,
@@ -1767,6 +1771,7 @@ impl DeskState {
             desk_worker,
             desk_jobs_in_flight: 0,
             desk_progress: None,
+            source_values_before_refresh: SourceValues::new(),
             live,
             engine: None,
             watcher: None,
@@ -2117,6 +2122,14 @@ impl DeskState {
             else {
                 continue;
             };
+            // The first refresh since the last install keeps the value the fader was installed
+            // with, which tells an untouched fader from a moved one at the next install.
+            self.source_values_before_refresh
+                .entry((strip.id.clone(), "gain_db".into()))
+                .or_insert(strip.default_gain_db);
+            self.source_values_before_refresh
+                .entry((strip.id.clone(), "pan".into()))
+                .or_insert(strip.default_pan);
             strip.default_gain_db = new.default_gain_db;
             strip.default_pan = new.default_pan;
             for p in &mut strip.params {
@@ -2711,10 +2724,16 @@ impl DeskState {
                 {
                     ns.mute = old.mute;
                     ns.solo = old.solo;
-                    if (old.gain_db - old.default_gain_db).abs() > 1e-4 {
+                    let installed = |param: &str, shown: f32| {
+                        self.source_values_before_refresh
+                            .get(&(old.id.clone(), param.to_owned()))
+                            .copied()
+                            .unwrap_or(shown)
+                    };
+                    if (old.gain_db - installed("gain_db", old.default_gain_db)).abs() > 1e-4 {
                         ns.gain_db = old.gain_db;
                     }
-                    if (old.pan - old.default_pan).abs() > 1e-4 {
+                    if (old.pan - installed("pan", old.default_pan)).abs() > 1e-4 {
                         ns.pan = old.pan;
                     }
                     for np in &mut ns.params {
@@ -2735,6 +2754,8 @@ impl DeskState {
                 }
             }
         }
+
+        self.source_values_before_refresh.clear();
 
         // The worker stages moves from the source the desk shows.
         self.send_desk_command(DeskCommand::SourceShown(Box::new(stamp)), None);

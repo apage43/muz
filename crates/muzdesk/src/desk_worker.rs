@@ -172,6 +172,11 @@ pub struct DeskWorkerCore {
     compile_target: Option<PathBuf>,
     scanner: Option<CollabScanner>,
     source: Option<SourceStamp>,
+    /// Without a project folder: the workspace this worker's last in-memory apply produced.
+    /// Nothing else changes that source while the worker lives (opening a piece replaces the
+    /// worker), so the next apply builds on it even when the desk sent its command before the
+    /// previous result reached it.
+    memory: Option<CompiledWorkspace>,
 }
 
 impl DeskWorkerCore {
@@ -186,6 +191,7 @@ impl DeskWorkerCore {
             compile_target,
             scanner,
             source,
+            memory: None,
         }
     }
 
@@ -533,7 +539,8 @@ impl DeskWorkerCore {
             ..ApplyOutcome::default()
         };
         progress("Applying edit…".into());
-        let mut ws = workspace;
+        let base = self.memory.take().unwrap_or(workspace);
+        let mut ws = base.clone();
         let mut applied = Vec::new();
         for rec in records {
             let mut trial = ws.clone();
@@ -546,6 +553,7 @@ impl DeskWorkerCore {
             }
         }
         if applied.is_empty() {
+            self.memory = Some(base);
             return out;
         }
         progress("Compiling the updated source…".into());
@@ -553,10 +561,12 @@ impl DeskWorkerCore {
             Ok(compiled) => {
                 let prepared = Box::new(PreparedSource::prepare(compiled));
                 self.source = Some(prepared.stamp.clone());
+                self.memory = Some(prepared.workspace.clone());
                 out.applied = applied.into_iter().map(|(u, s)| (u, s, 0)).collect();
                 out.source = Some(Ok(prepared));
             }
             Err(e) => {
+                self.memory = Some(base);
                 // Nothing is applied when the result does not compile.
                 for (ulid, _) in applied {
                     out.failed
