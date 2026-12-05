@@ -222,3 +222,83 @@ fn W_patch_verify_imported_scalars_resolve_in_signal_and_constant_positions() {
         );
     }
 }
+
+/// A computed table may read a patch-local constant `let`; only signals are refused.
+#[test]
+fn W_patch_verify_computed_tables_read_local_constants() {
+    // `k` is also read as a signal, so it is a constant `let`, not a table `let`.
+    let patch = |k: &str| {
+        format!(
+            "fn pts(k) = [[-1.0, 0.0 - k], [1.0, k]]\n\
+             patch p(amt: Float = 0.5) : Instrument {{\n  \
+             let k = {k}\n  let t = pts(k)\n  \
+             out stereo(shape(osc.sine(note.freq), t) * k)\n}}\n"
+        )
+    };
+    for k in ["0.3", "amt * 0.6"] {
+        let ws = ok(&format!("{}track t = q -> p() -> master\n", patch(k)));
+        let p = &programs(&ws, "t.")[0];
+        assert!(
+            (p.shape_tables[0][1][1] - 0.3).abs() < 1e-6,
+            "{k}: {:?}",
+            p.shape_tables
+        );
+    }
+    let ws = ok(&format!(
+        "{}track t = q -> p(amt = 0.25) -> master\n",
+        patch("amt * 0.6")
+    ));
+    assert!((programs(&ws, "t.")[0].shape_tables[0][1][1] - 0.15).abs() < 1e-6);
+    // The parameter reaches the table through the constant, so it is fixed.
+    let errs = errors(&format!(
+        "{}track t = q -> p() -> master\n\
+         automate t.instrument.amt = curve([[0beats, 0.1], [2beats, 0.9]])\n",
+        patch("amt * 0.6")
+    ));
+    assert!(errs.iter().any(|d| d.code == "E0244"), "{errs:#?}");
+}
+
+/// A computed table that reads another one depends on that one's parameters, and on its
+/// signals: the signal is reported once, at the table that reads it.
+#[test]
+fn W_patch_verify_computed_tables_read_through_other_tables() {
+    let pre = "fn pts(k) = [[-1.0, 0.0 - k], [1.0, k]]\nfn twice(t) = map(t, fn(p) => [p[0], p[1] * 2])\n";
+    let errs = errors(&format!(
+        "{pre}patch p(amt: Float = 0.25) : Instrument {{\n  \
+         let t = pts(amt)\n  let u = twice(t)\n  \
+         out stereo(shape(osc.sine(note.freq), u))\n}}\n\
+         track t = q -> p() -> master\n\
+         automate t.instrument.amt = curve([[0beats, 0.1], [2beats, 0.9]])\n"
+    ));
+    assert!(errs.iter().any(|d| d.code == "E0244"), "{errs:#?}");
+    let ws = ok(&format!(
+        "{pre}patch p(amt: Float = 0.25) : Instrument {{\n  \
+         let t = pts(amt)\n  let u = twice(t)\n  \
+         out stereo(shape(osc.sine(note.freq), u))\n}}\n\
+         track t = q -> p(amt = 0.2) -> master\n"
+    ));
+    assert_eq!(
+        programs(&ws, "t.")[0].shape_tables,
+        vec![vec![[-1.0, -0.4], [1.0, 0.4]]]
+    );
+    let body = format!(
+        "{pre}patch p() : Instrument {{\n  node s = osc.sine(1Hz)\n  \
+         let t = pts(s)\n  let u = twice(t)\n  \
+         out stereo(shape(s, u))\n}}\n\
+         track t = q -> p() -> master\n"
+    );
+    let errs = errors(&body);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].code, "E0248", "{errs:#?}");
+    assert_eq!(errs[0].span.start, at(&body, "s)\n  let u"));
+    // A runtime value read through a `let` that only the table reads.
+    let body = format!(
+        "{pre}patch p() : Instrument {{\n  let a = note.freq * 2\n  let t = pts(a)\n  \
+         out stereo(shape(osc.sine(note.freq), t))\n}}\n\
+         track t = q -> p() -> master\n"
+    );
+    let errs = errors(&body);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].code, "E0248", "{errs:#?}");
+    assert_eq!(errs[0].span.start, at(&body, "note.freq * 2"));
+}

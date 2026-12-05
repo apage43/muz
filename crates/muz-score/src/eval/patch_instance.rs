@@ -9,7 +9,7 @@ use muz_sema::{
     CompiledPatch, ComputedTable, DimType, PatchInstance, PatchInstanceValue,
     compile_patch_instance, computed_tables, patch_diagnostic_code, referenced_roots, table_lets,
 };
-use muz_syntax::{ExprKind, PatchDecl};
+use muz_syntax::{ExprKind, PatchDecl, Stmt};
 use muz_types::{ByteSpan, Diagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -177,6 +177,7 @@ impl Evaluator {
                 if let Some(ct) = by_span.get(&span_key(ld.value.span)) {
                     // A table that reads a signal is reported by the patch compiler.
                     if ct.signals.is_empty() {
+                        self.eval_patch_constants(source, ct, &mut locals)?;
                         let v = self.computed_table_value(source, ct, &locals, &instance_key)?;
                         extern_data
                             .computed_tables
@@ -197,6 +198,7 @@ impl Evaluator {
                 .iter()
                 .filter(|c| c.let_name.is_none() && c.signals.is_empty())
             {
+                self.eval_patch_constants(source, ct, &mut locals)?;
                 let v = self.computed_table_value(source, ct, &locals, &instance_key)?;
                 extern_data
                     .computed_tables
@@ -215,6 +217,30 @@ impl Evaluator {
             &mut diags,
         );
         Ok((compiled, diags))
+    }
+
+    /// Evaluates into `locals` the patch-local constant `let`s that the computed table
+    /// `ct` reads (`let k = amt * 2`), in source order, each once.
+    fn eval_patch_constants(
+        &mut self,
+        source: &PatchSource,
+        ct: &ComputedTable<'_>,
+        locals: &mut BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        for name in &ct.constants {
+            if locals.contains_key(name) {
+                continue;
+            }
+            let Some(ld) = source.decl.stmts.iter().find_map(|s| match s {
+                Stmt::Let(ld) if ld.name.name == *name => Some(ld),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let v = self.eval_in_module(&source.module, &ld.value, locals)?;
+            locals.insert(name.clone(), v);
+        }
+        Ok(())
     }
 
     /// The value of the computed table `ct` of `source` for the instance whose parameter

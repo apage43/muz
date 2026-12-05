@@ -137,12 +137,19 @@ pub struct ComputedTable<'a> {
     pub expr: &'a Expr,
     /// The patch-local `let` it is the value of, if any.
     pub let_name: Option<&'a str>,
-    /// Patch parameters the call reads; they are fixed when the patch is compiled.
+    /// Patch parameters the call reads, directly or through the tables and constants it
+    /// reads; they are fixed when the patch is compiled.
     pub params: BTreeSet<String>,
     /// Patch-local table `let`s the call reads, by name.
     pub tables: BTreeSet<String>,
-    /// Patch-local signals (`node`s and non-table `let`s) the call reads. A table cannot
-    /// depend on a signal (E0248), so the caller should not evaluate such a call.
+    /// Patch-local constant `let`s the call reads, directly or through other tables and
+    /// constants, in source order: `let`s whose value reads only parameters, module names
+    /// and earlier constants (`let k = amt * 2`). The caller evaluates them first.
+    pub constants: Vec<String>,
+    /// Signals the call reads (`node`s, `let`s that read one, `note.*` and the other
+    /// runtime values), directly or through the tables it reads, each with the span where
+    /// it is read. A table cannot depend on a signal (E0248), so the caller should not
+    /// evaluate such a call.
     pub signals: Vec<(String, ByteSpan)>,
 }
 
@@ -1536,8 +1543,8 @@ struct PatchLowerer<'a> {
     delay_writes: BTreeMap<u16, Vec<ByteSpan>>,
     local_table_exprs: BTreeMap<String, Expr>,
     /// Computed tables of this patch by call span: (parameters read, signals read).
-    computed_info: BTreeMap<(u32, u32), (BTreeSet<String>, Vec<(String, ByteSpan)>)>,
-    /// Computed tables already reported as reading a signal.
+    computed_info: BTreeMap<(u32, u32), ComputedInfo>,
+    /// Spans of the signal reads already reported as E0248.
     computed_reported: BTreeSet<(u32, u32)>,
 }
 
@@ -3411,8 +3418,9 @@ impl<'a> PatchLowerer<'a> {
         let (params, signals) = self.computed_info.get(&key).cloned().unwrap_or_default();
         self.compile_time_params.extend(params);
         if !signals.is_empty() {
-            if self.computed_reported.insert(key) {
-                for (name, span) in signals {
+            // Each read is reported once, also when several tables read it.
+            for (name, span) in signals {
+                if self.computed_reported.insert((span.start, span.end)) {
                     self.report(PatchErrorKind::TableReadsSignal { name }, span);
                 }
             }
@@ -3922,8 +3930,12 @@ fn collect_expr_ident_uses(
                 };
                 let arg_name = arg.name.as_ref().map(|n| n.name.as_str());
                 if is_table_arg(&path, this_pos, arg_name) {
-                    if let ExprKind::Ident(id) = &arg.value.kind {
-                        table_uses.insert(id.clone());
+                    match &arg.value.kind {
+                        ExprKind::Ident(id) => {
+                            table_uses.insert(id.clone());
+                        }
+                        ExprKind::Call { .. } => computed_table_uses(&arg.value, table_uses),
+                        _ => {}
                     }
                     continue;
                 }
@@ -4034,6 +4046,18 @@ fn expr_contains_stateful_op(expr: &Expr) -> bool {
     }
 }
 
+/// The names a computed table `call` reads count as table uses: they are evaluated with
+/// the table when the patch is compiled (another table, or a constant).
+fn computed_table_uses(call: &Expr, table_uses: &mut BTreeSet<String>) {
+    if let ExprKind::Call { args, .. } = &call.kind {
+        for a in args {
+            walk_free_idents(&a.value, &mut Vec::new(), &mut |name, _| {
+                table_uses.insert(name.to_owned());
+            });
+        }
+    }
+}
+
 /// Identifies `let` statements inside a `patch` whose bindings are used exclusively
 /// in compile-time table positions (`shape(..., points)`, `wavetable(frames, ...)`,
 /// `zone_reader(zones, ...)`, `env.mseg(attack, release, ...)`).
@@ -4055,8 +4079,12 @@ fn collect_table_only_let_indices(stmts: &[Stmt], out_expr: Option<&Expr>) -> BT
                 signal_uses.remove(name);
                 if is_table_only && !expr_contains_stateful_op(&ld.value) {
                     table_let_indices.insert(idx);
-                    if let ExprKind::Ident(rhs_id) = &ld.value.kind {
-                        table_uses.insert(rhs_id.clone());
+                    match &ld.value.kind {
+                        ExprKind::Ident(rhs_id) => {
+                            table_uses.insert(rhs_id.clone());
+                        }
+                        ExprKind::Call { .. } => computed_table_uses(&ld.value, &mut table_uses),
+                        _ => {}
                     }
                 } else {
                     collect_expr_ident_uses(&ld.value, &mut table_uses, &mut signal_uses);
@@ -4111,36 +4139,53 @@ pub fn table_lets(patch: &PatchDecl) -> Vec<&LetDecl> {
 /// results in [`PatchExternData::computed_tables`].
 pub fn computed_tables(patch: &PatchDecl) -> Vec<ComputedTable<'_>> {
     let indices = collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
-    let params: BTreeSet<&str> = patch.params.iter().map(|p| p.name.name.as_str()).collect();
-    let mut tables: BTreeSet<&str> = BTreeSet::new();
-    let mut signals: BTreeSet<&str> = BTreeSet::new();
-    for (i, stmt) in patch.stmts.iter().enumerate() {
-        match stmt {
-            Stmt::Let(ld) if indices.contains(&i) => {
-                tables.insert(ld.name.name.as_str());
-            }
-            Stmt::Let(ld) => {
-                signals.insert(ld.name.name.as_str());
-            }
-            Stmt::Node(ns) => {
-                signals.insert(ns.name.name.as_str());
-            }
-            _ => {}
-        }
-    }
+    let mut scope = TableScope {
+        params: patch.params.iter().map(|p| p.name.name.as_str()).collect(),
+        // A `node` may be read before its statement (feedback), so all are known first.
+        signals: patch
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Node(ns) => Some(ns.name.name.as_str()),
+                _ => None,
+            })
+            .collect(),
+        reads: BTreeMap::new(),
+    };
     let mut out = Vec::new();
     for (i, stmt) in patch.stmts.iter().enumerate() {
-        if let Stmt::Let(ld) = stmt
-            && indices.contains(&i)
-            && matches!(ld.value.kind, ExprKind::Call { .. })
-        {
-            out.push(describe_computed(
-                &ld.value,
-                Some(ld.name.name.as_str()),
-                &params,
-                &tables,
-                &signals,
-            ));
+        let Stmt::Let(ld) = stmt else { continue };
+        let name = ld.name.name.as_str();
+        let ct = scope.describe(&ld.value, Some(name));
+        if indices.contains(&i) {
+            scope.reads.insert(
+                name,
+                Reads {
+                    table: true,
+                    params: ct.params.clone(),
+                    constants: ct.constants.clone(),
+                    signals: ct.signals.clone(),
+                },
+            );
+            if matches!(ld.value.kind, ExprKind::Call { .. }) {
+                out.push(ct);
+            }
+        } else if ct.signals.is_empty() && ct.tables.is_empty() {
+            // A `let` of parameters, module names and earlier constants, such as
+            // `let k = amt * 2`: a computed table may read it.
+            let mut constants = ct.constants;
+            constants.push(name.to_owned());
+            scope.reads.insert(
+                name,
+                Reads {
+                    table: false,
+                    params: ct.params,
+                    constants,
+                    signals: Vec::new(),
+                },
+            );
+        } else {
+            scope.signals.insert(name);
         }
     }
     let mut inline = Vec::new();
@@ -4157,12 +4202,71 @@ pub fn computed_tables(patch: &PatchDecl) -> Vec<ComputedTable<'_>> {
     if let Some(e) = &patch.out_expr {
         collect_inline_table_calls(e, &mut inline);
     }
-    out.extend(
-        inline
-            .into_iter()
-            .map(|e| describe_computed(e, None, &params, &tables, &signals)),
-    );
+    out.extend(inline.into_iter().map(|e| scope.describe(e, None)));
     out
+}
+
+/// (parameters read, signals read) of a computed table; see [`ComputedTable`].
+type ComputedInfo = (BTreeSet<String>, Vec<(String, ByteSpan)>);
+
+/// What a patch-local table or constant `let` reads, with everything it reads in turn.
+struct Reads {
+    table: bool,
+    params: BTreeSet<String>,
+    /// Constant `let`s read, in source order; the `let` itself last when it is one.
+    constants: Vec<String>,
+    /// Signals read, directly or through other tables, where they are read.
+    signals: Vec<(String, ByteSpan)>,
+}
+
+/// The bindings of a patch body as computed tables see them.
+struct TableScope<'a> {
+    params: BTreeSet<&'a str>,
+    /// `node`s and `let`s whose value is a signal.
+    signals: BTreeSet<&'a str>,
+    /// Table and constant `let`s so far.
+    reads: BTreeMap<&'a str, Reads>,
+}
+
+impl TableScope<'_> {
+    /// What `expr` reads: parameters, tables, constants and signals, through the tables
+    /// and constants it reads. Names the patch does not bind (module bindings, functions)
+    /// are the caller's.
+    fn describe<'e>(&self, expr: &'e Expr, let_name: Option<&'e str>) -> ComputedTable<'e> {
+        let mut ct = ComputedTable {
+            expr,
+            let_name,
+            params: BTreeSet::new(),
+            tables: BTreeSet::new(),
+            constants: Vec::new(),
+            signals: Vec::new(),
+        };
+        walk_free_idents(expr, &mut Vec::new(), &mut |name, span| {
+            if self.params.contains(name) {
+                ct.params.insert(name.to_owned());
+            } else if let Some(r) = self.reads.get(name) {
+                if r.table {
+                    ct.tables.insert(name.to_owned());
+                }
+                ct.params.extend(r.params.iter().cloned());
+                for c in &r.constants {
+                    if !ct.constants.contains(c) {
+                        ct.constants.push(c.clone());
+                    }
+                }
+                for s in &r.signals {
+                    if !ct.signals.contains(s) {
+                        ct.signals.push(s.clone());
+                    }
+                }
+            } else if self.signals.contains(name)
+                || matches!(name, "note" | "audio" | "song" | "tempo" | "sample_rate")
+            {
+                ct.signals.push((name.to_owned(), span));
+            }
+        });
+        ct
+    }
 }
 
 /// Names `patch` reads that it does not bind itself: module bindings, imported module
@@ -4332,30 +4436,4 @@ fn walk_stmt_free_idents(stmt: &Stmt, bound: &mut Vec<String>, f: &mut impl FnMu
         Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => walk_free_idents(e, bound, f),
         Stmt::Return(None, _) => {}
     }
-}
-
-fn describe_computed<'a>(
-    expr: &'a Expr,
-    let_name: Option<&'a str>,
-    params: &BTreeSet<&str>,
-    tables: &BTreeSet<&str>,
-    signals: &BTreeSet<&str>,
-) -> ComputedTable<'a> {
-    let mut ct = ComputedTable {
-        expr,
-        let_name,
-        params: BTreeSet::new(),
-        tables: BTreeSet::new(),
-        signals: Vec::new(),
-    };
-    walk_free_idents(expr, &mut Vec::new(), &mut |name, span| {
-        if params.contains(name) {
-            ct.params.insert(name.to_owned());
-        } else if tables.contains(name) {
-            ct.tables.insert(name.to_owned());
-        } else if signals.contains(name) {
-            ct.signals.push((name.to_owned(), span));
-        }
-    });
-    ct
 }
