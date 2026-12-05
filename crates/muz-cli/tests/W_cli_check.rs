@@ -1,0 +1,182 @@
+//! `mz check` presentation: underlined spans, each warning once, values and
+//! limits with units, assertion messages, rule counts, and JSON that keeps
+//! non-finite measurements.
+
+#![allow(non_snake_case)]
+
+mod W_cli_common;
+
+use W_cli_common::{Project, count, piece};
+
+const TONE: &str = "c4:q e4:q g4:q c5:q";
+
+#[test]
+fn diagnostics_underline_the_whole_span() {
+    let p = Project::new();
+    let src = piece("under", TONE, "check 1 > 0 \"stray\"\n");
+    p.write("under.mz", &src);
+    let run = p.mz(&["check", "under.mz"]);
+    assert!(!run.ok);
+    let line = "check 1 > 0 \"stray\"";
+    let token = "\"stray\"";
+    let col = line.find(token).unwrap();
+    let expected = format!("   | {}{}", " ".repeat(col), "^".repeat(token.len()));
+    assert!(
+        run.stderr.lines().any(|l| l == expected),
+        "no `{expected}` in:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn each_warning_is_printed_once() {
+    let p = Project::new();
+    // A short bar (W0301) and a rule that cannot run on a synth (a check warning).
+    let src = piece("twice", "c4:q e4:q", "check lead: overrun\n");
+    p.write("twice.mz", &src);
+    let run = p.mz(&["check", "twice.mz"]);
+    assert!(run.ok, "{}", run.all());
+    assert_eq!(count(&run.all(), "warning[W0301]"), 1, "{}", run.all());
+    assert_eq!(
+        count(&run.all(), "warning[check:sample.overrun]"),
+        1,
+        "{}",
+        run.all()
+    );
+    assert!(run.stdout.contains("has no `sampler.zones` instrument"));
+
+    // `--json` carries them as rows and leaves stderr alone.
+    let json = p.mz(&["check", "--json", "twice.mz"]);
+    assert!(json.ok);
+    assert_eq!(count(&json.stderr, "W0301"), 0, "{}", json.stderr);
+    assert_eq!(count(&json.stdout, "\"compile.W0301\""), 1);
+}
+
+#[test]
+fn failures_print_values_and_limits_with_units() {
+    let p = Project::new();
+    let src = piece(
+        "units",
+        "[c4 e4]:h g4:h",
+        "check lead: monophonic, range(< 60)\n",
+    );
+    p.write("units.mz", &src);
+    let run = p.mz(&["check", "units.mz"]);
+    assert!(!run.ok);
+    let out = run.all();
+    assert!(!out.contains("Some("), "{out}");
+    assert!(
+        out.contains(
+            "error[check:monophonic]: target `lead` failed: value 1.84 beats, limit 0 beats"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "error[check:range]: target `lead` failed: value G4 (MIDI 67), limit C4 (MIDI 60)"
+        ),
+        "{out}"
+    );
+    // Each failing rule is located in the source.
+    assert!(out.contains("  --> units.mz:14:13"), "{out}");
+    assert!(out.contains("  --> units.mz:14:25"), "{out}");
+}
+
+#[test]
+fn a_failed_assertion_prints_its_message_and_both_sides() {
+    let p = Project::new();
+    let src = piece(
+        "assert",
+        TONE,
+        "let xs = [1, 2, 3]\ncheck len(xs) > 5, \"need more points\"\n",
+    );
+    p.write("assert.mz", &src);
+    let run = p.mz(&["check", "assert.mz"]);
+    assert!(!run.ok);
+    assert!(
+        run.stdout
+            .contains("error[check:assert]: need more points: `3 > 5` is false"),
+        "{}",
+        run.all()
+    );
+    assert_eq!(count(&run.all(), "need more points: "), 1);
+}
+
+#[test]
+fn the_summary_counts_rules_not_declarations() {
+    let p = Project::new();
+    let src = piece(
+        "rules",
+        TONE,
+        "check lead: monophonic, range(40 .. 90)\ncheck master: lufs(< -6LUFS), true_peak(< -1dBTP), crest(< 30dB)\ncheck 1 < 2\n",
+    );
+    p.write("rules.mz", &src);
+    let run = p.mz(&["check", "rules.mz"]);
+    assert!(run.ok, "{}", run.all());
+    assert!(run.stdout.contains("6 check rules)"), "{}", run.stdout);
+}
+
+#[test]
+fn json_keeps_non_finite_measurements_and_baselines_read_them_back() {
+    let p = Project::new();
+    // Rests only: the render is silent, so its loudness is not a number.
+    let src = piece("silent", "r:w", "");
+    p.write("silent.mz", &src);
+    let run = p.mz(&["check", "--audio", "--json", "silent.mz"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&run.stdout).expect(&run.all());
+    let lufs = rows
+        .iter()
+        .find(|r| r["gate_id"] == "telemetry.lufs")
+        .expect("lufs row");
+    assert_eq!(lufs["value"], "-inf", "{lufs}");
+    let mid_side = rows
+        .iter()
+        .find(|r| r["gate_id"] == "telemetry.mid_side_db")
+        .expect("mid/side row");
+    assert_eq!(mid_side["value"], "NaN", "{mid_side}");
+    // Rows keep the metric's field order.
+    let first = run.stdout.find("\"gate_id\"").unwrap();
+    assert!(first < run.stdout.find("\"value\"").unwrap());
+
+    let text = p.mz(&["check", "--audio", "silent.mz"]);
+    assert!(
+        text.stdout.contains("| telemetry.lufs | -inf LUFS |")
+            && text.stdout.contains("| telemetry.lra | NaN |"),
+        "{}",
+        text.stdout
+    );
+
+    let saved = p.mz(&["check", "--save-baseline", "base.json", "silent.mz"]);
+    assert!(saved.ok, "{}", saved.all());
+    let again = p.mz(&["check", "--baseline", "base.json", "silent.mz"]);
+    assert!(again.ok, "{}", again.all());
+    // A finite row compares; a non-finite one cannot and says so.
+    assert!(
+        again.stdout.contains("| -240.00 dBTP | +0.00 dBTP |"),
+        "{}",
+        again.stdout
+    );
+    assert!(
+        again.stdout.contains("| NaN | NaN | - |"),
+        "{}",
+        again.stdout
+    );
+}
+
+#[test]
+fn lra_honours_a_floor_and_a_window() {
+    let p = Project::new();
+    for (name, rule) in [("floor", "lra(> 6LU)"), ("window", "lra(6LU .. 9LU)")] {
+        let src = piece(name, "c4:w", &format!("check master: {rule}\n"));
+        p.write(&format!("{name}.mz"), &src);
+        let run = p.mz(&["check", "--audio", &format!("{name}.mz")]);
+        assert!(!run.ok, "`{rule}` passed:\n{}", run.all());
+        let row = run
+            .stdout
+            .lines()
+            .find(|l| l.contains("| lra |"))
+            .unwrap_or_else(|| panic!("no lra row:\n{}", run.stdout));
+        assert!(row.starts_with("| FAIL |"), "`{rule}`: {row}");
+        assert!(row.ends_with("| 6.00 LU |"), "`{rule}`: {row}");
+    }
+}

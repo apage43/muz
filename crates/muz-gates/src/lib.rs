@@ -11,11 +11,13 @@
 //! in `muz-cli` and `docs/`.
 
 pub mod acoustic;
+pub mod presentation;
 pub mod prosody;
 mod samples;
 mod zones;
 
 pub use acoustic::{AudioMeasurements, DB_FLOOR, stem_null_diff_db};
+pub use presentation::{GateUnit, metric_unit};
 pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, word_syllables};
 pub use samples::sample_seconds;
 

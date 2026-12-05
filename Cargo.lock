@@ -2271,6 +2271,7 @@ dependencies = [
  "muz-types",
  "muz-workspace",
  "muzdesk",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
