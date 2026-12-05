@@ -105,9 +105,19 @@ pub struct InstrumentProfile {
     /// Per-note expression lanes (`EXPRESSION_LANES` indices) the instrument consumes,
     /// ascending; `None` for hosted plugins, which receive every lane.
     pub expression_lanes: Option<Vec<u16>>,
+    /// The articulation keyswitches of an SFZ program (each region's `sw_last` inside its
+    /// `sw_lokey..sw_hikey`), ascending; empty for every other instrument.
+    pub keyswitches: Vec<u8>,
 }
 
 impl InstrumentProfile {
+    /// Whether a keyswitch (a per-note `ks` value or a keyswitch event) at `key` selects an
+    /// articulation. Any other key selects none: on a keyswitched program the notes after it
+    /// are silent until a declared key is struck, and on any other instrument it does nothing.
+    pub fn keyswitch_selects(&self, key: u8) -> bool {
+        self.keyswitches.contains(&key)
+    }
+
     /// The lanes of `used` this instrument ignores, ascending and without repeats.
     pub fn unconsumed_lanes(&self, used: impl IntoIterator<Item = u16>) -> Vec<u16> {
         let Some(consumed) = &self.expression_lanes else {
@@ -131,6 +141,7 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         return Ok(InstrumentProfile {
             coverage: None,
             expression_lanes: Some(patch_expression_lanes(patch)),
+            keyswitches: Vec::new(),
         });
     }
     let type_id = instance.spec.type_id.as_str();
@@ -171,6 +182,7 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         return Ok(InstrumentProfile {
             coverage: Some(SfzKernel::program_coverage(&program)),
             expression_lanes: Some(SfzKernel::program_lanes(&program)),
+            keyswitches: sfz_program_keyswitches(&program),
         });
     }
     let coverage = match type_id {
@@ -200,7 +212,32 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
     Ok(InstrumentProfile {
         coverage,
         expression_lanes: lanes,
+        keyswitches: Vec::new(),
     })
+}
+
+/// The articulation keyswitches of a parsed SFZ program, ascending.
+fn sfz_program_keyswitches(program: &sfz_parse::Program) -> Vec<u8> {
+    let mut keys: Vec<u8> = program
+        .regions
+        .iter()
+        .filter_map(|region| region_switch(&region.ops))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// A region's `sw_last`, when it lies inside its `sw_lokey..sw_hikey` (as the engine reads it).
+fn region_switch(ops: &sfz_parse::Opcodes) -> Option<u8> {
+    let key = |k: &str| {
+        ops.get(k)
+            .map(String::as_str)
+            .filter(|v| *v != "-1")
+            .and_then(sfz_parse::key)
+    };
+    key("sw_last")
+        .filter(|k| (key("sw_lokey").unwrap_or(0)..=key("sw_hikey").unwrap_or(127)).contains(k))
 }
 
 /// Keys a parsed SFZ program can answer: each key-triggered region's key and velocity range,
@@ -211,9 +248,7 @@ pub(crate) fn sfz_program_coverage(program: &sfz_parse::Program) -> KeyCoverage 
         let op = |k: &str| region.ops.get(k).map(String::as_str);
         let key = |k: &str| op(k).filter(|v| *v != "-1").and_then(sfz_parse::key);
         let vel = |k: &str, d: u8| op(k).and_then(|v| v.parse::<u8>().ok()).unwrap_or(d);
-        if let Some(k) = key("sw_last")
-            && (key("sw_lokey").unwrap_or(0)..=key("sw_hikey").unwrap_or(127)).contains(&k)
-        {
+        if let Some(k) = region_switch(&region.ops) {
             ranges.push(KeyCoverage::key(k));
         }
         let on_cc = region
