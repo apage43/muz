@@ -202,17 +202,18 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> St
     out
 }
 
-/// What a host sends for the clip of `track`, at absolute frames: notes and
-/// their expressions, channel controllers and pitch bend.
+/// What a host sends for the clip of `track`, at absolute frames of `rate`:
+/// notes and their expressions, channel controllers and pitch bend.
 pub(super) fn host_events(
     ws: &CompiledWorkspace,
     project: &Element,
     track: &str,
+    rate: u32,
 ) -> Vec<(usize, Muz2EventKind)> {
     let spine = &ws.topology.spine;
     let frame = |beats: f64| {
         let tick = ScoreTick((beats * CANONICAL_PPQ as f64).round() as i64);
-        (spine.ticks_to_seconds(tick).0 * f64::from(RATE)).round() as usize
+        (spine.ticks_to_seconds(tick).0 * f64::from(rate)).round() as usize
     };
     let mut tracks = Vec::new();
     project.find("Track", &mut tracks);
@@ -401,7 +402,7 @@ fn replay(
             .find(|d| d.attrs["name"] == format!("{track}.instrument"))
             .unwrap();
         let state_path = &instrument.all("State").next().unwrap().attrs["path"];
-        let events = host_events(ws, &project, track);
+        let events = host_events(ws, &project, track, RATE);
         let rendered = hosted(&read_entry(&archive, state_path), &events);
         let reference = native(ws, part, track, renumber);
         super::assert_null(&rendered, &reference);

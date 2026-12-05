@@ -15,8 +15,6 @@ use muz_render::{
 use muz_score::{CompiledWorkspace, compile_source_str};
 use std::path::Path;
 
-const RATE: u32 = 48_000;
-
 /// A patch instrument through a built-in insert, a patch effect and the
 /// track fader (gain and pan); a built-in instrument through a compressor and
 /// its fader into a bus with its own insert; the master bus with an insert.
@@ -100,6 +98,7 @@ const ALIGNED: &[usize] = &[512, 1024, 256];
 /// Runs `input` (silence for an instrument) through one exported device in
 /// host blocks of the lengths `blocks` cycles through.
 fn host_device(
+    rate: u32,
     archive: &Path,
     device: &Element,
     kind: Muz2PluginKind,
@@ -109,7 +108,7 @@ fn host_device(
     blocks: &[usize],
 ) -> Stereo {
     let state = &device.all("State").next().unwrap().attrs["path"];
-    let mut plugin = Muz2ClapInstance::new(kind, RATE).unwrap();
+    let mut plugin = Muz2ClapInstance::new(kind, rate).unwrap();
     plugin
         .load_state(&read_entry(archive, state))
         .unwrap_or_else(|e| panic!("`{}` does not load: {e}", device.attrs["name"]));
@@ -137,6 +136,7 @@ fn host_device(
 /// A channel's device chain as a host runs it: the instrument (when the
 /// channel plays notes) then each insert.
 fn host_channel(
+    rate: u32,
     ws: &CompiledWorkspace,
     archive: &Path,
     project: &Element,
@@ -151,11 +151,15 @@ fn host_channel(
     for (i, device) in devices.iter().enumerate() {
         let instrument = i == 0 && signal.is_none();
         let (kind, events) = if instrument {
-            (Muz2PluginKind::Instrument, host_events(ws, project, name))
+            (
+                Muz2PluginKind::Instrument,
+                host_events(ws, project, name, rate),
+            )
         } else {
             (Muz2PluginKind::Fx, Vec::new())
         };
         signal = Some(host_device(
+            rate,
             archive,
             device,
             kind,
@@ -188,6 +192,17 @@ fn residual_db(a: &Stereo, b: &Stereo) -> f64 {
 
 #[test]
 fn every_exported_channel_nulls_against_the_render_stems() {
+    chain_nulls(48_000);
+}
+
+/// The same at another host rate: the plugin renders at the rate the host
+/// gives it, as the engine renders at the rate it is asked for.
+#[test]
+fn the_chain_nulls_at_a_44k1_host_rate() {
+    chain_nulls(44_100);
+}
+
+fn chain_nulls(rate: u32) {
     let ws = compile_source_str("chain.mz", PIECE).unwrap_or_else(|d| panic!("{d:#?}"));
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("chain.dawproject");
@@ -209,7 +224,7 @@ fn every_exported_channel_nulls_against_the_render_stems() {
         &ws,
         ensure_renderable_topology(&ws),
         &PrepareOptions {
-            sample_rate: RATE,
+            sample_rate: rate,
             ..PrepareOptions::default()
         },
     )
@@ -235,7 +250,7 @@ fn every_exported_channel_nulls_against_the_render_stems() {
         let mut keys_bus_in: Stereo = [vec![0.; frames], vec![0.; frames]];
         let mut master_in: Stereo = [vec![0.; frames], vec![0.; frames]];
         for (track, bus) in [("line_trk", None), ("pad_trk", Some("keys_bus"))] {
-            let hosted = host_channel(&ws, &archive, &project, track, None, frames, blocks);
+            let hosted = host_channel(rate, &ws, &archive, &project, track, None, frames, blocks);
             // Instrument, inserts and fader, sample for sample.
             let stem = stereo(&rendered.stems[track]);
             let db = residual_db(&hosted, &stem);
@@ -253,6 +268,7 @@ fn every_exported_channel_nulls_against_the_render_stems() {
             mix_into(sum, &hosted, channel_gain(&project, track));
         }
         let keys_bus = host_channel(
+            rate,
             &ws,
             &archive,
             &project,
@@ -269,6 +285,7 @@ fn every_exported_channel_nulls_against_the_render_stems() {
             channel_gain(&project, "keys_bus"),
         );
         let master = host_channel(
+            rate,
             &ws,
             &archive,
             &project,
