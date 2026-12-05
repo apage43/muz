@@ -7,8 +7,9 @@ use crate::binding::{
 };
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
-    ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
+    ClosureBody, CurveInterp, CurveVal, DEEP_EVAL_STACK_BYTES, DeviceVal, DimHint, Evaluator,
+    KitPadSourceVal, KitPadVal, PatternNote, PatternVal, Value, record_to_sample_zone,
+    resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
@@ -596,7 +597,35 @@ enum PassOutcome {
 /// Section end used while measuring a piece without `form`: nothing is cut.
 const OPEN_END: ScoreTick = ScoreTick(i64::MAX / 4);
 
+/// Compiles on a thread with [`DEEP_EVAL_STACK_BYTES`] of stack, so `.mz`
+/// recursion may nest [`crate::eval::DEEP_CALL_LIMIT`] calls and runaway recursion ends in a
+/// diagnostic instead of overflowing the caller's stack.
 fn compile_loaded_sources_with_imports(
+    root_dir: PathBuf,
+    target_path: PathBuf,
+    loaded_files: Vec<PathBuf>,
+    sources: BTreeMap<PathBuf, String>,
+    import_map: BTreeMap<(PathBuf, String), PathBuf>,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    let spawned = std::thread::Builder::new()
+        .name("mz-eval".to_owned())
+        .stack_size(DEEP_EVAL_STACK_BYTES)
+        .spawn({
+            let target_path = target_path.clone();
+            move || compile_on_this_thread(root_dir, target_path, loaded_files, sources, import_map)
+        });
+    match spawned {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(e) => Err(vec![io_diag(
+            &target_path,
+            format!("could not start the evaluation thread: {e}"),
+        )]),
+    }
+}
+
+fn compile_on_this_thread(
     root_dir: PathBuf,
     target_path: PathBuf,
     loaded_files: Vec<PathBuf>,
@@ -1632,6 +1661,8 @@ fn compile_pass(
 
     // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
     let mut eval = Evaluator::new(root_dir.to_path_buf());
+    // `compile_loaded_sources_with_imports` runs this on a deep-stack thread.
+    eval.use_deep_stack();
     // Track, bus and part ids of every loaded file are routing names from the
     // start, so forward and cross-file references resolve.
     for (_, analysis) in &analyses {

@@ -37,7 +37,19 @@ pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use modifiers::{Arg, MODIFIER_NAMES};
 use signatures::Sig;
 
-const MAX_EVAL_DEPTH: usize = 128;
+/// Function calls and expression levels one evaluation may nest on an
+/// ordinary thread (a test thread has 2 MiB of stack).
+const DEFAULT_CALL_LIMIT: usize = 64;
+const DEFAULT_EXPR_LIMIT: usize = 256;
+/// Function calls one evaluation may nest on a thread with
+/// [`DEEP_EVAL_STACK_BYTES`] of stack, where the compiler evaluates. A call
+/// takes up to about 20 KiB of stack and five to seven expression levels.
+pub const DEEP_CALL_LIMIT: usize = 5_000;
+/// Expression levels one evaluation may nest on the deep thread: a recursion
+/// is stopped by the call limit first, an absurdly nested expression by this.
+const DEEP_EXPR_LIMIT: usize = 80_000;
+/// Stack of the thread the compiler evaluates on.
+pub const DEEP_EVAL_STACK_BYTES: usize = 512 << 20;
 /// Most copies `pattern.repeat(n)` and `pattern * n` make.
 const MAX_REPEAT: f64 = 100_000.0;
 
@@ -1172,7 +1184,14 @@ pub struct Evaluator {
     pub warnings: Vec<Diagnostic>,
     pub next_group_id: u64,
     part_patterns_by_name: BTreeMap<String, Rc<PatternVal>>,
+    /// Nesting of the expressions and calls being evaluated.
     depth: usize,
+    /// Nesting of the function calls being evaluated.
+    call_depth: usize,
+    /// Most nested function calls and expression levels allowed; see
+    /// [`Evaluator::use_deep_stack`].
+    call_limit: usize,
+    expr_limit: usize,
     /// Declared track, bus and part ids (plus `master`). A bare identifier that
     /// is not bound but names one of these evaluates to its routing name.
     routing_symbols: BTreeSet<String>,
@@ -1210,6 +1229,9 @@ impl Evaluator {
             next_group_id: 1,
             part_patterns_by_name: BTreeMap::new(),
             depth: 0,
+            call_depth: 0,
+            call_limit: DEFAULT_CALL_LIMIT,
+            expr_limit: DEFAULT_EXPR_LIMIT,
             routing_symbols: BTreeSet::from(["master".to_owned()]),
             text_only: false,
             pending_error: None,
@@ -1218,6 +1240,14 @@ impl Evaluator {
             builtin_modifier_first: false,
             patch_param_dims: BTreeMap::new(),
         }
+    }
+
+    /// Allows the nesting that fits a thread with [`DEEP_EVAL_STACK_BYTES`]
+    /// of stack ([`DEEP_CALL_LIMIT`] calls). Call only on such a thread; the
+    /// default limits fit an ordinary one.
+    pub fn use_deep_stack(&mut self) {
+        self.call_limit = DEEP_CALL_LIMIT;
+        self.expr_limit = DEEP_EXPR_LIMIT;
     }
 
     /// Declares a track, bus or part id so that forward and cross-file routing
@@ -1638,8 +1668,11 @@ impl Evaluator {
             self.entry_module = self.current_module.clone();
             self.entry_call_sites.clear();
         }
-        if self.depth >= MAX_EVAL_DEPTH {
-            return Err("maximum recursion depth exceeded in `.mz` evaluator".to_owned());
+        if self.depth >= self.expr_limit {
+            return self.fail(EvalErrorKind::RecursionLimit {
+                function: String::new(),
+                limit: self.expr_limit,
+            });
         }
         self.depth += 1;
         let result = self.eval_expr_inner(expr, locals);
@@ -2677,8 +2710,11 @@ impl Evaluator {
     ) -> Result<Value, String> {
         match callee {
             Value::Closure(cl) => {
-                if self.depth >= MAX_EVAL_DEPTH {
-                    return Err("maximum recursion depth exceeded".to_owned());
+                if self.call_depth >= self.call_limit {
+                    return self.fail(EvalErrorKind::RecursionLimit {
+                        function: callee_name.to_owned(),
+                        limit: self.call_limit,
+                    });
                 }
                 if pos.len() > cl.params.len() {
                     return self.fail(EvalErrorKind::TooManyArguments {
@@ -2712,9 +2748,11 @@ impl Evaluator {
                     self.entry_call_sites.clear();
                 }
                 self.depth += 1;
+                self.call_depth += 1;
                 let prev_mod = std::mem::replace(&mut self.current_module, cl.module_key.clone());
                 let res = self.invoke_closure_body(callee_name, &cl, &pos, &named);
                 self.current_module = prev_mod;
+                self.call_depth -= 1;
                 self.depth -= 1;
                 res
             }

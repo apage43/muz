@@ -196,6 +196,14 @@ pub enum EvalErrorKind {
     NotAModifier {
         found: &'static str,
     },
+    /// More nested function calls than the evaluator allows: runaway recursion,
+    /// or an expression nested deeper than evaluation can follow.
+    RecursionLimit {
+        /// The function being entered when the limit was reached; empty when the
+        /// limit was the nesting of one expression.
+        function: String,
+        limit: usize,
+    },
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -239,6 +247,7 @@ impl EvalErrorKind {
             Self::DeviceRole { .. } => "E0351",
             Self::ZoneWithoutPath { .. } => "E0352",
             Self::NotAModifier { .. } => "E0353",
+            Self::RecursionLimit { .. } => "E0357",
             Self::Other => return None,
         })
     }
@@ -465,6 +474,12 @@ impl EvalErrorKind {
             Self::NotAModifier { found } => {
                 format!("`with` expects a modifier, found a {found} value")
             }
+            Self::RecursionLimit { function, limit } if function.is_empty() => {
+                format!("expression nested more than {limit} levels deep")
+            }
+            Self::RecursionLimit { function, limit } => format!(
+                "calling `{function}` would nest more than {limit} function calls; a recursion that never reaches its base case?"
+            ),
             Self::Other => String::new(),
         }
     }
