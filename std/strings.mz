@@ -116,7 +116,7 @@ fn harp_body(mix = 1.0, gain_db = 0dB) = body("harp", mix, gain_db)
 fn sympathy_ir(open_midis, partials = 6, t60_base = 4.2, stiffness_b = 0.00014, rolloff = 1.25, taps = 96000) {
   let modes = flatten(map(open_midis, fn(m) => {
     let f0 = midi_to_hz(m)
-    let pitch_t60 = t60_base * pow(220.0 / max(f0, 32.0), 0.35)
+    let pitch_t60 = t60_base * pow(220.0 / max(f0, 32Hz), 0.35)
     map(range(1, partials + 1), fn(k) => {
       let fk = f0 * k * sqrt(1.0 + stiffness_b * k * k)
       let t60 = max(0.25, pitch_t60 / pow(k, 0.72))

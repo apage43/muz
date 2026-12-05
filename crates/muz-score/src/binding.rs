@@ -51,9 +51,27 @@ pub enum BindIssue {
         part: String,
         /// Where the block was lowered, as a phrase: "section `a#1`", "the form".
         place: String,
+        /// The bars written: the bars of the notation when they are known.
         written_bars: u32,
         place_bars: u32,
         notes_lost: bool,
+    },
+    /// A pattern value written in bars of one meter, placed where the bars
+    /// have another, after its notes changed too much to lay it out again.
+    PatternBarsMisaligned {
+        part: String,
+        place: String,
+        /// The first bar (from 1) that no longer starts on a bar of the place.
+        bar: u32,
+        /// The meter the value's bars were laid out in.
+        written_in: Meter,
+    },
+    /// A bar of a pattern value that fitted the meter it was written in but
+    /// is longer than the bar of the place it lands on.
+    PatternBarOverfull {
+        part: String,
+        place: String,
+        bar: crate::eval::OverfullBar,
     },
     /// One part is declared with two different voice modes.
     ConflictingVoiceModes {
@@ -227,6 +245,8 @@ impl BindIssue {
             Self::LyricNotEnglish { .. } => "W0315",
             Self::AutomationValue { .. } => "E0388",
             Self::DuplicatePartPlacement { .. } => "W0316",
+            Self::PatternBarsMisaligned { .. } => "W0317",
+            Self::PatternBarOverfull { .. } => "W0301",
         }
     }
 
@@ -304,8 +324,34 @@ impl BindIssue {
                 } else {
                     "the extra bars hold no notes"
                 };
+                if written_bars > place_bars {
+                    format!(
+                        "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}; {effect}"
+                    )
+                } else {
+                    format!(
+                        "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}, but some are longer than their meter and run past its end; {effect}"
+                    )
+                }
+            }
+            Self::PatternBarsMisaligned {
+                part,
+                place,
+                bar,
+                written_in,
+            } => format!(
+                "part `{part}`: the pattern was written in {}/{} bars and its bar {bar} no longer starts on a bar of {place}, whose meter differs; place the pattern before changing its timing, or write it for that meter",
+                written_in.beats, written_in.unit
+            ),
+            Self::PatternBarOverfull { part, place, bar } => {
+                let beats = |ticks: i64| beats_text(ticks as f64 / CANONICAL_PPQ as f64);
                 format!(
-                    "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}; {effect}"
+                    "part `{part}`: bar {} of the pattern lasts {} quarter-note beats but the {}/{} bar of {place} it lands on holds {}; everything after it starts late",
+                    bar.bar,
+                    beats(bar.length),
+                    bar.meter.beats,
+                    bar.meter.unit,
+                    beats(bar.holds),
                 )
             }
             Self::ConflictingVoiceModes {
@@ -1207,6 +1253,33 @@ impl DepGraph {
         let mut n = self.needs.get(key).cloned().unwrap_or_default();
         n.lets.remove(key);
         n
+    }
+
+    /// Whether the free names of some expressions in `module` read a `let` in
+    /// `failed` (directly or through functions) or a part in `missing`: such
+    /// expressions are not evaluated, since the failure is reported already.
+    pub fn blocked(
+        &self,
+        scopes: &Scopes,
+        module: &str,
+        free: &FreeVars,
+        failed: &BTreeSet<NodeKey>,
+        missing: &BTreeSet<String>,
+    ) -> bool {
+        let mut parts = BTreeSet::new();
+        let mut nodes = BTreeSet::new();
+        for name in free.names.keys() {
+            scopes.resolve(module, name, &mut parts, &mut nodes);
+        }
+        parts.iter().any(|p| missing.contains(p))
+            || nodes.iter().any(|n| {
+                failed.contains(n)
+                    || self.lets_read_by(n).any(|d| failed.contains(d))
+                    || self
+                        .needs
+                        .get(n)
+                        .is_some_and(|needs| needs.parts.iter().any(|p| missing.contains(p)))
+            })
     }
 
     /// What the free names of some expressions in `module` wait for.

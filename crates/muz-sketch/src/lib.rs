@@ -1348,7 +1348,7 @@ mod tests {
             ("chorus#1".into(), "poly_synth".into()),
             LocalTonalScope {
                 local_meter: Some(Meter { beats: 7, unit: 8 }),
-                local_harmony: vec![(ScoreTick(0), bm7)],
+                local_harmony: vec![(ScoreTick(0), Some(bm7))],
             },
         );
         FormSpine {
@@ -1364,7 +1364,7 @@ mod tests {
                 },
                 meter: Meter { beats: 4, unit: 4 },
                 tempo: TempoCurve::ConstantBpm(124.0),
-                harmony: vec![(ScoreTick(0), em7), (ScoreTick(bar), cmaj7)],
+                harmony: vec![(ScoreTick(0), Some(em7)), (ScoreTick(bar), Some(cmaj7))],
                 meter_changes: Vec::new(),
             }],
             part_overrides,

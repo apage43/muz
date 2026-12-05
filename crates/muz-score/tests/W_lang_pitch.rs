@@ -69,17 +69,22 @@ fn a_plain_number_beside_score_time_is_beats() {
     assert_eq!(num("let d = 3beats % 2"), (BEAT, DimHint::Ticks));
     assert_eq!(num("let d = 2 / 1beats"), (2.0, DimHint::None));
     assert_eq!(num("let d = 1beats * 2"), (2.0 * BEAT, DimHint::Ticks));
-    assert_eq!(num("let d = max(1beats, 2)"), (2.0 * BEAT, DimHint::Ticks));
-    assert_eq!(num("let d = min(3, 2beats)"), (2.0 * BEAT, DimHint::Ticks));
+    // Comparisons and min/max never mix score time with a plain number
+    // (DESIGN 37): write the unit.
     assert_eq!(
-        num("let d = clamp(5beats, 1, 4)"),
+        num("let d = max(1beats, 2beats)"),
+        (2.0 * BEAT, DimHint::Ticks)
+    );
+    assert_eq!(
+        num("let d = clamp(5beats, 1beats, 4beats)"),
         (4.0 * BEAT, DimHint::Ticks)
     );
-    assert!(matches!(value("let d = 2beats > 1"), Value::Bool(true)));
-    assert!(matches!(value("let d = 2beats < 3"), Value::Bool(true)));
-    assert!(matches!(value("let d = 2beats == 2"), Value::Bool(true)));
     assert!(matches!(
-        value("let d = span(score { | c4:w | }) == 4"),
+        value("let d = 2beats > 1beats"),
+        Value::Bool(true)
+    ));
+    assert!(matches!(
+        value("let d = span(score { | c4:w | }) == 4beats"),
         Value::Bool(true)
     ));
 }

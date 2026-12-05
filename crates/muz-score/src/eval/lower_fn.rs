@@ -991,7 +991,7 @@ impl Lowering {
                 dim,
             });
         }
-        if da != DimHint::None && db != DimHint::None && da != db {
+        if super::comparable_dim(da, db).is_none() {
             return mismatch(ev, self);
         }
         let fop = match op {
@@ -1431,13 +1431,22 @@ impl Lowering {
                 };
                 Ok(Sym::Num { node, dim })
             }
-            "float" | "num" => {
+            // The magnitude in the unit the value is written in: score time
+            // in beats, never raw ticks.
+            "float" | "num" | "int" => {
                 arity(1, self, ev)?;
-                Ok(plain(nums[0].0))
-            }
-            "int" => {
-                arity(1, self, ev)?;
-                Ok(plain(self.unary(FnUnary::Trunc, nums[0].0)))
+                let (x, dim) = nums[0];
+                let x = if dim == DimHint::Ticks {
+                    let scale = self.constant(CANONICAL_PPQ as f64);
+                    self.binary(FnBinary::Div, x, scale)
+                } else {
+                    x
+                };
+                Ok(plain(if name == "int" {
+                    self.unary(FnUnary::Trunc, x)
+                } else {
+                    x
+                }))
             }
             "sqrt" => {
                 arity(1, self, ev)?;

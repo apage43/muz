@@ -225,10 +225,16 @@ fn comparing_different_dimensions_is_an_error() {
         "let x = 2beats != 1s",
         "let x = (c4 + 3st) <= 3s",
         "fn f(x) = x\nlet x = f(3s) == f(3dB)",
+        // A quantity never compares with a plain number (DESIGN 37).
+        "let x = 1kHz == 1000",
+        "let x = 120bpm == 120",
+        "let x = 3dB > 2",
+        "let x = 2beats > 1",
+        "let x = span(score { | c4:w | }) == 4",
     ] {
         assert_eq!(code(src), "E0342", "{src}");
     }
-    // Same dimensions and plain numbers compare as before.
+    // Same dimensions compare; pitches and ratios are plain readings.
     assert!(matches!(
         value("let x = 1beats == 1beats"),
         muz_score::eval::Value::Bool(true)
@@ -242,7 +248,11 @@ fn comparing_different_dimensions_is_an_error() {
         muz_score::eval::Value::Bool(true)
     ));
     assert!(matches!(
-        value("let x = 3dB > 2"),
+        value("let x = 3dB > 2dB"),
+        muz_score::eval::Value::Bool(true)
+    ));
+    assert!(matches!(
+        value("let x = 50% == 0.5"),
         muz_score::eval::Value::Bool(true)
     ));
 }

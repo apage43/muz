@@ -789,6 +789,7 @@ fn harmony_row(s: &DeskState, f: &ArrangementFrame) -> El {
                 .get(i + 1)
                 .map(|(t, _)| *t)
                 .unwrap_or(sec.span.end);
+            let Some(ch) = ch else { continue };
             if let Some(prev) = all_chords.last_mut()
                 && prev.1 == *tick
                 && prev.2 == ch.symbol.as_str()

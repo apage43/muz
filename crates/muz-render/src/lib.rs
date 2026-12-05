@@ -68,3 +68,11 @@ mod X_render_coverage_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod X_render_capture_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_sem_tail_ring_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_sem_vocal_meta_tests;

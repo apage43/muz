@@ -76,7 +76,7 @@ fn sing(pattern, syllables, opts = {}) {
     let tok = if i < len(syllables) { syllables[i] } else { "~" }
     let is_slur = tok == "~" || tok == "+"
     merge(n, merge(opts, {
-      tag: if is_slur { "slur" } else { tok },
+      lyric: if is_slur { null } else { tok },
       slur: is_slur || n.slur
     }))
   })
@@ -84,12 +84,10 @@ fn sing(pattern, syllables, opts = {}) {
 }
 
 // Tag a vocal pattern's notes with a prompt style label, explicit prompt path, seed, or control mode.
-fn style(pattern, name) = pattern.map_notes(fn(n) => { tag: name })
-fn prompt(pattern, wav_path) = pattern.map_notes(fn(n) => { articulation: wav_path })
-fn seed(pattern, value) = pattern.map_notes(fn(n) => {
-  tags: concat(n.tags, ["seed:" + str(int(max(0, value)))])
-})
-fn control(pattern, mode = "score") = pattern.map_notes(fn(n) => { articulation: mode })
+fn style(pattern, name) = pattern.map_notes(fn(n) => { style: name })
+fn prompt(pattern, wav_path) = pattern.map_notes(fn(n) => { prompt: wav_path })
+fn seed(pattern, value) = pattern.map_notes(fn(n) => { seed: int(max(0, value)) })
+fn control(pattern, mode = "score") = pattern.map_notes(fn(n) => { control: mode })
 
 // Mark an entrance scoop on the first note of `pattern` (melody control, cents < 0).
 fn scoop(pattern, cents = -65.0, ms = 90.0) {

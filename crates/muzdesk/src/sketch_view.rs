@@ -744,6 +744,7 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
             continue;
         }
         for (tick, ch) in &sec.harmony {
+            let Some(ch) = ch else { continue };
             if *tick > span_start
                 && *tick < span_end
                 && window_chords.last().map(|(_, sym)| sym.as_str()) != Some(ch.symbol.as_str())

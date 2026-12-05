@@ -5,7 +5,9 @@
 //! into a [`PatternVal`]. The only difference between the two is the
 //! [`ScoreFrame`]: a part block knows where it will sound, so its bars take the
 //! meter of their place and its problems are collected with source spans; a
-//! value lays out bars in the piece's default meter. Placing a pattern in a
+//! value lays out bars in the piece's default meter until it is placed, where
+//! its bars take the meters of the place (`Evaluator::relayout_at`), or W0317
+//! says they no longer line up. Placing a pattern in a
 //! part ([`place`]) is likewise one step for both forms: it shifts the notes,
 //! drops what falls past the place, resolves `^n` degree notes against the
 //! harmony there, links ties and slurs, and gives every voicing and tone an id
@@ -198,6 +200,8 @@ pub struct ScoreFrame<'a> {
     /// Collect problems in `issues` and go on, instead of failing at the first.
     collect: bool,
     pub issues: Vec<ScoreIssue>,
+    /// Every bar read, as (start, length of its music) from the block's start.
+    pub bars: Vec<(i64, i64)>,
 }
 
 impl<'a> ScoreFrame<'a> {
@@ -209,6 +213,7 @@ impl<'a> ScoreFrame<'a> {
             strum: None,
             collect: false,
             issues: Vec::new(),
+            bars: Vec::new(),
         }
     }
 
@@ -224,6 +229,7 @@ impl<'a> ScoreFrame<'a> {
             strum,
             collect: true,
             issues: Vec::new(),
+            bars: Vec::new(),
         }
     }
 
@@ -704,22 +710,19 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                 out.tone_scopes.insert(id, scope);
             }
             if !n.articulation.is_empty()
-                || !n.tag.is_empty()
+                || !n.vocal.is_empty()
                 || !n.tags.is_empty()
                 || !n.express.is_empty()
                 || !n.cc.is_empty()
                 || n.bend.is_some()
                 || n.ks.is_some()
             {
-                let mut tags = n.tags.clone();
-                if !n.tag.is_empty() && !tags.iter().any(|t| t == &n.tag) {
-                    tags.insert(0, n.tag.clone());
-                }
                 out.metas.insert(
                     id,
                     TonePerformanceMeta {
                         articulation: (!n.articulation.is_empty()).then(|| n.articulation.clone()),
-                        tags,
+                        tags: n.tags.clone(),
+                        vocal: n.vocal.clone(),
                         express: n.express.clone(),
                         cc: n.cc.clone(),
                         bend_semitones: n.bend,

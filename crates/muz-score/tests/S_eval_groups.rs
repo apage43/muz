@@ -36,7 +36,7 @@ fn accompaniment_and_arrange_play_the_chord_tones() {
          let mel = seq([note(e5, 4beats), note(f5, 4beats)])\n\
          let acc = piano.accompaniment(ch)\n\
          check len(notes(acc)) == 8\n\
-         check all(notes(acc), fn(n) => n.pitch >= 48 && n.velocity == 0.52 && n.tag == \"left\")\n\
+         check all(notes(acc), fn(n) => n.pitch >= 48 && n.velocity == 0.52 && any(n.tags, fn(t) => t == \"left\"))\n\
          check map(notes(acc), fn(n) => n.pitch) == [48, 55, 52, 55, 53, 60, 57, 60]\n\
          let both = piano.arrange(ch, mel)\n\
          check len(notes(both)) == 10\n\

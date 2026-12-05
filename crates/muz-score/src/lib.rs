@@ -16,6 +16,7 @@ pub mod perf_meta;
 pub mod perform_fn;
 pub mod pronunciation;
 pub mod score_lower;
+mod topology;
 
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{CompiledWorkspace, compile_source_str, compile_target, target_source_files};
@@ -31,12 +32,12 @@ pub use memo::{CompileSession, RecompileReport, RecomputedBody, RecomputedPatch}
 pub use perf_meta::{
     CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
     NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    articulation_effect, expression_lane_slot,
+    VocalControl, VocalNoteMeta, articulation_effect, expression_lane_slot,
 };
 
 use muz_types::{
-    BoundaryPolicy, ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError,
-    OccurrencePath, ScoreTick, Seconds, SemanticHash, StrumDirection, TickSpan, TieFrom,
+    ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError, ScoreTick,
+    Seconds, SemanticHash, StrumDirection, TickSpan, TieFrom,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -132,9 +133,15 @@ pub struct ToneAtom {
 /// from musical slurs and rearticulated attacks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyllableSpan {
+    /// The notes that sing the syllable, grace notes leading into it included.
     pub span: TickSpan,
     #[serde(default)]
     pub text: String,
+    /// Onset of the note that takes `text` when grace notes lead into the
+    /// syllable: they sing its first phones but never take its text. `None`
+    /// when the note at `span.start` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_at: Option<ScoreTick>,
     pub onset_consonants: Vec<String>,
     pub nucleus_vowel: String,
     /// Consonants closing this syllable.
@@ -285,34 +292,6 @@ pub fn resolve_pitch(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScopedCell {
-    pub occurrence: OccurrencePath,
-    pub part_id: String,
-    pub span: TickSpan,
-    pub generator_expr: String,
-    pub incoming_sustaining_tones: usize,
-    pub scoped_override: Option<Vec<ScoreEvent>>,
-}
-
-pub fn put_cell_override(
-    cell: &ScopedCell,
-    events: Option<Vec<ScoreEvent>>,
-    policy: BoundaryPolicy,
-) -> Result<ScopedCell, LensError> {
-    if events.is_some()
-        && cell.incoming_sustaining_tones > 0
-        && policy == BoundaryPolicy::ForbidCrossingSustains
-    {
-        return Err(LensError::CrossingSustainAmbiguity {
-            count: cell.incoming_sustaining_tones,
-        });
-    }
-    let mut next = cell.clone();
-    next.scoped_override = events;
-    Ok(next)
-}
-
 pub fn check_control_edit_scope(
     owner: &ControlOwner,
     requested_part: &str,
@@ -341,8 +320,8 @@ mod tests {
         SketchCoordinateSpace, SketchNoteAtom,
     };
     use muz_types::{
-        CANONICAL_PPQ, ChordSpec, LensKind, LocalTonalScope, Meter, ParamIdx, PitchClass,
-        SectionSpine, TempoCurve,
+        BoundaryPolicy, CANONICAL_PPQ, ChordSpec, LensKind, LocalTonalScope, Meter, OccurrencePath,
+        ParamIdx, PitchClass, SectionSpine, TempoCurve,
     };
     use std::collections::BTreeMap;
 
@@ -356,12 +335,12 @@ mod tests {
                 local_meter: Some(Meter { beats: 5, unit: 8 }),
                 local_harmony: vec![(
                     ScoreTick(0),
-                    ChordSpec {
+                    Some(ChordSpec {
                         symbol: "Bm7".into(),
                         root: PitchClass::B,
                         intervals_semitones: vec![0, 3, 7, 10],
                         bass: PitchClass::B,
-                    },
+                    }),
                 )],
             },
         );
@@ -377,12 +356,12 @@ mod tests {
                 tempo: TempoCurve::ConstantBpm(120.0),
                 harmony: vec![(
                     ScoreTick(0),
-                    ChordSpec {
+                    Some(ChordSpec {
                         symbol: "Em7".into(),
                         root: PitchClass::E,
                         intervals_semitones: vec![0, 3, 7, 10],
                         bass: PitchClass::E,
-                    },
+                    }),
                 )],
                 meter_changes: Vec::new(),
             }],
@@ -418,31 +397,6 @@ mod tests {
             .unwrap(),
             71.0
         );
-
-        let cell = ScopedCell {
-            occurrence: OccurrencePath(vec!["chorus".into()]),
-            part_id: "lead".into(),
-            span: TickSpan {
-                start: ScoreTick(0),
-                end: ScoreTick(CANONICAL_PPQ * 4),
-            },
-            generator_expr: "motif".into(),
-            incoming_sustaining_tones: 2,
-            scoped_override: None,
-        };
-        assert_eq!(
-            put_cell_override(&cell, Some(vec![]), BoundaryPolicy::ForbidCrossingSustains),
-            Err(LensError::CrossingSustainAmbiguity { count: 2 })
-        );
-        let updated = put_cell_override(
-            &cell,
-            Some(vec![]),
-            BoundaryPolicy::ClipIncomingSustainsAtStart,
-        )
-        .unwrap();
-        let restored =
-            put_cell_override(&updated, None, BoundaryPolicy::ForbidCrossingSustains).unwrap();
-        assert_eq!(restored, cell);
     }
 
     #[test]
@@ -852,7 +806,7 @@ check disjoint(base_motif, base_motif.shift(4beats))
         assert_eq!(verse.meter_changes.len(), 1);
         assert_eq!(verse.meter_changes[0].1, Meter { beats: 7, unit: 8 });
         // Check harmony interpolation produced Em7
-        assert_eq!(verse.harmony[0].1.symbol, "Em7");
+        assert_eq!(verse.harmony[0].1.as_ref().unwrap().symbol, "Em7");
         // Check track pan, sends, flattened chain + rack
         let bass_trk = ws
             .topology
@@ -2152,7 +2106,7 @@ track kick_trk = kick_part -> synth.drums() -> master @ 0dB
 track pad_trk  = pad_part  -> synth.studio() -> pad_bus @ -4dB
 
 // Existing gain automation + declarative `mute` blackout + composable `auto.blackout`!
-let base_fade = curve([[0beats, -4.0], [32beats, -1.0]], "linear")
+let base_fade = curve([[0beats, -4.0dB], [32beats, -1.0dB]], "linear")
 let notched = auto.blackout(base_fade, [auto.window(at("drop", 4, 4), at("outro", 1, 1))])
 automate pad_trk.gain_db = notched
 mute [pad_bus, pad_trk] during (at("drop", 2, 4), at("drop", 3, 1))
@@ -2538,13 +2492,16 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
     fn extract_part_lyrics_handles_hyphens_melismas_punctuation_and_non_sung() {
         use crate::eval::{PatternNote, PatternVal, extract_part_lyrics};
         use muz_types::CANONICAL_PPQ;
-        let mk = |at: i64, tag: &str, slur: bool, ks: Option<u8>| PatternNote {
+        let mk = |at: i64, lyric: &str, slur: bool, ks: Option<u8>| PatternNote {
             at_ticks: at * CANONICAL_PPQ,
             dur_ticks: CANONICAL_PPQ,
             pitch: PitchSpec::Midi(60.0),
             velocity: 0.8,
             gate: 0.9,
-            tag: tag.to_owned(),
+            vocal: crate::VocalNoteMeta {
+                lyric: (!lyric.is_empty()).then(|| lyric.to_owned()),
+                ..Default::default()
+            },
             tags: Vec::new(),
             articulation: String::new(),
             glide_s: 0.0,
@@ -2564,10 +2521,10 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
                 mk(1, "ev-", false, None),
                 mk(2, "er-", false, None),
                 mk(3, "y!", false, None),
-                mk(4, "slur", true, None),
-                mk(5, "", true, None),
-                mk(6, "ks", false, Some(24)),
-                mk(7, "breath", false, None),
+                mk(4, "", true, None),
+                mk(5, "~", false, None),
+                mk(6, "", false, Some(24)),
+                mk(7, "", false, None),
                 mk(8, "far-", false, None),
                 mk(9, "-ther", false, None),
                 mk(10, "a-way.", false, None),
@@ -2576,7 +2533,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             gestures: Vec::new(),
             modifiers: Vec::new(),
             scopes: Vec::new(),
-            drum_source: Default::default(),
+            notation: Default::default(),
         };
         assert_eq!(extract_part_lyrics(&pat), "don't every ~ ~ farther away");
     }

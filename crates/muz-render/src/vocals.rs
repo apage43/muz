@@ -245,25 +245,18 @@ pub fn build_vocal_synth_requests(
             .to_owned();
 
         let meta = perf.and_then(|p| p.tone_meta.get(&t.tone_id));
-        if eff_opts.control_mode.is_none()
-            && let Some(art) = meta.and_then(|m| m.articulation.as_deref())
-            && matches!(art, "score" | "melody")
-        {
-            eff_opts.control_mode = Some(art.to_owned());
-        }
-        if eff_opts.prompt_wav.is_none()
-            && let Some(art) = meta.and_then(|m| m.articulation.as_deref())
-            && (art.ends_with(".wav") || art.ends_with(".flac") || art.contains('/'))
-        {
-            eff_opts.prompt_wav = Some(art.to_owned());
-        }
-        if let Some(seed_val) = meta.and_then(|m| {
-            m.tags.iter().rev().find_map(|tag| {
-                tag.strip_prefix("seed:")
-                    .and_then(|raw| raw.parse::<u64>().ok())
-            })
-        }) {
-            eff_opts.seed = Some(seed_val);
+        // A note's own vocal fields (`control`, `prompt`, `seed`) override the
+        // device and section options.
+        if let Some(vocal) = meta.map(|m| &m.vocal) {
+            if let Some(control) = vocal.control {
+                eff_opts.control_mode = Some(control.as_str().to_owned());
+            }
+            if let Some(prompt) = &vocal.prompt {
+                eff_opts.prompt_wav = Some(prompt.clone());
+            }
+            if let Some(seed) = vocal.seed {
+                eff_opts.seed = Some(seed);
+            }
         }
 
         let voice_cfg = resolve_voice_config_for_piece(&voice_id, Some(&ws.root_dir));

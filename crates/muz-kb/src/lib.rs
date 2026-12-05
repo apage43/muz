@@ -52,12 +52,12 @@ mod tests {
                 tempo: TempoCurve::ConstantBpm(124.0),
                 harmony: vec![(
                     ScoreTick(0),
-                    ChordSpec {
+                    Some(ChordSpec {
                         symbol: "Cmaj7".into(),
                         root: PitchClass::C,
                         intervals_semitones: vec![0, 4, 7, 11],
                         bass: PitchClass::C,
-                    },
+                    }),
                 )],
                 meter_changes: Vec::new(),
             }],

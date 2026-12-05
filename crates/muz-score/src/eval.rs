@@ -6,7 +6,8 @@ use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
 use crate::binding::{BindIssue, value_kind};
 use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
 use crate::perf_meta::{
-    ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
+    ExpressCurve, ModifierError, PerformModifier, ScoreGesture, VocalControl, VocalNoteMeta,
+    articulation_effect,
 };
 use crate::score_lower::{
     BarGrid, DEFAULT_FERMATA, DEFAULT_GATE, ScoreFrame, ScoreIssueKind, drum_lane_midi,
@@ -181,9 +182,43 @@ fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
     }
 }
 
+/// The dimension two values share when they are compared or passed to
+/// `min`/`max`/`clamp`, or `None` when they may not meet. Values of one
+/// dimension meet; plain numbers, pitches (MIDI note numbers) and ratios are
+/// all dimensionless readings and meet each other. A quantity never meets a
+/// plain number: `1kHz == 1000` and `min(2beats, 1)` are errors.
+pub(crate) fn comparable_dim(a: DimHint, b: DimHint) -> Option<DimHint> {
+    let plain = |d: DimHint| matches!(d, DimHint::None | DimHint::Pitch | DimHint::Ratio);
+    match (a, b) {
+        _ if a == b => Some(a),
+        (DimHint::None, d) | (d, DimHint::None) if plain(d) => Some(d),
+        _ if plain(a) && plain(b) => Some(DimHint::None),
+        _ => None,
+    }
+}
+
+/// The dimensions of the first two numbers at one place in `a` and `b` (the
+/// values themselves, or the items or fields of two lists or records) that
+/// may not meet; see [`comparable_dim`].
+fn incomparable_dims(a: &Value, b: &Value) -> Option<(DimHint, DimHint)> {
+    match (a, b) {
+        (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) => {
+            comparable_dim(*da, *db).is_none().then_some((*da, *db))
+        }
+        (Value::List(xs), Value::List(ys)) => xs
+            .iter()
+            .zip(ys.iter())
+            .find_map(|(x, y)| incomparable_dims(x, y)),
+        (Value::Record(xs), Value::Record(ys)) => xs
+            .iter()
+            .find_map(|(k, x)| ys.get(k).and_then(|y| incomparable_dims(x, y))),
+        _ => None,
+    }
+}
+
 /// The operands of `lhs <op> rhs` with a plain number beside score time read
-/// as beats, as a range reads it: `1beats + 2` is three beats and
-/// `span(p) > 4` compares with four beats, never with four raw ticks.
+/// as beats, as a range reads it: `1beats + 2` is three beats, never three
+/// raw ticks.
 fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
     let ticks = |v: &Value| {
         matches!(
@@ -214,14 +249,7 @@ fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
         other => other,
     };
     let (scale_lhs, scale_rhs) = match op {
-        BinaryOp::Add
-        | BinaryOp::Sub
-        | BinaryOp::Eq
-        | BinaryOp::NotEq
-        | BinaryOp::Lt
-        | BinaryOp::LtEq
-        | BinaryOp::Gt
-        | BinaryOp::GtEq => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
+        BinaryOp::Add | BinaryOp::Sub => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
         BinaryOp::Mod => (false, ticks(&lhs) && plain(&rhs)),
         // A plain numerator is read in the denominator's unit.
         BinaryOp::Div => (plain(&lhs) && ticks(&rhs), false),
@@ -231,18 +259,6 @@ fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
         if scale_lhs { beats(lhs) } else { lhs },
         if scale_rhs { beats(rhs) } else { rhs },
     )
-}
-
-/// The magnitude of `v` among arguments whose shared dimension is `dim`: a
-/// plain number beside score time is a number of beats.
-fn in_common_dim(v: &Value, dim: DimHint) -> Option<f64> {
-    match v {
-        Value::Num {
-            value,
-            dim: DimHint::None,
-        } if dim == DimHint::Ticks => Some(value * CANONICAL_PPQ as f64),
-        other => other.as_f64(),
-    }
 }
 
 /// The one dimension shared by every dimensioned entry of `dims` (plain
@@ -459,7 +475,9 @@ pub struct PatternNote {
     pub pitch: PitchSpec,
     pub velocity: f32,
     pub gate: f32,
-    pub tag: String,
+    /// Lyric and vocal controls, each a typed field (never read from `tags`).
+    pub vocal: VocalNoteMeta,
+    /// Free labels (`.tag(name)`, drum lane names, `grace`).
     pub tags: Vec<String>,
     pub articulation: String,
     pub glide_s: f64,
@@ -559,7 +577,22 @@ impl PatternNote {
                 dim: DimHint::Ratio,
             },
         );
-        m.insert("tag".into(), Value::Str(self.tag.clone()));
+        let text = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
+        m.insert("lyric".into(), text(&self.vocal.lyric));
+        m.insert("style".into(), text(&self.vocal.style));
+        m.insert("prompt".into(), text(&self.vocal.prompt));
+        m.insert(
+            "control".into(),
+            self.vocal
+                .control
+                .map_or(Value::Null, |c| Value::Str(c.as_str().to_owned())),
+        );
+        m.insert(
+            "seed".into(),
+            self.vocal
+                .seed
+                .map_or(Value::Null, |s| Value::num(s as f64)),
+        );
         m.insert(
             "tags".into(),
             Value::list(self.tags.iter().cloned().map(Value::Str).collect()),
@@ -643,7 +676,7 @@ impl PatternNote {
             pitch: PitchSpec::Midi(60.0),
             velocity: 0.8,
             gate: 0.92,
-            tag: String::new(),
+            vocal: VocalNoteMeta::default(),
             tags: Vec::new(),
             articulation: String::new(),
             glide_s: 0.0,
@@ -747,14 +780,65 @@ impl PatternNote {
                 })
                 .collect::<Result<_, _>>()?;
         }
+        // `tag` adds one label; it is never a lyric.
         if let Some(v) = given("tag") {
             let Value::Str(s) = v else {
                 return Err(wrong_kind("tag", "a string", v));
             };
-            out.tag = s.clone();
             if !s.is_empty() && !out.tags.contains(s) {
-                out.tags.insert(0, s.clone());
+                out.tags.push(s.clone());
             }
+        }
+        // The vocal fields: a string each (`null` clears it), `control` one of
+        // its modes, `seed` a whole number.
+        for field in ["lyric", "style", "prompt"] {
+            let Some(v) = rec.get(field) else { continue };
+            let text = match v {
+                Value::Null => None,
+                Value::Str(s) => Some(s.clone()),
+                other => return Err(wrong_kind(field, "a string", other)),
+            };
+            match field {
+                "lyric" => out.vocal.lyric = text,
+                "style" => out.vocal.style = text,
+                _ => out.vocal.prompt = text,
+            }
+        }
+        if let Some(v) = rec.get("control") {
+            out.vocal.control = match v {
+                Value::Null => None,
+                Value::Str(s) => Some(VocalControl::parse(s).ok_or_else(|| {
+                    EvalErrorKind::ParameterValue {
+                        device: callee.to_owned(),
+                        name: "control".to_owned(),
+                        found: s.clone(),
+                        valid: VocalControl::NAMES
+                            .iter()
+                            .map(|n| (*n).to_owned())
+                            .collect(),
+                    }
+                })?),
+                other => return Err(wrong_kind("control", "`\"score\"` or `\"melody\"`", other)),
+            };
+        }
+        if let Some(v) = rec.get("seed") {
+            const SEED: &str = "a whole number from 0";
+            out.vocal.seed = match v {
+                Value::Null => None,
+                v => {
+                    let f = number("seed", v, &[], SEED)?;
+                    if !(f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64) {
+                        return Err(EvalErrorKind::ArgumentRange {
+                            callee: callee.to_owned(),
+                            name: "seed".to_owned(),
+                            value: f,
+                            min: 0.0,
+                            max: u64::MAX as f64,
+                        });
+                    }
+                    Some(f as u64)
+                }
+            };
         }
         if let Some(v) = given("articulation") {
             let Value::Str(s) = v else {
@@ -833,12 +917,13 @@ impl PatternNote {
 }
 
 /// Fields a note record may carry (`velocity`/`vel` and `glide_s`/`glide`
-/// are aliases).
+/// are aliases). `tag` is written only: it adds one label to `tags`.
 const NOTE_FIELDS: &[&str] = &[
     "articulation",
     "at",
     "bend",
     "cc",
+    "control",
     "dur",
     "express",
     "gate",
@@ -846,8 +931,12 @@ const NOTE_FIELDS: &[&str] = &[
     "glide_s",
     "group",
     "ks",
+    "lyric",
     "pitch",
+    "prompt",
+    "seed",
     "slur",
+    "style",
     "tag",
     "tags",
     "tie",
@@ -865,54 +954,136 @@ pub struct PatternVal {
     /// Modifiers that reach only some notes: those of a pattern combined into this one
     /// (`seq`, `stack`, a splice, a part's declarations), each kept to its own notes.
     pub scopes: Vec<PatternScope>,
-    /// The `drums { }` blocks the value was read from, if any.
-    pub drum_source: DrumSource,
+    /// The `score { }` or `drums { }` notation the value was read from, if any.
+    pub notation: NotationSource,
 }
 
-/// The `drums { }` blocks a pattern value was read from. A value alone lays its
-/// bars out in the piece's default meter; where it is placed, its bars take
-/// the meters of the place instead (`Evaluator::relayout_drums_at`). That
-/// applies only while the value's notes and span are still the ones the
-/// blocks gave (`* n`, `.repeat(n)` and `seq` of such values keep it; any
-/// other change of the notes keeps the default-meter layout). Not part of the
-/// value's identity: two patterns with equal notes are equal.
+/// The `score { }` or `drums { }` notation a pattern value was read from. A
+/// value alone lays its bars out in the piece's default meter; where it is
+/// placed, its bars take the meters of the place instead
+/// (`Evaluator::relayout_at`). Not part of the value's identity: two patterns
+/// with equal notes are equal.
+///
+/// A `drums { }` value is read again in the bars of its place, while its notes
+/// and span are still the ones the blocks gave (`* n`, `.repeat(n)` and `seq`
+/// of such values keep it). A `score { }` value keeps the music of each bar and
+/// moves the bar to where it starts in the place, while its span and the
+/// onsets of its notes are still ones the notation gave, whatever else changed
+/// (`.transpose`, `.with`, `filter_notes`, `map_notes` of pitches, levels or
+/// lengths keep it).
 #[derive(Clone, Debug, Default)]
-pub struct DrumSource(Option<Rc<DrumBlocks>>);
+pub struct NotationSource(Option<Rc<Notation>>);
 
 /// A `drums { }` block with the module it is written in and the local names
 /// it was read with (its step annotations may use them: `x@vel(level)`).
 type DrumBlockRef = (Rc<DrumsBlock>, String, Rc<BTreeMap<String, Value>>);
 
 #[derive(Debug)]
-pub struct DrumBlocks {
-    /// Each block with the module it is written in, in order.
+pub struct Notation {
+    /// The `drums { }` blocks, each with the module it is written in, in
+    /// order; empty for `score { }` notation.
     blocks: Vec<DrumBlockRef>,
-    /// The notes and span the blocks gave in the default meter.
+    /// Every bar written, as (start, length of its music) in the default layout.
+    bars: Vec<(i64, i64)>,
+    /// The notes and span the notation gave in the default meter.
     notes: Vec<PatternNote>,
     span_ticks: i64,
 }
 
-impl PartialEq for DrumSource {
+impl PartialEq for NotationSource {
     fn eq(&self, _: &Self) -> bool {
         true
     }
 }
 
-impl DrumSource {
-    fn new(blocks: Vec<DrumBlockRef>, laid_out: &PatternVal) -> Self {
-        Self(Some(Rc::new(DrumBlocks {
+impl NotationSource {
+    fn drums(blocks: Vec<DrumBlockRef>, bars: Vec<(i64, i64)>, laid_out: &PatternVal) -> Self {
+        Self(Some(Rc::new(Notation {
             blocks,
+            bars,
             notes: laid_out.notes.clone(),
             span_ticks: laid_out.span_ticks,
         })))
     }
 
-    /// The blocks, when `pat` still holds exactly what they gave.
-    fn intact(&self, pat: &PatternVal) -> Option<&DrumBlocks> {
-        self.0
-            .as_deref()
-            .filter(|b| b.span_ticks == pat.span_ticks && b.notes == pat.notes)
+    fn score(bars: Vec<(i64, i64)>, laid_out: &PatternVal) -> Self {
+        Self::drums(Vec::new(), bars, laid_out)
     }
+
+    /// The notation, when `pat` still holds what it gave: exactly its notes
+    /// for drums; for a score, the same span and only onsets it wrote, so that
+    /// each note still belongs to the bar it was written in.
+    fn intact(&self, pat: &PatternVal) -> Option<&Notation> {
+        self.0.as_deref().filter(|n| {
+            n.span_ticks == pat.span_ticks
+                && if n.blocks.is_empty() {
+                    let onsets: BTreeSet<i64> = n.notes.iter().map(|n| n.at_ticks).collect();
+                    pat.notes.iter().all(|p| onsets.contains(&p.at_ticks))
+                } else {
+                    n.notes == pat.notes
+                }
+        })
+    }
+
+    /// The bars the value was written in, whether or not its notes changed since.
+    pub fn bars(&self) -> Option<&[(i64, i64)]> {
+        self.0.as_deref().map(|n| n.bars.as_slice())
+    }
+
+    /// `items` one after another, when every one is intact notation of one kind.
+    fn concat<'a>(items: impl IntoIterator<Item = &'a PatternVal>, out: &PatternVal) -> Self {
+        let mut blocks = Vec::new();
+        let mut bars = Vec::new();
+        let mut drums = None;
+        let mut offset = 0;
+        for item in items {
+            let Some(n) = item.notation.intact(item) else {
+                return Self::default();
+            };
+            let is_drums = !n.blocks.is_empty();
+            if *drums.get_or_insert(is_drums) != is_drums {
+                return Self::default();
+            }
+            blocks.extend(n.blocks.iter().cloned());
+            bars.extend(n.bars.iter().map(|(s, l)| (s + offset, *l)));
+            offset += item.span_ticks;
+        }
+        if drums.is_none() {
+            return Self::default();
+        }
+        Self::drums(blocks, bars, out)
+    }
+}
+
+/// A pattern value placed where its bars may have another meter.
+#[derive(Debug)]
+pub enum Relayout {
+    /// Its bars already line up with the bars of the place, or it was not
+    /// written in bars.
+    Same,
+    /// The value laid out in the bars of the place. `overfull` is the first
+    /// bar whose music fitted the meter it was written in but is longer than
+    /// the bar of the place it lands on, so what follows it starts late.
+    Relaid {
+        pattern: PatternVal,
+        overfull: Option<OverfullBar>,
+    },
+    /// Its bars do not line up with the place from bar `bar` (counted from 1)
+    /// on, and its notes changed too much since they were written to lay it out
+    /// again.
+    Misaligned { bar: u32 },
+}
+
+/// A bar of a pattern value longer than the bar of the place it lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverfullBar {
+    /// The bar of the value, counted from 1.
+    pub bar: u32,
+    /// The length of its music, in ticks.
+    pub length: i64,
+    /// The meter and length of the bar of the place.
+    pub meter: Meter,
+    pub holds: i64,
 }
 
 impl PatternVal {
@@ -1424,21 +1595,20 @@ impl Evaluator {
         Err(message)
     }
 
-    /// The dimension shared by two arguments of `function`. A plain number
-    /// adopts the other's dimension; two different dimensions are an error.
+    /// The dimension shared by two arguments of `function` (see
+    /// [`comparable_dim`]); two dimensions that may not meet are an error.
     fn common_dim(
         &mut self,
         function: &'static str,
         a: DimHint,
         b: DimHint,
     ) -> Result<DimHint, String> {
-        match (a, b) {
-            (DimHint::None, d) | (d, DimHint::None) => Ok(d),
-            (x, y) if x == y => Ok(x),
-            (x, y) => self.fail(EvalErrorKind::DimensionMismatch {
+        match comparable_dim(a, b) {
+            Some(d) => Ok(d),
+            None => self.fail(EvalErrorKind::DimensionMismatch {
                 function,
-                lhs: x.label(),
-                rhs: y.label(),
+                lhs: a.label(),
+                rhs: b.label(),
             }),
         }
     }
@@ -2374,8 +2544,8 @@ impl Evaluator {
                 rhs: db.label(),
             });
         }
-        // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`) is an
-        // error; a plain number compares with anything.
+        // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`,
+        // `1kHz == 1000`, `[1s] == [1]`) is an error; see `comparable_dim`.
         if matches!(
             op,
             BinaryOp::Eq
@@ -2384,26 +2554,26 @@ impl Evaluator {
                 | BinaryOp::LtEq
                 | BinaryOp::Gt
                 | BinaryOp::GtEq
-        ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
+        ) && let Some((da, db)) = incomparable_dims(&lv, &rv)
         {
-            if *da != DimHint::None && *db != DimHint::None && da != db {
-                let function = match op {
-                    BinaryOp::Eq => "==",
-                    BinaryOp::NotEq => "!=",
-                    _ => symbol,
-                };
-                return self.fail(EvalErrorKind::DimensionMismatch {
-                    function,
-                    lhs: da.label(),
-                    rhs: db.label(),
-                });
-            }
+            let function = match op {
+                BinaryOp::Eq => "==",
+                BinaryOp::NotEq => "!=",
+                _ => symbol,
+            };
+            return self.fail(EvalErrorKind::DimensionMismatch {
+                function,
+                lhs: da.label(),
+                rhs: db.label(),
+            });
         }
         let (lv, rv) = plain_as_beats(op, lv, rv);
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-                (Value::Str(a), Value::Num { value, .. }) => Ok(Value::Str(format!("{a}{value}"))),
+                (Value::Str(a), n @ Value::Num { .. }) => {
+                    Ok(Value::Str(format!("{a}{}", value_text(&n))))
+                }
                 (Value::List(mut a), Value::List(b)) => {
                     Rc::make_mut(&mut a).extend(b.iter().cloned());
                     Ok(Value::List(a))
@@ -3154,7 +3324,6 @@ impl Evaluator {
                     let p = Rc::make_mut(&mut p_rc);
                     if let Some(t) = pos.first().and_then(Value::as_str) {
                         for n in &mut p.notes {
-                            n.tag = t.to_owned();
                             if !n.tags.iter().any(|x| x == t) {
                                 n.tags.push(t.to_owned());
                             }
@@ -3245,7 +3414,7 @@ impl Evaluator {
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
                         scopes: p_rc.scopes.clone(),
-                        drum_source: Default::default(),
+                        notation: Default::default(),
                     }))
                 }
                 "lane" => self.lane_method(p_rc, &pos, &named),
@@ -4023,23 +4192,26 @@ impl Evaluator {
                 return Ok(val);
             }
             "str" => {
-                let s = pos.first().map(value_to_key).unwrap_or_default();
+                let s = pos.first().map(value_text).unwrap_or_default();
                 return Ok(Value::Str(s));
             }
-            "int" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).trunc(),
-                ));
-            }
-            "float" | "num" => {
-                return Ok(Value::num(
-                    pos.first().and_then(Value::as_f64).unwrap_or(0.0),
-                ));
+            // The magnitude in the unit the value is written in: score time
+            // in beats, never raw ticks.
+            "int" | "float" | "num" => {
+                let magnitude = match pos.first() {
+                    Some(Value::Num { value, dim }) => written_number(*value, *dim).0,
+                    other => other.and_then(Value::as_f64).unwrap_or(0.0),
+                };
+                return Ok(Value::num(if name == "int" {
+                    magnitude.trunc()
+                } else {
+                    magnitude
+                }));
             }
             "join" => {
                 let sep = pos.get(1).and_then(Value::as_str).unwrap_or("");
                 let parts: Vec<String> = match pos.first() {
-                    Some(Value::List(xs)) => xs.iter().map(value_to_key).collect(),
+                    Some(Value::List(xs)) => xs.iter().map(value_text).collect(),
                     _ => Vec::new(),
                 };
                 return Ok(Value::Str(parts.join(sep)));
@@ -4125,14 +4297,14 @@ impl Evaluator {
         }
         match name {
             "min" | "max" => {
-                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`);
-                // a plain number beside score time is a number of beats.
+                // The result keeps the dimension of its arguments
+                // (`min(1beats, 2beats)`); `min(2beats, 1)` is an error.
                 let function = if name == "min" { "min" } else { "max" };
                 let mut dim = val_dim(pos.first());
                 for v in &pos[1..] {
                     dim = self.common_dim(function, dim, val_dim(Some(v)))?;
                 }
-                let read = |v: &Value| in_common_dim(v, dim);
+                let read = |v: &Value| v.as_f64();
                 let mut value = pos.first().and_then(read).unwrap_or(0.0);
                 for v in &pos[1..] {
                     let x = read(v).unwrap_or(value);
@@ -4154,7 +4326,7 @@ impl Evaluator {
             "clamp" => {
                 let bounds = self.common_dim("clamp", val_dim(pos.get(1)), val_dim(pos.get(2)))?;
                 let dim = self.common_dim("clamp", val_dim(pos.first()), bounds)?;
-                let read = |v: Option<&Value>| v.and_then(|v| in_common_dim(v, dim));
+                let read = |v: Option<&Value>| v.and_then(Value::as_f64);
                 let x = read(pos.first()).unwrap_or(0.0);
                 let lo = read(pos.get(1)).unwrap_or(0.0);
                 let hi = read(pos.get(2)).unwrap_or(1.0);
@@ -4715,7 +4887,7 @@ impl Evaluator {
                         pitch: PitchSpec::Midi(pitch_midi),
                         velocity: vel,
                         gate,
-                        tag,
+                        vocal: VocalNoteMeta::default(),
                         tags,
                         articulation,
                         glide_s: 0.0,
@@ -4733,7 +4905,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "rest" => {
@@ -4744,7 +4916,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "chord" => {
@@ -4766,7 +4938,7 @@ impl Evaluator {
                         pitch: PitchSpec::Midi(p),
                         velocity: vel,
                         gate,
-                        tag: String::new(),
+                        vocal: VocalNoteMeta::default(),
                         tags: Vec::new(),
                         articulation: String::new(),
                         glide_s: 0.0,
@@ -4787,7 +4959,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "seq" => {
@@ -4800,18 +4972,15 @@ impl Evaluator {
                 let mut gestures = Vec::new();
                 // Each item's modifiers stay with its own notes.
                 let mut scopes = Vec::new();
-                // A sequence of `drums { }` values is laid out again where it is
+                // A sequence of notation values is laid out again where it is
                 // placed, like each of them.
-                let mut drum_blocks = Some(Vec::new());
+                let mut parts = Vec::with_capacity(items.len());
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
-                    match (p.drum_source.intact(p), drum_blocks.as_mut()) {
-                        (Some(src), Some(blocks)) => blocks.extend(src.blocks.iter().cloned()),
-                        _ => drum_blocks = None,
-                    }
+                    parts.push(p.clone());
                     let base_group = self.alloc_group();
                     for mut n in p.notes_scoped_into(&mut scopes, None) {
                         n.at_ticks += cursor;
@@ -4830,11 +4999,9 @@ impl Evaluator {
                     gestures,
                     modifiers: Vec::new(),
                     scopes,
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 };
-                if let Some(blocks) = drum_blocks.filter(|b| !b.is_empty()) {
-                    out.drum_source = DrumSource::new(blocks, &out);
-                }
+                out.notation = NotationSource::concat(parts.iter().map(|p| &**p), &out);
                 return Ok(Value::pattern(out));
             }
             "stack" => {
@@ -4863,7 +5030,7 @@ impl Evaluator {
                     gestures,
                     modifiers: Vec::new(),
                     scopes,
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "drums" => {
@@ -4929,7 +5096,7 @@ impl Evaluator {
                                 pitch: PitchSpec::Midi(midi),
                                 velocity: vel,
                                 gate: 0.9,
-                                tag: lane_name.clone(),
+                                vocal: VocalNoteMeta::default(),
                                 tags: vec![lane_name.clone()],
                                 articulation: String::new(),
                                 glide_s: 0.0,
@@ -4953,7 +5120,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "lane" => return self.lane_builtin(&pos, &named),
@@ -4984,7 +5151,7 @@ impl Evaluator {
                     }],
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "cc_pattern" => {
@@ -5030,7 +5197,7 @@ impl Evaluator {
                     gestures,
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "bend_event" => {
@@ -5053,7 +5220,7 @@ impl Evaluator {
                     }],
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "ks_event" => {
@@ -5078,7 +5245,7 @@ impl Evaluator {
                     }],
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 }));
             }
             "section" => {
@@ -5226,6 +5393,8 @@ impl Evaluator {
                 let base_oct = (octave + 1) * 12;
                 let mut out = Vec::with_capacity(sec.harmony.len());
                 for (idx, (tick, chord)) in sec.harmony.iter().enumerate() {
+                    // An `NC` span has no chord; it ends the chord before it.
+                    let Some(chord) = chord else { continue };
                     let next_tick = sec
                         .harmony
                         .get(idx + 1)
@@ -5390,7 +5559,7 @@ impl Evaluator {
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
-                    drum_source: Default::default(),
+                    notation: Default::default(),
                 };
                 p.recompute_span();
                 return Ok(Value::pattern(p));
@@ -5800,12 +5969,11 @@ impl Evaluator {
                 valid: valid(),
             });
         }
-        // A value outside a catalogue parameter's range would be clamped by
-        // the engine, so `gain_db = 500dB` is a typo, not +24 dB. Patch
-        // parameters carry a nominal scale from their type, not a range.
-        let catalogued = self.builtins.contains_key(&spec.type_id);
+        // A value outside a parameter's range would be clamped by the engine
+        // or a host, so `gain_db = 500dB` is a typo, not +24 dB. A patch
+        // parameter's range is the scale its declared type gives it
+        // (`muz_sema::compile_patch`), checked the same way.
         let bounds = match param.scale {
-            _ if !catalogued => None,
             muz_types::ParamScale::Linear { min, max } => Some((min, max)),
             muz_types::ParamScale::LogHz { min_hz, max_hz } => Some((min_hz, max_hz)),
             muz_types::ParamScale::Decibel { min_db, max_db } => Some((min_db, max_db)),
@@ -5815,15 +5983,56 @@ impl Evaluator {
             && min <= max
             && !(f64::from(min) - 1e-6..=f64::from(max) + 1e-6).contains(&number)
         {
+            // The bounds as written in the scale (`0.0005`), not their f32 expansion.
+            let decimal = |x: f32| x.to_string().parse().unwrap_or(f64::from(x));
             return self.fail(EvalErrorKind::ArgumentRange {
                 callee,
                 name: written.to_owned(),
                 value: number,
-                min: f64::from(min),
-                max: f64::from(max),
+                min: decimal(min),
+                max: decimal(max),
             });
         }
         Ok(Some(number as f32))
+    }
+
+    /// A stereo position written as `name` on `callee`: a plain number from
+    /// -1 (left) to 1 (right), or a percentage (`-100%`..`100%`). Another
+    /// dimension, or a position outside that range, is an error, never a clamp.
+    pub fn pan_value(&mut self, callee: &str, name: &str, value: &Value) -> Result<f32, String> {
+        const EXPECTED: &str = "a pan position from -1 to 1 (or `%`)";
+        let pan = match value {
+            Value::Num {
+                value,
+                dim: DimHint::None | DimHint::Ratio,
+            } => *value,
+            Value::Num { dim, .. } => {
+                return self.fail(EvalErrorKind::ArgumentUnit {
+                    callee: callee.to_owned(),
+                    name: name.to_owned(),
+                    expected: EXPECTED,
+                    found: dim.label(),
+                });
+            }
+            other => {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: callee.to_owned(),
+                    name: name.to_owned(),
+                    expected: EXPECTED,
+                    found: other.type_name(),
+                });
+            }
+        };
+        if !(-1.0..=1.0).contains(&pan) {
+            return self.fail(EvalErrorKind::ArgumentRange {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                value: pan,
+                min: -1.0,
+                max: 1.0,
+            });
+        }
+        Ok(pan as f32)
     }
 
     /// `value` in `unit`, for a device option that is not itself a parameter
@@ -6195,9 +6404,7 @@ impl Evaluator {
                         None => None,
                     };
                     let pan = match r.get("pan") {
-                        Some(v) => {
-                            self.option_in_unit(&callee, "pan", units::ParamUnit::Scalar, v)?
-                        }
+                        Some(v) => Some(f64::from(self.pan_value(&callee, "pan", v)?)),
                         None => None,
                     };
                     let chain = match r.get("devices").or_else(|| r.get("chain")) {
@@ -6466,6 +6673,18 @@ impl Evaluator {
         Ok(base)
     }
 
+    /// The `pan` and `pan_bias` of a kit pad record, each checked like a track's.
+    fn check_kit_pad_pan(&mut self, pad: &str, val: &Value) -> Result<(), String> {
+        if let Value::Record(r) = val {
+            for name in ["pan", "pan_bias"] {
+                if let Some(pan) = r.get(name) {
+                    self.pan_value(&format!("kit pad {pad}"), name, pan)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn build_kit_device(
         &mut self,
         pos: Vec<Value>,
@@ -6484,6 +6703,7 @@ impl Evaluator {
         match src {
             Value::Record(map) => {
                 for (name, val) in map.iter() {
+                    self.check_kit_pad_pan(name, val)?;
                     pads.push(parse_kit_pad(name, val)?);
                 }
             }
@@ -6495,6 +6715,7 @@ impl Evaluator {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("voice{i}"));
+                        self.check_kit_pad_pan(&vname, val)?;
                         pads.push(parse_kit_pad(&vname, val)?);
                     } else {
                         return Err(format!(
@@ -6573,7 +6794,7 @@ impl Evaluator {
         if let Some(Value::Record(defs)) = merged.get("defines") {
             has_opts = true;
             for (k, v) in defs.iter() {
-                sfz_opts.defines.insert(k.clone(), value_to_key(v));
+                sfz_opts.defines.insert(k.clone(), sfz_define_text(v));
             }
         }
         if let Some(Value::Record(ovs)) = merged
@@ -6582,7 +6803,9 @@ impl Evaluator {
         {
             has_opts = true;
             for (k, v) in ovs.iter() {
-                sfz_opts.source_overlays.insert(k.clone(), value_to_key(v));
+                sfz_opts
+                    .source_overlays
+                    .insert(k.clone(), sfz_define_text(v));
             }
         }
         if let Some(Value::Record(arts)) = merged.get("articulations") {
@@ -6949,8 +7172,9 @@ impl Evaluator {
         locals: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
         let mut frame = ScoreFrame::value();
-        self.eval_score_block_framed(score, locals, &mut frame)
-            .map(Value::pattern)
+        let mut pat = self.eval_score_block_framed(score, locals, &mut frame)?;
+        pat.notation = NotationSource::score(std::mem::take(&mut frame.bars), &pat);
+        Ok(Value::pattern(pat))
     }
 
     /// Reads `score { ... }` notation into a pattern. This is the one lowering
@@ -7139,7 +7363,7 @@ impl Evaluator {
                                             pitch: PitchSpec::Midi(m),
                                             velocity: current_vel,
                                             gate: frame.default_gate,
-                                            tag: String::new(),
+                                            vocal: VocalNoteMeta::default(),
                                             tags: Vec::new(),
                                             articulation: String::new(),
                                             glide_s: 0.0,
@@ -7184,6 +7408,7 @@ impl Evaluator {
                             cursor - bar_start,
                         );
                     }
+                    frame.bars.push((bar_start, cursor - bar_start));
                     let expected_end = bar_start + bar_ticks;
                     if cursor < expected_end && !other_meter {
                         cursor = expected_end;
@@ -7199,7 +7424,7 @@ impl Evaluator {
             gestures,
             modifiers: Vec::new(),
             scopes,
-            drum_source: Default::default(),
+            notation: Default::default(),
         })
     }
 
@@ -7242,7 +7467,7 @@ impl Evaluator {
     }
 
     /// Evaluates a first-class `drums { ... }` expression into a pattern. Its
-    /// bars have the default meter until it is placed (see [`DrumSource`]).
+    /// bars have the default meter until it is placed (see [`NotationSource`]).
     pub fn eval_drums_block(
         &mut self,
         drums: &DrumsBlock,
@@ -7255,26 +7480,114 @@ impl Evaluator {
             self.current_module.clone(),
             Rc::new(locals.clone()),
         )];
-        pat.drum_source = DrumSource::new(blocks, &pat);
+        pat.notation = NotationSource::drums(blocks, std::mem::take(&mut frame.bars), &pat);
         Ok(pat)
     }
 
-    /// `pat` laid out again in the bars `part` has from `start` on, when it is
-    /// a `drums { }` value whose notes are still the ones its blocks gave in
-    /// the default meter; `None` otherwise. Keeps the value's modifiers.
-    pub fn relayout_drums_at(
+    /// `pat` laid out in the bars `part` has from `start` on (see
+    /// [`NotationSource`]). Keeps the value's modifiers.
+    pub fn relayout_at(
         &mut self,
         pat: &PatternVal,
         spine: &FormSpine,
         part: &str,
         start: ScoreTick,
-    ) -> Option<PatternVal> {
-        // The blocks are read again without the modifier scopes of combined values; a
-        // value whose notes carry such scopes keeps its default-meter layout.
-        if !pat.scopes.is_empty() {
-            return None;
+    ) -> Relayout {
+        let Some(bars) = pat.notation.bars() else {
+            return Relayout::Same;
+        };
+        let grid = BarGrid::Placed {
+            spine,
+            part,
+            start,
+            fallback: self.default_meter,
+        };
+        let drums = pat
+            .notation
+            .0
+            .as_ref()
+            .is_some_and(|n| !n.blocks.is_empty());
+        // Where each bar starts in the place: a score bar keeps its music and is
+        // padded to the bar it starts in; a drum bar takes that bar's length.
+        let mut placed = Vec::with_capacity(bars.len());
+        let mut at = 0;
+        let mut first_moved = None;
+        // A bar already too long for the meter it was written in was reported
+        // where the value was written.
+        const TOLERANCE: i64 = 64;
+        let written_bar = self.default_meter.bar_ticks().0;
+        let mut overfull = None;
+        for (k, &(default_start, len)) in bars.iter().enumerate() {
+            let (meter, bar_ticks) = grid.bar_at(at, self.default_meter);
+            let moved = if drums {
+                bar_ticks != len
+            } else {
+                at != default_start
+            };
+            if moved && first_moved.is_none() {
+                first_moved = Some(k);
+            }
+            if !drums
+                && overfull.is_none()
+                && len > bar_ticks + TOLERANCE
+                && len <= written_bar + TOLERANCE
+            {
+                overfull = Some(OverfullBar {
+                    bar: k as u32 + 1,
+                    length: len,
+                    meter,
+                    holds: bar_ticks,
+                });
+            }
+            placed.push(at);
+            at += if drums { bar_ticks } else { len.max(bar_ticks) };
         }
-        let source = pat.drum_source.intact(pat)?;
+        let written_span = pat
+            .notation
+            .0
+            .as_ref()
+            .map_or(pat.span_ticks, |n| n.span_ticks);
+        let end_moved = !bars.is_empty() && at != written_span;
+        let Some(first) = first_moved.or(end_moved.then_some(bars.len().saturating_sub(1))) else {
+            // Every bar starts where it was written, but one runs over its bar.
+            return match overfull {
+                Some(_) => Relayout::Relaid {
+                    pattern: pat.clone(),
+                    overfull,
+                },
+                None => Relayout::Same,
+            };
+        };
+        let misaligned = Relayout::Misaligned {
+            bar: first as u32 + 1,
+        };
+        let Some(source) = pat.notation.intact(pat) else {
+            return misaligned;
+        };
+        if !drums {
+            // Each note and control moves with the bar it starts in.
+            let delta = |tick: i64| {
+                let k = bars.partition_point(|b| b.0 <= tick).saturating_sub(1);
+                placed[k] - bars[k].0
+            };
+            let mut out = pat.clone();
+            for n in &mut out.notes {
+                n.at_ticks += delta(n.at_ticks);
+            }
+            for g in &mut out.gestures {
+                g.shift(delta(g.start().0));
+            }
+            out.span_ticks = at;
+            out.notation = NotationSource::default();
+            return Relayout::Relaid {
+                pattern: out,
+                overfull,
+            };
+        }
+        // The blocks are read again without the modifier scopes of combined values.
+        if !pat.scopes.is_empty() {
+            return misaligned;
+        }
         let blocks = source.blocks.clone();
         let mut notes = Vec::new();
         let mut offset = 0;
@@ -7290,28 +7603,33 @@ impl Evaluator {
             let read = self.eval_drums_block_framed(block, locals, &mut frame);
             self.current_module = prev;
             // The value was read once already, so its lanes are known; a block
-            // that now fails keeps the default-meter layout.
-            let read = read.ok().filter(|_| frame.issues.is_empty())?;
+            // that now fails cannot be laid out again.
+            let Some(read) = read.ok().filter(|_| frame.issues.is_empty()) else {
+                return misaligned;
+            };
             notes.extend(read.notes.into_iter().map(|mut n| {
                 n.at_ticks += offset;
                 n
             }));
             offset += read.span_ticks;
         }
-        Some(PatternVal {
-            notes,
-            span_ticks: offset,
-            gestures: pat.gestures.clone(),
-            modifiers: pat.modifiers.clone(),
-            scopes: Vec::new(),
-            drum_source: DrumSource::default(),
-        })
+        Relayout::Relaid {
+            pattern: PatternVal {
+                notes,
+                span_ticks: offset,
+                gestures: pat.gestures.clone(),
+                modifiers: pat.modifiers.clone(),
+                scopes: Vec::new(),
+                notation: NotationSource::default(),
+            },
+            overfull: None,
+        }
     }
 
     /// Reads `drums { ... }` notation into a pattern; the drum counterpart of
     /// [`Self::eval_score_block_framed`]. Each lane divides its bar into its
-    /// steps; hits of one bar that land together form one voicing, and every
-    /// hit is tagged with its lane name.
+    /// steps; hits of one bar that land together with the same step length
+    /// form one voicing, and every hit is tagged with its lane name.
     pub fn eval_drums_block_framed(
         &mut self,
         drums: &DrumsBlock,
@@ -7338,7 +7656,9 @@ impl Evaluator {
             for _ in 0..group.repeat.max(1) {
                 for bar_index in 0..group_bars {
                     let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
-                    let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
+                    // Hits that land together form one voicing per step length,
+                    // so each keeps the step of its own lane.
+                    let mut voicings: BTreeMap<(i64, i64), u64> = BTreeMap::new();
                     for lane in &group.lanes {
                         let name = &lane.name.name;
                         let Some(base_midi) = drum_lane_midi(name) else {
@@ -7401,7 +7721,7 @@ impl Evaluator {
                                 pitch: PitchSpec::Midi(midi),
                                 velocity,
                                 gate: 0.9,
-                                tag: name.clone(),
+                                vocal: VocalNoteMeta::default(),
                                 tags: vec![name.clone()],
                                 articulation: String::new(),
                                 glide_s: 0.0,
@@ -7427,17 +7747,13 @@ impl Evaluator {
                                 grace.tags.push(GRACE_TAG.to_owned());
                                 notes.push(grace);
                             }
-                            let vg = match voicings.get(&at) {
-                                Some(vg) => *vg,
-                                None => {
-                                    let vg = self.alloc_group();
-                                    voicings.insert(at, vg);
-                                    vg
-                                }
-                            };
+                            let vg = *voicings
+                                .entry((at, step_ticks))
+                                .or_insert_with(|| self.alloc_group());
                             notes.push(hit(at, step_ticks, vel, vg));
                         }
                     }
+                    frame.bars.push((cursor, bar_ticks));
                     cursor += bar_ticks;
                 }
             }
@@ -7449,7 +7765,7 @@ impl Evaluator {
             gestures: Vec::new(),
             modifiers: Vec::new(),
             scopes: Vec::new(),
-            drum_source: Default::default(),
+            notation: Default::default(),
         })
     }
 
@@ -7774,7 +8090,7 @@ impl Evaluator {
             pitch,
             velocity: ann.vel,
             gate,
-            tag: String::new(),
+            vocal: VocalNoteMeta::default(),
             tags: Vec::new(),
             articulation: articulation.clone(),
             glide_s: ann.glide_s,
@@ -8022,13 +8338,13 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                 };
                 used += 1;
                 if spec.is_empty() {
-                    out.push_str(&value_to_key(arg));
+                    out.push_str(&value_text(arg));
                 } else {
                     let digits = spec
                         .strip_prefix(":.")
                         .and_then(|d| d.parse::<usize>().ok())
                         .ok_or_else(|| malformed("another placeholder"))?;
-                    let Some(number) = arg.as_f64() else {
+                    let Value::Num { value, dim } = *arg else {
                         return Err(EvalErrorKind::ArgumentType {
                             callee: "format".to_owned(),
                             name: format!("argument {used}"),
@@ -8036,7 +8352,8 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                             found: arg.type_name(),
                         });
                     };
-                    out.push_str(&format!("{number:.digits$}"));
+                    let (number, unit) = written_number(value, dim);
+                    out.push_str(&format!("{number:.digits$}{unit}"));
                 }
             }
             other => out.push(other),
@@ -8118,12 +8435,9 @@ fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
         gestures,
         modifiers: p.modifiers.clone(),
         scopes: p.scopes.clone(),
-        drum_source: Default::default(),
+        notation: Default::default(),
     };
-    if let Some(src) = p.drum_source.intact(p) {
-        let blocks = (0..n).flat_map(|_| src.blocks.iter().cloned()).collect();
-        out.drum_source = DrumSource::new(blocks, &out);
-    }
+    out.notation = NotationSource::concat(std::iter::repeat_n(p, n), &out);
     out
 }
 
@@ -8415,12 +8729,12 @@ fn parse_kit_pad(name: &str, val: &Value) -> Result<KitPadVal, String> {
                 .or_else(|| r.get("gain"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0) as f32;
+            // Checked by `Evaluator::check_kit_pad_pan`.
             let pan = r
                 .get("pan")
                 .or_else(|| r.get("pan_bias"))
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .clamp(-1.0, 1.0) as f32;
+                .unwrap_or(0.0) as f32;
             let choke_group = r
                 .get("choke_group")
                 .and_then(Value::as_f64)
@@ -8667,19 +8981,115 @@ fn extract_vec_f32_2(val: Option<&Value>) -> Vec<[f32; 2]> {
     out
 }
 
+/// A number in the unit it is written in, and that unit's suffix: score
+/// time reads in beats.
+fn written_number(value: f64, dim: DimHint) -> (f64, &'static str) {
+    match dim {
+        DimHint::Ticks => (value / CANONICAL_PPQ as f64, "beats"),
+        DimHint::Seconds => (value, "s"),
+        DimHint::Hz => (value, "Hz"),
+        DimHint::Db => (value, "dB"),
+        DimHint::Bpm => (value, "bpm"),
+        DimHint::Semitones => (value, "st"),
+        DimHint::None | DimHint::Ratio | DimHint::Pitch => (value, ""),
+    }
+}
+
+/// A number as text: whole numbers without a fraction.
+fn number_text(value: f64) -> String {
+    if value.fract().abs() < 1e-9 && value.abs() < 9e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The text of `v` as the keys of `group_by`/`index_by` show it: see
+/// [`value_text`]. A value with no data form keeps its full description, so
+/// that two different devices or functions never share one key.
 fn value_to_key(v: &Value) -> String {
     match v {
-        Value::Str(s) => s.clone(),
-        Value::Num { value, .. } => {
-            if (value.fract()).abs() < 1e-9 {
-                format!("{}", *value as i64)
-            } else {
-                format!("{value}")
-            }
+        Value::Null
+        | Value::Bool(_)
+        | Value::Num { .. }
+        | Value::Str(_)
+        | Value::List(_)
+        | Value::Record(_)
+        | Value::Range { .. } => value_text(v),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The text of `v` as `str`, `format`, `join` and string `+` show it: a
+/// quantity carries its unit and score time reads in beats (`1beats`), never
+/// raw ticks, inside lists and records too.
+fn value_text(v: &Value) -> String {
+    let mut out = String::new();
+    write_value_text(v, false, &mut out);
+    out
+}
+
+/// Writes the text of `v`: a string as written at the top and quoted inside a
+/// list or record, numbers with their unit, and a short `<kind>` for a value
+/// with no data form.
+fn write_value_text(v: &Value, nested: bool, out: &mut String) {
+    match v {
+        Value::Str(s) if nested => out.push_str(&format!("{s:?}")),
+        Value::Str(s) => out.push_str(s),
+        Value::Num { value, dim } => {
+            let (value, unit) = written_number(*value, *dim);
+            out.push_str(&number_text(value));
+            out.push_str(unit);
         }
-        Value::Bool(b) => b.to_string(),
-        Value::Null => "null".to_owned(),
-        _ => format!("{v:?}"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.push_str("null"),
+        Value::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_value_text(item, true, out);
+            }
+            out.push(']');
+        }
+        Value::Record(fields) => {
+            out.push('{');
+            for (i, (key, item)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(key);
+                out.push_str(": ");
+                write_value_text(item, true, out);
+            }
+            out.push('}');
+        }
+        Value::Range { start, end, dim } => {
+            let (start, unit) = written_number(*start, *dim);
+            let (end, _) = written_number(*end, *dim);
+            out.push_str(&format!(
+                "{}{unit} .. {}{unit}",
+                number_text(start),
+                number_text(end)
+            ));
+        }
+        Value::Pattern(p) => out.push_str(&format!(
+            "<pattern: {} notes over {}beats>",
+            p.notes.len(),
+            number_text(p.span_ticks as f64 / CANONICAL_PPQ as f64)
+        )),
+        Value::Device(d) => out.push_str(&format!("<device {}>", d.spec.type_id)),
+        Value::PatchRef { name, .. } => out.push_str(&format!("<patch {name}>")),
+        other => out.push_str(&format!("<{}>", other.type_name())),
+    }
+}
+
+/// An SFZ `#define` value: the plain magnitude of a number, a string as written.
+fn sfz_define_text(v: &Value) -> String {
+    match v {
+        Value::Num { value, .. } => number_text(*value),
+        other => value_text(other),
     }
 }
 
@@ -8893,7 +9303,8 @@ pub fn value_to_json(val: &Value) -> Result<serde_json::Value, String> {
 /// note events for sequential-syllable vocal synthesizers:
 /// - Rejoins hyphenated multi-syllable words (`"be-"` + `"yond"` -> `"beyond"`).
 /// - Emits `"~"` for explicit melisma / tie / slur continuations.
-/// - Strips surrounding punctuation (preserving internal apostrophes) and skips non-sung/keyswitch events.
+/// - Strips surrounding punctuation (preserving internal apostrophes) and skips notes
+///   without a lyric and keyswitch events.
 pub fn extract_part_lyrics(pat: &PatternVal) -> String {
     let mut indexed: Vec<(usize, &PatternNote)> = pat.notes.iter().enumerate().collect();
     indexed.sort_by_key(|&(idx, n)| (n.at_ticks, idx));
@@ -8916,21 +9327,13 @@ pub fn extract_part_lyrics(pat: &PatternVal) -> String {
         if n.ks.is_some() {
             continue;
         }
-        let raw = n.tag.trim();
-        if raw.eq_ignore_ascii_case("rest")
-            || raw.eq_ignore_ascii_case("breath")
-            || raw.eq_ignore_ascii_case("ks")
-        {
-            in_hyphen_word = false;
-            continue;
-        }
+        let raw = n.vocal.lyric.as_deref().unwrap_or("").trim();
         if n.voicing_group != 0 {
             last_voicing = Some((n.at_ticks, n.voicing_group));
         }
 
-        let is_melisma = matches!(raw, "~" | "-" | "_" | "+")
-            || raw.eq_ignore_ascii_case("slur")
-            || (raw.is_empty() && (n.slur || n.tie));
+        let is_melisma =
+            matches!(raw, "~" | "-" | "_" | "+") || (raw.is_empty() && (n.slur || n.tie));
 
         if is_melisma {
             in_hyphen_word = false;

@@ -387,11 +387,69 @@ pub struct NoteSource {
     pub tones: BTreeSet<DefId>,
 }
 
+/// How a vocal backend follows a note: from the written score, or from a
+/// melody (pitch) curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VocalControl {
+    Score,
+    Melody,
+}
+
+impl VocalControl {
+    /// Every mode by name, as a note's `control` field spells it.
+    pub const NAMES: &'static [&'static str] = &["score", "melody"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Score => "score",
+            Self::Melody => "melody",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "score" => Some(Self::Score),
+            "melody" => Some(Self::Melody),
+            _ => None,
+        }
+    }
+}
+
+/// What a sung note carries for the vocal backend, each in its own typed field:
+/// never read from tags or articulation names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VocalNoteMeta {
+    /// The syllable sung on the note (`hel-`, `lo`); `None` when it sings none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyric: Option<String>,
+    /// A style label for the voice prompt (`breathy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    /// A prompt recording for the voice (`voices/a.wav`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<VocalControl>,
+    /// The backend's random seed for this note's phrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+impl VocalNoteMeta {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Per-tone articulation, expression, CC, pitch-bend, and keyswitch metadata keyed by `DefId`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TonePerformanceMeta {
     pub articulation: Option<String>,
     pub tags: Vec<String>,
+    /// Lyric and vocal controls of the note.
+    #[serde(default, skip_serializing_if = "VocalNoteMeta::is_empty")]
+    pub vocal: VocalNoteMeta,
     /// Named per-note expression lanes.
     pub express: BTreeMap<String, ExpressCurve>,
     pub cc: Vec<(u8, f32)>,

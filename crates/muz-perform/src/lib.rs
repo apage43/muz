@@ -97,13 +97,19 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
             .map(|(i, _)| i)
             .collect();
         let count = covered_indices.len();
+        // Grace notes leading in sing the onset; the text goes to the note at `text_at`.
+        let text_at = syl.text_at.unwrap_or(syl.span.start);
+        let text_tone = covered_indices
+            .iter()
+            .copied()
+            .find(|&ti| tones_out[ti].tick_span.start >= text_at);
         for (pos, &ti) in covered_indices.iter().enumerate() {
             let mut p = Vec::new();
             if pos == 0 {
                 p.extend(syl.onset_consonants.clone());
-                if !syl.text.is_empty() {
-                    tones_out[ti].lyric = syl.text.clone();
-                }
+            }
+            if Some(ti) == text_tone && !syl.text.is_empty() {
+                tones_out[ti].lyric = syl.text.clone();
             }
             p.push(syl.nucleus_vowel.clone());
             if pos + 1 == count {

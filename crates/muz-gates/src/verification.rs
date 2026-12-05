@@ -57,6 +57,7 @@ fn vocal_fixture(bars: i64, word: &str) -> (PartScore, FormSpine) {
                     end: ScoreTick(tick + eighth),
                 },
                 text: String::new(),
+                text_at: None,
                 onset_consonants: onset.clone(),
                 nucleus_vowel: nucleus.clone(),
                 coda_consonants: coda.clone(),
