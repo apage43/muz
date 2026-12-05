@@ -443,7 +443,7 @@ impl DeskWorkerCore {
     }
 
     /// Persist `record` through the project's store, based on the store's revision and the
-    /// current tree digest, superseding the store's pending record for the same control
+    /// current digest of its target's files, superseding the store's pending record for the same control
     /// (`held` when it is still pending). Without a project folder the record stays in
     /// memory.
     fn stage_record(&mut self, mut record: ChangeRecord, held: Option<String>) -> DeskReply {
@@ -465,10 +465,10 @@ impl DeskWorkerCore {
                 None => None,
             };
             record.base_revision = store.revision()?;
-            record.base_tree_digest = compute_mz_tree_digest(&root)?;
             if record.target_file.is_none() {
                 record.target_file = self.store_target_file(&root);
             }
+            record.base_tree_digest = store.base_digest(record.target_file.as_deref())?;
             match &replaces {
                 Some(old) => store.replace_staged_change(old, &record)?,
                 None => store.stage_change(&record)?,

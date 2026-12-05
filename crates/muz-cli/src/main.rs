@@ -35,8 +35,8 @@ use muz_types::{
     GateSeverity, NodeId, ParamIdx, ParamScale, SessionTopology, VoiceMode,
 };
 use muz_workspace::{
-    CANONICAL_VOCAL_SAMPLE_RATE, CollaborationStore, build_vocal_synth_requests,
-    compute_mz_tree_digest, generate_ulid, vocal_piece_frames,
+    CANONICAL_VOCAL_SAMPLE_RATE, CollaborationStore, build_vocal_synth_requests, generate_ulid,
+    vocal_piece_frames,
 };
 #[cfg(test)]
 use muz_workspace::{
@@ -1689,7 +1689,7 @@ pub fn run_stage_param(
 ) -> Result<String> {
     let store = CollaborationStore::open(root)?;
     let rev = store.revision()?;
-    let digest = compute_mz_tree_digest(root)?;
+    let digest = store.base_digest(target_file.as_deref())?;
     let change = ChangeRecord {
         ulid: generate_ulid(),
         base_revision: rev,

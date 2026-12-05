@@ -190,14 +190,24 @@ pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>>
     compile_target_with(path, &mut CompileMemo::default())
 }
 
-/// [`compile_target`] reading and filling `memo` (see [`crate::CompileSession`]).
-pub(crate) fn compile_target_with(
-    path: &Path,
-    memo: &mut CompileMemo,
-) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    let mut diagnostics = Vec::new();
-    let canonical_target = path.to_path_buf();
+/// The files [`compile_target`] loads for `path`, in load order (imports before their
+/// importers), library modules included, without compiling them. Fails as `compile_target`
+/// does when a file cannot be read or an import does not resolve.
+pub fn target_source_files(path: &Path) -> Result<Vec<PathBuf>, Vec<Diagnostic>> {
+    load_target(path).map(|loaded| loaded.loaded_files)
+}
 
+/// What loading a target produced: every file it reads, with their text and resolved imports.
+struct LoadedTarget {
+    root_dir: PathBuf,
+    loaded_files: Vec<PathBuf>,
+    sources: BTreeMap<PathBuf, String>,
+    import_map: BTreeMap<(PathBuf, String), PathBuf>,
+}
+
+/// Reads `path` (a `.mz` file or a piece directory, spine-first) and its imports.
+fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
     let (root_dir, seed_files): (PathBuf, Vec<PathBuf>) = if path.is_dir() {
         let mut files = Vec::new();
         let spine = path.join("spine.mz");
@@ -270,10 +280,28 @@ pub(crate) fn compile_target_with(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    Ok(LoadedTarget {
+        root_dir,
+        loaded_files,
+        sources,
+        import_map,
+    })
+}
 
+/// [`compile_target`] reading and filling `memo` (see [`crate::CompileSession`]).
+pub(crate) fn compile_target_with(
+    path: &Path,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    let LoadedTarget {
+        root_dir,
+        loaded_files,
+        sources,
+        import_map,
+    } = load_target(path)?;
     compile_loaded_sources_with_imports(
         root_dir,
-        canonical_target,
+        path.to_path_buf(),
         loaded_files,
         sources,
         import_map,

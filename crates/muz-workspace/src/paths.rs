@@ -80,6 +80,12 @@ pub(crate) fn tree(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
         .map(|p| Ok((p.strip_prefix(root).unwrap().to_owned(), fs::read(p)?)))
         .collect()
 }
+/// The files `rels` (relative to `root`) and their contents, in the order given.
+pub(crate) fn read_files(root: &Path, rels: &[PathBuf]) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    rels.iter()
+        .map(|rel| Ok((rel.clone(), fs::read(root.join(rel))?)))
+        .collect()
+}
 pub(crate) fn digest(tree: &[(PathBuf, Vec<u8>)]) -> String {
     let mut hash = Sha256::new();
     for (path, data) in tree {
@@ -90,6 +96,9 @@ pub(crate) fn digest(tree: &[(PathBuf, Vec<u8>)]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
+/// The digest of every `.mz` file under `project_root`: the fence `rebase_changes` takes. A
+/// change record's own base digest covers only its target's files (`CollaborationStore::
+/// base_digest`).
 pub fn compute_mz_tree_digest(project_root: &Path) -> io::Result<String> {
     Ok(digest(&tree(project_root)?))
 }

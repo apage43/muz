@@ -8,7 +8,7 @@
 //! * `state.toml` — revision counter and the applied / superseded / discarded sets.
 //! * `pending.json` — redo journal of an in-flight commit; `tmp/` — temporary files.
 
-use crate::paths::{digest, tree};
+use crate::paths::{digest, read_files, tree};
 use anyhow::{Result, ensure};
 use muz_proto::*;
 use muz_score::{CompiledWorkspace, LensEditError};
@@ -23,6 +23,22 @@ use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// What a commit re-checks just before publishing: the whole `.mz` tree, or the files a change
+/// was based on, against a digest.
+#[derive(Clone, Copy)]
+enum Fence<'a> {
+    Tree(&'a str),
+    Files(&'a [PathBuf], &'a str),
+}
+
+impl Fence<'_> {
+    fn digest(&self) -> &str {
+        match self {
+            Self::Tree(d) | Self::Files(_, d) => d,
+        }
+    }
+}
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -833,20 +849,26 @@ impl CollaborationStore {
         }
         Ok(sync_dir(&self.desk)?)
     }
-    /// Journal and publish `updates` plus `state`. With `base`, refuses unless the `.mz` tree
-    /// still has that digest.
-    fn commit(&self, state: &State, mut updates: Vec<Update>, base: Option<&str>) -> Result<()> {
+    /// Journal and publish `updates` plus `state`. With `fence`, refuses unless the sources it
+    /// names still have its digest.
+    fn commit(
+        &self,
+        state: &State,
+        mut updates: Vec<Update>,
+        fence: Option<Fence<'_>>,
+    ) -> Result<()> {
         updates.push(Update::write(
             ".muzdesk/state.toml".into(),
             toml::to_string(state)?,
         ));
         let journal = Temp::write(&self.desk.join("tmp"), &serde_json::to_vec(&updates)?)?;
         let prepared = self.prepare(&updates)?;
-        if let Some(base) = base {
-            ensure!(
-                crate::compute_mz_tree_digest(&self.root)? == base,
-                FenceError::DirtySourceTreeMismatch
-            );
+        if let Some(fence) = fence {
+            let now = match fence {
+                Fence::Tree(_) => digest(&tree(&self.root)?),
+                Fence::Files(files, _) => digest(&read_files(&self.root, files)?),
+            };
+            ensure!(now == fence.digest(), FenceError::DirtySourceTreeMismatch);
         }
         fs::rename(&journal.0, self.desk.join("pending.json"))?;
         sync_dir(&self.desk)?;
@@ -1025,7 +1047,11 @@ impl CollaborationStore {
     /// The record's compile entry relative to the root: a `.mz` file, or a directory compiled as
     /// one project (`.` is the root itself, returned as an empty path).
     fn check_target_file(&self, record: &ChangeRecord) -> Result<Option<PathBuf>> {
-        let Some(file) = &record.target_file else {
+        self.check_target(record.target_file.as_deref())
+    }
+
+    fn check_target(&self, target_file: Option<&str>) -> Result<Option<PathBuf>> {
+        let Some(file) = target_file else {
             return Ok(None);
         };
         let rel: PathBuf = if file == "." || file == "./" {
@@ -1045,9 +1071,53 @@ impl CollaborationStore {
                 abs.is_dir()
             };
         if !ok {
-            return Err(StoreError::TargetFile { file: file.clone() }.into());
+            return Err(StoreError::TargetFile {
+                file: file.to_owned(),
+            }
+            .into());
         }
         Ok(Some(rel.components().collect()))
+    }
+
+    /// The `.mz` files of `files` (the tree under the root) that a change with `target`
+    /// depends on: those that compiling the target's piece ([`Self::project_entry`]) loads.
+    /// Sibling pieces in the same folder are not among them. Without a target, every file.
+    fn base_files(
+        &self,
+        files: &[(PathBuf, Vec<u8>)],
+        target: Option<&PathBuf>,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let Some(rel) = target else {
+            return Ok(files.to_vec());
+        };
+        let entry = self.project_entry(rel);
+        let loaded =
+            muz_score::target_source_files(&self.root.join(&entry)).map_err(|diagnostics| {
+                StoreError::BaseDoesNotCompile {
+                    file: entry.clone(),
+                    diagnostics,
+                }
+            })?;
+        let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let loaded: BTreeSet<PathBuf> = loaded.iter().map(|p| canonical(p)).collect();
+        Ok(files
+            .iter()
+            .filter(|(p, _)| loaded.contains(&canonical(&self.root.join(p))))
+            .cloned()
+            .collect())
+    }
+
+    /// The `base_tree_digest` a change with `target_file` records: the digest of the `.mz`
+    /// files compiling its target's piece loads from under the root (every `.mz` file under the
+    /// root when there is no target). [`Self::apply_staged_change`] refuses the change once any
+    /// of those files, or the set of them, differs; edits to other pieces in the folder do not
+    /// make it stale.
+    pub fn base_digest(&self, target_file: Option<&str>) -> Result<String> {
+        let target = self.check_target(target_file)?;
+        let _lock = self.lock()?;
+        Ok(digest(
+            &self.base_files(&tree(&self.root)?, target.as_ref())?,
+        ))
     }
 
     /// The compile context a mutation is resolved in.
@@ -1165,10 +1235,13 @@ impl CollaborationStore {
         }
         let (change, text) = self.staged(&state, id)?;
         let files = tree(&self.root)?;
+        let target = self.check_target_file(&change)?;
+        let base_files = self.base_files(&files, target.as_ref())?;
         ensure!(
-            digest(&files) == change.base_tree_digest,
+            digest(&base_files) == change.base_tree_digest,
             FenceError::DirtySourceTreeMismatch
         );
+        let base: Vec<PathBuf> = base_files.into_iter().map(|(p, _)| p).collect();
         ensure!(
             state.revision == change.base_revision,
             FenceError::StaleRevision {
@@ -1180,7 +1253,11 @@ impl CollaborationStore {
         Self::retire(&mut updates, id, text, &ChangeStatus::Applied);
         state.applied.insert(id.to_owned());
         state.revision += 1;
-        self.commit(&state, updates, Some(&change.base_tree_digest))?;
+        self.commit(
+            &state,
+            updates,
+            Some(Fence::Files(&base, &change.base_tree_digest)),
+        )?;
         Ok(state.revision)
     }
 
@@ -1537,8 +1614,17 @@ impl CollaborationStore {
                 continue;
             }
             let (mut change, text) = self.staged(&state, &id)?;
-            if change.base_tree_digest == new_tree_digest && change.base_revision == state.revision
+            let base = match self
+                .check_target_file(&change)
+                .and_then(|target| self.base_files(&files, target.as_ref()))
             {
+                Ok(base) => digest(&base),
+                Err(reason) => {
+                    conflicts.push((change.ulid, reason));
+                    continue;
+                }
+            };
+            if change.base_tree_digest == base && change.base_revision == state.revision {
                 continue;
             }
             if let Err(reason) = self.resolve(&files, &change) {
@@ -1550,7 +1636,7 @@ impl CollaborationStore {
             Self::retire(&mut updates, &id, text, &status);
             state.superseded.insert(id, new_id.clone());
             change.ulid = new_id.clone();
-            change.base_tree_digest = new_tree_digest.to_owned();
+            change.base_tree_digest = base;
             change.base_revision = state.revision;
             updates.push(Update::write(
                 record_rel("changes", &new_id),
@@ -1559,7 +1645,7 @@ impl CollaborationStore {
             rebased.push(new_id);
         }
         if !updates.is_empty() {
-            self.commit(&state, updates, Some(new_tree_digest))?;
+            self.commit(&state, updates, Some(Fence::Tree(new_tree_digest)))?;
         }
         Ok((rebased, conflicts))
     }
@@ -1589,3 +1675,13 @@ mod W_desk_apply_time;
 #[allow(non_snake_case)]
 #[path = "W_desk_store_verify.rs"]
 mod W_desk_store_verify;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "X_desk_store_scope.rs"]
+mod X_desk_store_scope;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "X_desk_apply_latency.rs"]
+mod X_desk_apply_latency;
