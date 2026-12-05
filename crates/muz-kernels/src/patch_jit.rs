@@ -11,8 +11,8 @@
 
 use crate::patch_interp::{
     Assets, BAND_SCALE, BANDS, Backend, BandSelection, DELAY_HEADER, DelayLayout, DelayWritePlan,
-    LINE, Level, NodeState, PatchError, STRING_STRIDE, StepContext, Zone, exponential_curve_scale,
-    footprint, segment_seconds, validate,
+    LINE, Level, NodeState, PatchError, STRING_STRIDE, StepContext, Zone, detune_ratio,
+    exponential_curve_scale, footprint, needs, segment_seconds, validate,
 };
 use cranelift_codegen::{
     CodegenError,
@@ -480,9 +480,7 @@ impl Code {
         // The entry signature above uses the native C calling convention.
         let step =
             unsafe { std::mem::transmute::<*const u8, Step>(module.get_finalized_function(entry)) };
-        let count = |index: fn(&PatchOp) -> Option<usize>| {
-            p.ops.iter().filter_map(index).max().map_or(0, |i| i + 1)
-        };
+        let needs = needs(p);
         Ok(Self {
             module: Mutex::new(Some(module)),
             step,
@@ -490,11 +488,7 @@ impl Code {
                 regs: p.ops.len(),
                 // Waveguide strings keep their lines after the state slots.
                 state: usize::from(p.state_f32_slots)
-                    + if p
-                        .ops
-                        .iter()
-                        .any(|op| matches!(op, PatchOp::WaveguideString { .. }))
-                    {
+                    + if needs.strings {
                         STRING_STRIDE * usize::from(p.delay_line_slots)
                     } else {
                         0
@@ -505,24 +499,16 @@ impl Code {
                     .ops
                     .iter()
                     .zip(slots)
-                    .filter(|(op, _)| matches!(op, PatchOp::Wavetable { .. }))
+                    .filter(|(op, _)| footprint(op, p).band)
                     .map(|(_, &slot)| slot + 1)
                     .max()
                     .unwrap_or(0),
-                params: count(|op| match op {
-                    PatchOp::Param(idx) => Some(usize::from(idx.0)),
-                    _ => None,
-                }),
-                expression: count(|op| match op {
-                    PatchOp::NoteExpr { slot } => Some(usize::from(*slot)),
-                    _ => None,
-                }),
+                params: needs.params,
+                expression: needs.expression,
                 // Every line the code reads or writes.
-                delays: count(|op| match op {
-                    PatchOp::DelayRead { delay_slot, .. } => Some(usize::from(*delay_slot)),
-                    _ => None,
-                })
-                .max(writes.iter().map(|w| w.slot + 1).max().unwrap_or(0)),
+                delays: needs
+                    .lines
+                    .max(writes.iter().map(|w| w.slot + 1).max().unwrap_or(0)),
                 waves: assets.waves.data.len(),
                 rows: assets.waves.rows.len(),
                 shapes: assets.shapes.data.len(),
@@ -2046,7 +2032,7 @@ impl Gen<'_> {
             NoteFreq => self.freq,
             NoteVelocity => self.velocity,
             NoteGate => self.gate,
-            DetuneRatio { cents } => self.k(2f32.powf(cents / 1200.)),
+            DetuneRatio { cents } => self.k(detune_ratio(cents)),
             AudioInL => self.input[0],
             AudioInR => self.input[1],
             TargetFreq => self.target,

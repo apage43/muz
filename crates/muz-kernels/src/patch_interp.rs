@@ -15,7 +15,7 @@ use std::path::Path;
 mod footprint;
 mod tables;
 mod tiles;
-pub(crate) use footprint::footprint;
+pub(crate) use footprint::{Class, detune_ratio, footprint, needs};
 pub(crate) use tables::{BAND_SCALE, BANDS, BandSelection, Level, Shapes, Waves};
 use tiles::Tiles;
 
@@ -231,7 +231,7 @@ pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
         }
         if let Some(slot) = f.delay {
             let slot = usize::from(slot);
-            if matches!(op, PatchOp::WaveguideString { .. }) {
+            if f.string {
                 strings[slot] += 1;
             } else {
                 lines[slot] += 1;
@@ -333,13 +333,15 @@ impl Plan {
         use PatchOp::*;
         let mut lengths = vec![0; p.delay_line_slots as usize];
         let mut taps = vec![None; lengths.len()];
-        let mut legacy_delay = false;
         let mut slots = vec![0; p.ops.len()];
         let mut writes = Vec::new();
         let mut keys = Vec::new();
         let mut nodes = 0;
         let mut wave_count = 0;
         for (i, op) in p.ops.iter().enumerate() {
+            let f = footprint(op, p);
+            // What the table does not record: a line's length, where each
+            // write goes, and how long held keys wait.
             match *op {
                 DelayRead {
                     delay_slot, max_s, ..
@@ -362,15 +364,14 @@ impl Plan {
                     damping: damping as usize,
                     tap: None,
                 }),
-                Wavetable { .. } => {
-                    slots[i] = wave_count;
-                    wave_count += 1;
-                }
-                WaveguideString { .. } => legacy_delay = true,
                 KeysHeld { gap_s } => keys.push((i, gap_s)),
                 _ => {}
             }
-            if footprint(op, p).node {
+            if f.band {
+                slots[i] = wave_count;
+                wave_count += 1;
+            }
+            if f.node {
                 slots[i] = nodes;
                 nodes += 1;
             }
@@ -391,7 +392,7 @@ impl Plan {
             }
         }
         let mut stride = p.state_f32_slots as usize;
-        if legacy_delay {
+        if needs(p).strings {
             stride += STRING_STRIDE * p.delay_line_slots as usize;
         }
         let delay = lengths
@@ -830,7 +831,7 @@ impl StepContext<'_> {
             NoteFreq => freq,
             NoteVelocity => vel,
             NoteGate => gate,
-            DetuneRatio { cents } => 2f32.powf(cents / 1200.),
+            DetuneRatio { cents } => detune_ratio(cents),
             Add(a, b) => at(a) + at(b),
             Sub(a, b) => at(a) - at(b),
             Mul(a, b) => at(a) * at(b),
@@ -1629,60 +1630,8 @@ fn build<B: Backend>(
     let plan = Plan::new(&p, rate.saturating_mul(factor));
     let assets = Assets::new(&p)?;
     let backend = backend(&p, &plan, &assets)?;
-    let count = p
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            PatchOp::Param(i) => Some(i.0 as usize + 1),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    let expression_stride = p
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            PatchOp::NoteExpr { slot } => Some(*slot as usize + 1),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
-        .max(5);
-    let release = p
-        .ops
-        .iter()
-        .map(|op| match op {
-            PatchOp::EnvAdsr {
-                release_s,
-                one_shot: false,
-                ..
-            } => release_s.clamp(0., 30.),
-            PatchOp::Mseg {
-                release,
-                one_shot: false,
-                ..
-            } => release.iter().map(|e| e.0.max(0.)).sum(),
-            _ => 0.,
-        })
-        .fold(0., f32::max);
-    let one_shot = p
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            PatchOp::EnvAdsr {
-                attack_s,
-                decay_s,
-                one_shot: true,
-                ..
-            } => Some(attack_s.clamp(0., 30.) + decay_s.clamp(0.0001, 60.)),
-            PatchOp::Mseg {
-                attack,
-                one_shot: true,
-                ..
-            } => Some(attack.iter().map(|e| e.0.max(0.)).sum()),
-            _ => None,
-        })
-        .fold(0., f32::max);
+    let needs = needs(&p);
+    let expression_stride = needs.expression.max(5);
     let voices = if p.is_fx || is_mono(&mode) { 1 } else { 16 };
     let memory = vec![0.; voices * plan.stride];
     let cursors = vec![0; voices * usize::from(p.delay_line_slots)];
@@ -1715,8 +1664,8 @@ fn build<B: Backend>(
             nodes,
             expression: vec![f32::NAN; expression_stride * voices],
             expression_stride,
-            release,
-            one_shot,
+            release: needs.release,
+            one_shot: needs.one_shot,
             factor,
             coeff: halfband(),
             up: Default::default(),
@@ -1730,7 +1679,7 @@ fn build<B: Backend>(
                 frames: 0,
             },
         },
-        vec![0.; count],
+        vec![0.; needs.params],
     )))
 }
 
@@ -2172,3 +2121,6 @@ mod E_jit_footprint;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_voice_mode;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_patch_op_table;
