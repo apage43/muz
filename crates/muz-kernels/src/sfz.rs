@@ -226,6 +226,7 @@ pub struct Sfz {
     musical_keys: u32,
     legacy: bool,
     labels: BTreeMap<u8, String>,
+    switch_labels: BTreeMap<u8, String>,
 }
 payload!(
     Sfz,
@@ -328,6 +329,19 @@ impl SfzKernel {
     pub fn controller_label(&self, cc: u8) -> Option<&str> {
         self.unit.labels.get(&cc).map(String::as_str)
     }
+    /// Keys that select articulations: every region `sw_last` inside its `sw_lokey..sw_hikey`
+    /// range, ascending, with the `sw_label` the program gives it. A `Keyswitch` gesture for any
+    /// other key leaves no region selectable until a declared key is pressed.
+    pub fn keyswitches(&self) -> Vec<(u8, Option<&str>)> {
+        (0..128u8)
+            .filter(|&k| self.unit.switch_keys[k as usize])
+            .map(|k| (k, self.unit.switch_labels.get(&k).map(String::as_str)))
+            .collect()
+    }
+    /// The articulation key active before any keyswitch (`sw_default`).
+    pub fn default_keyswitch(&self) -> Option<u8> {
+        self.unit.default_switch
+    }
     fn prepare(
         id: NodeId,
         rate: u32,
@@ -356,6 +370,7 @@ impl SfzKernel {
         let mut keys: [Vec<u32>; 128] = std::array::from_fn(|_| vec![]);
         let mut cc_regions: [Vec<u32>; 128] = std::array::from_fn(|_| vec![]);
         let mut switch_keys = [false; 128];
+        let mut switch_labels = BTreeMap::new();
         let mut default_switch = None;
         for source in program.regions {
             let op = source.ops;
@@ -403,7 +418,10 @@ impl SfzKernel {
             if let Some(k) = key("sw_last")?
                 && (key("sw_lokey")?.unwrap_or(0)..=key("sw_hikey")?.unwrap_or(127)).contains(&k)
             {
-                switch_keys[k as usize] = true
+                switch_keys[k as usize] = true;
+                if let Some(label) = op.get("sw_label") {
+                    switch_labels.entry(k).or_insert_with(|| label.clone());
+                }
             }
             default_switch = key("sw_default")?.or(default_switch);
             let end = if get("end", "") == "-1" {
@@ -606,6 +624,7 @@ impl SfzKernel {
                 musical_keys: 0,
                 legacy,
                 labels: program.labels,
+                switch_labels,
             },
             vec![0.],
         ))

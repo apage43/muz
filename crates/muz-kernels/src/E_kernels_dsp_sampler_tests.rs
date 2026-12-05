@@ -96,3 +96,129 @@ fn E_kernels_dsp_unity_and_downward_playback_is_unchanged() {
         assert!((v - expected).abs() < 1e-6, "frame {n}: {v} vs {expected}");
     }
 }
+
+fn keyswitch(offset: u32, key: u8) -> GestureEvent {
+    GestureEvent {
+        sample_offset: offset,
+        kind: GestureKind::Keyswitch { key },
+    }
+}
+
+/// A keyswitch master in the common shape: one `<global>` per articulation carrying the switch
+/// opcodes, then an `#include` of a stand-alone articulation program with its own `<control>`
+/// and `<group>` headers. Articulations are sines at 440, 660 and 880 Hz.
+fn keyswitch_program(dir: &Path, staccato_extra: &str) -> std::path::PathBuf {
+    let articulations = [
+        ("Sustain", 440., "c2"),
+        ("Legato", 660., "c#2"),
+        ("Staccato", 880., "d2"),
+    ];
+    let mut master = String::new();
+    for (name, hz, key) in articulations {
+        write_sine(dir, &format!("{name}.wav"), hz, 1.);
+        let extra = if name == "Staccato" {
+            staccato_extra
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join(format!("{name}.sfz")),
+            format!(
+                "// articulation\n<control>\nlabel_cc1=Dynamics\nset_cc1=96\n\n<group>\n\
+                 loop_mode=no_loop\nampeg_release=0.05\n{extra}\n<region>\nsample={name}.wav\n\
+                 lokey=48\nhikey=84\npitch_keycenter=69\n"
+            ),
+        )
+        .unwrap();
+        master.push_str(&format!(
+            "<global>\nsw_default=c2\nsw_lokey=c2\nsw_hikey=d#2\nsw_last={key}\nsw_label={name}\n\n\
+             #include \"{name}.sfz\"\n\n"
+        ));
+    }
+    let path = dir.join("Solo KS.sfz");
+    std::fs::write(&path, master).unwrap();
+    path
+}
+
+#[test]
+fn E_kernels_dsp_sfz_keyswitch_program_selects_each_articulation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = keyswitch_program(dir.path(), "");
+    let mut k = SfzKernel::from_path(NodeId(1), RATE, &path).unwrap();
+    assert_eq!(
+        k.keyswitches(),
+        [
+            (36, Some("Sustain")),
+            (37, Some("Legato")),
+            (38, Some("Staccato"))
+        ]
+    );
+    assert_eq!(k.default_keyswitch(), Some(36));
+    let hz = [440., 660., 880.];
+    let mut frame = 0;
+    // No keyswitch yet plays `sw_default`; each declared key then selects only its articulation.
+    for (n, ks) in [None, Some(37), Some(38), Some(36)].into_iter().enumerate() {
+        let slot = n as u16;
+        let mut events: Vec<_> = ks.map(|key| keyswitch(0, key)).into_iter().collect();
+        events.push(note_on(0, slot, 69.));
+        events.push(note_off(9_000, slot));
+        let silent = vec![0.; 14_400];
+        let [y, _] = render(&mut k, &events, &silent, &silent);
+        frame += y.len();
+        let levels = hz.map(|f| tone_level(&y[512..8_704], f));
+        let expected = [0, 1, 2, 0][n];
+        assert!(
+            levels[expected] > 0.05,
+            "ks {ks:?}: {levels:?} at frame {frame}"
+        );
+        for (i, &level) in levels.iter().enumerate() {
+            if i != expected {
+                assert!(level < 0.01 * levels[expected], "ks {ks:?}: {levels:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn E_kernels_dsp_sfz_malformed_line_names_its_file_and_line() {
+    // One stray token (an opcode missing its `=`) in one included articulation used to fail the
+    // whole keyswitch program with a bare "invalid data", which the host rendered as silence.
+    let dir = tempfile::tempdir().unwrap();
+    let path = keyswitch_program(dir.path(), "volume-1");
+    let err = SfzKernel::from_path(NodeId(1), RATE, &path).err().unwrap();
+    let parse = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<SfzParseError>())
+        .unwrap_or_else(|| panic!("untyped error: {err}"));
+    assert_eq!(parse.kind, SfzParseErrorKind::MalformedLine);
+    assert!(parse.path.as_ref().unwrap().ends_with("Staccato.sfz"));
+    assert_eq!((parse.line, parse.text.as_str()), (9, "volume-1"));
+    assert!(err.to_string().contains("Staccato.sfz:9"), "{err}");
+}
+
+#[test]
+fn E_kernels_dsp_sfz_parse_errors_are_located() {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = |text: &str| {
+        let err = SfzKernel::from_text(NodeId(1), RATE, text, dir.path())
+            .err()
+            .unwrap();
+        let parse = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<SfzParseError>())
+            .cloned();
+        parse.map(|p| (p.kind, p.line))
+    };
+    use SfzParseErrorKind::*;
+    assert_eq!(kind("<region>\nlokey=1"), Some((MissingSample, 1)));
+    assert_eq!(
+        kind("\n<region> sample=$MISSING.wav"),
+        Some((UndefinedDefine, 2))
+    );
+    assert_eq!(kind("#include \"nope.sfz\""), Some((IncludeNotFound, 1)));
+    assert_eq!(kind("<control> set_cc1=loud"), Some((BadValue, 1)));
+    assert_eq!(
+        kind("<region> sample=a.wav\n/* open"),
+        Some((UnterminatedComment, 2))
+    );
+}

@@ -30,6 +30,62 @@ impl Default for Program {
         }
     }
 }
+/// What went wrong while reading SFZ source text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SfzParseErrorKind {
+    /// A line that is neither a header, an `opcode=value` pair, nor a directive.
+    MalformedLine,
+    /// A `$NAME` reference with no `#define`.
+    UndefinedDefine,
+    /// An `#include` whose file does not exist.
+    IncludeNotFound,
+    /// An `#include` that includes itself, or nesting deeper than 64 files.
+    IncludeCycle,
+    /// A `<region>` without a `sample` opcode.
+    MissingSample,
+    /// A `<control>` or `<curve>` value that is not a number in range.
+    BadValue,
+    /// A `/*` comment that is never closed.
+    UnterminatedComment,
+    /// More than 64 MiB of source text or 65,536 regions.
+    TooLarge,
+}
+
+/// A located SFZ source error, carried inside the `io::Error` the loaders return
+/// (`err.get_ref().and_then(|e| e.downcast_ref::<SfzParseError>())`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SfzParseError {
+    pub kind: SfzParseErrorKind,
+    /// The file being read; `None` for inline program text.
+    pub path: Option<PathBuf>,
+    /// One-based line number within `path`.
+    pub line: usize,
+    /// The offending source line, comments stripped.
+    pub text: String,
+}
+
+impl std::fmt::Display for SfzParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            SfzParseErrorKind::MalformedLine => "malformed line",
+            SfzParseErrorKind::UndefinedDefine => "undefined #define",
+            SfzParseErrorKind::IncludeNotFound => "include not found",
+            SfzParseErrorKind::IncludeCycle => "recursive include",
+            SfzParseErrorKind::MissingSample => "region without sample",
+            SfzParseErrorKind::BadValue => "invalid value",
+            SfzParseErrorKind::UnterminatedComment => "unterminated comment",
+            SfzParseErrorKind::TooLarge => "program too large",
+        };
+        let path = self
+            .path
+            .as_deref()
+            .map_or_else(|| "<inline>".into(), |p| p.display().to_string());
+        write!(f, "{path}:{}: {what}: `{}`", self.line, self.text)
+    }
+}
+
+impl std::error::Error for SfzParseError {}
+
 pub(super) fn key(s: &str) -> Option<u8> {
     if let Ok(n) = s.parse::<u8>() {
         return (n < 128).then_some(n);
@@ -60,6 +116,18 @@ pub(super) fn key(s: &str) -> Option<u8> {
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
+/// Marker the line loop turns into `SfzParseErrorKind::UndefinedDefine`.
+#[derive(Debug)]
+struct UndefinedDefine;
+impl std::fmt::Display for UndefinedDefine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("undefined #define")
+    }
+}
+impl std::error::Error for UndefinedDefine {}
+fn undefined_define() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, UndefinedDefine)
+}
 fn expand(s: &str, defs: &HashMap<String, String>) -> io::Result<String> {
     let mut rest = s;
     let mut out = String::new();
@@ -71,7 +139,7 @@ fn expand(s: &str, defs: &HashMap<String, String>) -> io::Result<String> {
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         let name = &rest[..end];
-        out.push_str(defs.get(name).ok_or_else(invalid)?);
+        out.push_str(defs.get(name).ok_or_else(undefined_define)?);
         rest = &rest[end..];
     }
     out.push_str(rest);
@@ -212,8 +280,26 @@ struct Parser<'a> {
     base: PathBuf,
     curve: Opcodes,
     program: Program,
+    file: Option<PathBuf>,
+    line: usize,
+    text: String,
+    region_line: (usize, String),
 }
 impl Parser<'_> {
+    fn error(&self, kind: SfzParseErrorKind) -> io::Error {
+        self.error_at(kind, self.line, &self.text)
+    }
+    fn error_at(&self, kind: SfzParseErrorKind, line: usize, text: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            SfzParseError {
+                kind,
+                path: self.file.clone(),
+                line,
+                text: text.into(),
+            },
+        )
+    }
     fn level(&self) -> Option<usize> {
         ["<global>", "<master>", "<group>", "<region>"]
             .iter()
@@ -222,14 +308,17 @@ impl Parser<'_> {
     fn finish(&mut self) -> io::Result<()> {
         if self.section == "<region>" {
             let ops = std::mem::take(&mut self.levels[3]);
-            let sample = ops.get("sample").ok_or_else(invalid)?;
+            let Some(sample) = ops.get("sample") else {
+                let (line, text) = &self.region_line;
+                return Err(self.error_at(SfzParseErrorKind::MissingSample, *line, text));
+            };
             let path = if sample == "*silence" {
                 PathBuf::new()
             } else {
                 clean_path(&self.base.join(sample.trim_matches('"').replace('\\', "/")))
             };
             if self.program.regions.len() >= 65536 {
-                return Err(invalid());
+                return Err(self.error(SfzParseErrorKind::TooLarge));
             }
             self.program.regions.push(SourceRegion {
                 path,
@@ -240,17 +329,15 @@ impl Parser<'_> {
             let id = self
                 .curve
                 .remove("curve_index")
-                .ok_or_else(invalid)?
-                .parse()
-                .map_err(|_| invalid())?;
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| self.error(SfzParseErrorKind::BadValue))?;
             let mut points = BTreeMap::from([(0usize, 0f32), (127, 1.)]);
             for (k, v) in std::mem::take(&mut self.curve) {
                 if let Some(n) = k.strip_prefix('v') {
-                    let i = n.parse::<usize>().map_err(|_| invalid())?;
-                    let v = v.parse::<f32>().map_err(|_| invalid())?;
-                    if i > 127 || !v.is_finite() {
-                        return Err(invalid());
-                    }
+                    let point = n.parse::<usize>().ok().zip(v.parse::<f32>().ok());
+                    let Some((i, v)) = point.filter(|&(i, v)| i <= 127 && v.is_finite()) else {
+                        return Err(self.error(SfzParseErrorKind::BadValue));
+                    };
                     points.insert(i, v);
                 }
             }
@@ -277,13 +364,20 @@ impl Parser<'_> {
         let p = case_path(&clean_path(p));
         let identity = p.canonicalize().unwrap_or_else(|_| p.clone());
         if self.stack.len() >= 64 || !self.stack.insert(identity.clone()) {
-            return Err(invalid());
+            return Err(self.error(SfzParseErrorKind::IncludeCycle));
         }
         let text = match self.overlay(&p) {
             Some(src) => src.clone(),
-            None => std::fs::read_to_string(&p)?,
+            None => std::fs::read_to_string(&p)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?,
         };
+        let outer = (
+            self.file.replace(p.clone()),
+            self.line,
+            std::mem::take(&mut self.text),
+        );
         self.source(&text, p.parent().unwrap_or(self.root))?;
+        (self.file, self.line, self.text) = outer;
         self.stack.remove(&identity);
         Ok(())
     }
@@ -292,14 +386,40 @@ impl Parser<'_> {
             .bytes
             .checked_add(src.len())
             .filter(|n| *n <= 64 * 1024 * 1024)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| self.error(SfzParseErrorKind::TooLarge))?;
         let mut block = false;
-        for line in src.trim_start_matches('\u{feff}').lines() {
+        let mut block_start = (0, String::new());
+        for (number, line) in src.trim_start_matches('\u{feff}').lines().enumerate() {
+            let in_block = block;
             let line = strip_comments(line, &mut block);
+            if block && !in_block {
+                block_start = (number + 1, line.trim().to_string());
+            }
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            self.line = number + 1;
+            self.text = line.into();
+            // Errors raised without a location become a malformed-line error at this line.
+            self.statement(line, dir).map_err(|e| {
+                if e.get_ref().is_some_and(|e| e.is::<UndefinedDefine>()) {
+                    self.error(SfzParseErrorKind::UndefinedDefine)
+                } else if e.kind() == io::ErrorKind::InvalidData && e.get_ref().is_none() {
+                    self.error(SfzParseErrorKind::MalformedLine)
+                } else {
+                    e
+                }
+            })?;
+        }
+        if block {
+            let (line, text) = block_start;
+            return Err(self.error_at(SfzParseErrorKind::UnterminatedComment, line, &text));
+        }
+        Ok(())
+    }
+    fn statement(&mut self, line: &str, dir: &Path) -> io::Result<()> {
+        {
             if let Some(rest) = line.strip_prefix("#define") {
                 let (key, v) = rest
                     .trim()
@@ -313,7 +433,7 @@ impl Parser<'_> {
                 {
                     self.defs.insert(key.into(), expand(v.trim(), &self.defs)?);
                 }
-                continue;
+                return Ok(());
             }
             let line = expand(line, &self.defs)?;
             if let Some(rest) = line.strip_prefix("#include") {
@@ -322,14 +442,27 @@ impl Parser<'_> {
                     .map(|d| clean_path(&d.join(&name)))
                     .into_iter()
                     .find(|p| self.overlay(p).is_some() || case_path(p).is_file())
-                    .ok_or(io::ErrorKind::NotFound)?;
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            SfzParseError {
+                                kind: SfzParseErrorKind::IncludeNotFound,
+                                path: self.file.clone(),
+                                line: self.line,
+                                text: self.text.clone(),
+                            },
+                        )
+                    })?;
                 self.file(&p)?;
-                continue;
+                return Ok(());
             }
             for token in tokenize(&line)? {
                 if token.starts_with('<') {
                     self.finish()?;
                     self.section = token.to_ascii_lowercase();
+                    if self.section == "<region>" {
+                        self.region_line = (self.line, self.text.clone());
+                    }
                     if let Some(n) = self.level() {
                         if n < 3 {
                             self.group_id += 1;
@@ -360,15 +493,21 @@ impl Parser<'_> {
                             .filter(|i| *i < 128)
                         {
                             self.program.cc[n] = Some(
-                                v.parse::<f32>().map_err(|_| invalid())?.clamp(0., 127.) / 127.,
+                                v.parse::<f32>()
+                                    .map_err(|_| self.error(SfzParseErrorKind::BadValue))?
+                                    .clamp(0., 127.)
+                                    / 127.,
                             );
                         } else if let Some(n) = k
                             .strip_prefix("set_hdcc")
                             .and_then(|n| n.parse::<usize>().ok())
                             .filter(|i| *i < 128)
                         {
-                            self.program.cc[n] =
-                                Some(v.parse::<f32>().map_err(|_| invalid())?.clamp(0., 1.));
+                            self.program.cc[n] = Some(
+                                v.parse::<f32>()
+                                    .map_err(|_| self.error(SfzParseErrorKind::BadValue))?
+                                    .clamp(0., 1.),
+                            );
                         } else if let Some(n) =
                             k.strip_prefix("label_cc").and_then(|n| n.parse().ok())
                         {
@@ -377,9 +516,6 @@ impl Parser<'_> {
                     }
                 }
             }
-        }
-        if block {
-            return Err(invalid());
         }
         Ok(())
     }
@@ -406,6 +542,10 @@ pub(super) fn parse(
         base: root.into(),
         curve: Default::default(),
         program: Default::default(),
+        file: None,
+        line: 0,
+        text: String::new(),
+        region_line: (0, String::new()),
     };
     if let Some(path) = path {
         p.file(path)?
