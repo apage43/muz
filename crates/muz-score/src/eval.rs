@@ -5595,8 +5595,8 @@ impl Evaluator {
         value: &Value,
     ) -> Result<f32, String> {
         if let Some(alias) = alias {
-            return match self.option_in_unit(&spec.type_id, written, units::ParamUnit::Db, value)? {
-                Some(db) => Ok(alias.apply(db) as f32),
+            return match self.option_in_unit(&spec.type_id, written, alias.unit(), value)? {
+                Some(x) => Ok(alias.apply(x) as f32),
                 None => self.fail(EvalErrorKind::AutomationEndpoint { found: "null" }),
             };
         }
@@ -5759,14 +5759,14 @@ impl Evaluator {
             "decay" | "decay_s" if spec.type_id == "fx.reverb" => {
                 let unit = units::ParamUnit::Seconds;
                 if let Some(seconds) = self.option_in_unit(&spec.type_id, k, unit, v)? {
-                    let feedback = (-6.9078 * 1423. / (seconds.max(0.01) * 48000.)).exp();
+                    let feedback = AutomationAlias::ReverbDecay.apply(seconds);
                     set_param(param_values, ParamIdx(0), feedback as f32);
                 }
             }
             "damping_hz" if spec.type_id == "fx.reverb" => {
                 let unit = units::ParamUnit::Hz;
                 if let Some(hz) = self.option_in_unit(&spec.type_id, k, unit, v)? {
-                    let pole = (-std::f64::consts::TAU * hz.max(0.) / 48000.).exp();
+                    let pole = AutomationAlias::ReverbDamping.apply(hz);
                     set_param(param_values, ParamIdx(1), pole as f32);
                 }
             }
@@ -8071,24 +8071,50 @@ pub enum AutomationAlias {
     /// Written in dB, applied as linear gain: `fx.drive`'s `drive_db` sets
     /// its linear `drive` to `10^(dB/20)`, as it does when the device is built.
     DbToLinear,
+    /// `fx.reverb`'s `decay` / `decay_s`, a decay time in seconds, applied as
+    /// its `feedback`.
+    ReverbDecay,
+    /// `fx.reverb`'s `damping_hz`, a frequency, applied as its `damping` pole.
+    ReverbDamping,
+    /// `sampler.zones`' `release_ms`, applied as `release_s`.
+    MillisToSeconds,
 }
 
 impl AutomationAlias {
+    /// The unit the alias is written in.
+    pub(crate) fn unit(self) -> units::ParamUnit {
+        match self {
+            Self::DbToLinear => units::ParamUnit::Db,
+            Self::ReverbDecay => units::ParamUnit::Seconds,
+            Self::ReverbDamping => units::ParamUnit::Hz,
+            Self::MillisToSeconds => units::ParamUnit::Millis,
+        }
+    }
+
+    /// The parameter value for `value` written in the alias's unit; the same
+    /// conversion the device applies when it is built.
     pub fn apply(self, value: f64) -> f64 {
         match self {
             Self::DbToLinear => 10_f64.powf(value / 20.0),
+            Self::ReverbDecay => (-6.9078 * 1423. / (value.max(0.01) * 48000.)).exp(),
+            Self::ReverbDamping => (-std::f64::consts::TAU * value.max(0.) / 48000.).exp(),
+            Self::MillisToSeconds => value * 0.001,
         }
     }
 }
 
-/// The parameter an automation `name` written in another unit stands for.
+/// The parameter an automation `name` written in another unit stands for:
+/// every option a device accepts in its declaration in a unit of its own is
+/// automatable under the same name.
 pub fn automation_alias(spec: &DeviceSpec, name: &str) -> Option<(ParamIdx, AutomationAlias)> {
-    match (spec.type_id.as_str(), name) {
-        ("fx.drive", "drive_db") => {
-            resolve_param_idx(spec, "drive").map(|idx| (idx, AutomationAlias::DbToLinear))
-        }
-        _ => None,
-    }
+    let (param, alias) = match (spec.type_id.as_str(), name) {
+        ("fx.drive", "drive_db") => ("drive", AutomationAlias::DbToLinear),
+        ("fx.reverb", "decay" | "decay_s") => ("feedback", AutomationAlias::ReverbDecay),
+        ("fx.reverb", "damping_hz") => ("damping", AutomationAlias::ReverbDamping),
+        ("sampler.zones", "release_ms") => ("release_s", AutomationAlias::MillisToSeconds),
+        _ => return None,
+    };
+    resolve_param_idx(spec, param).map(|idx| (idx, alias))
 }
 
 pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {
