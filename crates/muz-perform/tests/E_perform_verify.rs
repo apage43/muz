@@ -52,6 +52,29 @@ fn ramps_that_meet_at_a_boundary_do_not_cancel_each_other() {
     }
 }
 
+/// `mute ... during` windows past the end of the form fade inside the export tail instead
+/// of collapsing onto the form's last frame.
+#[test]
+fn a_mute_window_in_the_tail_is_not_clamped_to_the_form_end() {
+    // A two-bar form ends at beat 8, 4 s in; the mute runs from beat 9 to beat 11.
+    let ws = compile(
+        "piece verify\nmeter 4/4\ntempo 120bpm\nform a:2\npart lead in a : Poly {\n  score { | c4:w | c4:w | }\n}\ntrack t = lead -> synth.studio() -> master\nmute [t] during (9beats, 11beats)\n",
+    );
+    let topo = &ws.topology;
+    let mute = topo
+        .automations
+        .iter()
+        .find(|a| a.node_path.ends_with(".mute.gain_db"))
+        .expect("a mute lane");
+    let schedule = GestureSchedule::new(&topo.automations, &topo.spine, RATE);
+    // Half-way through the window, 5 s in, the track is at the mute floor.
+    let floor = mute.waypoints.iter().map(|w| w.1).fold(0.0_f32, f32::min);
+    assert!(floor < -60.0);
+    assert_eq!(chased(&schedule, mute.target_node, 5000), floor);
+    assert_eq!(chased(&schedule, mute.target_node, 6000), 0.0);
+    assert!(schedule.last_event_frame().unwrap() >= 5500);
+}
+
 /// A displacement that would start the first note well before the piece is refused, and
 /// `mz check` gets the error with the source span of the modifier that asked for it.
 #[test]
