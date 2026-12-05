@@ -27,7 +27,7 @@
 //! chord is not used. A degree note where no chord is active is an error.
 
 use crate::binding::{BindIssue, nearest};
-use crate::eval::{PatternNote, PatternVal};
+use crate::eval::{EvalError, PatternNote, PatternVal};
 use crate::perf_meta::{ScoreGesture, TonePerformanceMeta};
 use crate::{PitchSpec, ScoreEvent, ToneAtom};
 use muz_types::{
@@ -161,15 +161,16 @@ impl BarLines {
 /// A problem found while reading score notation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScoreIssueKind {
-    /// An expression inside the block failed to evaluate.
-    Eval(String),
+    /// An expression inside the block failed to evaluate; the evaluator's own
+    /// error, with its code and the failing expression's span.
+    Eval(Box<EvalError>),
     Bind(BindIssue),
 }
 
 impl ScoreIssueKind {
     pub fn message(&self) -> String {
         match self {
-            Self::Eval(message) => message.clone(),
+            Self::Eval(error) => error.message.clone(),
             Self::Bind(issue) => issue.message(),
         }
     }
@@ -218,6 +219,11 @@ impl<'a> ScoreFrame<'a> {
             collect: true,
             issues: Vec::new(),
         }
+    }
+
+    /// Whether problems are collected instead of failing at the first.
+    pub(crate) fn collects(&self) -> bool {
+        self.collect
     }
 
     /// Records a problem, or fails with it when problems are not collected.

@@ -56,7 +56,7 @@ fn lyrics_naming_an_undefined_binding_are_an_error_not_sung_as_text() {
         .expect("undefined name fails");
     assert!(
         errs.iter()
-            .any(|d| d.code == "E0303" && d.message.contains("undefined name `chrous`")),
+            .any(|d| d.code == "E0320" && d.message.contains("undefined name `chrous`")),
         "{errs:?}"
     );
 }

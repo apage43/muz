@@ -929,16 +929,9 @@ fn report_score_issues(
 ) {
     for ScoreIssue { span, kind } in issues {
         match kind {
-            ScoreIssueKind::Eval(message) => push_unique(
-                diagnostics,
-                Diagnostic {
-                    code: "E0303".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mod_key.to_owned(),
-                    span,
-                    message,
-                },
-            ),
+            ScoreIssueKind::Eval(error) => {
+                push_unique(diagnostics, error.to_diagnostic("E0303", mod_key, span));
+            }
             ScoreIssueKind::Bind(issue) => report(issue, mod_key, span, diagnostics, eval),
         }
     }
@@ -3290,14 +3283,9 @@ fn resolve_part_lyrics(
         span: expr.span,
         message,
     };
-    // The evaluator reads an unbound bare name as its own text; for lyrics that would sing
-    // the misspelled name of the shared text instead of reporting it.
-    if let ExprKind::Ident(name) = &expr.kind
-        && eval.get_binding(mod_key, name).is_none()
-    {
-        return Err(error(format!("undefined name `{name}` in `lyrics`")));
-    }
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    // A track, bus or part id is not text: a misspelled or wrong name anywhere in the
+    // expression is reported instead of being sung as the word it spells.
+    match eval.eval_text_in_module(mod_key, expr) {
         Ok(Value::Str(s)) => Ok(Some((s, expr.span))),
         Ok(other) => {
             let found = match other {
@@ -3311,7 +3299,7 @@ fn resolve_part_lyrics(
             };
             Err(error(format!("`lyrics` expects a string, found {found}")))
         }
-        Err(msg) => Err(error(msg)),
+        Err(msg) => Err(eval.error_diagnostic("E0303", mod_key, expr.span, msg)),
     }
 }
 
@@ -3395,13 +3383,7 @@ fn lower_part_body(
         let pat = match read {
             Ok(pat) => pat,
             Err(message) => {
-                let diag = Diagnostic {
-                    code: "E0303".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mod_key.to_owned(),
-                    span: src,
-                    message,
-                };
+                let diag = eval.error_diagnostic("E0303", mod_key, src, message);
                 push_unique(diagnostics, diag);
                 continue;
             }
@@ -5549,13 +5531,7 @@ fn eval_or_report(
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(v) => Some(v),
         Err(msg) => {
-            diagnostics.push(Diagnostic {
-                code: "E0302".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mod_key.to_owned(),
-                span: expr.span,
-                message: msg,
-            });
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
             None
         }
     }
@@ -5580,7 +5556,10 @@ fn eval_fader_db(
             "E0309",
             "fader after `@` must evaluate to a finite level in dB".to_owned(),
         ),
-        Err(msg) => ("E0302", msg),
+        Err(msg) => {
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
+            return 0.0;
+        }
     };
     diagnostics.push(Diagnostic {
         code: code.to_owned(),

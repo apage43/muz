@@ -1176,6 +1176,9 @@ pub struct Evaluator {
     /// Declared track, bus and part ids (plus `master`). A bare identifier that
     /// is not bound but names one of these evaluates to its routing name.
     routing_symbols: BTreeSet<String>,
+    /// Set while evaluating text (`lyrics <expr>`): a routing id is not a value
+    /// there, so an unbound name is reported instead of read as its own text.
+    text_only: bool,
     pending_error: Option<PendingError>,
     /// Module the evaluation in progress was entered from.
     entry_module: String,
@@ -1208,6 +1211,7 @@ impl Evaluator {
             part_patterns_by_name: BTreeMap::new(),
             depth: 0,
             routing_symbols: BTreeSet::from(["master".to_owned()]),
+            text_only: false,
             pending_error: None,
             entry_module: String::new(),
             entry_call_sites: Vec::new(),
@@ -1614,6 +1618,16 @@ impl Evaluator {
         res
     }
 
+    /// Evaluates `expr` in `module_key` where text is expected (`lyrics <expr>`):
+    /// a track, bus or part id written anywhere in it is an undefined name, not
+    /// the text of the id.
+    pub fn eval_text_in_module(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
+        let prev = std::mem::replace(&mut self.text_only, true);
+        let res = self.eval_in_module(module_key, expr, &BTreeMap::new());
+        self.text_only = prev;
+        res
+    }
+
     pub fn eval_expr(
         &mut self,
         expr: &Expr,
@@ -1934,14 +1948,17 @@ impl Evaluator {
                 dim: DimHint::Pitch,
             }),
             ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name, locals) {
+                let routing_text = |v: &Value| matches!(v, Value::Str(s) if s == name);
+                if let Some(v) = self.lookup_var(name, locals)
+                    && !(self.text_only && routing_text(&v) && self.routing_symbols.contains(name))
+                {
                     Ok(v)
                 } else if let Some(midi) = parse_scientific_pitch(name) {
                     Ok(Value::Num {
                         value: midi,
                         dim: DimHint::Pitch,
                     })
-                } else if self.routing_symbols.contains(name) {
+                } else if !self.text_only && self.routing_symbols.contains(name) {
                     // A declared track, bus or part id (`sidechain = vocal`,
                     // `-> master`), possibly declared later or in another file.
                     Ok(Value::Str(name.clone()))
@@ -6726,7 +6743,7 @@ impl Evaluator {
                                 let val = match self.eval_expr(expr, locals) {
                                     Ok(val) => val,
                                     Err(msg) => {
-                                        frame.issue(expr.span, ScoreIssueKind::Eval(msg))?;
+                                        self.score_eval_issue(frame, expr.span, msg)?;
                                         continue;
                                     }
                                 };
@@ -7064,10 +7081,36 @@ impl Evaluator {
         match self.eval_expr(expr, locals) {
             Ok(v) => Ok(Some(v)),
             Err(msg) => {
-                frame.issue(expr.span, ScoreIssueKind::Eval(msg))?;
+                self.score_eval_issue(frame, expr.span, msg)?;
                 Ok(None)
             }
         }
+    }
+
+    /// Records an expression inside a score block that failed with `message`.
+    /// A part block keeps the evaluator's structured error (its code and the
+    /// failing expression's span) and goes on; a pattern value fails with it.
+    fn score_eval_issue(
+        &mut self,
+        frame: &mut ScoreFrame,
+        span: ByteSpan,
+        message: String,
+    ) -> Result<(), String> {
+        if !frame.collects() {
+            return Err(message);
+        }
+        let error = match self.take_error() {
+            Some(error) if error.message == message => error,
+            _ => EvalError {
+                kind: EvalErrorKind::Other,
+                message,
+                file: self.current_module.clone(),
+                span: Some(span),
+                entry_file: self.current_module.clone(),
+                entry_span: Some(span),
+            },
+        };
+        frame.issue(span, ScoreIssueKind::Eval(Box::new(error)))
     }
 
     /// Adds the notes of one note or chord. A pitch written `a~>b` glides: the

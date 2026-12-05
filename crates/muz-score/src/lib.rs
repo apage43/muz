@@ -1723,10 +1723,14 @@ track f = p -> synth.studio() -> master
                 Ok(_) => panic!("fader `{fader}` on a {target} must not compile"),
                 Err(d) => d,
             };
+            // The span is the failing expression inside the fader (`1.0 / zero`),
+            // or the whole fader when its value is not a level.
+            let at = src.find(&format!("@ {fader}")).expect("fader in source") + 2;
+            let within = at..at + fader.len();
             assert!(
-                diags
-                    .iter()
-                    .any(|d| { &src[d.span.start as usize..d.span.end as usize] == fader }),
+                diags.iter().any(|d| d.span.start < d.span.end
+                    && within.contains(&(d.span.start as usize))
+                    && d.span.end as usize <= within.end),
                 "no diagnostic spans `{fader}`: {diags:?}"
             );
         }
