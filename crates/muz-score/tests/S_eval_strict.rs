@@ -1153,16 +1153,36 @@ fn min_max_and_clamp_reject_mixed_dimensions() {
             ..
         }
     ));
-    // A plain number beside a dimensioned value takes its dimension.
+    // A quantity never meets a plain number (DESIGN 37).
+    for src in [
+        "let probe = max(0, -6dB)",
+        "let probe = min(2beats, 1)",
+        "let probe = clamp(3beats, 0, 2beats)",
+        "let probe = clamp(5kHz, 500, 18000)",
+    ] {
+        assert!(
+            matches!(kind(src), EvalErrorKind::DimensionMismatch { .. }),
+            "{src}"
+        );
+    }
+    // Same dimensions keep it; pitches and ratios are plain readings.
     assert!(
-        matches!(value("let probe = max(0, -6dB)"), Value::Num { value, dim: DimHint::Db } if value == 0.0)
+        matches!(value("let probe = max(-12dB, -6dB)"), Value::Num { value, dim: DimHint::Db } if value == -6.0)
     );
     assert!(matches!(
-        value("let probe = clamp(3beats, 0, 2beats)"),
+        value("let probe = clamp(3beats, 0beats, 2beats)"),
         Value::Num {
             dim: DimHint::Ticks,
             ..
         }
+    ));
+    assert!(matches!(
+        value("let probe = max(c4, 61)"),
+        Value::Num { value, .. } if value == 61.0
+    ));
+    assert!(matches!(
+        value("let probe = min(50%, 0.7)"),
+        Value::Num { value, .. } if value == 0.5
     ));
 }
 

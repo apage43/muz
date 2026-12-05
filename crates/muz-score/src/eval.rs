@@ -181,9 +181,24 @@ fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
     }
 }
 
+/// The dimension two values share when they are compared or passed to
+/// `min`/`max`/`clamp`, or `None` when they may not meet. Values of one
+/// dimension meet; plain numbers, pitches (MIDI note numbers) and ratios are
+/// all dimensionless readings and meet each other. A quantity never meets a
+/// plain number: `1kHz == 1000` and `min(2beats, 1)` are errors.
+pub(crate) fn comparable_dim(a: DimHint, b: DimHint) -> Option<DimHint> {
+    let plain = |d: DimHint| matches!(d, DimHint::None | DimHint::Pitch | DimHint::Ratio);
+    match (a, b) {
+        _ if a == b => Some(a),
+        (DimHint::None, d) | (d, DimHint::None) if plain(d) => Some(d),
+        _ if plain(a) && plain(b) => Some(DimHint::None),
+        _ => None,
+    }
+}
+
 /// The operands of `lhs <op> rhs` with a plain number beside score time read
-/// as beats, as a range reads it: `1beats + 2` is three beats and
-/// `span(p) > 4` compares with four beats, never with four raw ticks.
+/// as beats, as a range reads it: `1beats + 2` is three beats, never three
+/// raw ticks.
 fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
     let ticks = |v: &Value| {
         matches!(
@@ -214,14 +229,7 @@ fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
         other => other,
     };
     let (scale_lhs, scale_rhs) = match op {
-        BinaryOp::Add
-        | BinaryOp::Sub
-        | BinaryOp::Eq
-        | BinaryOp::NotEq
-        | BinaryOp::Lt
-        | BinaryOp::LtEq
-        | BinaryOp::Gt
-        | BinaryOp::GtEq => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
+        BinaryOp::Add | BinaryOp::Sub => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
         BinaryOp::Mod => (false, ticks(&lhs) && plain(&rhs)),
         // A plain numerator is read in the denominator's unit.
         BinaryOp::Div => (plain(&lhs) && ticks(&rhs), false),
@@ -231,18 +239,6 @@ fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
         if scale_lhs { beats(lhs) } else { lhs },
         if scale_rhs { beats(rhs) } else { rhs },
     )
-}
-
-/// The magnitude of `v` among arguments whose shared dimension is `dim`: a
-/// plain number beside score time is a number of beats.
-fn in_common_dim(v: &Value, dim: DimHint) -> Option<f64> {
-    match v {
-        Value::Num {
-            value,
-            dim: DimHint::None,
-        } if dim == DimHint::Ticks => Some(value * CANONICAL_PPQ as f64),
-        other => other.as_f64(),
-    }
 }
 
 /// The one dimension shared by every dimensioned entry of `dims` (plain
@@ -1424,21 +1420,20 @@ impl Evaluator {
         Err(message)
     }
 
-    /// The dimension shared by two arguments of `function`. A plain number
-    /// adopts the other's dimension; two different dimensions are an error.
+    /// The dimension shared by two arguments of `function` (see
+    /// [`comparable_dim`]); two dimensions that may not meet are an error.
     fn common_dim(
         &mut self,
         function: &'static str,
         a: DimHint,
         b: DimHint,
     ) -> Result<DimHint, String> {
-        match (a, b) {
-            (DimHint::None, d) | (d, DimHint::None) => Ok(d),
-            (x, y) if x == y => Ok(x),
-            (x, y) => self.fail(EvalErrorKind::DimensionMismatch {
+        match comparable_dim(a, b) {
+            Some(d) => Ok(d),
+            None => self.fail(EvalErrorKind::DimensionMismatch {
                 function,
-                lhs: x.label(),
-                rhs: y.label(),
+                lhs: a.label(),
+                rhs: b.label(),
             }),
         }
     }
@@ -2374,8 +2369,8 @@ impl Evaluator {
                 rhs: db.label(),
             });
         }
-        // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`) is an
-        // error; a plain number compares with anything.
+        // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`,
+        // `1kHz == 1000`) is an error; see `comparable_dim`.
         if matches!(
             op,
             BinaryOp::Eq
@@ -2386,7 +2381,7 @@ impl Evaluator {
                 | BinaryOp::GtEq
         ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
         {
-            if *da != DimHint::None && *db != DimHint::None && da != db {
+            if comparable_dim(*da, *db).is_none() {
                 let function = match op {
                     BinaryOp::Eq => "==",
                     BinaryOp::NotEq => "!=",
@@ -4125,14 +4120,14 @@ impl Evaluator {
         }
         match name {
             "min" | "max" => {
-                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`);
-                // a plain number beside score time is a number of beats.
+                // The result keeps the dimension of its arguments
+                // (`min(1beats, 2beats)`); `min(2beats, 1)` is an error.
                 let function = if name == "min" { "min" } else { "max" };
                 let mut dim = val_dim(pos.first());
                 for v in &pos[1..] {
                     dim = self.common_dim(function, dim, val_dim(Some(v)))?;
                 }
-                let read = |v: &Value| in_common_dim(v, dim);
+                let read = |v: &Value| v.as_f64();
                 let mut value = pos.first().and_then(read).unwrap_or(0.0);
                 for v in &pos[1..] {
                     let x = read(v).unwrap_or(value);
@@ -4154,7 +4149,7 @@ impl Evaluator {
             "clamp" => {
                 let bounds = self.common_dim("clamp", val_dim(pos.get(1)), val_dim(pos.get(2)))?;
                 let dim = self.common_dim("clamp", val_dim(pos.first()), bounds)?;
-                let read = |v: Option<&Value>| v.and_then(|v| in_common_dim(v, dim));
+                let read = |v: Option<&Value>| v.and_then(Value::as_f64);
                 let x = read(pos.first()).unwrap_or(0.0);
                 let lo = read(pos.get(1)).unwrap_or(0.0);
                 let hi = read(pos.get(2)).unwrap_or(1.0);

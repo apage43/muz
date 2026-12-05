@@ -206,7 +206,7 @@ fn ott(
       ratio: 6.0,
       attack_ms: clamp(48.0 * t, 0.1, 200.0),
       release_ms: clamp(280.0 * t, 10.0, 2000.0),
-      makeup_db: clamp(5.0 + low_db, -24.0, 24.0),
+      makeup_db: clamp(5.0 + low_db, -24dB, 24dB),
       upward: 1.0,
       upward_threshold_db: -42dB,
       upward_ratio: 4.0,
@@ -224,7 +224,7 @@ fn ott(
       ratio: 6.0,
       attack_ms: clamp(22.0 * t, 0.1, 200.0),
       release_ms: clamp(280.0 * t, 10.0, 2000.0),
-      makeup_db: clamp(5.0 + mid_db, -24.0, 24.0),
+      makeup_db: clamp(5.0 + mid_db, -24dB, 24dB),
       upward: 1.0,
       upward_threshold_db: -40dB,
       upward_ratio: 4.0,
@@ -241,7 +241,7 @@ fn ott(
       ratio: 8.0,
       attack_ms: clamp(13.0 * t, 0.1, 200.0),
       release_ms: clamp(130.0 * t, 10.0, 2000.0),
-      makeup_db: clamp(6.0 + high_db, -24.0, 24.0),
+      makeup_db: clamp(6.0 + high_db, -24dB, 24dB),
       upward: 1.0,
       upward_threshold_db: -38dB,
       upward_ratio: 4.0,
@@ -268,7 +268,7 @@ fn shimmer(decay = 0.88, pitch_st = 12.0, damping = 0.35, tone = 5500Hz, mix = 0
     fx("fx.allpass", { frequency_hz: 900Hz, stages: 6, feedback: 0.25, mix: 1.0 }),
     fx("fx.pitch_shift", { semitones: clamp(pitch_st, -24.0, 24.0), cents: 8.0, window_ms: 58ms, mix: 1.0 }),
     fx("fx.reverb", { feedback: clamp(decay, 0.2, 0.96), damping: damping, mix: 1.0, size: 0.92, pre_delay_ms: 32ms }),
-    fx("fx.lp", { cutoff_hz: clamp(tone, 500.0, 18000.0), q: 0.707 })
+    fx("fx.lp", { cutoff_hz: clamp(tone, 500Hz, 18kHz), q: 0.707 })
   ]],
   mods = [],
   mix = clamp(mix, 0.0, 1.0)

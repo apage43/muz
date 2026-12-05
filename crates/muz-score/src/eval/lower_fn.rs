@@ -991,7 +991,7 @@ impl Lowering {
                 dim,
             });
         }
-        if da != DimHint::None && db != DimHint::None && da != db {
+        if super::comparable_dim(da, db).is_none() {
             return mismatch(ev, self);
         }
         let fop = match op {

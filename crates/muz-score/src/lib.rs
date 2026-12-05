@@ -2149,7 +2149,7 @@ track kick_trk = kick_part -> synth.drums() -> master @ 0dB
 track pad_trk  = pad_part  -> synth.studio() -> pad_bus @ -4dB
 
 // Existing gain automation + declarative `mute` blackout + composable `auto.blackout`!
-let base_fade = curve([[0beats, -4.0], [32beats, -1.0]], "linear")
+let base_fade = curve([[0beats, -4.0dB], [32beats, -1.0dB]], "linear")
 let notched = auto.blackout(base_fade, [auto.window(at("drop", 4, 4), at("outro", 1, 1))])
 automate pad_trk.gain_db = notched
 mute [pad_bus, pad_trk] during (at("drop", 2, 4), at("drop", 3, 1))
