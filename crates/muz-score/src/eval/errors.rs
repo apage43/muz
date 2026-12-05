@@ -329,7 +329,7 @@ impl EvalErrorKind {
                 format!("`{function}` of {value} is too large to represent")
             }
             Self::DimensionMismatch { function, lhs, rhs } => {
-                format!("`{function}` cannot compare a {lhs} with a {rhs}")
+                format!("`{function}` cannot combine a {lhs} with a {rhs}")
             }
             Self::ClampBounds { lo, hi } => {
                 format!("`clamp` lower bound {lo} is above its upper bound {hi}")

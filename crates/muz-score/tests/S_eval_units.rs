@@ -166,6 +166,24 @@ fn patch_constructor_arguments_are_checked_against_the_declared_types() {
 }
 
 #[test]
+fn comparing_different_dimensions_is_an_error() {
+    for src in [
+        "let x = 1s == 1Hz",
+        "let x = 1kHz > 999s",
+        "let x = 2beats != 1s",
+        "let x = (c4 + 3st) <= 3s",
+        "fn f(x) = x\nlet x = f(3s) == f(3dB)",
+    ] {
+        assert_eq!(code(src), "E0342", "{src}");
+    }
+    // Same dimensions and plain numbers compare as before.
+    assert!(matches!(value("let x = 1beats == 1beats"), muz_score::eval::Value::Bool(true)));
+    assert!(matches!(value("let x = c4 < 64"), muz_score::eval::Value::Bool(true)));
+    assert!(matches!(value("let x = 500ms < 1s"), muz_score::eval::Value::Bool(true)));
+    assert!(matches!(value("let x = 3dB > 2"), muz_score::eval::Value::Bool(true)));
+}
+
+#[test]
 fn faders_take_levels_in_db_only() {
     for fader in ["2beats", "200Hz", "3s", "50%"] {
         let errors = compile_errors(&format!("{PART}track t = p -> synth.studio() -> master @ {fader}\n"));

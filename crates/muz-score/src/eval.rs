@@ -1773,6 +1773,27 @@ impl Evaluator {
             };
             Some((lv.as_f64()?, dim(lv), rv.as_f64()?, dim(rv)))
         };
+        // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`) is an
+        // error; a plain number compares with anything. Arithmetic is not
+        // checked here: library hashes mix dimensions on purpose.
+        if matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+        ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
+        {
+            if *da != DimHint::None && *db != DimHint::None && da != db {
+                let function = match op {
+                    BinaryOp::Eq => "==",
+                    BinaryOp::NotEq => "!=",
+                    _ => symbol,
+                };
+                return self.fail(EvalErrorKind::DimensionMismatch {
+                    function,
+                    lhs: da.label(),
+                    rhs: db.label(),
+                });
+            }
+        }
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
