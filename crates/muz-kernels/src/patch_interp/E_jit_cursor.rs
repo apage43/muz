@@ -77,3 +77,32 @@ fn cursors_advance_as_integers_outside_the_sample_arena() {
     assert!(interpreted.0.unit.memory.iter().all(|x| x.to_bits() == 0));
     assert!(compiled.0.unit.memory.iter().all(|x| x.to_bits() == 0));
 }
+
+// Compiled code addresses a line through the plan whether it reads or only
+// writes it, so the arena check before each step covers written lines too.
+#[test]
+fn the_arena_check_covers_lines_that_are_only_written() {
+    use PatchOp::*;
+    let p = PatchProgram {
+        is_fx: true,
+        delay_line_slots: 2,
+        ops: vec![
+            AudioInL,
+            Const(0.5),
+            DelayWrite {
+                delay_slot: 1,
+                input: 0,
+                feedback: 1,
+                damping: 1,
+            },
+        ],
+        out_left: 0,
+        out_right: 0,
+        ..PatchProgram::default()
+    };
+    let mut compiled = PatchJitKernel::new(NodeId(1), 48_000, p).unwrap();
+    assert_eq!(compiled.0.unit.backend.arenas().delays, 2);
+    // The unread line has the shortest length, four samples.
+    silence(&mut compiled, 3);
+    assert_eq!(compiled.0.unit.cursors, [0, 3]);
+}

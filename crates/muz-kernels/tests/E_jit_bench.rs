@@ -284,7 +284,7 @@ fn time(k: &mut dyn AudioKernel) -> (Duration, u64) {
     let mut sum = 0u64;
     for n in 0..blocks {
         let frame = n * BLOCK;
-        let events = if frame % RATE as usize == 0 {
+        let events = if frame.is_multiple_of(RATE as usize) {
             chord(0)
         } else {
             vec![]

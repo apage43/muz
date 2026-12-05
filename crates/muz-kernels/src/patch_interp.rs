@@ -2076,3 +2076,6 @@ mod E_jit_cursor;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_footprint;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_voice_mode;

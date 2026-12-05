@@ -405,10 +405,12 @@ impl Native {
                     PatchOp::NoteExpr { slot } => Some(usize::from(*slot)),
                     _ => None,
                 }),
+                // Every line the code reads or writes.
                 delays: count(|op| match op {
                     PatchOp::DelayRead { delay_slot, .. } => Some(usize::from(*delay_slot)),
                     _ => None,
-                }),
+                })
+                .max(writes.iter().map(|w| w.slot + 1).max().unwrap_or(0)),
                 waves: assets.waves.data.len(),
                 rows: assets.waves.rows.len(),
                 shapes: assets.shapes.data.len(),
@@ -419,6 +421,11 @@ impl Native {
 
     pub(crate) fn report(&self) -> JitReport {
         self.report
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arenas(&self) -> Arenas {
+        self.arenas
     }
 }
 impl Backend for Native {
