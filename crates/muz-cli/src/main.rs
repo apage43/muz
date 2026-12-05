@@ -2113,10 +2113,11 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
                     serde_json::json!({
                         "at_tick": tick.0,
                         "at_s": spine.ticks_to_seconds(*tick).0,
-                        "symbol": chord.symbol,
-                        "root": chord.root,
-                        "bass": chord.bass,
-                        "intervals_semitones": chord.intervals_semitones,
+                        // `null` throughout inside an `NC` span.
+                        "symbol": chord.as_ref().map(|c| &c.symbol),
+                        "root": chord.as_ref().map(|c| &c.root),
+                        "bass": chord.as_ref().map(|c| &c.bass),
+                        "intervals_semitones": chord.as_ref().map(|c| &c.intervals_semitones),
                     })
                 })
                 .collect();
