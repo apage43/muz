@@ -216,11 +216,28 @@ pub enum PerformError {
         tone_id: DefId,
         onset_s: f64,
     },
+    /// `error` was raised in the part's `with` clause `scope` (an index into
+    /// [`PartPerformanceData::scopes`], which records where the clause is written), by its
+    /// modifier `modifier` when that is known.
+    InClause {
+        scope: usize,
+        modifier: Option<usize>,
+        error: Box<PerformError>,
+    },
 }
 
 impl PerformError {
+    /// The error itself, without the clause it was raised in.
+    pub fn cause(&self) -> &PerformError {
+        match self {
+            Self::InClause { error, .. } => error.cause(),
+            other => other,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InClause { error, .. } => error.code(),
             Self::NeighborOutOfRadius { .. }
             | Self::RadiusTooLarge { .. }
             | Self::InvalidOperand { .. }
@@ -258,6 +275,7 @@ impl std::fmt::Display for PerformError {
             }
             Self::Lower(msg) => f.write_str(msg),
             Self::Modifier(e) => e.fmt(f),
+            Self::InClause { error, .. } => error.fmt(f),
             Self::OnsetBeforeStart {
                 modifier,
                 onset_s,
@@ -332,6 +350,9 @@ pub struct PerformProgram {
     pub ops: Vec<PerformOp>,
     /// Constant pool for ops that take a list (groove templates).
     pub consts: Vec<f64>,
+    /// Index of the modifier each op was lowered from, parallel to `ops`; empty for a
+    /// program built by hand.
+    pub origins: Vec<usize>,
 }
 
 /// What performing a part's modifiers produced besides the edited tones.
@@ -443,6 +464,7 @@ impl PerformProgram {
             radius: u8::try_from(reach).unwrap_or(u8::MAX),
             ops,
             consts,
+            origins: Vec::new(),
         }
     }
 
@@ -593,8 +615,19 @@ impl PerformProgram {
         clock: &PartClock,
         outcome: &mut PerformanceOutcome,
     ) -> Result<(), PerformError> {
+        self.execute_located(tones, clock, outcome)
+            .map_err(|(_, e)| e)
+    }
+
+    /// [`Self::execute`], also returning the modifier (from `origins`) whose op failed.
+    fn execute_located(
+        &self,
+        tones: &mut Vec<PerformedTone>,
+        clock: &PartClock,
+        outcome: &mut PerformanceOutcome,
+    ) -> Result<(), (Option<usize>, PerformError)> {
         let mut table = ToneTable::from_tones(tones);
-        self.run(&mut table, clock, outcome)?;
+        self.run_located(&mut table, clock, outcome)?;
         *tones = table.into_tones(tones);
         Ok(())
     }
@@ -607,12 +640,23 @@ impl PerformProgram {
         clock: &PartClock,
         outcome: &mut PerformanceOutcome,
     ) -> Result<(), PerformError> {
-        self.verify()?;
+        self.run_located(table, clock, outcome).map_err(|(_, e)| e)
+    }
+
+    fn run_located(
+        &self,
+        table: &mut ToneTable,
+        clock: &PartClock,
+        outcome: &mut PerformanceOutcome,
+    ) -> Result<(), (Option<usize>, PerformError)> {
+        self.verify().map_err(|e| (None, e))?;
+        let origin = |op: usize| self.origins.get(op).copied();
         let mut run = Run::default();
         let mut next = 0;
         while next < self.ops.len() {
             if self.ops[next].is_table_op() {
-                self.table_op(self.ops[next], table, &mut run, outcome)?;
+                self.table_op(self.ops[next], table, &mut run, outcome)
+                    .map_err(|e| (origin(next), e))?;
                 next += 1;
                 continue;
             }
@@ -620,13 +664,16 @@ impl PerformProgram {
                 .iter()
                 .position(|op| op.is_table_op())
                 .map_or(self.ops.len(), |p| next + p);
-            self.stage(&self.ops[next..end], table, clock, &mut run, outcome)?;
+            let mut at = next;
+            self.stage(&self.ops[next..end], table, clock, &mut run, outcome, &mut at)
+                .map_err(|e| (origin(at), e))?;
             next = end;
         }
         Ok(())
     }
 
-    /// Runs a stage of row ops, one op at a time over every row.
+    /// Runs a stage of row ops, one op at a time over every row. `at` starts as the index
+    /// of the stage's first op in the program and follows the op being run.
     #[allow(clippy::needless_range_loop)] // columns are indexed by row on purpose
     fn stage(
         &self,
@@ -635,6 +682,7 @@ impl PerformProgram {
         clock: &PartClock,
         run: &mut Run,
         outcome: &mut PerformanceOutcome,
+        at: &mut usize,
     ) -> Result<(), PerformError> {
         let spine = clock.spine;
         let rows = table.len();
@@ -663,7 +711,9 @@ impl PerformProgram {
             spine.ticks_to_seconds(ScoreTick(tick.0 + delta)).0 - spine.ticks_to_seconds(tick).0
         };
         let warnings = &mut outcome.warnings;
-        for &op in ops {
+        let first = *at;
+        for (index, &op) in ops.iter().enumerate() {
+            *at = first + index;
             match op {
                 PerformOp::HumanizeTiming { max_seconds, seed } => {
                     for i in 0..rows {
@@ -1035,7 +1085,17 @@ pub fn lower_modifiers(
     modifiers: &[PerformModifier],
     ordinal_base: u64,
 ) -> Result<PerformProgram, PerformError> {
+    lower_modifiers_located(modifiers, ordinal_base).map_err(|(_, e)| e)
+}
+
+/// [`lower_modifiers`], also returning the modifier an error belongs to.
+fn lower_modifiers_located(
+    modifiers: &[PerformModifier],
+    ordinal_base: u64,
+) -> Result<PerformProgram, (Option<usize>, PerformError)> {
     let mut ops = Vec::new();
+    // Index of the modifier each op comes from: ops pushed while lowering modifier `i`.
+    let mut origins: Vec<usize> = Vec::new();
     let mut consts: Vec<f64> = Vec::new();
     let mut pool = |values: &mut dyn Iterator<Item = f64>| {
         let start = consts.len() as u32;
@@ -1046,8 +1106,10 @@ pub fn lower_modifiers(
         }
     };
     for (index, m) in modifiers.iter().enumerate() {
-        m.check().map_err(PerformError::Modifier)?;
+        m.check()
+            .map_err(|e| (Some(index), PerformError::Modifier(e)))?;
         let ordinal = ordinal_base + index as u64;
+        let lowered_from = ops.len();
         match m {
             PerformModifier::Strum { .. } | PerformModifier::Gate { .. } => {}
             PerformModifier::Humanize {
@@ -1177,9 +1239,11 @@ pub fn lower_modifiers(
                 delay_s: *delay_s,
             }),
         }
+        origins.resize(origins.len() + (ops.len() - lowered_from), index);
     }
-    let program = PerformProgram::new(ops, consts);
-    program.verify()?;
+    let mut program = PerformProgram::new(ops, consts);
+    program.origins = origins;
+    program.verify().map_err(|e| (None, e))?;
     Ok(program)
 }
 
@@ -1215,25 +1279,31 @@ pub fn apply_part_performance(
     let mut perform = |tones: &mut Vec<PerformedTone>,
                        modifiers: &[PerformModifier],
                        ordinal_base: u64|
-     -> Result<(), PerformError> {
-        let program = lower_modifiers(modifiers, ordinal_base)?;
+     -> Result<(), (Option<usize>, PerformError)> {
+        let program = lower_modifiers_located(modifiers, ordinal_base)?;
         if program.ops.is_empty() {
             return Ok(());
         }
-        program.execute(tones, &clock, &mut outcome)
+        program.execute_located(tones, &clock, &mut outcome)
     };
 
     let mut pending = std::mem::take(tones);
-    for scope in &perf.scopes {
+    for (index, scope) in perf.scopes.iter().enumerate() {
         let (mut scoped, rest): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|t| scope.tones.contains(&t.tone_id));
         pending = rest;
-        perform(&mut scoped, &scope.modifiers, 0)?;
+        perform(&mut scoped, &scope.modifiers, 0).map_err(|(modifier, error)| {
+            PerformError::InClause {
+                scope: index,
+                modifier,
+                error: Box::new(error),
+            }
+        })?;
         tones.append(&mut scoped);
     }
     tones.append(&mut pending);
-    perform(tones, &perf.modifiers, PART_WIDE_ORDINAL)?;
+    perform(tones, &perf.modifiers, PART_WIDE_ORDINAL).map_err(|(_, e)| e)?;
 
     let extra_gestures = &mut outcome.extra_gestures;
 

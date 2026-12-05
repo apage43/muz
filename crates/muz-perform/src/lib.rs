@@ -145,29 +145,50 @@ pub fn lower_part_performed(
 
 /// Performs every part of `ws` and reports, per part, what [`lower_part_performed`] refused
 /// (errors) or changed without being asked (warnings). For `mz check`, which otherwise
-/// sees only the written score. The message names the part; there is no source span.
+/// sees only the written score. The message names the part. An error raised in a `with`
+/// clause carries the clause's file and the span of the modifier's `with` item; warnings,
+/// and errors with no source position, point at the target file with an empty span.
 pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_types::Diagnostic> {
     use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
-    let file = ws.target_path.display().to_string();
-    let diagnostic = |code: &str, severity, part_id: &str, message: String| Diagnostic {
-        code: code.to_owned(),
-        severity,
-        file: file.clone(),
-        span: ByteSpan::default(),
-        message: format!("part `{part_id}`: {message}"),
-    };
+    let target = ws.target_path.display().to_string();
+    let diagnostic =
+        |code: &str, severity, (file, span): (String, ByteSpan), part_id: &str, message: String| {
+            Diagnostic {
+                code: code.to_owned(),
+                severity,
+                file,
+                span,
+                message: format!("part `{part_id}`: {message}"),
+            }
+        };
     let mut out = Vec::new();
     for (part_id, part) in &ws.parts {
-        match lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine) {
+        let perf = ws.part_performance.get(part_id);
+        match lower_part_performed(part, perf, &ws.topology.spine) {
             Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
-                diagnostic(w.code(), DiagnosticSeverity::Warning, part_id, w.to_string())
+                let at = (target.clone(), ByteSpan::default());
+                diagnostic(w.code(), DiagnosticSeverity::Warning, at, part_id, w.to_string())
             })),
-            Err(e) => out.push(diagnostic(
-                e.code(),
-                DiagnosticSeverity::Error,
-                part_id,
-                e.to_string(),
-            )),
+            Err(e) => {
+                let at = match &e {
+                    PerformError::InClause {
+                        scope,
+                        modifier: Some(m),
+                        ..
+                    } => perf
+                        .and_then(|p| p.scopes.get(*scope))
+                        .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
+                    _ => None,
+                };
+                let at = at.unwrap_or_else(|| (target.clone(), ByteSpan::default()));
+                out.push(diagnostic(
+                    e.code(),
+                    DiagnosticSeverity::Error,
+                    at,
+                    part_id,
+                    e.to_string(),
+                ));
+            }
         }
     }
     out

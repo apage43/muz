@@ -268,10 +268,14 @@ fn emit_automations(
 ) {
     let clock = TailClock::new(spine);
     let frame = |tick: ScoreTick| (clock.seconds(tick).0 * sample_rate as f64).round() as u64;
-    for a in automations
+    // In time order, so that where one segment ends as the next begins, the earlier one's
+    // final value comes first and the later one's ramp is the last word at that frame.
+    let mut ordered: Vec<&AutomationSegment> = automations
         .iter()
         .filter(|a| target_node.is_none_or(|id| id == a.target_node))
-    {
+        .collect();
+    ordered.sort_by_key(|a| a.span.start);
+    for a in ordered {
         // With no breakpoints the segment is the two-point ramp across its span.
         let two_point = [
             (a.span.start, a.from_value, true),
@@ -755,7 +759,9 @@ impl GestureSchedule {
             tempo: TempoMap::new(spine),
             ..Self::default()
         };
-        for a in automations {
+        let mut ordered: Vec<&AutomationSegment> = automations.iter().collect();
+        ordered.sort_by_key(|a| a.span.start);
+        for a in ordered {
             let list = schedule.events.entry(a.target_node).or_default();
             emit_automations(std::slice::from_ref(a), None, spine, rate, |f, k| {
                 list.push((f, k))

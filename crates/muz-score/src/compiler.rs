@@ -938,7 +938,15 @@ fn compile_loaded_sources_with_imports(
                         start: offset,
                         end: ScoreTick(offset.0 + pat.span_ticks),
                     };
-                    perf_entry.push_scope(pattern_span, &evs, pat.modifiers.clone());
+                    // The modifiers came from the pattern expression's `.with(...)` calls.
+                    let item_spans = vec![pat_expr.span; pat.modifiers.len()];
+                    perf_entry.push_scope(
+                        pattern_span,
+                        &evs,
+                        pat.modifiers.clone(),
+                        mod_key,
+                        item_spans,
+                    );
                     entry.events.extend(evs);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures);
@@ -963,7 +971,8 @@ fn compile_loaded_sources_with_imports(
                 }
             }
         } else {
-            diagnostics.extend(eval_with_clause(&p.body, mod_key, &mut eval).1);
+            let (clause, clause_errors) = eval_with_clause(&p.body, mod_key, &mut eval);
+            diagnostics.extend(clause_errors);
             let secs = matching_sections(&spine, p.section.as_ref());
             for sec in secs {
                 let local_meter = spine
@@ -990,7 +999,13 @@ fn compile_loaded_sources_with_imports(
                         synth_opts: sec_opts,
                     },
                 );
-                perf_entry.push_scope(sec.span, &evs, perf_chunk.modifiers);
+                perf_entry.push_scope(
+                    sec.span,
+                    &evs,
+                    perf_chunk.modifiers,
+                    mod_key,
+                    clause.spans.clone(),
+                );
                 entry.events.extend(evs);
                 entry.syllables.extend(syls);
                 perf_entry.tone_meta.extend(perf_chunk.tone_meta);
@@ -1011,7 +1026,8 @@ fn compile_loaded_sources_with_imports(
     }
 
     for (mod_key, ov) in &override_decls {
-        diagnostics.extend(eval_with_clause(&ov.body, mod_key, &mut eval).1);
+        let (clause, clause_errors) = eval_with_clause(&ov.body, mod_key, &mut eval);
+        diagnostics.extend(clause_errors);
         let secs = matching_sections(&spine, Some(&ov.section));
         for sec in secs {
             let bar_ticks = spine
@@ -1099,7 +1115,13 @@ fn compile_loaded_sources_with_imports(
                 start: win_start,
                 end: win_end,
             };
-            perf_entry.push_scope(window, &evs, perf_chunk.modifiers);
+            perf_entry.push_scope(
+                window,
+                &evs,
+                perf_chunk.modifiers,
+                mod_key,
+                clause.spans.clone(),
+            );
             entry.events.extend(evs);
             perf_entry.tone_meta.extend(perf_chunk.tone_meta);
             perf_entry.gestures.extend(perf_chunk.gestures);
@@ -2265,6 +2287,8 @@ struct WithClause {
     strum: Option<(StrumDirection, Seconds)>,
     gate: Option<f32>,
     modifiers: Vec<PerformModifier>,
+    /// Source span of the item each modifier came from, parallel to `modifiers`.
+    spans: Vec<ByteSpan>,
     vocal_opts: VocalSynthOptions,
 }
 
@@ -2280,6 +2304,8 @@ fn eval_with_clause(
         let collected = eval_with_item(item, mod_key, eval).and_then(|val| {
             collect_modifier_value(val, &mut clause).map_err(|e| (e.code(), e.to_string()))
         });
+        // A list item contributes several modifiers, all written at the item.
+        clause.spans.resize(clause.modifiers.len(), item.span);
         if let Err((code, message)) = collected {
             errors.push(Diagnostic {
                 code: code.to_owned(),
@@ -3852,7 +3878,12 @@ fn build_session_topology(
         let windows = match automation_windows(&spine, auto) {
             Ok(windows) => windows,
             Err(err) => {
-                let span = auto.bars.as_ref().map_or(auto.span, |b| b.span);
+                let span = match &err {
+                    AutomationValueError::UnknownSection { .. } => {
+                        auto.section.as_ref().map_or(auto.span, |s| s.span)
+                    }
+                    _ => auto.bars.as_ref().map_or(auto.span, |b| b.span),
+                };
                 diagnostics.push(err.diagnostic(mk, span));
                 continue;
             }
@@ -4120,6 +4151,8 @@ pub enum AutomationValueError {
     PositionNotBeats { found: &'static str },
     /// `[bars a..b]` covers no bars (`b` is not after `a`, or `a` is 0).
     EmptyBars { start_bar: u32, end_bar: u32 },
+    /// `in <section>` names a section, or an occurrence of one, that the form lacks.
+    UnknownSection { section: String },
 }
 
 impl AutomationValueError {
@@ -4129,7 +4162,10 @@ impl AutomationValueError {
             Self::NotACurve { .. } => "E0351",
             Self::EmptyCurve => "E0352",
             Self::NotANumber { .. } | Self::NotFinite => "E0353",
-            Self::OutOfOrder | Self::PositionNotBeats { .. } | Self::EmptyBars { .. } => "E0354",
+            Self::OutOfOrder
+            | Self::PositionNotBeats { .. }
+            | Self::EmptyBars { .. }
+            | Self::UnknownSection { .. } => "E0354",
         }
     }
 
@@ -4161,6 +4197,9 @@ impl std::fmt::Display for AutomationValueError {
             Self::EmptyBars { start_bar, end_bar } => {
                 write!(f, "automation bar range `{start_bar}..{end_bar}` covers no bars")
             }
+            Self::UnknownSection { section } => {
+                write!(f, "automation section `{section}` is not in the form")
+            }
         }
     }
 }
@@ -4173,10 +4212,30 @@ fn automation_windows(
     auto: &AutomateDecl,
 ) -> Result<Vec<TickSpan>, AutomationValueError> {
     let scopes: Vec<(TickSpan, ScoreTick)> = match &auto.section {
-        Some(_) => matching_sections(spine, auto.section.as_ref())
-            .into_iter()
-            .map(|sec| (sec.span, sec.meter.bar_ticks()))
-            .collect(),
+        // Matched here rather than through `matching_sections`, which falls back to the
+        // first section for a name the form lacks.
+        Some(sr) => {
+            let found: Vec<_> = spine
+                .sections
+                .iter()
+                .filter(|s| match sr.occurrence {
+                    Some(k) => s.id == format!("{}#{k}", sr.name),
+                    None => {
+                        s.id == sr.name
+                            || s.id
+                                .strip_prefix(sr.name.as_str())
+                                .is_some_and(|rest| rest.starts_with('#'))
+                    }
+                })
+                .map(|sec| (sec.span, sec.meter.bar_ticks()))
+                .collect();
+            if found.is_empty() {
+                return Err(AutomationValueError::UnknownSection {
+                    section: sr.display_key(),
+                });
+            }
+            found
+        }
         None => match (spine.sections.first(), spine.sections.last()) {
             (Some(first), Some(last)) => vec![(
                 TickSpan {

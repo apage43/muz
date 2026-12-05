@@ -2,7 +2,7 @@
 //! and programmatic check assertion records shared between `muz-score` and `muz-perform`.
 
 use crate::eval::{DimHint, Value};
-use muz_types::{DefId, ScoreTick, Seconds, StrumDirection, TickSpan};
+use muz_types::{ByteSpan, DefId, ScoreTick, Seconds, StrumDirection, TickSpan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -912,6 +912,13 @@ pub struct ModifierScope {
     pub tones: BTreeSet<DefId>,
     /// The clause, in written order.
     pub modifiers: Vec<PerformModifier>,
+    /// The module the clause is written in.
+    #[serde(default)]
+    pub file: String,
+    /// Source span of the `with` item each modifier came from, parallel to `modifiers`, so
+    /// that a modifier the performance layer refuses is reported where it is written.
+    #[serde(default)]
+    pub item_spans: Vec<ByteSpan>,
 }
 
 /// Per-tone articulation, expression, CC, pitch-bend, and keyswitch metadata keyed by `DefId`.
@@ -960,12 +967,15 @@ pub struct PartPerformanceData {
 
 impl PartPerformanceData {
     /// Binds one `with` clause to the tones of `events`, the notes its declaration produced
-    /// across `span`. A clause with no modifiers records nothing.
+    /// across `span`. `file` and `item_spans` locate each modifier's source (see
+    /// [`ModifierScope::item_spans`]). A clause with no modifiers records nothing.
     pub fn push_scope(
         &mut self,
         span: TickSpan,
         events: &[crate::ScoreEvent],
         modifiers: Vec<PerformModifier>,
+        file: &str,
+        item_spans: Vec<ByteSpan>,
     ) {
         if modifiers.is_empty() {
             return;
@@ -980,6 +990,8 @@ impl PartPerformanceData {
             span,
             tones,
             modifiers,
+            file: file.to_owned(),
+            item_spans,
         });
     }
 

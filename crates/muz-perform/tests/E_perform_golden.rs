@@ -361,11 +361,13 @@ fn render() -> String {
                 span: TickSpan::default(),
                 tones: (1..=7).map(DefId).collect(),
                 modifiers: vec![flam(), swing()],
+                ..Default::default()
             },
             ModifierScope {
                 span: TickSpan::default(),
                 tones: (15..=20).map(DefId).collect(),
                 modifiers: vec![releases(), slur(), pedal()],
+                ..Default::default()
             },
         ],
         ..Default::default()
