@@ -12,7 +12,12 @@ fn type_ids_and_param_ids_are_unique() {
         assert!(ids.insert(d.type_id), "duplicate type_id {}", d.type_id);
         let mut names = BTreeSet::new();
         for p in d.params {
-            assert!(names.insert(p.id), "{}: duplicate param {}", d.type_id, p.id);
+            assert!(
+                names.insert(p.id),
+                "{}: duplicate param {}",
+                d.type_id,
+                p.id
+            );
         }
         assert!(!d.params.is_empty(), "{} has no parameters", d.type_id);
     }
@@ -58,17 +63,27 @@ fn defaults_lie_inside_their_scales() {
                     ParamScale::Linear { min, max } => (min..=max).contains(&v),
                     ParamScale::LogHz { min_hz, max_hz } => (min_hz..=max_hz).contains(&v),
                     ParamScale::Decibel { min_db, max_db } => (min_db..=max_db).contains(&v),
-                    ParamScale::Stepped { steps } => v >= 0. && v < f32::from(steps) && v.fract() == 0.,
+                    ParamScale::Stepped { steps } => {
+                        v >= 0. && v < f32::from(steps) && v.fract() == 0.
+                    }
                     ParamScale::Boolean => v == 0. || v == 1.,
                 };
-            assert!(ok, "{}.{} default {v} outside {:?}", d.type_id, p.id, p.scale);
+            assert!(
+                ok,
+                "{}.{} default {v} outside {:?}",
+                d.type_id, p.id, p.scale
+            );
         }
     }
 }
 
 #[test]
 fn max_param_count_covers_every_device() {
-    let max = BUILTIN_DEVICES.iter().map(|d| d.params.len()).max().unwrap();
+    let max = BUILTIN_DEVICES
+        .iter()
+        .map(|d| d.params.len())
+        .max()
+        .unwrap();
     assert_eq!(MAX_BUILTIN_PARAMS, max);
 }
 
@@ -77,13 +92,31 @@ fn index_constants_match_table_positions() {
     let check = |type_id: &str, ids: &[&str], count: usize| {
         let d = builtin_device(type_id).unwrap();
         assert_eq!(count, d.params.len(), "{type_id}");
-        assert!(ids.iter().copied().eq(d.params.iter().map(|p| p.id)), "{type_id}");
+        assert!(
+            ids.iter().copied().eq(d.params.iter().map(|p| p.id)),
+            "{type_id}"
+        );
     };
-    check(param::synth_studio::TYPE_ID, param::synth_studio::IDS, param::synth_studio::COUNT);
-    check(param::sampler_sfz::TYPE_ID, param::sampler_sfz::IDS, param::sampler_sfz::COUNT);
-    check(param::fx_gate::TYPE_ID, param::fx_gate::IDS, param::fx_gate::COUNT);
+    check(
+        param::synth_studio::TYPE_ID,
+        param::synth_studio::IDS,
+        param::synth_studio::COUNT,
+    );
+    check(
+        param::sampler_sfz::TYPE_ID,
+        param::sampler_sfz::IDS,
+        param::sampler_sfz::COUNT,
+    );
+    check(
+        param::fx_gate::TYPE_ID,
+        param::fx_gate::IDS,
+        param::fx_gate::COUNT,
+    );
     let studio = builtin_device("synth.studio").unwrap();
-    assert_eq!(studio.param("release_s").unwrap().0, ParamIdx(param::synth_studio::RELEASE_S as u16));
+    assert_eq!(
+        studio.param("release_s").unwrap().0,
+        ParamIdx(param::synth_studio::RELEASE_S as u16)
+    );
     assert_eq!(param::fx_comp::MAX_UP_DB, 10);
     assert_eq!(param::synth_bowed_string::GLIDE_MS, 17);
 }
@@ -95,7 +128,10 @@ fn studio_voiced_devices_share_one_parameter_layout() {
     for id in ["sampler.clean_strat", "vocal.synth"] {
         let d = builtin_device(id).unwrap();
         assert!(
-            d.params.iter().map(|p| p.id).eq(param::synth_studio::IDS.iter().copied()),
+            d.params
+                .iter()
+                .map(|p| p.id)
+                .eq(param::synth_studio::IDS.iter().copied()),
             "{id} does not share the synth.studio layout"
         );
     }

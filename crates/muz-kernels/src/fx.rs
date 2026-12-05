@@ -62,7 +62,7 @@ impl Dsp for Svf {
     }
     const MAGIC: u32 = 0x53564631;
     fn prepare(&mut self, p: &Params, rate: f32) {
-        use muz_types::devices::param::fx_lp::{CUTOFF_HZ, COUNT as MODE, Q};
+        use muz_types::devices::param::fx_lp::{COUNT as MODE, CUTOFF_HZ, Q};
         self.coeff.0 = (
             (std::f32::consts::PI * (p[CUTOFF_HZ] / rate).clamp(0.00001, 0.48)).tan(),
             p[Q].clamp(0.1, 30.).recip(),
@@ -84,11 +84,7 @@ state!(
 pub type CompressorKernel = Processor<Compressor>;
 impl Processor<Compressor> {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(
-            id,
-            rate,
-            &catalogue_defaults("fx.comp"),
-        )
+        Self::build(id, rate, &catalogue_defaults("fx.comp"))
     }
 }
 impl Dsp for Compressor {
@@ -98,7 +94,8 @@ impl Dsp for Compressor {
         let detector = key[0].abs().max(key[1].abs());
         let times = [rate, p[ATTACK_MS], p[RELEASE_MS]];
         if self.times != times {
-            self.coefficients = [p[ATTACK_MS], p[RELEASE_MS]].map(|ms| (-1. / (ms.max(0.01) * 0.001 * rate)).exp());
+            self.coefficients =
+                [p[ATTACK_MS], p[RELEASE_MS]].map(|ms| (-1. / (ms.max(0.01) * 0.001 * rate)).exp());
             self.times = times;
         }
         let coefficient = self.coefficients[usize::from(detector <= self.envelope)];
@@ -115,7 +112,8 @@ impl Dsp for Compressor {
         let reduction = knee(level - p[THRESHOLD_DB]) * (1. - p[RATIO].max(1.).recip());
         let taper = ((level + 78.) / 6.).clamp(0., 1.);
         let upward = if p[UPWARD] >= 0.5 && taper > 0. {
-            let boost = knee(p[UPWARD_THRESHOLD_DB] - level) * (1. - p[UPWARD_RATIO].max(1.).recip());
+            let boost =
+                knee(p[UPWARD_THRESHOLD_DB] - level) * (1. - p[UPWARD_RATIO].max(1.).recip());
             boost.min(p[MAX_UP_DB].clamp(0., 36.)) * taper * taper * (3. - 2. * taper)
         } else {
             0.

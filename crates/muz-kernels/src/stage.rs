@@ -163,7 +163,12 @@ impl StageKernel {
     pub fn new(id: NodeId, rate: u32) -> Self {
         let mut unit = Stage::new();
         unit.reset(rate);
-        Self::build(id, rate, unit, crate::registry::catalogue_defaults("fx.stage"))
+        Self::build(
+            id,
+            rate,
+            unit,
+            crate::registry::catalogue_defaults("fx.stage"),
+        )
     }
 }
 

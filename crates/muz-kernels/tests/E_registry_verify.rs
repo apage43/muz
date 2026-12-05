@@ -106,7 +106,10 @@ fn corrupt_impulse_response_is_an_asset_error_not_a_unity_impulse() {
         matches!(&err, KernelError::AssetLoad { asset, .. } if asset == &corrupt),
         "{err:?}"
     );
-    assert!(!err.is_missing_external_asset(), "a corrupt file is not a missing pack");
+    assert!(
+        !err.is_missing_external_asset(),
+        "a corrupt file is not a missing pack"
+    );
 }
 
 #[test]
@@ -173,7 +176,10 @@ fn zone_without_a_path_is_its_own_error_naming_the_zone() {
             zone: 2,
         }
     );
-    assert!(!err.is_missing_external_asset(), "an empty path is a piece error");
+    assert!(
+        !err.is_missing_external_asset(),
+        "an empty path is a piece error"
+    );
     assert_eq!(err.device_path(), "v.dev");
 
     let mut patch = instance("patch.sampled");
@@ -184,7 +190,11 @@ fn zone_without_a_path_is_its_own_error_naming_the_zone() {
     });
     assert!(matches!(
         instantiate_kernel(&patch, RATE),
-        Err(KernelError::ZoneWithoutPath { pad: None, zone: 0, .. })
+        Err(KernelError::ZoneWithoutPath {
+            pad: None,
+            zone: 0,
+            ..
+        })
     ));
 
     let d = kit(vec![
@@ -193,7 +203,11 @@ fn zone_without_a_path_is_its_own_error_naming_the_zone() {
     ]);
     assert!(matches!(
         instantiate_kernel(&d, RATE),
-        Err(KernelError::ZoneWithoutPath { pad: Some(1), zone: 0, .. })
+        Err(KernelError::ZoneWithoutPath {
+            pad: Some(1),
+            zone: 0,
+            ..
+        })
     ));
 }
 
@@ -208,7 +222,11 @@ fn malformed_patch_programs_are_invalid_patch_with_their_pad() {
     d.patch = Some(bad.clone());
     assert!(matches!(
         instantiate_kernel(&d, RATE),
-        Err(KernelError::InvalidPatch { pad: None, error: PatchError::InvalidProgram, .. })
+        Err(KernelError::InvalidPatch {
+            pad: None,
+            error: PatchError::InvalidProgram,
+            ..
+        })
     ));
 
     let dir = tempfile::tempdir().unwrap();
@@ -291,5 +309,8 @@ fn clean_strat_with_a_readable_asset_plays_the_program() {
             sample_rate: RATE,
         },
     );
-    assert!(l.iter().any(|v| v.abs() > 1e-4), "the SFZ program did not sound");
+    assert!(
+        l.iter().any(|v| v.abs() > 1e-4),
+        "the SFZ program did not sound"
+    );
 }

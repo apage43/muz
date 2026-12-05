@@ -156,7 +156,13 @@ impl Dsp for Studio {
             };
             v.phase = (phase + dt).fract();
             v.lfo = (v.lfo + p[VIBRATO_HZ].clamp(0., 30.) / rate).fract();
-            let filtered = v.filter.filter(wave, p[CUTOFF_HZ], p[RESONANCE], p[FILTER_MODE].round() as u32, rate);
+            let filtered = v.filter.filter(
+                wave,
+                p[CUTOFF_HZ],
+                p[RESONANCE],
+                p[FILTER_MODE].round() as u32,
+                rate,
+            );
             let filtered = if p[WAVEFORM].round() == 4. {
                 filtered + v.formant.filter(wave, 1800., 5., 2, rate)
             } else {
@@ -187,7 +193,11 @@ state!(
 pub type DrumSynthKernel = Processor<Drums>;
 impl Processor<Drums> {
     pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(id, rate, &crate::registry::catalogue_defaults("synth.drums"))
+        Self::build(
+            id,
+            rate,
+            &crate::registry::catalogue_defaults("synth.drums"),
+        )
     }
 }
 impl Dsp for Drums {

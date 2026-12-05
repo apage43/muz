@@ -174,7 +174,10 @@ fn unreadable_sfz_dir_or_ir_is_an_asset_error_not_a_studio_synth() {
         matches!(&err, KernelError::AssetLoad { asset, .. } if asset == &empty_dir),
         "{err:?}"
     );
-    assert!(!err.is_missing_external_asset(), "an empty directory is not a missing pack");
+    assert!(
+        !err.is_missing_external_asset(),
+        "an empty directory is not a missing pack"
+    );
     let corrupt = dir.path().join("corrupt.sfz");
     std::fs::write(&corrupt, "<region> sample=nothing_here.wav\n").unwrap();
     let err = instantiate_kernel(&with_asset("sampler.sfz", &corrupt), RATE)
@@ -258,10 +261,13 @@ fn rack_branch_errors_propagate() {
     rack.extra = Some(Box::new(DeviceExtraSpec {
         rack: Some(RackSpec {
             branches: vec![RackBranchSpec {
-                devices: vec![instance("fx.gain"), DeviceInstanceSpec {
-                    path: "t.dev.branch".into(),
-                    ..instance("fx.revreb")
-                }],
+                devices: vec![
+                    instance("fx.gain"),
+                    DeviceInstanceSpec {
+                        path: "t.dev.branch".into(),
+                        ..instance("fx.revreb")
+                    },
+                ],
                 ..Default::default()
             }],
             modulations: vec![],
@@ -288,16 +294,28 @@ fn kernel_constructor_defaults_equal_catalogue_defaults() {
     let cases: Vec<(&str, Box<dyn AudioKernel>)> = vec![
         ("synth.studio", Box::new(StudioSynthKernel::new(id, RATE))),
         ("synth.drums", Box::new(DrumSynthKernel::new(id, RATE))),
-        ("fx.lp", Box::new(SvfFilterKernel::new(id, RATE, FilterMode::LowPass))),
-        ("fx.hp", Box::new(SvfFilterKernel::new(id, RATE, FilterMode::HighPass))),
-        ("fx.bp", Box::new(SvfFilterKernel::new(id, RATE, FilterMode::BandPass))),
+        (
+            "fx.lp",
+            Box::new(SvfFilterKernel::new(id, RATE, FilterMode::LowPass)),
+        ),
+        (
+            "fx.hp",
+            Box::new(SvfFilterKernel::new(id, RATE, FilterMode::HighPass)),
+        ),
+        (
+            "fx.bp",
+            Box::new(SvfFilterKernel::new(id, RATE, FilterMode::BandPass)),
+        ),
         ("fx.comp", Box::new(CompressorKernel::new(id, RATE))),
         ("fx.amp_crunch", Box::new(AmpCrunchKernel::new(id, RATE))),
         ("bus.stereo", Box::new(StereoBusKernel::new(id, RATE))),
         ("synth.waveguide", Box::new(WaveguideKernel::new(id, RATE))),
         ("fx.reverb", Box::new(ReverbKernel::new(id, RATE))),
         ("fx.stage", Box::new(StageKernel::new(id, RATE))),
-        ("synth.bowed_string", Box::new(BowedStringKernel::new(id, RATE))),
+        (
+            "synth.bowed_string",
+            Box::new(BowedStringKernel::new(id, RATE)),
+        ),
     ];
     for (type_id, mut direct) in cases {
         let mut registered = instantiate_kernel(&instance(type_id), RATE).unwrap();
@@ -335,7 +353,13 @@ fn every_catalogue_device_instantiates_with_its_assets() {
 fn sampler_sfz_release_and_attack_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("long.wav");
-    write_wav_stereo(&wav, RATE, &tone(RATE as usize * 2), &tone(RATE as usize * 2)).unwrap();
+    write_wav_stereo(
+        &wav,
+        RATE,
+        &tone(RATE as usize * 2),
+        &tone(RATE as usize * 2),
+    )
+    .unwrap();
     let sfz = dir.path().join("long.sfz");
     std::fs::write(
         &sfz,
@@ -348,7 +372,7 @@ fn sampler_sfz_release_and_attack_overrides() {
             .param("release_s")
             .unwrap()
             .0
-             .0,
+            .0,
     );
     let attack = ParamIdx(
         builtin_device("sampler.sfz")
@@ -356,7 +380,7 @@ fn sampler_sfz_release_and_attack_overrides() {
             .param("attack_ms")
             .unwrap()
             .0
-             .0,
+            .0,
     );
     let run = |values: Vec<(ParamIdx, f32)>| {
         let mut d = with_asset("sampler.sfz", &sfz);
@@ -378,5 +402,9 @@ fn sampler_sfz_release_and_attack_overrides() {
     assert!(window(&short, 0, 480) > window(&program, 0, 480) * 4.);
     // Negative values keep the program's envelope.
     let kept = run(vec![(release, -1.), (attack, -1.)]);
-    assert!(kept.iter().zip(&program).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(
+        kept.iter()
+            .zip(&program)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
 }

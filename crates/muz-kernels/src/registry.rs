@@ -179,7 +179,10 @@ fn zone_without_path(
     }
 }
 
-fn kit_zones_without_path(instance: &DeviceInstanceSpec, spec: &KitSpec) -> Result<(), KernelError> {
+fn kit_zones_without_path(
+    instance: &DeviceInstanceSpec,
+    spec: &KitSpec,
+) -> Result<(), KernelError> {
     for (pad, voice) in spec.voices.iter().enumerate() {
         match &voice.source {
             KitVoiceSource::Patch(patch) => {
@@ -409,7 +412,11 @@ pub fn instantiate_kernel(
                 "fx.bp" => FilterMode::BandPass,
                 _ => FilterMode::LowPass,
             };
-            configured(SvfFilterKernel::new(id, sample_rate, mode), device, instance)
+            configured(
+                SvfFilterKernel::new(id, sample_rate, mode),
+                device,
+                instance,
+            )
         }
         "fx.comp" => configured(CompressorKernel::new(id, sample_rate), device, instance),
         "fx.amp_crunch" => configured(AmpCrunchKernel::new(id, sample_rate), device, instance),
@@ -471,7 +478,9 @@ pub fn instantiate_kernel(
                 type_id: type_id.into(),
                 pad: None,
                 zone,
-                asset: zones.get(zone).map_or_else(PathBuf::new, |z| zone_asset(&z.path)),
+                asset: zones
+                    .get(zone)
+                    .map_or_else(PathBuf::new, |z| zone_asset(&z.path)),
                 kind: err.kind(),
             })?;
             for (idx, value) in values(device, instance).into_iter().enumerate() {

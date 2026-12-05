@@ -361,7 +361,9 @@ mod E_registry_tests {
         state.params.clear();
         assert!(matches!(
             Muz2ClapInstance::from_state(Muz2PluginKind::Fx, state, RATE),
-            Err(Muz2Error::Kernel(muz_kernels::KernelError::UnknownDevice { .. }))
+            Err(Muz2Error::Kernel(
+                muz_kernels::KernelError::UnknownDevice { .. }
+            ))
         ));
     }
 

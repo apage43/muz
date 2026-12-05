@@ -332,7 +332,13 @@ impl ParametricEqKernel {
 }
 impl crate::processor::Dsp for EqBand {
     const MAGIC: u32 = 0x45514232;
-    fn sample(&mut self, p: &crate::processor::Params, rate: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
+    fn sample(
+        &mut self,
+        p: &crate::processor::Params,
+        rate: f32,
+        x: [f32; 2],
+        _: [f32; 2],
+    ) -> [f32; 2] {
         let w = std::f32::consts::TAU * (p[0] / rate).clamp(0.00001, 0.49);
         let a = db_gain(p[2] * 0.5);
         let alpha = w.sin() / (2. * p[1].clamp(0.1, 32.));

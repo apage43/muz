@@ -767,7 +767,8 @@ struct Zone {
 impl Zone {
     fn load(spec: &SampleZoneSpec) -> Result<Self, std::io::ErrorKind> {
         let (rate, left, right) =
-            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path))).map_err(|e| e.kind())?;
+            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path)))
+                .map_err(|e| e.kind())?;
         let rate = f64::from(rate);
         let limit = left.len() as f64;
         let start = (spec.offset_s * rate).clamp(0., limit);
