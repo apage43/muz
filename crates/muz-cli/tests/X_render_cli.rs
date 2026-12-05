@@ -160,7 +160,7 @@ fn X_render_a_render_failure_prints_its_message_once() {
 }
 
 #[test]
-fn X_render_warns_about_notes_that_start_after_the_render_ends() {
+fn X_render_and_stems_warn_about_notes_that_start_after_the_render_ends() {
     let p = Project::new();
     p.write(
         "late.mz",
@@ -197,6 +197,24 @@ fn X_render_warns_about_notes_that_start_after_the_render_ends() {
     ]);
     assert!(long.ok, "{}", long.all());
     assert_eq!(count(&long.stderr, "W0357"), 0, "{}", long.stderr);
+    // `mz stems` renders with the piece's own tail (4.5 s by default): the
+    // last note, at 6.5 s, starts after it ends.
+    let stems = p.mz(&[
+        "stems",
+        "late.mz",
+        "--no-daemon",
+        "--format",
+        "wav",
+        "-o",
+        "stems",
+    ]);
+    assert!(stems.ok, "{}", stems.all());
+    assert_eq!(
+        count(&stems.stderr, "warning[W0357]"),
+        1,
+        "{}",
+        stems.stderr
+    );
 }
 
 const VOCAL_PIECE: &str = r#"piece vocal_demo

@@ -111,6 +111,19 @@ pub(crate) fn render_error(error: RenderError) -> anyhow::Error {
     anyhow::Error::new(Coded(error))
 }
 
+/// Prints on stderr, as `mz check` reports them, what performing the parts
+/// changes unasked: a note clamped at the start, a stolen voice, notes that
+/// start after the render ends. Performance errors fail the render itself.
+pub(crate) fn emit_performance_warnings(ws: &CompiledWorkspace) {
+    let warnings: Vec<_> = muz_perform::performance_diagnostics(ws)
+        .into_iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Warning)
+        .collect();
+    if !warnings.is_empty() {
+        eprintln!("{}", render_diagnostics(&warnings));
+    }
+}
+
 /// Prints render warnings on stderr as diagnostics.
 pub(crate) fn emit_render_warnings(warnings: &[RenderWarning]) {
     if !warnings.is_empty() {
@@ -289,16 +302,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         topo.spine.tail_s = Some(tail);
         ws.topology.spine.tail_s = Some(tail);
     }
-    // What performing the parts changes unasked (a note clamped at the start,
-    // a stolen voice, notes starting after the render ends) is reported as
-    // `mz check` reports it; performance errors fail the render below.
-    let perform_warnings: Vec<_> = muz_perform::performance_diagnostics(&ws)
-        .into_iter()
-        .filter(|d| d.severity == DiagnosticSeverity::Warning)
-        .collect();
-    if !perform_warnings.is_empty() {
-        eprintln!("{}", render_diagnostics(&perform_warnings));
-    }
+    emit_performance_warnings(&ws);
     let out_path = args
         .out
         .map(Path::to_path_buf)

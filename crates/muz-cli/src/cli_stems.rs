@@ -2,8 +2,8 @@
 //! one section, to WAV and/or WavPack files as it renders.
 
 use crate::cli_render::{
-    AudioOutput, OutputFlags, describe_vocal_fallback, emit_clipped, emit_render_warnings,
-    prepare_render, render_error, vocal_fallback, vocal_fallback_parts,
+    AudioOutput, OutputFlags, describe_vocal_fallback, emit_clipped, emit_performance_warnings,
+    emit_render_warnings, prepare_render, render_error, vocal_fallback, vocal_fallback_parts,
 };
 use crate::{cli_daemon, compile_or_report};
 use anyhow::{Context, Result};
@@ -144,6 +144,7 @@ fn stem_selection(topo: &SessionTopology, args: &StemArgs<'_>) -> Result<(Select
 pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
     let mut daemon = cli_daemon::attach_render(&args.daemon, path, "stems")?;
     let ws = compile_or_report(path)?;
+    emit_performance_warnings(&ws);
     let topo = ensure_renderable_topology(&ws);
     let (tracks, buses) = stem_selection(&topo, args)?;
     let stems_dir = args
