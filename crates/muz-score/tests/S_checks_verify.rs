@@ -135,6 +135,29 @@ fn assertions_in_a_multi_file_piece_carry_their_own_file_and_line() {
     assert!(decl.location.as_ref().unwrap().file.ends_with("lead.mz"));
 }
 
+/// K8 variation: a bus that exists only because a track routes or sends to it
+/// is a bus target like any declared one, not an unknown name.
+#[test]
+fn implicit_buses_are_check_targets() {
+    let src = "piece implicit\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:1\n\
+               part lead in a : Poly {\n  score {\n    | c4:q e4:q g4:q c5:q |\n  }\n}\n\
+               track lead_trk = lead -> synth.studio() -> band_bus @ -3dB, sends = { verb_aux: -12dB }\n\
+               check band_bus: crest(> 3dB)\n\
+               check verb_aux: true_peak(< -1dBTP)\n";
+    let ws = compile_source_str("implicit.mz", src).unwrap_or_else(|e| panic!("{e:#?}"));
+    assert_eq!(ws.topology.gates.len(), 2);
+    for id in ["band_bus", "verb_aux"] {
+        assert!(ws.topology.buses.iter().any(|b| b.bus_id == id), "{id}");
+    }
+    // A score rule on an implicit bus is still a score rule without a part.
+    let src = src.replace("crest(> 3dB)", "range(C4..C5)");
+    let errs = compile_source_str("implicit.mz", &src).unwrap_err();
+    assert_eq!(
+        errs.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+        ["E0420"]
+    );
+}
+
 /// K3 variation: arguments beyond those a rule reads are errors even when
 /// every one of them is well formed.
 #[test]

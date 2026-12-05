@@ -1142,75 +1142,48 @@ fn compile_loaded_sources_with_imports(
         }
     }
 
-    // Phase 6: Evaluate programmatic `check <bool_expr>` assertions & lower declarative `check <target>:` rules
+    // Phase 6: Evaluate programmatic `check <bool_expr>` assertions.
     // A false assertion is recorded, not raised: it fails `mz check` without
     // blocking evaluation or rendering.
     let mut check_assertions: Vec<CheckAssertionResult> = Vec::new();
-    let mut lowered_gates = Vec::new();
-    let check_targets = CheckTargets {
-        parts: part_decls
-            .iter()
-            .map(|(_, p)| p.name.name.clone())
-            .chain(parts.keys().cloned())
-            .collect(),
-        tracks: track_decls
-            .iter()
-            .map(|(_, t)| t.name.name.clone())
-            .collect(),
-        buses: bus_decls.iter().map(|(_, b)| b.name.name.clone()).collect(),
-        sections: spine.sections.iter().map(|s| s.id.clone()).collect(),
-    };
     let mut check_errors = Vec::new();
     for (mod_key, chk) in &check_decls {
+        let CheckKind::Assert { expr, message } = &chk.kind else {
+            continue;
+        };
         let mut eval_arg = |expr: &Expr| {
             eval.eval_in_module(mod_key, expr, &BTreeMap::new())
                 .map_err(|err| err.to_string())
         };
-        match &chk.kind {
-            CheckKind::Rules { target, rules } => {
-                lowered_gates.push(lower_check_rules_decl(
-                    target,
-                    rules,
-                    chk.span,
-                    &check_targets,
-                    mod_key,
-                    &mut eval_arg,
-                    &mut check_errors,
-                ));
-            }
-            CheckKind::Assert { expr, message } => {
-                let line = sources.get(Path::new(mod_key)).map_or(0, |src| {
-                    let end = (chk.span.start as usize).min(src.len());
-                    1 + src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() as u32
-                });
-                let location = SourceLocation {
-                    file: mod_key.clone(),
-                    span: chk.span,
-                };
-                match evaluate_assertion(expr, message.as_deref(), location, line, &mut eval_arg)
-                {
-                    Ok(result) => check_assertions.push(result),
-                    Err(err) => check_errors.push(err),
-                }
-            }
+        let line = sources.get(Path::new(mod_key)).map_or(0, |src| {
+            let end = (chk.span.start as usize).min(src.len());
+            1 + src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() as u32
+        });
+        let location = SourceLocation {
+            file: mod_key.clone(),
+            span: chk.span,
+        };
+        match evaluate_assertion(expr, message.as_deref(), location, line, &mut eval_arg) {
+            Ok(result) => check_assertions.push(result),
+            Err(err) => check_errors.push(err),
         }
     }
-    diagnostics.extend(check_errors.into_iter().map(CheckError::into_diagnostic));
+    diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
 
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
 
-    // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations, checks)
+    // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations)
     let mut device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions> = BTreeMap::new();
-    let topology = build_session_topology(
+    let mut topology = build_session_topology(
         piece_name,
         spine,
         &track_decls,
         &bus_decls,
         &automate_decls,
         &mute_decls,
-        lowered_gates,
+        Vec::new(),
         &mut parts,
         &mut part_performance,
         &mut part_voice_modes,
@@ -1218,6 +1191,42 @@ fn compile_loaded_sources_with_imports(
         &mut eval,
         &mut diagnostics,
     );
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
+    // Phase 8: Lower declarative `check <target>:` rules. Targets resolve
+    // against the built topology, so buses that exist only because something
+    // routes or sends to them are targets too.
+    let check_targets = CheckTargets {
+        parts: part_decls
+            .iter()
+            .map(|(_, p)| p.name.name.clone())
+            .chain(parts.keys().cloned())
+            .collect(),
+        tracks: topology.tracks.iter().map(|t| t.track_id.clone()).collect(),
+        buses: topology.buses.iter().map(|b| b.bus_id.clone()).collect(),
+        sections: topology.spine.sections.iter().map(|s| s.id.clone()).collect(),
+    };
+    for (mod_key, chk) in &check_decls {
+        let CheckKind::Rules { target, rules } = &chk.kind else {
+            continue;
+        };
+        let mut eval_arg = |expr: &Expr| {
+            eval.eval_in_module(mod_key, expr, &BTreeMap::new())
+                .map_err(|err| err.to_string())
+        };
+        topology.gates.push(lower_check_rules_decl(
+            target,
+            rules,
+            chk.span,
+            &check_targets,
+            mod_key,
+            &mut eval_arg,
+            &mut check_errors,
+        ));
+    }
+    diagnostics.extend(check_errors.into_iter().map(CheckError::into_diagnostic));
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
