@@ -1538,7 +1538,8 @@ impl<B: Backend> PatchKernel<B> {
 }
 impl PatchKernel<Interpreter> {
     pub(crate) fn voice_event(&mut self, kind: GestureKind, rate: u32) {
-        self.0.unit.event(kind, rate);
+        // Patch programs take no per-note variation from the onset frame.
+        self.0.unit.event(kind, 0, rate);
     }
 }
 impl<B: Backend> AudioKernel for PatchKernel<B> {
@@ -1565,7 +1566,7 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
         transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    ) {
+    ) -> muz_rt::ProcessStatus {
         self.0.unit.ticks_per_frame = (transport.end_tick.0 as i128
             - transport.start_tick.0 as i128) as f64
             / f64::from(transport.frames.max(1));
@@ -1579,12 +1580,13 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
             let (left, right) = audio.outputs.split_at_mut(1);
             while position < audio.frames {
                 while let Some(event) = pending.next_if(|e| e.sample_offset as usize <= position) {
-                    self.0.apply_event(event.kind);
+                    self.0
+                        .apply_event(event.kind, transport.start_frame + position as u64);
                 }
                 let end = pending
                     .peek()
                     .map_or(audio.frames, |e| audio.frames.min(e.sample_offset as usize));
-                self.0.process(
+                let _ = self.0.process(
                     transport,
                     &[],
                     &mut AudioBlock {
@@ -1592,13 +1594,13 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
                         sidechain: &[],
                         outputs: &mut [&mut left[0][position..end], &mut right[0][position..end]],
                         frames: end - position,
-                        sample_rate: audio.sample_rate,
                     },
                 );
                 position = end;
             }
+            muz_rt::ProcessStatus::SOUNDING
         } else {
-            self.0.process(transport, events, audio);
+            self.0.process(transport, events, audio)
         }
     }
 }
@@ -1922,7 +1924,7 @@ impl<B: Backend> Unit for Patch<B> {
         self.up = Default::default();
         self.down = Default::default();
     }
-    fn event(&mut self, event: GestureKind, rate: u32) {
+    fn event(&mut self, event: GestureKind, _frame: u64, rate: u32) {
         use GestureKind::*;
         let incoming = event;
         let event = if !self.program.is_fx && is_mono(&self.mode) {

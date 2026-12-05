@@ -574,6 +574,7 @@ impl PreparedRender {
                 &mut kernels,
                 &schedule,
                 total_piece_frames(&topology, rate) as usize,
+                rate,
             )
         });
         let mut executor = GraphExecutor::with_source_digests(&topology, kernels, &source_digests)

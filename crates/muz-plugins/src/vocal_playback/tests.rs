@@ -26,7 +26,6 @@ fn render<const CHANNELS: usize>(
     kernel: &mut VocalPlaybackKernel,
     start: u64,
     frames: usize,
-    rate: u32,
 ) -> [Vec<f32>; CHANNELS] {
     let mut channels: [Vec<f32>; CHANNELS] = std::array::from_fn(|_| vec![9.0; frames]);
     let mut outputs = channels.each_mut().map(Vec::as_mut_slice);
@@ -35,11 +34,12 @@ fn render<const CHANNELS: usize>(
         sidechain: &[],
         outputs: &mut outputs,
         frames,
-        sample_rate: rate,
     };
     let slice = transport(start, frames as u32);
     assert_eq!(
-        heap_ops_during(|| kernel.process(slice, &[], &mut block)),
+        heap_ops_during(|| {
+            let _ = kernel.process(slice, &[], &mut block);
+        }),
         0
     );
     channels
@@ -76,26 +76,26 @@ fn kernel_follows_the_song_position() {
         kernel.horizon(),
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     );
-    let [left, right] = render(&mut kernel, 96, 8, RATE);
+    let [left, right] = render(&mut kernel, 96, 8);
     assert_eq!(left, [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
     assert_eq!(right, [0.0, 0.0, 0.0, 0.0, -1.0, -2.0, -3.0, -4.0]);
     // Seeking needs no history.
-    let [left, _] = render(&mut kernel, 108, 4, RATE);
+    let [left, _] = render(&mut kernel, 108, 4);
     assert_eq!(left, [9.0, 10.0, 0.0, 0.0]);
-    let [left, _] = render(&mut kernel, 100, 2, RATE);
+    let [left, _] = render(&mut kernel, 100, 2);
     assert_eq!(left, [1.0, 2.0]);
 
-    let [mono] = render(&mut kernel, 100, 2, RATE);
+    let [mono] = render(&mut kernel, 100, 2);
     assert_eq!(mono, [0.0, 0.0]);
-    let [_, _, third] = render(&mut kernel, 100, 2, RATE);
+    let [_, _, third] = render(&mut kernel, 100, 2);
     assert_eq!(third, [0.0, 0.0]);
 
-    let [left, _] = render(&mut kernel, 100, 2, 44_100);
-    assert_eq!(left, [0.0, 0.0]);
     kernel.reset(44_100);
     assert!(!kernel.sample_rate_matches());
+    let [left, _] = render(&mut kernel, 100, 2);
+    assert_eq!(left, [0.0, 0.0]);
     kernel.reset(RATE);
-    let [left, _] = render(&mut kernel, 101, 1, RATE);
+    let [left, _] = render(&mut kernel, 101, 1);
     assert_eq!(left, [2.0]);
 }
 
@@ -180,7 +180,7 @@ fn synthesized_vocals_stream_bit_exactly() {
     let mut streamed = Vec::new();
     while streamed.len() < expected.len() {
         let frames = 257.min(expected.len() - streamed.len());
-        let [left, _] = render(&mut kernel, streamed.len() as u64, frames, RATE);
+        let [left, _] = render(&mut kernel, streamed.len() as u64, frames);
         streamed.extend(left);
     }
     assert_eq!(streamed, expected);

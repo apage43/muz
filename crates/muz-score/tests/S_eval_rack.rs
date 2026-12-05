@@ -111,7 +111,7 @@ fn branches_must_be_chains_of_effects() {
         .iter()
         .map(|d| d.path.as_str())
         .collect();
-    // Nested chains are flattened with distinct positions.
-    assert_eq!(paths, vec!["rack.b0.d0", "rack.b0.d1", "rack.b0.d2"]);
+    // Nested chains are flattened; each device is named by its short name.
+    assert_eq!(paths, vec!["lp", "hp", "gain"]);
     assert_eq!(spec.branches[1].pan, -0.5);
 }

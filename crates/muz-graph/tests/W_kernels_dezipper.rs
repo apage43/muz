@@ -1,8 +1,9 @@
 #![allow(non_snake_case)]
-//! Fader, pan and mute moves are click-free in every host: a stepped `gain_db` or `pan`
-//! change on a built-in fader, a live mix override and a muted edge all glide.
+//! Live fader, pan and mute moves are click-free in every host: a live mix override and a
+//! muted edge glide. Scheduled automation is exact: a stepped `gain_db` or `pan` change lands
+//! on its frame (Decision 35).
 
-use muz_graph::{FADER_RAMP_SECONDS, GraphExecutor, LiveMixOverride};
+use muz_graph::{GraphExecutor, LiveMixOverride};
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
 use muz_types::{devices::param::bus_stereo, *};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const RATE: u32 = 48_000;
 const LEVEL: f32 = 0.5;
 /// A DC level of 0.5 moved by a fader in one sample jumps by up to 0.5; a glide over
-/// [`FADER_RAMP_SECONDS`] moves it by about 0.002 per sample.
+/// [`muz_graph::FADER_RAMP_SECONDS`] moves it by about 0.002 per sample.
 const CLICK: f32 = 0.01;
 
 /// Instrument holding a constant level, so any jump in the output is the fader's.
@@ -34,10 +35,16 @@ impl AudioKernel for Dc {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for out in audio.outputs.iter_mut() {
             out[..audio.frames].fill(LEVEL);
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -156,10 +163,6 @@ fn largest_jump(out: &(Vec<f32>, Vec<f32>)) -> f32 {
         .fold(0., f32::max)
 }
 
-fn glide_frames() -> usize {
-    (FADER_RAMP_SECONDS * f64::from(RATE)) as usize
-}
-
 /// Offline render with one parameter step on the fader at frame 1000.
 fn render_step(param: usize, value: f32) -> (Vec<f32>, Vec<f32>) {
     let mut exec = executor();
@@ -188,35 +191,24 @@ fn render_step(param: usize, value: f32) -> (Vec<f32>, Vec<f32>) {
 }
 
 #[test]
-fn W_kernels_a_stepped_fader_move_glides_in_an_offline_render() {
+fn X_kernels_a_scheduled_fader_step_lands_on_its_frame() {
     let out = render_step(bus_stereo::GAIN_DB, -40.);
-    assert!(
-        largest_jump(&out) < CLICK,
-        "fader step clicks: jump {}",
-        largest_jump(&out)
-    );
-    // The move still lands, within the glide.
-    let end = 1_000 + glide_frames() + 1;
-    let expected = LEVEL * 0.01;
-    assert!((out.0[end] - expected).abs() < 1e-4, "{}", out.0[end]);
     assert_eq!(out.0[999], LEVEL);
+    let expected = LEVEL * 0.01;
+    assert!((out.0[1_000] - expected).abs() < 1e-6, "{}", out.0[1_000]);
+    assert!((out.0[1_001] - expected).abs() < 1e-6, "{}", out.0[1_001]);
 }
 
 #[test]
-fn W_kernels_a_stepped_pan_move_glides_in_an_offline_render() {
+fn X_kernels_a_scheduled_pan_step_lands_on_its_frame() {
     let out = render_step(bus_stereo::PAN, 1.);
+    assert_eq!(out.1[999], out.0[999]);
     assert!(
-        largest_jump(&out) < CLICK,
-        "pan step clicks: jump {}",
-        largest_jump(&out)
-    );
-    let end = 1_000 + glide_frames() + 1;
-    assert!(
-        out.0[end].abs() < 1e-5,
+        out.0[1_000].abs() < 1e-6,
         "left after a hard-right pan: {}",
-        out.0[end]
+        out.0[1_000]
     );
-    assert_eq!(out.1[end], LEVEL);
+    assert_eq!(out.1[1_000], LEVEL);
 }
 
 /// Renders `blocks` live blocks of 256 frames, calling `before` ahead of each.
@@ -397,20 +389,21 @@ fn W_kernels_a_stream_starts_at_its_chased_fader_value() {
         "{}",
         chased.0[1_500]
     );
-    // A later step in the same stream still glides.
+    // A later step in the same stream lands on its frame.
     let stepped = render_fader_events(
         4_800,
         4_096,
         &[(4_800, gain_set(-40.)), (6_000, gain_set(0.))],
     );
-    assert!(largest_jump(&stepped) < CLICK, "{}", largest_jump(&stepped));
+    assert!((stepped.0[1_199] - db(-40.)).abs() < 1e-6);
+    assert_eq!(stepped.0[1_200], LEVEL);
 }
 
 /// Real automation through the scheduled render (the parallel offline pipeline when it applies)
-/// and the block path: both start at the automated value, keep the ramp's shape, glide the
-/// stepped breakpoints, and agree sample for sample.
+/// and the block path: both start at the automated value, keep the ramp's shape, land the
+/// stepped breakpoints exactly on their frames, and agree sample for sample.
 #[test]
-fn W_kernels_scheduled_automation_glides_steps_and_keeps_ramps_on_every_path() {
+fn X_kernels_scheduled_automation_steps_exactly_and_keeps_ramps_on_every_path() {
     let beat = |b: i64| ScoreTick(b * CANONICAL_PPQ);
     let gain = ParamIdx(bus_stereo::GAIN_DB as u16);
     let segment = |span: TickSpan, from: f32, to: f32, waypoints| AutomationSegment {
@@ -473,7 +466,8 @@ fn W_kernels_scheduled_automation_glides_steps_and_keeps_ramps_on_every_path() {
         "fade midpoint {}",
         out.0[12_000]
     );
-    assert!(largest_jump(&out) < CLICK, "{}", largest_jump(&out));
-    assert!((out.0[48_000 + glide_frames() + 1] - db(-6.)).abs() < 1e-4);
-    assert!((out.0[72_000 + glide_frames() + 1] - db(-20.)).abs() < 1e-4);
+    assert!((out.0[47_999] - LEVEL).abs() < 1e-6, "{}", out.0[47_999]);
+    assert!((out.0[48_000] - db(-6.)).abs() < 1e-6, "{}", out.0[48_000]);
+    assert!((out.0[71_999] - db(-6.)).abs() < 1e-6, "{}", out.0[71_999]);
+    assert!((out.0[72_000] - db(-20.)).abs() < 1e-6, "{}", out.0[72_000]);
 }

@@ -242,15 +242,15 @@ impl AudioKernel for DeskVocalKernel {
         transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    ) {
+    ) -> muz_rt::ProcessStatus {
         if !self.playing.load(Ordering::Relaxed) {
             for out in audio.outputs.iter_mut() {
                 let n = audio.frames.min(out.len());
                 out[..n].fill(0.0);
             }
-            return;
+            return muz_rt::ProcessStatus::SOUNDING;
         }
-        self.inner.process(transport, events, audio);
+        self.inner.process(transport, events, audio)
     }
 }
 
@@ -3373,7 +3373,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
         };
         {
             let mut outputs = [&mut out_l[..], &mut out_r[..]];
-            vk.process(
+            let _ = vk.process(
                 slice,
                 &[],
                 &mut AudioBlock {
@@ -3381,7 +3381,6 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
                     sidechain: &[],
                     outputs: &mut outputs,
                     frames: 64,
-                    sample_rate: 48_000,
                 },
             );
         }
@@ -3389,7 +3388,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
         playing.store(true, Ordering::Relaxed);
         {
             let mut outputs = [&mut out_l[..], &mut out_r[..]];
-            vk.process(
+            let _ = vk.process(
                 slice,
                 &[],
                 &mut AudioBlock {
@@ -3397,7 +3396,6 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
                     sidechain: &[],
                     outputs: &mut outputs,
                     frames: 64,
-                    sample_rate: 48_000,
                 },
             );
         }

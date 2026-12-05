@@ -21,6 +21,9 @@ pub struct RackKernel {
     branch_mix: Vec<BranchMix>,
     mods: Vec<Modulation>,
     mod_events: Vec<GestureEvent>,
+    /// The branch devices' parameter layout: automation of a flattened index
+    /// past the rack's own parameters is routed to the device it names.
+    layout: RackSpec,
 }
 impl RackKernel {
     pub fn new(id: NodeId, rate: u32, branches: Vec<RackBranch>) -> Self {
@@ -46,6 +49,7 @@ impl RackKernel {
             branch_mix,
             mods: Vec::new(),
             mod_events: Vec::new(),
+            layout: RackSpec::default(),
         }
     }
     pub fn from_spec(id: NodeId, rate: u32, spec: &RackSpec) -> Result<Self, crate::KernelError> {
@@ -106,7 +110,8 @@ impl RackKernel {
                 values: [0.; TILE],
             });
         }
-        rack.mod_events = Vec::with_capacity(rack.mods.len() * TILE);
+        rack.mod_events = Vec::with_capacity((rack.mods.len() + 1) * TILE);
+        rack.layout = spec.clone();
         Ok(rack)
     }
 
@@ -172,6 +177,37 @@ impl Modulation {
         };
         s.base_value + s.depth * wave
     }
+}
+
+/// `kind` addressed to parameter of device `device` in branch `branch`, when
+/// it is a parameter event whose flattened rack index names that device.
+fn inner_event(
+    layout: &RackSpec,
+    kind: GestureKind,
+    branch: usize,
+    device: usize,
+) -> Option<GestureKind> {
+    let (param, retarget): (ParamIdx, fn(GestureKind, ParamIdx) -> GestureKind) = match kind {
+        GestureKind::ParamSet { param, .. } => (param, |k, p| match k {
+            GestureKind::ParamSet { value, .. } => GestureKind::ParamSet { param: p, value },
+            other => other,
+        }),
+        GestureKind::ParamLinearRamp { param, .. } => (param, |k, p| match k {
+            GestureKind::ParamLinearRamp {
+                target,
+                duration_frames,
+                ..
+            } => GestureKind::ParamLinearRamp {
+                param: p,
+                target,
+                duration_frames,
+            },
+            other => other,
+        }),
+        _ => return None,
+    };
+    let (b, d, inner) = layout.locate_inner_param(param)?;
+    ((b, d) == (branch, device)).then(|| retarget(kind, inner))
 }
 
 pub(crate) fn subslice(t: TransportSlice, start: usize, n: usize) -> TransportSlice {
@@ -310,7 +346,12 @@ impl AudioKernel for RackKernel {
             }
         }
     }
-    fn process(&mut self, t: TransportSlice, events: &[GestureEvent], a: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        events: &[GestureEvent],
+        a: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         if self.branches.is_empty()
             && events.is_empty()
             && self.params.iter().all(|ramp| ramp.remaining == 0)
@@ -323,8 +364,9 @@ impl AudioKernel for RackKernel {
                     out[..a.frames].fill(0.);
                 }
             }
-            return;
+            return ProcessStatus::SOUNDING;
         }
+        let mut latency_changed = false;
         let mut ev = events.iter().peekable();
         for start in (0..a.frames).step_by(TILE) {
             let n = TILE.min(a.frames - start);
@@ -345,11 +387,8 @@ impl AudioKernel for RackKernel {
             for m in &mut self.mods {
                 for i in 0..n {
                     let level = detector[0][i].abs().max(detector[1][i].abs());
-                    m.values[i] = m.value(
-                        slice.start_frame + i as u64,
-                        a.sample_rate.max(1) as f32,
-                        level,
-                    );
+                    m.values[i] =
+                        m.value(slice.start_frame + i as u64, self.rate.max(1) as f32, level);
                 }
             }
             for (b, chain) in self.branches.iter_mut().enumerate() {
@@ -367,8 +406,27 @@ impl AudioKernel for RackKernel {
                             None
                         }
                     });
-                    if sources.clone().next().is_some() {
+                    // Automation of this device's parameters, in tile frames.
+                    let layout = &self.layout;
+                    let mut automation = events
+                        .iter()
+                        .filter_map(|e| {
+                            let offset = (e.sample_offset as usize).checked_sub(start)?;
+                            let kind = inner_event(layout, e.kind, b, d)?;
+                            (offset < n).then_some(GestureEvent {
+                                sample_offset: offset as u32,
+                                kind,
+                            })
+                        })
+                        .peekable();
+                    let modulated = sources.clone().next().is_some();
+                    if modulated || automation.peek().is_some() {
                         for i in 0..n {
+                            while let Some(e) =
+                                automation.next_if(|e| e.sample_offset as usize <= i)
+                            {
+                                self.mod_events.push(e);
+                            }
                             for (m, param) in sources.clone() {
                                 self.mod_events.push(GestureEvent {
                                     sample_offset: i as u32,
@@ -381,17 +439,18 @@ impl AudioKernel for RackKernel {
                         }
                     }
                     let [l, r] = &mut output;
-                    k.process(
-                        slice,
-                        &self.mod_events,
-                        &mut AudioBlock {
-                            inputs: &[&input[0][..n], &input[1][..n]],
-                            outputs: &mut [&mut l[..n], &mut r[..n]],
-                            sidechain: if a.sidechain.is_empty() { &[] } else { &sc },
-                            frames: n,
-                            sample_rate: a.sample_rate,
-                        },
-                    );
+                    latency_changed |= k
+                        .process(
+                            slice,
+                            &self.mod_events,
+                            &mut AudioBlock {
+                                inputs: &[&input[0][..n], &input[1][..n]],
+                                outputs: &mut [&mut l[..n], &mut r[..n]],
+                                sidechain: if a.sidechain.is_empty() { &[] } else { &sc },
+                                frames: n,
+                            },
+                        )
+                        .latency_changed;
                     std::mem::swap(&mut input, &mut output);
                 }
                 let branch_mods = self.mods.iter().filter(|m| {
@@ -495,5 +554,6 @@ impl AudioKernel for RackKernel {
                 }
             }
         }
+        ProcessStatus::SOUNDING.with_latency_change(latency_changed)
     }
 }

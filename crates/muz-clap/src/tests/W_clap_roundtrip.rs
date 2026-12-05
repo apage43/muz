@@ -127,55 +127,13 @@ fn compile(piece: &str) -> CompiledWorkspace {
     ws
 }
 
-/// Some kernels seed per-note variation from a tone's identity, which a host
-/// cannot carry: it numbers notes itself. Renumbers the renderer's tones in
-/// the order `Muz2.clap` numbers the notes it is sent, a tied tone keeping
-/// the number of the note it continues.
-fn renumber_tones(gestures: &mut [GestureEvent]) {
-    let mut tones = BTreeMap::new();
-    let mut slots = BTreeMap::new();
-    let mut next = 1;
-    for gesture in gestures {
-        match &mut gesture.kind {
-            GestureKind::NoteOn {
-                voice_slot,
-                voicing_id,
-                tone_id,
-                ..
-            } => {
-                let id = DefId(next);
-                next += 1;
-                tones.insert(*tone_id, id);
-                slots.insert(*voice_slot, id);
-                (*voicing_id, *tone_id) = (id, id);
-            }
-            GestureKind::NoteGlide {
-                voice_slot,
-                voicing_id,
-                tone_id,
-                ..
-            } => {
-                let id = slots[voice_slot];
-                tones.insert(*tone_id, id);
-                (*voicing_id, *tone_id) = (id, id);
-            }
-            GestureKind::NoteOff { tone_id, .. } => *tone_id = tones[tone_id],
-            _ => {}
-        }
-    }
-}
-
-/// The native render of `part` on `track`'s instrument, in one call, with
-/// its tones renumbered as a host numbers notes when `renumber` is set.
-fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> Stereo {
+/// The native render of `part` on `track`'s instrument, in one call.
+fn native(ws: &CompiledWorkspace, part: &str, track: &str) -> Stereo {
     let spine = &ws.topology.spine;
     let performed =
         lower_part_performed(&ws.parts[part], ws.part_performance.get(part), spine).unwrap();
-    let mut gestures =
+    let gestures =
         lower_performed_to_gestures(&performed, &[], None, spine, RATE, 0, FRAMES as u32);
-    if renumber {
-        renumber_tones(&mut gestures);
-    }
     let path = format!("{track}.instrument");
     let device = ws.topology.devices.iter().find(|d| d.path == path).unwrap();
     let mut kernel = instantiate_kernel(device, RATE).unwrap();
@@ -183,7 +141,7 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> St
     let mut out: Stereo = [vec![0.; FRAMES], vec![0.; FRAMES]];
     let silence = vec![0.; FRAMES];
     let [left, right] = &mut out;
-    kernel.process(
+    let _ = kernel.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -196,7 +154,6 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> St
             sidechain: &[],
             outputs: &mut [left, right],
             frames: FRAMES,
-            sample_rate: RATE,
         },
     );
     out
@@ -360,7 +317,6 @@ fn replay(
     ws: &CompiledWorkspace,
     clips: &[(&str, &str)],
     strict: bool,
-    renumber: bool,
 ) -> (Vec<(String, String)>, Vec<HostEvents>) {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("roundtrip.dawproject");
@@ -393,7 +349,7 @@ fn replay(
         let state_path = &instrument.all("State").next().unwrap().attrs["path"];
         let events = host_events(ws, &project, track);
         let rendered = hosted(&read_entry(&archive, state_path), &events);
-        let reference = native(ws, part, track, renumber);
+        let reference = native(ws, part, track);
         super::assert_null(&rendered, &reference);
         replayed.push(events);
     }
@@ -405,22 +361,15 @@ fn count(events: &[(usize, Muz2EventKind)], pred: fn(&Muz2EventKind) -> bool) ->
 }
 
 /// Controllers, bends and five note expressions on the bowed string, and an
-/// instant tie glide on the studio synth. The bowed string varies each note
-/// from its tone id, which a host cannot carry: the export says so, and the
-/// replay matches once the render numbers its tones as the host does.
+/// instant tie glide on the studio synth. The bowed string seeds each note's
+/// variation from its pitch and onset frame, which a host carries: the export
+/// passes `--strict` and the replay is bit-exact although `Muz2.clap` numbers
+/// the notes itself.
 #[test]
 fn a_dawproject_export_replays_through_muz2_clap_as_rendered() {
     let ws = compile(PIECE);
-    let (losses, events) = replay(
-        &ws,
-        &[("line", "line_trk"), ("held", "held_trk")],
-        false,
-        true,
-    );
-    assert_eq!(
-        losses,
-        [("note.tone_identity".to_owned(), "line".to_owned())]
-    );
+    let (losses, events) = replay(&ws, &[("line", "line_trk"), ("held", "held_trk")], true);
+    assert!(losses.is_empty(), "{losses:?}");
     let line = &events[0];
     assert_eq!(
         count(line, |k| matches!(k, Muz2EventKind::ControlChange { .. })),
@@ -444,8 +393,8 @@ fn a_dawproject_export_replays_through_muz2_clap_as_rendered() {
 }
 
 /// Chords whose releases ring under later notes, controllers, bends and the
-/// volume lane on the studio synth, which does not vary notes by tone id: the
-/// export passes `--strict` and the replay is bit-exact without renumbering.
+/// volume lane on the studio synth: the export passes `--strict` and the
+/// replay is bit-exact.
 #[test]
 fn a_strict_dawproject_export_replays_through_muz2_clap_as_rendered() {
     const CHORDS: &str = r#"piece chords
@@ -461,12 +410,7 @@ track pad_trk = pad -> synth.studio () -> master @ 0dB
 track bass_trk = bass -> synth.studio () -> master @ 0dB
 "#;
     let ws = compile(CHORDS);
-    let (losses, events) = replay(
-        &ws,
-        &[("pad", "pad_trk"), ("bass", "bass_trk")],
-        true,
-        false,
-    );
+    let (losses, events) = replay(&ws, &[("pad", "pad_trk"), ("bass", "bass_trk")], true);
     assert!(losses.is_empty(), "{losses:?}");
     let pad = &events[0];
     assert_eq!(count(pad, |k| matches!(k, Muz2EventKind::NoteOn { .. })), 9);

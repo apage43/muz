@@ -99,13 +99,19 @@ impl AudioKernel for Duck {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for ch in 0..2 {
             for i in 0..audio.frames {
                 let side = audio.sidechain.get(ch).map_or(0., |s| s[i]);
                 audio.outputs[ch][i] = audio.inputs[ch][i] + 10. * side;
             }
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 

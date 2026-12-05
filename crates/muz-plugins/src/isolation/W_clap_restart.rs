@@ -165,7 +165,6 @@ fn block(kernel: &mut IsolatedPluginKernel) -> Vec<f32> {
         sidechain: &[],
         outputs: &mut outputs,
         frames,
-        sample_rate: 48_000,
     };
     let transport = TransportSlice {
         start_tick: ScoreTick(0),
@@ -173,7 +172,7 @@ fn block(kernel: &mut IsolatedPluginKernel) -> Vec<f32> {
         start_frame: 0,
         frames: frames as u32,
     };
-    kernel.process(transport, &[], &mut audio);
+    let _ = kernel.process(transport, &[], &mut audio);
     left
 }
 

@@ -66,7 +66,12 @@ impl AudioKernel for Clicks {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, t: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             let at = (t.start_frame + i as u64).checked_sub(u64::from(self.latency));
             let value = if at.is_some_and(|at| self.frames.contains(&at)) {
@@ -77,6 +82,7 @@ impl AudioKernel for Clicks {
             audio.outputs[0][i] = value;
             audio.outputs[1][i] = value;
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -93,20 +99,29 @@ impl AudioKernel for Ramp {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, t: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             let value = ramp_value(t.start_frame + i as u64);
             audio.outputs[0][i] = value;
             audio.outputs[1][i] = value;
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
 /// A pure delay that reports its length as latency, like a look-ahead limiter
-/// at unity gain. The length is shared so a test can change it while rendering.
+/// at unity gain. The length is shared so a test can change it while
+/// rendering; the kernel notices on its next block and reports the change,
+/// as a hosted plugin does.
 pub struct Lookahead {
     pub id: NodeId,
     pub latency: Arc<AtomicU32>,
+    seen: u32,
     ring: Vec<[f32; 2]>,
     cursor: usize,
 }
@@ -117,6 +132,7 @@ impl Lookahead {
     pub fn shared(id: NodeId, latency: Arc<AtomicU32>) -> Self {
         Self {
             id,
+            seen: latency.load(Ordering::Relaxed),
             latency,
             ring: Vec::new(),
             cursor: 0,
@@ -136,8 +152,15 @@ impl AudioKernel for Lookahead {
     fn reset(&mut self, _: u32) {
         self.ring.clear();
     }
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
-        let frames = self.latency_frames() as usize;
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
+        let latency = self.latency_frames();
+        let moved = std::mem::replace(&mut self.seen, latency) != latency;
+        let frames = latency as usize;
         if self.ring.len() != frames {
             self.ring = vec![[0.; 2]; frames];
             self.cursor = 0;
@@ -151,6 +174,7 @@ impl AudioKernel for Lookahead {
             audio.outputs[0][i] = pair[0];
             audio.outputs[1][i] = pair[1];
         }
+        muz_rt::ProcessStatus::SOUNDING.with_latency_change(moved)
     }
 }
 
@@ -174,12 +198,19 @@ impl AudioKernel for Shifting {
     fn reset(&mut self, rate: u32) {
         self.inner.reset(rate);
     }
-    fn process(&mut self, t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
-        self.inner.process(t, events, audio);
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
+        let status = self.inner.process(t, events, audio);
         self.after = self.after.saturating_sub(1);
-        if self.after == 0 {
+        let shift = self.after == 0 && self.inner.latency.load(Ordering::Relaxed) != self.to;
+        if shift {
             self.inner.latency.store(self.to, Ordering::Relaxed);
         }
+        status.with_latency_change(shift)
     }
 }
 
@@ -196,7 +227,12 @@ impl AudioKernel for Gain {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             for event in events.iter().filter(|e| e.sample_offset as usize == i) {
                 if let GestureKind::ParamSet { value, .. } = event.kind {
@@ -206,6 +242,7 @@ impl AudioKernel for Gain {
             audio.outputs[0][i] = self.gain * audio.inputs[0][i];
             audio.outputs[1][i] = self.gain * audio.inputs[1][i];
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -218,11 +255,17 @@ impl AudioKernel for Pass {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             audio.outputs[0][i] = audio.inputs[0][i];
             audio.outputs[1][i] = audio.inputs[1][i];
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -239,13 +282,19 @@ impl AudioKernel for Bomb {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         assert!(self.after > 0, "synthetic kernel failure");
         self.after -= 1;
         for i in 0..audio.frames {
             audio.outputs[0][i] = audio.inputs[0][i];
             audio.outputs[1][i] = audio.inputs[1][i];
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -263,7 +312,12 @@ impl AudioKernel for Poison {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, t: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             audio.outputs[0][i] = 0.25;
             audio.outputs[1][i] = if t.start_frame + i as u64 == self.frame {
@@ -272,6 +326,7 @@ impl AudioKernel for Poison {
                 0.25
             };
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -285,12 +340,18 @@ impl AudioKernel for Tiny {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             let value = subnormal_product();
             audio.outputs[0][i] = value;
             audio.outputs[1][i] = value;
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 pub fn subnormal_product() -> f32 {
@@ -307,8 +368,14 @@ impl AudioKernel for Slow {
         horizon()
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        _: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         std::thread::sleep(std::time::Duration::from_millis(2));
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -330,11 +397,17 @@ impl AudioKernel for RateLatency {
     fn reset(&mut self, rate: u32) {
         self.rate = rate;
     }
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             audio.outputs[0][i] = audio.inputs[0][i];
             audio.outputs[1][i] = audio.inputs[1][i];
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 

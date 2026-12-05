@@ -294,7 +294,7 @@ fn clean_strat_with_a_readable_asset_plays_the_program() {
     let mut l = vec![0.; 256];
     let mut r = vec![0.; 256];
     let silent = vec![0.; 256];
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_frame: 0,
             frames: 256,
@@ -316,7 +316,6 @@ fn clean_strat_with_a_readable_asset_plays_the_program() {
             sidechain: &[],
             outputs: &mut [&mut l, &mut r],
             frames: 256,
-            sample_rate: RATE,
         },
     );
     assert!(

@@ -1014,7 +1014,7 @@ impl Muz2ClapInstance {
             let transport = self.transport_slice(start, n);
             let sidechain = [&side[0][..n], &side[1][..n]];
             let [left, right] = &mut output;
-            self.kernel.process(
+            let _ = self.kernel.process(
                 transport,
                 &self.chunk,
                 &mut AudioBlock {
@@ -1022,7 +1022,6 @@ impl Muz2ClapInstance {
                     sidechain: if has_side { &sidechain } else { &[] },
                     outputs: &mut [&mut left[..n], &mut right[..n]],
                     frames: n,
-                    sample_rate: self.sample_rate,
                 },
             );
             store(start, n, &output);

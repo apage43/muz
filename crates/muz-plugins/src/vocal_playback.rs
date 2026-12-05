@@ -2,7 +2,7 @@
 //! renders and live playback can run vocals through a track's insert chain.
 
 use crate::vocal_runner::{VocalError, VocalRenderOutput, decode_wav};
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 use std::io::BufReader;
 use std::path::Path;
@@ -263,8 +263,8 @@ impl AudioKernel for VocalPlaybackKernel {
         transport: TransportSlice,
         _events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    ) {
-        let playing = self.rate_matches && audio.sample_rate == self.audio.sample_rate;
+    ) -> ProcessStatus {
+        let playing = self.rate_matches;
         let position =
             i64::try_from(i128::from(transport.start_frame) - i128::from(self.start_frame))
                 .unwrap_or(i64::MAX);
@@ -287,6 +287,8 @@ impl AudioKernel for VocalPlaybackKernel {
                 _ => out.fill(0.0),
             }
         }
+        // Playback follows the transport alone, so it never reports silence.
+        ProcessStatus::SOUNDING
     }
 }
 

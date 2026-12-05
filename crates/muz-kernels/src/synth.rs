@@ -46,7 +46,7 @@ fn blep(phase: f32, dt: f32) -> f32 {
 }
 impl Dsp for Studio {
     const MAGIC: u32 = 0x53594e31;
-    fn event(&mut self, event: GestureKind) {
+    fn event(&mut self, event: GestureKind, _frame: u64) {
         match event {
             GestureKind::NoteOn {
                 voice_slot,
@@ -202,10 +202,9 @@ impl Processor<Drums> {
 }
 impl Dsp for Drums {
     const MAGIC: u32 = 0x44524d31;
-    fn event(&mut self, event: GestureKind) {
+    fn event(&mut self, event: GestureKind, frame: u64) {
         if let GestureKind::NoteOn {
             voice_slot,
-            tone_id,
             pitch_midi,
             velocity,
             ..
@@ -221,7 +220,10 @@ impl Dsp for Drums {
             }
             self.hits[voice_slot as usize % 16] = Hit {
                 note,
-                rng: (tone_id.0 as u32 ^ (tone_id.0 >> 32) as u32 ^ note) | 1,
+                rng: {
+                    let seed = crate::engine::onset_seed(pitch_midi, frame);
+                    (seed as u32 ^ (seed >> 32) as u32 ^ note) | 1
+                },
                 velocity,
                 ..Default::default()
             };

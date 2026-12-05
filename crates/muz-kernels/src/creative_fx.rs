@@ -8,7 +8,7 @@ use crate::{
     patch_interp::{FIR_TAPS, Fir},
     processor::{Dsp, Processor, db_gain},
 };
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::devices::param::{
     fx_allpass, fx_bitcrusher, fx_chorus, fx_drive, fx_dynamic_eq, fx_envelope_filter,
     fx_freq_shift, fx_gate, fx_granular, fx_limiter, fx_morph_filter, fx_pitch_shift, fx_rotary,
@@ -194,8 +194,13 @@ impl AudioKernel for Lookahead {
     fn reset(&mut self, rate: u32) {
         self.0.reset(rate);
     }
-    fn process(&mut self, t: TransportSlice, e: &[GestureEvent], a: &mut AudioBlock<'_>) {
-        self.0.process(t, e, a);
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        e: &[GestureEvent],
+        a: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
+        self.0.process(t, e, a)
     }
 }
 impl SnapshotBlob for Lookahead {
@@ -643,6 +648,8 @@ effect!(
     fn latency_frames(&self) -> u32 {
         [0, 16, 24][self.stages]
     },
+    // Advancing the all-zero filter and dry lines changes nothing they will output.
+    const STATIC_SILENCE: bool = true;,
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
         if self.tone != [0.; 2]
             || self.dc_in != [0.; 2]

@@ -1502,7 +1502,7 @@ impl Unit for Sfz {
     fn restored(&mut self) {
         self.voices_changed = true;
     }
-    fn event(&mut self, event: GestureKind, rate: u32) {
+    fn event(&mut self, event: GestureKind, _frame: u64, rate: u32) {
         use GestureKind::*;
         if !is_mono(&self.mode) {
             self.apply_event(event, rate);
@@ -3616,7 +3616,7 @@ mod dispatch_tests {
         const COUNT: u32 = 100000;
         for i in 0..COUNT {
             let e = note(f64::from(i % 125));
-            black_box(&mut kernel.unit).event(black_box(e.kind), 48000);
+            black_box(&mut kernel.unit).event(black_box(e.kind), 0, 48000);
         }
         let ns = start.elapsed().as_nanos() / u128::from(COUNT);
         eprintln!("sfz_note_on_mean_ns={ns}");

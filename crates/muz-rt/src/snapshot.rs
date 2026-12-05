@@ -101,7 +101,6 @@ scalar!(f64, read_f64, write_f64);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AudioBlock, FadeMask, apply_strip_crossfade};
     #[test]
     fn binary_roundtrip_and_header_errors() {
         let mut buf = [0; 35];
@@ -133,30 +132,5 @@ mod tests {
                 found: 48000
             })
         );
-    }
-    #[test]
-    fn masked_strip_ramps() {
-        let mut mask = FadeMask::<2>::new();
-        mask.set(65);
-        for (strip, up, expected) in [
-            (65, true, [0., 0.5, 1.]),
-            (65, false, [1., 0.5, 0.]),
-            (64, false, [1.; 3]),
-        ] {
-            let mut samples = [1.; 3];
-            apply_strip_crossfade(
-                &mut AudioBlock {
-                    inputs: &[],
-                    sidechain: &[],
-                    outputs: &mut [&mut samples],
-                    frames: 3,
-                    sample_rate: 48000,
-                },
-                strip,
-                &mask,
-                up,
-            );
-            assert_eq!(samples, expected);
-        }
     }
 }

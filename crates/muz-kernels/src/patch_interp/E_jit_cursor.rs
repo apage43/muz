@@ -6,7 +6,7 @@ use muz_rt::AudioBlock;
 fn silence(k: &mut dyn AudioKernel, frames: usize) {
     let zero = vec![0.; frames];
     let [mut l, mut r] = [vec![0.; frames], vec![0.; frames]];
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_frame: 0,
             start_tick: ScoreTick(0),
@@ -19,7 +19,6 @@ fn silence(k: &mut dyn AudioKernel, frames: usize) {
             sidechain: &[],
             outputs: &mut [&mut l, &mut r],
             frames,
-            sample_rate: 48_000,
         },
     );
 }

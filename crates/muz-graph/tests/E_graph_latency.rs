@@ -66,7 +66,7 @@ fn master_starts_on_the_timeline_and_keeps_its_last_frame() {
 }
 
 #[test]
-fn legacy_render_entry_points_are_aligned_too() {
+fn the_spine_render_entry_point_is_aligned_too() {
     let (topo, mut exec) = three_tracks(&[0, 999], fixed(240)).build();
     let (left, _) = exec
         .try_render(&topo.spine, RATE, 0, 1000, |_, _| vec![], None)

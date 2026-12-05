@@ -7,8 +7,8 @@ use super::*;
 pub use dezipper::FADER_RAMP_SECONDS;
 use dezipper::Level;
 use muz_perform::{TempoMap, TransportClock};
-use muz_rt::AudioBlock;
-use muz_types::{GestureEvent, ParamIdx, TransportSlice};
+use muz_rt::{AudioBlock, Tail};
+use muz_types::{GestureEvent, TransportSlice};
 pub use section::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -17,9 +17,21 @@ use std::{
     time::Instant,
 };
 
-const BLOCK: usize = 256;
+/// Frames per processing block of a new executor; see
+/// [`GraphExecutor::set_block_frames`].
+pub const DEFAULT_BLOCK_FRAMES: usize = 256;
+/// Largest block an executor processes at once.
+pub const MAX_BLOCK_FRAMES: usize = 8192;
 pub type StereoBuffer = (Vec<f32>, Vec<f32>);
-type Block = [[f32; BLOCK]; 2];
+/// One block of audio: two channels (stereo is the engine's channel layout,
+/// a recorded decision) of the executor's block size.
+type Block = [Vec<f32>; 2];
+fn new_block(frames: usize) -> Block {
+    [vec![0.; frames], vec![0.; frames]]
+}
+fn stereo(block: &Block) -> [&[f32]; 2] {
+    [&block[0], &block[1]]
+}
 
 /// Real-time per-node mix override applied during [`GraphExecutor::try_render_block_live`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,7 +83,7 @@ impl Delay {
         self.ring.fill([0.; 2]);
         self.cursor = 0;
     }
-    fn mix(&mut self, src: &Block, dest: &mut Block, n: usize, gain: f32) {
+    fn mix(&mut self, src: [&[f32]; 2], dest: &mut Block, n: usize, gain: f32) {
         if self.ring.is_empty() {
             for ch in 0..2 {
                 for i in 0..n {
@@ -88,7 +100,7 @@ impl Delay {
         }
     }
     /// [`Self::mix`] with a gain that glides along `level`.
-    fn mix_gliding(&mut self, src: &Block, dest: &mut Block, n: usize, level: &mut Level) {
+    fn mix_gliding(&mut self, src: [&[f32]; 2], dest: &mut Block, n: usize, level: &mut Level) {
         for i in 0..n {
             let pair = self.push([src[0][i], src[1][i]]);
             let gain = level.next();
@@ -170,8 +182,6 @@ struct NodeBlock {
     mix_level: [Level; 2],
     /// Jump to the next override instead of gliding: the live stream (re)starts.
     snap_mix: bool,
-    /// `gain_db` and `pan` parameters, whose steps the executor turns into glides.
-    fader_params: Vec<ParamIdx>,
     frozen: Option<Arc<StereoBuffer>>,
     needs_reset: bool,
     profile: bool,
@@ -184,6 +194,11 @@ struct NodeBlock {
     chain_level: Level,
     /// Latency the graph's compensation currently assumes for this kernel.
     latency: u32,
+    /// The kernel's last block reported [`Tail::Silent`]: while its inputs
+    /// stay silent and no event arrives, the block is skipped.
+    silent: bool,
+    /// The kernel reported a latency change since the executor last looked.
+    latency_changed: bool,
     // The rest is the plan for one block, written by `BlockPlan::apply` on
     // the dispatching thread before the chain runs.
     /// Leading frames of the block that precede the render origin on this
@@ -196,6 +211,10 @@ struct NodeBlock {
 }
 
 impl NodeBlock {
+    fn inputs_silent(&self, n: usize) -> bool {
+        let silent = |block: &Block| block.iter().all(|ch| ch[..n].iter().all(|&x| x == 0.));
+        silent(&self.main) && (!self.has_side || silent(&self.side))
+    }
     fn clear_inputs(&mut self, n: usize) {
         self.main[0][..n].fill(0.);
         self.main[1][..n].fill(0.);
@@ -265,15 +284,20 @@ impl NodeBlock {
     fn process(&mut self, n: usize, rate: u32) {
         // Clocks are read only while profiling was requested.
         let time = self.profile.then(Instant::now);
-        let [l, r] = &mut self.output;
-        l[..n].fill(0.);
-        r[..n].fill(0.);
         if self.needs_reset && self.frozen.is_none() {
             self.kernel.reset(rate);
             self.needs_reset = false;
+            self.silent = false;
         }
+        // The kernel promised silence and unchanged state until input or an
+        // event arrives, so the block is skipped; its output stays zero.
+        let skip = self.silent && self.events.is_empty() && self.inputs_silent(n);
+        let [l, r] = &mut self.output;
+        l[..n].fill(0.);
+        r[..n].fill(0.);
         if let Some(stem) = &self.frozen {
             self.needs_reset = true;
+            self.silent = false;
             // Frozen PCM is indexed by timeline frame; there is none before frame zero.
             let first = self.output_frame.max(0);
             let skip = usize::try_from(first - self.output_frame).unwrap_or(usize::MAX);
@@ -287,7 +311,7 @@ impl NodeBlock {
                     }
                 }
             }
-        } else {
+        } else if !skip {
             let lead = self.lead.min(n);
             let silent: &[GestureEvent] = &[];
             for (range, slice, events) in [
@@ -298,7 +322,7 @@ impl NodeBlock {
                     continue;
                 }
                 let side = [&self.side[0][range.clone()], &self.side[1][range.clone()]];
-                self.kernel.process(
+                let status = self.kernel.process(
                     slice,
                     events,
                     &mut AudioBlock {
@@ -306,9 +330,10 @@ impl NodeBlock {
                         sidechain: if self.has_side { &side } else { &[] },
                         outputs: &mut [&mut l[range.clone()], &mut r[range.clone()]],
                         frames: range.len(),
-                        sample_rate: rate,
                     },
                 );
+                self.silent = status.tail == Tail::Silent;
+                self.latency_changed |= status.latency_changed;
             }
         }
         self.apply_mix(n, rate);
@@ -578,6 +603,8 @@ pub struct GraphExecutor {
     live_event_compensation: bool,
     /// Frames of a fader, pan or mute glide at the current sample rate.
     ramp_frames: u32,
+    /// Frames per processing block.
+    block_frames: usize,
     /// Set once a kernel panicked or a worker vanished.
     failed: Option<GraphError>,
     /// Set when a pipeline render stopped with chains at different positions;
@@ -694,15 +721,14 @@ impl GraphExecutor {
                         node: Some(Box::new(NodeBlock {
                             id,
                             kernel,
-                            main: [[0.; BLOCK]; 2],
-                            side: [[0.; BLOCK]; 2],
-                            output: [[0.; BLOCK]; 2],
+                            main: new_block(DEFAULT_BLOCK_FRAMES),
+                            side: new_block(DEFAULT_BLOCK_FRAMES),
+                            output: new_block(DEFAULT_BLOCK_FRAMES),
                             has_side: inputs.iter().any(|e| e.side),
                             events: Vec::new(),
                             mix: None,
                             mix_level: [Level::new(1.); 2],
                             snap_mix: false,
-                            fader_params: dezipper::fader_params(&graph.nodes[&id].spec),
                             frozen: None,
                             needs_reset: false,
                             profile: false,
@@ -713,6 +739,8 @@ impl GraphExecutor {
                             chain_gain: inputs.first().map_or(1., |e| e.gain),
                             chain_level: Level::new(inputs.first().map_or(1., |e| e.gain)),
                             latency: 0,
+                            silent: false,
+                            latency_changed: false,
                             lead: 0,
                             lead_slice: idle_slice,
                             slice: idle_slice,
@@ -769,6 +797,7 @@ impl GraphExecutor {
             live_next: None,
             live_event_compensation: false,
             ramp_frames: dezipper::ramp_frames(48_000),
+            block_frames: DEFAULT_BLOCK_FRAMES,
             failed: None,
             desynced: false,
         };
@@ -792,8 +821,53 @@ impl GraphExecutor {
         }
     }
 
+    /// Frames per processing block. The channel layout is always stereo.
+    pub fn block_frames(&self) -> usize {
+        self.block_frames
+    }
+
+    /// Sets the frames per processing block (1 to [`MAX_BLOCK_FRAMES`]) and
+    /// reallocates the block buffers. Not for the audio thread. Exact range
+    /// renders and their checkpoints are computed on this block grid, and
+    /// checkpoints taken at one block size are never restored at another.
+    /// The next render starts a fresh stream.
+    pub fn set_block_frames(&mut self, frames: usize) -> Result<(), GraphError> {
+        if !(1..=MAX_BLOCK_FRAMES).contains(&frames) {
+            return Err(GraphError::InvalidBlockFrames { frames });
+        }
+        self.check_usable()?;
+        if frames == self.block_frames {
+            return Ok(());
+        }
+        self.block_frames = frames;
+        for slot in &mut self.slots {
+            if let Some(node) = slot.node.as_mut() {
+                node.main = new_block(frames);
+                node.side = new_block(frames);
+                node.output = new_block(frames);
+                node.events.reserve(frames);
+            }
+            if let Some(tap) = slot.align.as_mut() {
+                tap.aligned = new_block(frames);
+            }
+        }
+        self.aligned_next = None;
+        self.live_next = None;
+        Ok(())
+    }
+
+    /// Whether any kernel reported a latency change since the last call.
+    fn take_latency_notices(&mut self) -> bool {
+        let mut any = false;
+        for node in self.nodes_mut() {
+            any |= std::mem::take(&mut node.latency_changed);
+        }
+        any
+    }
+
     /// Sizes the edge delays and output taps from the graph's compensation.
     fn apply_compensation(&mut self) {
+        let block = self.block_frames;
         for (delay, &frames) in self
             .delays
             .iter_mut()
@@ -819,7 +893,7 @@ impl GraphExecutor {
             slot.align = (frames > 0).then(|| {
                 Box::new(Tap {
                     delay: Delay::new(frames),
-                    aligned: [[0.; BLOCK]; 2],
+                    aligned: new_block(block),
                 })
             });
         }
@@ -835,11 +909,14 @@ impl GraphExecutor {
     /// value the graph was compensated for, recomputes edge compensation,
     /// output alignment and input digests. Returns the first change found.
     ///
-    /// The graph owner calls this after a plugin signals a latency change or
-    /// is reactivated. The executor also checks before every block: a live
-    /// block carries on with the new compensation, while an offline render in
-    /// progress fails with [`GraphError::LatencyChanged`]. Either way the next
-    /// offline render starts a fresh aligned stream.
+    /// The graph owner calls this after it changed a kernel's latency from
+    /// outside `process` (a plugin reactivated after a restart request, a
+    /// swapped kernel). The executor runs it itself when a stream starts,
+    /// after a reset, and after any block in which a kernel reported
+    /// [`muz_rt::ProcessStatus::latency_changed`]: a live stream carries on
+    /// with the new compensation, while an offline render in progress fails
+    /// with [`GraphError::LatencyChanged`]. Either way the next offline
+    /// render starts a fresh aligned stream.
     pub fn refresh_latency(&mut self) -> Option<LatencyChange> {
         let change = self.nodes().find_map(|node| {
             let now = node.kernel.latency_frames();
@@ -927,9 +1004,9 @@ impl GraphExecutor {
         &self.node_micros
     }
     pub fn reserve_gestures(&mut self, schedule: &muz_perform::GestureSchedule) {
+        let block = self.block_frames as u32;
         for node in self.nodes_mut() {
-            node.events
-                .reserve(schedule.block_capacity(node.id, BLOCK as u32));
+            node.events.reserve(schedule.block_capacity(node.id, block));
         }
     }
     fn update_frozen_routes(&mut self) {
@@ -943,7 +1020,9 @@ impl GraphExecutor {
                 continue;
             };
             if !slot.needed {
-                node.output = [[0.; BLOCK]; 2];
+                for channel in &mut node.output {
+                    channel.fill(0.);
+                }
                 node.needs_reset = true;
             }
             if slot.needed && node.frozen.is_none() {
@@ -1032,15 +1111,6 @@ impl GraphExecutor {
             plan.apply(node, arrival, slot.finish);
             if node.lead < frames {
                 events(node.id, node.slice, &mut node.events);
-                if !node.fader_params.is_empty() {
-                    dezipper::glide_fader_steps(
-                        &mut node.events,
-                        &node.fader_params,
-                        self.ramp_frames,
-                        node.slice.start_frame,
-                        self.origin,
-                    );
-                }
             }
         }
         // Start the longest dependency paths first, by measured cost when
@@ -1184,9 +1254,9 @@ impl GraphExecutor {
                     };
                     let delay = &mut self.delays[input.delay];
                     if steady {
-                        delay.mix(&source.output, dest, n, input.gain);
+                        delay.mix(stereo(&source.output), dest, n, input.gain);
                     } else {
-                        delay.mix_gliding(&source.output, dest, n, &mut input.level);
+                        delay.mix_gliding(stereo(&source.output), dest, n, &mut input.level);
                     }
                 }
             }
@@ -1343,6 +1413,7 @@ impl GraphExecutor {
             if let Some(node) = slot.node.as_mut() {
                 (node.frozen, node.needs_reset) =
                     checkpoint.frozen.get(&node.id).cloned().unwrap_or_default();
+                node.silent = false;
             }
         }
         self.update_frozen_routes();
@@ -1505,12 +1576,14 @@ impl GraphExecutor {
         frames: usize,
         events: &mut impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
     ) -> Result<(), GraphError> {
-        if let Some(change) = self.refresh_latency() {
-            return Err(GraphError::LatencyChanged(change));
-        }
         self.process_block(clock, rate, step, frames, true, events)?;
         for slot in &mut self.slots {
             slot.advance_tap(frames);
+        }
+        if self.take_latency_notices()
+            && let Some(change) = self.refresh_latency()
+        {
+            return Err(GraphError::LatencyChanged(change));
         }
         Ok(())
     }
@@ -1526,9 +1599,10 @@ impl GraphExecutor {
         events: &mut impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
     ) -> Result<(), GraphError> {
         let total = self.total_latency;
+        let block = self.block_frames as u64;
         let mut done = 0;
         while done < total {
-            let n = (total - done).min(BLOCK as u64) as usize;
+            let n = (total - done).min(block) as usize;
             self.offline_block(clock, rate, start.saturating_add(done), n, events)?;
             done += n as u64;
         }
@@ -1572,8 +1646,9 @@ impl GraphExecutor {
         }
         let mut master = (Vec::with_capacity(frames), Vec::with_capacity(frames));
         let lead = self.total_latency;
-        for offset in (0..frames).step_by(BLOCK) {
-            let n = (frames - offset).min(BLOCK);
+        let block = self.block_frames;
+        for offset in (0..frames).step_by(block) {
+            let n = (frames - offset).min(block);
             let frame = start.saturating_add(offset as u64);
             self.offline_block(clock, rate, frame.saturating_add(lead), n, events)?;
             match self.master.map(|slot| self.slots[slot].aligned()) {
@@ -1632,6 +1707,7 @@ impl GraphExecutor {
     pub fn reset_all(&mut self, sample_rate: u32) {
         for node in self.nodes_mut() {
             node.kernel.reset(sample_rate);
+            node.silent = false;
         }
         for delay in &mut self.delays {
             delay.clear();
@@ -1653,10 +1729,11 @@ impl GraphExecutor {
     pub fn reset_node(&mut self, node_id: NodeId, sample_rate: u32) {
         if let Some(node) = self.nodes_mut().find(|node| node.id == node_id) {
             node.kernel.reset(sample_rate);
+            node.silent = false;
         }
     }
 
-    /// Render a single live block (up to 256 frames per chunk) directly into pre-allocated
+    /// Render a single live block (in chunks of the block size) directly into pre-allocated
     /// stereo output slices, applying real-time mute/solo/gain/pan overrides and computing
     /// per-strip and master peak levels with zero output `Vec` allocations.
     ///
@@ -1702,15 +1779,17 @@ impl GraphExecutor {
             }
         }
         if self.live_next != Some(start_frame) {
+            // A live stream (re)starts: pick up latency changes made since.
+            self.refresh_latency();
             self.origin = start_frame;
             self.snap_levels();
         }
         self.aligned_next = None;
         self.live_next = None;
         let compensate_events = self.live_event_compensation;
-        for offset in (0..total).step_by(BLOCK) {
-            let n = (total - offset).min(BLOCK);
-            self.refresh_latency();
+        let block = self.block_frames;
+        for offset in (0..total).step_by(block) {
+            let n = (total - offset).min(block);
             self.process_block(
                 spine,
                 sample_rate,
@@ -1719,6 +1798,9 @@ impl GraphExecutor {
                 compensate_events,
                 &mut events,
             )?;
+            if self.take_latency_notices() {
+                self.refresh_latency();
+            }
             let meter_count = strip_nodes
                 .len()
                 .min(strip_peaks_l.len())

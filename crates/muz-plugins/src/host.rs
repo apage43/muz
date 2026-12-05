@@ -14,7 +14,7 @@ use crate::{
     DiscoveredPlugin, EditorError, EditorRect, ParentWindowHandle, PluginEditorSession, clap_host,
     state, vst3_host,
 };
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::{
     DefId, DeviceInstanceSpec, DeviceSpec, GestureEvent, GestureKind, NodeId, ParamIdx, ParamSpec,
     RenderHorizon, TransportSlice,
@@ -2275,6 +2275,8 @@ pub struct HostedPluginKernel {
     meters: Box<[MeterSpan]>,
     /// The controller's restart request flag.
     restart: Option<Arc<AtomicBool>>,
+    /// The latency the last block reported, to notice a change.
+    seen_latency: u32,
 }
 
 impl HostedPluginKernel {
@@ -2289,12 +2291,14 @@ impl HostedPluginKernel {
     ) -> Self {
         let mut translator = Translator::new(slots, spec);
         translator.performance.bend_by_expression = activation.bend_by_expression;
+        let cell = Arc::new(ProcessorCell::new(activation));
         Self {
             node_id,
             input_digest,
             config,
             rate_matches: true,
-            cell: Arc::new(ProcessorCell::new(activation)),
+            seen_latency: cell.latency_frames.load(Ordering::Acquire),
+            cell,
             params_in,
             params_out,
             translator,
@@ -2487,8 +2491,24 @@ impl AudioKernel for HostedPluginKernel {
         transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
+        self.render(transport, events, audio);
+        // A plugin may change its latency at any time (a restart, a
+        // `latency.changed` request); the graph recompensates on the report.
+        let latency = self.cell.latency_frames.load(Ordering::Acquire);
+        let moved = std::mem::replace(&mut self.seen_latency, latency) != latency;
+        ProcessStatus::SOUNDING.with_latency_change(moved)
+    }
+}
+
+impl HostedPluginKernel {
+    fn render(
+        &mut self,
+        transport: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
     ) {
-        if !self.rate_matches || audio.sample_rate != self.config.sample_rate {
+        if !self.rate_matches {
             silence(audio);
             return;
         }

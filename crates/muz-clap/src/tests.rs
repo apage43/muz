@@ -212,7 +212,7 @@ fn render_direct(sidechain: Option<&Stereo>) -> Stereo {
             _ => Vec::new(),
         };
         let [left, right] = &mut out;
-        kernel.process(
+        let _ = kernel.process(
             TransportSlice {
                 start_tick: ScoreTick(0),
                 end_tick: ScoreTick(0),
@@ -225,7 +225,6 @@ fn render_direct(sidechain: Option<&Stereo>) -> Stereo {
                 sidechain: &side,
                 outputs: &mut [left, right],
                 frames: FRAMES,
-                sample_rate: RATE,
             },
         );
         signal = out;

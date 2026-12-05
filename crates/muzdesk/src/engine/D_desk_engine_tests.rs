@@ -158,7 +158,7 @@ fn D_desk_live_param_moves_glide_continuous_params_and_step_discrete_ones() {
                 kind,
             }];
             let mut outputs = [&mut out_l[..], &mut out_r[..]];
-            kernel.process(
+            let _ = kernel.process(
                 TransportSlice {
                     start_tick: ScoreTick::ZERO,
                     end_tick: ScoreTick::ZERO,
@@ -171,7 +171,6 @@ fn D_desk_live_param_moves_glide_continuous_params_and_step_discrete_ones() {
                     sidechain: &[],
                     outputs: &mut outputs,
                     frames: ENGINE_BLOCK_FRAMES,
-                    sample_rate: 48_000,
                 },
             );
             for &sample in &out_l {

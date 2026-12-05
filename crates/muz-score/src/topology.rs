@@ -898,8 +898,51 @@ pub(crate) fn build_session_topology(
                     None
                 }
             });
+        // `<track>.<name>.<param>` or `<track>.<rack>.<name>.<param>`: a
+        // device inside an `fx.rack`, automated through the rack's flattened
+        // parameter index.
+        let mut rack_route: Option<(NodeId, &muz_types::RackSpec, usize, usize)> = None;
+        let mut rack_ambiguous: Vec<String> = Vec::new();
+        let matched_dev = match matched_dev {
+            Some(dev) => Some(dev),
+            None if !is_send_shorthand && !is_pad_send_shorthand => {
+                let found = rack_inner_devices(&devices, &full_path[..full_path.len() - 1]);
+                match found.as_slice() {
+                    [] => None,
+                    [(rack, spec, b, d, inner)] => {
+                        rack_route = Some((rack.node_id, *spec, *b, *d));
+                        Some(*inner)
+                    }
+                    many => {
+                        rack_ambiguous = many
+                            .iter()
+                            .map(|(rack, _, b, d, _)| {
+                                format!("`{}` branch {b} device {d}", rack.path)
+                            })
+                            .collect();
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let Some(dev) = matched_dev else {
             let scope_prefix = format!("{}.", full_path[0]);
+            if !rack_ambiguous.is_empty() {
+                diagnostics.push(Diagnostic {
+                    code: "E0305".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: mk.clone(),
+                    span: auto.span,
+                    message: format!(
+                        "ambiguous automation target `{}`: rack devices named `{}` at {}; give each an `id`",
+                        full_path.join("."),
+                        full_path[full_path.len() - 2],
+                        rack_ambiguous.join(", ")
+                    ),
+                });
+                continue;
+            }
             let available: Vec<&str> = devices
                 .iter()
                 .filter(|d| d.path == full_path[0] || d.path.starts_with(&scope_prefix))
@@ -914,15 +957,19 @@ pub(crate) fn build_session_topology(
                     available.join(", ")
                 )
             };
-            // Devices inside a rack are not graph nodes, so their ids are not
-            // targets; say so rather than leave the id looking misspelled.
-            if let Some(rack) = devices.iter().find(|d| {
-                d.spec.type_id == "fx.rack"
-                    && (d.path == full_path[0] || d.path.starts_with(&scope_prefix))
-            }) {
+            // Devices inside racks are targets by name: list them.
+            let inner: Vec<String> = devices
+                .iter()
+                .filter(|d| d.path.starts_with(&scope_prefix))
+                .filter_map(|d| d.extra.as_ref()?.rack.as_ref())
+                .flat_map(|rack| rack.branches.iter().flat_map(|b| &b.devices))
+                .map(|d| format!("{}.{}", full_path[0], d.path))
+                .collect();
+            if !inner.is_empty() {
                 hint.push_str(&format!(
-                    "; devices inside `{}` (an `fx.rack`) cannot be automated: automate the rack's own `mix` or `gain_db`, or build the branch as a bus fed by `sends`",
-                    rack.path
+                    "; devices inside racks under `{}`: {}",
+                    full_path[0],
+                    inner.join(", ")
                 ));
             }
             diagnostics.push(Diagnostic {
@@ -995,7 +1042,28 @@ pub(crate) fn build_session_topology(
             diagnostics.push(diagnostic);
             continue;
         }
-        let (target_node, param) = (dev.node_id, pidx);
+        // `param` indexes `dev.spec`; the automation addresses `target_param`
+        // of `target_node`, the rack's flattened index for a rack device.
+        let param = pidx;
+        let (target_node, target_param) = match rack_route {
+            None => (dev.node_id, pidx),
+            Some((rack_node, rack, b, d)) => match rack.inner_param(b, d, pidx) {
+                Some(flat) => (rack_node, flat),
+                None => {
+                    diagnostics.push(Diagnostic {
+                        code: "E0305".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: mk.clone(),
+                        span: auto.span,
+                        message: format!(
+                            "automation target `{}` lies past the parameters a rack can address",
+                            full_path.join(".")
+                        ),
+                    });
+                    continue;
+                }
+            },
+        };
         let alias = alias.map(|(_, a)| a);
 
         // The spans the declaration covers: each occurrence of its section, or
@@ -1070,7 +1138,7 @@ pub(crate) fn build_session_topology(
                     automations.push(AutomationSegment {
                         target_node,
                         node_path: full_path.join("."),
-                        param,
+                        param: target_param,
                         span,
                         from_value,
                         to_value,
@@ -1197,7 +1265,7 @@ pub(crate) fn build_session_topology(
                     automations.push(AutomationSegment {
                         target_node,
                         node_path: full_path.join("."),
-                        param,
+                        param: target_param,
                         span: TickSpan {
                             start: first.0,
                             end: last.0,
@@ -1435,6 +1503,49 @@ fn automation_windows(
         windows.push(window);
     }
     Ok(windows)
+}
+
+/// Devices inside the `fx.rack` inserts that `prefix` names, with the rack,
+/// its spec and the device's branch and position: `[scope, name]` searches
+/// every rack of a track or bus, `[scope, rack, name]` the one rack.
+#[allow(clippy::type_complexity)]
+fn rack_inner_devices<'a>(
+    devices: &'a [DeviceInstanceSpec],
+    prefix: &[&str],
+) -> Vec<(
+    &'a DeviceInstanceSpec,
+    &'a muz_types::RackSpec,
+    usize,
+    usize,
+    &'a DeviceInstanceSpec,
+)> {
+    let (scope, rack_name, name) = match prefix {
+        [scope, name] => (*scope, None, *name),
+        [scope, rack, name] => (*scope, Some(*rack), *name),
+        _ => return Vec::new(),
+    };
+    let scope_prefix = format!("{scope}.");
+    let mut found = Vec::new();
+    for rack in devices {
+        let in_scope = match rack_name {
+            Some(r) => rack.path.strip_prefix(&scope_prefix) == Some(r),
+            None => rack.path.starts_with(&scope_prefix),
+        };
+        let Some(spec) = rack.extra.as_ref().and_then(|e| e.rack.as_ref()) else {
+            continue;
+        };
+        if !in_scope {
+            continue;
+        }
+        for (b, branch) in spec.branches.iter().enumerate() {
+            for (d, inner) in branch.devices.iter().enumerate() {
+                if inner.path == name {
+                    found.push((rack, spec, b, d, inner));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.

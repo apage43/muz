@@ -589,7 +589,12 @@ impl AudioKernel for Opaque {
     fn reset(&mut self, _: u32) {
         self.1 = 0.;
     }
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             // A one-pole smoother: state that a parameter-only save loses.
             for ch in 0..2 {
@@ -597,6 +602,7 @@ impl AudioKernel for Opaque {
                 audio.outputs[ch][i] = self.1 + audio.inputs[ch][i];
             }
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -710,16 +716,9 @@ fn the_last_section_ends_on_the_full_renders_last_frame() {
     for section in &mut piece.topo.spine.sections {
         section.tempo = TempoCurve::ConstantBpm(121.);
     }
-    let exec = executor(&piece);
     let spine = &piece.topo.spine;
-    let a = exec
-        .graph()
-        .plan_section_render(spine, "a", RATE, false)
-        .unwrap();
-    let b = exec
-        .graph()
-        .plan_section_render(spine, "b", RATE, false)
-        .unwrap();
+    let a = muz_graph::plan_section_render(spine, "a", RATE).unwrap();
+    let b = muz_graph::plan_section_render(spine, "b", RATE).unwrap();
     // 16 beats at 121 bpm are 380,826.45 frames.
     let exact = 16. * 60. / 121. * f64::from(RATE);
     assert!(!a.ends_form);

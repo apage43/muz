@@ -2,15 +2,33 @@ use crate::{processor::Ramp, state::State};
 use muz_rt::*;
 use muz_types::*;
 
+/// Seed for the per-note variation (noise, jitter, detune) of a note that starts at timeline
+/// frame `frame` on pitch `pitch_midi`. Both are what any host sees of a note, so a host
+/// replaying the same notes at the same frames (`Muz2.clap`) hears the same variation as the
+/// renderer, whatever ids either gives its notes.
+pub(crate) fn onset_seed(pitch_midi: f64, frame: u64) -> u64 {
+    let mut z = frame ^ pitch_midi.to_bits().rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 pub(crate) trait Unit: State + Send {
     const MAGIC: u32;
     fn reset(&mut self, rate: u32);
     fn latency_frames(&self) -> u32 {
         0
     }
+    /// Whether the block is silent and the unit has no tail left, in which
+    /// case its output is zero-filled without ticking.
     fn advance_silence(&mut self, _audio: &AudioBlock<'_>) -> bool {
         false
     }
+    /// A block [`Self::advance_silence`] accepts leaves every piece of state
+    /// that affects later output unchanged, so the kernel reports
+    /// [`Tail::Silent`] and the host may skip such blocks. Units that
+    /// advance a clock or counter while silent keep this `false`.
+    const STATIC_SILENCE: bool = false;
     // Returning true consumes the whole event-free interval, including its ramps.
     fn process_span(
         &mut self,
@@ -22,7 +40,8 @@ pub(crate) trait Unit: State + Send {
         false
     }
     fn restored(&mut self) {}
-    fn event(&mut self, _event: GestureKind, _rate: u32) {}
+    /// `event` at timeline frame `frame`.
+    fn event(&mut self, _event: GestureKind, _frame: u64, _rate: u32) {}
     fn tick(&mut self, params: &[f32], rate: f32, input: [f32; 2]) -> [f32; 2];
     fn horizon(&self, rate: u32) -> RenderHorizon {
         RenderHorizon::ExactCheckpoint {
@@ -65,7 +84,7 @@ impl<U: Unit> Engine<U> {
     pub(crate) fn with_defaults(self, defaults: Vec<f32>) -> Self {
         Self::build(self.id, self.rate, self.unit, defaults)
     }
-    pub(crate) fn apply_event(&mut self, kind: GestureKind) {
+    pub(crate) fn apply_event(&mut self, kind: GestureKind, frame: u64) {
         let (idx, value, frames) = match kind {
             GestureKind::ParamSet { param, value } => (param, value, 0),
             GestureKind::ParamLinearRamp {
@@ -74,7 +93,7 @@ impl<U: Unit> Engine<U> {
                 duration_frames,
             } => (param, target, duration_frames),
             other => {
-                self.unit.event(other, self.rate);
+                self.unit.event(other, frame, self.rate);
                 return;
             }
         };
@@ -145,13 +164,18 @@ impl<U: Unit> AudioKernel for Engine<U> {
             r.set(v, 0);
         }
     }
-    fn process(&mut self, _t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         if events.is_empty() {
             if self.ramps.iter().all(|r| r.remaining == 0) && self.unit.advance_silence(audio) {
                 for out in &mut *audio.outputs {
                     out[..audio.frames].fill(0.);
                 }
-                return;
+                return ProcessStatus::silent_if(U::STATIC_SILENCE);
             }
             for (v, ramp) in self.values.iter_mut().zip(&self.ramps) {
                 *v = ramp.value;
@@ -160,14 +184,14 @@ impl<U: Unit> AudioKernel for Engine<U> {
                 .unit
                 .process_span(&self.values, &mut self.ramps, self.rate as f32, audio)
             {
-                return;
+                return ProcessStatus::SOUNDING;
             }
         }
         let mut events = events.iter().peekable();
         let mut refresh = true;
         for i in 0..audio.frames {
             while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
-                self.apply_event(e.kind);
+                self.apply_event(e.kind, t.start_frame + i as u64);
                 refresh = true;
             }
             if refresh {
@@ -190,5 +214,6 @@ impl<U: Unit> AudioKernel for Engine<U> {
                 out[i] = y[ch % 2];
             }
         }
+        ProcessStatus::SOUNDING
     }
 }

@@ -222,7 +222,13 @@ impl AudioKernel for KitKernel {
             pad.align.fill([0.; 2]);
         }
     }
-    fn process(&mut self, t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
+        let mut latency_changed = false;
         let mut events = events.iter().peekable();
         for i in 0..audio.frames {
             while let Some(e) = events.next_if(|e| e.sample_offset as usize <= i) {
@@ -233,17 +239,19 @@ impl AudioKernel for KitKernel {
             for pad in &mut self.pads {
                 let mut left = [0.];
                 let mut right = [0.];
-                pad.source.process(
-                    slice,
-                    &[],
-                    &mut AudioBlock {
-                        inputs: &[],
-                        sidechain: &[],
-                        outputs: &mut [&mut left, &mut right],
-                        frames: 1,
-                        sample_rate: self.rate,
-                    },
-                );
+                latency_changed |= pad
+                    .source
+                    .process(
+                        slice,
+                        &[],
+                        &mut AudioBlock {
+                            inputs: &[],
+                            sidechain: &[],
+                            outputs: &mut [&mut left, &mut right],
+                            frames: 1,
+                        },
+                    )
+                    .latency_changed;
                 let y = balance([left[0] * pad.gain, right[0] * pad.gain], pad.pan);
                 let y = aligned(&mut pad.align, &mut pad.cursor, y);
                 for ch in 0..2 {
@@ -259,6 +267,7 @@ impl AudioKernel for KitKernel {
                 p.advance();
             }
         }
+        ProcessStatus::SOUNDING.with_latency_change(latency_changed)
     }
 }
 

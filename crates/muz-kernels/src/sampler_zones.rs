@@ -6,7 +6,7 @@ use crate::{
     processor::{Ramp, db_gain},
     samples, warp,
 };
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::devices::param::sampler_zones;
 use muz_types::*;
 use std::{
@@ -538,6 +538,8 @@ impl SampleZoneKernel {
 impl Unit for Zones {
     // 0x5a4f4e49: per-voice volume, level and pan lanes; voice voicing for PolyLegato.
     const MAGIC: u32 = 0x5a4f4e49;
+    // `frame` is set from the transport on every block.
+    const STATIC_SILENCE: bool = true;
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
         if !self.timeline.is_empty() || self.voices.iter().any(|v| v.stage != 0) {
             return false;
@@ -553,7 +555,7 @@ impl Unit for Zones {
         self.sustain = false;
         self.frame = 0
     }
-    fn event(&mut self, e: GestureKind, rate: u32) {
+    fn event(&mut self, e: GestureKind, _frame: u64, rate: u32) {
         let incoming = e;
         let mono = is_mono(&self.mode);
         let e = if mono {
@@ -866,7 +868,12 @@ impl AudioKernel for SampleZoneKernel {
     fn reset(&mut self, rate: u32) {
         self.0.reset(rate)
     }
-    fn process(&mut self, t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         self.0.unit.frame = t.start_frame;
         self.0.process(t, events, audio)
     }

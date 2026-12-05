@@ -73,7 +73,7 @@ fn play(k: &mut dyn AudioKernel, events: &[GestureEvent], frames: usize) -> Vec<
                 ..*e
             })
             .collect();
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: (b * BLOCK) as u64,
                 frames: BLOCK as u32,
@@ -86,7 +86,6 @@ fn play(k: &mut dyn AudioKernel, events: &[GestureEvent], frames: usize) -> Vec<
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: BLOCK,
-                sample_rate: RATE,
             },
         );
         out.extend(l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)));
@@ -193,29 +192,34 @@ fn W_kernels_bowed_string_keeps_its_fundamental_across_the_register() {
     );
 }
 
-/// The same in the upper register of every family, at the bow positions, pressures and
-/// articulations the register test leaves at their defaults.
+/// The same in the upper register of every family, at the bow positions, pressures,
+/// articulations and light bow forces (below 0.75, where a string used to jump to its octave)
+/// the register test leaves at their defaults.
 #[test]
 fn W_kernels_every_string_family_keeps_its_fundamental_up_high() {
-    let families: [(f32, [f64; 3]); 4] = [
-        (0., [86., 94., 98.]),
-        (1., [76., 81., 86.]),
-        (2., [69., 74., 79.]),
-        (3., [50., 55., 62.]),
+    let families: [(f32, [f64; 4]); 4] = [
+        (0., [86., 94., 98., 103.]),
+        (1., [76., 81., 86., 88.]),
+        (2., [69., 74., 79., 84.]),
+        (3., [50., 55., 62., 66.]),
     ];
     let mut octave_high = Vec::new();
     for (family, notes) in families {
-        for (bow_pos, pressure, articulation) in [
-            (0.04, None, 0.),
-            (0.28, None, 0.),
-            (0.125, Some(0.5), 0.),
-            (0.125, None, 5.),
+        for (bow_pos, pressure, articulation, force) in [
+            (0.04, None, 0., 1.),
+            (0.28, None, 0., 1.),
+            (0.125, Some(0.5), 0., 1.),
+            (0.125, None, 5., 1.),
+            (0.28, None, 0., 0.35),
+            (0.125, None, 0., 0.5),
+            (0.125, Some(0.5), 0., 0.5),
         ] {
             for midi in notes {
                 let mut k = kernel(&[
                     (bs::FAMILY, family),
                     (bs::BOW_POS, bow_pos),
                     (bs::ARTICULATION, articulation),
+                    (bs::BOW_FORCE, force),
                     (bs::VIBRATO_DEPTH, 0.),
                 ]);
                 let mut events = vec![on(0, 0, 1, midi)];
@@ -225,7 +229,7 @@ fn W_kernels_every_string_family_keeps_its_fundamental_up_high() {
                 if r < FUNDAMENTAL || rms(&x[12_000..]) < 1e-3 {
                     octave_high.push(format!(
                         "family {family}, bow_pos {bow_pos}, pressure {pressure:?}, \
-                         articulation {articulation}, midi {midi}: {r:.3}"
+                         articulation {articulation}, bow_force {force}, midi {midi}: {r:.3}"
                     ));
                 }
             }

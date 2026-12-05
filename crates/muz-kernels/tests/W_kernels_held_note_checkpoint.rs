@@ -84,7 +84,7 @@ fn run(
             })
             .collect();
         let inputs: [&[f32]; 2] = [&x[0], &x[1]];
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: start as u64,
                 frames: BLOCK as u32,
@@ -97,7 +97,6 @@ fn run(
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: BLOCK,
-                sample_rate: RATE,
             },
         );
         out.extend(l.iter().zip(&r).flat_map(|(&a, &b)| [a, b]));

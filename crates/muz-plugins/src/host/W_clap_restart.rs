@@ -133,7 +133,12 @@ impl AudioKernel for Clicks {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, t: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             let value = if self.frames.contains(&(t.start_frame + i as u64)) {
                 self.amp
@@ -143,6 +148,7 @@ impl AudioKernel for Clicks {
             audio.outputs[0][i] = value;
             audio.outputs[1][i] = value;
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -255,10 +261,16 @@ impl AudioKernel for Pass {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for c in 0..2 {
             audio.outputs[c][..audio.frames].copy_from_slice(&audio.inputs[c][..audio.frames]);
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -431,7 +443,6 @@ fn a_failed_reactivation_is_an_error_and_the_kernel_renders_silence() {
         sidechain: &[],
         outputs: &mut outputs,
         frames: 64,
-        sample_rate: RATE,
     };
     let transport = TransportSlice {
         start_tick: ScoreTick(0),
@@ -439,7 +450,7 @@ fn a_failed_reactivation_is_an_error_and_the_kernel_renders_silence() {
         start_frame: 0,
         frames: 64,
     };
-    kernel.process(transport, &[], &mut audio);
+    let _ = kernel.process(transport, &[], &mut audio);
     assert_eq!(left, [0.0; 64]);
     // The plugin is inactive, so neither restart path applies.
     assert_eq!(
@@ -470,9 +481,8 @@ fn processing_a_block_never_allocates_after_a_restart() {
             sidechain: &[],
             outputs: &mut outputs,
             frames: 64,
-            sample_rate: RATE,
         };
-        kernel.process(transport, &[], &mut audio);
+        let _ = kernel.process(transport, &[], &mut audio);
     });
     assert_eq!(ops, 0);
     // Delayed by the new processor's eight frames.

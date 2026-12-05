@@ -43,7 +43,7 @@ fn render(k: &mut dyn AudioKernel, frames: usize) -> Vec<f32> {
         .map(|i| if i % 300 == 0 { 1. } else { 0. })
         .collect();
     let [mut l, mut r] = [vec![0.; frames], vec![0.; frames]];
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_frame: 0,
             start_tick: ScoreTick(0),
@@ -56,7 +56,6 @@ fn render(k: &mut dyn AudioKernel, frames: usize) -> Vec<f32> {
             sidechain: &[],
             outputs: &mut [&mut l, &mut r],
             frames,
-            sample_rate: RATE,
         },
     );
     l

@@ -37,7 +37,7 @@ fn render_keyed(
 ) -> [Vec<f32>; 2] {
     let n = x[0].len();
     let [mut l, mut r] = [vec![0.; n], vec![0.; n]];
-    kernel.process(
+    let _ = kernel.process(
         transport(start, n),
         events,
         &mut AudioBlock {
@@ -45,7 +45,6 @@ fn render_keyed(
             sidechain,
             outputs: &mut [&mut l, &mut r],
             frames: n,
-            sample_rate: RATE,
         },
     );
     [l, r]
@@ -1631,7 +1630,7 @@ fn sample_zones_apply_velocity_exponent_short_attack_and_stereo_pan() {
         *velocity = 0.25;
     }
     let [mut left, mut right] = [[0.; 32]; 2];
-    k.process(
+    let _ = k.process(
         transport(0, 32),
         &[on, set(24, 1, 0.5)],
         &mut AudioBlock {
@@ -1639,7 +1638,6 @@ fn sample_zones_apply_velocity_exponent_short_attack_and_stereo_pan() {
             sidechain: &[],
             outputs: &mut [&mut left, &mut right],
             frames: 32,
-            sample_rate: rate,
         },
     );
     let gain = 0.5 * 0.25_f32.powf(0.2);

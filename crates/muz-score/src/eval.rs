@@ -6449,7 +6449,10 @@ impl Evaluator {
                 self.check_device_role(&d, DeviceRole::Effect)?;
                 let nid = NodeId(sub_node_id);
                 sub_node_id += 1;
-                let (inst, _) = (*d).clone().into_instance(nid, format!("rack.b{bi}.d{di}"));
+                // The device's short name (its `id`, or the type's) is its
+                // path inside the rack: `automate <track>.<name>.<param>`.
+                let path = d.short_name.clone();
+                let (inst, _) = (*d).clone().into_instance(nid, path);
                 devices.push(inst);
             }
             branches.push(RackBranchSpec {

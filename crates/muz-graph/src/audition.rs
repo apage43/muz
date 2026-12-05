@@ -1,7 +1,7 @@
 //! Session-local, pre-fader PCM for repeat auditions of opaque processors.
 use super::*;
 use muz_perform::GestureSchedule;
-use muz_rt::{AudioBlock, SnapshotBlob};
+use muz_rt::{AudioBlock, ProcessStatus, SnapshotBlob};
 use muz_types::{GestureEvent, TransportSlice};
 use std::collections::BTreeSet;
 use std::sync::{
@@ -10,6 +10,9 @@ use std::sync::{
     mpsc,
 };
 
+/// Cached PCM is recorded in blocks of up to this many frames on a grid of
+/// this size. An executor with a different block size still renders
+/// correctly through the cache; it just records less.
 const BLOCK: usize = 256;
 const BUDGET: usize = 512 << 20;
 
@@ -27,11 +30,14 @@ struct Entry {
 }
 
 impl AuditionCache {
+    /// Wraps every opaque processor in `kernels` (built and last reset at
+    /// `sample_rate`) with a PCM cache covering up to `frames` frames.
     pub fn attach(
         topo: &SessionTopology,
         kernels: &mut BTreeMap<NodeId, Box<dyn AudioKernel>>,
         schedule: &GestureSchedule,
         frames: usize,
+        sample_rate: u32,
     ) -> Self {
         let mut cache = Self::default();
         cache.set_transport_active(true);
@@ -69,7 +75,7 @@ impl AuditionCache {
                 side: [[0.; BLOCK]; 2],
                 side_count: 0,
                 events: Vec::with_capacity(schedule.block_capacity(id, BLOCK as u32)),
-                rate: 0,
+                rate: sample_rate,
                 panicked: false,
                 slice: TransportSlice {
                     start_tick: Default::default(),
@@ -105,6 +111,7 @@ impl AuditionCache {
                     origin: None,
                     next: None,
                     usable: true,
+                    latency_moved: false,
                 }),
             );
             cache.dependencies.push(Entry {
@@ -171,7 +178,7 @@ impl Worker {
                         let side = [&packet.side[0][..n], &packet.side[1][..n]];
                         let mut left = [0.; BLOCK];
                         let mut right = [0.; BLOCK];
-                        packet.kernel.process(
+                        let _ = packet.kernel.process(
                             packet.slice,
                             &packet.events,
                             &mut AudioBlock {
@@ -179,7 +186,6 @@ impl Worker {
                                 outputs: &mut [&mut left[..n], &mut right[..n]],
                                 sidechain: &side[..packet.side_count],
                                 frames: n,
-                                sample_rate: packet.rate,
                             },
                         );
                     });
@@ -211,6 +217,8 @@ struct CachedProcessor {
     origin: Option<u64>,
     next: Option<u64>,
     usable: bool,
+    /// The wrapped kernel's latency changed since the last block reported.
+    latency_moved: bool,
 }
 impl CachedProcessor {
     /// Waits for the block in flight, if any. The packet stays absent only
@@ -222,7 +230,9 @@ impl CachedProcessor {
         if let Some(packet) = &self.packet
             && !packet.panicked
         {
-            self.latency = packet.kernel.latency_frames();
+            let latency = packet.kernel.latency_frames();
+            self.latency_moved |= latency != self.latency;
+            self.latency = latency;
         }
     }
     /// The wrapped kernel, unless it panicked on the audition worker or was
@@ -274,7 +284,9 @@ impl AudioKernel for CachedProcessor {
             Some(packet) if !packet.panicked => {
                 packet.kernel.reset(rate);
                 self.latency = packet.kernel.latency_frames();
-                packet.rate != rate
+                let changed = packet.rate != rate;
+                packet.rate = rate;
+                changed
             }
             _ => false,
         };
@@ -287,9 +299,13 @@ impl AudioKernel for CachedProcessor {
         self.next = None;
         self.usable = true;
     }
-    fn process(&mut self, t: TransportSlice, ev: &[GestureEvent], a: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        ev: &[GestureEvent],
+        a: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         let mut packet = self.take_packet();
-        packet.rate = a.sample_rate;
         let generation = self.generation.load(Ordering::Acquire);
         if self.observed != generation {
             self.observed = generation;
@@ -328,7 +344,7 @@ impl AudioKernel for CachedProcessor {
                 t.start_tick,
                 t.end_tick,
                 t.frames,
-                a.sample_rate,
+                packet.rate,
                 a.sidechain.len(),
                 ev.len(),
             )
@@ -418,7 +434,6 @@ impl AudioKernel for CachedProcessor {
             packet.events.extend_from_slice(ev);
             packet.side_count = a.sidechain.len();
             packet.slice = t;
-            packet.rate = a.sample_rate;
             // Keep one real block in flight so live edits retain tails, voices and
             // host feedback. An opaque instance is never entered twice concurrently.
             if let Err(mpsc::SendError(mut packet)) = self.worker.send.send(packet) {
@@ -430,7 +445,8 @@ impl AudioKernel for CachedProcessor {
             a.outputs[0][..n].copy_from_slice(&self.pcm.0[offset..end]);
             a.outputs[1][..n].copy_from_slice(&self.pcm.1[offset..end]);
         } else {
-            packet.kernel.process(t, ev, a);
+            let status = packet.kernel.process(t, ev, a);
+            self.latency_moved |= status.latency_changed;
             if let Some(stamp) = stamp
                 && self.usable
                 && offset == self.pcm.0.len()
@@ -441,6 +457,8 @@ impl AudioKernel for CachedProcessor {
             }
             self.packet = Some(packet);
         }
+        // Cached blocks never report silence: skipping one would desync the cache.
+        ProcessStatus::SOUNDING.with_latency_change(std::mem::take(&mut self.latency_moved))
     }
 }
 
@@ -471,13 +489,19 @@ mod tests {
         fn reset(&mut self, _: u32) {
             self.0 = 0.;
         }
-        fn process(&mut self, _: TransportSlice, _: &[GestureEvent], a: &mut AudioBlock<'_>) {
+        fn process(
+            &mut self,
+            _: TransportSlice,
+            _: &[GestureEvent],
+            a: &mut AudioBlock<'_>,
+        ) -> muz_rt::ProcessStatus {
             for i in 0..a.frames {
                 self.0 += a.inputs[0][i] + a.sidechain[0][i];
                 for out in &mut *a.outputs {
                     out[i] = self.0;
                 }
             }
+            muz_rt::ProcessStatus::SOUNDING
         }
     }
     #[test]
@@ -491,14 +515,20 @@ mod tests {
         });
         let mut kernels =
             BTreeMap::from([(NodeId(1), Box::new(Accumulator(0.)) as Box<dyn AudioKernel>)]);
-        let cache = AuditionCache::attach(&topo, &mut kernels, &GestureSchedule::default(), 1024);
+        let cache = AuditionCache::attach(
+            &topo,
+            &mut kernels,
+            &GestureSchedule::default(),
+            1024,
+            48_000,
+        );
         let kernel = kernels.get_mut(&NodeId(1)).unwrap();
         let render = |kernel: &mut Box<dyn AudioKernel>, start: u64, side: f32| {
             let input = [1.; BLOCK];
             let side = [side; BLOCK];
             let mut l = [0.; BLOCK];
             let mut r = l;
-            kernel.process(
+            let _ = kernel.process(
                 TransportSlice {
                     start_tick: ScoreTick(start as i64),
                     end_tick: ScoreTick(start as i64 + 256),
@@ -511,7 +541,6 @@ mod tests {
                     sidechain: &[&side],
                     outputs: &mut [&mut l, &mut r],
                     frames: 256,
-                    sample_rate: 48_000,
                 },
             );
             l[255]

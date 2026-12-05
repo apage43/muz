@@ -127,14 +127,22 @@ fn automation_endpoints_are_read_in_the_parameter_unit() {
 }
 
 #[test]
-fn a_device_inside_a_rack_is_reported_as_unreachable_not_misspelled() {
-    let errors = compile_errors(&format!(
+fn a_device_inside_a_rack_is_an_automation_target() {
+    let ws = compile_ok(&format!(
         "{PART}track t = p -> synth.studio() -> [rack([[lp(400Hz)], [fx.drive(id = \"hi_drive\")]])] -> master\n\
          automate t.hi_drive.drive in a: 2 -> 4 linear\n"
     ));
-    let text = messages(&errors);
-    assert!(
-        text.contains("E0305") && text.contains("cannot be automated"),
-        "{text}"
+    let rack = ws
+        .topology
+        .devices
+        .iter()
+        .find(|d| d.spec.type_id == "fx.rack")
+        .unwrap();
+    let seg = &ws.topology.automations[0];
+    assert_eq!(seg.target_node, rack.node_id);
+    let spec = rack.extra.as_ref().unwrap().rack.as_ref().unwrap();
+    assert_eq!(
+        spec.locate_inner_param(seg.param),
+        Some((1, 0, muz_types::ParamIdx(0)))
     );
 }

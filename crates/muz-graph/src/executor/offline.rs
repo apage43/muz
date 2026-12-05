@@ -5,7 +5,8 @@ use muz_perform::GestureSchedule;
 use std::cell::Cell;
 
 const BATCH: usize = 32;
-type AudioBatch = Arc<Vec<Block>>;
+/// Up to `BATCH` consecutive blocks of one stage's output, concatenated.
+type AudioBatch = Arc<Block>;
 
 struct Inlet<'a> {
     receive: mpsc::Receiver<AudioBatch>,
@@ -32,6 +33,8 @@ struct Run<'a> {
     frames: usize,
     origin: u64,
     fresh: bool,
+    /// The executor's block size.
+    block: usize,
 }
 
 /// Why a stage stopped before the end.
@@ -106,7 +109,8 @@ impl GraphExecutor {
         let Some(master) = self.master else {
             return Ok(None);
         };
-        if frames < BLOCK * BATCH * 4
+        let block = self.block_frames;
+        if frames < block * BATCH * 4
             || self.chains.len() < 2
             || self.workers.is_empty()
             || self.slots.iter().any(|s| !s.needed || s.node.is_none())
@@ -151,7 +155,7 @@ impl GraphExecutor {
             .edges
             .len()
             .max(1)
-            .saturating_mul(BATCH * std::mem::size_of::<Block>());
+            .saturating_mul(BATCH * block * 2 * std::mem::size_of::<f32>());
         let depth = ((192 << 20) / bytes_per_round).clamp(2, 64);
         let mut delays: Vec<_> = self.delays.iter_mut().map(Some).collect();
         for (dst, slots) in ranges.iter().enumerate() {
@@ -177,6 +181,7 @@ impl GraphExecutor {
             frames,
             origin: self.origin,
             fresh,
+            block,
         };
         let results = thread::scope(|scope| {
             let mut slots = self.slots.as_mut_slice();
@@ -268,7 +273,7 @@ impl GraphExecutor {
                 ..
             }) => {
                 self.desynced = true;
-                return Err(self.non_finite(output, frame, channel, BLOCK));
+                return Err(self.non_finite(output, frame, channel, self.block_frames));
             }
             Some(GraphError::LatencyChanged(change)) => {
                 self.desynced = true;
@@ -306,6 +311,7 @@ fn run_chain(
         frames,
         origin,
         fresh,
+        block,
     } = run;
     let lost = || StageError::Graph(GraphError::WorkerLost);
     let mut master = master_slot.map(|_| (Vec::with_capacity(frames), Vec::with_capacity(frames)));
@@ -313,21 +319,18 @@ fn run_chain(
     let mut wait = std::time::Duration::ZERO;
     let mut incoming = Vec::with_capacity(ports.inputs.len());
     let mut emit = scheduled_events(schedule, origin, fresh);
-    for base in (0..frames).step_by(BLOCK * BATCH) {
+    for base in (0..frames).step_by(block * BATCH) {
         let receive_start = Instant::now();
         incoming.clear();
         for inlet in &ports.inputs {
             incoming.push(inlet.receive.recv().map_err(|_| StageError::Disconnected)?);
         }
         wait += receive_start.elapsed();
-        let length = (frames - base).min(BLOCK * BATCH);
-        let mut output = Vec::with_capacity(if ports.sends.is_empty() {
-            0
-        } else {
-            length.div_ceil(BLOCK)
-        });
-        for (b, offset) in (0..length).step_by(BLOCK).enumerate() {
-            let n = (length - offset).min(BLOCK);
+        let length = (frames - base).min(block * BATCH);
+        let capacity = if ports.sends.is_empty() { 0 } else { length };
+        let mut output: Block = [Vec::with_capacity(capacity), Vec::with_capacity(capacity)];
+        for offset in (0..length).step_by(block) {
+            let n = (length - offset).min(block);
             let frame = start.saturating_add((base + offset) as u64);
             let mut plan =
                 BlockPlan::new(&schedule.tempo, rate, frame.saturating_add(lead), n, origin);
@@ -335,16 +338,6 @@ fn run_chain(
                 let (prior, rest) = slots.split_at_mut(i);
                 let slot = &mut rest[0];
                 let node = slot.node.as_mut().ok_or_else(lost)?;
-                let latency = node.kernel.latency_frames();
-                if latency != node.latency {
-                    return Err(StageError::Graph(GraphError::LatencyChanged(
-                        LatencyChange {
-                            node: node.id,
-                            from_frames: node.latency,
-                            to_frames: latency,
-                        },
-                    )));
-                }
                 if let Some(source) = prior.last() {
                     let source = source.node.as_ref().ok_or_else(lost)?;
                     node.route_previous(&source.output, n, rate);
@@ -356,26 +349,33 @@ fn run_chain(
                         } else {
                             &mut node.main
                         };
-                        inlet.delay.mix(&buffers[b], dest, n, inlet.gain);
+                        let batch = [
+                            &buffers[0][offset..offset + n],
+                            &buffers[1][offset..offset + n],
+                        ];
+                        inlet.delay.mix(batch, dest, n, inlet.gain);
                     }
                 }
                 node.events.clear();
                 plan.apply(node, slot.arrival, slot.finish);
                 if node.lead < n {
                     emit(node.id, node.slice, &mut node.events);
-                    if !node.fader_params.is_empty() {
-                        dezipper::glide_fader_steps(
-                            &mut node.events,
-                            &node.fader_params,
-                            dezipper::ramp_frames(rate),
-                            node.slice.start_frame,
-                            origin,
-                        );
-                    }
                 }
                 at.set(Some(node.id));
                 node.process(n, rate);
                 at.set(None);
+                if std::mem::take(&mut node.latency_changed) {
+                    let latency = node.kernel.latency_frames();
+                    if latency != node.latency {
+                        return Err(StageError::Graph(GraphError::LatencyChanged(
+                            LatencyChange {
+                                node: node.id,
+                                from_frames: node.latency,
+                                to_frames: latency,
+                            },
+                        )));
+                    }
+                }
                 slot.advance_tap(n);
                 if master_slot == Some(i) {
                     let (Some(block), Some(master)) = (slot.aligned(), master.as_mut()) else {
@@ -393,7 +393,10 @@ fn run_chain(
             }
             if !ports.sends.is_empty() {
                 let last = slots.last().and_then(|slot| slot.node.as_ref());
-                output.push(last.ok_or_else(lost)?.output);
+                let last = last.ok_or_else(lost)?;
+                for (batch, channel) in output.iter_mut().zip(&last.output) {
+                    batch.extend_from_slice(&channel[..n]);
+                }
             }
         }
         if !ports.sends.is_empty() {

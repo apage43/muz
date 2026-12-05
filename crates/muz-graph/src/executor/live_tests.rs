@@ -25,11 +25,17 @@ impl AudioKernel for ConstKernel {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             audio.outputs[0][i] = self.1;
             audio.outputs[1][i] = self.1;
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 
@@ -53,11 +59,17 @@ impl AudioKernel for PassKernel {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             audio.outputs[0][i] = audio.inputs[0][i];
             audio.outputs[1][i] = audio.inputs[1][i];
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 

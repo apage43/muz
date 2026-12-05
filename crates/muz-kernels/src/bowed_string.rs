@@ -1,12 +1,14 @@
 //! High-order physically-modeled bowed & plucked orchestral string kernel (`synth.bowed_string`).
 //!
 //! Architecture per physical string player (2× internal oversampling at 44.1/48 kHz):
-//! - Coupled dual-polarization transverse waveguides (bow-parallel H + orthogonal V) with
-//!   energy-preserving bridge polarization rotation and 4-point cubic fractional delays.
+//! - Dual-polarization transverse waveguides (bow-parallel H + orthogonal V, slightly
+//!   detuned and lightly driven by the bow) with 4-point cubic fractional delays. The planes
+//!   do not exchange energy in the loop: a rotation between them splits every mode in two, and
+//!   the bow then locks onto either one (out of tune) or onto neither (the note does not speak).
 //! - Coupled torsional waveguide absorbing spurious slip ripples and widening the Schelleng
 //!   playability window.
 //! - String-stiffness allpass dispersion + analytical round-trip phase-delay compensation
-//!   for sub-3-cent pitch accuracy across Contrabass E1 through Violin E7.
+//!   so each note sounds within a few cents of its pitch, from Contrabass E1 to Violin B7.
 //! - Thermal-rosin hysteretic stick-slip bow junction with finite-width force smoothing
 //!   and slip-gated horsehair friction noise.
 //! - Physical gesture state machine for Legato/Sustain (with continuous `NoteGlide`),
@@ -40,8 +42,9 @@ const SCHELLENG_CENTRE: f64 = 3.86;
 /// Physical acoustic specification for each orchestral string family.
 #[derive(Clone, Copy)]
 struct FamilySpec {
+    /// Bottom of the family's register: its tone (bow position, loop losses) is shaped
+    /// relative to this pitch.
     min_hz: f64,
-    max_hz: f64,
     /// Characteristic transverse impedance scale (normalized).
     z_trans: f64,
     /// Torsional-to-transverse impedance ratio Z_t / Z_0.
@@ -54,8 +57,6 @@ struct FamilySpec {
     dispersion_c: f64,
     /// Transverse bridge/nut reflection loss (magnitude at DC).
     base_reflect: f64,
-    /// Polarization rotation angle (radians) at the bridge.
-    pol_coupling: f64,
     /// Orthogonal polarization detune ratio (slight bridge/string anisotropy).
     pol_detune: f64,
     /// Base bow attack time (seconds) for legato.
@@ -90,14 +91,12 @@ const FAMILIES: [FamilySpec; 4] = [
     // 0: Violin (G3 196 Hz .. E7 2637 Hz)
     FamilySpec {
         min_hz: 170.0,
-        max_hz: 3200.0,
         z_trans: 1.0,
         tors_z_ratio: 2.8,
         tors_speed_ratio: 3.9,
         tors_loss: 0.45,
         dispersion_c: 0.12,
         base_reflect: 0.992,
-        pol_coupling: 0.055,
         pol_detune: 1.00045,
         attack_s: 0.082,
         release_s: 0.28,
@@ -114,14 +113,12 @@ const FAMILIES: [FamilySpec; 4] = [
     // 1: Viola (C3 130.8 Hz .. A5 880 Hz)
     FamilySpec {
         min_hz: 115.0,
-        max_hz: 1800.0,
         z_trans: 1.08,
         tors_z_ratio: 2.7,
         tors_speed_ratio: 3.8,
         tors_loss: 0.44,
         dispersion_c: 0.14,
         base_reflect: 0.993,
-        pol_coupling: 0.06,
         pol_detune: 1.0005,
         attack_s: 0.090,
         release_s: 0.30,
@@ -138,14 +135,12 @@ const FAMILIES: [FamilySpec; 4] = [
     // 2: Cello (C2 65.4 Hz .. A4 440 Hz)
     FamilySpec {
         min_hz: 55.0,
-        max_hz: 1100.0,
         z_trans: 1.22,
         tors_z_ratio: 2.6,
         tors_speed_ratio: 3.7,
         tors_loss: 0.43,
         dispersion_c: 0.16,
         base_reflect: 0.994,
-        pol_coupling: 0.065,
         pol_detune: 1.00055,
         attack_s: 0.098,
         release_s: 0.36,
@@ -162,14 +157,12 @@ const FAMILIES: [FamilySpec; 4] = [
     // 3: Contrabass (E1 41.2 Hz / C1 32.7 Hz .. G3 196 Hz)
     FamilySpec {
         min_hz: 28.0,
-        max_hz: 520.0,
         z_trans: 1.38,
         tors_z_ratio: 2.5,
         tors_speed_ratio: 3.6,
         tors_loss: 0.42,
         dispersion_c: 0.20,
         base_reflect: 0.995,
-        pol_coupling: 0.07,
         pol_detune: 1.0006,
         attack_s: 0.112,
         release_s: 0.44,
@@ -236,6 +229,21 @@ fn one_pole_phase_delay(a: f64, w: f64) -> f64 {
         let den = 1.0 - a * w.cos();
         num.atan2(den) / w
     }
+}
+
+/// Phase delay (in samples) of the shelved loss `y = (1 - s) x + s LP(x)` around the one-pole
+/// LP of [`one_pole_phase_delay`], at angular freq `w`. It is `s` times the LP's delay only near
+/// DC: where the LP has lost level, the dry part dominates and the shelf delays far less.
+#[inline(always)]
+fn shelved_one_pole_phase_delay(a: f64, s: f64, w: f64) -> f64 {
+    if w < 1e-7 {
+        return s * a / (1.0 - a).max(1e-6);
+    }
+    let (sin, cos) = w.sin_cos();
+    let den = (1.0 - a * cos).powi(2) + (a * sin).powi(2);
+    let re = (1.0 - s) + s * (1.0 - a) * (1.0 - a * cos) / den;
+    let im = s * (1.0 - a) * a * sin / den;
+    im.atan2(re) / w
 }
 
 /// Phase delay (in samples) of 1st-order allpass `H(z) = (c + z^-1)/(1 + c z^-1)` at angular freq `w`.
@@ -709,6 +717,7 @@ impl BowedString {
         slot: &mut StringSlot,
         voice_slot: u16,
         tone_id: u64,
+        onset: u64,
         pitch_midi: f64,
         velocity: f32,
         player_idx: usize,
@@ -725,7 +734,7 @@ impl BowedString {
         let p_seed = seed
             .wrapping_mul(1_000_003)
             .wrapping_add((player_idx as u64 + 1).wrapping_mul(2654435761));
-        let note_seed = p_seed ^ tone_id.wrapping_mul(0x517cc1b727220a95);
+        let note_seed = p_seed ^ onset;
 
         let is_ens = ensemble_size > 1;
         // Micro-onset spread: tight on spiccato/marcato/pizz, genuinely human & staggered on legato/tremolo!
@@ -876,10 +885,13 @@ impl BowedString {
         slot.corpus_key.0 = (u32::MAX, 0);
     }
 
+    /// `onset` seeds the note's variation (see [`crate::engine::onset_seed`]); `tone_id`
+    /// only pairs the note with its release and glides.
     fn handle_note_on(
         &mut self,
         voice_slot: u16,
         tone_id: u64,
+        onset: u64,
         pitch_midi: f64,
         velocity: f32,
         rate: u32,
@@ -910,6 +922,7 @@ impl BowedString {
                 &mut self.slots[idx],
                 voice_slot,
                 tone_id,
+                onset,
                 pitch_midi,
                 velocity,
                 0,
@@ -947,6 +960,7 @@ impl BowedString {
                     &mut self.slots[idx],
                     voice_slot,
                     tone_id,
+                    onset,
                     pitch_midi,
                     velocity,
                     p,
@@ -1004,6 +1018,7 @@ impl BowedString {
                     &mut self.slots[idx],
                     voice_slot,
                     tone_id,
+                    onset,
                     pitch_midi,
                     velocity,
                     p,
@@ -1024,6 +1039,7 @@ impl BowedString {
         &mut self,
         voice_slot: u16,
         tone_id: u64,
+        onset: u64,
         target_midi: f64,
         glide_frames: u32,
         velocity: f32,
@@ -1048,7 +1064,7 @@ impl BowedString {
             }
         }
         if !found {
-            self.handle_note_on(voice_slot, tone_id, target_midi, velocity, rate);
+            self.handle_note_on(voice_slot, tone_id, onset, target_midi, velocity, rate);
         }
     }
 }
@@ -1132,7 +1148,7 @@ fn solve_thermal_bow(
 }
 
 impl Unit for BowedString {
-    const MAGIC: u32 = 0x424f5734; // "BOW4"
+    const MAGIC: u32 = 0x424f5735; // "BOW5": the loop no longer couples the polarizations
 
     fn reset(&mut self, _rate: u32) {
         for s in &mut self.slots {
@@ -1167,7 +1183,7 @@ impl Unit for BowedString {
         false
     }
 
-    fn event(&mut self, e: GestureKind, rate: u32) {
+    fn event(&mut self, e: GestureKind, frame: u64, rate: u32) {
         match e {
             GestureKind::NoteOn {
                 voice_slot,
@@ -1176,7 +1192,8 @@ impl Unit for BowedString {
                 velocity,
                 ..
             } => {
-                self.handle_note_on(voice_slot, tone_id.0, pitch_midi, velocity, rate);
+                let onset = crate::engine::onset_seed(pitch_midi, frame);
+                self.handle_note_on(voice_slot, tone_id.0, onset, pitch_midi, velocity, rate);
             }
             GestureKind::NoteGlide {
                 voice_slot,
@@ -1189,6 +1206,7 @@ impl Unit for BowedString {
                 self.handle_note_glide(
                     voice_slot,
                     tone_id.0,
+                    crate::engine::onset_seed(target_pitch_midi, frame),
                     target_pitch_midi,
                     glide_frames,
                     velocity,
@@ -1320,10 +1338,6 @@ impl Unit for BowedString {
 
         // Energy-conserving ensemble gain normalization (`1 / sqrt(N)` with slight fullness boost).
         let ens_norm = 1.0 / ens_size.powf(0.52);
-
-        // Precompute bridge polarization rotation matrix.
-        let cos_pol = fam.pol_coupling.cos();
-        let sin_pol = fam.pol_coupling.sin();
 
         // Effective driving-point impedance combining transverse + torsional compliance.
         let z0 = fam.z_trans;
@@ -1515,11 +1529,11 @@ impl Unit for BowedString {
                     + f64::from(v_ex.tuning)
                     + bend_st
                     + vib_st
-                    + pitch_pull_st
-                    // Compensate natural Schelleng Helmholtz corner-rounding flattening (~3..5 cents)
-                    + if art != 4 { 0.045 } else { 0.0 };
+                    + pitch_pull_st;
+                // The string plays the pitch asked for up to the shortest loop the waveguide
+                // holds (16 oversampled frames), far above any family's written range.
                 let freq_hz = (440.0 * 2.0_f64.powf((total_midi - 69.0) / 12.0))
-                    .clamp(fam.min_hz, fam.max_hz);
+                    .clamp(fam.min_hz, os_rate / 16.0);
 
                 let high_reg = ((freq_hz / fam.min_hz).log2() / 3.5).clamp(0.0, 1.0);
                 let bright_beta = p_beta + (0.5 - dyn_bright) * 0.14 - high_reg * 0.025
@@ -1539,11 +1553,11 @@ impl Unit for BowedString {
                 let disp_c = (fam.dispersion_c * (1.0 - 0.35 * high_reg)).clamp(0.02, 0.32);
 
                 let w0 = TAU * freq_hz / os_rate;
-                // Effective phase delay of shelved loss `(1 - shelf)*1 + shelf*H_lp(w)` is ≈ `shelf * tau_lp`!
+                // Phase delay of the shelved losses `(1 - shelf)*1 + shelf*H_lp(w)` at the pitch.
                 let shelf_b = if art == 4 { 0.48 } else { 0.24 };
                 let shelf_n = if art == 4 { 0.42 } else { 0.18 };
-                let tau_filters = shelf_b * one_pole_phase_delay(a_bridge, w0)
-                    + shelf_n * one_pole_phase_delay(a_nut, w0)
+                let tau_filters = shelved_one_pole_phase_delay(a_bridge, shelf_b, w0)
+                    + shelved_one_pole_phase_delay(a_nut, shelf_n, w0)
                     + allpass1_phase_delay(disp_c, w0);
 
                 let total_period = os_rate / freq_hz;
@@ -1879,9 +1893,9 @@ impl Unit for BowedString {
                 let lp_t = (1.0 - a_tors) * tors_raw + a_tors * f64::from(slot.core.lp_tors);
                 slot.core.lp_tors = lp_t as f32;
 
-                // 3. Energy-preserving dual-polarization bridge reflection rotation
-                let rb_h = -r_bridge * (cos_pol * lp_bh - sin_pol * lp_bv);
-                let rb_v = -r_bridge * (sin_pol * lp_bh + cos_pol * lp_bv);
+                // 3. Bridge reflection. The planes stay separate: see the module docs.
+                let rb_h = -r_bridge * lp_bh;
+                let rb_v = -r_bridge * lp_bv;
 
                 // 4. Stiffness allpass dispersion at the nut reflection
                 let nut_in_h = -r_nut * lp_nh;
