@@ -9,6 +9,7 @@ pub mod compiler;
 pub mod eval;
 pub mod eval_probe;
 pub mod lens;
+mod library;
 pub mod lyrics;
 pub mod memo;
 mod part_lanes;
@@ -997,10 +998,13 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             "std/from_env.mz",
             &proj_dir,
             &proj_dir,
-            Some(&std_env_dir),
-            Some(&exe_bin),
-            Some(&cwd_dir),
-            Some(&xdg_dir),
+            &compiler::ImportEnv {
+                mz_std_dir: Some(&std_env_dir),
+                current_exe: Some(&exe_bin),
+                cwd: Some(&cwd_dir),
+                xdg_data_root: Some(&xdg_dir),
+                ..Default::default()
+            },
         );
         assert_eq!(r_env.as_deref(), Some(f_std_env.as_path()));
 
@@ -1009,10 +1013,10 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             "std/from_env.mz",
             &proj_dir,
             &proj_dir,
-            Some(&std_env_dir.join("std")),
-            None,
-            None,
-            None,
+            &compiler::ImportEnv {
+                mz_std_dir: Some(&std_env_dir.join("std")),
+                ..Default::default()
+            },
         );
         assert_eq!(r_env_direct.as_deref(), Some(f_std_env.as_path()));
 
@@ -1021,10 +1025,13 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             "packs/from_exe.mz",
             &proj_dir,
             &proj_dir,
-            Some(&std_env_dir),
-            Some(&exe_bin),
-            Some(&cwd_dir),
-            Some(&xdg_dir),
+            &compiler::ImportEnv {
+                mz_std_dir: Some(&std_env_dir),
+                current_exe: Some(&exe_bin),
+                cwd: Some(&cwd_dir),
+                xdg_data_root: Some(&xdg_dir),
+                ..Default::default()
+            },
         );
         assert_eq!(r_exe.as_deref(), Some(f_exe_pack.as_path()));
 
@@ -1033,10 +1040,13 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             "std/from_cwd.mz",
             &proj_dir,
             &proj_dir,
-            Some(&std_env_dir),
-            Some(&exe_bin),
-            Some(&cwd_dir),
-            Some(&xdg_dir),
+            &compiler::ImportEnv {
+                mz_std_dir: Some(&std_env_dir),
+                current_exe: Some(&exe_bin),
+                cwd: Some(&cwd_dir),
+                xdg_data_root: Some(&xdg_dir),
+                ..Default::default()
+            },
         );
         assert_eq!(r_cwd.as_deref(), Some(f_cwd.as_path()));
 
@@ -1045,10 +1055,13 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             "std/from_xdg.mz",
             &proj_dir,
             &proj_dir,
-            Some(&std_env_dir),
-            Some(&exe_bin),
-            Some(&cwd_dir),
-            Some(&xdg_dir),
+            &compiler::ImportEnv {
+                mz_std_dir: Some(&std_env_dir),
+                current_exe: Some(&exe_bin),
+                cwd: Some(&cwd_dir),
+                xdg_data_root: Some(&xdg_dir),
+                ..Default::default()
+            },
         );
         assert_eq!(r_xdg.as_deref(), Some(f_xdg.as_path()));
 
@@ -1061,11 +1074,13 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
             "std/from_xdg.mz",
             &proj_dir,
             &proj_dir,
-            None,
-            None,
-            Some(&cwd_dir),
-            Some(&xdg_dir),
+            &compiler::ImportEnv {
+                cwd: Some(&cwd_dir),
+                xdg_data_root: Some(&xdg_dir),
+                ..Default::default()
+            },
         )
+        .expect("library cache")
         .expect("resolves");
         assert_eq!(r_shadow.path, f_xdg);
         assert_eq!(r_shadow.shadowed_by.as_deref(), Some(f_local.as_path()));

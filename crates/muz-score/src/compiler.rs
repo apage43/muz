@@ -335,14 +335,18 @@ fn load_file_recursive(
     import_stack.push(norm);
     for item in &parsed.file.items {
         if let Item::Use(u) = item {
-            let Some(found) = resolve_import(&u.path, importer_dir, root_dir) else {
-                diagnostics.push(
-                    BindIssue::ModuleNotLoaded {
-                        import: u.path.clone(),
-                    }
-                    .diagnostic(&file, u.span),
-                );
-                continue;
+            let found = match resolve_import(&u.path, importer_dir, root_dir) {
+                Ok(Some(found)) => found,
+                unresolved => {
+                    diagnostics.push(
+                        BindIssue::ModuleNotLoaded {
+                            import: u.path.clone(),
+                            reason: unresolved.err(),
+                        }
+                        .diagnostic(&file, u.span),
+                    );
+                    continue;
+                }
             };
             if let Some(project_file) = &found.shadowed_by {
                 diagnostics.push(
@@ -402,7 +406,13 @@ pub(crate) struct ResolvedImport {
     pub shadowed_by: Option<PathBuf>,
 }
 
-fn resolve_import(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<ResolvedImport> {
+/// Resolves a `use` path. `Err` carries why a module this binary embeds could not be loaded
+/// from its built-in copy.
+fn resolve_import(
+    rel: &str,
+    importer_dir: &Path,
+    root_dir: &Path,
+) -> Result<Option<ResolvedImport>, String> {
     let mz_std_dir = std::env::var_os("MZ_STD_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -417,19 +427,42 @@ fn resolve_import(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<Res
                 .map(|h| PathBuf::from(h).join(".local").join("share"))
         })
         .map(|d| d.join("mz"));
+    let library_cache = crate::library::default_cache_root();
     resolve_import_with_env(
         rel,
         importer_dir,
         root_dir,
-        mz_std_dir.as_deref(),
-        current_exe.as_deref(),
-        cwd.as_deref(),
-        xdg_data_root.as_deref(),
+        &ImportEnv {
+            mz_std_dir: mz_std_dir.as_deref(),
+            current_exe: current_exe.as_deref(),
+            cwd: cwd.as_deref(),
+            xdg_data_root: xdg_data_root.as_deref(),
+            library_cache: library_cache.as_deref(),
+        },
     )
 }
 
-fn resolve_import_path(rel: &str, importer_dir: &Path, root_dir: &Path) -> Option<PathBuf> {
-    resolve_import(rel, importer_dir, root_dir).map(|r| r.path)
+fn resolve_import_path(
+    rel: &str,
+    importer_dir: &Path,
+    root_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    resolve_import(rel, importer_dir, root_dir).map(|r| r.map(|r| r.path))
+}
+
+/// Where library imports are looked for, in resolution order.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImportEnv<'a> {
+    /// `$MZ_STD_DIR`.
+    pub mz_std_dir: Option<&'a Path>,
+    /// This executable; its ancestors are searched.
+    pub current_exe: Option<&'a Path>,
+    /// The working directory; it and its ancestors are searched last.
+    pub cwd: Option<&'a Path>,
+    /// `$XDG_DATA_HOME/mz`.
+    pub xdg_data_root: Option<&'a Path>,
+    /// Where the built-in library is written (`$XDG_CACHE_HOME/mz/library`).
+    pub library_cache: Option<&'a Path>,
 }
 
 #[cfg(test)]
@@ -437,21 +470,11 @@ pub(crate) fn resolve_import_path_with_env(
     rel: &str,
     importer_dir: &Path,
     root_dir: &Path,
-    mz_std_dir: Option<&Path>,
-    current_exe: Option<&Path>,
-    cwd: Option<&Path>,
-    xdg_data_root: Option<&Path>,
+    env: &ImportEnv<'_>,
 ) -> Option<PathBuf> {
-    resolve_import_with_env(
-        rel,
-        importer_dir,
-        root_dir,
-        mz_std_dir,
-        current_exe,
-        cwd,
-        xdg_data_root,
-    )
-    .map(|r| r.path)
+    resolve_import_with_env(rel, importer_dir, root_dir, env)
+        .expect("library cache")
+        .map(|r| r.path)
 }
 
 /// Whether `rel` names a library module (`std/...` or `packs/...`). Those
@@ -465,11 +488,15 @@ pub(crate) fn resolve_import_with_env(
     rel: &str,
     importer_dir: &Path,
     root_dir: &Path,
-    mz_std_dir: Option<&Path>,
-    current_exe: Option<&Path>,
-    cwd: Option<&Path>,
-    xdg_data_root: Option<&Path>,
-) -> Option<ResolvedImport> {
+    env: &ImportEnv<'_>,
+) -> Result<Option<ResolvedImport>, String> {
+    let ImportEnv {
+        mz_std_dir,
+        current_exe,
+        cwd,
+        xdg_data_root,
+        library_cache,
+    } = *env;
     let candidates: Vec<String> = if rel.ends_with(".mz") {
         vec![rel.to_owned()]
     } else {
@@ -567,26 +594,36 @@ pub(crate) fn resolve_import_with_env(
 
     if is_library_import(rel) {
         // The toolchain's copy wins; a different project file at the same
-        // path is reported instead of replacing it.
-        if let Some(path) = probe_std_dir().or_else(probe_exe).or_else(probe_xdg) {
+        // path is reported instead of replacing it. The copy built into this
+        // binary comes after every installed one.
+        let mut toolchain = probe_std_dir().or_else(probe_exe).or_else(probe_xdg);
+        if toolchain.is_none() {
+            for c in &candidates {
+                if let Some(path) = crate::library::materialize(library_cache, c)? {
+                    toolchain = Some(path);
+                    break;
+                }
+            }
+        }
+        if let Some(path) = toolchain {
             let same =
                 |a: &Path, b: &Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
             let shadowed_by = probe_project().filter(|local| !same(local, &path));
-            return Some(ResolvedImport { path, shadowed_by });
+            return Ok(Some(ResolvedImport { path, shadowed_by }));
         }
-        return probe_project()
+        return Ok(probe_project()
             .or_else(probe_root_ancestors)
             .or_else(probe_cwd)
-            .map(plain);
+            .map(plain));
     }
 
-    probe_project()
+    Ok(probe_project()
         .or_else(probe_root_ancestors)
         .or_else(probe_std_dir)
         .or_else(probe_exe)
         .or_else(probe_cwd)
         .or_else(probe_xdg)
-        .map(plain)
+        .map(plain))
 }
 
 pub(crate) fn compile_loaded_sources(
@@ -1749,10 +1786,19 @@ fn compile_pass(
         let mut edges = Vec::new();
         for item in &analysis.ast.items {
             let Item::Use(u) = item else { continue };
+            let mut reason = None;
             let target = import_map
                 .get(&(path.clone(), u.path.clone()))
                 .cloned()
-                .or_else(|| resolve_import_path(&u.path, importer_dir, root_dir))
+                .or_else(
+                    || match resolve_import_path(&u.path, importer_dir, root_dir) {
+                        Ok(found) => found,
+                        Err(why) => {
+                            reason = Some(why);
+                            None
+                        }
+                    },
+                )
                 .map(|p| {
                     let c = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
                     canonical_to_key
@@ -1776,6 +1822,7 @@ fn compile_pass(
                 None => diagnostics.push(
                     BindIssue::ModuleNotLoaded {
                         import: u.path.clone(),
+                        reason,
                     }
                     .diagnostic(mod_key, u.span),
                 ),
