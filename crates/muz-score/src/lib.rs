@@ -33,7 +33,9 @@ use std::path::Path;
 /// for downstream sample vault resolution.
 pub fn resolve_relative_asset(root_dir: &Path, raw: &str) -> String {
     let p = Path::new(raw);
-    if p.is_relative() {
+    // A blank path would join to `root_dir` itself; keep it blank so the
+    // kernel reports a missing asset or zone path instead of loading a directory.
+    if p.is_relative() && !raw.trim().is_empty() {
         let candidate = root_dir.join(p);
         if candidate.exists() {
             return candidate.to_string_lossy().into_owned();

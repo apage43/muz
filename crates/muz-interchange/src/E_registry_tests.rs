@@ -52,6 +52,58 @@ track u = p -> sampler.sfz("strings/legato.sfz", release_s = 0.25s) -> master
     assert_eq!(value("u.instrument", ATTACK_MS), Some(-1.));
 }
 
+/// A blank asset or zone path must reach `instantiate_kernel` blank (where it
+/// is a `MissingAsset` / `ZoneWithoutPath` error). Joined to the piece root it
+/// used to become the piece directory, which `sampler.sfz` would load as a
+/// sample directory.
+#[test]
+fn blank_asset_and_zone_paths_stay_blank_when_resolved_against_the_piece() {
+    use muz_types::*;
+    let root = tempfile::tempdir().unwrap();
+    let blank_zone = SampleZoneSpec {
+        path: String::new(),
+        ..SampleZoneSpec::default()
+    };
+    let dev = DeviceInstanceSpec {
+        node_id: NodeId(1),
+        path: "t.instrument".into(),
+        spec: builtin_device_spec("sampler.zones").unwrap(),
+        param_values: vec![],
+        voice_mode: VoiceMode::Poly,
+        patch: None,
+        asset_path: Some(String::new()),
+        plugin_bundle_id: None,
+        extra: Some(Box::new(DeviceExtraSpec {
+            zones: vec![blank_zone.clone()],
+            kit: Some(KitSpec {
+                voices: vec![KitVoiceSpec {
+                    name: "kick".into(),
+                    midi_note: 36,
+                    source: KitVoiceSource::Sample(Box::new(blank_zone)),
+                    gain_db: 0.,
+                    pan_bias: 0.,
+                    choke_group: None,
+                }],
+            }),
+            ..Default::default()
+        })),
+    };
+    let resolved = muz_score::resolve_device_paths(&dev, root.path());
+    assert_eq!(resolved.asset_path.as_deref(), Some(""));
+    let extra = resolved.extra.unwrap();
+    assert_eq!(extra.zones[0].path, "");
+    match &extra.kit.unwrap().voices[0].source {
+        KitVoiceSource::Sample(zone) => assert_eq!(zone.path, ""),
+        other => panic!("{other:?}"),
+    }
+    // Non-blank relative paths that exist under the root still resolve.
+    std::fs::write(root.path().join("a.wav"), b"").unwrap();
+    assert_eq!(
+        muz_score::resolve_relative_asset(root.path(), "a.wav"),
+        root.path().join("a.wav").to_string_lossy()
+    );
+}
+
 #[test]
 fn every_catalogue_device_exports_exactly_under_strict() {
     // Devices added to the catalogue after the interchange layer was written

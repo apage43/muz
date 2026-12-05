@@ -46,6 +46,16 @@ pub enum KernelError {
         asset: PathBuf,
         kind: io::ErrorKind,
     },
+    /// A sample zone has an empty path. This is a mistake in the piece (for
+    /// example a derived zone table whose lookup came back empty), never a
+    /// missing pack. `zone` and `pad` index as in [`KernelError::ZoneLoad`].
+    #[error("`{path}`: sample zone {zone} of `{type_id}` has no path")]
+    ZoneWithoutPath {
+        path: String,
+        type_id: String,
+        pad: Option<usize>,
+        zone: usize,
+    },
     /// The compiled patch program is malformed.
     #[error("`{path}`: invalid patch program for `{type_id}` ({error:?})")]
     InvalidPatch {
@@ -80,6 +90,7 @@ impl KernelError {
             | Self::MissingAsset { path, .. }
             | Self::AssetLoad { path, .. }
             | Self::ZoneLoad { path, .. }
+            | Self::ZoneWithoutPath { path, .. }
             | Self::InvalidPatch { path, .. } => path,
         }
     }
@@ -143,6 +154,43 @@ fn zone_asset(path: &str) -> PathBuf {
     } else {
         samples::resolve(path)
     }
+}
+
+/// An empty path would resolve to the packs root and fail with whatever that
+/// directory happens to hold, so it is caught before any loading.
+fn blank(path: &str) -> bool {
+    path.trim().is_empty()
+}
+
+/// The first sample zone of a patch program, or of a kit pad, with no path.
+fn zone_without_path(
+    instance: &DeviceInstanceSpec,
+    pad: Option<usize>,
+    zones: &[SampleZoneSpec],
+) -> Result<(), KernelError> {
+    match zones.iter().position(|z| blank(&z.path)) {
+        Some(zone) => Err(KernelError::ZoneWithoutPath {
+            path: instance.path.clone(),
+            type_id: instance.spec.type_id.clone(),
+            pad,
+            zone,
+        }),
+        None => Ok(()),
+    }
+}
+
+fn kit_zones_without_path(instance: &DeviceInstanceSpec, spec: &KitSpec) -> Result<(), KernelError> {
+    for (pad, voice) in spec.voices.iter().enumerate() {
+        match &voice.source {
+            KitVoiceSource::Patch(patch) => {
+                zone_without_path(instance, Some(pad), &patch.sample_zones)?
+            }
+            KitVoiceSource::Sample(zone) => {
+                zone_without_path(instance, Some(pad), std::slice::from_ref(&**zone))?
+            }
+        }
+    }
+    Ok(())
 }
 
 fn patch_error(
@@ -299,6 +347,7 @@ pub fn instantiate_kernel(
 ) -> Result<Box<dyn AudioKernel>, KernelError> {
     let id = instance.node_id;
     if let Some(p) = &instance.patch {
+        zone_without_path(instance, None, &p.sample_zones)?;
         let mut k = PatchJitKernel::with_voice_mode(
             id,
             sample_rate,
@@ -320,13 +369,19 @@ pub fn instantiate_kernel(
         type_id: type_id.into(),
     })?;
     let extra = instance.extra.as_deref();
+    // A blank asset path counts as no asset: resolving it would load the packs
+    // root itself.
+    let given_asset = instance.asset_path.is_some();
     let asset = instance
         .asset_path
         .as_deref()
+        .filter(|path| !blank(path))
         .map(|path| samples::resolve(Path::new(path)));
     Ok(match type_id {
         "sampler.sfz" | "sampler.dir" => return sfz_kernel(device, instance, asset, sample_rate),
-        "sampler.clean_strat" if asset.is_some() => {
+        // `sampler.clean_strat` is the studio voicing only when no asset was
+        // written at all; a blank one is a missing asset.
+        "sampler.clean_strat" if given_asset => {
             return sfz_kernel(device, instance, asset, sample_rate);
         }
         "synth.studio" | "sampler.clean_strat" | "vocal.synth" => {
@@ -394,6 +449,7 @@ pub fn instantiate_kernel(
         "synth.kit" => {
             let empty = KitSpec::default();
             let spec = extra.and_then(|e| e.kit.as_ref()).unwrap_or(&empty);
+            kit_zones_without_path(instance, spec)?;
             let mut k = KitKernel::new(id, sample_rate, spec)
                 .map_err(|(pad, error)| kit_error(instance, spec, pad, error))?;
             for (idx, value) in values(device, instance).into_iter().enumerate() {
@@ -403,6 +459,7 @@ pub fn instantiate_kernel(
         }
         "sampler.zones" => {
             let zones = extra.map(|e| e.zones.clone()).unwrap_or_default();
+            zone_without_path(instance, None, &zones)?;
             let mut k = SampleZoneKernel::with_voice_mode(
                 id,
                 sample_rate,
