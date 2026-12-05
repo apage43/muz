@@ -142,6 +142,36 @@ pub fn lower_part_performed(
     })
 }
 
+/// Performs every part of `ws` and reports, per part, what [`lower_part_performed`] refused
+/// (errors) or changed without being asked (warnings). For `mz check`, which otherwise
+/// sees only the written score. The message names the part; there is no source span.
+pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_types::Diagnostic> {
+    use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
+    let file = ws.target_path.display().to_string();
+    let diagnostic = |code: &str, severity, part_id: &str, message: String| Diagnostic {
+        code: code.to_owned(),
+        severity,
+        file: file.clone(),
+        span: ByteSpan::default(),
+        message: format!("part `{part_id}`: {message}"),
+    };
+    let mut out = Vec::new();
+    for (part_id, part) in &ws.parts {
+        match lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine) {
+            Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
+                diagnostic(w.code(), DiagnosticSeverity::Warning, part_id, w.to_string())
+            })),
+            Err(e) => out.push(diagnostic(
+                e.code(),
+                DiagnosticSeverity::Error,
+                part_id,
+                e.to_string(),
+            )),
+        }
+    }
+    out
+}
+
 /// Voice slots a part may use at once unless a caller says otherwise: the number of
 /// voices the built-in instruments keep.
 pub const DEFAULT_MAX_VOICES: u16 = 16;

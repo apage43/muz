@@ -128,6 +128,34 @@ pub enum PerformWarning {
     },
 }
 
+impl PerformWarning {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ClampedAtStart { .. } => "W0358",
+            Self::VoiceStolen { .. } => "W0359",
+        }
+    }
+}
+
+impl std::fmt::Display for PerformWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClampedAtStart {
+                modifier, lost_s, ..
+            } => write!(
+                f,
+                "`{modifier}` moves a note {:.1} ms before the start of the piece; it starts at 0",
+                lost_s * 1000.0
+            ),
+            Self::VoiceStolen { at_s, .. } => write!(
+                f,
+                "more than {} notes sound at once; a held note is cut off at {at_s:.3} s",
+                crate::DEFAULT_MAX_VOICES
+            ),
+        }
+    }
+}
+
 /// Largest amount by which a timing push may be cut short at the start of the piece.
 /// A micro-timing push on the first downbeat saturates at time zero (and is reported as a
 /// [`PerformWarning`]); asking for more than this is a [`PerformError`].

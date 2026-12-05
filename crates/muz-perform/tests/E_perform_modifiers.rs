@@ -396,3 +396,23 @@ fn humanisation_of_a_note_depends_only_on_its_own_ids() {
     assert_eq!(family(&alone).len(), 2);
     assert_eq!(family(&alone), family(&crowded));
 }
+
+#[test]
+fn performance_problems_reach_check_as_diagnostics() {
+    use muz_types::DiagnosticSeverity::{Error, Warning};
+    let found = |with: &str| -> Vec<(String, muz_types::DiagnosticSeverity)> {
+        let ws = compile(&format!(
+            "piece diag\nmeter 4/4\ntempo 120bpm\nform a:1\npart lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with {with}\n}}\n"
+        ));
+        muz_perform::performance_diagnostics(&ws)
+            .into_iter()
+            .map(|d| {
+                assert!(d.message.starts_with("part `lead`: "), "{}", d.message);
+                (d.code, d.severity)
+            })
+            .collect()
+    };
+    assert!(found("pocket(4ms)").is_empty());
+    assert_eq!(found("pocket(-4ms)"), [("W0358".to_owned(), Warning)]);
+    assert_eq!(found("pocket(-1s)"), [("E0518".to_owned(), Error)]);
+}

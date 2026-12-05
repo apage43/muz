@@ -213,6 +213,21 @@ fn each_clause_is_scoped_to_its_declaration_and_occurrence() {
 }
 
 #[test]
+fn a_part_used_as_a_pattern_carries_its_clause_once_as_written() {
+    // `lead` is lowered once per occurrence of `a`; `echo` reuses it as a pattern value.
+    let src = format!(
+        "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with displace(5ms), displace(5ms)\n}}\npart echo : Poly = lead\n"
+    );
+    let ws = compile(&src);
+    let echo = &ws.part_performance["echo"];
+    assert_eq!(echo.scopes.len(), 1);
+    assert_eq!(
+        echo.scopes[0].modifiers,
+        vec![PerformModifier::Displace { offset_s: 0.005 }; 2]
+    );
+}
+
+#[test]
 fn shipped_examples_carry_each_with_clause_once_per_occurrence() {
     for (file, part, humanizes) in [
         ("centrifuge_band.mz", "drums_main", 6),

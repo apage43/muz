@@ -1363,10 +1363,15 @@ fn merge_part_pattern(map: &mut BTreeMap<String, PatternVal>, name: &str, chunk:
     let entry = map.entry(name.to_owned()).or_default();
     entry.notes.extend(chunk.notes);
     entry.gestures.extend(chunk.gestures);
-    for m in chunk.modifiers {
-        if !entry.modifiers.contains(&m) {
-            entry.modifiers.push(m);
-        }
+    // Every occurrence of one declaration brings the same clause; the part's pattern value
+    // carries it once. A clause written twice in a row stays as written.
+    let already = !chunk.modifiers.is_empty()
+        && entry
+            .modifiers
+            .windows(chunk.modifiers.len())
+            .any(|w| w == chunk.modifiers.as_slice());
+    if !already {
+        entry.modifiers.extend(chunk.modifiers);
     }
     entry.span_ticks = entry.span_ticks.max(chunk.span_ticks);
     entry.recompute_span();
