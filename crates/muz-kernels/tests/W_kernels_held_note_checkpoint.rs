@@ -215,9 +215,9 @@ fn W_kernels_held_notes_continue_from_every_built_in_kernels_checkpoint() {
 
 /// The sampler configurations the default sweep does not reach: a `sampler.clean_strat` playing
 /// an SFZ program (its per-voice studio envelope and filter), legato and mono voice modes, and a
-/// device pan ramp in progress across the cut.
+/// device pan ramp in progress across the cut, and a patch instrument.
 #[test]
-fn W_kernels_sampler_modes_continue_from_their_checkpoint() {
+fn W_kernels_sampler_modes_and_patches_continue_from_their_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let pan_ramp = vec![
         (
@@ -265,6 +265,32 @@ fn W_kernels_sampler_modes_continue_from_their_checkpoint() {
         device_instance(dir.path(), sampler_sfz::TYPE_ID, &[]),
         pan_ramp,
     ));
+    // A patch instrument: a saw through an ADSR, a voice per note.
+    let mut patch = device_instance(dir.path(), "synth.studio", &[]);
+    patch.patch = Some(PatchProgram {
+        name: "saw".into(),
+        state_f32_slots: 8,
+        ops: vec![
+            PatchOp::NoteFreq,
+            PatchOp::OscSaw {
+                state_slot: 0,
+                freq: 0,
+            },
+            PatchOp::EnvAdsr {
+                state_slot: 2,
+                attack_s: 0.05,
+                decay_s: 0.3,
+                sustain: 0.6,
+                release_s: 0.2,
+                one_shot: false,
+            },
+            PatchOp::Mul(1, 2),
+        ],
+        out_left: 3,
+        out_right: 3,
+        ..PatchProgram::default()
+    });
+    cases.push(("patch instrument", patch, vec![]));
     let mut wrong = Vec::new();
     for (name, spec, extra) in cases {
         let name = format!("{name} {:?}", spec.voice_mode);

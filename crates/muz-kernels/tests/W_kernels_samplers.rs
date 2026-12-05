@@ -328,6 +328,48 @@ fn W_kernels_sfz_errors_name_the_missing_sample_and_the_malformed_include() {
     );
 }
 
+/// A region in an included articulation file whose sample is not installed: the error names
+/// the sample and the included file and line of its region (not the top-level program), it
+/// counts as a missing external asset, and `sampler.clean_strat` reports it the same way.
+#[test]
+fn W_kernels_a_missing_sample_in_an_included_file_names_that_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write_tone(dir.path(), "a.wav", 261.63);
+    std::fs::write(
+        dir.path().join("arts.sfz"),
+        "// articulation\n<group> ampeg_release=0.2\n<region> sample=a.wav key=60\n\
+         <region>\nsample=not_installed.wav\nkey=62\n",
+    )
+    .unwrap();
+    let main = dir.path().join("main.sfz");
+    std::fs::write(&main, "<control> set_cc1=90\n#include \"arts.sfz\"\n").unwrap();
+    for type_id in ["sampler.sfz", "sampler.clean_strat"] {
+        let err = instantiate_kernel(&with_asset(type_id, &main, &[]), RATE)
+            .err()
+            .unwrap_or_else(|| panic!("{type_id}: loaded with a missing sample"));
+        let KernelError::SfzLoad { program, error, .. } = &err else {
+            panic!("{type_id}: {err:?}");
+        };
+        let SfzLoadError::Sample(sample) = &**error else {
+            panic!("{type_id}: {err:?}");
+        };
+        assert_eq!(program, &main);
+        assert!(sample.sample.ends_with("not_installed.wav"), "{sample:?}");
+        assert!(
+            sample
+                .region_file
+                .as_deref()
+                .is_some_and(|f| f.ends_with("arts.sfz")),
+            "{sample:?}"
+        );
+        assert_eq!(sample.region_line, 4);
+        assert!(err.is_missing_external_asset(), "{type_id}: {err:?}");
+        // The static profile reads the program without decoding: it does not fail.
+        let profile = instrument_profile(&with_asset(type_id, &main, &[])).unwrap();
+        assert!(profile.coverage.unwrap().answers(62., 0.8));
+    }
+}
+
 #[test]
 fn W_kernels_keyswitch_program_with_included_articulations_plays_each() {
     // Each articulation is its own program file with `<control>` and `<group>` headers, pulled
