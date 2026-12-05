@@ -2149,6 +2149,10 @@ fn source_location(file: &str, byte_offset: usize) -> (usize, usize, Option<Stri
 mod W_render_cli_tests;
 
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod W_render_agreement_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use muz_render::apply_extra_sends_and_bus_pan;
