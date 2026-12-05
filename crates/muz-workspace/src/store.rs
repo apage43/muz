@@ -1237,19 +1237,38 @@ impl CollaborationStore {
                 }
             );
         }
-        let narrowed = self.track_param_files(files, target.as_ref(), change, &edits);
-        self.resolve_in(files, target.as_ref(), change, edits, narrowed.as_deref())
+        if let Some(narrowed) = self.track_param_files(files, target.as_ref(), change, &edits) {
+            // The narrowed compile is a shortcut, not a different verdict: a part file that
+            // does not compile on its own (it leans on another file in a way only the whole
+            // piece resolves) goes through the general resolution, which decides.
+            match self.resolve_in(
+                files,
+                target.as_ref(),
+                change,
+                edits.clone(),
+                Some(&narrowed),
+            ) {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<StoreError>(),
+                        Some(StoreError::BaseDoesNotCompile { .. })
+                    ) => {}
+                resolved => return resolved,
+            }
+        }
+        self.resolve_in(files, target.as_ref(), change, edits, None)
     }
 
     /// The file declaring the track each mutation edits a parameter of, when every mutation of
-    /// `change` is such an edit, the file sits beside a `spine.mz`, and it is the only file in the
-    /// tree declaring that name and one the target loads, so that it is the file the general
-    /// resolution would pick. A part file of a spine-first piece sees only the spine and its own
-    /// imports, and such an edit replaces or inserts one literal in one track declaration, which
-    /// no other part file can observe: it is resolved and validated against the spine and that
-    /// file alone (`compile_target` of the file) instead of compiling the whole piece twice. Bus
-    /// edits need every track feeding the bus, and `let`s and patches can be used anywhere, so
-    /// they never narrow.
+    /// `change` is such an edit, the file is a part file beside a `spine.mz` (not the spine
+    /// itself), and it is the only file in the tree declaring that name and one the target loads,
+    /// so that it is the file the general resolution would pick. A part file of a spine-first
+    /// piece sees only the spine and its own imports, and such an edit replaces or inserts one
+    /// literal in one track declaration, which no other part file can observe: it is resolved and
+    /// validated against the spine and that file alone (`compile_target` of the file) instead of
+    /// compiling the whole piece twice. Bus edits need every track feeding the bus, `let`s and
+    /// patches can be used anywhere, and the spine alone does not see the other files'
+    /// declarations, so those never narrow.
     fn track_param_files(
         &self,
         files: &[(PathBuf, Vec<u8>)],
@@ -1282,6 +1301,11 @@ impl CollaborationStore {
                 if !muz_score::lens::declares_anchor(&parsed.file, mutation) {
                     continue;
                 }
+                // The spine compiled alone is the piece's root, not a part file: it does not see
+                // the parts and buses the other files declare.
+                if rel.file_name().is_some_and(|n| n == "spine.mz") {
+                    return None;
+                }
                 let only_tracks = parsed.file.items.iter().all(|item| match item {
                     Item::Bus(d) => d.name.name != anchor,
                     Item::Patch(d) => d.name.name != anchor,
@@ -1301,11 +1325,7 @@ impl CollaborationStore {
             let dir = file.parent().unwrap_or(Path::new(""));
             let loaded = match target {
                 None => true,
-                Some(t) if t.extension().is_some_and(|e| e == "mz") => {
-                    t == file
-                        || (file.file_name().is_some_and(|n| n == "spine.mz")
-                            && t.parent() == Some(dir))
-                }
+                Some(t) if t.extension().is_some_and(|e| e == "mz") => t == file,
                 Some(t) => t == dir,
             };
             if !loaded {
@@ -1564,3 +1584,8 @@ mod W_desk_store;
 #[allow(non_snake_case)]
 #[path = "W_desk_apply_time.rs"]
 mod W_desk_apply_time;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "W_desk_store_verify.rs"]
+mod W_desk_store_verify;
