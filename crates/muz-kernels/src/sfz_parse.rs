@@ -12,8 +12,34 @@ pub(super) struct SourceRegion {
     pub path: PathBuf,
     pub ops: Opcodes,
     pub group_id: usize,
+    /// The `<region>` header (or, for directory programs, the sample file) it was read from.
+    pub origin: SourceLine,
+}
+/// A place in SFZ source: file (`None` for inline text), one-based line (0 when the error is
+/// not tied to a line) and the text found there.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SourceLine {
+    pub path: Option<PathBuf>,
+    pub line: usize,
+    pub text: String,
+}
+impl SourceLine {
+    /// A located error at this place; `text` is the offending source text.
+    pub(super) fn error(&self, kind: SfzParseErrorKind, text: impl Into<String>) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            SfzParseError {
+                kind,
+                path: self.path.clone(),
+                line: self.line,
+                text: text.into(),
+            },
+        )
+    }
 }
 pub(super) struct Program {
+    /// The file or directory the program was loaded from; `None` for inline text.
+    pub source: Option<PathBuf>,
     pub regions: Vec<SourceRegion>,
     pub cc: [Option<f32>; 128],
     pub labels: BTreeMap<u8, String>,
@@ -23,6 +49,7 @@ impl Default for Program {
     fn default() -> Self {
         let cc = [None; 128];
         Self {
+            source: None,
             regions: vec![],
             cc,
             labels: BTreeMap::new(),
@@ -43,8 +70,11 @@ pub enum SfzParseErrorKind {
     IncludeCycle,
     /// A `<region>` without a `sample` opcode.
     MissingSample,
-    /// A `<control>` or `<curve>` value that is not a number in range.
+    /// An opcode value that is not valid for its opcode: a `<control>` or `<curve>` number, or
+    /// a region opcode (key name, loop mode, trigger, controller route and the like).
     BadValue,
+    /// A program, or a sample directory, that defines no playable region.
+    NoRegions,
     /// A `/*` comment that is never closed.
     UnterminatedComment,
     /// More than 64 MiB of source text or 65,536 regions.
@@ -58,9 +88,12 @@ pub struct SfzParseError {
     pub kind: SfzParseErrorKind,
     /// The file being read; `None` for inline program text.
     pub path: Option<PathBuf>,
-    /// One-based line number within `path`.
+    /// One-based line number within `path`; for a region opcode value error, the line of the
+    /// `<region>` header (the opcode may be inherited from an enclosing header). 0 when the
+    /// error is not tied to a line.
     pub line: usize,
-    /// The offending source line, comments stripped.
+    /// The offending source text, comments stripped: the line, or the `opcode=value` pair (or
+    /// the compiler's message naming it) for an opcode value error.
     pub text: String,
 }
 
@@ -75,6 +108,7 @@ impl std::fmt::Display for SfzParseError {
             SfzParseErrorKind::BadValue => "invalid value",
             SfzParseErrorKind::UnterminatedComment => "unterminated comment",
             SfzParseErrorKind::TooLarge => "program too large",
+            SfzParseErrorKind::NoRegions => "no regions",
         };
         let path = self
             .path
@@ -283,7 +317,8 @@ struct Parser<'a> {
     file: Option<PathBuf>,
     line: usize,
     text: String,
-    region_line: (usize, String),
+    /// The most recent section header, for errors raised when its section closes.
+    header: SourceLine,
 }
 impl Parser<'_> {
     fn error(&self, kind: SfzParseErrorKind) -> io::Error {
@@ -309,8 +344,8 @@ impl Parser<'_> {
         if self.section == "<region>" {
             let ops = std::mem::take(&mut self.levels[3]);
             let Some(sample) = ops.get("sample") else {
-                let (line, text) = &self.region_line;
-                return Err(self.error_at(SfzParseErrorKind::MissingSample, *line, text));
+                let header = &self.header;
+                return Err(header.error(SfzParseErrorKind::MissingSample, header.text.clone()));
             };
             let path = if sample == "*silence" {
                 PathBuf::new()
@@ -324,19 +359,22 @@ impl Parser<'_> {
                 path,
                 ops,
                 group_id: self.group_id,
+                origin: self.header.clone(),
             });
         } else if self.section == "<curve>" {
-            let id = self
-                .curve
-                .remove("curve_index")
+            // Curve errors surface when the next header closes the section: name the `<curve>`.
+            let bad = |text: String| self.header.error(SfzParseErrorKind::BadValue, text);
+            let index = self.curve.remove("curve_index");
+            let id = index
+                .as_deref()
                 .and_then(|v| v.parse().ok())
-                .ok_or_else(|| self.error(SfzParseErrorKind::BadValue))?;
+                .ok_or_else(|| bad(format!("curve_index={}", index.as_deref().unwrap_or(""))))?;
             let mut points = BTreeMap::from([(0usize, 0f32), (127, 1.)]);
             for (k, v) in std::mem::take(&mut self.curve) {
                 if let Some(n) = k.strip_prefix('v') {
                     let point = n.parse::<usize>().ok().zip(v.parse::<f32>().ok());
                     let Some((i, v)) = point.filter(|&(i, v)| i <= 127 && v.is_finite()) else {
-                        return Err(self.error(SfzParseErrorKind::BadValue));
+                        return Err(bad(format!("{k}={v}")));
                     };
                     points.insert(i, v);
                 }
@@ -376,6 +414,7 @@ impl Parser<'_> {
             self.line,
             std::mem::take(&mut self.text),
         );
+        self.line = 0;
         self.source(&text, p.parent().unwrap_or(self.root))?;
         (self.file, self.line, self.text) = outer;
         self.stack.remove(&identity);
@@ -460,9 +499,11 @@ impl Parser<'_> {
                 if token.starts_with('<') {
                     self.finish()?;
                     self.section = token.to_ascii_lowercase();
-                    if self.section == "<region>" {
-                        self.region_line = (self.line, self.text.clone());
-                    }
+                    self.header = SourceLine {
+                        path: self.file.clone(),
+                        line: self.line,
+                        text: self.text.clone(),
+                    };
                     if let Some(n) = self.level() {
                         if n < 3 {
                             self.group_id += 1;
@@ -545,7 +586,7 @@ pub(super) fn parse(
         file: None,
         line: 0,
         text: String::new(),
-        region_line: (0, String::new()),
+        header: SourceLine::default(),
     };
     if let Some(path) = path {
         p.file(path)?
@@ -553,6 +594,7 @@ pub(super) fn parse(
         p.source(text, root)?
     }
     p.finish()?;
+    p.program.source = path.map(Path::to_path_buf);
     Ok(p.program)
 }
 pub(super) fn directory(dir: &Path) -> io::Result<Program> {
@@ -591,6 +633,10 @@ pub(super) fn directory(dir: &Path) -> io::Result<Program> {
             regions.push(SourceRegion {
                 path: path.clone(),
                 group_id: start,
+                origin: SourceLine {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                },
                 ops: [
                     ("pitch_keycenter", root as u32),
                     ("lokey", low as u32),
@@ -607,6 +653,7 @@ pub(super) fn directory(dir: &Path) -> io::Result<Program> {
         start = end;
     }
     Ok(Program {
+        source: Some(dir.to_path_buf()),
         regions,
         ..Default::default()
     })

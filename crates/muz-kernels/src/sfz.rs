@@ -2,7 +2,7 @@ use crate::mono::{HeldNotes, expression_events, is_mono, overlap_glide_frames};
 use crate::{
     engine::{Engine, Unit},
     samples::{self, Stereo},
-    sfz_parse::{self, Opcodes, Program},
+    sfz_parse::{self, Opcodes, Program, SfzParseErrorKind},
 };
 use dsp::{RegionDsp, VoiceDsp};
 use muz_types::*;
@@ -82,10 +82,12 @@ enum Off {
 #[derive(Default)]
 struct Gates(Vec<(usize, f32, f32)>);
 impl Gates {
-    fn compile(op: &Opcodes, prefix: &str) -> io::Result<Self> {
+    /// Errors name the offending `opcode=value`.
+    fn compile(op: &Opcodes, prefix: &str) -> Result<Self, String> {
         let mut gates = BTreeMap::new();
-        for (k, v) in op {
-            let Some(k) = k.strip_prefix(prefix) else {
+        for (opcode, v) in op {
+            let bad = || format!("{opcode}={v}");
+            let Some(k) = opcode.strip_prefix(prefix) else {
                 continue;
             };
             let (suffix, low) = if let Some(n) = k.strip_prefix("locc") {
@@ -95,19 +97,21 @@ impl Gates {
             } else {
                 continue;
             };
-            let n: usize = suffix.parse().map_err(|_| invalid())?;
+            let n: usize = suffix.parse().map_err(|_| bad())?;
             if n >= 128 {
-                return Err(invalid());
+                return Err(bad());
             }
             let entry = gates.entry(n).or_insert((0., 1.));
-            let v = number(v)? / 127.;
+            let v = number(v).map_err(|_| bad())? / 127.;
             if low { entry.0 = v } else { entry.1 = v }
         }
-        if gates
-            .values()
-            .any(|&(lo, hi)| lo < 0. || hi > 1. || lo > hi)
+        if let Some((n, _)) = gates
+            .iter()
+            .find(|&(_, &(lo, hi))| lo < 0. || hi > 1. || lo > hi)
         {
-            return Err(invalid());
+            let get = |k: String| op.get(&k).map_or(String::new(), |v| format!("{k}={v}"));
+            let (lo, hi) = (get(format!("{prefix}locc{n}")), get(format!("{prefix}hicc{n}")));
+            return Err(format!("{lo} {hi}").trim().to_string());
         }
         Ok(Self(
             gates.into_iter().map(|(n, (lo, hi))| (n, lo, hi)).collect(),
@@ -354,8 +358,15 @@ impl SfzKernel {
         legacy: bool,
         mode: VoiceMode,
     ) -> io::Result<Self> {
-        if rate < 3 || program.regions.is_empty() {
+        if rate < 3 {
             return Err(invalid());
+        }
+        if program.regions.is_empty() {
+            let source = sfz_parse::SourceLine {
+                path: program.source.clone(),
+                ..Default::default()
+            };
+            return Err(source.error(SfzParseErrorKind::NoRegions, ""));
         }
         // Preserve first-use sample indices regardless of decoder completion order.
         let mut paths = HashMap::new();
@@ -379,19 +390,20 @@ impl SfzKernel {
         for source in program.regions {
             let op = source.ops;
             let path = source.path;
+            let origin = source.origin;
+            // Opcode value errors name the region header and the offending `opcode=value`.
+            let located = |text: String| origin.error(SfzParseErrorKind::BadValue, text);
+            let bad = |k: &str| located(format!("{k}={}", op.get(k).map_or("", String::as_str)));
             let sample = paths[&path];
             let meta = metadata[sample];
             let len = samples[sample].1.len();
             let get = |k: &str, d: &'static str| op.get(k).map_or(d, String::as_str);
-            let num = |k: &str, d: f32| op.get(k).map_or(Ok(d), |s| number(s));
-            let int = |k: &str, d: u32| {
-                op.get(k)
-                    .map_or(Ok(d), |s| s.parse().map_err(|_| invalid()))
-            };
+            let num = |k: &str, d: f32| op.get(k).map_or(Ok(d), |s| number(s).map_err(|_| bad(k)));
+            let int = |k: &str, d: u32| op.get(k).map_or(Ok(d), |s| s.parse().map_err(|_| bad(k)));
             let key = |k: &str| {
                 op.get(k)
                     .filter(|v| v.as_str() != "-1")
-                    .map(|s| sfz_parse::key(s).ok_or_else(invalid))
+                    .map(|s| sfz_parse::key(s).ok_or_else(|| bad(k)))
                     .transpose()
             };
             let fixed = key("key")?;
@@ -403,10 +415,10 @@ impl SfzKernel {
                 key("pitch_keycenter")?.or(fixed).unwrap_or(60)
             };
             if high < low {
-                return Err(invalid());
+                return Err(located(format!("lokey={low} hikey={high}")));
             }
             let index = regions.len() as u32;
-            let on = Gates::compile(&op, "on_")?;
+            let on = Gates::compile(&op, "on_").map_err(&located)?;
             if on.0.is_empty() {
                 for k in low..=high {
                     if get("key", "") == "-1" || get("hikey", "") == "-1" {
@@ -453,7 +465,7 @@ impl SfzKernel {
                 "loop_sustain" => Loop::Sustain,
                 "one_shot" => Loop::Once,
                 "no_loop" => Loop::None,
-                _ => return Err(invalid()),
+                _ => return Err(bad("loop_mode")),
             };
             let trigger = match get("trigger", "attack") {
                 "attack" => Trigger::Attack,
@@ -461,7 +473,7 @@ impl SfzKernel {
                 "legato" => Trigger::Legato,
                 "release" => Trigger::Release,
                 "release_key" => Trigger::ReleaseKey,
-                _ => return Err(invalid()),
+                _ => return Err(bad("trigger")),
             };
             let off = match get("off_mode", "fast") {
                 "fast"
@@ -472,7 +484,7 @@ impl SfzKernel {
                 "fast" => Off::Fast,
                 "normal" => Off::Normal,
                 "time" => Off::Time,
-                _ => return Err(invalid()),
+                _ => return Err(bad("off_mode")),
             };
             // Sample selection does not affect the compiled per-voice signal chain.
             let config: Opcodes = op
@@ -512,16 +524,18 @@ impl SfzKernel {
                 dsp.clone()
             } else {
                 let dsp = Arc::new(
-                    RegionDsp::compile_with_curves(&config, &program.curves)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    RegionDsp::compile_with_curves(&config, &program.curves).map_err(&located)?,
                 );
                 configs.insert(config, dsp.clone());
                 dsp
             };
             let length = int("seq_length", 1)?;
             let position = int("seq_position", 1)?;
-            if length == 0 || position == 0 {
-                return Err(invalid());
+            if length == 0 {
+                return Err(bad("seq_length"));
+            }
+            if position == 0 {
+                return Err(bad("seq_position"));
             }
             let next = scopes.len();
             let scope = *scopes.entry((source.group_id, length)).or_insert(next);
@@ -532,13 +546,13 @@ impl SfzKernel {
                 track: num("pitch_keytrack", 100.)? as f64 / 100.,
                 transpose: num("transpose", 0.)? as f64 + num("tune", 0.)? as f64 / 100.,
                 offset: dsp::Param::compile(&op, "offset", 0., &program.curves)
-                    .map_err(io::Error::other)?,
+                    .map_err(&located)?,
                 polyphony: int("polyphony", u32::MAX)?.max(1) as usize,
                 note_polyphony: int("note_polyphony", u32::MAX)?.max(1) as usize,
                 sustain_cc: usize::try_from(int("sustain_cc", 64)?)
                     .ok()
                     .filter(|&cc| cc < 128)
-                    .ok_or_else(invalid)?,
+                    .ok_or_else(|| bad("sustain_cc"))?,
                 end,
                 loops,
                 mode,
@@ -554,7 +568,7 @@ impl SfzKernel {
                 off,
                 off_time: num("off_time", 0.006)?.max(0.) as f64,
                 delay: dsp::Param::compile(&op, "delay", 0., &program.curves)
-                    .map_err(io::Error::other)?,
+                    .map_err(&located)?,
                 delay_random: num("delay_random", 0.)? as f64,
                 amp_random: num("amp_random", 0.)?,
                 pitch_random: num("pitch_random", 0.)? as f64,
@@ -563,7 +577,7 @@ impl SfzKernel {
                 previous: key("sw_previous")?,
                 up: key("sw_up")?,
                 down: key("sw_down")?,
-                gates: Gates::compile(&op, "")?,
+                gates: Gates::compile(&op, "").map_err(&located)?,
                 on,
                 rt_decay: num("rt_decay", 0.)?,
                 bend: [

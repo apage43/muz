@@ -223,6 +223,70 @@ fn E_kernels_dsp_sfz_parse_errors_are_located() {
     );
 }
 
+fn parse_error(err: std::io::Error) -> SfzParseError {
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<SfzParseError>())
+        .cloned()
+        .unwrap_or_else(|| panic!("untyped error: {err}"))
+}
+
+#[test]
+fn E_kernels_dsp_sfz_region_value_errors_name_file_line_and_opcode() {
+    use SfzParseErrorKind::*;
+    let dir = tempfile::tempdir().unwrap();
+    write_sine(dir.path(), "a.wav", 440., 0.1);
+    let load = |articulation: &str| {
+        std::fs::write(dir.path().join("art.sfz"), articulation).unwrap();
+        std::fs::write(
+            dir.path().join("master.sfz"),
+            "<global> sw_last=c2\n#include \"art.sfz\"\n\n<global> sw_last=d2\n<region> sample=a.wav\n",
+        )
+        .unwrap();
+        let err = SfzKernel::from_path(NodeId(1), RATE, &dir.path().join("master.sfz"))
+            .err()
+            .expect("load must fail");
+        parse_error(err)
+    };
+    let in_articulation = |e: &SfzParseError| e.path.as_ref().unwrap().ends_with("art.sfz");
+    // A region opcode value the sampler cannot play, in an included file.
+    let e = load("<group>\nampeg_release=0.1\n<region>\nsample=a.wav loop_mode=forever\n");
+    assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 3, "loop_mode=forever"));
+    assert!(in_articulation(&e), "{e}");
+    // Inherited from the group header: the region that uses it is named.
+    let e = load("<group> trigger=bogus\n\n<region> sample=a.wav\n");
+    assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 3, "trigger=bogus"));
+    assert!(in_articulation(&e), "{e}");
+    for (opcode, text) in [
+        ("lokey=x9", "lokey=x9"),
+        ("seq_length=0", "seq_length=0"),
+        ("locc1=loud", "locc1=loud"),
+        ("lokey=70 hikey=60", "lokey=70 hikey=60"),
+    ] {
+        let e = load(&format!("<region> sample=a.wav {opcode}\n"));
+        assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 1, text));
+        assert!(in_articulation(&e), "{e}");
+    }
+    // A missing sample opcode in the included file's last region is reported in that file even
+    // though the master's next header is what closes the region.
+    let e = load("<group>\n\n<region> lokey=60\n");
+    assert_eq!((e.kind, e.line), (MissingSample, 3));
+    assert!(in_articulation(&e), "{e}");
+    // Curve errors name the curve header.
+    let e = load("<curve>\ncurve_index=7\nv064=loud\n<region> sample=a.wav\n");
+    assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 1, "v064=loud"));
+    assert!(in_articulation(&e), "{e}");
+
+    // A program without regions, and a directory without root-named samples, are typed.
+    let err = SfzKernel::from_text(NodeId(1), RATE, "<control> set_cc1=10", dir.path())
+        .err()
+        .unwrap();
+    assert_eq!(parse_error(err).kind, NoRegions);
+    let empty = tempfile::tempdir().unwrap();
+    let err = SfzKernel::from_path(NodeId(1), RATE, empty.path()).err().unwrap();
+    let e = parse_error(err);
+    assert_eq!((e.kind, e.path.as_deref()), (NoRegions, Some(empty.path())));
+}
+
 fn lane(offset: u32, slot: u16, lane: u16, value: f32) -> GestureEvent {
     GestureEvent {
         sample_offset: offset,
