@@ -31,6 +31,9 @@ use std::{
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Worker jobs: the daemon's worker timeout (300 s) plus a margin.
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(330);
+/// `Render` jobs: the daemon's render-job limit plus a margin.
+pub const DEFAULT_RENDER_TIMEOUT: Duration =
+    Duration::from_secs(crate::worker::DEFAULT_RENDER_JOB_TIMEOUT.as_secs() + 30);
 const IN_PROCESS_CONNECTION: ConnectionId = 0;
 
 #[derive(Debug, thiserror::Error)]
@@ -179,12 +182,17 @@ pub struct ClientConfig {
     pub socket: PathBuf,
     /// Control requests (leases, collaboration records).
     pub request_timeout: Duration,
-    /// Renders, checks, gate runs and plugin scans.
+    /// Checks, gate runs, plugin scans and `RenderTarget` renders.
     pub job_timeout: Duration,
+    /// `Render` jobs.
+    pub render_timeout: Duration,
     /// Extra attempts after a transport failure, for requests that are safe to repeat.
     pub retries: u32,
     /// Stable identity of this client; `None` picks a random one per session.
     pub client_id: Option<u64>,
+    /// Who this client is (`mz apply (pid 4242)`); the daemon names it to clients its leases
+    /// refuse.
+    pub label: Option<String>,
 }
 impl ClientConfig {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
@@ -192,8 +200,10 @@ impl ClientConfig {
             socket: socket.into(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             job_timeout: DEFAULT_JOB_TIMEOUT,
+            render_timeout: DEFAULT_RENDER_TIMEOUT,
             retries: 2,
             client_id: None,
+            label: None,
         }
     }
 }
@@ -264,6 +274,17 @@ pub struct Session {
     next_op: u64,
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("daemon", &self.is_daemon())
+            .field("client_id", &self.client_id)
+            .field("root", &self.root)
+            .field("fallback", &self.fallback)
+            .finish_non_exhaustive()
+    }
+}
+
 fn random_u64() -> u64 {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u32(std::process::id());
@@ -286,11 +307,13 @@ fn hello(
     conn: &mut DaemonClient,
     socket: &Path,
     client_id: u64,
+    label: Option<String>,
     timeout: Duration,
 ) -> Result<DaemonInfo, ClientError> {
     let request = DaemonRequest::Hello {
         client_id,
         protocol: DAEMON_PROTOCOL_VERSION,
+        label,
     };
     let mismatch = |daemon| ClientError::ProtocolMismatch {
         socket: socket.to_owned(),
@@ -335,7 +358,7 @@ pub fn probe(socket: &Path, timeout: Duration) -> Result<Option<DaemonInfo>, Cli
         Err(ClientError::NotRunning { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    hello(&mut conn, socket, random_u64(), timeout).map(Some)
+    hello(&mut conn, socket, random_u64(), None, timeout).map(Some)
 }
 
 /// Reads the telemetry region in `runtime_dir` (default `$XDG_RUNTIME_DIR/mz`).
@@ -350,6 +373,8 @@ fn request_name(request: &DaemonRequest) -> &'static str {
         DaemonRequest::RunGates { .. } => "RunGates",
         DaemonRequest::RenderTarget { .. } => "RenderTarget",
         DaemonRequest::ScanPlugins { .. } => "ScanPlugins",
+        DaemonRequest::Render(_) => "Render",
+        DaemonRequest::InspectPlugin { .. } => "InspectPlugin",
         _ => "request",
     }
 }
@@ -364,6 +389,7 @@ fn retry_safe(request: &DaemonRequest) -> bool {
             | CheckTarget { .. }
             | RunGates { .. }
             | ScanPlugins { .. }
+            | InspectPlugin { .. }
             | ListCollaborationRecords
             | RecordNote { .. }
             | RecordRequest { .. }
@@ -427,6 +453,7 @@ impl Session {
         let request = DaemonRequest::Hello {
             client_id: session.client_id,
             protocol: DAEMON_PROTOCOL_VERSION,
+            label: session.config.label.clone(),
         };
         if let DaemonResponse::Welcome { revision, .. } = session.call_once(&request)? {
             session.revision = revision;
@@ -469,6 +496,7 @@ impl Session {
                 &mut conn,
                 socket,
                 self.client_id,
+                self.config.label.clone(),
                 self.config.request_timeout,
             ) {
                 Err(ClientError::Daemon {
@@ -489,7 +517,9 @@ impl Session {
         Ok(())
     }
     fn timeout_for(&self, request: &DaemonRequest) -> Duration {
-        if crate::daemon::is_worker_job(request) {
+        if matches!(request, DaemonRequest::Render(_)) {
+            self.config.render_timeout
+        } else if crate::daemon::is_worker_job(request) {
             self.config.job_timeout
         } else {
             self.config.request_timeout

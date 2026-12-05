@@ -5,6 +5,9 @@ use muz_gates::{
 };
 use muz_kernels::write_wav_stereo;
 use muz_perform::{allocate_voices, lower_part};
+use muz_proto::{
+    JobContext, JobWarning, PluginInspection, PluginParamInfo, RenderFailure, RenderJob,
+};
 use muz_render::{
     Checkpoints, DEFAULT_SAMPLE_RATE, PrepareOptions, PreparedRender, RenderError, RenderOutput,
     RenderRequest, RenderWarning, SectionMode, Selection, VocalFallback, VocalPolicy,
@@ -37,6 +40,10 @@ fn execute_with(
     checkpoints: &Checkpoints,
 ) -> Result<DaemonResponse> {
     let (path, section, preview, fresh) = match &req {
+        DaemonRequest::Render(job) => return render_job(root, job),
+        DaemonRequest::InspectPlugin { reference, context } => {
+            return inspect_plugin_job(reference, context);
+        }
         DaemonRequest::ScanPlugins { search_dirs } => {
             return Ok(DaemonResponse::PluginScanCompleted {
                 discovered_count: muz_plugins::scan_plugin_paths(
@@ -178,6 +185,112 @@ fn execute_with(
         frames: left.len() as u64,
         sample_rate: DEFAULT_SAMPLE_RATE,
     })
+}
+
+/// A `Render` job: the request the client would have run in-process, on the same sources,
+/// with the same preparation as `mz render` / `mz stems` / `mz check --audio`. The captured
+/// audio goes into the job's capture directory.
+fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
+    let root = root.canonicalize()?;
+    crate::attach::enter_job_context(&job.context)?;
+    let (_, ws) = crate::CollaborationStore::open(&root)?.compile_snapshot(Path::new(&job.path))?;
+    let digest = crate::attach::source_digest(&ws);
+    if digest != job.source_digest {
+        return Ok(DaemonResponse::Error {
+            code: ErrorCode::SourcesChanged.as_str().into(),
+            message: format!(
+                "the worker read sources with digest {digest}, the client compiled {}",
+                job.source_digest
+            ),
+        });
+    }
+    let mut topology = ensure_renderable_topology(&ws);
+    if let Some(tail) = job.tail_s {
+        topology.spine.tail_s = Some(tail);
+    }
+    let options = PrepareOptions {
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        offline: true,
+        vocals: crate::attach::vocal_policy(job),
+        audition: false,
+        ..Default::default()
+    };
+    let mut prepared = match PreparedRender::prepare(&ws, topology, &options) {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(render_failure(&ws, &error, Vec::new())),
+    };
+    let mut warnings: Vec<JobWarning> = prepared
+        .warnings
+        .iter()
+        .map(crate::attach::job_warning)
+        .collect();
+    let output = match prepared.render(&crate::attach::render_request(job)) {
+        Ok(output) => output,
+        Err(error) => return Ok(render_failure(&ws, &error, warnings)),
+    };
+    drop(prepared);
+    warnings.extend(output.warnings.iter().map(crate::attach::job_warning));
+    let captures = crate::attach::write_captures(Path::new(&job.capture_dir), &output, warnings)?;
+    Ok(DaemonResponse::Rendered(captures))
+}
+
+/// The answer to a render job the pipeline refused. A refused patch program carries the
+/// diagnostic at the expression it came from, as `mz render` shows it in-process.
+fn render_failure(
+    ws: &muz_score::CompiledWorkspace,
+    error: &RenderError,
+    warnings: Vec<JobWarning>,
+) -> DaemonResponse {
+    let mut diagnostics = Vec::new();
+    if let RenderError::Device(muz_kernels::KernelError::InvalidPatch { type_id, error, .. }) =
+        error
+        && let Some(compiled) = type_id
+            .strip_prefix("patch.")
+            .and_then(|id| ws.patches.get(id))
+    {
+        diagnostics.push(compiled.engine_rejection(error.op(), &format!("{error:?}")));
+    }
+    DaemonResponse::RenderFailed(RenderFailure {
+        code: error.code().to_owned(),
+        message: error.to_string(),
+        warnings,
+        failed_check: error.as_failed_check(None),
+        diagnostics,
+    })
+}
+
+/// An `InspectPlugin` job: resolves and loads the plugin as `mz devices inspect` does.
+fn inspect_plugin_job(reference: &str, context: &JobContext) -> Result<DaemonResponse> {
+    crate::attach::enter_job_context(context)?;
+    let failed = |code: ErrorCode, error: muz_plugins::PluginError| DaemonResponse::Error {
+        code: code.as_str().into(),
+        message: error.to_string(),
+    };
+    let resolved = match muz_plugins::resolve_plugin(reference) {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(failed(ErrorCode::PluginResolve, error)),
+    };
+    let params = match muz_plugins::inspect_plugin_params(reference) {
+        Ok(params) => params,
+        Err(error) => return Ok(failed(ErrorCode::PluginInspect, error)),
+    };
+    Ok(DaemonResponse::PluginInspected(PluginInspection {
+        path: resolved.path.display().to_string(),
+        format: format!("{:?}", resolved.format),
+        plugin_id: resolved.plugin_id,
+        params: params
+            .into_iter()
+            .map(|p| PluginParamInfo {
+                id: p.id,
+                name: p.name,
+                module: p.module,
+                min: p.min,
+                max: p.max,
+                default: p.default,
+                is_stepped: p.is_stepped,
+            })
+            .collect(),
+    }))
 }
 
 #[cfg(test)]

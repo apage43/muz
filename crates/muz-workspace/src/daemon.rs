@@ -102,8 +102,16 @@ pub enum ErrorCode {
     /// The worker answered with something that is not a response frame.
     WorkerProtocol,
     WorkerSpawn,
+    /// The client went away while its job ran; the worker was stopped.
+    WorkerCancelled,
     /// The job ran and returned an error (compile error, missing file, ...).
     TargetFailed,
+    /// A render job's sources differ from the ones its client compiled.
+    SourcesChanged,
+    /// An external plugin alias or path could not be resolved.
+    PluginResolve,
+    /// An external plugin resolved but could not be loaded or inspected.
+    PluginInspect,
     /// Malformed or unsupported request, or an untyped store error. Typed store errors
     /// travel as `Other` with their `StoreError::code()`.
     Request,
@@ -127,7 +135,11 @@ impl ErrorCode {
             Self::WorkerPanicked => "worker.panicked",
             Self::WorkerProtocol => "worker.protocol",
             Self::WorkerSpawn => "worker.spawn",
+            Self::WorkerCancelled => "worker.cancelled",
             Self::TargetFailed => "target.failed",
+            Self::SourcesChanged => "render.sources_changed",
+            Self::PluginResolve => "plugin.resolve",
+            Self::PluginInspect => "plugin.inspect",
             Self::Request => "daemon.request",
             Self::Other(code) => code,
         }
@@ -149,7 +161,11 @@ impl ErrorCode {
             Self::WorkerPanicked,
             Self::WorkerProtocol,
             Self::WorkerSpawn,
+            Self::WorkerCancelled,
             Self::TargetFailed,
+            Self::SourcesChanged,
+            Self::PluginResolve,
+            Self::PluginInspect,
             Self::Request,
         ]
         .into_iter()
@@ -246,6 +262,8 @@ pub struct DaemonState {
     /// `(client_id, op_id, command fingerprint)` of recently applied fenced commands.
     retired_ops: VecDeque<RetiredOp>,
     clients: HashMap<ConnectionId, u64>,
+    /// What each bound client said it is in `Hello`.
+    labels: HashMap<u64, String>,
     root: PathBuf,
     store: CollaborationStore,
 }
@@ -269,6 +287,7 @@ impl DaemonState {
             },
             retired_ops: VecDeque::new(),
             clients: HashMap::new(),
+            labels: HashMap::new(),
         })
     }
     pub fn root(&self) -> &Path {
@@ -292,6 +311,29 @@ impl DaemonState {
     }
     pub fn client_of(&self, conn: ConnectionId) -> Option<u64> {
         self.clients.get(&conn).copied()
+    }
+    /// The label a bound client gave in `Hello`.
+    pub fn client_label(&self, client_id: u64) -> Option<&str> {
+        self.labels.get(&client_id).map(String::as_str)
+    }
+    /// Names the holder of `kind` for a refusal: its label when it gave one.
+    fn held_by(&self, kind: LeaseKind, holder: u64) -> String {
+        match self.labels.get(&holder) {
+            Some(label) => format!("{kind} lease held by {label} (client {holder})"),
+            None => format!("{kind} lease held by client {holder}"),
+        }
+    }
+    /// The refusal of `kind` to a client other than `holder`, naming the holder.
+    fn refusal(&self, kind: LeaseKind, holder_client_id: u64) -> anyhow::Error {
+        let error: anyhow::Error = match kind {
+            LeaseKind::Edit => FenceError::ActiveAgentLease { holder_client_id }.into(),
+            LeaseKind::Transport => DaemonError::LeaseHeld {
+                lease: kind,
+                holder_client_id,
+            }
+            .into(),
+        };
+        error.context(self.held_by(kind, holder_client_id))
     }
     fn lease(&mut self, kind: LeaseKind) -> &mut Lease {
         match kind {
@@ -321,6 +363,7 @@ impl DaemonState {
         let Some(client_id) = self.clients.remove(&conn) else {
             return Disconnected::default();
         };
+        self.labels.remove(&client_id);
         let mut released = Vec::new();
         for kind in [LeaseKind::Edit, LeaseKind::Transport] {
             let lease = self.lease(kind);
@@ -342,18 +385,14 @@ impl DaemonState {
         }
     }
     fn acquire(&mut self, kind: LeaseKind, client_id: u64) -> Result<DaemonResponse> {
-        let lease = self.lease(kind);
-        match lease.holder {
-            Some(holder_client_id) if holder_client_id != client_id => Err(match kind {
-                LeaseKind::Edit => FenceError::ActiveAgentLease { holder_client_id }.into(),
-                LeaseKind::Transport => DaemonError::LeaseHeld {
-                    lease: kind,
-                    holder_client_id,
-                }
-                .into(),
-            }),
+        let holder = self.lease(kind).holder;
+        match holder {
+            Some(holder_client_id) if holder_client_id != client_id => {
+                Err(self.refusal(kind, holder_client_id))
+            }
             Some(_) => Ok(self.grant(kind)),
             None => {
+                let lease = self.lease(kind);
                 lease.epoch += 1;
                 lease.holder = Some(client_id);
                 Ok(self.grant(kind))
@@ -401,7 +440,7 @@ impl DaemonState {
         match self.edit.holder {
             Some(holder) if holder == fence.client_id => {}
             Some(holder_client_id) => {
-                return Err(FenceError::ActiveAgentLease { holder_client_id }.into());
+                return Err(self.refusal(LeaseKind::Edit, holder_client_id));
             }
             None => {
                 return Err(DaemonError::LeaseRequired {
@@ -436,6 +475,14 @@ impl DaemonState {
         }
         if let Some(client_id) = claimed_client(&request) {
             self.bind(conn, client_id)?;
+        }
+        if let Hello {
+            client_id,
+            label: Some(label),
+            ..
+        } = &request
+        {
+            self.labels.insert(*client_id, label.clone());
         }
         let fingerprint = match request {
             StageChange { .. } | ApplyChange { .. } | RebaseChanges { .. } => {
@@ -521,7 +568,12 @@ impl DaemonState {
                 accepted
             }
             ListCollaborationRecords => self.store.snapshot()?,
-            CheckTarget { .. } | RenderTarget { .. } | ScanPlugins { .. } | RunGates { .. } => {
+            CheckTarget { .. }
+            | RenderTarget { .. }
+            | ScanPlugins { .. }
+            | RunGates { .. }
+            | Render(_)
+            | InspectPlugin { .. } => {
                 return Err(DaemonError::NotCollaboration.into());
             }
         })
@@ -574,6 +626,8 @@ pub(crate) fn is_worker_job(request: &DaemonRequest) -> bool {
             | DaemonRequest::RunGates { .. }
             | DaemonRequest::RenderTarget { .. }
             | DaemonRequest::ScanPlugins { .. }
+            | DaemonRequest::Render(_)
+            | DaemonRequest::InspectPlugin { .. }
     )
 }
 
@@ -599,7 +653,8 @@ impl Service {
             if closed.load(Ordering::SeqCst) {
                 return None;
             }
-            return Some(self.pool.execute(&self.root, &request));
+            // A job whose client has gone is stopped: nobody would read its result.
+            return Some(self.pool.execute_cancellable(&self.root, &request, closed));
         }
         let releases_transport = matches!(request, DaemonRequest::ReleaseTransportLease { .. });
         let response = {

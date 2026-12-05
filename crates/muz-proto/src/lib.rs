@@ -2,8 +2,8 @@
 //! `$XDG_RUNTIME_DIR/mz/daemon.sock`, `mz desk`, and `.muzdesk/` ULID event files.
 
 use muz_types::{
-    BoundaryPolicy, FencedCommand, FidelityIssue, GateMetric, OccurrencePath, ParamIdx, ScoreTick,
-    SemanticHash, TickSpan,
+    BoundaryPolicy, Diagnostic, FencedCommand, FidelityIssue, GateMetric, NodeId, OccurrencePath,
+    ParamIdx, ScoreTick, SemanticHash, TickSpan,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -288,7 +288,7 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -347,10 +347,21 @@ pub enum DaemonRequest {
     Hello {
         client_id: u64,
         protocol: u32,
+        /// Who the client is (`mz desk (pid 4242)`), shown to clients its leases refuse.
+        #[serde(default)]
+        label: Option<String>,
     },
     ReleaseTransportLease {
         client_id: u64,
         lease_epoch: u64,
+    },
+    /// One offline render through the shared pipeline, run in a supervised worker.
+    Render(RenderJob),
+    /// Loads an external plugin (alias or path) in a supervised worker and lists its
+    /// parameters.
+    InspectPlugin {
+        reference: String,
+        context: JobContext,
     },
 }
 
@@ -407,6 +418,148 @@ pub enum DaemonResponse {
         root: String,
     },
     TransportLeaseReleased,
+    Rendered(RenderedCaptures),
+    RenderFailed(RenderFailure),
+    PluginInspected(PluginInspection),
+}
+
+/// Working directory and render-relevant environment of the client that asked for a worker
+/// job. The worker runs the job with them, so it produces what the same command produces in
+/// the client's own process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobContext {
+    pub cwd: String,
+    /// `(name, value)` of each forwarded variable the client has set. Forwarded variables the
+    /// client lacks are removed from the worker's environment.
+    pub env: Vec<(String, String)>,
+}
+
+/// Which tracks, buses or nodes a render job returns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobSelection {
+    None,
+    All,
+    Only(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobScope {
+    Full,
+    Section {
+        id: String,
+        preview: bool,
+    },
+    Span {
+        start_frame: u64,
+        end_frame: u64,
+        preview: bool,
+    },
+}
+
+/// A cache location: the default under `$XDG_CACHE_HOME/mz/`, a directory, or none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobCache {
+    Default,
+    Dir(String),
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobVocalFallback {
+    Error,
+    AllowBuiltin,
+    ForceBuiltin,
+}
+
+/// One render request of the shared pipeline (`muz-render`), as `mz render`, `mz stems` and
+/// `mz check --audio` make it in-process.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RenderJob {
+    /// The `.mz` file as the client named it (relative paths are relative to `context.cwd`).
+    pub path: String,
+    /// Digest of the sources the client compiled. The worker refuses to render others.
+    pub source_digest: String,
+    /// Tail in seconds, replacing the piece's `tail` declaration.
+    pub tail_s: Option<f64>,
+    pub vocal_fresh: bool,
+    pub vocal_preview: bool,
+    pub vocal_fallback: JobVocalFallback,
+    pub scope: JobScope,
+    pub stems: JobSelection,
+    pub buses: JobSelection,
+    pub nodes: Vec<NodeId>,
+    pub checkpoints: JobCache,
+    pub fresh_stem_cache: bool,
+    pub stem_cache: JobCache,
+    /// Absolute directory the worker writes the captured audio into.
+    pub capture_dir: String,
+    pub context: JobContext,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobExactness {
+    Exact { from_checkpoint: Option<u64> },
+    Preview { from_frame: u64 },
+}
+
+/// A warning of the render pipeline: its code and message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobWarning {
+    pub code: String,
+    pub message: String,
+}
+
+/// What a render job produced. Audio is in files inside the job's `capture_dir`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RenderedCaptures {
+    pub section: Option<String>,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub tail_frames: u64,
+    pub exactness: JobExactness,
+    pub checkpoints_written: u64,
+    /// Prepare warnings, then render warnings, in the order the pipeline raised them.
+    pub warnings: Vec<JobWarning>,
+    pub master: String,
+    pub stems: Vec<(String, String)>,
+    pub buses: Vec<(String, String)>,
+    pub nodes: Vec<(NodeId, String)>,
+}
+
+/// A render job the pipeline refused.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RenderFailure {
+    /// The render error's code (`E0520`-`E0539`).
+    pub code: String,
+    pub message: String,
+    /// Warnings raised before the failure.
+    pub warnings: Vec<JobWarning>,
+    /// The `render.non_finite` failed-check row, without a section, when the audio went
+    /// non-finite.
+    pub failed_check: Option<GateMetric>,
+    /// Source diagnostics of the failure (a refused patch program).
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// One parameter of an external plugin, as `mz devices inspect` lists it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginParamInfo {
+    pub id: u32,
+    pub name: String,
+    pub module: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub is_stepped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginInspection {
+    pub path: String,
+    /// `Clap` or `Vst3`.
+    pub format: String,
+    pub plugin_id: Option<String>,
+    pub params: Vec<PluginParamInfo>,
 }
 
 #[cfg(test)]

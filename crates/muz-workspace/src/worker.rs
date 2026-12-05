@@ -16,7 +16,7 @@ use std::{
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::{
         Condvar, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -28,6 +28,8 @@ mod jobs;
 
 /// Bytes of worker stderr kept for a failure report.
 const STDERR_TAIL: usize = 4096;
+/// Default limit for one `Render` job: a long piece with many stems renders for minutes.
+pub const DEFAULT_RENDER_JOB_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Why a supervised job produced no response.
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +52,9 @@ pub enum WorkerFailure {
         source: io::Error,
         stderr_tail: String,
     },
+    /// The client that asked for the job went away; the worker was killed.
+    #[error("job cancelled: its client disconnected")]
+    Cancelled,
 }
 impl WorkerFailure {
     pub fn code(&self) -> ErrorCode {
@@ -58,11 +63,12 @@ impl WorkerFailure {
             Self::Timeout { .. } => ErrorCode::WorkerTimeout,
             Self::Signal { .. } | Self::Exit { .. } | Self::Io { .. } => ErrorCode::WorkerCrashed,
             Self::Protocol { .. } => ErrorCode::WorkerProtocol,
+            Self::Cancelled => ErrorCode::WorkerCancelled,
         }
     }
     pub fn stderr_tail(&self) -> &str {
         match self {
-            Self::Spawn(_) => "",
+            Self::Spawn(_) | Self::Cancelled => "",
             Self::Timeout { stderr_tail, .. }
             | Self::Signal { stderr_tail, .. }
             | Self::Exit { stderr_tail, .. }
@@ -95,6 +101,7 @@ pub struct SupervisedWorkerPool {
     program: PathBuf,
     args: Vec<OsString>,
     timeout: Duration,
+    render_timeout: Duration,
     worker_crash_count: AtomicU64,
     slots: Mutex<usize>,
     available: Condvar,
@@ -104,6 +111,7 @@ impl SupervisedWorkerPool {
         Self {
             program: program.into(),
             args,
+            render_timeout: timeout.max(DEFAULT_RENDER_JOB_TIMEOUT),
             timeout,
             worker_crash_count: AtomicU64::new(0),
             slots: Mutex::new(
@@ -114,12 +122,33 @@ impl SupervisedWorkerPool {
             available: Default::default(),
         }
     }
+    /// Limit for `Render` jobs (default [`DEFAULT_RENDER_JOB_TIMEOUT`]); other jobs keep the
+    /// pool's timeout.
+    pub fn with_render_timeout(mut self, timeout: Duration) -> Self {
+        self.render_timeout = timeout;
+        self
+    }
+    fn timeout_for(&self, request: &DaemonRequest) -> Duration {
+        match request {
+            DaemonRequest::Render(_) => self.render_timeout,
+            _ => self.timeout,
+        }
+    }
     /// Jobs that ended in a `WorkerFailure` since the pool was created.
     pub fn worker_crash_count(&self) -> u64 {
         self.worker_crash_count.load(Ordering::Relaxed)
     }
     pub fn execute(&self, root: &Path, request: &DaemonRequest) -> DaemonResponse {
-        match self.try_execute(root, request) {
+        self.execute_cancellable(root, request, &AtomicBool::new(false))
+    }
+    /// [`Self::execute`], killing the worker as soon as `cancel` is set.
+    pub fn execute_cancellable(
+        &self,
+        root: &Path,
+        request: &DaemonRequest,
+        cancel: &AtomicBool,
+    ) -> DaemonResponse {
+        match self.try_execute_cancellable(root, request, cancel) {
             Ok(response) => response,
             Err(failure) => DaemonResponse::Error {
                 code: failure.code().as_str().into(),
@@ -133,6 +162,16 @@ impl SupervisedWorkerPool {
         root: &Path,
         request: &DaemonRequest,
     ) -> Result<DaemonResponse, WorkerFailure> {
+        self.try_execute_cancellable(root, request, &AtomicBool::new(false))
+    }
+    /// [`Self::try_execute`], killing the worker (`WorkerFailure::Cancelled`) as soon as
+    /// `cancel` is set.
+    pub fn try_execute_cancellable(
+        &self,
+        root: &Path,
+        request: &DaemonRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DaemonResponse, WorkerFailure> {
         let mut slots = self
             .available
             .wait_while(
@@ -142,32 +181,69 @@ impl SupervisedWorkerPool {
             .unwrap_or_else(PoisonError::into_inner);
         *slots -= 1;
         drop(slots);
-        let result = self.run(root, request);
+        let result = if cancel.load(Ordering::SeqCst) {
+            Err(WorkerFailure::Cancelled)
+        } else {
+            self.run(root, request, cancel)
+        };
         *self.slots.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         self.available.notify_one();
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|f| !matches!(f, WorkerFailure::Cancelled))
+        {
             self.worker_crash_count.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
-    fn run(&self, root: &Path, request: &DaemonRequest) -> Result<DaemonResponse, WorkerFailure> {
+    fn run(
+        &self,
+        root: &Path,
+        request: &DaemonRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DaemonResponse, WorkerFailure> {
         let (mut stream, peer) = UnixStream::pair().map_err(WorkerFailure::Spawn)?;
         let input: std::os::fd::OwnedFd = peer.try_clone().map_err(WorkerFailure::Spawn)?.into();
         let output: std::os::fd::OwnedFd = peer.into();
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(&self.args)
             .current_dir(root)
             .process_group(0)
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(output))
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(WorkerFailure::Spawn)?;
+            .stderr(Stdio::piped());
+        // The worker sees the asking client's environment, not the daemon's.
+        if let Some(context) = crate::attach::job_context(request) {
+            for (name, _) in std::env::vars_os() {
+                if name.to_str().is_some_and(crate::attach::is_forwarded_var) {
+                    command.env_remove(name);
+                }
+            }
+            command.envs(
+                context
+                    .env
+                    .iter()
+                    .filter(|(name, _)| crate::attach::is_forwarded_var(name))
+                    .map(|(name, value)| (name, value)),
+            );
+        }
+        let mut child = command.spawn().map_err(WorkerFailure::Spawn)?;
         let stderr = StderrTail::start(child.stderr.take());
         let pid = child.id();
         let mut child = ChildGuard(Some(child));
-        let deadline = Instant::now() + self.timeout;
-        let exchanged = exchange(&mut stream, request, deadline, || exited(pid));
+        let timeout = self.timeout_for(request);
+        let deadline = Instant::now() + timeout;
+        let exchanged = exchange(&mut stream, request, deadline, || {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(io::Error::other("worker.cancelled"));
+            }
+            exited(pid)
+        });
+        if exchanged.is_err() && cancel.load(Ordering::SeqCst) {
+            drop(child); // kills and reaps the whole group
+            return Err(WorkerFailure::Cancelled);
+        }
         let status = child.wait_until(deadline);
         drop(child); // kills and reaps the group if the worker outlived the deadline
         let stderr_tail = stderr.finish();
@@ -175,7 +251,7 @@ impl SupervisedWorkerPool {
             Ok(Some(status)) => status,
             Ok(None) => {
                 return Err(WorkerFailure::Timeout {
-                    timeout: self.timeout,
+                    timeout,
                     stderr_tail,
                 });
             }
@@ -204,7 +280,7 @@ impl SupervisedWorkerPool {
                 stderr_tail,
             }),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(WorkerFailure::Timeout {
-                timeout: self.timeout,
+                timeout,
                 stderr_tail,
             }),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(WorkerFailure::Protocol {
@@ -398,6 +474,7 @@ pub fn worker_main() -> Result<()> {
 pub fn worker_main_with(job: impl FnOnce(DaemonRequest) -> Result<DaemonResponse>) -> Result<()> {
     let request: DaemonRequest =
         serde_json::from_reader(io::stdin().lock().take(FRAME_LIMIT as u64 + 1))?;
+    let mut frame_out = redirect_stdout_to_stderr()?;
     let response = match catch_unwind(AssertUnwindSafe(|| job(request))) {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => DaemonResponse::Error {
@@ -416,7 +493,26 @@ pub fn worker_main_with(job: impl FnOnce(DaemonRequest) -> Result<DaemonResponse
     // One newline-terminated frame: the supervisor stops reading at the newline.
     let mut frame = serde_json::to_vec(&response)?;
     frame.push(b'\n');
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&frame)?;
-    Ok(stdout.flush()?)
+    frame_out.write_all(&frame)?;
+    Ok(frame_out.flush()?)
+}
+
+/// Points stdout at stderr and returns the original stdout (close-on-exec), so whatever a job
+/// prints (a plugin, a vocal backend) lands in the stderr tail instead of corrupting the
+/// response frame, and child processes never inherit the response pipe.
+fn redirect_stdout_to_stderr() -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    io::stdout().lock().flush()?;
+    // SAFETY: plain descriptor syscalls on the process's own standard descriptors.
+    let saved = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    if saved < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+        let error = io::Error::last_os_error();
+        unsafe { libc::close(saved) };
+        return Err(error);
+    }
+    // SAFETY: `saved` is a fresh descriptor this function owns.
+    Ok(unsafe { std::fs::File::from_raw_fd(saved) })
 }

@@ -186,7 +186,8 @@ fn closing_a_connection_releases_its_leases_and_identity() -> Result<()> {
             3,
             DaemonRequest::Hello {
                 client_id: 1,
-                protocol: DAEMON_PROTOCOL_VERSION
+                protocol: DAEMON_PROTOCOL_VERSION,
+                label: None,
             }
         )?,
         DaemonResponse::Welcome { client_id: 1, .. }
@@ -338,6 +339,7 @@ fn hello_refuses_another_protocol_version() -> Result<()> {
     let hello = DaemonRequest::Hello {
         client_id: 1,
         protocol: DAEMON_PROTOCOL_VERSION + 1,
+        label: None,
     };
     assert_eq!(code(state.handle(A, hello)), "daemon.protocol");
     assert_eq!(state.client_of(A), None);
