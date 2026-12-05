@@ -18,5 +18,9 @@ muz-types = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 
+[features]
+# Test doubles for callers' tests (`muz_render::testing`).
+testing = []
+
 [dev-dependencies]
 tempfile = { workspace = true }

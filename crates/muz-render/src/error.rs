@@ -52,6 +52,8 @@ pub enum RenderError {
     LatencyUnsettled { node: String, attempts: u32 },
     /// A hosted plugin asked to be restarted and could not be reactivated.
     PluginRestart { node: String, message: String },
+    /// The caller's progress callback stopped the render.
+    Cancelled,
 }
 
 impl RenderError {
@@ -68,6 +70,7 @@ impl RenderError {
             Self::UnknownCapture { .. } => "E0528",
             Self::LatencyUnsettled { .. } => "E0529",
             Self::PluginRestart { .. } => "E0530",
+            Self::Cancelled => "E0531",
         }
     }
 
@@ -137,6 +140,7 @@ impl std::fmt::Display for RenderError {
             Self::PluginRestart { node, message } => {
                 write!(f, "restarting plugin `{node}` failed: {message}")
             }
+            Self::Cancelled => write!(f, "the render was cancelled"),
         }
     }
 }
@@ -195,6 +199,16 @@ pub enum RenderWarning {
     },
     /// A checkpoint problem that did not change the audio.
     Checkpoint(CheckpointIssue),
+    /// A part could not be performed and is silent; only a caller that asked
+    /// to keep going (live playback) gets this instead of an error.
+    PartNotPerformed {
+        part: String,
+        track: String,
+        error: PerformError,
+    },
+    /// Live playback could not prepare a vocal preview for a part; the
+    /// built-in vocal synth plays its notes instead.
+    VocalPreviewUnavailable { part: String, message: String },
 }
 
 impl RenderWarning {
@@ -207,6 +221,8 @@ impl RenderWarning {
             Self::VocalBackendFailed { .. } => "W0364",
             Self::AutoInstrumented { .. } => "W0365",
             Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint(_) => "W0366",
+            Self::PartNotPerformed { .. } => "W0367",
+            Self::VocalPreviewUnavailable { .. } => "W0368",
         }
     }
 }
@@ -301,6 +317,14 @@ impl std::fmt::Display for RenderWarning {
                     ),
                 }
             }
+            Self::PartNotPerformed { part, track, error } => write!(
+                f,
+                "performing part `{part}` failed: {error}; track `{track}` is silent"
+            ),
+            Self::VocalPreviewUnavailable { part, message } => write!(
+                f,
+                "vocal preview unavailable for `{part}` ({message}); the built-in vocal synth plays it"
+            ),
         }
     }
 }
@@ -324,6 +348,7 @@ pub(crate) fn render_failure(error: GraphError, path_of: impl Fn(NodeId) -> Stri
             channel,
             source: source.map(path_of),
         },
+        GraphError::Cancelled => RenderError::Cancelled,
         other => RenderError::Render(other),
     }
 }

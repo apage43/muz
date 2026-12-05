@@ -1,0 +1,185 @@
+//! Test doubles for render callers (cargo feature `testing`): an in-process
+//! external plugin that delays its input by the latency it reports and can
+//! change that latency and ask for a restart the way a hosted plugin does.
+
+use muz_plugins::{
+    Activation, ActivationConfig, EditorError, HostError, ParamMapping, ParamSlot,
+    ParentWindowHandle, PluginBlock, PluginController, PluginEditorSession, PluginProcessor,
+};
+use muz_types::{DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale, ParamSpec};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Shared state of one registered fake plugin.
+#[derive(Debug, Default)]
+pub struct FakePlugin {
+    latency: AtomicU32,
+    activations: AtomicU32,
+    restart: Arc<AtomicBool>,
+}
+
+static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
+
+impl FakePlugin {
+    /// Registers a fake plugin under `bundle_id` (replacing an earlier one)
+    /// reporting `latency_frames`. A device whose `plugin_bundle_id` is
+    /// `bundle_id` loads it through [`fake_plugin_loader`].
+    pub fn register(bundle_id: &str, latency_frames: u32) -> Arc<Self> {
+        let plugin = Arc::new(Self {
+            latency: AtomicU32::new(latency_frames),
+            ..Self::default()
+        });
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(bundle_id.to_owned(), plugin.clone());
+        plugin
+    }
+
+    /// Reports a new latency and asks the host for a restart, as a plugin
+    /// does through `latency.changed`. The running processor keeps its old
+    /// delay until it is reactivated.
+    pub fn change_latency(&self, frames: u32) {
+        self.latency.store(frames, Ordering::Release);
+        self.restart.store(true, Ordering::Release);
+    }
+
+    pub fn activations(&self) -> u32 {
+        self.activations.load(Ordering::Acquire)
+    }
+
+    pub fn restart_pending(&self) -> bool {
+        self.restart.load(Ordering::Acquire)
+    }
+}
+
+/// A [`crate::PluginLoader`] for devices naming a registered fake plugin.
+pub fn fake_plugin_loader(dev: &DeviceInstanceSpec) -> Option<Box<dyn PluginController>> {
+    let id = dev.plugin_bundle_id.as_deref()?;
+    let plugin = REGISTRY.lock().unwrap().get(id)?.clone();
+    Some(Box::new(FakeController {
+        spec: DeviceSpec {
+            type_id: format!("clap:{id}"),
+            category: DeviceCategory::ExternalPlugin,
+            audio_in_channels: 2,
+            audio_out_channels: 2,
+            sidechain_in_channels: 0,
+            params: vec![ParamSpec {
+                index: ParamIdx(0),
+                id: "1".to_owned(),
+                label: "Breath".to_owned(),
+                scale: ParamScale::Linear { min: 0.0, max: 1.0 },
+                default_value: 0.0,
+                automatable: true,
+                per_voice: false,
+            }],
+            supports_exact_checkpoint: false,
+        },
+        plugin,
+        attached: Arc::new(AtomicBool::new(false)),
+    }))
+}
+
+struct FakeController {
+    spec: DeviceSpec,
+    plugin: Arc<FakePlugin>,
+    attached: Arc<AtomicBool>,
+}
+
+impl PluginController for FakeController {
+    fn spec(&self) -> &DeviceSpec {
+        &self.spec
+    }
+    fn param_slots(&self) -> Arc<[ParamSlot]> {
+        Arc::from([ParamSlot {
+            native_id: 1,
+            cookie: 0,
+            min: 0.0,
+            max: 1.0,
+            mapping: ParamMapping::Plain,
+            writable: true,
+            per_voice: false,
+        }])
+    }
+    fn activate(&mut self, _: ActivationConfig) -> Result<Activation, HostError> {
+        self.plugin.activations.fetch_add(1, Ordering::AcqRel);
+        self.plugin.restart.store(false, Ordering::Release);
+        let delay = self.plugin.latency.load(Ordering::Acquire) as usize;
+        self.attached = Arc::new(AtomicBool::new(true));
+        Ok(Activation {
+            processor: Box::new(DelayProcessor {
+                delay,
+                lines: [delay_line(delay), delay_line(delay)],
+                attached: self.attached.clone(),
+            }),
+            latency_frames: delay as u32,
+            bend_by_expression: false,
+        })
+    }
+    fn processor_attached(&self) -> bool {
+        self.attached.load(Ordering::Acquire)
+    }
+    fn deactivate(&mut self) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn save_state(&mut self) -> Result<Vec<u8>, HostError> {
+        Ok(Vec::new())
+    }
+    fn load_state(&mut self, _: &[u8]) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn open_editor(&mut self, _: ParentWindowHandle) -> Result<PluginEditorSession, HostError> {
+        Err(EditorError::NoGui.into())
+    }
+    fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.plugin.restart.clone())
+    }
+}
+
+fn delay_line(delay: usize) -> VecDeque<f32> {
+    let mut line = VecDeque::with_capacity(delay + 1);
+    line.resize(delay, 0.0);
+    line
+}
+
+/// Delays each input channel by `delay` frames.
+struct DelayProcessor {
+    delay: usize,
+    lines: [VecDeque<f32>; 2],
+    attached: Arc<AtomicBool>,
+}
+
+impl PluginProcessor for DelayProcessor {
+    fn reset(&mut self) {
+        for line in &mut self.lines {
+            line.clear();
+            line.resize(self.delay, 0.0);
+        }
+    }
+
+    fn process(&mut self, block: PluginBlock<'_, '_>) {
+        let audio = block.audio;
+        for (channel, line) in self.lines.iter_mut().enumerate() {
+            for i in block.offset..block.offset + block.frames {
+                let input = audio
+                    .inputs
+                    .get(channel)
+                    .and_then(|c| c.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                line.push_back(input);
+                let output = line.pop_front().unwrap_or(0.0);
+                if let Some(slot) = audio.outputs.get_mut(channel).and_then(|c| c.get_mut(i)) {
+                    *slot = output;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DelayProcessor {
+    fn drop(&mut self) {
+        self.attached.store(false, Ordering::Release);
+    }
+}

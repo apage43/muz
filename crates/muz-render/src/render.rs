@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// How far before a previewed section rendering starts, in seconds.
 pub const PREVIEW_PRE_ROLL_SECONDS: f64 = 1.0;
@@ -29,6 +30,11 @@ pub enum RenderScope {
     /// occurs once (`bridge`). The section that ends the form takes the
     /// piece's tail.
     Section { id: String, mode: SectionMode },
+    /// Timeline frames `frames` (an audition span), without a tail.
+    Span {
+        frames: Range<u64>,
+        mode: SectionMode,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +69,17 @@ pub enum Checkpoints {
     Off,
 }
 
+/// Where external plugins' rendered stems are cached between renders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StemCaching {
+    /// `$XDG_CACHE_HOME/mz/stems` with the default budget.
+    #[default]
+    Default,
+    Dir(PathBuf),
+    /// Every plugin renders live; nothing is read or written.
+    Off,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderRequest {
     pub scope: RenderScope,
@@ -75,6 +92,7 @@ pub struct RenderRequest {
     pub checkpoints: Checkpoints,
     /// Re-render external plugins instead of reading their cached stems.
     pub fresh_stem_cache: bool,
+    pub stem_cache: StemCaching,
 }
 
 impl RenderRequest {
@@ -86,6 +104,7 @@ impl RenderRequest {
             nodes: Vec::new(),
             checkpoints: Checkpoints::Default,
             fresh_stem_cache: false,
+            stem_cache: StemCaching::Default,
         }
     }
     pub fn section(id: impl Into<String>, mode: SectionMode) -> Self {
@@ -116,6 +135,31 @@ impl RenderRequest {
     pub fn fresh_stem_cache(mut self, fresh: bool) -> Self {
         self.fresh_stem_cache = fresh;
         self
+    }
+    pub fn stem_cache(mut self, stem_cache: StemCaching) -> Self {
+        self.stem_cache = stem_cache;
+        self
+    }
+}
+
+/// How far a render has come, for a progress display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderProgress {
+    /// Timeline frame reached (prefix renders included).
+    pub frame: u64,
+    /// Timeline frame where the render ends at the latest (range end plus
+    /// the longest tail).
+    pub last_frame: u64,
+}
+
+impl RenderProgress {
+    /// Completed share in `0.0..=1.0`.
+    pub fn fraction(&self) -> f64 {
+        if self.last_frame == 0 {
+            1.0
+        } else {
+            (self.frame as f64 / self.last_frame as f64).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -178,6 +222,17 @@ impl PreparedRender {
     /// Renders `request`. The executor is reset first, so one prepared
     /// render can serve several requests.
     pub fn render(&mut self, request: &RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.render_monitored(request, &|_| true)
+    }
+
+    /// [`Self::render`], reporting progress to `monitor` as it goes; a
+    /// `false` from `monitor` stops the render with
+    /// [`RenderError::Cancelled`].
+    pub fn render_monitored(
+        &mut self,
+        request: &RenderRequest,
+        monitor: &dyn Fn(RenderProgress) -> bool,
+    ) -> Result<RenderOutput, RenderError> {
         let rate = self.sample_rate;
         let mut warnings = Vec::new();
         let tracks = select(
@@ -227,14 +282,29 @@ impl PreparedRender {
                 };
                 (Some(id), plan.start_frame..plan.end_frame, tail, *mode)
             }
+            RenderScope::Span { frames, mode } => {
+                if frames.start > frames.end {
+                    return Err(RenderError::Render(GraphError::InvalidRange {
+                        start: frames.start,
+                        end: frames.end,
+                    }));
+                }
+                (None, frames.clone(), TailPolicy::None, *mode)
+            }
         };
+        let partial = !matches!(request.scope, RenderScope::Full);
+        let last_frame = range.end.saturating_add(match tail {
+            TailPolicy::None => 0,
+            TailPolicy::Fixed { frames } => frames,
+            TailPolicy::UntilSilent { max_frames, .. } => max_frames,
+        });
 
         // External plugins render once into the stem cache; later renders
         // play the cached stem.
         let full_frames = total_piece_frames(&self.topology, rate);
         let (stem_cache, mut missed) =
-            self.freeze_cached_stems(request.fresh_stem_cache, full_frames);
-        if !missed.is_empty() && section.is_some() {
+            self.freeze_cached_stems(&request.stem_cache, request.fresh_stem_cache, full_frames);
+        if !missed.is_empty() && partial {
             let mut captured: BTreeMap<NodeId, StereoBuffer> = missed
                 .iter()
                 .map(|(id, _)| (*id, Default::default()))
@@ -246,6 +316,12 @@ impl PreparedRender {
                 None,
                 None,
                 Some(&mut captured),
+                &|frame| {
+                    monitor(RenderProgress {
+                        frame: 0,
+                        last_frame: last_frame.max(frame),
+                    })
+                },
             )?;
             for (node, key) in std::mem::take(&mut missed) {
                 if let Some((mut l, mut r)) = captured.remove(&node) {
@@ -272,8 +348,8 @@ impl PreparedRender {
             uses.keys().map(|&n| (n, Default::default())).collect();
         let mut stems = BTreeMap::new();
 
-        let store = match (&section, mode, &request.checkpoints) {
-            (Some(_), SectionMode::Exact, Checkpoints::Default) => {
+        let store = match (partial, mode, &request.checkpoints) {
+            (true, SectionMode::Exact, Checkpoints::Default) => {
                 match CheckpointStore::default_dir() {
                     Some(dir) => open_store(dir, &mut warnings),
                     None => {
@@ -285,7 +361,7 @@ impl PreparedRender {
                     }
                 }
             }
-            (Some(_), SectionMode::Exact, Checkpoints::Dir(dir)) => {
+            (true, SectionMode::Exact, Checkpoints::Dir(dir)) => {
                 open_store(dir.clone(), &mut warnings)
             }
             _ => None,
@@ -297,6 +373,7 @@ impl PreparedRender {
             store.as_ref(),
             (!tracks.is_empty()).then_some(&mut stems),
             (!captures.is_empty()).then_some(&mut captures),
+            &|frame| monitor(RenderProgress { frame, last_frame }),
         )?;
 
         for (node, key) in &missed {
@@ -381,6 +458,7 @@ impl PreparedRender {
     /// cache and the nodes still to render with their keys.
     fn freeze_cached_stems(
         &mut self,
+        caching: &StemCaching,
         fresh: bool,
         full_frames: u64,
     ) -> (Option<StemCache>, Vec<(NodeId, StemKey)>) {
@@ -388,7 +466,11 @@ impl PreparedRender {
         if opaque.is_empty() {
             return (None, Vec::new());
         }
-        let cache = StemCache::open_default(DEFAULT_STEM_CACHE_BYTES).ok();
+        let cache = match caching {
+            StemCaching::Default => StemCache::open_default(DEFAULT_STEM_CACHE_BYTES).ok(),
+            StemCaching::Dir(dir) => StemCache::new(dir.clone(), DEFAULT_STEM_CACHE_BYTES).ok(),
+            StemCaching::Off => return (None, Vec::new()),
+        };
         let mut missed = Vec::new();
         for (node, input_digest) in opaque {
             let key = StemKey {
@@ -418,6 +500,10 @@ impl PreparedRender {
 
     /// Renders `range` and its tail, restarting the render when a device's
     /// latency changes or a hosted plugin asks to be restarted mid-render.
+    /// Restart requests are polled wherever the executor reports progress;
+    /// a requested restart abandons the attempt there, reactivates the
+    /// plugin, recompensates the graph and renders again.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         range: Range<u64>,
@@ -426,13 +512,20 @@ impl PreparedRender {
         store: Option<&CheckpointStore>,
         mut stems: Option<&mut BTreeMap<String, StereoBuffer>>,
         mut nodes: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
+        monitor: &dyn Fn(u64) -> bool,
     ) -> Result<RangeRender, RenderError> {
         let rate = self.sample_rate;
         let pre_roll = (PREVIEW_PRE_ROLL_SECONDS * f64::from(rate)).round() as u64;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let mut request = RangeRequest::new(range.clone()).tail(tail);
+            let signals = &self.restart_signals;
+            let progress = |frame: u64| {
+                monitor(frame) && !signals.values().any(|flag| flag.load(Ordering::Acquire))
+            };
+            let mut request = RangeRequest::new(range.clone())
+                .tail(tail)
+                .progress(&progress);
             if let Some(stems) = stems.as_deref_mut() {
                 stems.clear();
                 request = request.stems(stems);
@@ -455,6 +548,7 @@ impl PreparedRender {
             let changed = match result {
                 Ok(render) if restarted.is_empty() => return Ok(render),
                 Ok(_) => restarted[0],
+                Err(GraphError::Cancelled) if !restarted.is_empty() => restarted[0],
                 Err(GraphError::LatencyChanged(change)) => change.node,
                 Err(error) => return Err(render_failure(error, |n| self.node_path(n))),
             };

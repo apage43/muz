@@ -14,6 +14,8 @@ mod assets;
 mod error;
 mod prepare;
 mod render;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod timeline;
 mod topology;
 pub mod vocals;
@@ -21,11 +23,12 @@ pub mod vocals;
 pub use assets::asset_source_digest;
 pub use error::{PluginSubstitute, RenderError, RenderWarning};
 pub use prepare::{
-    PrepareOptions, PreparedRender, VocalFallback, VocalPolicy, synthesize_vocal_part,
+    LivePlugins, LiveRender, PerformFailures, PluginLoader, PrepareOptions, PreparedRender,
+    VocalFallback, VocalPolicy, synthesize_vocal_part,
 };
 pub use render::{
-    Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOutput, RenderRequest, RenderScope,
-    SectionMode, Selection,
+    Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOutput, RenderProgress, RenderRequest,
+    RenderScope, SectionMode, Selection, StemCaching,
 };
 pub use timeline::{
     DEFAULT_SAMPLE_RATE, RENDER_TAIL_SECONDS, TAIL_SILENCE_PEAK, TAIL_SILENCE_SECONDS,
@@ -39,3 +42,7 @@ pub use topology::{
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod W_render_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_render_live_tests;

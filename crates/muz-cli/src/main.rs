@@ -656,6 +656,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     let vocals = VocalPolicy {
         fresh: false,
         fallback: opts.vocals,
+        ..Default::default()
     };
     let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
     let bus_targets: BTreeSet<String> = acoustic_bus_targets(&prepared.topology)
@@ -888,6 +889,7 @@ fn prepare_render(
         offline,
         vocals,
         audition,
+        ..Default::default()
     };
     let prepared = PreparedRender::prepare(ws, topology, &options).map_err(render_error)?;
     emit_render_warnings(&prepared.warnings);
@@ -972,6 +974,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     let vocals = VocalPolicy {
         fresh: args.fresh,
         fallback: args.vocals,
+        ..Default::default()
     };
 
     let profile = std::env::var("MZ_PROFILE").ok();
@@ -1118,6 +1121,7 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
     let vocals = VocalPolicy {
         fresh: false,
         fallback: args.vocals,
+        ..Default::default()
     };
     let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
     let request = match args.section {
@@ -1345,6 +1349,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
             let vocals = VocalPolicy {
                 fresh: false,
                 fallback: VocalFallback::from_env(),
+                ..Default::default()
             };
             let mut prepared = prepare_render(&ws, topo.clone(), vocals, true, false)?;
             let output = prepared
@@ -1704,6 +1709,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         let policy = VocalPolicy {
             fresh,
             fallback: VocalFallback::Error,
+            ..Default::default()
         };
         let (out, warnings) = synthesize_vocal_part(
             part_id,
@@ -2642,6 +2648,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
                 vocals: VocalPolicy {
                     fresh: false,
                     fallback: VocalFallback::ForceBuiltin,
+                    ..Default::default()
                 },
                 ..Default::default()
             };

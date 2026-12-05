@@ -17,6 +17,9 @@ use std::ops::Range;
 const TAIL_CHUNK: u64 = 4096;
 /// Discarded prefix audio is rendered in pieces of at most this many frames.
 const PREFIX_CHUNK: u64 = 1 << 20;
+/// With a progress callback, rendering stops to report at least this often
+/// (a multiple of the block size, and long enough for the parallel pipeline).
+const PROGRESS_CHUNK: u64 = 1 << 16;
 const MAGIC: &[u8; 8] = b"MZCKPT01";
 
 /// What a range render produces past the end of its range.
@@ -48,6 +51,11 @@ pub struct RangeRequest<'a> {
     pub stems: Option<&'a mut BTreeMap<String, StereoBuffer>>,
     /// The listed nodes' outputs are appended here.
     pub node_captures: Option<&'a mut BTreeMap<NodeId, StereoBuffer>>,
+    /// Called with the timeline frame reached, at least every 65 536 frames
+    /// of prefix and range and every 4096 frames of tail; returning `false`
+    /// stops the render with [`GraphError::Cancelled`]. Reporting does not
+    /// change the audio.
+    pub progress: Option<&'a dyn Fn(u64) -> bool>,
 }
 impl<'a> RangeRequest<'a> {
     pub fn new(range: Range<u64>) -> Self {
@@ -56,6 +64,7 @@ impl<'a> RangeRequest<'a> {
             tail: TailPolicy::None,
             stems: None,
             node_captures: None,
+            progress: None,
         }
     }
     pub fn tail(mut self, tail: TailPolicy) -> Self {
@@ -68,6 +77,10 @@ impl<'a> RangeRequest<'a> {
     }
     pub fn node_captures(mut self, captures: &'a mut BTreeMap<NodeId, StereoBuffer>) -> Self {
         self.node_captures = Some(captures);
+        self
+    }
+    pub fn progress(mut self, progress: &'a dyn Fn(u64) -> bool) -> Self {
+        self.progress = Some(progress);
         self
     }
 }
@@ -351,6 +364,7 @@ impl GraphExecutor {
             tail,
             stems,
             node_captures,
+            progress,
         } = request;
         let body_from = block_floor(range.start).max(position);
         let mut issues = Vec::new();
@@ -358,7 +372,18 @@ impl GraphExecutor {
         let mut stops = cuts.clone();
         stops.insert(body_from);
         stops.insert(range.end);
+        if progress.is_some() {
+            let mut at = (position / PROGRESS_CHUNK + 1) * PROGRESS_CHUNK;
+            while at < range.end {
+                stops.insert(at);
+                at += PROGRESS_CHUNK;
+            }
+        }
         stops.retain(|&at| at > position);
+        let report = |frame: u64| match progress {
+            Some(progress) if !progress(frame) => Err(GraphError::Cancelled),
+            _ => Ok(()),
+        };
         let mut body = Pcm::empty_like(
             stems.is_some(),
             node_captures
@@ -377,6 +402,7 @@ impl GraphExecutor {
                 body.extend(&chunk, 0..chunk.len());
                 position = stop;
             }
+            report(stop)?;
             if let Some(writer) = writer.as_mut()
                 && writer.enabled
                 && cuts.contains(&stop)
@@ -408,7 +434,8 @@ impl GraphExecutor {
         let skip = (range.start - body_from) as usize;
         let mut output = body;
         output.drop_front(skip);
-        let tail_frames = self.render_tail(schedule, rate, range.end, tail, &mut output)?;
+        let tail_frames =
+            self.render_tail(schedule, rate, range.end, tail, &mut output, &report)?;
         let Pcm {
             master,
             stems: rendered_stems,
@@ -476,6 +503,7 @@ impl GraphExecutor {
         end: u64,
         tail: TailPolicy,
         output: &mut Pcm,
+        report: &dyn Fn(u64) -> Result<(), GraphError>,
     ) -> Result<u64, GraphError> {
         let (limit, silence) = match tail {
             TailPolicy::None => return Ok(0),
@@ -514,6 +542,7 @@ impl GraphExecutor {
             }
             output.extend(&chunk, 0..keep);
             done += keep as u64;
+            report(end.saturating_add(done))?;
             if stop {
                 break;
             }
