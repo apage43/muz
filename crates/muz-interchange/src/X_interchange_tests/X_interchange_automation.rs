@@ -18,8 +18,9 @@ part keys in a : Poly {
 track keys_trk = keys -> synth.studio () -> [fx.gain()] -> master @ -3dB
 "#;
 
-/// Exports `PIECE` with one automation step at `at` on `param` of `path`.
-fn smoothed_paths(path: &str, param: u16, at: i64) -> Vec<String> {
+/// Exports `PIECE` with `param` of `path` automated to `value` for the beat
+/// at `at`.
+fn smoothed_paths(path: &str, param: u16, at: i64, value: f32) -> Vec<String> {
     let mut ws = compile(PIECE);
     let node = ws
         .topology
@@ -37,8 +38,8 @@ fn smoothed_paths(path: &str, param: u16, at: i64) -> Vec<String> {
             start: ScoreTick(at * beat),
             end: ScoreTick((at + 1) * beat),
         },
-        from_value: 1.0,
-        to_value: 1.0,
+        from_value: value,
+        to_value: value,
         smooth: false,
         waypoints: Vec::new(),
     });
@@ -62,9 +63,18 @@ fn smoothed_paths(path: &str, param: u16, at: i64) -> Vec<String> {
 #[test]
 fn automation_the_plugin_glides_is_approximated() {
     // `gain_db` is continuous: the host's change glides over the live ramp.
-    assert_eq!(smoothed_paths("keys_trk.gain", 0, 1), ["keys_trk.gain"]);
+    assert_eq!(
+        smoothed_paths("keys_trk.gain", 0, 1, 1.0),
+        ["keys_trk.gain"]
+    );
     // `invert` is a toggle, which switches at once.
-    assert!(smoothed_paths("keys_trk.gain", 1, 1).is_empty());
-    // A value at the very start is the plugin's starting state.
-    assert!(smoothed_paths("keys_trk.gain", 0, 0).is_empty());
+    assert!(smoothed_paths("keys_trk.gain", 1, 1, 1.0).is_empty());
+    // A lane that starts away from the state's value glides there too: the
+    // host sends it to a plugin already running, not at its first frame.
+    assert_eq!(
+        smoothed_paths("keys_trk.gain", 0, 0, 1.0),
+        ["keys_trk.gain"]
+    );
+    // A lane that holds the state's value throughout changes nothing.
+    assert!(smoothed_paths("keys_trk.gain", 0, 0, 0.0).is_empty());
 }

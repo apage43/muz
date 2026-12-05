@@ -1184,9 +1184,18 @@ impl<'a> Builder<'a> {
 
             // The host sends each automated value as a parameter change, which
             // `Muz2.clap` glides (the live policy) where the render applies
-            // automation exactly; only the value at the very start, and values
-            // that do not change, arrive as they are.
-            if host_glides && breakpoints.windows(2).any(|w| w[1].1 != w[0].1) {
+            // automation exactly. Only a lane that holds the exported state's
+            // value throughout arrives as it is: a host plays from wherever the
+            // plugin's stream already is, so even a first value that differs
+            // from the state glides there.
+            if host_glides
+                && breakpoints
+                    .iter()
+                    .scan(initial, |previous, p| {
+                        Some(std::mem::replace(previous, p.1) != p.1)
+                    })
+                    .any(|changed| changed)
+            {
                 self.report.approximated("automation.host_smoothed", &path);
             }
             let mut points = El::new("Points")
