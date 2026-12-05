@@ -421,10 +421,21 @@ impl PatternNote {
                 None => Value::Null,
             },
         );
+        // Notes sharing a group sound as one chord (`strum` staggers them);
+        // `from_notes` keeps the grouping.
+        m.insert("group".into(), Value::num(self.voicing_group as f64));
         Value::record(m)
     }
 
-    pub fn from_record(rec: &BTreeMap<String, Value>, fallback: Option<&Self>) -> Self {
+    /// Reads a note record returned to `callee` (`map_notes`, `from_notes`,
+    /// ...). Fields it does not give keep the values of `fallback`. A field
+    /// notes do not have, or a value of the wrong kind or dimension, is an
+    /// error: `{ keyswitch: 24 }` used to be ignored without a word.
+    pub fn from_record(
+        rec: &BTreeMap<String, Value>,
+        fallback: Option<&Self>,
+        callee: &str,
+    ) -> Result<Self, EvalErrorKind> {
         let mut out = fallback.cloned().unwrap_or(Self {
             at_ticks: 0,
             dur_ticks: CANONICAL_PPQ,
@@ -444,87 +455,173 @@ impl PatternNote {
             ks: None,
             voicing_group: 0,
         });
-        if let Some(v) = rec.get("at") {
-            if let Some(t) = v.as_ticks() {
-                out.at_ticks = t;
+        if let Some(field) = rec.keys().find(|k| !NOTE_FIELDS.contains(&k.as_str())) {
+            return Err(EvalErrorKind::UnknownNoteField {
+                callee: callee.to_owned(),
+                field: field.clone(),
+                candidates: nearest_names(field, NOTE_FIELDS.iter().copied()),
+            });
+        }
+        let wrong_kind = |field: &str, expected: &'static str, found: &Value| EvalErrorKind::ArgumentType {
+            callee: callee.to_owned(),
+            name: field.to_owned(),
+            expected,
+            found: found.type_name(),
+        };
+        // A number of one of `dims` (or plain), read as is.
+        let number = |field: &str, v: &Value, dims: &[DimHint], expected: &'static str| match v {
+            Value::Num { value, dim } if *dim == DimHint::None || dims.contains(dim) => Ok(*value),
+            Value::Num { dim, .. } => Err(EvalErrorKind::ArgumentUnit {
+                callee: callee.to_owned(),
+                name: field.to_owned(),
+                expected,
+                found: dim.label(),
+            }),
+            other => Err(wrong_kind(field, expected, other)),
+        };
+        const BEATS: &str = "score time (`beats`) or a plain number of beats";
+        let given = |name: &str| rec.get(name).filter(|v| !matches!(v, Value::Null));
+        for field in ["at", "dur"] {
+            if let Some(v) = given(field) {
+                number(field, v, &[DimHint::Ticks], BEATS)?;
+                let ticks = v.as_ticks().unwrap_or_default();
+                if field == "at" {
+                    out.at_ticks = ticks;
+                } else {
+                    out.dur_ticks = ticks.max(1);
+                }
             }
         }
-        if let Some(v) = rec.get("dur") {
-            if let Some(d) = v.as_ticks() {
-                out.dur_ticks = d.max(1);
-            }
+        if let Some(v) = given("pitch") {
+            let midi = match v {
+                Value::Str(s) => parse_scientific_pitch(s),
+                v => Some(number("pitch", v, &[DimHint::Pitch], "a pitch or a MIDI note number")?),
+            };
+            let Some(midi) = midi else {
+                return Err(wrong_kind("pitch", "a pitch or a MIDI note number", v));
+            };
+            out.pitch = PitchSpec::Midi(midi);
         }
-        if let Some(v) = rec.get("pitch") {
-            if let Some(p) = v.as_pitch_midi() {
-                out.pitch = PitchSpec::Midi(p);
-            }
-        }
-        if let Some(v) = rec.get("velocity").or_else(|| rec.get("vel")) {
-            if let Some(f) = v.as_f64() {
+        for field in ["velocity", "vel"] {
+            if let Some(v) = given(field) {
+                let f = number(field, v, &[DimHint::Ratio], "a ratio (`%`) or a plain number")?;
                 out.velocity = (f as f32).clamp(0.0, 1.0);
             }
         }
-        if let Some(v) = rec.get("gate") {
-            if let Some(f) = v.as_f64() {
-                out.gate = (f as f32).clamp(0.01, 2.0);
-            }
+        if let Some(v) = given("gate") {
+            let f = number("gate", v, &[DimHint::Ratio], "a ratio (`%`) or a plain number")?;
+            out.gate = (f as f32).clamp(0.01, 2.0);
         }
-        if let Some(Value::List(xs)) = rec.get("tags") {
+        if let Some(v) = given("tags") {
+            let Value::List(xs) = v else {
+                return Err(wrong_kind("tags", "a list of strings", v));
+            };
             out.tags = xs
                 .iter()
-                .filter_map(|x| match x {
-                    Value::Str(s) => Some(s.clone()),
-                    _ => None,
+                .map(|x| match x {
+                    Value::Str(s) => Ok(s.clone()),
+                    other => Err(wrong_kind("tags", "a list of strings", other)),
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
         }
-        if let Some(Value::Str(s)) = rec.get("tag") {
+        if let Some(v) = given("tag") {
+            let Value::Str(s) = v else {
+                return Err(wrong_kind("tag", "a string", v));
+            };
             out.tag = s.clone();
             if !s.is_empty() && !out.tags.contains(s) {
                 out.tags.insert(0, s.clone());
             }
         }
-        if let Some(Value::Str(s)) = rec.get("articulation") {
+        if let Some(v) = given("articulation") {
+            let Value::Str(s) = v else {
+                return Err(wrong_kind("articulation", "a string", v));
+            };
             out.articulation = s.clone();
         }
-        if let Some(v) = rec.get("glide_s").or_else(|| rec.get("glide")) {
-            if let Some(f) = v.as_f64() {
-                out.glide_s = f.max(0.0);
+        for field in ["glide_s", "glide"] {
+            if let Some(v) = given(field) {
+                let expected = "a time (`ms`, `s`) or a plain number of seconds";
+                out.glide_s = number(field, v, &[DimHint::Seconds], expected)?.max(0.0);
             }
         }
-        if let Some(Value::Bool(b)) = rec.get("slur") {
-            out.slur = *b;
-        }
-        if let Some(Value::Bool(b)) = rec.get("tie") {
-            out.tie = *b;
-        }
-        if let Some(Value::Record(em)) = rec.get("express") {
-            out.express = parse_express_record(em);
-        }
-        if let Some(Value::List(ccs)) = rec.get("cc") {
-            let mut parsed_cc = Vec::new();
-            for item in ccs.iter() {
-                if let Value::List(pair) = item {
-                    if pair.len() >= 2 {
-                        if let (Some(c), Some(val)) = (pair[0].as_f64(), pair[1].as_f64()) {
-                            parsed_cc.push((c.clamp(0.0, 127.0) as u8, val as f32));
-                        }
-                    }
+        for field in ["slur", "tie"] {
+            if let Some(v) = given(field) {
+                let Value::Bool(b) = v else {
+                    return Err(wrong_kind(field, "a bool", v));
+                };
+                if field == "slur" {
+                    out.slur = *b;
+                } else {
+                    out.tie = *b;
                 }
             }
-            out.cc = parsed_cc;
         }
-        if let Some(v) = rec.get("bend") {
-            if let Some(f) = v.as_f64() {
-                out.bend = if f.abs() > 1e-6 { Some(f as f32) } else { None };
-            }
+        if let Some(v) = given("express") {
+            let Value::Record(em) = v else {
+                return Err(wrong_kind("express", "a record of expression lanes", v));
+            };
+            out.express = parse_express_record(em);
+        }
+        if let Some(v) = given("cc") {
+            let pair = |item: &Value| match item {
+                Value::List(pair) if pair.len() == 2 => match (pair[0].as_f64(), pair[1].as_f64()) {
+                    (Some(c), Some(val)) => Some((c.clamp(0.0, 127.0) as u8, val as f32)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Value::List(ccs) = v else {
+                return Err(wrong_kind("cc", "a list of [controller, value] pairs", v));
+            };
+            out.cc = ccs
+                .iter()
+                .map(|item| pair(item).ok_or_else(|| wrong_kind("cc", "a [controller, value] pair", item)))
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(v) = given("bend") {
+            let f = number("bend", v, &[DimHint::Semitones], "an interval (`st`) or a plain number of semitones")?;
+            out.bend = if f.abs() > 1e-6 { Some(f as f32) } else { None };
         }
         if let Some(v) = rec.get("ks") {
-            out.ks = v.as_pitch_midi().map(|k| k.round().clamp(0.0, 127.0) as u8);
+            out.ks = match v {
+                Value::Null => None,
+                v => match v.as_pitch_midi() {
+                    Some(k) => Some(k.round().clamp(0.0, 127.0) as u8),
+                    None => return Err(wrong_kind("ks", "a pitch or a MIDI note number", v)),
+                },
+            };
         }
-        out
+        if let Some(v) = given("group") {
+            let g = number("group", v, &[], "a whole number")?;
+            out.voicing_group = g.max(0.0) as u64;
+        }
+        Ok(out)
     }
 }
+
+/// Fields a note record may carry (`velocity`/`vel` and `glide_s`/`glide`
+/// are aliases).
+const NOTE_FIELDS: &[&str] = &[
+    "articulation",
+    "at",
+    "bend",
+    "cc",
+    "dur",
+    "express",
+    "gate",
+    "glide",
+    "glide_s",
+    "group",
+    "ks",
+    "pitch",
+    "slur",
+    "tag",
+    "tags",
+    "tie",
+    "vel",
+    "velocity",
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatternVal {
@@ -2417,7 +2514,10 @@ impl Evaluator {
                     for n in &p_rc.notes {
                         let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
                         match res {
-                            Value::Record(rec) => mapped.push(PatternNote::from_record(&rec, Some(n))),
+                            Value::Record(rec) => match PatternNote::from_record(&rec, Some(n), "pattern.map_notes") {
+                                Ok(note) => mapped.push(note),
+                                Err(kind) => return self.fail(kind),
+                            },
                             Value::Null => {}
                             other => {
                                 return self.fail(EvalErrorKind::ArgumentType {
@@ -2449,7 +2549,10 @@ impl Evaluator {
                                 for it in items.iter() {
                                     match it {
                                         Value::Record(rec) => {
-                                            out.push(PatternNote::from_record(rec, Some(n)));
+                                            match PatternNote::from_record(rec, Some(n), "pattern.flat_map_notes") {
+                                                Ok(note) => out.push(note),
+                                                Err(kind) => return self.fail(kind),
+                                            }
                                         }
                                         other => {
                                             return self.fail(EvalErrorKind::ArgumentType {
@@ -2463,7 +2566,10 @@ impl Evaluator {
                                 }
                             }
                             Value::Pattern(sub) => out.extend(sub.notes.iter().cloned()),
-                            Value::Record(rec) => out.push(PatternNote::from_record(&rec, Some(n))),
+                            Value::Record(rec) => match PatternNote::from_record(&rec, Some(n), "pattern.flat_map_notes") {
+                                Ok(note) => out.push(note),
+                                Err(kind) => return self.fail(kind),
+                            },
                             Value::Null => {}
                             other => {
                                 return self.fail(EvalErrorKind::ArgumentType {
@@ -4161,14 +4267,32 @@ impl Evaluator {
             }
             "from_notes" => {
                 let mut notes = Vec::new();
+                // Notes that shared a group (a chord) share a fresh one, so
+                // `from_notes(notes(p), ...)` keeps chords together for `strum`.
+                let mut groups: BTreeMap<u64, u64> = BTreeMap::new();
                 if let Some(Value::List(xs)) = pos.first() {
                     for x in xs.iter() {
                         let Value::Record(rec) = x else {
                             let kind = wrong_type(name, "notes", "a list of note records", x);
                             return self.fail(kind);
                         };
-                        let mut n = PatternNote::from_record(rec, None);
-                        n.voicing_group = self.alloc_group();
+                        let mut n = match PatternNote::from_record(rec, None, "from_notes") {
+                            Ok(n) => n,
+                            Err(kind) => return self.fail(kind),
+                        };
+                        let written = rec.get("group").is_some_and(|g| !matches!(g, Value::Null));
+                        n.voicing_group = if written && n.voicing_group != 0 {
+                            match groups.get(&n.voicing_group) {
+                                Some(g) => *g,
+                                None => {
+                                    let fresh = self.alloc_group();
+                                    groups.insert(n.voicing_group, fresh);
+                                    fresh
+                                }
+                            }
+                        } else {
+                            self.alloc_group()
+                        };
                         notes.push(n);
                     }
                 }

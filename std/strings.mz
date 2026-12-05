@@ -516,11 +516,11 @@ fn bow_swell(pattern, peak = 0.95, peak_at = 0.62) = pattern.express({
   expression: [[0.0, 0.30], [clamp(peak_at, 0.15, 0.85), 0.96], [1.0, 0.36]]
 })
 
-fn legato(pattern) = pattern.map_notes(fn(n) => { keyswitch: 24, articulation: "legato" })
-fn spiccato(pattern) = pattern.gate(0.42).map_notes(fn(n) => { keyswitch: 25, articulation: "spiccato" })
-fn marcato(pattern) = pattern.express({ pressure: 0.92, expression: 0.95 }).map_notes(fn(n) => { keyswitch: 26, articulation: "marcato" })
-fn tremolo(pattern) = pattern.map_notes(fn(n) => { keyswitch: 27, articulation: "tremolo" })
-fn pizz(pattern) = pattern.gate(0.48).map_notes(fn(n) => { keyswitch: 28, articulation: "pizz" })
-fn detache(pattern) = pattern.gate(0.86).map_notes(fn(n) => { keyswitch: 29, articulation: "detache" })
+fn legato(pattern) = pattern.map_notes(fn(n) => { ks: 24, articulation: "legato" })
+fn spiccato(pattern) = pattern.gate(0.42).map_notes(fn(n) => { ks: 25, articulation: "spiccato" })
+fn marcato(pattern) = pattern.express({ pressure: 0.92, expression: 0.95 }).map_notes(fn(n) => { ks: 26, articulation: "marcato" })
+fn tremolo(pattern) = pattern.map_notes(fn(n) => { ks: 27, articulation: "tremolo" })
+fn pizz(pattern) = pattern.gate(0.48).map_notes(fn(n) => { ks: 28, articulation: "pizz" })
+fn detache(pattern) = pattern.gate(0.86).map_notes(fn(n) => { ks: 29, articulation: "detache" })
 fn sul_ponticello(pattern) = pattern.express({ brightness: 0.94, pressure: 0.55 }).map_notes(fn(n) => { articulation: "ponticello" })
 fn sul_tasto(pattern) = pattern.express({ brightness: 0.12, pressure: 0.36 }).map_notes(fn(n) => { articulation: "tasto" })
