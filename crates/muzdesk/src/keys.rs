@@ -236,8 +236,8 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "d" | "D" if s.dock == Some(Dock::Sketch) => {
                 if !repeat {
-                    s.sketch_draw_mode = !s.sketch_draw_mode;
-                    s.set_status(if s.sketch_draw_mode {
+                    s.sketch_view.draw_mode = !s.sketch_view.draw_mode;
+                    s.set_status(if s.sketch_view.draw_mode {
                         "Sketch draw mode on"
                     } else {
                         "Sketch select mode"

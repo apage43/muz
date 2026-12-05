@@ -48,7 +48,7 @@ fn open_threaded(dir: &Path) -> (DeskState, PathBuf) {
     let mut st = DeskState::load_project_dir(&piece, true);
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     st.rebuild_desk_worker(true);
-    assert!(st.desk_worker.is_threaded());
+    assert!(st.services.desk_worker.is_threaded());
     (st, piece)
 }
 
@@ -111,7 +111,10 @@ fn W_desk_apply_runs_on_the_worker_while_the_ui_thread_returns_at_once() {
     let (release, holder) = hold_store_lock(tmp.path());
     st.apply_all_mix_changes();
     assert!(st.desk_worker_busy(), "the apply was handed to the worker");
-    assert_eq!(st.desk_progress.as_deref(), Some("Applying 2 edits…"));
+    assert_eq!(
+        st.services.desk_progress.as_deref(),
+        Some("Applying 2 edits…")
+    );
     st.poll_background_jobs();
     assert!(st.desk_worker_busy(), "the worker waits for the store");
     assert_eq!(st.changes.len(), 2);
@@ -120,7 +123,10 @@ fn W_desk_apply_runs_on_the_worker_while_the_ui_thread_returns_at_once() {
     release.send(()).unwrap();
     holder.join().unwrap();
     assert!(st.wait_for_desk_worker(WAIT));
-    assert!(st.desk_progress.is_none(), "progress ends with the result");
+    assert!(
+        st.services.desk_progress.is_none(),
+        "progress ends with the result"
+    );
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     assert!(st.changes.is_empty());
     assert_eq!(st.revision, 2);
@@ -187,10 +193,10 @@ fn W_desk_worker_reports_each_step_of_an_apply_and_the_status_line_shows_it() {
 
     // A progress line from the running worker replaces the status the desk set on sending.
     st.rebuild_desk_worker(true);
-    st.desk_jobs_in_flight = 1;
-    st.desk_progress = Some("Applying 2 edits…".into());
-    let generation = st.desk_worker.generation();
-    let tx = st.bg_jobs.sender();
+    st.services.desk_jobs_in_flight = 1;
+    st.services.desk_progress = Some("Applying 2 edits…".into());
+    let generation = st.services.desk_worker.generation();
+    let tx = st.services.bg_jobs.sender();
     tx.send(BgCompletion::Desk(DeskMessage::Progress {
         generation,
         text: "Compiling the updated source…".into(),
@@ -198,7 +204,7 @@ fn W_desk_worker_reports_each_step_of_an_apply_and_the_status_line_shows_it() {
     .unwrap();
     st.poll_background_jobs();
     assert_eq!(
-        st.desk_progress.as_deref(),
+        st.services.desk_progress.as_deref(),
         Some("Compiling the updated source…")
     );
     tx.send(BgCompletion::Desk(DeskMessage::Finished {
@@ -207,7 +213,7 @@ fn W_desk_worker_reports_each_step_of_an_apply_and_the_status_line_shows_it() {
     }))
     .unwrap();
     st.poll_background_jobs();
-    assert!(st.desk_progress.is_none());
+    assert!(st.services.desk_progress.is_none());
     assert!(!st.desk_worker_busy());
 }
 
@@ -226,7 +232,7 @@ fn W_desk_a_refused_apply_comes_back_as_an_error_in_the_status_line() {
     st.apply_change_card(0).unwrap();
     assert!(st.desk_worker_busy());
     assert!(st.wait_for_desk_worker(WAIT));
-    assert!(st.desk_progress.is_none());
+    assert!(st.services.desk_progress.is_none());
     let banner = st.error_banner.clone().expect("the refusal is reported");
     assert!(banner.starts_with("Apply to source failed:"), "{banner}");
     assert_eq!(st.last_status, banner);
@@ -342,9 +348,9 @@ fn W_desk_an_outside_apply_that_breaks_the_source_is_reported() {
 fn W_desk_results_of_a_replaced_worker_are_ignored() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut st, _) = open_threaded(tmp.path());
-    let old_generation = st.desk_worker.generation();
+    let old_generation = st.services.desk_worker.generation();
     st.rebuild_desk_worker(true);
-    assert_ne!(st.desk_worker.generation(), old_generation);
+    assert_ne!(st.services.desk_worker.generation(), old_generation);
     let stray = PreparedSource::prepare(st.workspace.clone());
     let record = ChangeRecord {
         ulid: muz_workspace::generate_ulid(),
@@ -355,7 +361,8 @@ fn W_desk_results_of_a_replaced_worker_are_ignored() {
         target_file: None,
         acknowledged_shared_buses: Vec::new(),
     };
-    st.bg_jobs
+    st.services
+        .bg_jobs
         .sender()
         .send(BgCompletion::Desk(DeskMessage::Finished {
             generation: old_generation,

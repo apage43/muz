@@ -52,7 +52,7 @@ pub fn scene_default(s: &mut DeskState) {
     s.library.close_picker();
     s.library.drawer_open = false;
     s.show_shortcuts_popup = false;
-    s.sketch_track_picker_open = false;
+    s.sketch_view.track_picker_open = false;
     if let Some(sec) = s
         .topology
         .spine
@@ -121,7 +121,7 @@ pub fn scene_sketch_keys(s: &mut DeskState) {
     s.dock_maximized = false;
     s.keys_open = true;
     s.qwerty_armed = true;
-    s.sketch_highlight = SketchHighlight::Chord;
+    s.sketch_view.highlight = SketchHighlight::Chord;
     s.reload_sketch_for_target(false);
     s.keyboard.set_external_note(64, true);
     s.keyboard.set_external_note(67, true);

@@ -38,7 +38,7 @@ fn open_piece(dir: &Path, src: &str) -> DeskState {
 
 fn attach_fake_midi(st: &mut DeskState) -> mpsc::Sender<MidiInputEvent> {
     let (tx, rx) = mpsc::channel();
-    st.midi_input = Some(MidiInputLink::from_receiver(rx, vec!["Test Keys".into()]));
+    st.services.midi_input = Some(MidiInputLink::from_receiver(rx, vec!["Test Keys".into()]));
     tx
 }
 
@@ -68,10 +68,10 @@ fn D_desk_midi_input_is_refused_in_silent_check_render_and_check_engine_runs() {
 
     // A silent session that was asked for MIDI input reports it and opens nothing.
     let mut st = open_piece(dir.path(), MIDI_PIECE);
-    st.midi_input_request = Some(MidiInputOptions::default());
+    st.services.midi_input_request = Some(MidiInputOptions::default());
     st.ensure_midi_input(None);
-    assert!(st.midi_input.is_none());
-    assert!(st.midi_input_request.is_none());
+    assert!(st.services.midi_input.is_none());
+    assert!(st.services.midi_input_request.is_none());
     assert!(
         st.error_banner
             .as_deref()
@@ -114,7 +114,7 @@ fn D_desk_hardware_midi_plays_the_selected_track_through_the_keyboard_path() {
     // Messages the keyboard path cannot play are counted and reported, not dropped unseen.
     send(&tx, &[0xE0, 0, 0x50]);
     st.poll_midi_input();
-    assert_eq!(st.midi_ignored, 1);
+    assert_eq!(st.services.midi_ignored, 1);
     assert!(st.last_status.contains("pitch bend"), "{}", st.last_status);
 }
 
@@ -132,7 +132,7 @@ fn D_desk_midi_reader_failure_releases_notes_and_reports_it() {
     // Anything after the failure is not routed.
     send(&tx, &[0x90, 69, 100]);
     assert!(st.poll_midi_input());
-    assert!(st.midi_input.is_none());
+    assert!(st.services.midi_input.is_none());
     assert_eq!(
         st.noodle
             .captured
@@ -330,10 +330,10 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     let dir = tempfile::tempdir().unwrap();
     let mut st = open_piece(dir.path(), MIX_PIECE);
     // A silent engine on a fast null sink, so the evaluation is really loaded and swapped in.
-    if st.engine.is_none() {
+    if st.services.engine.is_none() {
         st.start_runtime(None, true);
     }
-    assert!(st.engine.is_some());
+    assert!(st.services.engine.is_some());
     let source_text = std::fs::read_to_string(dir.path().join("piece.mz")).unwrap();
     assert!(matches!(st.audition.playing, AuditionGraph::Source));
 
@@ -402,7 +402,12 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     settle_audition(&mut st);
     assert!(matches!(st.audition.playing, AuditionGraph::Source));
     assert!(st.audition.failures.is_empty());
-    assert!(st.engine.as_ref().is_some_and(|e| !e.is_load_pending()));
+    assert!(
+        st.services
+            .engine
+            .as_ref()
+            .is_some_and(|e| !e.is_load_pending())
+    );
     st.shutdown();
 }
 

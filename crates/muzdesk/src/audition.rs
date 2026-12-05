@@ -171,8 +171,8 @@ impl DeskState {
         let records: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
         let root = self.project_root.clone();
         let target = self.compile_target_path.clone();
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
         let spawned = std::thread::Builder::new()
             .name("mz-desk-audition".into())
             .spawn(move || {
@@ -292,7 +292,7 @@ impl DeskState {
                 for p in &mut strip.params {
                     if p.node_path == op.node_path && p.param_id == op.param_id {
                         if p.value != value
-                            && let Some(eng) = &self.engine
+                            && let Some(eng) = &self.services.engine
                         {
                             eng.send(EngineCmd::SetDeviceParam {
                                 node_id: p.node_id,
@@ -315,7 +315,7 @@ impl DeskState {
     /// Send `ws` to the engine; the mix reference switches to `graph` once the engine has
     /// swapped it in (at once when no engine runs).
     fn load_audition_graph(&mut self, ws: CompiledWorkspace, graph: AuditionGraph) {
-        match &self.engine {
+        match &self.services.engine {
             Some(eng) => {
                 eng.send(EngineCmd::LoadWorkspace(Box::new(ws)));
                 self.audition.loading = Some(graph);
@@ -334,7 +334,12 @@ impl DeskState {
         if self.audition.loading.is_none() {
             return false;
         }
-        if self.engine.as_ref().is_some_and(|e| e.is_load_pending()) {
+        if self
+            .services
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.is_load_pending())
+        {
             return false;
         }
         if let Some(graph) = self.audition.loading.take() {

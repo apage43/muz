@@ -68,10 +68,10 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
 
     let mut state =
         DeskState::load_shell_for_interactive(opts.project_path.as_deref().map(Path::new), silent);
-    state.midi_input_request = opts.midi_input.clone();
+    state.services.midi_input_request = opts.midi_input.clone();
     // Attaching happens when the runtime starts (`state::setup`), off the UI thread.
     let daemon = daemon_link::DaemonLinkConfig::for_desk();
-    state.daemon_config = Some(if opts.daemon {
+    state.services.daemon_config = Some(if opts.daemon {
         daemon
     } else {
         daemon.detached()
@@ -527,11 +527,12 @@ part lead_part in chorus : Poly {
             "Sketch must auto-locate sounding bars on late-entry track"
         );
         assert!(
-            st.sketch_notice
+            st.sketch_view
+                .notice
                 .as_deref()
                 .is_some_and(|n| n.contains("silent")),
             "Auto-locate must display an explicit notice: {:?}",
-            st.sketch_notice
+            st.sketch_view.notice
         );
 
         // (b) Dirty draft is preserved (pinned, never discarded) when switching tracks!
@@ -555,7 +556,7 @@ part lead_part in chorus : Poly {
             .expect("bass_sub track");
         st.select_track(bass_idx);
         assert!(
-            st.sketch_pinned_notice.is_some(),
+            st.sketch_view.pinned_notice.is_some(),
             "Dirty draft must pin instead of silently disappearing"
         );
         assert_eq!(
@@ -890,7 +891,7 @@ part lead_part in chorus : Poly {
             end: ScoreTick(CANONICAL_PPQ * 16),
         };
         st.set_bar_selection(Some(custom_span));
-        st.note_draft = rune::TextEdit::new("Tighten snare ghost notes in verse");
+        st.review.note_draft = rune::TextEdit::new("Tighten snare ghost notes in verse");
         st.save_note();
         assert_eq!(st.notes.len(), 1);
         assert_eq!(st.notes[0].span, Some(custom_span));
@@ -2362,12 +2363,12 @@ track lead = lead -> synth.studio() -> master
         let x1 = 250.0_f32;
         let y_hi = y_for_midi(67.0);
         let y_lo = y_for_midi(60.0);
-        st.sketch_marquee_base.clear();
+        st.sketch_view.marquee_base.clear();
         let sel_count = st.apply_sketch_marquee(x0, y_hi, x1, y_lo, grid_w, row_h, 0.0, &row_midis);
         assert_eq!(sel_count, 3, "box-select should select C4, E4, G4");
 
         // Shift+marquee preserves base selection and adds D5 (74) in bar 2
-        st.sketch_marquee_base = st.sketch.selected_ids();
+        st.sketch_view.marquee_base = st.sketch.selected_ids();
         let y_d5 = y_for_midi(74.0);
         let add_count = st.apply_sketch_marquee(
             690.0,
@@ -2475,7 +2476,7 @@ track lead = lead -> synth.studio() -> master
         let mut st = DeskState::load_shell_for_interactive(Some(&src_path), true);
         assert!(st.pending_initial_target.is_some());
         assert!(st.loading_piece_label.is_some());
-        assert!(st.engine.is_none());
+        assert!(st.services.engine.is_none());
 
         st.start_runtime(None, true);
         assert!(st.pending_initial_target.is_none());
@@ -2490,7 +2491,7 @@ track lead = lead -> synth.studio() -> master
         assert_eq!(st.topology.piece_name, "async_startup_piece");
         assert!(st.loading_piece_label.is_none());
         assert!(
-            st.engine.is_some(),
+            st.services.engine.is_some(),
             "engine must start once initial compile lands"
         );
         st.shutdown();

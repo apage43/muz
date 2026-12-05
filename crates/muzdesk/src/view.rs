@@ -687,7 +687,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .max_w(l.vw * 0.36)
                     .truncate(),
             )
-    } else if let Some(progress) = &s.desk_progress {
+    } else if let Some(progress) = &s.services.desk_progress {
         row()
             .items_center()
             .gap(8.0)

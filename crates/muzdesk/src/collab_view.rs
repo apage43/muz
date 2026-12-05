@@ -285,7 +285,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     for (ri, req) in s.requests.iter().enumerate() {
         let answer = s.answer_for_request(&req.ulid);
         let is_answered = answer.is_some();
-        let is_expanded = s.expanded_request_idx == ri && !is_answered;
+        let is_expanded = s.review.expanded_request_idx == ri && !is_answered;
 
         let status_tag = if let Some(ans) = answer {
             tag(
@@ -329,7 +329,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                     .hover(theme::hover_subtle())
                     .cursor(Cursor::Default)
                     .help("Expand or focus this listening request")
-                    .on_press(move |st: &mut DeskState| st.expanded_request_idx = ri)
+                    .on_press(move |st: &mut DeskState| st.review.expanded_request_idx = ri)
                     .child(meta_mono(format!("Request #{}", ri + 1), theme::dim()))
                     .child(status_tag),
             )
@@ -392,6 +392,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
         card = card.child(compare_row);
 
         let pending_choice = s
+            .review
             .pending_request_choice
             .as_ref()
             .filter(|(idx, _)| *idx == ri)
@@ -461,7 +462,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
         card = card.child(cands_col);
 
         if is_expanded || pending_choice.is_some() {
-            let comment_field = text_input(&s.answer_comment, theme::type_body())
+            let comment_field = text_input(&s.review.answer_comment, theme::type_body())
                 .key(format!("answer-comment-{ri}"))
                 .label("Optional comment")
                 .single_line()
@@ -469,10 +470,10 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .color(theme::text())
                 .w_full()
                 .min_w(0.0)
-                .on_edit(|st: &mut DeskState| &mut st.answer_comment);
+                .on_edit(|st: &mut DeskState| &mut st.review.answer_comment);
 
             let send_btn = if let Some(cid) = pending_choice {
-                let lbl = if s.confirm_unauditioned_req == Some(ri) {
+                let lbl = if s.review.confirm_unauditioned_req == Some(ri) {
                     format!("Confirm send ({cid})")
                 } else {
                     format!("Send answer ({cid})")
@@ -551,14 +552,14 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
             )
     };
 
-    let note_field = text_input(&s.note_draft, theme::type_body())
+    let note_field = text_input(&s.review.note_draft, theme::type_body())
         .key("note-draft")
         .label("Add listening note")
         .placeholder("Write a note about the mix or arrangement…", theme::faint())
         .color(theme::text())
         .w_full()
         .min_w(0.0)
-        .on_edit(|st: &mut DeskState| &mut st.note_draft)
+        .on_edit(|st: &mut DeskState| &mut st.review.note_draft)
         .on_submit(|st: &mut DeskState, _| st.save_note());
 
     let composer = col()

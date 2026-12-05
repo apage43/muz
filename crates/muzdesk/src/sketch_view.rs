@@ -77,7 +77,7 @@ impl SketchFrame {
 
         let inner_w = (w - pad * 2.0).max(260.0);
         let header_h = 58.0;
-        let has_notice = s.sketch_notice.is_some() || s.sketch_pinned_notice.is_some();
+        let has_notice = s.sketch_view.notice.is_some() || s.sketch_view.pinned_notice.is_some();
         let notice_h = if has_notice { 28.0 } else { 0.0 };
         let gutter_w = if compact { 82.0 } else { 96.0 };
         let base_grid_w = (inner_w - gutter_w).max(200.0);
@@ -98,7 +98,7 @@ const SKETCH_PAD: f32 = 8.0;
 
 pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let f = SketchFrame::new(s, w, h, compact);
-    let body = match &s.sketch_empty_reason {
+    let body = match &s.sketch_view.empty_reason {
         Some(reason) => sketch_empty_state(reason, &f),
         None => sketch_roll(s, &f),
     };
@@ -114,7 +114,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(sketch_header(s, &f, compact))
         .children(sketch_notice(s, &f))
         .child(body);
-    if s.sketch_track_picker_open {
+    if s.sketch_view.track_picker_open {
         panel = panel.child(sketch_track_picker(s));
     }
     panel
@@ -126,7 +126,7 @@ fn sketch_summary(s: &DeskState) -> String {
     let (added, removed) = s.sketch_diff_counts();
     let selected_notes = s.sketch.selected_count();
 
-    if s.sketch_empty_reason.is_some() {
+    if s.sketch_view.empty_reason.is_some() {
         "No note part".into()
     } else if dirty || selected_notes > 0 {
         let mut parts = vec![format!("{} notes", s.sketch.notes.len())];
@@ -189,7 +189,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
         "Choose which track to inspect in Sketch",
     )
     .on_press(|st: &mut DeskState| {
-        st.sketch_track_picker_open = !st.sketch_track_picker_open;
+        st.sketch_view.track_picker_open = !st.sketch_view.track_picker_open;
     });
 
     let score_muted = s.is_selected_track_score_muted();
@@ -358,7 +358,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
         compact_toggle(
             format!("sketch-hl-{lbl}"),
             lbl,
-            s.sketch_highlight == hl,
+            s.sketch_view.highlight == hl,
             tip,
         )
         .on_press(move |st: &mut DeskState| st.set_sketch_highlight(hl))
@@ -421,13 +421,17 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                 .child(
                     compact_toggle(
                         "sketch-draw-toggle",
-                        if s.sketch_draw_mode { "Draw" } else { "Select" },
-                        s.sketch_draw_mode,
+                        if s.sketch_view.draw_mode {
+                            "Draw"
+                        } else {
+                            "Select"
+                        },
+                        s.sketch_view.draw_mode,
                         "Toggle click-to-draw mode",
                     )
                     .help_keys(["D"])
                     .on_press(|st: &mut DeskState| {
-                        st.sketch_draw_mode = !st.sketch_draw_mode;
+                        st.sketch_view.draw_mode = !st.sketch_view.draw_mode;
                     }),
                 )
                 .children(sustain_chip),
@@ -485,7 +489,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
 fn sketch_notice(s: &DeskState, f: &SketchFrame) -> Option<El> {
     let (inner_w, notice_h) = (f.inner_w, f.notice_h);
 
-    if let Some(pin_msg) = &s.sketch_pinned_notice {
+    if let Some(pin_msg) = &s.sketch_view.pinned_notice {
         Some(
             row()
                 .key("sketch-pinned-banner")
@@ -523,9 +527,10 @@ fn sketch_notice(s: &DeskState, f: &SketchFrame) -> Option<El> {
                         ),
                 ),
         )
-    } else if let Some(msg) = &s.sketch_notice {
+    } else if let Some(msg) = &s.sketch_view.notice {
         let req_label = s
-            .sketch_requested_span
+            .sketch_view
+            .requested_span
             .map(|sp| format!("Show bars {} anyway", s.format_span_bars(sp)));
         Some(
             row()
@@ -572,7 +577,7 @@ fn sketch_empty_state(reason: &str, f: &SketchFrame) -> El {
                 "Choose a track with notes",
                 "Open track picker",
             )
-            .on_press(|st: &mut DeskState| st.sketch_track_picker_open = true),
+            .on_press(|st: &mut DeskState| st.sketch_view.track_picker_open = true),
         )
 }
 
@@ -849,7 +854,7 @@ fn sketch_gutter(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
             continue;
         }
         let midi_i = rd.row_index;
-        let row_bg = match s.sketch_highlight {
+        let row_bg = match s.sketch_view.highlight {
             SketchHighlight::Off => {
                 if rd.is_black_key {
                     theme::well()
@@ -879,7 +884,7 @@ fn sketch_gutter(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
             }
         };
 
-        let badge_hint: Option<String> = match s.sketch_highlight {
+        let badge_hint: Option<String> = match s.sketch_view.highlight {
             SketchHighlight::Off => None,
             SketchHighlight::Scale => s.sketch.scale_degree_label_for_midi(midi_i),
             SketchHighlight::Chord => s.sketch.chord_tone_label_for_midi(span_start, midi_i),
@@ -908,7 +913,7 @@ fn sketch_gutter(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
                 )
                 .child(meta_mono(
                     &rd.label,
-                    if rd.is_root && s.sketch_highlight != SketchHighlight::Off {
+                    if rd.is_root && s.sketch_view.highlight != SketchHighlight::Off {
                         theme::text()
                     } else if rd.is_black_key {
                         theme::faint()
@@ -944,7 +949,7 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
     } = *r;
 
     let row_midis_for_add = row_midis.clone();
-    let draw_mode = s.sketch_draw_mode;
+    let draw_mode = s.sketch_view.draw_mode;
     let mut canvas = el()
         .key("sketch-canvas")
         .size(grid_w, roll_h)
@@ -969,14 +974,14 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
                         if !tx.mods().shift {
                             st.sketch.clear_selection();
                         }
-                        st.sketch_marquee_base = st.sketch.selected_ids();
-                        st.sketch_marquee = Some((d.x, d.y, d.x, d.y));
+                        st.sketch_view.marquee_base = st.sketch.selected_ids();
+                        st.sketch_view.marquee = Some((d.x, d.y, d.x, d.y));
                     }
                     Phase::Move => {
-                        if let Some((x0, y0, _, _)) = st.sketch_marquee {
+                        if let Some((x0, y0, _, _)) = st.sketch_view.marquee {
                             let x1 = d.x.clamp(0.0, grid_w);
                             let y1 = d.y.clamp(0.0, roll_h);
-                            st.sketch_marquee = Some((x0, y0, x1, y1));
+                            st.sketch_view.marquee = Some((x0, y0, x1, y1));
                             if (x1 - x0).abs() > 2.0 || (y1 - y0).abs() > 2.0 {
                                 st.apply_sketch_marquee(
                                     x0,
@@ -992,9 +997,9 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
                         }
                     }
                     Phase::Up => {
-                        if let Some((x0, y0, _, _)) = st.sketch_marquee.take() {
+                        if let Some((x0, y0, _, _)) = st.sketch_view.marquee.take() {
                             if d.cancelled() {
-                                st.sketch.select_ids(&st.sketch_marquee_base);
+                                st.sketch.select_ids(&st.sketch_view.marquee_base);
                             } else {
                                 let x1 = d.x.clamp(0.0, grid_w);
                                 let y1 = d.y.clamp(0.0, roll_h);
@@ -1015,7 +1020,7 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
                                 }
                             }
                         }
-                        st.sketch_marquee_base.clear();
+                        st.sketch_view.marquee_base.clear();
                     }
                 }
                 return;
@@ -1067,7 +1072,7 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
     }
 
     // Active box-select marquee rectangle
-    if let Some((x0, y0, x1, y1)) = s.sketch_marquee {
+    if let Some((x0, y0, x1, y1)) = s.sketch_view.marquee {
         let rx = x0.min(x1);
         let ry = y0.min(y1);
         let rw = (x1 - x0).abs();
@@ -1112,7 +1117,7 @@ fn sketch_row_bands(mut canvas: El, s: &DeskState, r: &RollLayout) -> El {
         if ry + row_h < -1.0 || ry > roll_h + 1.0 {
             continue;
         }
-        let band_fill = match s.sketch_highlight {
+        let band_fill = match s.sketch_view.highlight {
             SketchHighlight::Off => {
                 if rd.is_black_key {
                     theme::shade(0.14)

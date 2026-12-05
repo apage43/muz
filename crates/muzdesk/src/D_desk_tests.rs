@@ -524,7 +524,7 @@ fn D_desk_poll_ingests_background_scans_without_reading_the_disk_itself() {
     let (mut st, _) = open_mix_piece(tmp.path());
     st.restart_watcher(None);
     assert!(
-        st.collab_scanner.is_some(),
+        st.services.collab_scanner.is_some(),
         "a project folder gets a background scanner"
     );
 
