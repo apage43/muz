@@ -215,6 +215,10 @@ pub enum CheckErrorKind {
     AssertionNotBool {
         found: &'static str,
     },
+    /// The message after `check <expr>,` is not a string.
+    AssertionMessageNotString {
+        found: &'static str,
+    },
     AssertionEval {
         message: String,
         /// The evaluator's own code for the failure, when it has one (`E0357` for
@@ -248,6 +252,7 @@ impl CheckError {
             CheckErrorKind::TargetHasNoPart { .. } => "E0420",
             CheckErrorKind::InvalidScope { .. } | CheckErrorKind::UnknownSection { .. } => "E0421",
             CheckErrorKind::AssertionNotBool { .. } => "E0422",
+            CheckErrorKind::AssertionMessageNotString { .. } => "E0423",
         }
     }
 
@@ -365,6 +370,9 @@ impl CheckError {
             ),
             CheckErrorKind::AssertionNotBool { found } => {
                 format!("`check <expr>` needs a boolean, found {found}")
+            }
+            CheckErrorKind::AssertionMessageNotString { found } => {
+                format!("the message of `check <expr>, <message>` must be a string, found {found}")
             }
             CheckErrorKind::AssertionEval { message, .. } => {
                 format!("error evaluating check assertion: {message}")
@@ -1241,16 +1249,17 @@ fn render_operand(value: &Value) -> String {
 /// is not a boolean is an error.
 pub fn evaluate_assertion(
     expr: &Expr,
-    message: Option<&str>,
+    message: Option<&Expr>,
     location: SourceLocation,
     line: u32,
     eval: &mut EvalFn<'_>,
 ) -> Result<CheckAssertionResult, CheckError> {
-    let fail = |kind| CheckError {
+    let fail_at = |kind, span| CheckError {
         kind,
         file: location.file.clone(),
-        span: location.span,
+        span,
     };
+    let fail = |kind| fail_at(kind, location.span);
     let passed = match eval(expr) {
         Ok(Value::Bool(passed)) => passed,
         Ok(other) => {
@@ -1263,6 +1272,29 @@ pub fn evaluate_assertion(
                 message: err,
                 code: None,
             }));
+        }
+    };
+    // The message is evaluated whether or not the assertion holds, so a broken message
+    // is reported before the day it is needed.
+    let message = match message.map(|m| (m.span, eval(m))) {
+        None => None,
+        Some((_, Ok(Value::Str(text)))) => Some(text),
+        Some((span, Ok(other))) => {
+            return Err(fail_at(
+                CheckErrorKind::AssertionMessageNotString {
+                    found: value_kind(&other),
+                },
+                span,
+            ));
+        }
+        Some((span, Err(err))) => {
+            return Err(fail_at(
+                CheckErrorKind::AssertionEval {
+                    message: err,
+                    code: None,
+                },
+                span,
+            ));
         }
     };
     let mut comparison = None;
@@ -1293,7 +1325,7 @@ pub fn evaluate_assertion(
     }
     Ok(CheckAssertionResult {
         passed,
-        message: message.map(str::to_owned),
+        message,
         file: location.file,
         span: location.span,
         line,

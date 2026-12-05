@@ -731,9 +731,13 @@ fn evaluate_item(
                     }
                 }
             }
-            CheckKind::Assert { expr, .. } => {
+            CheckKind::Assert { expr, message } => {
                 let (_, eff) = ctx.check_expr(expr);
                 effects = eff;
+                if let Some(m) = message {
+                    let (_, eff) = ctx.check_expr(m);
+                    effects = effects.union(eff);
+                }
                 dim_type = Some(DimType::Bool);
             }
         },

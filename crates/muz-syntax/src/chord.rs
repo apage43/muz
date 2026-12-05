@@ -77,8 +77,15 @@ pub fn parse_scientific_pitch(s: &str) -> Option<f64> {
 
 /// The note number of a well-formed scientific pitch spelling, which may fall outside the
 /// MIDI range (`cb-1` is -1, `b#9` is 132).
+///
+/// A pitch spelling may carry a double accidental: `c##4` is 62 and `dbb4` is 60.
 pub(crate) fn spelled_pitch_number(s: &str) -> Option<i32> {
-    let (semitone, consumed) = parse_spelled_semitone(s)?;
+    let (mut semitone, mut consumed) = parse_spelled_semitone(s)?;
+    let rest = &s[consumed..];
+    if consumed == 2 && s.as_bytes()[1] == rest.as_bytes().first().copied()? {
+        semitone += if rest.starts_with('#') { 1 } else { -1 };
+        consumed += 1;
+    }
     let rest = &s[consumed..];
     if rest.is_empty() {
         return None;

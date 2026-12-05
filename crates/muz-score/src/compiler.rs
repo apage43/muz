@@ -2877,7 +2877,7 @@ fn compile_pass(
             file: mod_key.clone(),
             span: chk.span,
         };
-        match evaluate_assertion(expr, message.as_deref(), location, line, &mut eval_arg) {
+        match evaluate_assertion(expr, message.as_ref(), location, line, &mut eval_arg) {
             Ok(result) => check_assertions.push(result),
             Err(mut err) => {
                 // An evaluation failure keeps the evaluator's code.
@@ -2894,7 +2894,7 @@ fn compile_pass(
     }
     diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
     // `mz eval <file> <expr>`: the expression sees what the target file sees.
-    crate::eval_probe::run_pending(&mut eval, target_path, loaded_files);
+    crate::eval_probe::run_pending(&mut eval, target_path, loaded_files, sources);
 
     // Tracks and buses are named once, and a track plays a declared part.
     let errors_before_routes = diagnostics.len();
