@@ -9,6 +9,7 @@ pub mod compiler;
 pub mod eval;
 pub mod lens;
 pub mod lyrics;
+mod part_lanes;
 pub mod perf_meta;
 pub mod perform_fn;
 pub mod pronunciation;
@@ -25,9 +26,9 @@ pub use lens::{
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use perf_meta::{
-    CheckAssertionResult, ExpressCurve, ModifierError, ModifierScope, NoteSource,
-    PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta, articulation_effect,
-    expression_lane_slot,
+    CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
+    NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
+    articulation_effect, expression_lane_slot,
 };
 
 use muz_types::{

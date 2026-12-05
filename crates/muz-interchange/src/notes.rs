@@ -175,12 +175,9 @@ pub(crate) fn perform_part(
     }
     if let Some(perf) = performance {
         for gesture in &perf.gestures {
-            let at = match *gesture {
-                muz_score::ScoreGesture::ControlChange { at, .. }
-                | muz_score::ScoreGesture::PitchBend { at, .. }
-                | muz_score::ScoreGesture::Keyswitch { at, .. } => at,
-            };
-            mapper.add(at);
+            for at in gesture.ticks() {
+                mapper.add(at);
+            }
         }
     }
 

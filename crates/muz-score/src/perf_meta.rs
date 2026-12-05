@@ -402,9 +402,172 @@ pub struct TonePerformanceMeta {
 /// Score-level non-note gesture attached to a `PartScore` / `Pattern`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScoreGesture {
-    ControlChange { at: ScoreTick, cc: u8, value: f32 },
-    PitchBend { at: ScoreTick, semitones: f32 },
-    Keyswitch { at: ScoreTick, key: u8 },
+    ControlChange {
+        at: ScoreTick,
+        cc: u8,
+        value: f32,
+    },
+    PitchBend {
+        at: ScoreTick,
+        semitones: f32,
+    },
+    Keyswitch {
+        at: ScoreTick,
+        key: u8,
+    },
+    /// A control lane written with `lane(name, curve)` or `pattern.lane(name, curve)`.
+    Lane(PartLane),
+}
+
+impl ScoreGesture {
+    /// Where the gesture starts: its tick, or a lane's first breakpoint.
+    pub fn start(&self) -> ScoreTick {
+        match self {
+            Self::ControlChange { at, .. }
+            | Self::PitchBend { at, .. }
+            | Self::Keyswitch { at, .. } => *at,
+            Self::Lane(lane) => lane.points.first().map_or(ScoreTick::ZERO, |p| p.0),
+        }
+    }
+
+    /// Every tick the gesture sets something at.
+    pub fn ticks(&self) -> Vec<ScoreTick> {
+        match self {
+            Self::Lane(lane) => lane.points.iter().map(|p| p.0).collect(),
+            other => vec![other.start()],
+        }
+    }
+
+    /// Moves the gesture `delta` ticks later. A single control moved before tick 0 lands
+    /// on it; a lane is cut at tick 0, keeping the value it has there.
+    pub fn shift(&mut self, delta: i64) {
+        match self {
+            Self::ControlChange { at, .. }
+            | Self::PitchBend { at, .. }
+            | Self::Keyswitch { at, .. } => at.0 = (at.0 + delta).max(0),
+            Self::Lane(lane) => {
+                for p in &mut lane.points {
+                    p.0.0 += delta;
+                }
+                if lane.points.first().is_some_and(|p| p.0.0 < 0) {
+                    lane.clip(ScoreTick::ZERO, ScoreTick(i64::MAX));
+                }
+            }
+        }
+    }
+
+    /// The part of the gesture inside `start..end`, moved so that `start` is tick 0. A
+    /// single control is kept when it lies in `start..end`; a lane is cut to that window,
+    /// keeping the values it has at the cuts.
+    pub fn window(mut self, start: i64, end: i64) -> Option<Self> {
+        match &mut self {
+            Self::Lane(lane) => {
+                lane.clip(ScoreTick(start), ScoreTick(end));
+                if lane.points.is_empty() {
+                    return None;
+                }
+            }
+            other => {
+                let at = other.start().0;
+                if at < start || at >= end {
+                    return None;
+                }
+            }
+        }
+        self.shift(-start);
+        Some(self)
+    }
+}
+
+/// How a [`PartLane`] moves between breakpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaneShape {
+    /// A straight ramp from each breakpoint to the next.
+    #[default]
+    Linear,
+    /// An ease-in-out (smoothstep) ramp from each breakpoint to the next.
+    Smooth,
+    /// Each breakpoint's value holds until the next one.
+    Step,
+}
+
+/// The unit a [`PartLane`]'s values are written in. They are read in the unit of the
+/// parameter the lane drives, like `automate` values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaneUnit {
+    /// A plain number.
+    #[default]
+    None,
+    Beats,
+    Seconds,
+    Hz,
+    Db,
+    Ratio,
+    Bpm,
+    Semitones,
+    Pitch,
+}
+
+/// A part-level control lane: a curve over score time, independent of the notes, that
+/// drives the parameter called `name` on the devices of every track that plays the part.
+/// It runs across notes, through the gaps between them and before the first one, and the
+/// parameter keeps its last value after its last breakpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PartLane {
+    pub name: String,
+    /// Breakpoints in time order: score position and value (in `unit`).
+    pub points: Vec<(ScoreTick, f64)>,
+    pub unit: LaneUnit,
+    pub shape: LaneShape,
+}
+
+impl PartLane {
+    /// The lane's value at `tick`: its first value before it starts, its last after it ends.
+    pub fn value_at(&self, tick: ScoreTick) -> Option<f64> {
+        let (first, last) = (self.points.first()?, self.points.last()?);
+        if tick <= first.0 {
+            return Some(first.1);
+        }
+        if tick >= last.0 {
+            return Some(last.1);
+        }
+        let i = self.points.partition_point(|p| p.0 <= tick);
+        let ((t0, v0), (t1, v1)) = (self.points[i - 1], self.points[i]);
+        if self.shape == LaneShape::Step || t1 <= t0 {
+            return Some(v0);
+        }
+        let u = (tick.0 - t0.0) as f64 / (t1.0 - t0.0) as f64;
+        let u = match self.shape {
+            LaneShape::Smooth => u * u * (3.0 - 2.0 * u),
+            _ => u,
+        };
+        Some(v0 + (v1 - v0) * u)
+    }
+
+    /// Cuts the lane to `start..=end`, adding a breakpoint with the lane's value at each
+    /// cut that falls between two breakpoints. A lane wholly outside is left empty.
+    pub fn clip(&mut self, start: ScoreTick, end: ScoreTick) {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            return;
+        };
+        if last.0 < start || first.0 > end {
+            self.points.clear();
+            return;
+        }
+        let head = (first.0 < start).then(|| self.value_at(start)).flatten();
+        let tail = (last.0 > end).then(|| self.value_at(end)).flatten();
+        self.points.retain(|p| p.0 >= start && p.0 <= end);
+        if let Some(v) = head
+            && self.points.first().is_none_or(|p| p.0 > start)
+        {
+            self.points.insert(0, (start, v));
+        }
+        if let Some(v) = tail
+            && self.points.last().is_none_or(|p| p.0 < end)
+        {
+            self.points.push((end, v));
+        }
+    }
 }
 
 /// Performance side-table stored on `CompiledWorkspace` per part (keeps `PartScore` & `ToneAtom`

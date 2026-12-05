@@ -527,23 +527,21 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
         .iter()
         .cloned()
         .filter_map(|mut g| {
-            let at = gesture_at_mut(&mut g);
-            at.0 += pl.start.0;
-            // A control at the very end (a pedal lift, a reset) still belongs
-            // to this place.
-            (*at <= pl.end).then_some(g)
+            g.shift(pl.start.0);
+            match &mut g {
+                // A lane is cut where the place ends.
+                ScoreGesture::Lane(lane) => {
+                    lane.clip(ScoreTick(i64::MIN), pl.end);
+                    (!lane.points.is_empty()).then_some(g)
+                }
+                // A control at the very end (a pedal lift, a reset) still belongs
+                // to this place.
+                _ => (g.start() <= pl.end).then_some(g),
+            }
         })
         .collect();
     build_events(pl, &mut out);
     out
-}
-
-fn gesture_at_mut(g: &mut ScoreGesture) -> &mut ScoreTick {
-    match g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => at,
-    }
 }
 
 fn same_pitch(a: &PitchSpec, b: &PitchSpec) -> bool {

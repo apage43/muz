@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod errors;
+mod lanes;
+pub(crate) use lanes::lane_dim;
 mod lower_fn;
 mod modifiers;
 mod signatures;
@@ -2942,6 +2944,7 @@ impl Evaluator {
                         scopes: p_rc.scopes.clone(),
                     }))
                 }
+                "lane" => self.lane_method(p_rc, &pos, &named),
                 "shift" | "at" => {
                     let delta = self.modifier_value(
                         &callee,
@@ -4595,6 +4598,7 @@ impl Evaluator {
                     scopes: Vec::new(),
                 }));
             }
+            "lane" => return self.lane_builtin(&pos, &named),
             "cc_event" => {
                 let cc = pos
                     .first()
@@ -7370,27 +7374,11 @@ fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
 }
 
 fn shift_gesture_mut(g: &mut ScoreGesture, delta: i64) {
-    match g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => {
-            at.0 = (at.0 + delta).max(0);
-        }
-    }
+    g.shift(delta);
 }
 
-fn shift_gesture_in_slice(mut g: ScoreGesture, start: i64, end: i64) -> Option<ScoreGesture> {
-    let at = match &g {
-        ScoreGesture::ControlChange { at, .. }
-        | ScoreGesture::PitchBend { at, .. }
-        | ScoreGesture::Keyswitch { at, .. } => at.0,
-    };
-    if at >= start && at < end {
-        shift_gesture_mut(&mut g, -start);
-        Some(g)
-    } else {
-        None
-    }
+fn shift_gesture_in_slice(g: ScoreGesture, start: i64, end: i64) -> Option<ScoreGesture> {
+    g.window(start, end)
 }
 
 fn parse_express_record(rec: &BTreeMap<String, Value>) -> BTreeMap<String, ExpressCurve> {

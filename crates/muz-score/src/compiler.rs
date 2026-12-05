@@ -2406,6 +2406,14 @@ fn compile_pass(
         &mut eval,
         &mut diagnostics,
     );
+    crate::part_lanes::lower_part_lanes(
+        &mut topology,
+        &part_performance,
+        &track_decls,
+        &patches,
+        &mut eval,
+        &mut diagnostics,
+    );
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }

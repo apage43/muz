@@ -1544,6 +1544,8 @@ pub fn apply_part_performance(
             ScoreGesture::Keyswitch { at, key } => {
                 extra_gestures.push((spine.ticks_to_seconds(at), GestureKind::Keyswitch { key }));
             }
+            // The compiler turns a lane into automation of the devices that play the part.
+            ScoreGesture::Lane(_) => {}
         }
     }
 
