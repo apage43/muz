@@ -42,7 +42,7 @@ use muz_types::{
     Meter, NodeId, OccurrencePath, ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds,
     SectionSpine, SessionTopology, TempoCurve, TickSpan, TrackBinding,
 };
-use muz_workspace::{CollaborationStore, generate_ulid};
+use muz_workspace::generate_ulid;
 use rune::{TextEdit, Tx, Waker};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -2047,6 +2047,27 @@ impl DeskState {
                     self.set_status(format!("{why} · click Update to load"));
                 }
             }
+            DeskReply::NoteWritten(record) => {
+                // Keep anything typed since the note was sent.
+                if self.note_draft.text.trim() == record.body {
+                    self.note_draft = TextEdit::new("");
+                }
+                if !self.notes.iter().any(|n| n.ulid == record.ulid) {
+                    self.notes.insert(0, *record);
+                }
+                self.set_status("Saved note");
+            }
+            DeskReply::AnswerWritten(answer) => {
+                // Keep anything typed since the answer was sent.
+                if self.answer_comment.text.trim() == answer.comment.as_deref().unwrap_or("") {
+                    self.answer_comment = TextEdit::new("");
+                }
+                let candidate = answer.chosen_candidate_id.clone().unwrap_or_default();
+                if !self.answers.iter().any(|a| a.ulid == answer.ulid) {
+                    self.answers.push(*answer);
+                }
+                self.set_status(format!("Sent answer: {candidate}"));
+            }
             DeskReply::SourceRefreshFailed { error, cause } => {
                 let what = match cause {
                     RefreshCause::AppliedElsewhere => "The source changed by an apply elsewhere",
@@ -2325,14 +2346,6 @@ impl DeskState {
         {
             Some(snap) => self.apply_collab_snapshot(snap),
             None => false,
-        }
-    }
-
-    /// Tell the background scanner that we just changed the store ourselves, so a scan
-    /// that started earlier cannot overwrite what we now hold.
-    fn note_collab_mutation(&self) {
-        if let Some(scanner) = &self.collab_scanner {
-            scanner.note_local_mutation();
         }
     }
 
@@ -4264,15 +4277,6 @@ impl DeskState {
         );
     }
 
-    /// A store operation failed: re-read the store so the cards show what is really
-    /// pending rather than what we assumed, then say what failed.
-    fn report_store_failure(&mut self, what: &str, err: &anyhow::Error) {
-        if let Some(root) = self.project_root.clone() {
-            self.reload_collaboration_from_disk(&root);
-        }
-        self.set_error(format!("{what}: {err}"));
-    }
-
     pub fn unsaved_mix_change_count(&self) -> usize {
         self.changes
             .iter()
@@ -4650,18 +4654,13 @@ impl DeskState {
             body,
             attached_changes: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
         };
-        if let Some(root) = self.project_root.clone() {
-            if let Err(e) =
-                CollaborationStore::open(&root).and_then(|store| store.write_note(&record))
-            {
-                self.report_store_failure("Save note failed", &e);
-                return;
-            }
-            self.note_collab_mutation();
-        }
-        self.notes.insert(0, record);
-        self.note_draft = TextEdit::new("");
-        self.set_status("Saved note");
+        // The store write runs on the desk worker; the draft is cleared when it is saved.
+        self.send_desk_command(
+            DeskCommand::WriteNote {
+                record: Box::new(record),
+            },
+            Some("Saving note…"),
+        );
     }
 
     pub fn select_request_candidate(&mut self, req_idx: usize, candidate_id: &str) {
@@ -4714,18 +4713,13 @@ impl DeskState {
             chosen_candidate_id: Some(candidate_id.to_owned()),
             comment,
         };
-        if let Some(root) = self.project_root.clone() {
-            if let Err(e) =
-                CollaborationStore::open(&root).and_then(|store| store.write_answer(&answer))
-            {
-                self.report_store_failure("Send answer failed", &e);
-                return;
-            }
-            self.note_collab_mutation();
-        }
-        self.answers.push(answer);
-        self.answer_comment = TextEdit::new("");
-        self.set_status(format!("Sent answer: {candidate_id}"));
+        // The store write runs on the desk worker; the comment is cleared when it is saved.
+        self.send_desk_command(
+            DeskCommand::WriteAnswer {
+                answer: Box::new(answer),
+            },
+            Some("Sending answer…"),
+        );
     }
 
     /// Check whether a request's candidate audio files are present on disk (honest, never substitutes!).

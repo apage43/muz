@@ -2,7 +2,7 @@
 //!
 //! Everything that writes the collaboration store or compiles the piece in response to a
 //! desk action runs here, off the UI thread: staging, discarding, applying and rebasing
-//! change records, and recompiling the source after an apply. The UI thread keeps a
+//! change records, saving notes and answers, and recompiling the source after an apply. The UI thread keeps a
 //! snapshot of what it shows ([`crate::state::DeskState`]), sends a [`DeskCommand`], and
 //! takes the results back as [`DeskReply`] messages through the background-job channel,
 //! with [`DeskMessage::Progress`] lines for the status bar while a command runs.
@@ -22,7 +22,7 @@
 
 use crate::collab::{CollabScanner, CollabSnapshot, load_collab_snapshot};
 use crate::state::{BgCompletion, PreparedSource, compile_mutated_workspace};
-use muz_proto::{ChangeMutation, ChangeRecord};
+use muz_proto::{AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord};
 use muz_score::{CompiledWorkspace, apply_change_to_workspace};
 use muz_workspace::store::ChangeStatus;
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest};
@@ -94,6 +94,10 @@ pub enum DeskCommand {
     Rebase,
     /// Recompile when the source on disk differs from the source the desk shows.
     RefreshSource { cause: RefreshCause },
+    /// Save a note through the store.
+    WriteNote { record: Box<NoteRecord> },
+    /// Save an answer to a listening request through the store.
+    WriteAnswer { answer: Box<AnswerRecord> },
 }
 
 /// Result of one apply command.
@@ -151,6 +155,8 @@ pub enum DeskReply {
         error: String,
         cause: RefreshCause,
     },
+    NoteWritten(Box<NoteRecord>),
+    AnswerWritten(Box<AnswerRecord>),
 }
 
 /// What the worker sends back over the background-job channel.
@@ -240,6 +246,40 @@ impl DeskWorkerCore {
                     Err(error) => DeskReply::SourceRefreshFailed { error, cause },
                 }]
             }
+            DeskCommand::WriteNote { record } => {
+                vec![
+                    self.write_record("Save note failed", record, |store, r| store.write_note(r))
+                        .map_or_else(|e| e, DeskReply::NoteWritten),
+                ]
+            }
+            DeskCommand::WriteAnswer { answer } => {
+                vec![
+                    self.write_record("Send answer failed", answer, |store, a| {
+                        store.write_answer(a)
+                    })
+                    .map_or_else(|e| e, DeskReply::AnswerWritten),
+                ]
+            }
+        }
+    }
+
+    /// Write one collaboration record through the store (kept in memory without a project
+    /// folder). `Err` is the reply that reports the failure.
+    fn write_record<T>(
+        &mut self,
+        what: &'static str,
+        record: Box<T>,
+        write: impl FnOnce(&CollaborationStore, &T) -> anyhow::Result<()>,
+    ) -> Result<Box<T>, DeskReply> {
+        let Some(root) = self.project_root.clone() else {
+            return Ok(record);
+        };
+        match CollaborationStore::open(&root).and_then(|store| write(&store, &record)) {
+            Ok(()) => {
+                self.note_mutation();
+                Ok(record)
+            }
+            Err(e) => Err(self.store_failed(what, &e)),
         }
     }
 

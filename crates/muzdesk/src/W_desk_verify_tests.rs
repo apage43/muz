@@ -218,3 +218,76 @@ fn W_desk_a_fader_move_after_a_hand_edit_is_staged_from_the_edited_value_and_app
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     assert!(std::fs::read_to_string(&piece).unwrap().contains("@ -1dB"));
 }
+
+/// Hold the collaboration store's lock (as another `mz apply` would) until the returned
+/// sender is used or dropped; released after 30 s regardless.
+fn hold_store_lock(dir: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let lock = std::fs::File::open(dir.join(".muzdesk")).unwrap();
+    lock.lock().unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = released.recv_timeout(Duration::from_secs(30));
+        drop(lock);
+    });
+    (release, holder)
+}
+
+#[test]
+fn W_desk_saving_a_note_does_not_wait_for_the_store_on_the_ui_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let piece = write_piece(tmp.path());
+    let mut st = open_threaded(&piece);
+    CollaborationStore::open(tmp.path()).unwrap();
+    let (release, holder) = hold_store_lock(tmp.path());
+    st.note_draft = rune::TextEdit::new("Tighten the low end in bar 2");
+    st.save_note();
+    assert!(st.desk_worker_busy(), "the write was handed to the worker");
+    assert_eq!(st.desk_progress.as_deref(), Some("Saving note…"));
+    assert!(st.notes.is_empty());
+    assert_eq!(st.note_draft.text, "Tighten the low end in bar 2");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(st.wait_for_desk_worker(WAIT));
+    assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
+    assert_eq!(st.notes.len(), 1);
+    assert!(st.note_draft.text.is_empty(), "cleared once saved");
+    assert_eq!(st.last_status, "Saved note");
+    let on_disk = load_collab_snapshot(tmp.path()).unwrap().notes;
+    assert_eq!(on_disk.len(), 1);
+    assert_eq!(on_disk[0].body, "Tighten the low end in bar 2");
+}
+
+#[test]
+fn W_desk_a_refused_answer_is_reported_and_keeps_the_comment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let piece = write_piece(tmp.path());
+    let mut st = open_threaded(&piece);
+    // A request the desk shows but the store does not hold (removed elsewhere).
+    st.requests.push(muz_proto::RequestRecord {
+        ulid: muz_workspace::generate_ulid(),
+        base_revision: 0,
+        prompt: "Which take?".into(),
+        candidates: vec![
+            muz_proto::RequestCandidate {
+                id: "a".into(),
+                label: "A".into(),
+                audio_path: None,
+                recommended: false,
+            },
+            muz_proto::RequestCandidate {
+                id: "b".into(),
+                label: "B".into(),
+                audio_path: None,
+                recommended: false,
+            },
+        ],
+    });
+    st.answer_comment = rune::TextEdit::new("the second one");
+    st.submit_request_answer(0, "b");
+    assert!(st.wait_for_desk_worker(WAIT));
+    let banner = st.error_banner.clone().expect("the refusal is reported");
+    assert!(banner.starts_with("Send answer failed:"), "{banner}");
+    assert!(st.answers.is_empty());
+    assert_eq!(st.answer_comment.text, "the second one");
+}
