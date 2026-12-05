@@ -608,8 +608,9 @@ fn cases(dir: &Path) -> Vec<Case> {
         b.scaled(f, 0.5)
     }));
     for interp in 0..=2 {
-        for hz in [false, true] {
-            let name = format!("delay_{interp}{}", if hz { "_hz" } else { "" });
+        // Damping beyond one is clamped like any other out-of-range ratio.
+        for over in [false, true] {
+            let name = format!("delay_{interp}{}", if over { "_over" } else { "" });
             all.push(fx(&name, |b, x, y| {
                 let delay_slot = b.line();
                 let span = b.op(Abs(y));
@@ -621,7 +622,7 @@ fn cases(dir: &Path) -> Vec<Case> {
                     interp,
                 });
                 let feedback = b.k(0.5);
-                let damping = b.k(if hz { 3000. } else { 0.2 });
+                let damping = b.k(if over { 3000. } else { 0.2 });
                 let input = b.scaled(x, 0.5);
                 let written = b.op(DelayWrite {
                     delay_slot,

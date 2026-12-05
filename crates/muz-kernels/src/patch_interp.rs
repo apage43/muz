@@ -1233,7 +1233,7 @@ impl StepContext<'_> {
     }
 
     fn finish(self, r: &[f32]) {
-        let Self { p, plan, s, c, .. } = self;
+        let Self { p, plan, s, .. } = self;
         for &DelayWritePlan {
             op,
             slot,
@@ -1251,14 +1251,9 @@ impl StepContext<'_> {
             let line = &mut s[d.offset..d.offset + d.len + 4];
             let cursor = line[0].to_bits() as usize % d.len;
             let returned = tap.map_or(0., |i| r[i]);
-            let damping = finite(r[damping as usize]);
-            // Small values express damping directly. Frequency-valued controls
-            // use a one-pole low-pass cutoff in Hz.
-            let retain = if damping > 1. {
-                (-TAU * (damping / c.note[3]).min(0.49)).exp()
-            } else {
-                damping.clamp(0., 0.9999)
-            };
+            // The fraction of the damping memory kept each sample, as for a
+            // waveguide string: zero passes the returned signal unfiltered.
+            let retain = finite(r[damping as usize]).clamp(0., 0.9999);
             line[2] += (1. - retain) * (returned - line[2]);
             line[4 + cursor] = finite(
                 finite(r[input]) + finite(r[feedback as usize]).clamp(-0.99999, 0.99999) * line[2],
