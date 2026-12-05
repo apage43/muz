@@ -2035,12 +2035,9 @@ impl<'a> Parser<'a> {
         };
         let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
         let (stmts, tail) = self.parse_block_contents();
-        let mut out_expr = tail.map(|b| *b);
-        for s in &stmts {
-            if let Stmt::Out(e, _) = s {
-                out_expr = Some(e.clone());
-            }
-        }
+        // `out_expr` is the block's trailing expression only; `out` statements stay in
+        // `stmts`, so a trailing expression after an `out` reaches sema as a second output.
+        let out_expr = tail.map(|b| *b);
         self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(PatchDecl {

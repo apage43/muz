@@ -277,6 +277,7 @@ pub struct PatchDecl {
     pub params: Vec<ParamDecl>,
     pub kind: PatchKind,
     pub stmts: Vec<Stmt>,
+    /// The block's trailing expression, if any (`out` statements are in `stmts`).
     pub out_expr: Option<Expr>,
     pub span: ByteSpan,
 }

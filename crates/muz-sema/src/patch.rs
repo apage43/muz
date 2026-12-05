@@ -636,7 +636,13 @@ fn compile_impl(
     }
 
     let (out_left, out_right) = match out_pair {
-        Some(pair) => pair,
+        Some(pair) => {
+            // A trailing block expression is an output too: after an `out` it is a second one.
+            if let Some(tail) = &patch.out_expr {
+                lowerer.report(PatchErrorKind::MultipleOut, tail.span);
+            }
+            pair
+        }
         None => {
             if let Some(expr) = &patch.out_expr {
                 lowerer.lower_out_expr(expr)
