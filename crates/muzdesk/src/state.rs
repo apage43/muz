@@ -3528,6 +3528,8 @@ impl DeskState {
             base_tree_digest: digest,
             summary: summary.clone(),
             mutations: vec![ChangeMutation::Param(op)],
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
         };
 
         if let Some(root) = &self.project_root

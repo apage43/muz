@@ -595,6 +595,8 @@ impl SketchRoll {
             base_tree_digest: base_tree_digest.into(),
             summary: summary.into(),
             mutations: vec![ChangeMutation::Score(op)],
+            target_file: None,
+            acknowledged_shared_buses: Vec::new(),
         })
     }
 

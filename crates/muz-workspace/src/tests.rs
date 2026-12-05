@@ -26,6 +26,8 @@ fn change(root: &Path, mutations: Vec<ChangeMutation>) -> Result<ChangeRecord> {
         base_tree_digest: compute_mz_tree_digest(root)?,
         summary: String::new(),
         mutations,
+        target_file: None,
+        acknowledged_shared_buses: Vec::new(),
     })
 }
 
