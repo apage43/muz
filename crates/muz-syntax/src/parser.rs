@@ -952,8 +952,8 @@ impl<'a> Parser<'a> {
                 "E0132",
                 span,
                 format!(
-                    "`{text}` is reserved as a pitch literal and cannot be used as a {what}; choose a name that does not read as a note, for example `{}_`",
-                    text.to_ascii_lowercase()
+                    "`{text}` is reserved as a pitch literal and cannot be used as a {what}; choose a name that does not read as a note, for example `{}`",
+                    name_for_pitch_shaped(text)
                 ),
             );
         } else if is_reserved_keyword(kind) {
@@ -5353,6 +5353,20 @@ pub fn parse_number_with_unit(raw: &str) -> (f64, UnitSuffix) {
 
 /// Uppercase pitch literal in normal mode: `[A-G][#b]?[0-9]`. A negative octave is not
 /// accepted here because `A-1` must stay a subtraction when `A` is a binding.
+/// A valid binding name close to a pitch spelling that cannot be one (`F#1` gives `fs1`):
+/// lowercase, with each `#` spelled `s`.
+fn name_for_pitch_shaped(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '#' {
+                's'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
 /// Length of the accidental at the start of `bytes`: none, `#`, `b`, or a double `##` / `bb`.
 fn accidental_len(bytes: &[u8]) -> usize {
     match bytes {
