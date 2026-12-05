@@ -9,7 +9,9 @@ pub mod worker;
 /// Vocal request construction lives with the render pipeline.
 pub use muz_render::vocals;
 
-pub use attach::{AttachError, AttachScope, DaemonChoice, DaemonMode};
+pub use attach::{
+    AttachError, AttachScope, Attached, DaemonChoice, DaemonMode, DaemonSpawn, attach_or_spawn,
+};
 pub use client::{ClientConfig, ClientError, DaemonClient, Fallback, Session};
 pub use daemon::{
     BindError, DaemonError, DaemonHandle, DaemonServer, DaemonState, ErrorCode, LeaseKind,

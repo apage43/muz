@@ -12,7 +12,9 @@
 //! after an in-process render. The worker refuses to render sources other than the ones the
 //! client compiled ([`source_digest`]).
 use crate::{
-    ClientConfig, ClientError, ErrorCode, Session, client::probe, daemon_socket_path, generate_ulid,
+    ClientConfig, ClientError, ErrorCode, Session,
+    client::{DaemonInfo, probe},
+    daemon_socket_path, generate_ulid,
 };
 use muz_graph::StereoBuffer;
 use muz_proto::{
@@ -29,9 +31,14 @@ use muz_types::GateMetric;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fmt, fs,
     io::{self, BufReader, BufWriter, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, OpenOptionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -104,6 +111,18 @@ pub enum AttachError {
     Capture { path: PathBuf, error: io::Error },
     /// This process's working directory cannot be handed to a worker.
     WorkingDirectory(io::Error),
+    /// No daemon ran and starting one failed: the runtime directory, the log or the program.
+    Spawn { program: PathBuf, error: io::Error },
+    /// A daemon was started but did not answer on `socket` within `waited`.
+    SpawnedNotReady {
+        program: PathBuf,
+        socket: PathBuf,
+        waited: Duration,
+        /// How it ended, when it exited.
+        exit: Option<String>,
+        /// The end of its log.
+        log_tail: String,
+    },
 }
 impl AttachError {
     pub fn code(&self) -> &'static str {
@@ -116,6 +135,8 @@ impl AttachError {
             Self::Client(_) => "E0545",
             Self::Capture { .. } => "E0546",
             Self::WorkingDirectory(_) => "E0547",
+            Self::Spawn { .. } => "E0548",
+            Self::SpawnedNotReady { .. } => "E0549",
         }
     }
 }
@@ -161,6 +182,30 @@ impl fmt::Display for AttachError {
                     "the working directory cannot be sent to the daemon: {error}"
                 )
             }
+            Self::Spawn { program, error } => {
+                write!(f, "could not start {}: {error}", program.display())
+            }
+            Self::SpawnedNotReady {
+                program,
+                socket,
+                waited,
+                exit,
+                log_tail,
+            } => {
+                write!(
+                    f,
+                    "{} did not answer on {} within {waited:?}",
+                    program.display(),
+                    socket.display()
+                )?;
+                if let Some(exit) = exit {
+                    write!(f, "; it {exit}")?;
+                }
+                if !log_tail.is_empty() {
+                    write!(f, "\n{log_tail}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -168,7 +213,9 @@ impl std::error::Error for AttachError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Client(error) => Some(error),
-            Self::Capture { error, .. } | Self::WorkingDirectory(error) => Some(error),
+            Self::Capture { error, .. }
+            | Self::WorkingDirectory(error)
+            | Self::Spawn { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -241,6 +288,171 @@ pub fn attach(
         ..ClientConfig::new(socket)
     };
     Ok(Some(Session::connect(&info.root, config)?))
+}
+
+/// How a long-lived client (`mz desk`) starts `mz-daemon` when none is running.
+#[derive(Clone, Debug)]
+pub struct DaemonSpawn {
+    /// The daemon program; `args` come first, then the project root and the socket.
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// How long a started daemon has to answer.
+    pub ready_timeout: Duration,
+}
+impl DaemonSpawn {
+    /// `$MZ_DAEMON` when set, else `mz-daemon` next to this executable, else `mz-daemon` on
+    /// `PATH`.
+    pub fn locate() -> Self {
+        let program = std::env::var_os("MZ_DAEMON")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let sibling = exe.parent()?.join("mz-daemon");
+                sibling.is_file().then_some(sibling)
+            })
+            .unwrap_or_else(|| PathBuf::from("mz-daemon"));
+        Self::program(program)
+    }
+    pub fn program(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            ready_timeout: SPAWN_READY_TIMEOUT,
+        }
+    }
+}
+
+/// How long a started daemon has to answer by default.
+pub const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A session with the daemon that serves a project.
+#[derive(Debug)]
+pub struct Attached {
+    pub session: Session,
+    /// The process id of the daemon this call started, when it started one.
+    pub spawned: Option<u32>,
+}
+
+/// Connects to the daemon serving `root` on `socket`, starting one with `spawn` when nothing
+/// listens there. A daemon that serves another project is [`AttachError::OtherProject`]: a
+/// socket has one daemon, and it is not replaced. The runtime directory is created (0700) as
+/// needed; the started daemon leaves this process's session, writes its output to
+/// `<socket>.log`, and keeps running after this process exits.
+pub fn attach_or_spawn(
+    root: &Path,
+    socket: &Path,
+    spawn: &DaemonSpawn,
+    label: &str,
+) -> Result<Attached, AttachError> {
+    let root = absolute(root);
+    let config = ClientConfig {
+        label: Some(label.to_owned()),
+        ..ClientConfig::new(socket)
+    };
+    let serving = |info: DaemonInfo| -> Result<Session, AttachError> {
+        if info.root != root {
+            return Err(AttachError::OtherProject {
+                socket: socket.to_owned(),
+                daemon_root: info.root,
+                wanted: root.clone(),
+            });
+        }
+        Ok(Session::connect(&root, config.clone())?)
+    };
+    if let Some(info) = probe(socket, PROBE_TIMEOUT)? {
+        return Ok(Attached {
+            session: serving(info)?,
+            spawned: None,
+        });
+    }
+    let failed = |error: io::Error| AttachError::Spawn {
+        program: spawn.program.clone(),
+        error,
+    };
+    let dir = socket.parent().unwrap_or(Path::new("."));
+    crate::shm::ensure_runtime_dir(dir)
+        .map_err(|e| failed(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))))?;
+    let log_path = socket.with_extension("log");
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log_path)
+        .map_err(|e| {
+            failed(io::Error::new(
+                e.kind(),
+                format!("{}: {e}", log_path.display()),
+            ))
+        })?;
+    let log_start = log.metadata().map_or(0, |m| m.len());
+    let mut command = std::process::Command::new(&spawn.program);
+    command
+        .args(&spawn.args)
+        .arg(&root)
+        .arg(socket)
+        .current_dir(&root)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().map_err(failed)?)
+        .stderr(log);
+    // SAFETY: `setsid` is async-signal-safe; the daemon leaves this terminal's session, so
+    // a Ctrl-C meant for this process does not stop it.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(failed)?;
+    let pid = child.id();
+    // Reaped in the background, so a daemon that exits never lingers as a zombie.
+    let (exited_tx, exited) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("mz-daemon-reaper".into())
+        .spawn(move || {
+            let _ = exited_tx.send(child.wait());
+        })
+        .map_err(failed)?;
+    let started = std::time::Instant::now();
+    let mut exit = None;
+    loop {
+        if let Some(info) = probe(socket, PROBE_TIMEOUT)? {
+            // A daemon that won a race with ours (ours then exits "already serves") is as good.
+            return Ok(Attached {
+                session: serving(info)?,
+                spawned: exit.is_none().then_some(pid),
+            });
+        }
+        if exit.is_none()
+            && let Ok(status) = exited.try_recv()
+        {
+            exit = Some(match status {
+                Ok(status) => format!("exited ({status})"),
+                Err(e) => format!("could not be waited for ({e})"),
+            });
+            // One more probe for a daemon that won the race, then give up.
+            continue;
+        }
+        if exit.is_some() || started.elapsed() >= spawn.ready_timeout {
+            let log_tail = fs::read(&log_path)
+                .map(|bytes| {
+                    let bytes = &bytes[(log_start as usize).min(bytes.len())..];
+                    let bytes = &bytes[bytes.len().saturating_sub(2048)..];
+                    String::from_utf8_lossy(bytes).trim_end().to_owned()
+                })
+                .unwrap_or_default();
+            return Err(AttachError::SpawnedNotReady {
+                program: spawn.program.clone(),
+                socket: socket.to_owned(),
+                waited: started.elapsed(),
+                exit,
+                log_tail,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Environment variables a worker job takes from its client: the XDG base directories, `HOME`,

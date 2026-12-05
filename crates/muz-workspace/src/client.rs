@@ -127,8 +127,8 @@ impl DaemonClient {
             reader: BufReader::new(UnixStream::connect(socket)?),
         })
     }
-    /// Connects; a missing socket or one nobody listens on (left by a daemon that died) is
-    /// `ClientError::NotRunning`.
+    /// Connects; a missing socket (or a socket path through a non-directory) or one nobody
+    /// listens on (left by a daemon that died) is `ClientError::NotRunning`.
     pub fn connect_if_running(socket: &Path) -> Result<Self, ClientError> {
         match UnixStream::connect(socket) {
             Ok(stream) => Ok(Self {
@@ -137,7 +137,9 @@ impl DaemonClient {
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::ConnectionRefused
                 ) =>
             {
                 Err(ClientError::NotRunning {
