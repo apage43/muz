@@ -196,3 +196,88 @@ fn X_desk_a_fader_written_as_a_record_field_is_applied_at_the_field() -> Result<
     assert_eq!(fs::read_to_string(root.join("piece.mz"))?, src);
     Ok(())
 }
+
+#[test]
+fn X_desk_a_change_without_a_target_still_fences_the_whole_tree() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("a.mz"), piece("probe", "-4dB"))?;
+    fs::write(root.join("b.mz"), piece("probe_b", "-3dB"))?;
+    let store = CollaborationStore::open(root)?;
+    assert_eq!(store.base_digest(None)?, compute_mz_tree_digest(root)?);
+    let mut change = fader(&store, "a.mz", "pad_trk", -4.0, -5.0)?;
+    change.target_file = None;
+    change.base_tree_digest = store.base_digest(None)?;
+    store.stage_change(&change)?;
+    append(&root.join("b.mz"), "// unrelated edit\n")?;
+    let err = store
+        .apply_staged_change(&change.ulid, 1, None)
+        .unwrap_err();
+    assert!(is_dirty(&err), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn X_desk_a_piece_folder_target_ignores_pieces_beside_the_folder() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("song"))?;
+    fs::write(
+        root.join("song/spine.mz"),
+        "piece p\nmeter 4/4\ntempo 120bpm\nform a:1\n",
+    )?;
+    fs::write(
+        root.join("song/lead.mz"),
+        "part lead in a : Poly { score { | c4:w | } }\n\
+         track lead_trk = lead -> synth.studio() -> master @ -2dB\n",
+    )?;
+    fs::write(root.join("loose.mz"), piece("loose", "-1dB"))?;
+    let store = CollaborationStore::open(root)?;
+    assert_eq!(
+        store.base_digest(Some("song/lead.mz"))?,
+        store.base_digest(Some("song"))?
+    );
+    let change = fader(&store, "song/lead.mz", "lead_trk", -2.0, -3.0)?;
+    store.stage_change(&change)?;
+    append(&root.join("loose.mz"), "// another piece\n")?;
+    store.apply_staged_change(&change.ulid, 1, None)?;
+    assert!(fs::read_to_string(root.join("song/lead.mz"))?.contains("master @ -3dB\n"));
+    Ok(())
+}
+
+#[test]
+fn X_desk_a_fader_naming_a_let_from_another_file_is_refused() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("levels.mz"),
+        "let shared_level = -6dB\nlet mix = { lead: -6dB }\n",
+    )?;
+    for (header, level) in [
+        ("use \"levels.mz\"\n", "shared_level"),
+        ("use \"levels.mz\" as lv\n", "lv.mix.lead"),
+    ] {
+        let src = format!("{header}{}", piece("probe", level));
+        fs::write(root.join("piece.mz"), &src)?;
+        let store = CollaborationStore::open(root)?;
+        let change = fader(&store, "piece.mz", "pad_trk", -6.0, -7.0)?;
+        store.stage_change(&change)?;
+        let err = store
+            .apply_staged_change(&change.ulid, 1, None)
+            .unwrap_err();
+        match err.downcast_ref::<StoreError>() {
+            Some(StoreError::Param {
+                source: LensEditError::ParamNotLiteral { span, .. },
+                ..
+            }) => assert_eq!(&src[span.start as usize..span.end as usize], level),
+            _ => panic!("{level}: {err:#}"),
+        }
+        assert_eq!(fs::read_to_string(root.join("piece.mz"))?, src);
+        assert_eq!(
+            fs::read_to_string(root.join("levels.mz"))?,
+            "let shared_level = -6dB\nlet mix = { lead: -6dB }\n"
+        );
+        store.discard_staged_change(&change.ulid)?;
+    }
+    Ok(())
+}
