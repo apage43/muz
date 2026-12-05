@@ -12,7 +12,7 @@
 //! ```
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use muz_types::{DeviceInstanceSpec, ParamIdx, PatchProgram, VoiceMode};
+use muz_types::{BUILTIN_DEVICES, DeviceInstanceSpec, ParamIdx, PatchProgram, VoiceMode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,50 +27,18 @@ pub const MUZ2_INSTRUMENT_PLUGIN_ID: &str = "com.plausiblyreliable.muz2.instrume
 /// Must equal `muz_clap::MUZ2_CLAP_FX_ID` (asserted by `muz-clap`).
 pub const MUZ2_FX_PLUGIN_ID: &str = "com.plausiblyreliable.muz2.fx";
 
-/// Device types with a native `muz-kernels` implementation. `muz-clap` asserts
-/// this list matches `muz_kernels::builtin_device_specs()`.
-pub const NATIVE_DEVICE_TYPE_IDS: [&str; 40] = [
-    "synth.studio",
-    "synth.drums",
-    "sampler.clean_strat",
-    "vocal.synth",
-    "fx.gain",
-    "fx.hp",
-    "fx.lp",
-    "fx.bp",
-    "fx.comp",
-    "fx.amp_crunch",
-    "bus.stereo",
-    "sampler.sfz",
-    "sampler.dir",
-    "synth.waveguide",
-    "fx.convolution",
-    "fx.reverb",
-    "fx.delay",
-    "fx.eq",
-    "fx.rack",
-    "synth.kit",
-    "sampler.zones",
-    "fx.limiter",
-    "fx.chorus",
-    "fx.allpass",
-    "fx.pitch_shift",
-    "fx.sympathetic",
-    "fx.granular",
-    "fx.stereo",
-    "fx.drive",
-    "fx.tape",
-    "fx.spring",
-    "fx.rotary",
-    "fx.envelope_filter",
-    "fx.bitcrusher",
-    "fx.dynamic_eq",
-    "fx.transient",
-    "fx.morph_filter",
-    "fx.freq_shift",
-    "fx.stutter",
-    "fx.gate",
-];
+/// Device types with a native `muz-kernels` implementation: exactly the
+/// built-in catalogue in `muz-types`, in catalogue order. Derived at compile
+/// time, so it cannot drift from the catalogue.
+pub const NATIVE_DEVICE_TYPE_IDS: [&str; BUILTIN_DEVICES.len()] = {
+    let mut ids = [""; BUILTIN_DEVICES.len()];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = BUILTIN_DEVICES[i].type_id;
+        i += 1;
+    }
+    ids
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceStateError {
@@ -341,3 +309,8 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.take(len)?.to_vec()).map_err(|_| DeviceStateError::InvalidUtf8)
     }
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "E_registry_tests.rs"]
+mod E_registry_tests;
