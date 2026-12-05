@@ -29,8 +29,8 @@ use muz_rt::{AudioBlock, AudioKernel, PcmRingCursors, SnapshotBlob, SnapshotErro
 use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str, compile_target};
 use muz_types::{
     CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, FormSpine, GestureEvent, GestureKind,
-    NodeId, ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds, SessionTopology, TickSpan,
-    TransportSlice,
+    NodeId, ParamIdx, RenderHorizon, ScoreTick, Seconds, SessionTopology, TickSpan, TransportSlice,
+    live_param_gesture,
 };
 use muz_workspace::{
     CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, telemetry_shm_path, vocal_piece_frames,
@@ -63,35 +63,6 @@ pub fn ring_target_fill_frames(callback_frames: usize) -> usize {
         .div_ceil(ENGINE_BLOCK_FRAMES)
         .saturating_mul(ENGINE_BLOCK_FRAMES)
         .min(RING_CAPACITY_FRAMES)
-}
-
-/// Length of the glide that replaces a bare step when a continuous device parameter is
-/// moved live.
-pub const LIVE_PARAM_RAMP_SECONDS: f64 = 0.02;
-
-/// Gesture for a live device-parameter move. Continuous parameters glide to the new value
-/// over [`LIVE_PARAM_RAMP_SECONDS`] so a knob drag does not zipper; stepped and boolean
-/// parameters, and parameters the topology does not describe, switch at once.
-pub fn live_param_gesture(
-    scale: Option<ParamScale>,
-    param: ParamIdx,
-    value: f32,
-    sample_rate: u32,
-) -> GestureKind {
-    match scale {
-        Some(ParamScale::Linear { .. } | ParamScale::LogHz { .. } | ParamScale::Decibel { .. }) => {
-            GestureKind::ParamLinearRamp {
-                param,
-                target: value,
-                duration_frames: ((LIVE_PARAM_RAMP_SECONDS * f64::from(sample_rate)).round()
-                    as u32)
-                    .max(1),
-            }
-        }
-        Some(ParamScale::Stepped { .. } | ParamScale::Boolean) | None => {
-            GestureKind::ParamSet { param, value }
-        }
-    }
 }
 
 /// Embedded fallback score (`examples/centrifuge_band.mz`) used when launched without

@@ -12,7 +12,10 @@
 //! ```
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use muz_types::{BUILTIN_DEVICES, DeviceInstanceSpec, ParamIdx, PatchProgram, VoiceMode};
+use muz_types::{
+    BUILTIN_DEVICES, DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale,
+    ParamSpec, PatchProgram, VoiceMode,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -261,6 +264,48 @@ impl DeviceState {
     /// See [`muz2_tuning_is_lane`].
     pub fn tuning_is_lane(&self) -> bool {
         muz2_tuning_is_lane(&self.type_id, self.patch.as_ref())
+    }
+
+    /// The parameter schema `Muz2.clap` hosts this state with: the catalogue
+    /// schema of a built-in type; otherwise one synthesised from the state,
+    /// each parameter continuous over a range that holds its value, which
+    /// only a patch device can instantiate. `instrument` picks the plugin
+    /// kind's category for a synthesised schema. One definition for the
+    /// plugin and the exporter, which reports host automation the plugin
+    /// smooths.
+    pub fn host_spec(&self, instrument: bool) -> DeviceSpec {
+        if let Some(spec) = muz_types::builtin_device_spec(&self.type_id) {
+            return spec;
+        }
+        let (category, audio_in_channels) = if instrument {
+            (DeviceCategory::Instrument, 0)
+        } else {
+            (DeviceCategory::InsertFx, 2)
+        };
+        DeviceSpec {
+            type_id: self.type_id.clone(),
+            category,
+            audio_in_channels,
+            audio_out_channels: 2,
+            sidechain_in_channels: 0,
+            params: self
+                .params
+                .iter()
+                .map(|(index, name, value)| ParamSpec {
+                    index: ParamIdx(*index),
+                    id: name.clone(),
+                    label: name.clone(),
+                    scale: ParamScale::Linear {
+                        min: value.min(0.0),
+                        max: value.max(1.0),
+                    },
+                    default_value: *value,
+                    automatable: true,
+                    per_voice: false,
+                })
+                .collect(),
+            supports_exact_checkpoint: false,
+        }
     }
 }
 

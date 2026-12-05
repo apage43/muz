@@ -13,7 +13,7 @@ use muz_kernels::{KernelError, instantiate_kernel};
 use muz_rt::{AudioBlock, AudioKernel, SnapshotError, SnapshotReader, SnapshotWriter};
 use muz_types::{
     CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec, GestureEvent,
-    GestureKind, NodeId, ParamIdx, ParamScale, ParamSpec, ScoreTick, TransportSlice, VoiceMode,
+    GestureKind, NodeId, ParamIdx, ScoreTick, TransportSlice, VoiceMode,
 };
 use std::fmt;
 
@@ -25,7 +25,7 @@ const EVENT_CAPACITY: usize = 4096;
 /// Releases may use the headroom so a flooded queue never strands a note.
 const EVENT_SOFT_LIMIT: usize = EVENT_CAPACITY - MUZ2_VOICES;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MZSB";
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 /// Magic, version, rate, tone counter, controller state and the two section
 /// lengths.
 const SNAPSHOT_FIXED_BYTES: usize = 4 + 4 + 4 + 8 + CONTROLLER_BYTES + 4 + 4;
@@ -34,7 +34,8 @@ const CONTROLLER_BYTES: usize = 4;
 const SNAPSHOT_VOICE_BYTES: usize = 1 + 4 + 3 * 2 + 8 + 4 + 8 + 8;
 /// A null (N)RPN selector byte.
 const RPN_NULL: u8 = 127;
-const SNAPSHOT_PARAM_BYTES: usize = 2 + 4;
+/// Parameter, value and glide length (0 for a set).
+const SNAPSHOT_PARAM_BYTES: usize = 2 + 4 + 4;
 
 type Channels = [[f32; MUZ2_BLOCK_FRAMES]; 2];
 
@@ -350,43 +351,6 @@ pub struct Muz2ClapInstance {
     controllers: Controllers,
 }
 
-/// Catalogue schema for built-in types; otherwise one synthesised from the
-/// state, which only a patch device can instantiate (any other unknown type is
-/// a `KernelError::UnknownDevice`).
-fn device_spec(kind: Muz2PluginKind, state: &DeviceState) -> DeviceSpec {
-    if let Some(spec) = muz_types::builtin_device_spec(&state.type_id) {
-        return spec;
-    }
-    let (category, audio_in_channels) = match kind {
-        Muz2PluginKind::Instrument => (DeviceCategory::Instrument, 0),
-        Muz2PluginKind::Fx => (DeviceCategory::InsertFx, 2),
-    };
-    DeviceSpec {
-        type_id: state.type_id.clone(),
-        category,
-        audio_in_channels,
-        audio_out_channels: 2,
-        sidechain_in_channels: 0,
-        params: state
-            .params
-            .iter()
-            .map(|(index, name, value)| ParamSpec {
-                index: ParamIdx(*index),
-                id: name.clone(),
-                label: name.clone(),
-                scale: ParamScale::Linear {
-                    min: value.min(0.0),
-                    max: value.max(1.0),
-                },
-                default_value: *value,
-                automatable: true,
-                per_voice: false,
-            })
-            .collect(),
-        supports_exact_checkpoint: false,
-    }
-}
-
 impl Muz2ClapInstance {
     pub fn new(kind: Muz2PluginKind, sample_rate: u32) -> Result<Self, Muz2Error> {
         let type_id = kind.default_type_id();
@@ -419,7 +383,7 @@ impl Muz2ClapInstance {
             return Err(Muz2Error::InvalidSampleRate);
         }
         state.validate()?;
-        let spec = device_spec(kind, &state);
+        let spec = state.host_spec(kind == Muz2PluginKind::Instrument);
         if !kind.accepts(spec.category) {
             return Err(Muz2Error::WrongPluginKind {
                 type_id: state.type_id,
@@ -575,13 +539,19 @@ impl Muz2ClapInstance {
             w.write_u64(v.released)?;
         }
         let queued = |e: &GestureEvent| match e.kind {
-            GestureKind::ParamSet { param, value } => Some((param, value)),
+            GestureKind::ParamSet { param, value } => Some((param, value, 0)),
+            GestureKind::ParamLinearRamp {
+                param,
+                target,
+                duration_frames,
+            } => Some((param, target, duration_frames.max(1))),
             _ => None,
         };
         w.write_u32(self.pending.iter().filter_map(queued).count() as u32)?;
-        for (param, value) in self.pending.iter().filter_map(queued) {
+        for (param, value, glide) in self.pending.iter().filter_map(queued) {
             w.write_bytes(&param.0.to_le_bytes())?;
             w.write_f32(value)?;
+            w.write_u32(glide)?;
         }
         w.write_u32(used as u32)?;
         w.write_bytes(&kernel)?;
@@ -665,7 +635,8 @@ impl Muz2ClapInstance {
         let mut queued = Vec::with_capacity(count);
         for _ in 0..count {
             let index = read_i16(&mut r)? as u16;
-            queued.push((ParamIdx(index), r.read_f32()?));
+            let value = r.read_f32()?;
+            queued.push((ParamIdx(index), value, r.read_u32()?));
         }
         let length = r.read_u32()? as usize;
         let kernel = r.read_bytes(length)?;
@@ -677,10 +648,18 @@ impl Muz2ClapInstance {
         self.next_tone = next_tone;
         self.controllers = controllers;
         self.pending.clear();
-        for (param, value) in queued {
+        for (param, value, glide) in queued {
+            let kind = match glide {
+                0 => GestureKind::ParamSet { param, value },
+                duration_frames => GestureKind::ParamLinearRamp {
+                    param,
+                    target: value,
+                    duration_frames,
+                },
+            };
             self.pending.push(GestureEvent {
                 sample_offset: 0,
-                kind: GestureKind::ParamSet { param, value },
+                kind,
             });
         }
         for param in &mut self.params {
@@ -734,16 +713,38 @@ impl Muz2ClapInstance {
         Some(value)
     }
 
+    /// The gesture for a host's change of `param` to `value` at `offset` in
+    /// the next block: the engine's live smoothing policy
+    /// ([`muz_types::live_param_gesture`]), so a continuous parameter glides
+    /// instead of stepping. At the very start of the stream (a fresh or reset
+    /// device) the value is the starting state and is set at once, as the
+    /// engine sets a stream's initial values.
+    fn host_param_gesture(&self, param: ParamIdx, value: f32, offset: u32) -> GestureKind {
+        if self.frame == 0 && offset == 0 {
+            return GestureKind::ParamSet { param, value };
+        }
+        let scale = self
+            .spec
+            .params
+            .iter()
+            .find(|p| p.index == param)
+            .map(|p| p.scale);
+        muz_types::live_param_gesture(scale, param, value, self.sample_rate)
+    }
+
     /// Applies a parameter change outside a block (CLAP `params.flush`).
     pub fn queue_param(&mut self, param: ParamIdx, value: f64) {
         let Some(value) = self.set_param(param, value) else {
             return;
         };
-        let kind = GestureKind::ParamSet { param, value };
-        let existing = self
-            .pending
-            .iter()
-            .position(|e| matches!(e.kind, GestureKind::ParamSet { param: p, .. } if p == param));
+        let kind = self.host_param_gesture(param, value, 0);
+        let existing = self.pending.iter().position(|e| {
+            matches!(
+                e.kind,
+                GestureKind::ParamSet { param: p, .. } | GestureKind::ParamLinearRamp { param: p, .. }
+                    if p == param
+            )
+        });
         match existing {
             Some(index) => self.pending[index].kind = kind,
             None if self.pending.len() < EVENT_SOFT_LIMIT => self.pending.push(GestureEvent {
@@ -813,7 +814,8 @@ impl Muz2ClapInstance {
         match event.kind {
             Muz2EventKind::ParamValue { param, value } => {
                 if !full && let Some(value) = self.set_param(param, value) {
-                    self.emit(offset, GestureKind::ParamSet { param, value });
+                    let kind = self.host_param_gesture(param, value, offset);
+                    self.emit(offset, kind);
                 }
             }
             Muz2EventKind::NoteOn { note, velocity } => {

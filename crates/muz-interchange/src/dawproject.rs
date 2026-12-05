@@ -13,8 +13,8 @@ use muz_perform::lower_to_gestures;
 use muz_score::{ExpressCurve, PartPerformanceData, PartScore, expression_lane_slot};
 use muz_types::{
     AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec,
-    FidelitySeverity, GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology,
-    TempoCurve,
+    FidelitySeverity, GestureKind, Meter, NodeId, ParamIdx, ParamScale, ScoreTick, Seconds,
+    SessionTopology, TempoCurve, live_param_gesture,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -210,6 +210,9 @@ struct ParamTarget {
     unit: &'static str,
     value: f32,
     lane: String,
+    /// `Muz2.clap` glides a host's change of the parameter (the live
+    /// smoothing policy), so host automation of it is not exact.
+    host_glides: bool,
 }
 
 struct ChannelSpec {
@@ -527,6 +530,11 @@ impl<'a> Builder<'a> {
         }
 
         let state = DeviceState::from_instance(instance);
+        let is_instrument = matches!(
+            instance.spec.category,
+            DeviceCategory::Instrument | DeviceCategory::VocalSynth
+        );
+        let host_spec = state.host_spec(is_instrument);
         let state_path = format!("plugins/node{}.clap-preset", node.0);
         let comment = format!("{STATE_COMMENT_PREFIX}{}", state.to_base64()?);
         let device_id = self.ids.next();
@@ -551,6 +559,15 @@ impl<'a> Builder<'a> {
                 )
                 .attr("parameterID", index),
             );
+            let scale = host_spec
+                .params
+                .iter()
+                .find(|p| p.index.0 == *index)
+                .map(|p| p.scale);
+            let host_glides = matches!(
+                live_param_gesture(scale, ParamIdx(*index), *value, AUTOMATION_RATE),
+                GestureKind::ParamLinearRamp { .. }
+            );
             self.params.insert(
                 (node, *index),
                 ParamTarget {
@@ -558,14 +575,11 @@ impl<'a> Builder<'a> {
                     unit,
                     value: *value,
                     lane: lane.to_owned(),
+                    host_glides,
                 },
             );
         }
 
-        let is_instrument = matches!(
-            instance.spec.category,
-            DeviceCategory::Instrument | DeviceCategory::VocalSynth
-        );
         let (plugin_id, device_name, role) = if is_instrument {
             (MUZ2_INSTRUMENT_PLUGIN_ID, "Muz2", "instrument")
         } else {
@@ -1097,11 +1111,12 @@ impl<'a> Builder<'a> {
                 self.report.dropped("automation.unmapped_param", &path);
                 continue;
             };
-            let (xml_id, unit, initial, lane) = (
+            let (xml_id, unit, initial, lane, host_glides) = (
                 target.xml_id.clone(),
                 target.unit,
                 target.value,
                 target.lane.clone(),
+                target.host_glides,
             );
             segments.sort_by_key(|a| a.span.start);
             let mut valid: Vec<AutomationSegment> = Vec::new();
@@ -1167,6 +1182,13 @@ impl<'a> Builder<'a> {
                 }
             }
 
+            // The host sends each automated value as a parameter change, which
+            // `Muz2.clap` glides (the live policy) where the render applies
+            // automation exactly; only the value at the very start, and values
+            // that do not change, arrive as they are.
+            if host_glides && breakpoints.windows(2).any(|w| w[1].1 != w[0].1) {
+                self.report.approximated("automation.host_smoothed", &path);
+            }
             let mut points = El::new("Points")
                 .attr("id", self.ids.next())
                 .attr("unit", unit)

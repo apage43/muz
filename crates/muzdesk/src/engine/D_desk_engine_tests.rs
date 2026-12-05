@@ -4,6 +4,7 @@
 
 use super::*;
 use muz_score::PitchSpec;
+use muz_types::{LIVE_PARAM_RAMP_SECONDS, ParamScale};
 
 const TWO_PART_PIECE: &str = r#"piece desk_engine_probe
 meter 4/4

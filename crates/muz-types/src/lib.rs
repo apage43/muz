@@ -779,6 +779,38 @@ mod schema {
         Boolean,
     }
 
+    /// Length of the glide that replaces a bare step when a continuous device
+    /// parameter is moved live: a desk knob or fader gesture, or a host's
+    /// parameter change to `Muz2.clap`. Scheduled automation never glides.
+    pub const LIVE_PARAM_RAMP_SECONDS: f64 = 0.02;
+
+    /// The gesture for a live move of a device parameter with `scale` to
+    /// `value`: continuous parameters glide over [`LIVE_PARAM_RAMP_SECONDS`]
+    /// so the move does not zipper; stepped and boolean parameters, and
+    /// parameters without a known scale, switch at once. The one live
+    /// smoothing policy of the desk and `Muz2.clap`.
+    pub fn live_param_gesture(
+        scale: Option<ParamScale>,
+        param: ParamIdx,
+        value: f32,
+        sample_rate: u32,
+    ) -> GestureKind {
+        match scale {
+            Some(
+                ParamScale::Linear { .. } | ParamScale::LogHz { .. } | ParamScale::Decibel { .. },
+            ) => GestureKind::ParamLinearRamp {
+                param,
+                target: value,
+                // Rounded to the nearest frame (`f64::round` needs `std`).
+                duration_frames: ((LIVE_PARAM_RAMP_SECONDS * f64::from(sample_rate) + 0.5) as u32)
+                    .max(1),
+            },
+            Some(ParamScale::Stepped { .. } | ParamScale::Boolean) | None => {
+                GestureKind::ParamSet { param, value }
+            }
+        }
+    }
+
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct ParamSpec {
         pub index: ParamIdx,

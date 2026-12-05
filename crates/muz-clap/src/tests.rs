@@ -178,10 +178,18 @@ fn gestures(device: usize) -> Vec<GestureEvent> {
                     glide_frames: 0,
                     velocity: PHRASE[BEND.1].3,
                 },
-                Muz2EventKind::ParamValue { param, value } => GestureKind::ParamSet {
+                // A host's parameter change glides as a live move does.
+                Muz2EventKind::ParamValue { param, value } => live_param_gesture(
+                    chain()[device]
+                        .spec
+                        .params
+                        .iter()
+                        .find(|p| p.index == param)
+                        .map(|p| p.scale),
                     param,
-                    value: value as f32,
-                },
+                    value as f32,
+                    RATE,
+                ),
                 _ => unreachable!("not in the phrase"),
             };
             GestureEvent {
