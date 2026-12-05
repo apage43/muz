@@ -3751,8 +3751,8 @@ fn build_session_topology(
                                 ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32,
                             );
                         }
-                        Ok(Value::Num { value, .. }) if value.is_finite() => {
-                            return Some(value as f32);
+                        Ok(v) if v.as_f64().is_some_and(f64::is_finite) => {
+                            return v.as_f64().map(|value| value as f32);
                         }
                         Ok(other) => crate::eval::EvalErrorKind::AutomationEndpoint {
                             found: other.type_name(),

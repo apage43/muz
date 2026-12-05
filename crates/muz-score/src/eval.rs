@@ -1836,7 +1836,13 @@ impl Evaluator {
         pos: &mut [Value],
         named: &mut BTreeMap<String, Value>,
     ) -> Result<(), String> {
-        for (i, names) in signatures::params_of_kind(sig, "pattern") {
+        let has_text = pos.iter().chain(named.values()).any(|v| matches!(v, Value::Str(_)));
+        let pattern_params = if has_text {
+            signatures::params_of_kind(sig, "pattern")
+        } else {
+            Vec::new()
+        };
+        for (i, names) in pattern_params {
             let slots = pos
                 .get_mut(i)
                 .into_iter()
@@ -2071,7 +2077,17 @@ impl Evaluator {
             Value::Str(_) => Some((signatures::STRING_METHODS, "string")),
             Value::Device(_) => Some((signatures::DEVICE_METHODS, "device")),
             // List and record methods are the builtins of the same name.
-            Value::List(_) | Value::Record(_) => None,
+            Value::List(_) | Value::Record(_) => {
+                if signatures::builtin(method).is_none() {
+                    let candidates = nearest_names(method, signatures::BUILTINS.iter().map(|s| s.name));
+                    return self.fail(EvalErrorKind::UnknownMethod {
+                        receiver: receiver.type_name(),
+                        name: method.to_owned(),
+                        candidates,
+                    });
+                }
+                None
+            }
             other => {
                 return self.fail(EvalErrorKind::UnknownMethod {
                     receiver: other.type_name(),
@@ -4350,7 +4366,7 @@ impl Evaluator {
             _ => {}
         }
 
-        // 7. First-class Device constructors (`fx`, `rack`, `kit`, `sampler.sfz`, `sampler.zones`, `plugin`, + all 40 builtins)
+        // 7. First-class Device constructors (`fx`, `rack`, `kit`, `sampler.sfz`, `sampler.zones`, `plugin`, and every catalogue device)
         match name {
             "fx" => {
                 let Some(Value::Str(raw_id)) = pos.first() else {

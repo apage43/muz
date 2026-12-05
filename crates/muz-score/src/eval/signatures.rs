@@ -160,15 +160,15 @@ pub const BUILTINS: &[Sig] = &[
     sig!("disjoint", ["_a:pattern", "_b:pattern"], 2),
     sig!("no_notes_in", ["_pattern:pattern", "start:num", "end:num"], 3),
     // Performance modifiers
-    sig!("gate", ["ratio:num"], 1),
+    sig!("gate", ["ratio:num"], 0),
     sig!("strum", ["_direction_or_step:any", "_step:any"], 0, named [
         "direction:str", "dir:str", "step:num", "time:num"
     ]),
     sig!("humanize", ["timing|time:num", "velocity|vel:num", "seed:num"], 0),
     sig!("swing", ["ratio|amount:num", "grid:num"], 0),
     sig!("groove", ["timing|offsets:list", "velocities|vel:list", "grid:num"], 0),
-    sig!("displace", ["offset:num"], 1),
-    sig!("pocket", ["offset:num"], 1),
+    sig!("displace", ["offset:num"], 0),
+    sig!("pocket", ["offset:num"], 0),
     sig!("rubato", ["amount:num", "period:num"], 0),
     sig!("flam", ["offset:num", "velocity|vel:num"], 0),
     sig!("roll", ["subdivisions|count:num", "start:num", "end:num"], 0),
@@ -439,4 +439,98 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .map(|s| s.name)
         .chain(DEVICE_CONSTRUCTORS.iter().copied())
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod S_eval_tests {
+    use super::super::{CurveVal, Evaluator, PatternVal};
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A row without an implementation would surface as "unknown function" at
+    /// run time; a row is implemented when calling it gets past name lookup.
+    #[test]
+    fn every_signature_row_has_an_implementation() {
+        let mut eval = Evaluator::new(PathBuf::from("."));
+        let parsed = muz_syntax::parse("probe.mz", "let identity = fn(x) => x\n");
+        let Some(muz_syntax::Item::Let(ld)) = parsed.file.items.first() else {
+            panic!("probe source should parse to one `let`");
+        };
+        let identity = eval.eval_expr(&ld.value, &BTreeMap::new()).expect("lambda");
+        // One argument of the right kind per required parameter, so the call
+        // gets past the signature check and reaches the implementation.
+        let sample = |kind: &str| match kind {
+            "str" | "str_or_record" => Value::Str("a".to_owned()),
+            "list" | "sized" | "list_or_record" | "modifiers" => Value::list(Vec::new()),
+            "record" => Value::record(BTreeMap::new()),
+            "fn" => identity.clone(),
+            "pattern" => Value::pattern(PatternVal::default()),
+            "curve" => Value::curve(CurveVal {
+                points: vec![(0.0, 0.0)],
+                interp: Default::default(),
+                x_dim: Default::default(),
+            }),
+            _ => Value::num(60.0),
+        };
+        for sig in BUILTINS {
+            let args: Vec<Value> = sig.params[..sig.required]
+                .iter()
+                .map(|spec| sample(Param::parse(spec).kind))
+                .collect();
+            if let Err(message) = eval.eval_builtin(sig.name, args, BTreeMap::new()) {
+                assert!(
+                    !message.contains("unknown function") && !message.contains("is missing"),
+                    "builtin `{}` has a signature row but no implementation: {message}",
+                    sig.name
+                );
+            }
+        }
+        let device = eval
+            .eval_builtin("fx", vec![Value::Str("fx.gain".to_owned())], BTreeMap::new())
+            .expect("fx.gain builds");
+        let receivers = [
+            (PATTERN_METHODS, Value::pattern(PatternVal::default())),
+            (
+                CURVE_METHODS,
+                Value::curve(CurveVal {
+                    points: vec![(0.0, 0.0)],
+                    interp: Default::default(),
+                    x_dim: Default::default(),
+                }),
+            ),
+            (STRING_METHODS, Value::Str("text".to_owned())),
+            (DEVICE_METHODS, device),
+        ];
+        for (table, receiver) in receivers {
+            for sig in table {
+                if let Err(message) =
+                    eval.eval_method(receiver.clone(), sig.name, Vec::new(), BTreeMap::new())
+                {
+                    assert!(
+                        !message.contains("is not implemented"),
+                        "method `{}` has a signature row but no implementation: {message}",
+                        sig.name
+                    );
+                }
+            }
+        }
+        for name in PATTERN_FUNCTION_FORMS {
+            assert!(method(PATTERN_METHODS, name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn signature_rows_are_unique_and_well_formed() {
+        let mut seen = std::collections::BTreeSet::new();
+        for sig in BUILTINS {
+            assert!(seen.insert(sig.name), "duplicate row `{}`", sig.name);
+            assert!(sig.required <= sig.params.len(), "{}", sig.name);
+            for spec in sig.params.iter().chain(sig.named_only) {
+                let p = Param::parse(spec);
+                assert!(!p.names.is_empty(), "{spec}");
+                assert!(p.kind == "any" || kind_label(p.kind) != "a value", "unknown kind in {spec}");
+            }
+        }
+    }
 }
