@@ -4,7 +4,7 @@
 
 use super::{RawEvent, raw_event};
 use crate::{plugin::translate, *};
-use muz_interchange::{DawProjectOptions, export_dawproject_performed};
+use muz_interchange::{DawProjectOptions, export_dawproject};
 use muz_kernels::instantiate_kernel;
 use muz_perform::{lower_part_performed, lower_performed_to_gestures};
 use muz_rt::AudioBlock;
@@ -28,32 +28,32 @@ track line_trk = line -> synth.bowed_string () -> master @ 0dB
 track held_trk = held -> synth.studio () -> master @ 0dB
 "#;
 
-type Stereo = [Vec<f32>; 2];
+pub(super) type Stereo = [Vec<f32>; 2];
 /// Host events at absolute frames.
 type HostEvents = Vec<(usize, Muz2EventKind)>;
 
 /// One XML element: its name, attributes and the elements inside it.
 #[derive(Debug)]
-struct Element {
-    name: String,
-    attrs: BTreeMap<String, String>,
-    children: Vec<Element>,
+pub(super) struct Element {
+    pub(super) name: String,
+    pub(super) attrs: BTreeMap<String, String>,
+    pub(super) children: Vec<Element>,
 }
 
 impl Element {
-    fn attr<T: std::str::FromStr>(&self, key: &str) -> T
+    pub(super) fn attr<T: std::str::FromStr>(&self, key: &str) -> T
     where
         T::Err: std::fmt::Debug,
     {
         self.attrs[key].parse().unwrap()
     }
 
-    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
+    pub(super) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
         self.children.iter().filter(move |c| c.name == name)
     }
 
     /// Every element named `name` at any depth, in document order.
-    fn find<'a>(&'a self, name: &str, out: &mut Vec<&'a Element>) {
+    pub(super) fn find<'a>(&'a self, name: &str, out: &mut Vec<&'a Element>) {
         for child in &self.children {
             if child.name == name {
                 out.push(child);
@@ -63,7 +63,7 @@ impl Element {
     }
 }
 
-fn parse(text: &str) -> Element {
+pub(super) fn parse(text: &str) -> Element {
     let mut stack = vec![Element {
         name: String::new(),
         attrs: BTreeMap::new(),
@@ -106,7 +106,7 @@ fn parse(text: &str) -> Element {
     stack.pop().unwrap()
 }
 
-fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
+pub(super) fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
     let mut bytes = Vec::new();
     zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
@@ -159,17 +159,18 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str) -> Stereo {
     out
 }
 
-/// What a host sends for the clip of `track`, at absolute frames: notes and
-/// their expressions, channel controllers and pitch bend.
-fn host_events(
+/// What a host sends for the clip of `track`, at absolute frames of `rate`:
+/// notes and their expressions, channel controllers and pitch bend.
+pub(super) fn host_events(
     ws: &CompiledWorkspace,
     project: &Element,
     track: &str,
+    rate: u32,
 ) -> Vec<(usize, Muz2EventKind)> {
     let spine = &ws.topology.spine;
     let frame = |beats: f64| {
         let tick = ScoreTick((beats * CANONICAL_PPQ as f64).round() as i64);
-        (spine.ticks_to_seconds(tick).0 * f64::from(RATE)).round() as usize
+        (spine.ticks_to_seconds(tick).0 * f64::from(rate)).round() as usize
     };
     let mut tracks = Vec::new();
     project.find("Track", &mut tracks);
@@ -270,6 +271,31 @@ fn host_events(
     events.into_iter().map(|(at, _, kind)| (at, kind)).collect()
 }
 
+/// The events of the host block `start..start + n`, sent as CLAP events and
+/// read back the way `Muz2.clap` reads them.
+pub(super) fn clap_block(
+    events: &[(usize, Muz2EventKind)],
+    start: usize,
+    n: usize,
+) -> Vec<Muz2Event> {
+    events
+        .iter()
+        .filter(|(at, _)| (start..start + n).contains(at))
+        .map(|&(at, kind)| {
+            let raw = raw_event((at - start) as u32, kind);
+            let header = match &raw {
+                RawEvent::Note(e) => &e.header,
+                RawEvent::Expression(e) => &e.header,
+                RawEvent::Param(e) => &e.header,
+                RawEvent::Midi(e) => &e.header,
+                RawEvent::Midi2(e) => &e.header,
+            };
+            // SAFETY: `header` heads the live event `raw`.
+            unsafe { translate(header) }.expect("Muz2.clap reads the event")
+        })
+        .collect()
+}
+
 /// Plays `events` through `Muz2.clap`, loaded from `state`, as CLAP events in
 /// awkward host blocks.
 fn hosted(state: &[u8], events: &[(usize, Muz2EventKind)]) -> Stereo {
@@ -282,22 +308,7 @@ fn hosted(state: &[u8], events: &[(usize, Muz2EventKind)]) -> Stereo {
             break;
         }
         let n = n.min(FRAMES - start);
-        let block: Vec<Muz2Event> = events
-            .iter()
-            .filter(|(at, _)| (start..start + n).contains(at))
-            .map(|&(at, kind)| {
-                let raw = raw_event((at - start) as u32, kind);
-                let header = match &raw {
-                    RawEvent::Note(e) => &e.header,
-                    RawEvent::Expression(e) => &e.header,
-                    RawEvent::Param(e) => &e.header,
-                    RawEvent::Midi(e) => &e.header,
-                    RawEvent::Midi2(e) => &e.header,
-                };
-                // SAFETY: `header` heads the live event `raw`.
-                unsafe { translate(header) }.expect("Muz2.clap reads the event")
-            })
-            .collect();
+        let block = clap_block(events, start, n);
         let [left, right] = &mut out;
         plugin.process(
             &block,
@@ -324,7 +335,7 @@ fn replay(
         strict,
         ..DawProjectOptions::default()
     };
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -347,7 +358,7 @@ fn replay(
             .find(|d| d.attrs["name"] == format!("{track}.instrument"))
             .unwrap();
         let state_path = &instrument.all("State").next().unwrap().attrs["path"];
-        let events = host_events(ws, &project, track);
+        let events = host_events(ws, &project, track, RATE);
         let rendered = hosted(&read_entry(&archive, state_path), &events);
         let reference = native(ws, part, track);
         super::assert_null(&rendered, &reference);

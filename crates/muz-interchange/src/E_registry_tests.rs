@@ -1,8 +1,7 @@
 //! The interchange layer reads the shared device catalogue.
 
-use crate::{NATIVE_DEVICE_TYPE_IDS, export_dawproject};
+use crate::{DawProjectOptions, NATIVE_DEVICE_TYPE_IDS, export_dawproject};
 use muz_score::compile_source_str;
-use std::collections::BTreeMap;
 
 #[test]
 fn native_ids_are_the_catalogue() {
@@ -124,8 +123,14 @@ track t = p -> synth.bowed_string() -> [fx.stage(), fx.reverb()] -> master
     let ws = compile_source_str("catalogue_export.mz", src).expect("fixture compiles");
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("catalogue.dawproject");
-    let report = export_dawproject(&ws.topology, &ws.parts, &BTreeMap::new(), &out, false)
-        .expect("export succeeds");
+    let report = export_dawproject(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .expect("export succeeds");
     // Every device is hosted, with nothing lost.
     assert!(
         report.issues.iter().all(|i| i.code == "device.muz2_state"),

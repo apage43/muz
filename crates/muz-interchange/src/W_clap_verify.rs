@@ -10,7 +10,7 @@ fn compile(source: &str) -> CompiledWorkspace {
 
 fn report(ws: &CompiledWorkspace) -> FidelityReport {
     let dir = tempfile::tempdir().unwrap();
-    export_dawproject_performed(
+    export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,

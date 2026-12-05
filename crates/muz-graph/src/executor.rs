@@ -4,6 +4,7 @@ mod kernel_swap;
 mod offline;
 mod section;
 use super::*;
+pub use denormal::DenormalGuard;
 pub use dezipper::FADER_RAMP_SECONDS;
 use dezipper::Level;
 use muz_perform::{TempoMap, TransportClock};
@@ -1095,7 +1096,7 @@ impl GraphExecutor {
         self.check_usable()?;
         self.ramp_frames = dezipper::ramp_frames(rate);
         // Chains that run on this thread get the same float mode as workers.
-        let _flush = denormal::Guard::new();
+        let _flush = DenormalGuard::new();
         let mut plan = BlockPlan::new(clock, rate, step, frames, self.origin);
         // Preserve the public event reader's topological visitation order.
         for &i in &self.event_order {

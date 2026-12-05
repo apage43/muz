@@ -178,10 +178,18 @@ fn gestures(device: usize) -> Vec<GestureEvent> {
                     glide_frames: 0,
                     velocity: PHRASE[BEND.1].3,
                 },
-                Muz2EventKind::ParamValue { param, value } => GestureKind::ParamSet {
+                // A host's parameter change glides as a live move does.
+                Muz2EventKind::ParamValue { param, value } => live_param_gesture(
+                    chain()[device]
+                        .spec
+                        .params
+                        .iter()
+                        .find(|p| p.index == param)
+                        .map(|p| p.scale),
                     param,
-                    value: value as f32,
-                },
+                    value as f32,
+                    RATE,
+                ),
                 _ => unreachable!("not in the phrase"),
             };
             GestureEvent {
@@ -953,3 +961,7 @@ fn c_abi_chain_nulls_against_kernels() {
 mod W_clap_events;
 #[allow(non_snake_case)]
 mod W_clap_roundtrip;
+#[allow(non_snake_case)]
+mod X_interchange_chain;
+#[allow(non_snake_case)]
+mod X_interchange_clap;

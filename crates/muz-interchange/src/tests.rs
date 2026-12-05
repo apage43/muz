@@ -227,10 +227,19 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
         (48_000_u32, vec![0.25_f32; 480], vec![-0.25_f32; 480]),
     )]);
     // The lead's timed glides reach its synth inside Muz2.clap as the host's
-    // stepped tuning values, not as the renderer's glide.
-    let Err(InterchangeError::StrictFidelityRejected(rejected)) =
-        export_dawproject(&ws.topology, &ws.parts, &stems, &out, true)
-    else {
+    // stepped tuning values, not as the renderer's glide; and the plugin
+    // glides the host's automated drive values (the live policy) where the
+    // render applies automation exactly.
+    let Err(InterchangeError::StrictFidelityRejected(rejected)) = export_dawproject(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions {
+            strict: true,
+            audio_stems: Some(&stems),
+        },
+        &out,
+    ) else {
         panic!("strict export must reject the glides");
     };
     let losses: Vec<_> = rejected
@@ -238,11 +247,27 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
         .iter()
         .map(|i| (i.code.as_str(), i.node_path.as_str()))
         .collect();
-    assert_eq!(losses, [("note.glide_mapped", "lead")]);
+    assert_eq!(
+        losses,
+        [
+            ("note.glide_mapped", "lead"),
+            ("automation.host_smoothed", "lead_trk.amp.drive"),
+        ]
+    );
     assert!(!out.exists());
-    let report = export_dawproject(&ws.topology, &ws.parts, &stems, &out, false).unwrap();
+    let report = export_dawproject(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions {
+            strict: false,
+            audio_stems: Some(&stems),
+        },
+        &out,
+    )
+    .unwrap();
     assert_eq!(report, rejected);
-    assert_eq!(report.issues.len(), ws.topology.devices.len() + 1);
+    assert_eq!(report.issues.len(), ws.topology.devices.len() + 2);
 
     let metadata = String::from_utf8(read_entry(&out, "metadata.xml")).unwrap();
     parse_xml(&metadata);
@@ -365,7 +390,17 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
 
     // Reproducible bytes.
     let again = dir.path().join("again.dawproject");
-    export_dawproject(&ws.topology, &ws.parts, &stems, &again, false).unwrap();
+    export_dawproject(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions {
+            strict: false,
+            audio_stems: Some(&stems),
+        },
+        &again,
+    )
+    .unwrap();
     assert_eq!(std::fs::read(out).unwrap(), std::fs::read(again).unwrap());
 }
 
@@ -395,9 +430,16 @@ fn strict_dawproject_rejects_genuine_losses_without_writing() {
     };
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("lossy.dawproject");
-    let Err(InterchangeError::StrictFidelityRejected(rejected)) =
-        export_dawproject(&ws.topology, &ws.parts, &BTreeMap::new(), &out, true)
-    else {
+    let Err(InterchangeError::StrictFidelityRejected(rejected)) = export_dawproject(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions {
+            strict: true,
+            audio_stems: None,
+        },
+        &out,
+    ) else {
         panic!("strict export must reject");
     };
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -414,7 +456,14 @@ fn strict_dawproject_rejects_genuine_losses_without_writing() {
     assert!(has("edge.sidechain", FidelitySeverity::Dropped));
     assert!(has("transport.tempo_ramp", FidelitySeverity::Approximated));
 
-    let report = export_dawproject(&ws.topology, &ws.parts, &BTreeMap::new(), &out, false).unwrap();
+    let report = export_dawproject(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     assert_eq!(report, rejected);
     parse_xml(&String::from_utf8(read_entry(&out, "project.xml")).unwrap());
 }
@@ -496,7 +545,7 @@ fn smf_flags_chord_glides_and_strict_rejects_them() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("glide.mid");
     let Err(InterchangeError::StrictFidelityRejected(report)) =
-        export_smf(&topology, &parts, &out, true)
+        export_smf(&topology, &parts, &BTreeMap::new(), &out, true)
     else {
         panic!("strict export must reject glides");
     };
@@ -505,7 +554,10 @@ fn smf_flags_chord_glides_and_strict_rejects_them() {
     assert_eq!(report.issues[0].code, "note.tie_glide");
     assert_eq!(report.issues[0].severity, FidelitySeverity::Approximated);
 
-    assert_eq!(export_smf(&topology, &parts, &out, false).unwrap(), report);
+    assert_eq!(
+        export_smf(&topology, &parts, &BTreeMap::new(), &out, false).unwrap(),
+        report
+    );
     let bytes = std::fs::read(&out).unwrap();
     let smf = Smf::parse(&bytes).unwrap();
     assert_eq!(smf.header.format, Format::Parallel);
@@ -547,7 +599,7 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
         voicing(11, 1, vec![tone(2, 60., Some(1))]),
     ]);
     assert!(
-        export_smf(&topology, &parts, &out, true)
+        export_smf(&topology, &parts, &BTreeMap::new(), &out, true)
             .unwrap()
             .passes_strict()
     );
@@ -559,7 +611,7 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
 
     let (_, microtonal) = bare_session(vec![voicing(10, 0, vec![tone(1, 60.5, None)])]);
     assert!(matches!(
-        export_smf(&topology, &microtonal, &out, true),
+        export_smf(&topology, &microtonal, &BTreeMap::new(), &out, true),
         Err(InterchangeError::StrictFidelityRejected(r))
             if r.issues.iter().any(|i| i.code == "note.microtonal")
     ));
@@ -567,7 +619,7 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
     assert_eq!(std::fs::read(&out).unwrap(), bytes);
 
     let ws = band();
-    let report = export_smf(&ws.topology, &ws.parts, &out, false).unwrap();
+    let report = export_smf(&ws.topology, &ws.parts, &ws.part_performance, &out, false).unwrap();
     // The glides are performance losses; the graph is outside the format.
     assert!(!report.passes_strict());
     assert!(report.issues.iter().any(|i| i.code == "note.tie_glide"));
@@ -606,7 +658,17 @@ fn interrupted_glides_continue_from_the_reached_pitch() {
     });
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("glide.dawproject");
-    export_dawproject(&topology, &parts, &BTreeMap::new(), &out, true).unwrap();
+    export_dawproject(
+        &topology,
+        &parts,
+        &BTreeMap::new(),
+        &DawProjectOptions {
+            strict: true,
+            audio_stems: None,
+        },
+        &out,
+    )
+    .unwrap();
     let project = String::from_utf8(read_entry(&out, "project.xml")).unwrap();
     let points: Vec<(String, String, String)> = parse_xml(&project)
         .into_iter()

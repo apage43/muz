@@ -13,6 +13,7 @@ midly = { workspace = true }
 muz-graph = { workspace = true }
 muz-kernels = { workspace = true }
 muz-perform = { workspace = true }
+muz-proto = { workspace = true }
 muz-score = { workspace = true }
 muz-types = { workspace = true }
 serde = { workspace = true, features = ["std"] }

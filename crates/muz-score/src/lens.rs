@@ -1392,20 +1392,12 @@ pub fn render_score_override(
     op: &ScoreOverrideOp,
     spine: &FormSpine,
 ) -> Result<String, LensEditError> {
-    if matches!(
-        op.mode,
-        ScoreOverrideMode::AssetMidiTake | ScoreOverrideMode::AssetAudioTake
-    ) {
-        return Err(LensEditError::AssetTakeUnsupported {
-            part: op.part_id.clone(),
-        });
-    }
+    let bars = render_score_bars(op, spine)?;
     let w = override_window(op, spine)?;
-    let bars = render_bars(op, spine, &w)?;
     let mut body = String::new();
-    for bar in &bars {
+    for bar in bars {
         body.push_str("    | ");
-        body.push_str(&bar.join(" "));
+        body.push_str(&bar);
         body.push_str(" |\n");
     }
     let policy = match op.boundary_policy {
@@ -1416,6 +1408,29 @@ pub fn render_score_override(
         "override {} / {} [bars {}..{}{policy}] {{\n  score {{\n{body}  }}\n}}\n",
         w.section_id, op.part_id, w.start_bar, w.end_bar
     ))
+}
+
+/// The bars of `op`'s window as score text, one entry per bar: what
+/// [`render_score_override`] writes between barlines, with the same rules
+/// (chords, ties across barlines, velocities where they change). Also writes
+/// the score of a part imported from a MIDI file.
+pub fn render_score_bars(
+    op: &ScoreOverrideOp,
+    spine: &FormSpine,
+) -> Result<Vec<String>, LensEditError> {
+    if matches!(
+        op.mode,
+        ScoreOverrideMode::AssetMidiTake | ScoreOverrideMode::AssetAudioTake
+    ) {
+        return Err(LensEditError::AssetTakeUnsupported {
+            part: op.part_id.clone(),
+        });
+    }
+    let w = override_window(op, spine)?;
+    Ok(render_bars(op, spine, &w)?
+        .into_iter()
+        .map(|bar| bar.join(" "))
+        .collect())
 }
 
 struct Resolved {

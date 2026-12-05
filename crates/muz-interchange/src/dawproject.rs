@@ -13,8 +13,8 @@ use muz_perform::lower_to_gestures;
 use muz_score::{ExpressCurve, PartPerformanceData, PartScore, expression_lane_slot};
 use muz_types::{
     AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec,
-    FidelitySeverity, GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology,
-    TempoCurve,
+    FidelitySeverity, GestureKind, Meter, NodeId, ParamIdx, ParamScale, ScoreTick, Seconds,
+    SessionTopology, TempoCurve, live_param_gesture,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,7 +37,7 @@ type Stems = AudioStems;
 /// Sample rate whose frame grid automation breakpoints are rendered on.
 const AUTOMATION_RATE: u32 = 48_000;
 
-/// Options for [`export_dawproject_performed`].
+/// Options for [`export_dawproject`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DawProjectOptions<'a> {
     /// Reject the export, writing nothing, on any non-`Exact` record.
@@ -210,6 +210,9 @@ struct ParamTarget {
     unit: &'static str,
     value: f32,
     lane: String,
+    /// `Muz2.clap` glides a host's change of the parameter (the live
+    /// smoothing policy), so host automation of it is not exact.
+    host_glides: bool,
 }
 
 struct ChannelSpec {
@@ -501,11 +504,17 @@ impl<'a> Builder<'a> {
         if instance.is_external_plugin() {
             return Ok(Some(self.external_element(node, instance)));
         }
-        if !NATIVE_DEVICE_TYPE_IDS.contains(&type_id) {
+        // `Muz2.clap` builds a patch device from the program its state
+        // carries, whatever the type id (proven by the full-chain stem null
+        // against `mz render` in `muz-clap`).
+        if instance.patch.is_none() && !NATIVE_DEVICE_TYPE_IDS.contains(&type_id) {
             self.report.approximated("device.unhosted_kernel", path);
-        } else if instance.patch.is_some() {
-            self.report.approximated("device.unhosted_patch", path);
-        } else if instance.asset_path.is_some() {
+        } else if instance.asset_path.is_some()
+            || instance
+                .patch
+                .as_ref()
+                .is_some_and(|p| !p.sample_zones.is_empty())
+        {
             self.report.approximated("device.asset_external", path);
         } else if instance.extra.as_deref().is_some_and(carries_kernel_spec) {
             // The `Muz2.clap` state holds the device's parameters, voice
@@ -521,6 +530,11 @@ impl<'a> Builder<'a> {
         }
 
         let state = DeviceState::from_instance(instance);
+        let is_instrument = matches!(
+            instance.spec.category,
+            DeviceCategory::Instrument | DeviceCategory::VocalSynth
+        );
+        let host_spec = state.host_spec(is_instrument);
         let state_path = format!("plugins/node{}.clap-preset", node.0);
         let comment = format!("{STATE_COMMENT_PREFIX}{}", state.to_base64()?);
         let device_id = self.ids.next();
@@ -545,6 +559,15 @@ impl<'a> Builder<'a> {
                 )
                 .attr("parameterID", index),
             );
+            let scale = host_spec
+                .params
+                .iter()
+                .find(|p| p.index.0 == *index)
+                .map(|p| p.scale);
+            let host_glides = matches!(
+                live_param_gesture(scale, ParamIdx(*index), *value, AUTOMATION_RATE),
+                GestureKind::ParamLinearRamp { .. }
+            );
             self.params.insert(
                 (node, *index),
                 ParamTarget {
@@ -552,14 +575,11 @@ impl<'a> Builder<'a> {
                     unit,
                     value: *value,
                     lane: lane.to_owned(),
+                    host_glides,
                 },
             );
         }
 
-        let is_instrument = matches!(
-            instance.spec.category,
-            DeviceCategory::Instrument | DeviceCategory::VocalSynth
-        );
         let (plugin_id, device_name, role) = if is_instrument {
             (MUZ2_INSTRUMENT_PLUGIN_ID, "Muz2", "instrument")
         } else {
@@ -1088,11 +1108,12 @@ impl<'a> Builder<'a> {
                 self.report.dropped("automation.unmapped_param", &path);
                 continue;
             };
-            let (xml_id, unit, initial, lane) = (
+            let (xml_id, unit, initial, lane, host_glides) = (
                 target.xml_id.clone(),
                 target.unit,
                 target.value,
                 target.lane.clone(),
+                target.host_glides,
             );
             segments.sort_by_key(|a| a.span.start);
             let mut valid: Vec<AutomationSegment> = Vec::new();
@@ -1158,6 +1179,22 @@ impl<'a> Builder<'a> {
                 }
             }
 
+            // The host sends each automated value as a parameter change, which
+            // `Muz2.clap` glides (the live policy) where the render applies
+            // automation exactly. Only a lane that holds the exported state's
+            // value throughout arrives as it is: a host plays from wherever the
+            // plugin's stream already is, so even a first value that differs
+            // from the state glides there.
+            if host_glides
+                && breakpoints
+                    .iter()
+                    .scan(initial, |previous, p| {
+                        Some(std::mem::replace(previous, p.1) != p.1)
+                    })
+                    .any(|changed| changed)
+            {
+                self.report.approximated("automation.host_smoothed", &path);
+            }
             let mut points = El::new("Points")
                 .attr("id", self.ids.next())
                 .attr("unit", unit)
@@ -1650,33 +1687,11 @@ fn stem_wav(rate: u32, left: &[f32], right: &[f32]) -> Result<Vec<u8>, Interchan
     Ok(bytes.into_inner())
 }
 
-/// Exports a session as a `.dawproject` archive without performance data.
-/// Equivalent to [`export_dawproject_performed`] with no part carrying `with`
-/// modifiers, gestures or expression.
-pub fn export_dawproject(
-    topology: &SessionTopology,
-    parts: &BTreeMap<String, PartScore>,
-    audio_stems: &BTreeMap<String, (u32, Vec<f32>, Vec<f32>)>,
-    out_zip_path: &Path,
-    strict: bool,
-) -> Result<FidelityReport, InterchangeError> {
-    export_dawproject_performed(
-        topology,
-        parts,
-        &BTreeMap::new(),
-        &DawProjectOptions {
-            strict,
-            audio_stems: Some(audio_stems),
-        },
-        out_zip_path,
-    )
-}
-
 /// Exports the performed session as a `.dawproject` archive. `performance` is
 /// the compiled workspace's per-part performance table. With
 /// `options.strict`, any non-`Exact` fidelity record rejects the export before
 /// anything is written.
-pub fn export_dawproject_performed(
+pub fn export_dawproject(
     topology: &SessionTopology,
     parts: &BTreeMap<String, PartScore>,
     performance: &BTreeMap<String, PartPerformanceData>,

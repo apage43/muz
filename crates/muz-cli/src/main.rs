@@ -4,6 +4,7 @@ mod cli_daemon;
 mod cli_device_state;
 mod cli_diag;
 mod cli_eval;
+mod cli_import;
 mod cli_kernels;
 mod render_profile;
 use anyhow::{Context, Result, bail};
@@ -13,9 +14,7 @@ use muz_gates::{
     AcousticCheckInput, AudioMeasurements, StaticCheckInput, attach_baseline_deltas,
     evaluate_acoustic_checks, evaluate_static_checks,
 };
-use muz_interchange::{
-    DawProjectOptions, InterchangeError, export_dawproject_performed, export_smf_performed,
-};
+use muz_interchange::{DawProjectOptions, InterchangeError, export_dawproject, export_smf};
 use muz_kernels::{builtin_device_specs, write_wav_stereo};
 use muz_perform::lower_part_performed;
 use muz_plugins::{inspect_plugin_params, resolve_plugin};
@@ -167,6 +166,11 @@ enum Command {
         /// Render every track and embed the stems as muted audio tracks
         #[arg(long)]
         stems: bool,
+    },
+    /// Import a file into a piece
+    Import {
+        #[command(subcommand)]
+        what: cli_import::ImportCommand,
     },
     /// Synthesize or warm cached vocal renders via configured JSON-stdio backend
     Vocals {
@@ -414,6 +418,7 @@ fn main() -> Result<()> {
             let msg = run_dawproject(&path, &out, strict, stems)?;
             println!("{msg}");
         }
+        Command::Import { what } => println!("{}", cli_import::run_import(&what)?),
         Command::Vocals {
             path,
             out_dir,
@@ -1644,7 +1649,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
         bail!("`--stems` embeds audio and needs a `.dawproject` output");
     }
     let res = if is_smf {
-        export_smf_performed(&topo, &ws.parts, &ws.part_performance, out, strict)
+        export_smf(&topo, &ws.parts, &ws.part_performance, out, strict)
     } else {
         let mut audio_stems = BTreeMap::new();
         if with_stems {
@@ -1670,7 +1675,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
             strict,
             audio_stems: Some(&audio_stems),
         };
-        export_dawproject_performed(&topo, &ws.parts, &ws.part_performance, &options, out)
+        export_dawproject(&topo, &ws.parts, &ws.part_performance, &options, out)
     };
 
     let print_issue = |issue: &muz_types::FidelityIssue| {

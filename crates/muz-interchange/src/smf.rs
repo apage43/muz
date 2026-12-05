@@ -512,22 +512,10 @@ fn write_gestures(
     }
 }
 
-/// Exports notes, tempo and meter as a format-1 SMF, without performance data.
-/// Equivalent to [`export_smf_performed`] with no part carrying `with`
-/// modifiers, gestures or expression.
-pub fn export_smf(
-    topology: &SessionTopology,
-    parts: &BTreeMap<String, PartScore>,
-    out_mid_path: &Path,
-    strict: bool,
-) -> Result<FidelityReport, InterchangeError> {
-    export_smf_performed(topology, parts, &BTreeMap::new(), out_mid_path, strict)
-}
-
 /// Exports the performed timeline as a format-1 SMF at [`SMF_TICKS_PER_BEAT`].
 /// `performance` is the compiled workspace's per-part performance table. With
 /// `strict`, any non-`Exact` record rejects the export before writing.
-pub fn export_smf_performed(
+pub fn export_smf(
     topology: &SessionTopology,
     parts: &BTreeMap<String, PartScore>,
     performance: &BTreeMap<String, PartPerformanceData>,
