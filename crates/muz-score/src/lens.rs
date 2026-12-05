@@ -82,7 +82,9 @@ pub enum LensEditError {
         span: ByteSpan,
     },
     /// The written value is not a number literal (an expression, a record, a name) or is
-    /// written in musical time, so it cannot be rewritten without changing its meaning.
+    /// written in musical time, so it cannot be rewritten without changing its meaning. A fader
+    /// level or pan may also be a plain reference to a literal declared in the same file; that
+    /// literal is edited instead.
     ParamNotLiteral {
         node: String,
         param: String,
@@ -427,6 +429,7 @@ fn put_param(
     let item = find_named_item(&parsed.file, root)?;
     let ctx = ParamCtx {
         src,
+        file: &parsed.file,
         op,
         node: &node,
         param: &param,
@@ -849,6 +852,8 @@ fn non_invertible_key(type_id: &str, key: &str) -> bool {
 
 struct ParamCtx<'a> {
     src: &'a str,
+    /// The parsed file `src`, where a fader level written as a reference finds its literal.
+    file: &'a SourceFile,
     op: &'a ParamOverrideOp,
     node: &'a str,
     param: &'a str,
@@ -888,31 +893,25 @@ impl ParamCtx<'_> {
     ) -> Result<Splice, LensEditError> {
         let to = self.op.to_value;
         match self.op.param_id.as_str() {
-            "gain_db" | "gain" => {
-                let text = format!("{}dB", trim_float(to));
-                match gain {
-                    Some(g) => self.replace_level(g, "gain_db", text, current.map(|c| c.0)),
-                    None => {
-                        self.stale(current.map_or(0.0, |c| c.0))?;
-                        let pos = insert_after.ok_or_else(|| self.not_insertable(None))?;
-                        Ok(insert_at(pos, format!(" @ {text}")))
-                    }
+            "gain_db" | "gain" => match gain {
+                Some(g) => self.replace_level(g, "gain_db", current.map(|c| c.0)),
+                None => {
+                    self.stale(current.map_or(0.0, |c| c.0))?;
+                    let pos = insert_after.ok_or_else(|| self.not_insertable(None))?;
+                    Ok(insert_at(pos, format!(" @ {}dB", trim_float(to))))
                 }
-            }
-            "pan" => {
-                let text = trim_float(to);
-                match pan {
-                    Some(p) => self.replace_level(p, "pan", text, current.map(|c| c.1)),
-                    None => {
-                        self.stale(current.map_or(0.0, |c| c.1))?;
-                        let pos = gain
-                            .map(|g| g.span.end)
-                            .or(insert_after)
-                            .ok_or_else(|| self.not_insertable(None))?;
-                        Ok(insert_at(pos, format!(", pan = {text}")))
-                    }
+            },
+            "pan" => match pan {
+                Some(p) => self.replace_level(p, "pan", current.map(|c| c.1)),
+                None => {
+                    self.stale(current.map_or(0.0, |c| c.1))?;
+                    let pos = gain
+                        .map(|g| g.span.end)
+                        .or(insert_after)
+                        .ok_or_else(|| self.not_insertable(None))?;
+                    Ok(insert_at(pos, format!(", pan = {}", trim_float(to))))
                 }
-            }
+            },
             _ => Err(LensEditError::ParamNotFound {
                 node: self.node.to_owned(),
                 param: self.param.to_owned(),
@@ -921,26 +920,24 @@ impl ParamCtx<'_> {
         }
     }
 
-    /// A written fader level or pan: a number literal is rewritten in its own unit; a computed
-    /// level (`@ levels.lead`, `@ base - 2dB`) is replaced by `text`, the requested value as a
-    /// literal, after checking `from_value` against the compiled value when it is known.
+    /// A written fader level or pan (DESIGN 40). A number literal is rewritten in its own unit.
+    /// A plain reference to a number literal declared in this file (`@ lead_level` naming
+    /// `let lead_level = -6dB`, or `@ levels.lead` naming a field of `let levels = { lead:
+    /// -6dB }`) is edited at that literal, so every other use of it follows. Any other computed
+    /// level (`@ base - 2dB`, a call, a name declared in another file) is
+    /// [`LensEditError::ParamNotLiteral`]: it is never replaced by a literal.
     fn replace_level(
         &self,
         expr: &Expr,
         spec_id: &str,
-        text: String,
         current: Option<f32>,
     ) -> Result<Splice, LensEditError> {
         if literal_number(expr).is_some() {
             return self.replace_literal(expr, spec_id, current);
         }
-        if let Some(current) = current {
-            self.stale(current)?;
-        }
-        Ok(Splice {
-            span: expr.span,
-            text,
-        })
+        let literal =
+            referenced_literal(self.file, expr).ok_or_else(|| self.not_literal(expr.span))?;
+        self.replace_literal(literal, spec_id, current)
     }
 
     fn not_insertable(&self, span: Option<ByteSpan>) -> LensEditError {
@@ -1154,6 +1151,51 @@ fn literal_number(expr: &Expr) -> Option<(f64, UnitSuffix, bool)> {
         },
         _ => None,
     }
+}
+
+/// The number literal a fader level written as a plain reference names: `name` for a top-level
+/// `let name = <literal>` of `file`, or `name.a.b` for a field reached through record literals
+/// (`let name = { a: { b: <literal> } }`). `None` for anything else: an expression, a name
+/// this file does not declare (or declares twice), a record with a spread, or a field written
+/// more than once.
+fn referenced_literal<'a>(file: &'a SourceFile, expr: &Expr) -> Option<&'a Expr> {
+    let mut fields = Vec::new();
+    let mut at = expr;
+    let name = loop {
+        match &at.kind {
+            ExprKind::Field { base, field } => {
+                fields.push(field.name.as_str());
+                at = base;
+            }
+            ExprKind::Ident(name) => break name.as_str(),
+            _ => return None,
+        }
+    };
+    let Ok(Item::Let(decl)) = find_named_item(file, name) else {
+        return None;
+    };
+    let mut value = &decl.value;
+    for key in fields.iter().rev() {
+        let ExprKind::Record(entries) = &value.kind else {
+            return None;
+        };
+        let mut found = None;
+        for entry in entries {
+            match entry {
+                RecordEntry::Spread { .. } => return None,
+                RecordEntry::Field {
+                    key: k, value: v, ..
+                } if k == key => {
+                    if found.replace(v).is_some() {
+                        return None;
+                    }
+                }
+                RecordEntry::Field { .. } => {}
+            }
+        }
+        value = found?;
+    }
+    literal_number(value).map(|_| value)
 }
 
 fn unit_scale(unit: UnitSuffix) -> Option<f64> {
@@ -1850,8 +1892,10 @@ pub fn apply_mutation_checked(
 }
 
 /// Recompiles `ws` with some of its loaded files replaced by new text (keys as in
-/// `ws.loaded_files`). Errors are the compile diagnostics.
+/// `ws.loaded_files`) through `session`, so declarations the edit does not touch are taken
+/// from its memo. Errors are the compile diagnostics.
 pub fn recompile_with_sources(
+    session: &mut crate::CompileSession,
     ws: &CompiledWorkspace,
     replaced: &BTreeMap<PathBuf, String>,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
@@ -1859,7 +1903,7 @@ pub fn recompile_with_sources(
     for (path, text) in replaced {
         sources.insert(path.clone(), text.clone());
     }
-    crate::compiler::compile_loaded_sources(
+    session.compile_sources(
         ws.root_dir.clone(),
         ws.target_path.clone(),
         ws.loaded_files.clone(),
@@ -1937,6 +1981,7 @@ pub fn apply_change_to_workspace_checked(
     let mut current = ws.clone();
     let mut edited: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut results = Vec::with_capacity(change.mutations.len());
+    let mut session = crate::CompileSession::new();
     for mutation in &change.mutations {
         let file = anchor_file(&current, &edited, mutation)?;
         let src = edited
@@ -1946,8 +1991,12 @@ pub fn apply_change_to_workspace_checked(
             .unwrap_or_default();
         let res =
             apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
-        current = recompile_with_sources(ws, &edited_with(&edited, &file, &res.updated_source))
-            .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
+        current = recompile_with_sources(
+            &mut session,
+            ws,
+            &edited_with(&edited, &file, &res.updated_source),
+        )
+        .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
         if let ChangeMutation::Param(op) = mutation {
             verify_param_written(&current, &res.updated_source, op)?;
         }
@@ -1994,3 +2043,8 @@ mod D_store_lens_lens;
 #[allow(non_snake_case)]
 #[path = "D_store_lens_verify.rs"]
 mod D_store_lens_verify;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "X_desk_lens_levels.rs"]
+mod X_desk_lens_levels;

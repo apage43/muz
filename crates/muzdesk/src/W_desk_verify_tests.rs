@@ -239,19 +239,19 @@ fn W_desk_saving_a_note_does_not_wait_for_the_store_on_the_ui_thread() {
     let mut st = open_threaded(&piece);
     CollaborationStore::open(tmp.path()).unwrap();
     let (release, holder) = hold_store_lock(tmp.path());
-    st.note_draft = rune::TextEdit::new("Tighten the low end in bar 2");
+    st.review.note_draft = rune::TextEdit::new("Tighten the low end in bar 2");
     st.save_note();
     assert!(st.desk_worker_busy(), "the write was handed to the worker");
-    assert_eq!(st.desk_progress.as_deref(), Some("Saving note…"));
+    assert_eq!(st.services.desk_progress.as_deref(), Some("Saving note…"));
     assert!(st.notes.is_empty());
-    assert_eq!(st.note_draft.text, "Tighten the low end in bar 2");
+    assert_eq!(st.review.note_draft.text, "Tighten the low end in bar 2");
 
     release.send(()).unwrap();
     holder.join().unwrap();
     assert!(st.wait_for_desk_worker(WAIT));
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     assert_eq!(st.notes.len(), 1);
-    assert!(st.note_draft.text.is_empty(), "cleared once saved");
+    assert!(st.review.note_draft.text.is_empty(), "cleared once saved");
     assert_eq!(st.last_status, "Saved note");
     let on_disk = load_collab_snapshot(tmp.path()).unwrap().notes;
     assert_eq!(on_disk.len(), 1);
@@ -283,13 +283,13 @@ fn W_desk_a_refused_answer_is_reported_and_keeps_the_comment() {
             },
         ],
     });
-    st.answer_comment = rune::TextEdit::new("the second one");
+    st.review.answer_comment = rune::TextEdit::new("the second one");
     st.submit_request_answer(0, "b");
     assert!(st.wait_for_desk_worker(WAIT));
     let banner = st.error_banner.clone().expect("the refusal is reported");
     assert!(banner.starts_with("Send answer failed:"), "{banner}");
     assert!(st.answers.is_empty());
-    assert_eq!(st.answer_comment.text, "the second one");
+    assert_eq!(st.review.answer_comment.text, "the second one");
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
     st.synthesizing_vocals = true;
     let generation = st.source_generation;
     let done = prepared("read on the synthesis thread", &st.workspace);
-    let tx = st.bg_jobs.sender();
+    let tx = st.services.bg_jobs.sender();
     tx.send(BgCompletion::VocalsSynthesized {
         source_generation: generation,
         result: Ok(done),

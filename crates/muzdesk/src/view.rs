@@ -39,7 +39,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
         .size(l.center_w, l.body_h)
         .clip_rounded(0.0);
 
-    match s.stage {
+    match s.shell.stage {
         Stage::Timeline => {
             let mut arr_box = el()
                 .key("arr-stage-wrap")
@@ -116,12 +116,12 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
             center_col = center_col.child(arr_box);
 
-            if let Some(dock) = s.dock
+            if let Some(dock) = s.shell.dock
                 && l.dock_h > 0.0
             {
                 // Draggable horizontal splitter between Arrangement and bottom dock
                 let avail_h = (l.stage_h + l.dock_h).max(200.0);
-                let init_ratio = s.dock_ratio;
+                let init_ratio = s.shell.dock_ratio;
                 center_col = center_col.child(
                     el().key("dock-splitter")
                         .size(l.center_w, l.splitter_h)
@@ -133,13 +133,13 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
                             match d.phase {
                                 Phase::Down => d.data = init_ratio,
                                 Phase::Move => {
-                                    st.dock_maximized = false;
+                                    st.shell.dock_maximized = false;
                                     let next = (d.data - d.dy / avail_h).clamp(0.30, 0.72);
-                                    st.dock_ratio = next;
+                                    st.shell.dock_ratio = next;
                                     st.sync_live_bindings();
                                 }
                                 Phase::Up if d.cancelled() => {
-                                    st.dock_ratio = d.data;
+                                    st.shell.dock_ratio = d.data;
                                     st.sync_live_bindings();
                                 }
                                 Phase::Up => {}
@@ -161,7 +161,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
         }
     }
 
-    if s.keys_open && l.keys_h > 0.0 {
+    if s.shell.keys_open && l.keys_h > 0.0 {
         center_col = center_col
             .child(el().h(l.gap))
             .child(keyboard_panel(s, l.center_w, l.keys_h, l.compact));
@@ -179,7 +179,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
     }
     body_row = body_row.child(center_col);
 
-    if let Some(rail) = s.rail
+    if let Some(rail) = s.shell.rail
         && l.right_w > 0.0
     {
         match rail {
@@ -218,7 +218,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
     if let Some(modal) = switcher_overlay(s) {
         root = root.child(modal);
     }
-    if s.show_shortcuts_popup {
+    if s.shell.show_shortcuts_popup {
         root = root.child(shortcuts_overlay());
     }
     root
@@ -574,7 +574,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             tab(
                 "toggle-mix",
                 "Mix",
-                s.stage == Stage::Timeline && s.dock == Some(Dock::Mix),
+                s.shell.stage == Stage::Timeline && s.shell.dock == Some(Dock::Mix),
                 false,
                 "Open channel strip mixer",
             )
@@ -585,7 +585,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             tab(
                 "toggle-flow",
                 "Flow",
-                s.stage == Stage::Timeline && s.dock == Some(Dock::Flow),
+                s.shell.stage == Stage::Timeline && s.shell.dock == Some(Dock::Flow),
                 false,
                 "Open signal flow, live CPU, and track freeze",
             )
@@ -596,7 +596,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             tab(
                 "toggle-sketch",
                 "Sketch",
-                s.stage == Stage::Timeline && s.dock == Some(Dock::Sketch),
+                s.shell.stage == Stage::Timeline && s.shell.dock == Some(Dock::Sketch),
                 false,
                 "Open note sketch workbench",
             )
@@ -607,7 +607,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             tab(
                 "toggle-keys",
                 "Keys",
-                s.keys_open,
+                s.shell.keys_open,
                 false,
                 "Open playable keyboard strip",
             )
@@ -618,7 +618,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             tab(
                 "toggle-source",
                 "Source",
-                s.stage == Stage::Source,
+                s.shell.stage == Stage::Source,
                 false,
                 "Inspect piece source files",
             )
@@ -629,7 +629,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             tab(
                 "toggle-review",
                 review_label,
-                s.rail == Some(Rail::Review),
+                s.shell.rail == Some(Rail::Review),
                 s.has_pending_review_action(),
                 if open_reqs > 0 {
                     format!("{open_reqs} unanswered listening request(s)")
@@ -687,7 +687,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .max_w(l.vw * 0.36)
                     .truncate(),
             )
-    } else if let Some(progress) = &s.desk_progress {
+    } else if let Some(progress) = &s.services.desk_progress {
         row()
             .items_center()
             .gap(8.0)
@@ -810,8 +810,9 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .live_text(&s.live.cpu_text),
         );
 
-    let shortcuts_link = link("status-shortcuts", "Keys ?", "Show keyboard shortcuts")
-        .on_press(|st: &mut DeskState| st.show_shortcuts_popup = !st.show_shortcuts_popup);
+    let shortcuts_link = link("status-shortcuts", "Keys ?", "Show keyboard shortcuts").on_press(
+        |st: &mut DeskState| st.shell.show_shortcuts_popup = !st.shell.show_shortcuts_popup,
+    );
 
     row()
         .key("status-bar")
@@ -1418,11 +1419,13 @@ fn shortcuts_overlay() -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(theme::shade(0.55))
         .center()
-        .on_background_press(|st: &mut DeskState| st.show_shortcuts_popup = false)
+        .on_background_press(|st: &mut DeskState| st.shell.show_shortcuts_popup = false)
         .child(
             col()
                 .key("shortcuts-modal")
-                .modal(true, |st: &mut DeskState| st.show_shortcuts_popup = false)
+                .modal(true, |st: &mut DeskState| {
+                    st.shell.show_shortcuts_popup = false
+                })
                 .w(460.0)
                 .padding(16.0)
                 .gap(12.0)
@@ -1436,15 +1439,16 @@ fn shortcuts_overlay() -> El {
                         .items_center()
                         .child(heading_text("Keyboard shortcuts"))
                         .child(
-                            close_button("shortcuts-close", "Close shortcuts")
-                                .on_press(|st: &mut DeskState| st.show_shortcuts_popup = false),
+                            close_button("shortcuts-close", "Close shortcuts").on_press(
+                                |st: &mut DeskState| st.shell.show_shortcuts_popup = false,
+                            ),
                         ),
                 )
                 .child(list)
                 .child(
                     row().w_full().justify_end().child(
                         button("shortcuts-done", "Done", "Close shortcuts")
-                            .on_press(|st: &mut DeskState| st.show_shortcuts_popup = false),
+                            .on_press(|st: &mut DeskState| st.shell.show_shortcuts_popup = false),
                     ),
                 ),
         )

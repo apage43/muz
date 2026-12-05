@@ -401,10 +401,6 @@ pub enum SourceTab {
     Changes,
 }
 
-/// Backwards-compatible aliases kept for public exports / tests.
-pub type DockMode = FlowMode;
-pub type RailTab = ReviewTab;
-
 /// Shared musical selection driving Sketch, Review note anchoring, Flow, and Source jump.
 /// Explicitly separated from `loop_span` / `looping`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1223,6 +1219,110 @@ impl std::fmt::Debug for DeskWaker {
     }
 }
 
+/// Sketch view state: window, camera, scroll, highlight, draw mode, marquee and notices.
+/// The roll itself (`DeskState::sketch`) and its drafts are model state.
+#[derive(Clone, Debug)]
+pub struct SketchView {
+    pub section_id: String,
+    pub window_bars: u32,
+    pub highlight: SketchHighlight,
+    pub draw_mode: bool,
+    pub empty_reason: Option<String>,
+    pub notice: Option<String>,
+    pub requested_span: Option<TickSpan>,
+    pub pinned_notice: Option<String>,
+    pub track_picker_open: bool,
+    /// Independent horizontal zoom/pan camera for the Sketch piano roll (`0..sketch_total_beats()`).
+    pub camera: ArrangementCamera,
+    /// Vertical pixel scroll offset inside the Sketch piano roll.
+    pub scroll_y: f32,
+    /// When true, Sketch centers its vertical viewport on the loaded notes' median pitch.
+    pub scroll_needs_center: bool,
+    /// Active box-select marquee rectangle `(x0, y0, x1, y1)` in Sketch canvas-local coordinates.
+    pub marquee: Option<(f32, f32, f32, f32)>,
+    /// Note IDs preserved across an additive (Shift+drag) Sketch marquee selection.
+    pub marquee_base: Vec<u64>,
+}
+
+/// Review view state: the note and answer being written, their scope, and request choices
+/// in progress. The collaboration records themselves are model state.
+#[derive(Clone, Debug)]
+pub struct ReviewDrafts {
+    pub note_draft: TextEdit,
+    pub note_scope_bars: Option<TickSpan>,
+    pub note_scope_track: Option<usize>,
+    pub note_scope_cleared: bool,
+    pub answer_comment: TextEdit,
+    pub expanded_request_idx: usize,
+    pub pending_request_choice: Option<(usize, String)>,
+    pub confirm_unauditioned_req: Option<usize>,
+    pub auditioned_requests: BTreeSet<String>,
+}
+
+/// Handles to the desk's I/O and background services: the desk worker, live engine, file
+/// watcher, collaboration scanner, daemon link, MIDI input, background jobs and the UI waker.
+#[derive(Clone, Debug)]
+pub struct DeskServices {
+    /// Store writes and compiles run here, off the UI thread (see [`crate::desk_worker`]).
+    pub desk_worker: DeskWorker,
+    /// Commands sent to a threaded desk worker whose results have not arrived yet.
+    pub desk_jobs_in_flight: usize,
+    /// Status line of the desk worker's running command (applying, compiling, updating).
+    pub desk_progress: Option<String>,
+    pub engine: Option<EngineHandle>,
+    pub watcher: Option<WorkspaceWatcher>,
+    /// Background `.muzdesk/` scanner (store open, lock and directory scans stay off the UI thread).
+    pub collab_scanner: Option<CollabScanner>,
+    pub waker: DeskWaker,
+    pub bg_jobs: BgJobChannel,
+    /// The daemon serving the open project, once attached.
+    pub daemon: Option<DaemonLink>,
+    /// How the desk finds or starts `mz-daemon` (see [`crate::daemon_link`]); `None` never
+    /// looks for one (headless tests and checks).
+    pub daemon_config: Option<DaemonLinkConfig>,
+    /// Bumped per attach attempt; a late answer for an older attempt is ignored.
+    daemon_attach_seq: u64,
+    /// The open piece's compile session, shared by the watcher and the desk worker.
+    pub compile_session: SharedCompileSession,
+    /// The running hardware MIDI input, when one is open.
+    pub midi_input: Option<MidiInputLink>,
+    /// Hardware MIDI input the session asked for; opened by `start_runtime`, never in a
+    /// silent session.
+    pub midi_input_request: Option<MidiInputOptions>,
+    /// Routes hardware MIDI messages onto the keyboard path (sustain, retrigger, all-off).
+    pub midi_router: MidiInputRouter,
+    /// Hardware MIDI messages the keyboard path has no use for (pitch bend, other controllers).
+    pub midi_ignored: u64,
+    /// Scheduling the engine's audio producer thread obtained, as last read from the engine.
+    pub audio_scheduling: RealtimeScheduling,
+    /// How the engine uses the shared telemetry region, as last read from the engine.
+    pub telemetry_region: TelemetryRegion,
+}
+
+/// Which stage, dock and rail are open, their sizes, hint and shortcut overlays, and the
+/// mode of each sub-view (flow, mix, review, source).
+#[derive(Clone, Debug)]
+pub struct ShellView {
+    pub stage: Stage,
+    pub dock: Option<Dock>,
+    pub rail: Option<Rail>,
+    pub keys_open: bool,
+    pub dock_ratio: f32,
+    pub dock_maximized: bool,
+    pub show_key_hints: bool,
+    pub show_shortcuts_popup: bool,
+    pub flow_mode: FlowMode,
+    pub flow_sort: FlowSort,
+    pub flow_drill: FlowDrill,
+    pub mix_filter: MixFilter,
+    pub review_tab: ReviewTab,
+    pub source_tab: SourceTab,
+    pub source_follow_playhead: bool,
+    pub source_file_path: Option<PathBuf>,
+    pub source_focus_line: Option<usize>,
+    pub collapsed_source_groups: BTreeSet<String>,
+}
+
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
@@ -1240,8 +1340,6 @@ pub struct DeskState {
     pub source_generation: u64,
     /// Live audition of the pending records (see [`crate::audition`]).
     pub audition: LiveAudition,
-    pub lease_epoch: u64,
-    pub lease_status: String,
     pub playing: bool,
     pub looping: bool,
     pub loop_span: Option<TickSpan>,
@@ -1258,26 +1356,8 @@ pub struct DeskState {
     pub abx: AbxState,
 
     // Clean mutually exclusive shell state
-    pub stage: Stage,
-    pub dock: Option<Dock>,
-    pub rail: Option<Rail>,
-    pub keys_open: bool,
-    pub dock_ratio: f32,
-    pub dock_maximized: bool,
-    pub show_key_hints: bool,
-    pub show_shortcuts_popup: bool,
 
     // Sub-view modes
-    pub flow_mode: FlowMode,
-    pub flow_sort: FlowSort,
-    pub flow_drill: FlowDrill,
-    pub mix_filter: MixFilter,
-    pub review_tab: ReviewTab,
-    pub source_tab: SourceTab,
-    pub source_follow_playhead: bool,
-    pub source_file_path: Option<PathBuf>,
-    pub source_focus_line: Option<usize>,
-    pub collapsed_source_groups: BTreeSet<String>,
 
     // Grouped lanes collapse state (auto-collapsed > 12 tracks, remembered per piece)
     pub collapsed_buses: BTreeSet<String>,
@@ -1298,52 +1378,11 @@ pub struct DeskState {
     pub sketch: SketchRoll,
     pub sketch_baseline_notes: Vec<SketchNote>,
     pub sketch_drafts: BTreeMap<(String, i64, i64), SketchRoll>,
-    pub sketch_section_id: String,
-    pub sketch_window_bars: u32,
-    pub sketch_highlight: SketchHighlight,
-    pub sketch_draw_mode: bool,
-    pub sketch_empty_reason: Option<String>,
-    pub sketch_notice: Option<String>,
-    pub sketch_requested_span: Option<TickSpan>,
-    pub sketch_pinned_notice: Option<String>,
-    pub sketch_track_picker_open: bool,
-    /// Independent horizontal zoom/pan camera for the Sketch piano roll (`0..sketch_total_beats()`).
-    pub sketch_camera: ArrangementCamera,
-    /// Vertical pixel scroll offset inside the Sketch piano roll.
-    pub sketch_scroll_y: f32,
-    /// When true, Sketch centers its vertical viewport on the loaded notes' median pitch.
-    pub sketch_scroll_needs_center: bool,
-    /// Active box-select marquee rectangle `(x0, y0, x1, y1)` in Sketch canvas-local coordinates.
-    pub sketch_marquee: Option<(f32, f32, f32, f32)>,
-    /// Note IDs preserved across an additive (Shift+drag) Sketch marquee selection.
-    pub sketch_marquee_base: Vec<u64>,
 
     // Keys & Noodle
     pub keyboard: KeyboardState,
     pub qwerty_armed: bool,
     pub noodle: NoodleBuffer,
-    /// Hardware MIDI input the session asked for; opened by `start_runtime`, never in a
-    /// silent session.
-    pub midi_input_request: Option<MidiInputOptions>,
-    /// The running hardware MIDI input, when one is open.
-    pub midi_input: Option<MidiInputLink>,
-    /// Routes hardware MIDI messages onto the keyboard path (sustain, retrigger, all-off).
-    pub midi_router: MidiInputRouter,
-    /// Hardware MIDI messages the keyboard path has no use for (pitch bend, other controllers).
-    pub midi_ignored: u64,
-    /// Scheduling the engine's audio producer thread obtained, as last read from the engine.
-    pub audio_scheduling: RealtimeScheduling,
-    /// How the desk finds or starts `mz-daemon` (see [`crate::daemon_link`]); `None` never
-    /// looks for one (headless tests and checks).
-    pub daemon_config: Option<DaemonLinkConfig>,
-    /// The daemon serving the open project, once attached.
-    pub daemon: Option<DaemonLink>,
-    /// Bumped per attach attempt; a late answer for an older attempt is ignored.
-    daemon_attach_seq: u64,
-    /// The open piece's compile session, shared by the watcher and the desk worker.
-    pub compile_session: SharedCompileSession,
-    /// How the engine uses the shared telemetry region, as last read from the engine.
-    pub telemetry_region: TelemetryRegion,
     /// Tracks whose compiled score notes are silenced while keeping their instrument, FX,
     /// sends, and live auditioning active (live play-through / noodling over the band).
     pub score_muted_tracks: BTreeSet<String>,
@@ -1357,15 +1396,6 @@ pub struct DeskState {
     pub requests: Vec<RequestRecord>,
     pub answers: Vec<AnswerRecord>,
     pub changes: Vec<ChangeCard>,
-    pub note_draft: TextEdit,
-    pub note_scope_bars: Option<TickSpan>,
-    pub note_scope_track: Option<usize>,
-    pub note_scope_cleared: bool,
-    pub answer_comment: TextEdit,
-    pub expanded_request_idx: usize,
-    pub pending_request_choice: Option<(usize, String)>,
-    pub confirm_unauditioned_req: Option<usize>,
-    pub auditioned_requests: BTreeSet<String>,
 
     // Strips, clips, performed contours, drum flags, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
@@ -1382,7 +1412,6 @@ pub struct DeskState {
     pub freeze_states: BTreeMap<String, FreezeStatus>,
     pub render_play_active: bool,
     pub render_play_revision: Option<u64>,
-    pub bg_jobs: BgJobChannel,
     pub active_bg_job: Option<BgJobProgress>,
     pub pending_compile_seq: u64,
     pub loading_piece_label: Option<String>,
@@ -1400,31 +1429,24 @@ pub struct DeskState {
     pub auto_follow: bool,
     /// A recompiled source waiting for the user to switch to it (auto-follow off).
     pub pending_workspace: Option<Box<PreparedSource>>,
-    /// Store writes and compiles run here, off the UI thread (see [`crate::desk_worker`]).
-    pub desk_worker: DeskWorker,
-    /// Commands sent to a threaded desk worker whose results have not arrived yet.
-    pub desk_jobs_in_flight: usize,
-    /// Status line of the desk worker's running command (applying, compiling, updating).
-    pub desk_progress: Option<String>,
     /// Fader and pan source values as they were before a refresh (an apply elsewhere, a source
     /// change before staging) moved them, until the next source is installed: a fader still
     /// at its earlier source value is untouched and follows the installed source.
     pub source_values_before_refresh: SourceValues,
     pub live: LiveBindings,
-    pub engine: Option<EngineHandle>,
-    pub watcher: Option<WorkspaceWatcher>,
-    /// Background `.muzdesk/` scanner (store open, lock and directory scans stay off the UI thread).
-    pub collab_scanner: Option<CollabScanner>,
     /// Last store read failure already reported, so a failing rescan raises one banner, not one per second.
     pub collab_store_error: Option<CollabStoreError>,
     /// Note, request and answer files the last read could not parse, already reported.
     pub collab_unreadable: Vec<PathBuf>,
-    pub waker: DeskWaker,
     pub last_status: String,
     pub error_banner: Option<String>,
     pub last_telemetry_seq: u64,
     pub last_chord_sync: String,
     pub last_section_sync: String,
+    pub sketch_view: SketchView,
+    pub review: ReviewDrafts,
+    pub services: DeskServices,
+    pub shell: ShellView,
 }
 
 impl DeskState {
@@ -1701,8 +1723,6 @@ impl DeskState {
             telemetry,
             viewport: (1680.0, 980.0),
             silent,
-            lease_epoch: 1,
-            lease_status: "local".into(),
             playing: false,
             looping: false,
             loop_span: None,
@@ -1717,24 +1737,6 @@ impl DeskState {
             lane_heights: BTreeMap::new(),
             lane_heights_memory: BTreeMap::new(),
             abx: AbxState::default(),
-            stage: Stage::Timeline,
-            dock: None,
-            rail: None,
-            keys_open: false,
-            dock_ratio: 0.46,
-            dock_maximized: false,
-            show_key_hints: true,
-            show_shortcuts_popup: false,
-            flow_mode: FlowMode::List,
-            flow_sort: FlowSort::Routing,
-            flow_drill: FlowDrill::Piece,
-            mix_filter: MixFilter::All,
-            review_tab: ReviewTab::ToAnswer,
-            source_tab: SourceTab::Source,
-            source_follow_playhead: false,
-            source_file_path: default_source,
-            source_focus_line: None,
-            collapsed_source_groups,
             collapsed_buses,
             bus_collapse_memory: BTreeMap::new(),
             automation_lanes,
@@ -1747,31 +1749,7 @@ impl DeskState {
             sketch_baseline_notes: sketch_build.roll.notes.clone(),
             sketch: sketch_build.roll,
             sketch_drafts: BTreeMap::new(),
-            sketch_section_id: sketch_build.section_id,
-            sketch_window_bars: 4,
-            sketch_highlight: SketchHighlight::Off,
-            sketch_draw_mode: false,
-            sketch_empty_reason: sketch_build.empty_reason,
-            sketch_notice: sketch_build.notice,
-            sketch_requested_span: sketch_build.requested_span,
-            sketch_pinned_notice: None,
-            sketch_track_picker_open: false,
-            sketch_camera: ArrangementCamera::default(),
-            sketch_scroll_y: 0.0,
-            sketch_scroll_needs_center: true,
-            sketch_marquee: None,
-            sketch_marquee_base: Vec::new(),
             keyboard,
-            midi_input_request: None,
-            midi_input: None,
-            midi_router: MidiInputRouter::default(),
-            midi_ignored: 0,
-            audio_scheduling: RealtimeScheduling::NotRequested,
-            daemon_config: None,
-            daemon: None,
-            daemon_attach_seq: 0,
-            compile_session: new_compile_session(),
-            telemetry_region: TelemetryRegion::Off,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
             score_muted_tracks: BTreeSet::new(),
@@ -1781,15 +1759,6 @@ impl DeskState {
             requests: Vec::new(),
             answers: Vec::new(),
             changes: Vec::new(),
-            note_draft: TextEdit::new(""),
-            note_scope_bars: first_sec_span,
-            note_scope_track: Some(selected_track),
-            note_scope_cleared: false,
-            answer_comment: TextEdit::new(""),
-            expanded_request_idx: 0,
-            pending_request_choice: None,
-            confirm_unauditioned_req: None,
-            auditioned_requests: BTreeSet::new(),
             strips,
             timeline_clips,
             clip_contours,
@@ -1802,7 +1771,6 @@ impl DeskState {
             freeze_states,
             render_play_active: false,
             render_play_revision: None,
-            bg_jobs: BgJobChannel::default(),
             active_bg_job: None,
             pending_compile_seq: 0,
             loading_piece_label: None,
@@ -1812,22 +1780,82 @@ impl DeskState {
             library,
             auto_follow: true,
             pending_workspace: None,
-            desk_worker,
-            desk_jobs_in_flight: 0,
-            desk_progress: None,
             source_values_before_refresh: SourceValues::new(),
             live,
-            engine: None,
-            watcher: None,
-            collab_scanner: None,
             collab_store_error: None,
             collab_unreadable: Vec::new(),
-            waker: DeskWaker(None),
             last_status: theme::sanitize_status_text(&status),
             error_banner: None,
             last_telemetry_seq: 0,
             last_chord_sync: last_chord,
             last_section_sync: last_section,
+            sketch_view: SketchView {
+                section_id: sketch_build.section_id,
+                window_bars: 4,
+                highlight: SketchHighlight::Off,
+                draw_mode: false,
+                empty_reason: sketch_build.empty_reason,
+                notice: sketch_build.notice,
+                requested_span: sketch_build.requested_span,
+                pinned_notice: None,
+                track_picker_open: false,
+                camera: ArrangementCamera::default(),
+                scroll_y: 0.0,
+                scroll_needs_center: true,
+                marquee: None,
+                marquee_base: Vec::new(),
+            },
+            review: ReviewDrafts {
+                note_draft: TextEdit::new(""),
+                note_scope_bars: first_sec_span,
+                note_scope_track: Some(selected_track),
+                note_scope_cleared: false,
+                answer_comment: TextEdit::new(""),
+                expanded_request_idx: 0,
+                pending_request_choice: None,
+                confirm_unauditioned_req: None,
+                auditioned_requests: BTreeSet::new(),
+            },
+            services: DeskServices {
+                midi_input_request: None,
+                midi_input: None,
+                midi_router: MidiInputRouter::default(),
+                midi_ignored: 0,
+                audio_scheduling: RealtimeScheduling::NotRequested,
+                daemon_config: None,
+                daemon: None,
+                daemon_attach_seq: 0,
+                compile_session: new_compile_session(),
+                telemetry_region: TelemetryRegion::Off,
+                bg_jobs: BgJobChannel::default(),
+                desk_worker: desk_worker,
+                desk_jobs_in_flight: 0,
+                desk_progress: None,
+                engine: None,
+                watcher: None,
+                collab_scanner: None,
+                waker: DeskWaker(None),
+            },
+            shell: ShellView {
+                stage: Stage::Timeline,
+                dock: None,
+                rail: None,
+                keys_open: false,
+                dock_ratio: 0.46,
+                dock_maximized: false,
+                show_key_hints: true,
+                show_shortcuts_popup: false,
+                flow_mode: FlowMode::List,
+                flow_sort: FlowSort::Routing,
+                flow_drill: FlowDrill::Piece,
+                mix_filter: MixFilter::All,
+                review_tab: ReviewTab::ToAnswer,
+                source_tab: SourceTab::Source,
+                source_follow_playhead: false,
+                source_file_path: default_source,
+                source_focus_line: None,
+                collapsed_source_groups: collapsed_source_groups,
+            },
         };
         st.sync_live_bindings();
         st
@@ -1835,12 +1863,12 @@ impl DeskState {
 
     /// Start the live audio engine and file watcher.
     pub fn start_runtime(&mut self, waker: Option<Waker>, fast_null_sink: bool) {
-        self.waker = DeskWaker(waker.clone());
+        self.services.waker = DeskWaker(waker.clone());
         if let Some(initial_target) = self.pending_initial_target.take() {
             self.open_piece_path(&initial_target);
             return;
         }
-        if self.engine.is_none() {
+        if self.services.engine.is_none() {
             match EngineHandle::start(
                 self.workspace.clone(),
                 self.playhead_tick(),
@@ -1859,7 +1887,7 @@ impl DeskState {
                     if handle.is_load_pending() {
                         self.engine_loading_piece = Some(self.topology.piece_name.clone());
                     }
-                    self.engine = Some(handle);
+                    self.services.engine = Some(handle);
                 }
                 Err(e) => {
                     self.set_error(format!("Audio engine error: {e}"));
@@ -1871,11 +1899,11 @@ impl DeskState {
     }
 
     pub fn restart_watcher(&mut self, waker: Option<Waker>) {
-        self.watcher = None;
-        self.collab_scanner = None;
+        self.services.watcher = None;
+        self.services.collab_scanner = None;
         // A new piece (or a restart) starts a new compile session for the watcher and the
         // desk worker to share.
-        self.compile_session = new_compile_session();
+        self.services.compile_session = new_compile_session();
         self.start_daemon_attach();
         if let Some(root) = &self.project_root
             && root.is_dir()
@@ -1889,12 +1917,12 @@ impl DeskState {
                 target,
                 self.workspace.loaded_files.clone(),
                 waker.clone(),
-                self.compile_session.clone(),
+                self.services.compile_session.clone(),
             ) {
-                self.watcher = Some(w);
+                self.services.watcher = Some(w);
             }
             match CollabScanner::start(root.clone(), COLLAB_RESCAN_INTERVAL, waker) {
-                Ok(scanner) => self.collab_scanner = Some(scanner),
+                Ok(scanner) => self.services.collab_scanner = Some(scanner),
                 Err(e) => self.set_error(format!("Collaboration rescan unavailable: {e}")),
             }
         }
@@ -1908,34 +1936,44 @@ impl DeskState {
         let core = DeskWorkerCore::new(
             self.project_root.clone(),
             self.compile_target_path.clone(),
-            self.collab_scanner.clone(),
+            self.services.collab_scanner.clone(),
             Some(SourceStamp {
                 files: self.workspace.sources.clone(),
                 values: source_values_of(&self.strips),
             }),
         )
-        .with_daemon(self.daemon.clone(), self.daemon_config.clone())
-        .with_compile_session(self.compile_session.clone());
-        self.desk_jobs_in_flight = 0;
-        self.desk_progress = None;
+        .with_daemon(
+            self.services.daemon.clone(),
+            self.services.daemon_config.clone(),
+        )
+        .with_compile_session(self.services.compile_session.clone());
+        self.services.desk_jobs_in_flight = 0;
+        self.services.desk_progress = None;
         if !threaded {
-            self.desk_worker = DeskWorker::inline(core);
+            self.services.desk_worker = DeskWorker::inline(core);
             return;
         }
-        let rebuilt = DeskWorker::start_thread(core, self.bg_jobs.sender(), self.waker.0.clone());
+        let rebuilt = DeskWorker::start_thread(
+            core,
+            self.services.bg_jobs.sender(),
+            self.services.waker.0.clone(),
+        );
         match rebuilt {
-            Ok(worker) => self.desk_worker = worker,
+            Ok(worker) => self.services.desk_worker = worker,
             Err(e) => {
                 // Without a thread the desk still works, only with these on the UI thread.
                 let core = DeskWorkerCore::new(
                     self.project_root.clone(),
                     self.compile_target_path.clone(),
-                    self.collab_scanner.clone(),
+                    self.services.collab_scanner.clone(),
                     None,
                 )
-                .with_daemon(self.daemon.clone(), self.daemon_config.clone())
-                .with_compile_session(self.compile_session.clone());
-                self.desk_worker = DeskWorker::inline(core);
+                .with_daemon(
+                    self.services.daemon.clone(),
+                    self.services.daemon_config.clone(),
+                )
+                .with_compile_session(self.services.compile_session.clone());
+                self.services.desk_worker = DeskWorker::inline(core);
                 self.set_error(format!(
                     "Could not start the desk worker, applying on the UI thread: {e}"
                 ));
@@ -1946,12 +1984,12 @@ impl DeskState {
     /// Send `cmd` to the desk worker and take in its results (at once when it runs
     /// inline). `progress` is the status line to show until a threaded worker answers.
     pub(crate) fn send_desk_command(&mut self, cmd: DeskCommand, progress: Option<&str>) {
-        match self.desk_worker.submit(cmd) {
+        match self.services.desk_worker.submit(cmd) {
             Ok(Some(replies)) => self.ingest_desk_replies(replies),
             Ok(None) => {
-                self.desk_jobs_in_flight += 1;
+                self.services.desk_jobs_in_flight += 1;
                 if let Some(text) = progress {
-                    self.desk_progress = Some(text.to_owned());
+                    self.services.desk_progress = Some(text.to_owned());
                 }
             }
             Err(e) => self.set_error(format!("Edit not saved: {e}")),
@@ -1960,7 +1998,7 @@ impl DeskState {
 
     /// `true` while the desk worker still owes results.
     pub fn desk_worker_busy(&self) -> bool {
-        self.desk_jobs_in_flight > 0
+        self.services.desk_jobs_in_flight > 0
     }
 
     /// Block until the desk worker has answered every command sent so far and its results
@@ -1982,20 +2020,21 @@ impl DeskState {
     fn ingest_desk_message(&mut self, msg: DeskMessage) {
         match msg {
             DeskMessage::Progress { generation, text } => {
-                if generation == self.desk_worker.generation() {
-                    self.desk_progress = Some(text);
+                if generation == self.services.desk_worker.generation() {
+                    self.services.desk_progress = Some(text);
                 }
             }
             DeskMessage::Finished {
                 generation,
                 replies,
             } => {
-                if generation != self.desk_worker.generation() {
+                if generation != self.services.desk_worker.generation() {
                     return;
                 }
-                self.desk_jobs_in_flight = self.desk_jobs_in_flight.saturating_sub(1);
-                if self.desk_jobs_in_flight == 0 {
-                    self.desk_progress = None;
+                self.services.desk_jobs_in_flight =
+                    self.services.desk_jobs_in_flight.saturating_sub(1);
+                if self.services.desk_jobs_in_flight == 0 {
+                    self.services.desk_progress = None;
                 }
                 self.ingest_desk_replies(replies);
             }
@@ -2102,8 +2141,8 @@ impl DeskState {
             }
             DeskReply::NoteWritten(record) => {
                 // Keep anything typed since the note was sent.
-                if self.note_draft.text.trim() == record.body {
-                    self.note_draft = TextEdit::new("");
+                if self.review.note_draft.text.trim() == record.body {
+                    self.review.note_draft = TextEdit::new("");
                 }
                 if !self.notes.iter().any(|n| n.ulid == record.ulid) {
                     self.notes.insert(0, *record);
@@ -2112,8 +2151,9 @@ impl DeskState {
             }
             DeskReply::AnswerWritten(answer) => {
                 // Keep anything typed since the answer was sent.
-                if self.answer_comment.text.trim() == answer.comment.as_deref().unwrap_or("") {
-                    self.answer_comment = TextEdit::new("");
+                if self.review.answer_comment.text.trim() == answer.comment.as_deref().unwrap_or("")
+                {
+                    self.review.answer_comment = TextEdit::new("");
                 }
                 let candidate = answer.chosen_candidate_id.clone().unwrap_or_default();
                 if !self.answers.iter().any(|a| a.ulid == answer.ulid) {
@@ -2238,7 +2278,7 @@ impl DeskState {
                         p.value = p.default_value;
                         p.normalized = param_to_norm(p.value, p.scale);
                         p.formatted = format_param_value(p.value, p.scale);
-                        if let Some(eng) = &self.engine {
+                        if let Some(eng) = &self.services.engine {
                             eng.send(EngineCmd::SetDeviceParam {
                                 node_id: p.node_id,
                                 param: p.param_idx,
@@ -2256,13 +2296,13 @@ impl DeskState {
 
     pub fn shutdown(&mut self) {
         self.cancel_active_bg_job();
-        let _ = self.midi_router.release_all();
-        self.midi_input = None;
-        if let Some(eng) = self.engine.take() {
+        let _ = self.services.midi_router.release_all();
+        self.services.midi_input = None;
+        if let Some(eng) = self.services.engine.take() {
             eng.shutdown();
         }
-        self.watcher = None;
-        self.collab_scanner = None;
+        self.services.watcher = None;
+        self.services.collab_scanner = None;
         // Ends the worker thread once the command it is running (if any) finishes.
         self.rebuild_desk_worker(false);
     }
@@ -2311,11 +2351,6 @@ impl DeskState {
                     self.revision = view.revision;
                     changed = true;
                 }
-                let lease_status = format!("Revision {}", view.revision);
-                if self.lease_status != lease_status {
-                    self.lease_status = lease_status;
-                    changed = true;
-                }
                 let new_changes: Vec<ChangeCard> = view
                     .pending_changes
                     .into_iter()
@@ -2354,7 +2389,7 @@ impl DeskState {
         }
         if let Some(req) = snap
             .requests
-            .get(self.expanded_request_idx)
+            .get(self.review.expanded_request_idx)
             .or_else(|| snap.requests.first())
         {
             if let Some(a) = req.candidates.first()
@@ -2393,6 +2428,7 @@ impl DeskState {
     /// Touches no files. Returns `true` when anything visible changed.
     pub fn ingest_collab_scans(&mut self) -> bool {
         match self
+            .services
             .collab_scanner
             .as_ref()
             .and_then(CollabScanner::take_latest)
@@ -2441,8 +2477,8 @@ impl DeskState {
         self.set_status(format!("Compiling {label}…"));
 
         let path_owned = path.to_path_buf();
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
         let _ = std::thread::Builder::new()
             .name("mz-desk-compile-piece".into())
             .spawn(move || {
@@ -2518,10 +2554,10 @@ impl DeskState {
         if let Some(dir) = &root {
             self.reload_collaboration_from_disk(dir);
         }
-        if self.engine.is_none() {
-            self.start_runtime(self.waker.0.clone(), false);
+        if self.services.engine.is_none() {
+            self.start_runtime(self.services.waker.0.clone(), false);
         } else {
-            self.restart_watcher(self.waker.0.clone());
+            self.restart_watcher(self.services.waker.0.clone());
         }
     }
 
@@ -2529,12 +2565,12 @@ impl DeskState {
     /// `CpuMeasured`, `AbxReady`). Returns `true` when UI state changed.
     pub fn poll_background_jobs(&mut self) -> bool {
         let mut changed = false;
-        for done in self.bg_jobs.drain() {
+        for done in self.services.bg_jobs.drain() {
             changed = true;
             match done {
                 BgCompletion::Desk(msg) => self.ingest_desk_message(msg),
                 BgCompletion::DaemonAttached { seq, root, result } => {
-                    if seq == self.daemon_attach_seq {
+                    if seq == self.services.daemon_attach_seq {
                         self.finish_daemon_attach(root, result);
                     }
                 }
@@ -2578,7 +2614,7 @@ impl DeskState {
                     self.active_bg_job = None;
                     match result {
                         Ok(pcm) => {
-                            if let Some(eng) = &self.engine {
+                            if let Some(eng) = &self.services.engine {
                                 eng.send(EngineCmd::SetFrozenStem(out_node, Some(pcm)));
                             }
                             self.freeze_states
@@ -2607,7 +2643,7 @@ impl DeskState {
                             self.render_play_active = true;
                             self.render_play_revision = Some(revision);
                             self.playing = true;
-                            if let Some(eng) = &self.engine {
+                            if let Some(eng) = &self.services.engine {
                                 eng.send(EngineCmd::SetRenderPlayback(Some(clip)));
                             }
                             self.set_status(format!(
@@ -2667,7 +2703,7 @@ impl DeskState {
                             if source_generation == self.source_generation {
                                 self.vocals = done.vocals;
                                 self.sync_live_bindings();
-                                if let Some(eng) = &self.engine {
+                                if let Some(eng) = &self.services.engine {
                                     eng.send(EngineCmd::LoadWorkspace(done.engine_copy));
                                 }
                             } else {
@@ -2692,7 +2728,11 @@ impl DeskState {
         }
         if self.loading_piece_label.is_none()
             && self.engine_loading_piece.is_some()
-            && self.engine.as_ref().is_some_and(|e| !e.is_load_pending())
+            && self
+                .services
+                .engine
+                .as_ref()
+                .is_some_and(|e| !e.is_load_pending())
             && let Some(ready_name) = self.engine_loading_piece.take()
         {
             changed = true;
@@ -2724,8 +2764,8 @@ impl DeskState {
         let ws = self.workspace.clone();
         let topology = self.topology.clone();
         let source_generation = self.source_generation;
-        let tx = self.bg_jobs.tx.clone();
-        let waker = self.waker.clone();
+        let tx = self.services.bg_jobs.tx.clone();
+        let waker = self.services.waker.clone();
         std::thread::Builder::new()
             .name("mz-desk-vocals".into())
             .spawn(move || {
@@ -2887,8 +2927,8 @@ impl DeskState {
                 bars: None,
             };
             self.sketch_drafts.clear();
-            self.sketch_pinned_notice = None;
-            self.flow_drill = FlowDrill::Piece;
+            self.sketch_view.pinned_notice = None;
+            self.shell.flow_drill = FlowDrill::Piece;
             self.node_cpu_pct.clear();
             self.measured_cpu_pct.clear();
             self.freeze_states = self
@@ -2897,12 +2937,12 @@ impl DeskState {
                 .iter()
                 .map(|t| (t.track_id.clone(), FreezeStatus::Live))
                 .collect();
-            self.source_file_path = pick_default_source_path(
+            self.shell.source_file_path = pick_default_source_path(
                 &self.workspace,
                 self.project_root.as_deref(),
                 self.compile_target_path.as_deref(),
             );
-            self.source_focus_line = None;
+            self.shell.source_focus_line = None;
             if let Some(mem) = self.bus_collapse_memory.get(&self.topology.piece_name) {
                 self.collapsed_buses = mem.clone();
             } else {
@@ -2924,9 +2964,9 @@ impl DeskState {
                 .get(&self.topology.piece_name)
                 .cloned()
                 .unwrap_or_default();
-            self.sketch_camera = ArrangementCamera::default();
-            self.sketch_scroll_y = 0.0;
-            self.sketch_scroll_needs_center = true;
+            self.sketch_view.camera = ArrangementCamera::default();
+            self.sketch_view.scroll_y = 0.0;
+            self.sketch_view.scroll_needs_center = true;
             self.expanded_auto_owners.clear();
             self.sync_note_scope_from_context();
         } else {
@@ -2941,11 +2981,12 @@ impl DeskState {
             }
             // Keep selected source path if it still exists in workspace, else pick piece entry
             if self
+                .shell
                 .source_file_path
                 .as_ref()
                 .is_none_or(|p| !self.workspace.sources.contains_key(p))
             {
-                self.source_file_path = pick_default_source_path(
+                self.shell.source_file_path = pick_default_source_path(
                     &self.workspace,
                     self.project_root.as_deref(),
                     self.compile_target_path.as_deref(),
@@ -2965,14 +3006,14 @@ impl DeskState {
             self.reload_sketch_for_target(false);
         } else {
             self.sketch.spine = self.topology.spine.clone();
-            self.sketch_pinned_notice = Some(format!(
+            self.sketch_view.pinned_notice = Some(format!(
                 "Source updated — keeping your unsaved draft on bars {}",
                 self.format_span_bars(self.sketch.span)
             ));
         }
         self.sync_keyboard_to_playhead();
 
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::LoadWorkspace(engine_copy));
             if switching_piece {
                 self.engine_loading_piece = Some(self.topology.piece_name.clone());
@@ -3026,7 +3067,7 @@ impl DeskState {
             self.follow_playhead = true;
             self.follow_paused_by_scroll = false;
         }
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::Play);
         }
         self.update_follow_playhead();
@@ -3041,7 +3082,7 @@ impl DeskState {
         self.play_when_ready = false;
         self.playing = false;
         self.telemetry.playing = 0;
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::Pause);
         }
         self.set_status(format!("Paused at {}", self.playhead_bar_beat()));
@@ -3072,7 +3113,7 @@ impl DeskState {
             * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
             .round()
             .max(0.0) as u64;
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SeekTick(clamped));
         }
         self.sync_keyboard_to_playhead();
@@ -3113,7 +3154,7 @@ impl DeskState {
 
     pub fn set_loop_span(&mut self, span: Option<TickSpan>) {
         self.loop_span = span;
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetLoop(span));
             eng.send(EngineCmd::SetLooping(self.looping));
         }
@@ -3129,11 +3170,11 @@ impl DeskState {
                 .bars
                 .or_else(|| self.active_section().map(|s| s.span));
             self.loop_span = span;
-            if let Some(eng) = &self.engine {
+            if let Some(eng) = &self.services.engine {
                 eng.send(EngineCmd::SetLoop(span));
             }
         }
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetLooping(self.looping));
         }
         self.set_status(if self.looping { "Loop on" } else { "Loop off" });
@@ -3687,7 +3728,7 @@ impl DeskState {
     }
 
     fn save_current_sketch_draft_if_dirty(&mut self) {
-        if self.is_sketch_dirty() && self.sketch_empty_reason.is_none() {
+        if self.is_sketch_dirty() && self.sketch_view.empty_reason.is_none() {
             let key = (
                 self.sketch.part_id.clone(),
                 self.sketch.span.start.0,
@@ -3701,7 +3742,7 @@ impl DeskState {
         if self.is_sketch_dirty() {
             // NEVER silently discard a dirty draft! Pin it with an inline banner instead.
             self.save_current_sketch_draft_if_dirty();
-            self.sketch_pinned_notice = Some(format!(
+            self.sketch_view.pinned_notice = Some(format!(
                 "Draft pinned to {} · bars {}",
                 self.sketch.part_id,
                 self.format_span_bars(self.sketch.span)
@@ -3715,9 +3756,9 @@ impl DeskState {
     /// preserving any saved draft in `sketch_drafts` for that `(part_id, span)`.
     pub fn reload_sketch_for_target(&mut self, force_requested_span: bool) {
         self.save_current_sketch_draft_if_dirty();
-        self.sketch_pinned_notice = None;
+        self.sketch_view.pinned_notice = None;
         let requested_span = if force_requested_span {
-            self.sketch_requested_span.or(self.selection.bars)
+            self.sketch_view.requested_span.or(self.selection.bars)
         } else {
             self.selection.bars
         };
@@ -3730,7 +3771,7 @@ impl DeskState {
                     bar_window_around(
                         &self.topology.spine,
                         self.playhead_tick(),
-                        self.sketch_window_bars,
+                        self.sketch_view.window_bars,
                     )
                 }),
             )
@@ -3741,7 +3782,7 @@ impl DeskState {
                 self.selected_track,
                 requested_span,
                 self.playhead_tick(),
-                self.sketch_window_bars,
+                self.sketch_view.window_bars,
             )
         };
 
@@ -3760,11 +3801,11 @@ impl DeskState {
             self.sketch = roll;
         }
         let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
-        self.sketch_window_bars = (b1.saturating_sub(b0) + 1).max(1);
-        self.sketch_section_id = built.section_id;
-        self.sketch_empty_reason = built.empty_reason;
-        self.sketch_notice = built.notice;
-        self.sketch_requested_span = built.requested_span;
+        self.sketch_view.window_bars = (b1.saturating_sub(b0) + 1).max(1);
+        self.sketch_view.section_id = built.section_id;
+        self.sketch_view.empty_reason = built.empty_reason;
+        self.sketch_view.notice = built.notice;
+        self.sketch_view.requested_span = built.requested_span;
         self.auto_fit_sketch_camera();
         self.sync_live_bindings();
     }
@@ -3772,7 +3813,7 @@ impl DeskState {
     /// Explicit switch to another track from Sketch's `[Track ▾]` picker (saves dirty draft first!).
     pub fn sketch_pick_track(&mut self, track_idx: usize) {
         self.save_current_sketch_draft_if_dirty();
-        self.sketch_track_picker_open = false;
+        self.sketch_view.track_picker_open = false;
         self.selected_track = track_idx.min(self.topology.tracks.len().saturating_sub(1));
         self.selection.tracks = vec![self.selected_track];
         self.reload_sketch_for_target(false);
@@ -3835,7 +3876,7 @@ impl DeskState {
             start: clamped_start,
             end: clamped_end,
         };
-        if exact == self.sketch.span && self.sketch_empty_reason.is_none() {
+        if exact == self.sketch.span && self.sketch_view.empty_reason.is_none() {
             return;
         }
         self.save_current_sketch_draft_if_dirty();
@@ -3856,12 +3897,12 @@ impl DeskState {
             self.sketch = roll;
         }
         let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
-        self.sketch_window_bars = (b1.saturating_sub(b0) + 1).max(1);
-        self.sketch_section_id = built.section_id;
-        self.sketch_empty_reason = built.empty_reason;
-        self.sketch_notice = None;
-        self.sketch_requested_span = None;
-        self.sketch_pinned_notice = None;
+        self.sketch_view.window_bars = (b1.saturating_sub(b0) + 1).max(1);
+        self.sketch_view.section_id = built.section_id;
+        self.sketch_view.empty_reason = built.empty_reason;
+        self.sketch_view.notice = None;
+        self.sketch_view.requested_span = None;
+        self.sketch_view.pinned_notice = None;
         self.auto_fit_sketch_camera();
         self.sync_live_bindings();
     }
@@ -3977,7 +4018,8 @@ impl DeskState {
     }
 
     pub fn sketch_geometry_for(&self, grid_w: f32) -> TimelineGeometry {
-        self.sketch_camera
+        self.sketch_view
+            .camera
             .geometry(self.sketch_total_beats(), 0.0, grid_w)
     }
 
@@ -3987,7 +4029,7 @@ impl DeskState {
     }
 
     /// Apply a Sketch canvas-local marquee rectangle `(x0, y0) .. (x1, y1)` to `self.sketch`,
-    /// preserving `self.sketch_marquee_base` when Shift-box-selecting.
+    /// preserving `self.sketch_view.marquee_base` when Shift-box-selecting.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_sketch_marquee(
         &mut self,
@@ -4027,7 +4069,7 @@ impl DeskState {
         self.sketch.select_in_span_with_base(
             TickSpan { start: t0, end: t1 },
             (lo, hi),
-            &self.sketch_marquee_base,
+            &self.sketch_view.marquee_base,
         )
     }
 
@@ -4037,21 +4079,22 @@ impl DeskState {
         let fit_ppb = (grid_w as f64) / total_beats;
         if fit_ppb < 22.0 {
             let target_ppb = 28.0_f64.max(fit_ppb);
-            self.sketch_camera = ArrangementCamera {
+            self.sketch_view.camera = ArrangementCamera {
                 zoom: (target_ppb / fit_ppb).max(1.0) as f32,
                 px_per_beat: Some(target_ppb),
                 scroll_beat: 0.0,
             };
         } else {
-            self.sketch_camera = ArrangementCamera::default();
+            self.sketch_view.camera = ArrangementCamera::default();
         }
-        self.sketch_scroll_y = 0.0;
-        self.sketch_scroll_needs_center = true;
+        self.sketch_view.scroll_y = 0.0;
+        self.sketch_view.scroll_needs_center = true;
     }
 
     pub fn zoom_sketch_at_x(&mut self, factor: f32, cursor_x: f32, origin_x: f32, grid_w: f32) {
         let total_beats = self.sketch_total_beats();
-        self.sketch_camera
+        self.sketch_view
+            .camera
             .zoom_anchored_at_x(factor, cursor_x, origin_x, grid_w, total_beats);
         self.sync_live_bindings();
     }
@@ -4062,13 +4105,17 @@ impl DeskState {
     }
 
     pub fn reset_sketch_zoom(&mut self) {
-        self.sketch_camera = ArrangementCamera::default();
+        self.sketch_view.camera = ArrangementCamera::default();
         self.sync_live_bindings();
     }
 
     pub fn pan_sketch(&mut self, delta_px: f32, grid_w: f32) {
         let total_beats = self.sketch_total_beats();
-        if self.sketch_camera.pan_by_px(delta_px, grid_w, total_beats) {
+        if self
+            .sketch_view
+            .camera
+            .pan_by_px(delta_px, grid_w, total_beats)
+        {
             self.sync_live_bindings();
         }
     }
@@ -4077,7 +4124,8 @@ impl DeskState {
         let grid_w = self.layout().sketch_grid_w.max(200.0);
         let total_beats = self.sketch_total_beats();
         if self
-            .sketch_camera
+            .sketch_view
+            .camera
             .set_scroll_beat(scroll_beat, grid_w, total_beats)
         {
             self.sync_live_bindings();
@@ -4085,13 +4133,14 @@ impl DeskState {
     }
 
     pub fn scroll_sketch_y(&mut self, delta_y: f32, max_scroll_y: f32) {
-        self.sketch_scroll_needs_center = false;
-        self.sketch_scroll_y = (self.sketch_scroll_y + delta_y).clamp(0.0, max_scroll_y.max(0.0));
+        self.sketch_view.scroll_needs_center = false;
+        self.sketch_view.scroll_y =
+            (self.sketch_view.scroll_y + delta_y).clamp(0.0, max_scroll_y.max(0.0));
     }
 
     pub fn set_sketch_scroll_y(&mut self, scroll_y: f32, max_scroll_y: f32) {
-        self.sketch_scroll_needs_center = false;
-        self.sketch_scroll_y = scroll_y.clamp(0.0, max_scroll_y.max(0.0));
+        self.sketch_view.scroll_needs_center = false;
+        self.sketch_view.scroll_y = scroll_y.clamp(0.0, max_scroll_y.max(0.0));
     }
 
     /// Compute the effective vertical pixel scroll inside Sketch: when `sketch_scroll_needs_center`
@@ -4107,7 +4156,7 @@ impl DeskState {
         if max_scroll <= 0.5 {
             return 0.0;
         }
-        if self.sketch_scroll_needs_center {
+        if self.sketch_view.scroll_needs_center {
             if let Some(med) = self.sketch.median_midi() {
                 let target_i = med.round() as i16;
                 if let Some((ri, _)) = rows
@@ -4121,7 +4170,7 @@ impl DeskState {
             }
             return (max_scroll * 0.5).clamp(0.0, max_scroll);
         }
-        self.sketch_scroll_y.clamp(0.0, max_scroll)
+        self.sketch_view.scroll_y.clamp(0.0, max_scroll)
     }
 
     pub fn discard_sketch_draft(&mut self) {
@@ -4132,13 +4181,13 @@ impl DeskState {
         );
         self.sketch_drafts.remove(&key);
         self.sketch.notes = self.sketch_baseline_notes.clone();
-        self.sketch_pinned_notice = None;
+        self.sketch_view.pinned_notice = None;
         self.set_status("Sketch draft discarded");
     }
 
     pub fn open_sketch_on_selection(&mut self) {
-        self.stage = Stage::Timeline;
-        self.dock = Some(Dock::Sketch);
+        self.shell.stage = Stage::Timeline;
+        self.shell.dock = Some(Dock::Sketch);
         if !self.is_sketch_dirty() {
             self.reload_sketch_for_target(false);
         }
@@ -4166,7 +4215,7 @@ impl DeskState {
     // ---- Live Mixer, Safe Relative Drag, & 1-Record-Per-Control Persistence ----
 
     pub fn push_live_mix(&self) {
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
             eng.send(EngineCmd::SetAllMix {
                 overrides: mix.overrides,
@@ -4269,7 +4318,7 @@ impl DeskState {
         let from_value = p.default_value;
         let formatted = p.formatted.clone();
 
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetDeviceParam {
                 node_id,
                 param: param_idx,
@@ -4456,7 +4505,7 @@ impl DeskState {
         );
         self.sketch_drafts.remove(&key);
         self.sketch_baseline_notes = self.sketch.notes.clone();
-        self.sketch_pinned_notice = None;
+        self.sketch_view.pinned_notice = None;
         Ok(record)
     }
 
@@ -4529,7 +4578,7 @@ impl DeskState {
         let cur = self.freeze_status_for(&strip.id);
         match cur {
             FreezeStatus::Frozen => {
-                if let Some(eng) = &self.engine {
+                if let Some(eng) = &self.services.engine {
                     eng.send(EngineCmd::SetFrozenStem(strip.node_id, None));
                 }
                 self.freeze_states
@@ -4560,10 +4609,10 @@ impl DeskState {
         });
         let ws = self.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
         let tid = track_id.clone();
-        let daemon = self.daemon.clone();
+        let daemon = self.services.daemon.clone();
         let _ = std::thread::Builder::new()
             .name(format!("mz-freeze-{tid}"))
             .spawn(move || {
@@ -4595,8 +4644,8 @@ impl DeskState {
     pub fn start_measure_cpu(&mut self) {
         let ws = self.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
         let progress = Arc::new(AtomicU8::new(20));
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_bg_job = Some(BgJobProgress {
@@ -4632,9 +4681,9 @@ impl DeskState {
         });
         let ws = self.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
-        let daemon = self.daemon.clone();
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
+        let daemon = self.services.daemon.clone();
         let _ = std::thread::Builder::new()
             .name("mz-render-play".into())
             .spawn(move || {
@@ -4664,7 +4713,7 @@ impl DeskState {
     pub fn stop_render_and_play(&mut self) {
         self.render_play_active = false;
         self.render_play_revision = None;
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetRenderPlayback(None));
         }
         self.set_status("Returned to live playback");
@@ -4673,33 +4722,35 @@ impl DeskState {
     // ---- Collaboration Notes & Honest Requests / A/B/X ----
 
     pub fn sync_note_scope_from_context(&mut self) {
-        if self.note_scope_cleared {
+        if self.review.note_scope_cleared {
             return;
         }
-        self.note_scope_bars = self
+        self.review.note_scope_bars = self
             .selection
             .bars
             .or(self.loop_span)
             .or_else(|| self.active_section().map(|s| s.span));
-        self.note_scope_track = Some(self.selected_track);
+        self.review.note_scope_track = Some(self.selected_track);
     }
 
     pub fn clear_note_scope(&mut self) {
-        self.note_scope_cleared = true;
-        self.note_scope_bars = None;
-        self.note_scope_track = None;
+        self.review.note_scope_cleared = true;
+        self.review.note_scope_bars = None;
+        self.review.note_scope_track = None;
     }
 
     pub fn reset_note_scope_to_selection(&mut self) {
-        self.note_scope_cleared = false;
+        self.review.note_scope_cleared = false;
         self.sync_note_scope_from_context();
     }
 
     pub fn note_scope_label(&self) -> Option<String> {
         let bars = self
+            .review
             .note_scope_bars
             .map(|sp| format!("Bars {}", self.format_span_bars(sp)));
         let track = self
+            .review
             .note_scope_track
             .and_then(|ti| self.topology.tracks.get(ti))
             .map(|t| t.track_id.clone());
@@ -4712,13 +4763,13 @@ impl DeskState {
     }
 
     pub fn save_note(&mut self) {
-        let body = self.note_draft.text.trim().to_owned();
+        let body = self.review.note_draft.text.trim().to_owned();
         if body.is_empty() {
             return;
         }
         let ulid = generate_ulid();
         // Anchor explicitly to the visible scope chip — NEVER the hidden Sketch window!
-        let span = self.note_scope_bars;
+        let span = self.review.note_scope_bars;
         let section = span
             .and_then(|sp| {
                 self.topology
@@ -4730,6 +4781,7 @@ impl DeskState {
             })
             .or_else(|| self.active_section().map(|s| s.id.clone()));
         let part_id = self
+            .review
             .note_scope_track
             .and_then(|ti| self.topology.tracks.get(ti))
             .and_then(|t| t.part_id.clone().or_else(|| Some(t.track_id.clone())));
@@ -4752,12 +4804,12 @@ impl DeskState {
     }
 
     pub fn select_request_candidate(&mut self, req_idx: usize, candidate_id: &str) {
-        self.pending_request_choice = Some((req_idx, candidate_id.to_owned()));
-        self.confirm_unauditioned_req = None;
+        self.review.pending_request_choice = Some((req_idx, candidate_id.to_owned()));
+        self.review.confirm_unauditioned_req = None;
     }
 
     pub fn send_pending_request_answer(&mut self, req_idx: usize) {
-        let Some((idx, cand_id)) = self.pending_request_choice.clone() else {
+        let Some((idx, cand_id)) = self.review.pending_request_choice.clone() else {
             self.set_status("Choose a candidate before sending your answer");
             return;
         };
@@ -4770,16 +4822,16 @@ impl DeskState {
         // Guard unauditioned answer with a two-press confirmation when audio files exist
         let has_audio = req.candidates.iter().any(|c| c.audio_path.is_some());
         if has_audio
-            && !self.auditioned_requests.contains(&req.ulid)
-            && self.confirm_unauditioned_req != Some(req_idx)
+            && !self.review.auditioned_requests.contains(&req.ulid)
+            && self.review.confirm_unauditioned_req != Some(req_idx)
         {
-            self.confirm_unauditioned_req = Some(req_idx);
+            self.review.confirm_unauditioned_req = Some(req_idx);
             self.set_status("Not auditioned yet — press Send answer again to confirm");
             return;
         }
         self.submit_request_answer(req_idx, &cand_id);
-        self.pending_request_choice = None;
-        self.confirm_unauditioned_req = None;
+        self.review.pending_request_choice = None;
+        self.review.confirm_unauditioned_req = None;
     }
 
     pub fn submit_request_answer(&mut self, req_idx: usize, candidate_id: &str) {
@@ -4787,7 +4839,7 @@ impl DeskState {
             return;
         };
         let comment = {
-            let trimmed = self.answer_comment.text.trim();
+            let trimmed = self.review.answer_comment.text.trim();
             if trimmed.is_empty() {
                 None
             } else {
@@ -4851,9 +4903,10 @@ impl DeskState {
                 self.abx.disabled_reason = None;
                 self.abx.rendering = true;
                 self.abx.active_request_ulid = Some(req_ulid.clone());
-                let tx = self.bg_jobs.sender();
-                let waker = self.waker.0.clone();
+                let tx = self.services.bg_jobs.sender();
+                let waker = self.services.waker.0.clone();
                 let offset_secs = self
+                    .review
                     .note_scope_bars
                     .map(|sp| self.topology.spine.ticks_to_seconds(sp.start).0)
                     .unwrap_or(0.0);
@@ -4912,9 +4965,9 @@ impl DeskState {
         let project_root = self.project_root.clone();
         let compile_target = self.compile_target_path.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
-        let daemon = self.daemon.clone();
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
+        let daemon = self.services.daemon.clone();
 
         self.abx.rendering = true;
         self.abx.disabled_reason = None;
@@ -4992,10 +5045,10 @@ impl DeskState {
         self.abx.clips_loaded = clips.len() >= 2;
         self.abx.compare_active = self.abx.clips_loaded;
         if let Some(ulid) = self.abx.active_request_ulid.clone() {
-            self.auditioned_requests.insert(ulid);
+            self.review.auditioned_requests.insert(ulid);
         }
         let hidden_x_is_b = self.abx.begin_trial();
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::LoadAbxClips {
                 clips,
                 offset_secs,
@@ -5016,9 +5069,9 @@ impl DeskState {
     pub fn switch_abx(&mut self, side: AbxSide) {
         self.abx.active = side;
         if let Some(ulid) = self.abx.active_request_ulid.clone() {
-            self.auditioned_requests.insert(ulid);
+            self.review.auditioned_requests.insert(ulid);
         }
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SwitchAbx(side));
         }
         let lufs = self
@@ -5032,14 +5085,18 @@ impl DeskState {
     pub fn toggle_abx_compare(&mut self) {
         if !self.abx.clips_loaded {
             if !self.requests.is_empty() {
-                self.load_abx_for_request(self.expanded_request_idx.min(self.requests.len() - 1));
+                self.load_abx_for_request(
+                    self.review
+                        .expanded_request_idx
+                        .min(self.requests.len() - 1),
+                );
             } else {
                 self.prepare_live_vs_staged_abx();
             }
             return;
         }
         self.abx.compare_active = !self.abx.compare_active;
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetAbxCompareActive(self.abx.compare_active));
         }
         self.set_status(if self.abx.compare_active {
@@ -5051,7 +5108,7 @@ impl DeskState {
 
     pub fn stop_abx_compare(&mut self) {
         self.abx.compare_active = false;
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetAbxCompareActive(false));
         }
         self.set_status("Returned to live playback");
@@ -5064,7 +5121,7 @@ impl DeskState {
             return;
         }
         let hidden_x_is_b = self.abx.begin_trial();
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetAbxHiddenX(hidden_x_is_b));
         }
     }
@@ -5101,7 +5158,7 @@ impl DeskState {
     }
 
     pub fn sync_score_muted_nodes(&self) {
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             let nodes: BTreeSet<NodeId> = self
                 .topology
                 .tracks
@@ -5148,13 +5205,13 @@ impl DeskState {
             .effective_tick(self.playhead_tick(), self.playing, bpm);
         if let Some(nid) = self.selected_instrument_node() {
             self.noodle
-                .handle_kb_event(self.engine.as_ref(), nid, ev, tick);
+                .handle_kb_event(self.services.engine.as_ref(), nid, ev, tick);
         }
         self.set_status(format!("Playing {}", self.selected_track_name()));
     }
 
     pub fn clear_noodle_buffer(&mut self) {
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::StopNoodleReplay);
         }
         self.noodle_replay_progress = None;
@@ -5165,7 +5222,7 @@ impl DeskState {
 
     pub fn toggle_play_noodle_replay(&mut self) {
         if self.noodle_replay_progress.is_some() {
-            if let Some(eng) = &self.engine {
+            if let Some(eng) = &self.services.engine {
                 eng.send(EngineCmd::StopNoodleReplay);
             }
             self.noodle_replay_progress = None;
@@ -5183,7 +5240,7 @@ impl DeskState {
         };
         let count = payload.len();
         let bpm = self.active_bpm();
-        if let Some(eng) = &self.engine {
+        if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::PlayNoodleReplay {
                 node_id: nid,
                 notes: payload,
@@ -5250,13 +5307,14 @@ impl DeskState {
         let tick = self.playhead_tick();
         if let Some(nid) = self.selected_instrument_node() {
             self.noodle
-                .audition_preview(self.engine.as_ref(), nid, midi, velocity, tick);
+                .audition_preview(self.services.engine.as_ref(), nid, midi, velocity, tick);
         }
     }
 
     pub fn release_sketch_pitch(&mut self, midi: f64) {
         if let Some(nid) = self.selected_instrument_node() {
-            self.noodle.release_preview(self.engine.as_ref(), nid, midi);
+            self.noodle
+                .release_preview(self.services.engine.as_ref(), nid, midi);
         }
     }
 
@@ -5271,21 +5329,21 @@ impl DeskState {
 
     pub fn panic_audition(&mut self) {
         let _ = self.keyboard.release_all();
-        let _ = self.midi_router.release_all();
+        let _ = self.services.midi_router.release_all();
         self.keyboard.external_held.clear();
-        self.noodle.panic(self.engine.as_ref());
+        self.noodle.panic(self.services.engine.as_ref());
     }
 
     /// Takes in how the engine uses the shared telemetry region; a region the desk cannot
     /// create, or another engine owns, is reported in the status line once per change.
     pub fn note_telemetry_region(&mut self, region: TelemetryRegion) -> bool {
-        if region == self.telemetry_region {
+        if region == self.services.telemetry_region {
             return false;
         }
         if let Some(text) = region.status_text() {
             self.set_status(text);
         }
-        self.telemetry_region = region;
+        self.services.telemetry_region = region;
         true
     }
 
@@ -5293,22 +5351,27 @@ impl DeskState {
     /// none runs (see [`crate::daemon_link`]). Nothing happens without a `daemon_config`, with
     /// attaching turned off, without a project folder, or when the daemon already serves it.
     pub fn start_daemon_attach(&mut self) {
-        let Some(config) = self.daemon_config.clone().filter(|c| c.attach) else {
+        let Some(config) = self.services.daemon_config.clone().filter(|c| c.attach) else {
             return;
         };
         let Some(root) = self.project_root.clone().filter(|r| r.is_dir()) else {
-            self.daemon = None;
+            self.services.daemon = None;
             return;
         };
         let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        if self.daemon.as_ref().is_some_and(|d| d.root() == canonical) {
+        if self
+            .services
+            .daemon
+            .as_ref()
+            .is_some_and(|d| d.root() == canonical)
+        {
             return;
         }
-        self.daemon = None;
-        self.daemon_attach_seq += 1;
-        let seq = self.daemon_attach_seq;
-        let tx = self.bg_jobs.sender();
-        let waker = self.waker.0.clone();
+        self.services.daemon = None;
+        self.services.daemon_attach_seq += 1;
+        let seq = self.services.daemon_attach_seq;
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
         let _ = std::thread::Builder::new()
             .name("mz-desk-daemon-attach".into())
             .spawn(move || {
@@ -5323,9 +5386,9 @@ impl DeskState {
     /// Uses `config` from now on and, when it attaches, attaches on the calling thread
     /// (headless checks and tests; a running desk attaches in [`Self::start_daemon_attach`]).
     pub fn attach_daemon_now(&mut self, config: DaemonLinkConfig) -> Result<(), String> {
-        self.daemon_config = Some(config.clone());
-        self.daemon = None;
-        self.daemon_attach_seq += 1;
+        self.services.daemon_config = Some(config.clone());
+        self.services.daemon = None;
+        self.services.daemon_attach_seq += 1;
         if !config.attach {
             self.use_daemon_in_worker();
             return Ok(());
@@ -5346,10 +5409,10 @@ impl DeskState {
         match result {
             Ok(link) => {
                 self.set_status(link.status_text());
-                self.daemon = Some(link);
+                self.services.daemon = Some(link);
             }
             Err(text) => {
-                self.daemon = None;
+                self.services.daemon = None;
                 self.set_status(text);
             }
         }
@@ -5361,8 +5424,8 @@ impl DeskState {
         // the commands the worker already holds.
         self.send_desk_command(
             DeskCommand::UseDaemon {
-                link: self.daemon.clone(),
-                config: self.daemon_config.clone(),
+                link: self.services.daemon.clone(),
+                config: self.services.daemon_config.clone(),
             },
             None,
         );
@@ -5371,10 +5434,10 @@ impl DeskState {
     /// Record the audio producer's scheduling; a refusal of real-time priority is reported
     /// once in the status line. Returns `true` when it changed.
     pub fn note_audio_scheduling(&mut self, sched: RealtimeScheduling) -> bool {
-        if sched == self.audio_scheduling {
+        if sched == self.services.audio_scheduling {
             return false;
         }
-        self.audio_scheduling = sched;
+        self.services.audio_scheduling = sched;
         match sched {
             RealtimeScheduling::Denied { errno, rlimit } => {
                 self.set_status(format!(
@@ -5395,25 +5458,25 @@ impl DeskState {
     /// Open the hardware MIDI input the session asked for, unless one is already open.
     /// A silent session never opens it; asking for it there is reported, not ignored.
     pub fn ensure_midi_input(&mut self, waker: Option<Waker>) {
-        let Some(req) = self.midi_input_request.clone() else {
+        let Some(req) = self.services.midi_input_request.clone() else {
             return;
         };
-        if self.midi_input.is_some() {
+        if self.services.midi_input.is_some() {
             return;
         }
         if self.silent {
-            self.midi_input_request = None;
+            self.services.midi_input_request = None;
             self.set_error("Hardware MIDI input is off in a silent session");
             return;
         }
         match MidiInputLink::open(&req, waker) {
             Ok(link) => {
-                self.midi_router = MidiInputRouter::new(req.channel);
+                self.services.midi_router = MidiInputRouter::new(req.channel);
                 self.set_status(format!("MIDI input from {}", link.sources().join(", ")));
-                self.midi_input = Some(link);
+                self.services.midi_input = Some(link);
             }
             Err(e) => {
-                self.midi_input_request = None;
+                self.services.midi_input_request = None;
                 self.set_error(e.to_string());
             }
         }
@@ -5422,7 +5485,7 @@ impl DeskState {
     /// Route everything the hardware MIDI input queued onto the keyboard path. Returns
     /// `true` when anything arrived.
     pub fn poll_midi_input(&mut self) -> bool {
-        let Some(link) = self.midi_input.clone() else {
+        let Some(link) = self.services.midi_input.clone() else {
             return false;
         };
         let events = link.drain();
@@ -5431,7 +5494,7 @@ impl DeskState {
         }
         for ev in events {
             match ev {
-                MidiInputEvent::Message(msg) => match self.midi_router.route(msg) {
+                MidiInputEvent::Message(msg) => match self.services.midi_router.route(msg) {
                     MidiRoute::Events(kb_events) => {
                         for kb in kb_events {
                             self.play_midi_keyboard_event(kb);
@@ -5439,8 +5502,8 @@ impl DeskState {
                     }
                     MidiRoute::OtherChannel => {}
                     MidiRoute::Unsupported(msg) => {
-                        self.midi_ignored += 1;
-                        if self.midi_ignored == 1 {
+                        self.services.midi_ignored += 1;
+                        if self.services.midi_ignored == 1 {
                             let kind = match msg {
                                 muz_kb::MidiMsg::PitchBend { .. } => "pitch bend".to_owned(),
                                 muz_kb::MidiMsg::Cc { controller, .. } => {
@@ -5455,11 +5518,11 @@ impl DeskState {
                     }
                 },
                 MidiInputEvent::Failed(e) => {
-                    for kb in self.midi_router.release_all() {
+                    for kb in self.services.midi_router.release_all() {
                         self.play_midi_keyboard_event(kb);
                     }
-                    self.midi_input = None;
-                    self.midi_input_request = None;
+                    self.services.midi_input = None;
+                    self.services.midi_input_request = None;
                     self.set_error(format!(
                         "MIDI input stopped: {} failed (errno {})",
                         e.func, e.errno
@@ -5489,7 +5552,7 @@ impl DeskState {
     }
 
     pub fn set_sketch_highlight(&mut self, hl: SketchHighlight) {
-        self.sketch_highlight = hl;
+        self.sketch_view.highlight = hl;
         let lbl = match hl {
             SketchHighlight::Off => "Off",
             SketchHighlight::Scale => "Scale",
@@ -5640,7 +5703,7 @@ impl DeskState {
     }
 
     pub fn active_source_entry(&self) -> Option<(&PathBuf, &String)> {
-        if let Some(p) = &self.source_file_path
+        if let Some(p) = &self.shell.source_file_path
             && let Some(src) = self.workspace.sources.get(p)
         {
             return Some((p, src));
@@ -5669,15 +5732,17 @@ impl DeskState {
     }
 
     pub fn select_source_file(&mut self, path: PathBuf) {
-        self.source_file_path = Some(path);
-        self.source_focus_line = None;
+        self.shell.source_file_path = Some(path);
+        self.shell.source_focus_line = None;
     }
 
     pub fn toggle_source_group(&mut self, group_id: &str) {
-        if self.collapsed_source_groups.contains(group_id) {
-            self.collapsed_source_groups.remove(group_id);
+        if self.shell.collapsed_source_groups.contains(group_id) {
+            self.shell.collapsed_source_groups.remove(group_id);
         } else {
-            self.collapsed_source_groups.insert(group_id.to_owned());
+            self.shell
+                .collapsed_source_groups
+                .insert(group_id.to_owned());
         }
     }
 
@@ -5718,10 +5783,10 @@ impl DeskState {
             if let Some(src) = self.workspace.sources.get(path) {
                 for (li, line) in src.lines().enumerate() {
                     if matches_decl(line) {
-                        self.source_file_path = Some(path.clone());
-                        self.source_focus_line = Some(li);
-                        self.stage = Stage::Source;
-                        self.source_tab = SourceTab::Source;
+                        self.shell.source_file_path = Some(path.clone());
+                        self.shell.source_focus_line = Some(li);
+                        self.shell.stage = Stage::Source;
+                        self.shell.source_tab = SourceTab::Source;
                         self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
                         self.sync_live_bindings();
                         return;
@@ -5729,15 +5794,15 @@ impl DeskState {
                 }
             }
         }
-        self.stage = Stage::Source;
-        self.source_tab = SourceTab::Source;
+        self.shell.stage = Stage::Source;
+        self.shell.source_tab = SourceTab::Source;
         self.sync_live_bindings();
     }
 
     /// Return the active section's matching source line in the currently open `.mz` file
     /// when `Follow playback` (`source_follow_playhead`) is enabled.
     pub fn active_source_playback_line(&self) -> Option<usize> {
-        if !self.source_follow_playhead {
+        if !self.shell.source_follow_playhead {
             return None;
         }
         let sec = self.active_section()?;
@@ -5748,22 +5813,22 @@ impl DeskState {
     // ---- Shell Transitions & Esc Ladder ----
 
     pub fn is_listen_mode(&self) -> bool {
-        self.stage == Stage::Timeline
-            && self.dock.is_none()
-            && self.rail.is_none()
-            && !self.keys_open
+        self.shell.stage == Stage::Timeline
+            && self.shell.dock.is_none()
+            && self.shell.rail.is_none()
+            && !self.shell.keys_open
     }
 
     /// Return to pure Listen mode (`1`).
     pub fn enter_listen_mode(&mut self) {
-        self.stage = Stage::Timeline;
-        self.dock = None;
-        self.rail = None;
-        self.dock_maximized = false;
-        self.keys_open = false;
+        self.shell.stage = Stage::Timeline;
+        self.shell.dock = None;
+        self.shell.rail = None;
+        self.shell.dock_maximized = false;
+        self.shell.keys_open = false;
         self.selected_flow_node = None;
-        self.sketch_track_picker_open = false;
-        self.show_shortcuts_popup = false;
+        self.sketch_view.track_picker_open = false;
+        self.shell.show_shortcuts_popup = false;
         if self.qwerty_armed {
             self.qwerty_armed = false;
             self.panic_audition();
@@ -5773,20 +5838,20 @@ impl DeskState {
     }
 
     pub fn toggle_dock(&mut self, target: Dock) {
-        if self.stage == Stage::Source {
-            self.stage = Stage::Timeline;
+        if self.shell.stage == Stage::Source {
+            self.shell.stage = Stage::Timeline;
         }
-        if self.dock == Some(target) {
-            self.dock = None;
-            self.dock_maximized = false;
-            if self.rail == Some(Rail::Inspector) {
-                self.rail = None;
+        if self.shell.dock == Some(target) {
+            self.shell.dock = None;
+            self.shell.dock_maximized = false;
+            if self.shell.rail == Some(Rail::Inspector) {
+                self.shell.rail = None;
                 self.selected_flow_node = None;
             }
             self.set_status("Closed dock");
         } else {
-            self.dock = Some(target);
-            self.dock_maximized = target == Dock::Flow;
+            self.shell.dock = Some(target);
+            self.shell.dock_maximized = target == Dock::Flow;
             if target == Dock::Sketch && !self.is_sketch_dirty() {
                 self.reload_sketch_for_target(false);
             }
@@ -5813,12 +5878,12 @@ impl DeskState {
     }
 
     pub fn toggle_keys(&mut self) {
-        self.keys_open = !self.keys_open;
-        self.qwerty_armed = self.keys_open;
-        if !self.keys_open {
+        self.shell.keys_open = !self.shell.keys_open;
+        self.qwerty_armed = self.shell.keys_open;
+        if !self.shell.keys_open {
             self.panic_audition();
         }
-        self.set_status(if self.keys_open {
+        self.set_status(if self.shell.keys_open {
             "Keys opened · computer keyboard plays notes"
         } else {
             "Keys closed"
@@ -5827,23 +5892,23 @@ impl DeskState {
     }
 
     pub fn toggle_source(&mut self) {
-        if self.stage == Stage::Source {
-            self.stage = Stage::Timeline;
+        if self.shell.stage == Stage::Source {
+            self.shell.stage = Stage::Timeline;
             self.set_status("Arrangement view");
         } else {
-            self.stage = Stage::Source;
-            self.source_tab = SourceTab::Source;
+            self.shell.stage = Stage::Source;
+            self.shell.source_tab = SourceTab::Source;
             self.set_status(format!("Source · {}", self.active_source_rel_path()));
         }
         self.sync_live_bindings();
     }
 
     pub fn toggle_review(&mut self) {
-        if self.rail == Some(Rail::Review) {
-            self.rail = None;
+        if self.shell.rail == Some(Rail::Review) {
+            self.shell.rail = None;
             self.set_status("Review closed");
         } else {
-            self.rail = Some(Rail::Review);
+            self.shell.rail = Some(Rail::Review);
             self.set_status("Review opened");
         }
         self.sync_live_bindings();
@@ -5851,7 +5916,7 @@ impl DeskState {
 
     pub fn open_inspector_for_node(&mut self, nid: NodeId) {
         self.selected_flow_node = Some(nid);
-        self.rail = Some(Rail::Inspector);
+        self.shell.rail = Some(Rail::Inspector);
         if let Some(ti) = self
             .strips
             .iter()
@@ -5863,10 +5928,10 @@ impl DeskState {
     }
 
     pub fn close_rail(&mut self) {
-        if self.rail == Some(Rail::Inspector) {
+        if self.shell.rail == Some(Rail::Inspector) {
             self.selected_flow_node = None;
         }
-        self.rail = None;
+        self.shell.rail = None;
         self.sync_live_bindings();
     }
 
@@ -5896,12 +5961,12 @@ impl DeskState {
             self.library.close_picker();
             return true;
         }
-        if self.show_shortcuts_popup {
-            self.show_shortcuts_popup = false;
+        if self.shell.show_shortcuts_popup {
+            self.shell.show_shortcuts_popup = false;
             return true;
         }
-        if self.sketch_track_picker_open {
-            self.sketch_track_picker_open = false;
+        if self.sketch_view.track_picker_open {
+            self.sketch_view.track_picker_open = false;
             return true;
         }
         if self.qwerty_armed {
@@ -5910,11 +5975,11 @@ impl DeskState {
             self.set_status("Computer keyboard disarmed · all notes off");
             return true;
         }
-        if self.dock == Some(Dock::Sketch)
-            && (self.sketch_marquee.is_some() || self.sketch.selected_count() > 0)
+        if self.shell.dock == Some(Dock::Sketch)
+            && (self.sketch_view.marquee.is_some() || self.sketch.selected_count() > 0)
         {
-            self.sketch_marquee = None;
-            self.sketch_marquee_base.clear();
+            self.sketch_view.marquee = None;
+            self.sketch_view.marquee_base.clear();
             self.sketch.clear_selection();
             self.set_status("Sketch selection cleared");
             return true;
@@ -5924,20 +5989,20 @@ impl DeskState {
             self.set_status("Selection cleared");
             return true;
         }
-        if self.rail.is_some() {
+        if self.shell.rail.is_some() {
             self.close_rail();
             self.set_status("Closed side panel");
             return true;
         }
-        if self.dock.is_some() {
-            self.dock = None;
-            self.dock_maximized = false;
+        if self.shell.dock.is_some() {
+            self.shell.dock = None;
+            self.shell.dock_maximized = false;
             self.sync_live_bindings();
             self.set_status("Closed dock");
             return true;
         }
-        if self.stage == Stage::Source {
-            self.stage = Stage::Timeline;
+        if self.shell.stage == Stage::Source {
+            self.shell.stage = Stage::Timeline;
             self.sync_live_bindings();
             self.set_status("Returned to arrangement");
             return true;
@@ -6191,18 +6256,18 @@ impl DeskState {
         DeskLayout::compute(
             self.viewport,
             self.library.drawer_open,
-            self.stage,
-            self.dock,
-            self.rail,
-            self.keys_open,
-            self.dock_ratio,
-            self.dock_maximized,
+            self.shell.stage,
+            self.shell.dock,
+            self.shell.rail,
+            self.shell.keys_open,
+            self.shell.dock_ratio,
+            self.shell.dock_maximized,
         )
     }
 
     pub fn sync_live_bindings(&self) {
         let l = self.layout();
-        let map_w = if self.stage == Stage::Source || l.stage_h <= 84.0 {
+        let map_w = if self.shell.stage == Stage::Source || l.stage_h <= 84.0 {
             (l.center_w - 16.0).max(200.0)
         } else {
             l.timeline_w
@@ -6297,6 +6362,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
 
     // 2. Drain file watcher events
     let watch_events = s
+        .services
         .watcher
         .as_ref()
         .map(WorkspaceWatcher::drain)
@@ -6322,7 +6388,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
                 structural_change = true;
             }
             WatchEvent::CollabChanged => {
-                if let Some(scanner) = &s.collab_scanner {
+                if let Some(scanner) = &s.services.collab_scanner {
                     scanner.request();
                 }
             }
@@ -6336,7 +6402,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     }
 
     // 4. Poll live engine telemetry & per-node CPU
-    if let Some(eng) = s.engine.clone() {
+    if let Some(eng) = s.services.engine.clone() {
         if let Some(err) = eng.take_error() {
             s.set_error(err);
             structural_change = true;
@@ -6365,7 +6431,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             if s.update_follow_playhead() {
                 structural_change = true;
             }
-            if s.dock == Some(Dock::Flow) && seq % 6 == 0 {
+            if s.shell.dock == Some(Dock::Flow) && seq % 6 == 0 {
                 s.node_cpu_pct = eng.node_cpu_pct();
                 structural_change = true;
             }

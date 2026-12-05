@@ -137,26 +137,6 @@ fn kernel_panic_in_the_offline_pipeline_is_a_typed_error_not_a_hang() {
     assert_eq!(result.1, failure);
 }
 
-#[test]
-fn legacy_entry_points_panic_instead_of_hanging() {
-    let outcome = within(Duration::from_secs(20), || {
-        let (topo, mut exec) = two_tracks(
-            clicks(1),
-            clicks(2),
-            Bomb {
-                id: NodeId(3),
-                after: 2,
-            },
-        )
-        .build();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            exec.render_with_events(&topo.spine, RATE, 0, 4096, no_events, None)
-        }))
-        .is_err()
-    });
-    assert!(outcome);
-}
-
 /// A NaN or infinity is reported with its timeline frame even though the
 /// track runs through a look-ahead before it reaches the master.
 fn poisoned(value: f32) -> (SessionTopology, GraphExecutor) {

@@ -2,8 +2,8 @@
 //! `$XDG_RUNTIME_DIR/mz/daemon.sock`, `mz desk`, and `.muzdesk/` ULID event files.
 
 use muz_types::{
-    BoundaryPolicy, Diagnostic, FencedCommand, FidelityIssue, GateMetric, NodeId, OccurrencePath,
-    ParamIdx, ScoreTick, SemanticHash, TickSpan,
+    BoundaryPolicy, Diagnostic, FencedCommand, GateMetric, NodeId, OccurrencePath, ParamIdx,
+    ScoreTick, SemanticHash, TickSpan,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -67,6 +67,9 @@ pub enum ChangeMutation {
 pub struct ChangeRecord {
     pub ulid: String,
     pub base_revision: u64,
+    /// Digest of the `.mz` files the record's `target_file` piece loads from under the
+    /// collaboration root (every `.mz` file under the root when there is no target), as
+    /// `CollaborationStore::base_digest` computes it. Apply is refused once it differs.
     pub base_tree_digest: String,
     pub summary: String,
     /// What the record was staged against, relative to the collaboration root (`/`-separated):
@@ -408,9 +411,6 @@ pub enum DaemonResponse {
     GateReport {
         revision: u64,
         metrics: Vec<GateMetric>,
-    },
-    InterchangeReport {
-        issues: Vec<FidelityIssue>,
     },
     Error {
         code: String,

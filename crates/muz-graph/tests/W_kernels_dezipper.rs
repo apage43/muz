@@ -231,7 +231,7 @@ fn live(
     let (mut pl, mut pr) = ([0.; 1], [0.; 1]);
     for b in 0..blocks {
         let overrides = before(b, exec);
-        exec.render_block_live(
+        exec.try_render_block_live(
             &spine,
             RATE,
             (b * 256) as u64,
@@ -243,7 +243,8 @@ fn live(
             &mut r,
             &mut pl,
             &mut pr,
-        );
+        )
+        .unwrap();
         out.0.extend_from_slice(&l);
         out.1.extend_from_slice(&r);
     }

@@ -64,35 +64,35 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             tab(
                 "rail-tab-answer",
                 req_tab_lbl,
-                s.review_tab == ReviewTab::ToAnswer,
+                s.shell.review_tab == ReviewTab::ToAnswer,
                 open_reqs > 0,
                 "Listening requests waiting for your answer",
             )
-            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::ToAnswer),
+            .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::ToAnswer),
         )
         .child(
             tab(
                 "rail-tab-notes",
                 notes_tab_lbl,
-                s.review_tab == ReviewTab::Notes,
+                s.shell.review_tab == ReviewTab::Notes,
                 false,
                 "Timestamped and scoped listening notes",
             )
-            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::Notes),
+            .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::Notes),
         )
         .child(
             tab(
                 "rail-tab-edits",
                 edits_tab_lbl,
-                s.review_tab == ReviewTab::PendingEdits,
+                s.shell.review_tab == ReviewTab::PendingEdits,
                 false,
                 "Pending mix and sketch edits to compare or apply to source",
             )
-            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::PendingEdits),
+            .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::PendingEdits),
         );
 
     let mut body_col = col().w(inner_w).gap(gap);
-    match s.review_tab {
+    match s.shell.review_tab {
         ReviewTab::ToAnswer => {
             body_col = body_col.child(requests_section(s, inner_w, compact));
         }
@@ -285,7 +285,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     for (ri, req) in s.requests.iter().enumerate() {
         let answer = s.answer_for_request(&req.ulid);
         let is_answered = answer.is_some();
-        let is_expanded = s.expanded_request_idx == ri && !is_answered;
+        let is_expanded = s.review.expanded_request_idx == ri && !is_answered;
 
         let status_tag = if let Some(ans) = answer {
             tag(
@@ -329,7 +329,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                     .hover(theme::hover_subtle())
                     .cursor(Cursor::Default)
                     .help("Expand or focus this listening request")
-                    .on_press(move |st: &mut DeskState| st.expanded_request_idx = ri)
+                    .on_press(move |st: &mut DeskState| st.review.expanded_request_idx = ri)
                     .child(meta_mono(format!("Request #{}", ri + 1), theme::dim()))
                     .child(status_tag),
             )
@@ -392,6 +392,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
         card = card.child(compare_row);
 
         let pending_choice = s
+            .review
             .pending_request_choice
             .as_ref()
             .filter(|(idx, _)| *idx == ri)
@@ -461,7 +462,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
         card = card.child(cands_col);
 
         if is_expanded || pending_choice.is_some() {
-            let comment_field = text_input(&s.answer_comment, theme::type_body())
+            let comment_field = text_input(&s.review.answer_comment, theme::type_body())
                 .key(format!("answer-comment-{ri}"))
                 .label("Optional comment")
                 .single_line()
@@ -469,10 +470,10 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .color(theme::text())
                 .w_full()
                 .min_w(0.0)
-                .on_edit(|st: &mut DeskState| &mut st.answer_comment);
+                .on_edit(|st: &mut DeskState| &mut st.review.answer_comment);
 
             let send_btn = if let Some(cid) = pending_choice {
-                let lbl = if s.confirm_unauditioned_req == Some(ri) {
+                let lbl = if s.review.confirm_unauditioned_req == Some(ri) {
                     format!("Confirm send ({cid})")
                 } else {
                     format!("Send answer ({cid})")
@@ -551,14 +552,14 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
             )
     };
 
-    let note_field = text_input(&s.note_draft, theme::type_body())
+    let note_field = text_input(&s.review.note_draft, theme::type_body())
         .key("note-draft")
         .label("Add listening note")
         .placeholder("Write a note about the mix or arrangement…", theme::faint())
         .color(theme::text())
         .w_full()
         .min_w(0.0)
-        .on_edit(|st: &mut DeskState| &mut st.note_draft)
+        .on_edit(|st: &mut DeskState| &mut st.review.note_draft)
         .on_submit(|st: &mut DeskState, _| st.save_note());
 
     let composer = col()
@@ -803,6 +804,16 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     c
 }
 
+/// Lines of generated source the "Source changes" card shows.
+const SOURCE_PREVIEW_LINES: usize = 12;
+
+/// The first `max` lines of `src`, and how many lines follow them.
+fn source_preview_lines(src: &str, max: usize) -> (Vec<&str>, usize) {
+    let mut lines = src.lines();
+    let shown = lines.by_ref().take(max).collect();
+    (shown, lines.count())
+}
+
 fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
     let preview_src = s.sketch.preview_mz_override();
     let mut code_lines = col()
@@ -813,13 +824,21 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
         .fill(theme::well())
         .border(1.0, theme::line());
 
-    for line in preview_src.lines().take(12) {
+    let (shown, hidden) = source_preview_lines(&preview_src, SOURCE_PREVIEW_LINES);
+    for line in shown {
         code_lines = code_lines.child(
             styled_text(line, theme::type_code(), mz_line_color(line))
                 .wrap()
                 .w_full()
                 .min_w(0.0),
         );
+    }
+    if hidden > 0 {
+        // The preview is a cut of exact text: say so rather than end mid-edit.
+        code_lines = code_lines.child(meta_text(
+            format!("… {hidden} more line{}", if hidden == 1 { "" } else { "s" }),
+            theme::faint(),
+        ));
     }
 
     col()
@@ -873,4 +892,22 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                     }),
                 ),
         )
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_desk_source_preview_tests {
+    use super::*;
+
+    #[test]
+    fn X_desk_source_changes_preview_counts_the_lines_it_leaves_out() {
+        let src: String = (1..=15).map(|i| format!("line {i}\n")).collect();
+        let (shown, hidden) = source_preview_lines(&src, SOURCE_PREVIEW_LINES);
+        assert_eq!(shown.len(), SOURCE_PREVIEW_LINES);
+        assert_eq!(shown.last(), Some(&"line 12"));
+        assert_eq!(hidden, 3);
+
+        let (shown, hidden) = source_preview_lines("a\nb", SOURCE_PREVIEW_LINES);
+        assert_eq!((shown, hidden), (vec!["a", "b"], 0));
+    }
 }

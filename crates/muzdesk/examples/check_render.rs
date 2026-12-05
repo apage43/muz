@@ -47,8 +47,8 @@ fn main() -> anyhow::Result<()> {
         None => DeskState::demo_session(true),
     };
     if signal_flow {
-        state.dock = Some(Dock::Flow);
-        state.flow_mode = FlowMode::Graph;
+        state.shell.dock = Some(Dock::Flow);
+        state.shell.flow_mode = FlowMode::Graph;
     }
     let mut opts = DeskLaunchOptions::check_render(&out_path, width, height);
     if let Some(sc) = scene {

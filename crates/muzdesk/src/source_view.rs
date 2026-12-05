@@ -369,29 +369,29 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     compact_toggle(
                         "src-mode-files",
                         ".mz files",
-                        s.source_tab == SourceTab::Source,
+                        s.shell.source_tab == SourceTab::Source,
                         "Browse piece and library .mz source files",
                     )
-                    .on_press(|st: &mut DeskState| st.source_tab = SourceTab::Source),
+                    .on_press(|st: &mut DeskState| st.shell.source_tab = SourceTab::Source),
                 )
                 .child(
                     compact_toggle(
                         "src-mode-changes",
                         "Source changes",
-                        s.source_tab == SourceTab::Changes,
+                        s.shell.source_tab == SourceTab::Changes,
                         "Preview pending source changes and diffs",
                     )
-                    .on_press(|st: &mut DeskState| st.source_tab = SourceTab::Changes),
+                    .on_press(|st: &mut DeskState| st.shell.source_tab = SourceTab::Changes),
                 )
                 .child(
                     compact_toggle(
                         "src-follow-playhead",
                         "Follow playback",
-                        s.source_follow_playhead,
+                        s.shell.source_follow_playhead,
                         "Highlight active section during playback",
                     )
                     .on_press(|st: &mut DeskState| {
-                        st.source_follow_playhead = !st.source_follow_playhead;
+                        st.shell.source_follow_playhead = !st.shell.source_follow_playhead;
                     }),
                 )
                 .child(
@@ -400,7 +400,7 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 ),
         );
 
-    let main_content = match s.source_tab {
+    let main_content = match s.shell.source_tab {
         SourceTab::Source => {
             let tree_w = if compact { 200.0 } else { 260.0 };
             let code_w = (inner_w - tree_w - 8.0).max(200.0);
@@ -442,7 +442,7 @@ fn source_file_tree(s: &DeskState, w: f32, h: f32) -> El {
 
     let mut tree_col = col().w(inner_w).gap(4.0);
     for grp in groups {
-        let collapsed = s.collapsed_source_groups.contains(grp.id);
+        let collapsed = s.shell.collapsed_source_groups.contains(grp.id);
         let gid = grp.id;
         tree_col = tree_col.child(
             row()
@@ -592,7 +592,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
     let row_h = theme::CODE_ROW_H;
     let gutter_w = 54.0_f32;
     let content_w = ((max_chars as f32 * 8.4) + gutter_w + 36.0).max(w - 4.0);
-    let focus_line = s.source_focus_line;
+    let focus_line = s.shell.source_focus_line;
     let playback_line = s.active_source_playback_line();
     let ver = source_view_version(
         active_path.as_deref(),
@@ -656,7 +656,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
                     .hover(theme::hover_subtle())
                     .cursor(Cursor::Text)
                     .on_press(move |state: &mut DeskState| {
-                        state.source_focus_line = Some(row_i);
+                        state.shell.source_focus_line = Some(row_i);
                     })
                     .child(
                         row()
@@ -701,7 +701,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         .child(code_view)
 }
 
-/// Legacy single-line color helper retained for backwards compatibility.
+/// The colour of a line's first token, for one-colour previews of `.mz` lines.
 pub fn mz_line_color(line: &str) -> rune::Color {
     tokenize_mz_line(line)
         .into_iter()

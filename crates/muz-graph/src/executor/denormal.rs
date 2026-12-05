@@ -94,6 +94,11 @@ pub(crate) fn enable_for_thread() {
     arch::write(arch::read() | arch::FLUSH);
 }
 
+/// Whether both flush flags are on for the calling thread.
+pub(crate) fn enabled() -> bool {
+    arch::FLUSH != 0 && arch::read() & arch::FLUSH == arch::FLUSH
+}
+
 /// Turns the flush flags on for the calling thread until dropped, then
 /// restores what the caller had. For chains processed on a borrowed thread.
 pub(crate) struct Guard {

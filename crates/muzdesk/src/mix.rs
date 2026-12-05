@@ -16,14 +16,6 @@ pub struct LiveMixState {
     pub muted_edges: BTreeSet<(NodeId, NodeId)>,
 }
 
-/// Backwards-compatible helper returning only the per-node [`LiveMixOverride`] map.
-pub fn compute_live_mix_overrides(
-    topo: &SessionTopology,
-    strips: &[StripInfo],
-) -> BTreeMap<NodeId, LiveMixOverride> {
-    compute_live_mix_state(topo, strips).overrides
-}
-
 /// Compute console-grade per-node [`LiveMixOverride`]s and directed `muted_edges`
 /// respecting track, stem-bus, and Aux/FX return-bus mute/solo semantics plus
 /// live `gain_db` and `pan` deltas.
@@ -815,19 +807,21 @@ mod tests {
         );
 
         exec.set_muted_edges(&mix.muted_edges);
-        let (peak_l, peak_r) = exec.render_block_live(
-            &tempo_map,
-            48_000,
-            0,
-            64,
-            |_, _, _| {},
-            &mix.overrides,
-            &strip_nodes,
-            &mut out_l,
-            &mut out_r,
-            &mut pl,
-            &mut pr,
-        );
+        let (peak_l, peak_r) = exec
+            .try_render_block_live(
+                &tempo_map,
+                48_000,
+                0,
+                64,
+                |_, _, _| {},
+                &mix.overrides,
+                &strip_nodes,
+                &mut out_l,
+                &mut out_r,
+                &mut pl,
+                &mut pr,
+            )
+            .expect("live block");
         // Expected pure wet output: (gtr 0.5 + cello 0.4) * 0.25 = 0.225 (ZERO dry bleed!)
         let expected_wet = (0.5 + 0.4) * 0.25;
         assert!(
@@ -854,19 +848,21 @@ mod tests {
         assert!(mix_b.muted_edges.is_empty());
 
         exec.set_muted_edges(&mix_b.muted_edges);
-        let (peak_l_b, peak_r_b) = exec.render_block_live(
-            &tempo_map,
-            48_000,
-            0,
-            64,
-            |_, _, _| {},
-            &mix_b.overrides,
-            &strip_nodes,
-            &mut out_l,
-            &mut out_r,
-            &mut pl,
-            &mut pr,
-        );
+        let (peak_l_b, peak_r_b) = exec
+            .try_render_block_live(
+                &tempo_map,
+                48_000,
+                0,
+                64,
+                |_, _, _| {},
+                &mix_b.overrides,
+                &strip_nodes,
+                &mut out_l,
+                &mut out_r,
+                &mut pl,
+                &mut pr,
+            )
+            .expect("live block");
         let expected_gtr = 0.5 + 0.5 * 0.25;
         assert!(
             (peak_l_b - expected_gtr).abs() < 1e-4 && (peak_r_b - expected_gtr).abs() < 1e-4,

@@ -44,8 +44,13 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
             .max(140.0);
 
     let filter_btn = |f: MixFilter, lbl: &str, tip: &str| {
-        compact_toggle(format!("mix-filter-{lbl}"), lbl, s.mix_filter == f, tip)
-            .on_press(move |st: &mut DeskState| st.mix_filter = f)
+        compact_toggle(
+            format!("mix-filter-{lbl}"),
+            lbl,
+            s.shell.mix_filter == f,
+            tip,
+        )
+        .on_press(move |st: &mut DeskState| st.shell.mix_filter = f)
     };
 
     let header = row()
@@ -98,12 +103,16 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                 .child(
                     compact_toggle(
                         "mix-max-btn",
-                        if s.dock_maximized { "Split" } else { "Full" },
-                        s.dock_maximized,
+                        if s.shell.dock_maximized {
+                            "Split"
+                        } else {
+                            "Full"
+                        },
+                        s.shell.dock_maximized,
                         "Toggle full-height Mixer view",
                     )
                     .on_press(|st: &mut DeskState| {
-                        st.dock_maximized = !st.dock_maximized;
+                        st.shell.dock_maximized = !st.shell.dock_maximized;
                         st.sync_live_bindings();
                     }),
                 )
@@ -139,8 +148,8 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                             "Render A/B comparison between current source and pending mix edits",
                         )
                         .on_press(|st: &mut DeskState| {
-                            st.rail = Some(Rail::Review);
-                            st.review_tab = crate::state::ReviewTab::PendingEdits;
+                            st.shell.rail = Some(Rail::Review);
+                            st.shell.review_tab = crate::state::ReviewTab::PendingEdits;
                             st.prepare_live_vs_staged_abx();
                         }),
                     )
@@ -180,7 +189,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
     // Build bus-grouped horizontal strip row inside `.scroll_x().scroll_edge_fade(16.0)`
     let mut strips_row = row().h(body_h).gap(10.0).items_end();
 
-    if s.mix_filter != MixFilter::Buses {
+    if s.shell.mix_filter != MixFilter::Buses {
         let groups = s.bus_groups();
         for grp in &groups {
             if grp.track_indices.is_empty() {
@@ -231,7 +240,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
         }
     }
 
-    if s.mix_filter != MixFilter::Tracks {
+    if s.shell.mix_filter != MixFilter::Tracks {
         let sub_buses: Vec<(usize, &StripInfo)> = s
             .strips
             .iter()
@@ -350,7 +359,8 @@ fn channel_strip_card(
     _compact: bool,
 ) -> El {
     let inner_w = (w - 14.0).max(74.0);
-    let inspected = s.selected_flow_node == Some(strip.node_id) && s.rail == Some(Rail::Inspector);
+    let inspected =
+        s.selected_flow_node == Some(strip.node_id) && s.shell.rail == Some(Rail::Inspector);
     let strip_nid = strip.node_id;
     let frozen = !strip.is_bus && s.freeze_status_for(&strip.id) == FreezeStatus::Frozen;
 
@@ -609,21 +619,26 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let body_h = (h - pad * 2.0 - header_h - 6.0).max(140.0);
 
     let mode_btn = |mode: FlowMode, lbl: &str, tip: &str| {
-        compact_toggle(format!("flow-mode-{lbl}"), lbl, s.flow_mode == mode, tip)
-            .on_press(move |st: &mut DeskState| st.flow_mode = mode)
+        compact_toggle(
+            format!("flow-mode-{lbl}"),
+            lbl,
+            s.shell.flow_mode == mode,
+            tip,
+        )
+        .on_press(move |st: &mut DeskState| st.shell.flow_mode = mode)
     };
 
-    let sort_btn = (s.flow_mode == FlowMode::List).then(|| {
+    let sort_btn = (s.shell.flow_mode == FlowMode::List).then(|| {
         compact_button(
             "flow-sort-btn",
-            match s.flow_sort {
+            match s.shell.flow_sort {
                 FlowSort::Routing => "Sort: Routing ▾",
                 FlowSort::Cpu => "Sort: CPU ▾",
             },
             "Switch Signal flow list sort order",
         )
         .on_press(|st: &mut DeskState| {
-            st.flow_sort = match st.flow_sort {
+            st.shell.flow_sort = match st.shell.flow_sort {
                 FlowSort::Routing => FlowSort::Cpu,
                 FlowSort::Cpu => FlowSort::Routing,
             };
@@ -680,12 +695,16 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .child(
                     compact_toggle(
                         "flow-max-btn",
-                        if s.dock_maximized { "Split" } else { "Full" },
-                        s.dock_maximized,
+                        if s.shell.dock_maximized {
+                            "Split"
+                        } else {
+                            "Full"
+                        },
+                        s.shell.dock_maximized,
                         "Toggle full-height Signal flow view",
                     )
                     .on_press(|st: &mut DeskState| {
-                        st.dock_maximized = !st.dock_maximized;
+                        st.shell.dock_maximized = !st.shell.dock_maximized;
                         st.sync_live_bindings();
                     }),
                 )
@@ -695,7 +714,7 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 ),
         );
 
-    let body = match s.flow_mode {
+    let body = match s.shell.flow_mode {
         FlowMode::List => flow_list_view(s, body_w, body_h, compact),
         FlowMode::Graph => flow_graph_view(s, body_w, body_h, compact),
     };
@@ -728,7 +747,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .map(|(i, _)| i)
         .collect();
 
-    if s.flow_sort == FlowSort::Cpu {
+    if s.shell.flow_sort == FlowSort::Cpu {
         row_indices.sort_by(|&a, &b| {
             let ca = s.strip_cpu_pct(&s.strips[a]);
             let cb = s.strip_cpu_pct(&s.strips[b]);
@@ -736,7 +755,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         });
     }
     let row_count = row_indices.len();
-    let sort_ver = match s.flow_sort {
+    let sort_ver = match s.shell.flow_sort {
         FlowSort::Routing => 1u64,
         FlowSort::Cpu => 2u64,
     };
@@ -782,7 +801,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .filter(|(_, strip)| !(strip.is_bus && strip.id == "master"))
                     .map(|(i, _)| i)
                     .collect();
-                if st.flow_sort == FlowSort::Cpu {
+                if st.shell.flow_sort == FlowSort::Cpu {
                     indices.sort_by(|&a, &b| {
                         let ca = st.strip_cpu_pct(&st.strips[a]);
                         let cb = st.strip_cpu_pct(&st.strips[b]);
@@ -1099,7 +1118,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
     let mut draft_nodes: Vec<DraftNode> = Vec::new();
     let mut raw_edges: Vec<(usize, usize, FlowEdgeKind)> = Vec::new();
 
-    match &s.flow_drill {
+    match &s.shell.flow_drill {
         FlowDrill::Piece => {
             let groups = s.bus_groups();
             let show_grouped = s.topology.tracks.len() > 16 || groups.len() > 4;
@@ -2151,9 +2170,9 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
             &s.topology.piece_name,
             "Return to top-level piece bus overview",
         )
-        .on_press(|st: &mut DeskState| st.flow_drill = FlowDrill::Piece),
+        .on_press(|st: &mut DeskState| st.shell.flow_drill = FlowDrill::Piece),
     );
-    match &s.flow_drill {
+    match &s.shell.flow_drill {
         FlowDrill::Piece => {}
         FlowDrill::Bus(bus_id) => {
             crumbs = crumbs
@@ -2172,7 +2191,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                             "Back to bus",
                         )
                         .on_press(move |st: &mut DeskState| {
-                            st.flow_drill = FlowDrill::Bus(bid.clone());
+                            st.shell.flow_drill = FlowDrill::Bus(bid.clone());
                         }),
                     )
                     .child(meta_text("›", theme::faint()))
@@ -2215,28 +2234,28 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                     "Click/hover highlights path · Open › drills in",
                     theme::faint(),
                 ))
-                .children((s.flow_drill != FlowDrill::Piece).then(|| {
+                .children((s.shell.flow_drill != FlowDrill::Piece).then(|| {
                     compact_button("fg-up-btn", "↑ Up", "Go up one routing level")
                         .help_keys(["Backspace"])
-                        .on_press(|st: &mut DeskState| match &st.flow_drill {
+                        .on_press(|st: &mut DeskState| match &st.shell.flow_drill {
                             FlowDrill::Device(_) => {
-                                st.flow_drill = FlowDrill::Track(st.selected_track);
+                                st.shell.flow_drill = FlowDrill::Track(st.selected_track);
                             }
                             FlowDrill::Track(ti) => {
                                 if let Some(tr) = st.topology.tracks.get(*ti) {
-                                    st.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
+                                    st.shell.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
                                 } else {
-                                    st.flow_drill = FlowDrill::Piece;
+                                    st.shell.flow_drill = FlowDrill::Piece;
                                 }
                             }
                             FlowDrill::Bus(_) | FlowDrill::Piece => {
-                                st.flow_drill = FlowDrill::Piece;
+                                st.shell.flow_drill = FlowDrill::Piece;
                             }
                         })
                 })),
         );
 
-    let graph_content = if matches!(s.flow_drill, FlowDrill::Device(_)) {
+    let graph_content = if matches!(s.shell.flow_drill, FlowDrill::Device(_)) {
         el().padding(12.0).child(body_text(
             "Select a device parameter in the Inspector rail on the right.",
             theme::dim(),
@@ -2272,7 +2291,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                 node.drill.map(|target_drill| {
                     Box::new(move |st: &mut DeskState| {
                         st.hovered_flow_node = None;
-                        st.flow_drill = target_drill.clone();
+                        st.shell.flow_drill = target_drill.clone();
                     }) as Box<dyn Fn(&mut DeskState) + 'static>
                 });
             let [nx, ny, nw, nh] = node.rect;

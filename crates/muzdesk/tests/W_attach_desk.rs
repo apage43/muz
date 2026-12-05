@@ -192,7 +192,7 @@ impl Project {
         ensure!(st.error_banner.is_none(), "{:?}", st.error_banner);
         st.attach_daemon_now(self.config()?)
             .map_err(anyhow::Error::msg)?;
-        let link = st.daemon.clone().context("attached")?;
+        let link = st.services.daemon.clone().context("attached")?;
         let pid = link
             .spawned()
             .context("no daemon ran, so the desk started one")?;
@@ -269,7 +269,7 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
 
     // The daemon's render is the one the desk would make in-process, sample for sample, and
     // its progress reaches the desk's progress bar.
-    let link = st.daemon.clone().context("attached")?;
+    let link = st.services.daemon.clone().context("attached")?;
     let progress = AtomicU8::new(0);
     let output = daemon_render(
         Some(&link),
@@ -390,7 +390,7 @@ fn desk_applies_under_the_daemon_edit_lease() -> Result<()> {
     detached
         .attach_daemon_now(project.config()?.detached())
         .map_err(anyhow::Error::msg)?;
-    ensure!(detached.daemon.is_none());
+    ensure!(detached.services.daemon.is_none());
     let (si, pi) = knob(&detached, "pad_trk.comp", "ratio")?;
     detached.set_strip_param_norm(si, pi, 0.7, true);
     ensure!(detached.wait_for_desk_worker(WAIT));
@@ -407,7 +407,7 @@ fn desk_and_daemon_recompile_through_compile_sessions() -> Result<()> {
     let (st, _stop) = project.desk()?;
 
     // Through the daemon: a whitespace-only edit recomputes nothing.
-    let link = st.daemon.clone().context("attached")?;
+    let link = st.services.daemon.clone().context("attached")?;
     let mut session = link.session()?;
     ensure!(compile(&mut session, &project.piece)?.ok);
     fs::write(&project.piece, format!("\n\n// a comment\n{PIECE}\n\n"))?;
@@ -423,7 +423,7 @@ fn desk_and_daemon_recompile_through_compile_sessions() -> Result<()> {
         None,
         None,
     )
-    .with_compile_session(st.compile_session.clone());
+    .with_compile_session(st.services.compile_session.clone());
     let refreshed = core.execute(
         DeskCommand::RefreshSource {
             cause: RefreshCause::AppliedElsewhere,
@@ -445,7 +445,13 @@ fn desk_and_daemon_recompile_through_compile_sessions() -> Result<()> {
         matches!(refreshed.as_slice(), [DeskReply::SourceRefreshed { .. }]),
         "{refreshed:?}"
     );
-    let report = st.compile_session.lock().unwrap().last_report().clone();
+    let report = st
+        .services
+        .compile_session
+        .lock()
+        .unwrap()
+        .last_report()
+        .clone();
     ensure!(report.reparsed_files.len() == 1, "{report:?}");
     ensure!(report.analysis_recomputed.is_empty(), "{report:?}");
     ensure!(report.patches_recomputed.is_empty(), "{report:?}");
@@ -466,7 +472,7 @@ fn desk_reports_a_daemon_it_cannot_use() -> Result<()> {
     };
     let refused = st.attach_daemon_now(config).unwrap_err();
     ensure!(refused.contains("error[E0541]"), "{refused}");
-    ensure!(st.daemon.is_none());
+    ensure!(st.services.daemon.is_none());
     ensure!(
         st.last_status
             .starts_with("Plugins render in the desk process: error[E0541]"),
@@ -483,6 +489,6 @@ fn desk_reports_a_daemon_it_cannot_use() -> Result<()> {
     };
     let refused = st.attach_daemon_now(config).unwrap_err();
     ensure!(refused.contains("error[E0548]"), "{refused}");
-    ensure!(st.daemon.is_none());
+    ensure!(st.services.daemon.is_none());
     Ok(())
 }

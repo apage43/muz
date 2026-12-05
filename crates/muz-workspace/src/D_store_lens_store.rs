@@ -194,6 +194,7 @@ fn two_pieces_in_one_directory_are_told_apart_by_target_file() -> Result<()> {
     let mut targeted = legacy.clone();
     targeted.ulid = generate_ulid();
     targeted.target_file = Some("b.mz".into());
+    targeted.base_tree_digest = store.base_digest(Some("b.mz"))?;
     store.replace_staged_change(&legacy.ulid, &targeted)?;
     store.apply_staged_change(&targeted.ulid, 1, None)?;
     assert_eq!(fs::read_to_string(root.join("a.mz"))?, PIECE);
