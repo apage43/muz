@@ -2,8 +2,8 @@
 //! `$XDG_RUNTIME_DIR/mz/daemon.sock`, `mz desk`, and `.muzdesk/` ULID event files.
 
 use muz_types::{
-    BoundaryPolicy, Diagnostic, FencedCommand, FidelityIssue, GateMetric, NodeId, OccurrencePath,
-    ParamIdx, ScoreTick, SemanticHash, TickSpan,
+    BoundaryPolicy, Diagnostic, FencedCommand, GateMetric, NodeId, OccurrencePath, ParamIdx,
+    ScoreTick, SemanticHash, TickSpan,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -408,9 +408,6 @@ pub enum DaemonResponse {
     GateReport {
         revision: u64,
         metrics: Vec<GateMetric>,
-    },
-    InterchangeReport {
-        issues: Vec<FidelityIssue>,
     },
     Error {
         code: String,

@@ -1240,8 +1240,6 @@ pub struct DeskState {
     pub source_generation: u64,
     /// Live audition of the pending records (see [`crate::audition`]).
     pub audition: LiveAudition,
-    pub lease_epoch: u64,
-    pub lease_status: String,
     pub playing: bool,
     pub looping: bool,
     pub loop_span: Option<TickSpan>,
@@ -1701,8 +1699,6 @@ impl DeskState {
             telemetry,
             viewport: (1680.0, 980.0),
             silent,
-            lease_epoch: 1,
-            lease_status: "local".into(),
             playing: false,
             looping: false,
             loop_span: None,
@@ -2309,11 +2305,6 @@ impl DeskState {
                     // the desk shows (and stages moves from) may be stale.
                     applied_elsewhere = view.revision > self.revision;
                     self.revision = view.revision;
-                    changed = true;
-                }
-                let lease_status = format!("Revision {}", view.revision);
-                if self.lease_status != lease_status {
-                    self.lease_status = lease_status;
                     changed = true;
                 }
                 let new_changes: Vec<ChangeCard> = view
