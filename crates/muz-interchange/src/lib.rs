@@ -17,6 +17,9 @@ pub mod device_state;
 mod notes;
 pub mod smf;
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod X_interchange_tests;
+#[cfg(test)]
 mod tests;
 
 pub use dawproject::export_dawproject;
