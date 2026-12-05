@@ -16,7 +16,7 @@ pub mod prosody;
 mod samples;
 mod zones;
 
-pub use acoustic::{AudioMeasurements, DB_FLOOR, stem_null_diff_db};
+pub use acoustic::{AudioMeasurements, DB_FLOOR, FrameCountMismatch, stem_null_diff_db};
 pub use presentation::{GateUnit, metric_unit};
 pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, word_syllables};
 pub use samples::sample_seconds;
@@ -684,11 +684,29 @@ fn measure_acoustic_rules(
                     metrics.push(m);
                     continue;
                 };
-                (
-                    "stem_null",
-                    stem_null_diff_db(left, right, ref_l, ref_r),
-                    bound,
-                )
+                match stem_null_diff_db(left, right, ref_l, ref_r) {
+                    Ok(diff_db) => ("stem_null", diff_db, bound),
+                    // A misaligned reference is named as such, not reported
+                    // as a diverged render.
+                    Err(FrameCountMismatch {
+                        rendered_frames,
+                        reference_frames,
+                    }) => {
+                        let mut m = unevaluated(
+                            "stem_null",
+                            target,
+                            section,
+                            GateSeverity::Fail,
+                            GateUnevaluated::ReferenceLengthMismatch {
+                                rendered_frames,
+                                reference_frames,
+                            },
+                        );
+                        m.location = decl.rule_location(index).cloned();
+                        metrics.push(m);
+                        continue;
+                    }
+                }
             }
             GateRule::Prosody { .. }
             | GateRule::PitchRange { .. }

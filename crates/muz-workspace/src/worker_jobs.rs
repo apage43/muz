@@ -96,7 +96,7 @@ fn execute_with(
     let options = PrepareOptions {
         vocals: VocalPolicy {
             fresh,
-            fallback: VocalFallback::from_env(),
+            fallback: VocalFallback::Error,
             ..Default::default()
         },
         ..Default::default()

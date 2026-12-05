@@ -887,6 +887,12 @@ mod schema {
         NotFinite,
         /// `stem_null` was declared and no reference signal was supplied.
         NoReference,
+        /// The `stem_null` reference has a different length from the render,
+        /// so the two cannot be nulled sample by sample.
+        ReferenceLengthMismatch {
+            rendered_frames: u64,
+            reference_frames: u64,
+        },
         /// The rule needs a `sampler.zones` instrument and the target has none.
         NotZoneSampler,
         /// The length of a zone's sample could not be read.
@@ -1678,6 +1684,22 @@ mod schema {
         pub plugin_bundle_id: Option<String>,
         #[serde(default)]
         pub extra: Option<Box<DeviceExtraSpec>>,
+    }
+
+    impl DeviceInstanceSpec {
+        /// True when the device is hosted from an external plugin module
+        /// (CLAP or VST3) rather than built in. The one definition every
+        /// crate uses: the renderer's plugin host dispatch, the graph's
+        /// render horizon, DAWProject export and `mz check`.
+        pub fn is_external_plugin(&self) -> bool {
+            self.spec.category == DeviceCategory::ExternalPlugin
+                || self
+                    .plugin_bundle_id
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+                || self.spec.type_id == "plugin"
+                || self.spec.type_id.starts_with("plugin.")
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

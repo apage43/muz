@@ -281,7 +281,7 @@ impl<'a> Builder<'a> {
     fn chain_pan(&self, chain: &[NodeId]) -> Option<f32> {
         chain.iter().rev().find_map(|node| {
             let device = self.devices.get(node)?;
-            if device.spec.type_id != "bus.stereo" || is_external(device) {
+            if device.spec.type_id != "bus.stereo" || device.is_external_plugin() {
                 return None;
             }
             let param = device.spec.params.iter().find(|p| p.id == "pan")?;
@@ -498,7 +498,7 @@ impl<'a> Builder<'a> {
             self.report.approximated("device.shared", path);
             return Ok(None);
         }
-        if is_external(instance) {
+        if instance.is_external_plugin() {
             return Ok(Some(self.external_element(node, instance)));
         }
         if !NATIVE_DEVICE_TYPE_IDS.contains(&type_id) {
@@ -1326,7 +1326,7 @@ pub(crate) const TONE_SEEDED_DEVICES: [&str; 3] =
 
 impl ClipTarget {
     fn of(instrument: Option<&DeviceInstanceSpec>) -> Self {
-        let native = instrument.filter(|d| !is_external(d));
+        let native = instrument.filter(|d| !d.is_external_plugin());
         Self {
             muz2: native.is_some(),
             tuning_lane: native
@@ -1369,18 +1369,6 @@ fn carries_kernel_spec(extra: &DeviceExtraSpec) -> bool {
         || extra.sfz_options.is_some()
         || extra.rack.is_some()
         || extra.kit.is_some()
-}
-
-/// Same definition as the renderer's plugin host dispatch.
-fn is_external(device: &DeviceInstanceSpec) -> bool {
-    device.spec.category == DeviceCategory::ExternalPlugin
-        || device
-            .plugin_bundle_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-        || device.spec.type_id == "plugin"
-        || device.spec.type_id.starts_with("plugin.")
-        || device.spec.type_id.starts_with("vst3")
 }
 
 /// A state file wrapped in one of mz's own containers (the `MZV3` frame or

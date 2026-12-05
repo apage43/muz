@@ -21,10 +21,10 @@ mod topology;
 pub mod vocals;
 
 pub use assets::asset_source_digest;
-pub use error::{PluginSubstitute, RenderError, RenderWarning};
+pub use error::{PluginFailure, RenderError, RenderWarning};
 pub use prepare::{
-    LivePlugins, LiveRender, PerformFailures, PluginLoader, PrepareOptions, PreparedRender,
-    VocalFallback, VocalPolicy, is_external_plugin_device, synthesize_vocal_part,
+    LivePlugins, LiveRender, PerformFailures, PluginHostCommand, PluginHosting, PluginLoader,
+    PrepareOptions, PreparedRender, VocalFallback, VocalPolicy, synthesize_vocal_part,
 };
 pub use render::{
     Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOutput, RenderProgress, RenderRequest,
@@ -50,3 +50,7 @@ mod W_render_live_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod W_render_verify_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_render_plugin_tests;

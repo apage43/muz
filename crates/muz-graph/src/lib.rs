@@ -155,7 +155,7 @@ impl CompiledGraph {
                     prefix_digest: 0,
                     max_interval_frames: 48000,
                 }
-            } else if d.spec.category == DeviceCategory::ExternalPlugin {
+            } else if d.is_external_plugin() {
                 RenderHorizon::OpaqueCachedStem { input_digest: 0 }
             } else if d.spec.type_id == "fx.gain" {
                 RenderHorizon::ExactFiniteHistory { frames: 0 }

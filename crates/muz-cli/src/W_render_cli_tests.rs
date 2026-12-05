@@ -167,7 +167,9 @@ fn unknown_sections_are_typed_errors() {
     .unwrap_err();
     assert!(
         matches!(
-            error.downcast_ref::<RenderError>(),
+            error
+                .downcast_ref::<crate::Coded<RenderError>>()
+                .map(|c| &c.0),
             Some(RenderError::UnknownSection { .. })
         ),
         "{error:#}"
@@ -322,7 +324,7 @@ fn stems_export_selected_targets_sections_and_formats() {
     let error = stems(&full_dir, &only(&["drums"]), None, StemFormat::Both).unwrap_err();
     assert!(
         matches!(
-            error.downcast_ref::<RenderError>(),
+            error.downcast_ref::<crate::Coded<RenderError>>().map(|c| &c.0),
             Some(RenderError::UnknownCapture { name, .. }) if name == "drums"
         ),
         "{error:#}"

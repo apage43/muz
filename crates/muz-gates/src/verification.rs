@@ -288,12 +288,8 @@ fn sub_correlation_filters_treble_and_stem_null_measures_rms_residual() {
     let audio = AudioMeasurements::new(&left, &right, RATE);
     assert!(audio.sub_mono_correlation(150.0) < -0.98);
     assert!(audio.sub_mono_correlation(24000.0) > 0.75);
-    assert!(stem_null_diff_db(&left, &right, &left, &right) <= -240.0);
-    assert!((stem_null_diff_db(&[0.0], &[0.0], &[0.1], &[0.1]) + 20.0).abs() < 1e-6);
-    assert_eq!(
-        stem_null_diff_db(&left, &right, &left[1..], &right),
-        f64::INFINITY
-    );
+    assert!(stem_null_diff_db(&left, &right, &left, &right).unwrap() <= -240.0);
+    assert!((stem_null_diff_db(&[0.0], &[0.0], &[0.1], &[0.1]).unwrap() + 20.0).abs() < 1e-6);
 }
 
 #[test]

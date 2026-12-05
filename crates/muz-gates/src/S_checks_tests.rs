@@ -277,7 +277,7 @@ fn every_acoustic_rule_honours_floor_ceiling_and_window() {
         ),
         (
             "stem_null",
-            stem_null_diff_db(&left, &right, &reference.0, &reference.1),
+            stem_null_diff_db(&left, &right, &reference.0, &reference.1).unwrap(),
             |bound, scope| GateRule::StemNull { bound, scope },
         ),
     ];

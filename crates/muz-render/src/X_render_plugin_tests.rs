@@ -1,0 +1,272 @@
+//! External plugins are never replaced (DESIGN 33): a plugin that is not
+//! installed, fails to load, fails to activate or crashes fails the render
+//! with a typed [`RenderError::Plugin`]. Hosted out of process
+//! ([`PluginHosting::Isolated`]), a crashing plugin takes only its host
+//! process down. The isolated hosts here are this test binary re-run as the
+//! child ([`child_host`]).
+
+use super::*;
+use crate::testing::{FakePlugin, fake_plugin_loader};
+use muz_plugins::{IsolationError, PluginError, serve_plugin_host_stdio};
+use muz_score::{CompiledWorkspace, compile_target};
+use std::path::Path;
+use std::process::Command;
+
+const CHILD_MODE_ENV: &str = "MZ_X_RENDER_PLUGIN_CHILD";
+const BUNDLE: &str = "test.x_render.isolated";
+
+const PIECE: &str = r#"piece plugin_probe
+meter 4/4
+tempo 120bpm
+form a:1
+
+part p : Mono {
+  score { | c4:h e4:h | }
+}
+track t = p -> synth.studio() -> [fx.gain()] -> master
+"#;
+
+/// The probe piece with its insert turned into an external plugin whose
+/// module is `module` (and, when it exists, the bundle the test doubles
+/// answer to).
+fn piece_with_plugin_insert(dir: &Path, module: &Path) -> CompiledWorkspace {
+    let path = dir.join("plugin_probe.mz");
+    std::fs::write(&path, PIECE).unwrap();
+    let mut ws = compile_target(&path).unwrap_or_else(|d| panic!("{d:#?}"));
+    let insert = ws.topology.tracks[0].insert_nodes[0];
+    let device = ws
+        .topology
+        .devices
+        .iter_mut()
+        .find(|d| d.node_id == insert)
+        .unwrap();
+    device.spec.category = muz_types::DeviceCategory::ExternalPlugin;
+    device.plugin_bundle_id = Some(BUNDLE.to_owned());
+    device.asset_path = Some(module.to_string_lossy().into_owned());
+    ws
+}
+
+/// A module file that exists, so the plugin counts as installed; the child
+/// host serves the test double instead of loading it.
+fn installed_module(dir: &Path) -> std::path::PathBuf {
+    let module = dir.join("Fake.clap");
+    std::fs::write(&module, b"").unwrap();
+    module
+}
+
+/// The isolated plugin host. Does nothing unless started by a launcher below.
+#[test]
+fn child_host() {
+    let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else {
+        return;
+    };
+    let served = serve_plugin_host_stdio(|host, device| {
+        let plugin = FakePlugin::register(BUNDLE, 0);
+        if mode == "crash" {
+            plugin.crash_while_rendering();
+        }
+        let controller = fake_plugin_loader(device).ok_or(PluginError::MissingPluginReference)?;
+        Ok(host.attach(controller)?)
+    });
+    std::process::exit(i32::from(served.is_err()));
+}
+
+fn child(mode: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "X_render_plugin_tests::child_host",
+            "--test-threads=1",
+        ])
+        .env(CHILD_MODE_ENV, mode);
+    command
+}
+
+fn working_host() -> Command {
+    child("ok")
+}
+
+fn crashing_host() -> Command {
+    child("crash")
+}
+
+fn isolated(command: PluginHostCommand) -> PrepareOptions {
+    PrepareOptions {
+        plugin_hosting: PluginHosting::Isolated(command),
+        ..Default::default()
+    }
+}
+
+fn no_cache() -> RenderRequest {
+    RenderRequest::full().stem_cache(StemCaching::Off)
+}
+
+#[test]
+fn a_plugin_that_is_not_installed_fails_preparing_instead_of_being_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("Missing.clap");
+    let ws = piece_with_plugin_insert(dir.path(), &missing);
+    for options in [PrepareOptions::default(), isolated(working_host)] {
+        let Err(error) = PreparedRender::prepare(&ws, ensure_renderable_topology(&ws), &options)
+        else {
+            panic!("a missing plugin must fail the render ({options:?})");
+        };
+        assert_eq!(error.code(), "E0532", "{error}");
+        assert!(error.is_missing_external_asset(), "{error:?}");
+        let RenderError::Plugin {
+            node,
+            failure: PluginFailure::Load(PluginError::ModuleMissing { path }),
+            ..
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(node, "t.gain");
+        assert_eq!(path, &missing);
+        assert!(error.to_string().contains("not installed"), "{error}");
+    }
+}
+
+#[test]
+fn an_unknown_plugin_alias_as_the_instrument_fails_preparing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alias.mz");
+    std::fs::write(
+        &path,
+        r#"piece alias_probe
+meter 4/4
+tempo 120bpm
+form a:1
+
+part p : Mono {
+  score { | c4:w | }
+}
+track u = p -> plugin("x_render_no_such_plugin_alias_7f3a") -> master
+"#,
+    )
+    .unwrap();
+    let ws = compile_target(&path).unwrap_or_else(|d| panic!("{d:#?}"));
+    let error = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions::default(),
+    )
+    .err()
+    .expect("an unknown alias must fail the render");
+    assert!(
+        matches!(
+            &error,
+            RenderError::Plugin {
+                failure: PluginFailure::Load(PluginError::UnknownAlias { reference, .. }),
+                ..
+            } if reference == "x_render_no_such_plugin_alias_7f3a"
+        ),
+        "{error:?}"
+    );
+    assert!(error.is_missing_external_asset());
+}
+
+#[test]
+fn a_plugin_that_fails_to_activate_fails_preparing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
+    // A bundle of its own: tests run in parallel and share the registry.
+    let mut ws = ws;
+    for device in &mut ws.topology.devices {
+        if device.plugin_bundle_id.is_some() {
+            device.plugin_bundle_id = Some("test.x_render.refuses".to_owned());
+        }
+    }
+    let plugin = FakePlugin::register("test.x_render.refuses", 0);
+    plugin.refuse_activation();
+    let error = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions {
+            plugin_loader: Some(fake_plugin_loader),
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("a plugin that cannot activate must fail the render");
+    assert!(
+        matches!(
+            &error,
+            RenderError::Plugin {
+                failure: PluginFailure::Activate(muz_plugins::HostError::ActivateFailed),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_isolated_plugin_renders_what_the_same_plugin_renders_in_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
+    FakePlugin::register(BUNDLE, 0);
+    let mut local = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions {
+            plugin_loader: Some(fake_plugin_loader),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = local.render(&no_cache()).unwrap().master;
+
+    let mut remote = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &isolated(working_host),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let output = remote.render(&no_cache()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(output.master.0.iter().any(|s| s.abs() > 1e-3));
+    assert_eq!(output.master, expected);
+}
+
+#[test]
+fn a_crashing_isolated_plugin_fails_the_render_and_leaves_the_caller_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
+    let mut prepared = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &isolated(crashing_host),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let error = prepared.render(&no_cache()).unwrap_err();
+    assert_eq!(error.code(), "E0532", "{error}");
+    let RenderError::Plugin {
+        node,
+        reference,
+        failure: PluginFailure::Isolated(failure),
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(node, "t.gain");
+    assert_eq!(reference, BUNDLE);
+    use std::os::unix::process::ExitStatusExt;
+    assert!(
+        matches!(
+            &**failure,
+            IsolationError::Crashed { status: Some(status), .. }
+                if status.signal() == Some(libc_sigabrt())
+        ),
+        "{failure:?}"
+    );
+    assert!(
+        error.to_string().contains("isolated plugin host"),
+        "{error}"
+    );
+}
+
+/// `SIGABRT` without a libc dependency (6 on every Unix this runs on).
+fn libc_sigabrt() -> i32 {
+    6
+}

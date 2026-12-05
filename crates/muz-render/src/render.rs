@@ -533,8 +533,12 @@ impl PreparedRender {
         loop {
             attempt += 1;
             let signals = &self.restart_signals;
+            let health = &self.plugin_health;
+            // A plugin whose isolated host failed stops the render at once.
             let progress = |frame: u64| {
-                monitor(frame) && !signals.values().any(|flag| flag.load(Ordering::Acquire))
+                monitor(frame)
+                    && !signals.values().any(|flag| flag.load(Ordering::Acquire))
+                    && !health.iter().any(|(_, h)| h.failure().is_some())
             };
             let mut request = RangeRequest::new(range.clone())
                 .tail(tail)
@@ -557,6 +561,9 @@ impl PreparedRender {
                         .render_preview(&self.schedule, rate, request, pre_roll)
                 }
             };
+            if let Some(error) = self.plugin_failure() {
+                return Err(error);
+            }
             // A failure of its own is reported as it is, not hidden behind a
             // restart that happens to fail too.
             let result = match result {

@@ -232,8 +232,8 @@ pub(crate) fn format_bound(unit: GateUnit, bound: GateBound) -> String {
     }
 }
 
-fn unevaluated_reason(reason: GateUnevaluated) -> &'static str {
-    match reason {
+fn unevaluated_reason(reason: GateUnevaluated) -> std::borrow::Cow<'static, str> {
+    let text = match reason {
         GateUnevaluated::UnknownTarget => "the target is not a part, track, bus or `master`",
         GateUnevaluated::NoBoundPart => "the target has no part bound to it",
         GateUnevaluated::PartNotOnOneTrack => "the part does not play on exactly one track",
@@ -248,7 +248,17 @@ fn unevaluated_reason(reason: GateUnevaluated) -> &'static str {
         GateUnevaluated::NotZoneSampler => "the target has no `sampler.zones` instrument",
         GateUnevaluated::SampleUnreadable => "the length of a zone's sample could not be read",
         GateUnevaluated::NoNotes => "the target part has no notes",
-    }
+        GateUnevaluated::ReferenceLengthMismatch {
+            rendered_frames,
+            reference_frames,
+        } => {
+            return format!(
+                "the reference is {reference_frames} frames long and the render {rendered_frames}; render the reference the same way, with the same tail"
+            )
+            .into();
+        }
+    };
+    text.into()
 }
 
 /// One `level[check:<gate>]: ...` report entry for a warning or failure,
