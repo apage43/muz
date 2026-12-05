@@ -900,6 +900,7 @@ mod tests {
                     end: ScoreTick(two_beats.0 * 2),
                 },
                 text: "lied".into(),
+                text_at: None,
                 onset_consonants: vec!["L".into()],
                 nucleus_vowel: "AY1".into(),
                 coda_consonants: vec!["D".into()],

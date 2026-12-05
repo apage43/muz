@@ -6,7 +6,8 @@ use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
 use crate::binding::{BindIssue, value_kind};
 use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
 use crate::perf_meta::{
-    ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
+    ExpressCurve, ModifierError, PerformModifier, ScoreGesture, VocalControl, VocalNoteMeta,
+    articulation_effect,
 };
 use crate::score_lower::{
     BarGrid, DEFAULT_FERMATA, DEFAULT_GATE, ScoreFrame, ScoreIssueKind, drum_lane_midi,
@@ -455,7 +456,9 @@ pub struct PatternNote {
     pub pitch: PitchSpec,
     pub velocity: f32,
     pub gate: f32,
-    pub tag: String,
+    /// Lyric and vocal controls, each a typed field (never read from `tags`).
+    pub vocal: VocalNoteMeta,
+    /// Free labels (`.tag(name)`, drum lane names, `grace`).
     pub tags: Vec<String>,
     pub articulation: String,
     pub glide_s: f64,
@@ -555,7 +558,22 @@ impl PatternNote {
                 dim: DimHint::Ratio,
             },
         );
-        m.insert("tag".into(), Value::Str(self.tag.clone()));
+        let text = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
+        m.insert("lyric".into(), text(&self.vocal.lyric));
+        m.insert("style".into(), text(&self.vocal.style));
+        m.insert("prompt".into(), text(&self.vocal.prompt));
+        m.insert(
+            "control".into(),
+            self.vocal
+                .control
+                .map_or(Value::Null, |c| Value::Str(c.as_str().to_owned())),
+        );
+        m.insert(
+            "seed".into(),
+            self.vocal
+                .seed
+                .map_or(Value::Null, |s| Value::num(s as f64)),
+        );
         m.insert(
             "tags".into(),
             Value::list(self.tags.iter().cloned().map(Value::Str).collect()),
@@ -639,7 +657,7 @@ impl PatternNote {
             pitch: PitchSpec::Midi(60.0),
             velocity: 0.8,
             gate: 0.92,
-            tag: String::new(),
+            vocal: VocalNoteMeta::default(),
             tags: Vec::new(),
             articulation: String::new(),
             glide_s: 0.0,
@@ -743,14 +761,65 @@ impl PatternNote {
                 })
                 .collect::<Result<_, _>>()?;
         }
+        // `tag` adds one label; it is never a lyric.
         if let Some(v) = given("tag") {
             let Value::Str(s) = v else {
                 return Err(wrong_kind("tag", "a string", v));
             };
-            out.tag = s.clone();
             if !s.is_empty() && !out.tags.contains(s) {
-                out.tags.insert(0, s.clone());
+                out.tags.push(s.clone());
             }
+        }
+        // The vocal fields: a string each (`null` clears it), `control` one of
+        // its modes, `seed` a whole number.
+        for field in ["lyric", "style", "prompt"] {
+            let Some(v) = rec.get(field) else { continue };
+            let text = match v {
+                Value::Null => None,
+                Value::Str(s) => Some(s.clone()),
+                other => return Err(wrong_kind(field, "a string", other)),
+            };
+            match field {
+                "lyric" => out.vocal.lyric = text,
+                "style" => out.vocal.style = text,
+                _ => out.vocal.prompt = text,
+            }
+        }
+        if let Some(v) = rec.get("control") {
+            out.vocal.control = match v {
+                Value::Null => None,
+                Value::Str(s) => Some(VocalControl::parse(s).ok_or_else(|| {
+                    EvalErrorKind::ParameterValue {
+                        device: callee.to_owned(),
+                        name: "control".to_owned(),
+                        found: s.clone(),
+                        valid: VocalControl::NAMES
+                            .iter()
+                            .map(|n| (*n).to_owned())
+                            .collect(),
+                    }
+                })?),
+                other => return Err(wrong_kind("control", "`\"score\"` or `\"melody\"`", other)),
+            };
+        }
+        if let Some(v) = rec.get("seed") {
+            const SEED: &str = "a whole number from 0";
+            out.vocal.seed = match v {
+                Value::Null => None,
+                v => {
+                    let f = number("seed", v, &[], SEED)?;
+                    if !(f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64) {
+                        return Err(EvalErrorKind::ArgumentRange {
+                            callee: callee.to_owned(),
+                            name: "seed".to_owned(),
+                            value: f,
+                            min: 0.0,
+                            max: u64::MAX as f64,
+                        });
+                    }
+                    Some(f as u64)
+                }
+            };
         }
         if let Some(v) = given("articulation") {
             let Value::Str(s) = v else {
@@ -829,12 +898,13 @@ impl PatternNote {
 }
 
 /// Fields a note record may carry (`velocity`/`vel` and `glide_s`/`glide`
-/// are aliases).
+/// are aliases). `tag` is written only: it adds one label to `tags`.
 const NOTE_FIELDS: &[&str] = &[
     "articulation",
     "at",
     "bend",
     "cc",
+    "control",
     "dur",
     "express",
     "gate",
@@ -842,8 +912,12 @@ const NOTE_FIELDS: &[&str] = &[
     "glide_s",
     "group",
     "ks",
+    "lyric",
     "pitch",
+    "prompt",
+    "seed",
     "slur",
+    "style",
     "tag",
     "tags",
     "tie",
@@ -3151,7 +3225,6 @@ impl Evaluator {
                     let p = Rc::make_mut(&mut p_rc);
                     if let Some(t) = pos.first().and_then(Value::as_str) {
                         for n in &mut p.notes {
-                            n.tag = t.to_owned();
                             if !n.tags.iter().any(|x| x == t) {
                                 n.tags.push(t.to_owned());
                             }
@@ -4712,7 +4785,7 @@ impl Evaluator {
                         pitch: PitchSpec::Midi(pitch_midi),
                         velocity: vel,
                         gate,
-                        tag,
+                        vocal: VocalNoteMeta::default(),
                         tags,
                         articulation,
                         glide_s: 0.0,
@@ -4763,7 +4836,7 @@ impl Evaluator {
                         pitch: PitchSpec::Midi(p),
                         velocity: vel,
                         gate,
-                        tag: String::new(),
+                        vocal: VocalNoteMeta::default(),
                         tags: Vec::new(),
                         articulation: String::new(),
                         glide_s: 0.0,
@@ -4926,7 +4999,7 @@ impl Evaluator {
                                 pitch: PitchSpec::Midi(midi),
                                 velocity: vel,
                                 gate: 0.9,
-                                tag: lane_name.clone(),
+                                vocal: VocalNoteMeta::default(),
                                 tags: vec![lane_name.clone()],
                                 articulation: String::new(),
                                 glide_s: 0.0,
@@ -7191,7 +7264,7 @@ impl Evaluator {
                                             pitch: PitchSpec::Midi(m),
                                             velocity: current_vel,
                                             gate: frame.default_gate,
-                                            tag: String::new(),
+                                            vocal: VocalNoteMeta::default(),
                                             tags: Vec::new(),
                                             articulation: String::new(),
                                             glide_s: 0.0,
@@ -7362,8 +7435,8 @@ impl Evaluator {
 
     /// Reads `drums { ... }` notation into a pattern; the drum counterpart of
     /// [`Self::eval_score_block_framed`]. Each lane divides its bar into its
-    /// steps; hits of one bar that land together form one voicing, and every
-    /// hit is tagged with its lane name.
+    /// steps; hits of one bar that land together with the same step length
+    /// form one voicing, and every hit is tagged with its lane name.
     pub fn eval_drums_block_framed(
         &mut self,
         drums: &DrumsBlock,
@@ -7390,7 +7463,9 @@ impl Evaluator {
             for _ in 0..group.repeat.max(1) {
                 for bar_index in 0..group_bars {
                     let (meter, bar_ticks) = frame.grid.bar_at(cursor, self.default_meter);
-                    let mut voicings: BTreeMap<i64, u64> = BTreeMap::new();
+                    // Hits that land together form one voicing per step length,
+                    // so each keeps the step of its own lane.
+                    let mut voicings: BTreeMap<(i64, i64), u64> = BTreeMap::new();
                     for lane in &group.lanes {
                         let name = &lane.name.name;
                         let Some(base_midi) = drum_lane_midi(name) else {
@@ -7453,7 +7528,7 @@ impl Evaluator {
                                 pitch: PitchSpec::Midi(midi),
                                 velocity,
                                 gate: 0.9,
-                                tag: name.clone(),
+                                vocal: VocalNoteMeta::default(),
                                 tags: vec![name.clone()],
                                 articulation: String::new(),
                                 glide_s: 0.0,
@@ -7479,14 +7554,9 @@ impl Evaluator {
                                 grace.tags.push(GRACE_TAG.to_owned());
                                 notes.push(grace);
                             }
-                            let vg = match voicings.get(&at) {
-                                Some(vg) => *vg,
-                                None => {
-                                    let vg = self.alloc_group();
-                                    voicings.insert(at, vg);
-                                    vg
-                                }
-                            };
+                            let vg = *voicings
+                                .entry((at, step_ticks))
+                                .or_insert_with(|| self.alloc_group());
                             notes.push(hit(at, step_ticks, vel, vg));
                         }
                     }
@@ -7826,7 +7896,7 @@ impl Evaluator {
             pitch,
             velocity: ann.vel,
             gate,
-            tag: String::new(),
+            vocal: VocalNoteMeta::default(),
             tags: Vec::new(),
             articulation: articulation.clone(),
             glide_s: ann.glide_s,
@@ -8977,7 +9047,8 @@ pub fn value_to_json(val: &Value) -> Result<serde_json::Value, String> {
 /// note events for sequential-syllable vocal synthesizers:
 /// - Rejoins hyphenated multi-syllable words (`"be-"` + `"yond"` -> `"beyond"`).
 /// - Emits `"~"` for explicit melisma / tie / slur continuations.
-/// - Strips surrounding punctuation (preserving internal apostrophes) and skips non-sung/keyswitch events.
+/// - Strips surrounding punctuation (preserving internal apostrophes) and skips notes
+///   without a lyric and keyswitch events.
 pub fn extract_part_lyrics(pat: &PatternVal) -> String {
     let mut indexed: Vec<(usize, &PatternNote)> = pat.notes.iter().enumerate().collect();
     indexed.sort_by_key(|&(idx, n)| (n.at_ticks, idx));
@@ -9000,21 +9071,13 @@ pub fn extract_part_lyrics(pat: &PatternVal) -> String {
         if n.ks.is_some() {
             continue;
         }
-        let raw = n.tag.trim();
-        if raw.eq_ignore_ascii_case("rest")
-            || raw.eq_ignore_ascii_case("breath")
-            || raw.eq_ignore_ascii_case("ks")
-        {
-            in_hyphen_word = false;
-            continue;
-        }
+        let raw = n.vocal.lyric.as_deref().unwrap_or("").trim();
         if n.voicing_group != 0 {
             last_voicing = Some((n.at_ticks, n.voicing_group));
         }
 
-        let is_melisma = matches!(raw, "~" | "-" | "_" | "+")
-            || raw.eq_ignore_ascii_case("slur")
-            || (raw.is_empty() && (n.slur || n.tie));
+        let is_melisma =
+            matches!(raw, "~" | "-" | "_" | "+") || (raw.is_empty() && (n.slur || n.tie));
 
         if is_melisma {
             in_hyphen_word = false;

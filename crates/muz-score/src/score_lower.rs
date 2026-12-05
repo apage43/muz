@@ -704,22 +704,19 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                 out.tone_scopes.insert(id, scope);
             }
             if !n.articulation.is_empty()
-                || !n.tag.is_empty()
+                || !n.vocal.is_empty()
                 || !n.tags.is_empty()
                 || !n.express.is_empty()
                 || !n.cc.is_empty()
                 || n.bend.is_some()
                 || n.ks.is_some()
             {
-                let mut tags = n.tags.clone();
-                if !n.tag.is_empty() && !tags.iter().any(|t| t == &n.tag) {
-                    tags.insert(0, n.tag.clone());
-                }
                 out.metas.insert(
                     id,
                     TonePerformanceMeta {
                         articulation: (!n.articulation.is_empty()).then(|| n.articulation.clone()),
-                        tags,
+                        tags: n.tags.clone(),
+                        vocal: n.vocal.clone(),
                         express: n.express.clone(),
                         cc: n.cc.clone(),
                         bend_semitones: n.bend,

@@ -54,3 +54,7 @@ mod W_render_verify_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod X_sem_tail_ring_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_sem_vocal_meta_tests;

@@ -488,6 +488,7 @@ pub fn align_lyrics(
             out.push(SyllableSpan {
                 span: spans[ev_idx],
                 text: display_text,
+                text_at: None,
                 onset_consonants: onset,
                 nucleus_vowel: nucleus,
                 coda_consonants: coda,

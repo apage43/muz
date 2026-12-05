@@ -3879,6 +3879,7 @@ fn lower_part_body(
             if let Some(led) = led
                 && let Some(syl) = syllables.iter_mut().find(|s| s.span.start == led)
             {
+                syl.text_at = Some(led);
                 syl.span.start = syl.span.start.min(*at);
             }
         }
@@ -3898,10 +3899,12 @@ fn lower_part_body(
     // identically for declarative `lyrics "..."` blocks and `vocals.sing(...)` patterns.
     if !syllables.is_empty() {
         for syl in &syllables {
+            // A grace note sings into the syllable but never takes it.
             let mut covered: Vec<usize> = pat_notes
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| n.at_ticks >= syl.span.start.0 && n.at_ticks < syl.span.end.0)
+                .filter(|(_, n)| !n.tags.iter().any(|t| t == crate::eval::GRACE_TAG))
                 .map(|(i, _)| i)
                 .collect();
             covered.sort_by_key(|&i| (pat_notes[i].at_ticks, i));
@@ -3915,12 +3918,12 @@ fn lower_part_body(
                 if pat_notes[i].voicing_group != 0 {
                     last_onset = Some(key);
                 }
-                if pat_notes[i].tag.is_empty() {
-                    if onset_rank == 0 {
-                        pat_notes[i].tag = syl.text.clone();
+                if pat_notes[i].vocal.lyric.is_none() {
+                    pat_notes[i].vocal.lyric = Some(if onset_rank == 0 {
+                        syl.text.clone()
                     } else {
-                        pat_notes[i].tag = "~".to_owned();
-                    }
+                        "~".to_owned()
+                    });
                 }
                 onset_rank += 1;
             }

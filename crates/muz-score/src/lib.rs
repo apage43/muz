@@ -31,7 +31,7 @@ pub use memo::{CompileSession, RecompileReport, RecomputedBody, RecomputedPatch}
 pub use perf_meta::{
     CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
     NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    articulation_effect, expression_lane_slot,
+    VocalControl, VocalNoteMeta, articulation_effect, expression_lane_slot,
 };
 
 use muz_types::{
@@ -132,9 +132,15 @@ pub struct ToneAtom {
 /// from musical slurs and rearticulated attacks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyllableSpan {
+    /// The notes that sing the syllable, grace notes leading into it included.
     pub span: TickSpan,
     #[serde(default)]
     pub text: String,
+    /// Onset of the note that takes `text` when grace notes lead into the
+    /// syllable: they sing its first phones but never take its text. `None`
+    /// when the note at `span.start` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_at: Option<ScoreTick>,
     pub onset_consonants: Vec<String>,
     pub nucleus_vowel: String,
     /// Consonants closing this syllable.
@@ -2535,13 +2541,16 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
     fn extract_part_lyrics_handles_hyphens_melismas_punctuation_and_non_sung() {
         use crate::eval::{PatternNote, PatternVal, extract_part_lyrics};
         use muz_types::CANONICAL_PPQ;
-        let mk = |at: i64, tag: &str, slur: bool, ks: Option<u8>| PatternNote {
+        let mk = |at: i64, lyric: &str, slur: bool, ks: Option<u8>| PatternNote {
             at_ticks: at * CANONICAL_PPQ,
             dur_ticks: CANONICAL_PPQ,
             pitch: PitchSpec::Midi(60.0),
             velocity: 0.8,
             gate: 0.9,
-            tag: tag.to_owned(),
+            vocal: crate::VocalNoteMeta {
+                lyric: (!lyric.is_empty()).then(|| lyric.to_owned()),
+                ..Default::default()
+            },
             tags: Vec::new(),
             articulation: String::new(),
             glide_s: 0.0,
@@ -2561,10 +2570,10 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
                 mk(1, "ev-", false, None),
                 mk(2, "er-", false, None),
                 mk(3, "y!", false, None),
-                mk(4, "slur", true, None),
-                mk(5, "", true, None),
-                mk(6, "ks", false, Some(24)),
-                mk(7, "breath", false, None),
+                mk(4, "", true, None),
+                mk(5, "~", false, None),
+                mk(6, "", false, Some(24)),
+                mk(7, "", false, None),
                 mk(8, "far-", false, None),
                 mk(9, "-ther", false, None),
                 mk(10, "a-way.", false, None),

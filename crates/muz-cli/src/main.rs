@@ -1923,20 +1923,12 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
                     || articulation.is_some_and(|a| {
                         a.eq_ignore_ascii_case("slur") || a.eq_ignore_ascii_case("legato")
                     });
+                // The syllable a `lyrics` line gives the tone, else the note's own
+                // `lyric` field; tags never become lyrics.
                 let lyric = if !t.lyric.is_empty() {
                     t.lyric.clone()
-                } else if meta.and_then(|m| m.keyswitch).is_none() {
-                    tags.iter()
-                        .find(|tag| {
-                            !tag.is_empty()
-                                && !tag.eq_ignore_ascii_case("slur")
-                                && !tag.eq_ignore_ascii_case("breath")
-                                && !tag.eq_ignore_ascii_case("ks")
-                        })
-                        .cloned()
-                        .unwrap_or_default()
                 } else {
-                    String::new()
+                    meta.and_then(|m| m.vocal.lyric.clone()).unwrap_or_default()
                 };
                 serde_json::json!({
                     "tone_id": t.tone_id.0,
@@ -1950,6 +1942,7 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
                     "velocity": t.velocity,
                     "tie_from": t.tie_from,
                     "lyric": lyric,
+                    "vocal": meta.map(|m| &m.vocal),
                     "phones": t.phones,
                     "tags": tags,
                     "articulation": articulation,
@@ -3169,10 +3162,10 @@ harmony chorus = | G7 |
 
 let mel = score { | c4:h d4:h | e4:h f4:h | }
 let tagged = from_notes(map(notes(mel), fn(nt) => {
-  if nt.at == 0beats { merge(nt, { tag: "hel-" }) }
-  else if nt.at == 2beats { merge(nt, { tag: "-lo" }) }
+  if nt.at == 0beats { merge(nt, { lyric: "hel-", tag: "lead" }) }
+  else if nt.at == 2beats { merge(nt, { lyric: "-lo" }) }
   else if nt.at == 4beats { merge(nt, { tag: "slur", slur: true }) }
-  else { merge(nt, { tag: "now", bend: -0.5 }) }
+  else { merge(nt, { lyric: "now", bend: -0.5 }) }
 }), 8beats)
 let bends = stack([bend_event(-0.75, 0beats), bend_event(0.0, 0.5beats)])
 part lead = stack([tagged, bends])
@@ -3221,7 +3214,7 @@ automate vox.out.gain_db = curve([[0beats, -3.0dB], [4beats, 0.0dB]], "smooth")
         assert_eq!(tones.len(), 4);
         assert!((tones[0]["onset_s"].as_f64().unwrap() - 0.0).abs() < 1e-6);
         assert_eq!(tones[0]["lyric"], "hel-");
-        assert_eq!(tones[0]["tags"][0], "hel-");
+        assert_eq!(tones[0]["tags"][0], "lead");
         assert_eq!(tones[0]["slur"], false);
         assert_eq!(tones[1]["lyric"], "-lo");
         assert_eq!(tones[2]["slur"], true);
