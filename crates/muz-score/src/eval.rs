@@ -119,17 +119,29 @@ impl DimHint {
 /// Dimension of `a <op> b` for two numbers, or `None` when the combination
 /// means nothing (`1s + 1Hz`, `2s * 3dB`, `2s / 1beats`). A plain number takes
 /// the other operand's dimension; a ratio scales one.
+///
+/// A pitch used as a number is its MIDI note number, a plain number: only an
+/// interval transposes it (`c4 + 2st` is a pitch), while `c4 - 45`, `c4 - a3`,
+/// `c4 * 0.5` and `c4 % 12` are plain numbers, whether the pitch came from a
+/// literal or from `notes(...)`.
 fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
     use DimHint::{Hz, Pitch, Ratio, Seconds, Semitones};
     let none = DimHint::None;
+    let plain = |d: DimHint| if d == Pitch { none } else { d };
     match op {
         BinaryOp::Add | BinaryOp::Sub => match (a, b) {
+            (Pitch, Semitones) => Some(Pitch),
+            (Semitones, Pitch) if op == BinaryOp::Add => Some(Pitch),
+            (Pitch, Pitch) => Some(none),
+            (Pitch, x) | (x, Pitch) if x == none => Some(none),
             _ if a == b => Some(a),
             (x, y) if y == none => Some(x),
             (x, y) if x == none => Some(y),
-            (Pitch, Semitones) | (Semitones, Pitch) => Some(Pitch),
             _ => None,
         },
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod if a == Pitch || b == Pitch => {
+            arithmetic_dim(op, plain(a), plain(b))
+        }
         BinaryOp::Mul => match (a, b) {
             (x, y) if y == none || y == Ratio => Some(x),
             (x, y) if x == none || x == Ratio => Some(y),
@@ -146,6 +158,70 @@ fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
         },
         BinaryOp::Mod => (b == none || b == a).then_some(a),
         _ => Some(none),
+    }
+}
+
+/// The operands of `lhs <op> rhs` with a plain number beside score time read
+/// as beats, as a range reads it: `1beats + 2` is three beats and
+/// `span(p) > 4` compares with four beats, never with four raw ticks.
+fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
+    let ticks = |v: &Value| {
+        matches!(
+            v,
+            Value::Num {
+                dim: DimHint::Ticks,
+                ..
+            }
+        )
+    };
+    let plain = |v: &Value| {
+        matches!(
+            v,
+            Value::Num {
+                dim: DimHint::None,
+                ..
+            }
+        )
+    };
+    let beats = |v: Value| match v {
+        Value::Num {
+            value,
+            dim: DimHint::None,
+        } => Value::Num {
+            value: value * CANONICAL_PPQ as f64,
+            dim: DimHint::None,
+        },
+        other => other,
+    };
+    let (scale_lhs, scale_rhs) = match op {
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
+        BinaryOp::Mod => (false, ticks(&lhs) && plain(&rhs)),
+        // A plain numerator is read in the denominator's unit.
+        BinaryOp::Div => (plain(&lhs) && ticks(&rhs), false),
+        _ => (false, false),
+    };
+    (
+        if scale_lhs { beats(lhs) } else { lhs },
+        if scale_rhs { beats(rhs) } else { rhs },
+    )
+}
+
+/// The magnitude of `v` among arguments whose shared dimension is `dim`: a
+/// plain number beside score time is a number of beats.
+fn in_common_dim(v: &Value, dim: DimHint) -> Option<f64> {
+    match v {
+        Value::Num {
+            value,
+            dim: DimHint::None,
+        } if dim == DimHint::Ticks => Some(value * CANONICAL_PPQ as f64),
+        other => other.as_f64(),
     }
 }
 
@@ -2132,6 +2208,7 @@ impl Evaluator {
                 });
             }
         }
+        let (lv, rv) = plain_as_beats(op, lv, rv);
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
@@ -3768,18 +3845,22 @@ impl Evaluator {
         }
         match name {
             "min" | "max" => {
-                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`).
-                let mut value = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                // The result keeps the dimension of its arguments (`min(1beats, 2beats)`);
+                // a plain number beside score time is a number of beats.
+                let function = if name == "min" { "min" } else { "max" };
                 let mut dim = val_dim(pos.first());
                 for v in &pos[1..] {
-                    let x = v.as_f64().unwrap_or(value);
+                    dim = self.common_dim(function, dim, val_dim(Some(v)))?;
+                }
+                let read = |v: &Value| in_common_dim(v, dim);
+                let mut value = pos.first().and_then(read).unwrap_or(0.0);
+                for v in &pos[1..] {
+                    let x = read(v).unwrap_or(value);
                     value = if name == "min" {
                         value.min(x)
                     } else {
                         value.max(x)
                     };
-                    let function = if name == "min" { "min" } else { "max" };
-                    dim = self.common_dim(function, dim, val_dim(Some(v)))?;
                 }
                 return Ok(Value::Num { value, dim });
             }
@@ -3791,11 +3872,12 @@ impl Evaluator {
                 });
             }
             "clamp" => {
-                let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
-                let lo = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0);
-                let hi = pos.get(2).and_then(Value::as_f64).unwrap_or(1.0);
                 let bounds = self.common_dim("clamp", val_dim(pos.get(1)), val_dim(pos.get(2)))?;
                 let dim = self.common_dim("clamp", val_dim(pos.first()), bounds)?;
+                let read = |v: Option<&Value>| v.and_then(|v| in_common_dim(v, dim));
+                let x = read(pos.first()).unwrap_or(0.0);
+                let lo = read(pos.get(1)).unwrap_or(0.0);
+                let hi = read(pos.get(2)).unwrap_or(1.0);
                 // `f64::clamp` panics on these bounds.
                 if lo > hi || lo.is_nan() || hi.is_nan() {
                     return self.fail(EvalErrorKind::ClampBounds { lo, hi });

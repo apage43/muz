@@ -143,6 +143,17 @@ pub fn check_add_sub(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
     if rhs == DimType::Any {
         return Ok(lhs);
     }
+    match (lhs, rhs) {
+        // An interval transposes a pitch; otherwise a pitch used as a number is its
+        // MIDI note number, a plain number (`c4 - 45`, `a4 - c4`).
+        (DimType::Pitch, DimType::Semitones) | (DimType::Semitones, DimType::Pitch) => {
+            return Ok(DimType::Pitch);
+        }
+        (DimType::Pitch, DimType::Pitch)
+        | (DimType::Pitch, DimType::Scalar)
+        | (DimType::Scalar, DimType::Pitch) => return Ok(DimType::Scalar),
+        _ => {}
+    }
     if lhs == rhs {
         return Ok(lhs);
     }
@@ -160,8 +171,17 @@ pub fn check_add_sub(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
     }
 }
 
+/// A pitch read as a number (its MIDI note number) by `*` and `/`.
+const fn pitch_as_number(d: DimType) -> DimType {
+    match d {
+        DimType::Pitch => DimType::Scalar,
+        other => other,
+    }
+}
+
 /// Checks dimensional validity of `*`.
 pub fn check_mul(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
+    let (lhs, rhs) = (pitch_as_number(lhs), pitch_as_number(rhs));
     if lhs == DimType::Any {
         return Ok(rhs);
     }
@@ -183,6 +203,7 @@ pub fn check_mul(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
 
 /// Checks dimensional validity of `/`.
 pub fn check_div(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
+    let (lhs, rhs) = (pitch_as_number(lhs), pitch_as_number(rhs));
     if lhs == DimType::Any || rhs == DimType::Any {
         return Ok(DimType::Any);
     }
