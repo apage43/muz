@@ -19,6 +19,8 @@ thread_local! {
     static DIALECTS: Cell<u32> = const { Cell::new(0) };
     /// What the plugin reports through `clap.latency`.
     static LATENCY_FRAMES: Cell<u32> = const { Cell::new(64) };
+    /// Whether `activate` announces its latency through `latency.changed`.
+    static ANNOUNCE_LATENCY: Cell<bool> = const { Cell::new(false) };
 }
 
 fn log(line: impl FnOnce() -> String) {
@@ -72,8 +74,17 @@ unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
     log(|| "destroy".into());
     drop(unsafe { Box::from_raw((*plugin).plugin_data.cast::<Fake>()) });
 }
-unsafe extern "C" fn activate(_: *const clap_plugin, rate: f64, min: u32, max: u32) -> bool {
+unsafe extern "C" fn activate(plugin: *const clap_plugin, rate: f64, min: u32, max: u32) -> bool {
     log(|| format!("activate {rate} {min} {max}"));
+    if ANNOUNCE_LATENCY.get() {
+        let host = unsafe { fake(plugin) }.host;
+        let latency = unsafe {
+            &*(*host).get_extension.unwrap()(host, CLAP_EXT_LATENCY.as_ptr())
+                .cast::<clap_host_latency>()
+        };
+        // Legal during activation: the host reads the latency afterwards.
+        unsafe { latency.changed.unwrap()(host) };
+    }
     true
 }
 unsafe extern "C" fn deactivate(_: *const clap_plugin) {

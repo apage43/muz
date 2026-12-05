@@ -825,10 +825,6 @@ impl PluginController for ClapController {
         check_port_layout(&inputs)?;
         check_port_layout(&outputs)?;
         let notes = note_port(&self.instance, self.instrument);
-        self.instance
-            .shared
-            .restart_requested
-            .store(false, Ordering::Release);
         // Set while inactive so plugins that configure at activation see it.
         self.render_mode = apply_render_mode(&self.instance, config.offline);
         if plugin_call!(
@@ -842,6 +838,13 @@ impl PluginController for ClapController {
             return Err(HostError::ActivateFailed);
         }
         self.instance.active.store(true, Ordering::Release);
+        // Cleared after `activate` returns: a plugin announces its latency
+        // through `latency.changed` during activation, which the read below
+        // already honours, so it is no request to restart again.
+        self.instance
+            .shared
+            .restart_requested
+            .store(false, Ordering::Release);
         // SAFETY: the extension id matches the vtable type.
         let latency_frames = unsafe {
             self.instance

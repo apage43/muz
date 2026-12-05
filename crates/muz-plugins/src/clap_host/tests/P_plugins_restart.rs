@@ -92,3 +92,41 @@ fn a_parameter_info_rescan_also_requests_a_restart() {
     host.reactivate(handle).unwrap();
     take_log();
 }
+
+#[test]
+fn a_latency_announced_during_activation_is_no_restart_request() {
+    let mut host = MainThreadHost::new();
+    let controller = ClapController::from_module(module(), "test.gain").unwrap();
+    let instance = controller.instance.clone();
+    let handle = host.attach(Box::new(controller)).unwrap();
+    // CLAP allows `latency.changed` only inside `activate`, which is where
+    // plugins call it; the host reads the latency right afterwards.
+    ANNOUNCE_LATENCY.set(true);
+    LATENCY_FRAMES.set(96);
+    let kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(2), 0)
+        .unwrap();
+    assert_eq!(kernel.latency_frames(), 96);
+    assert!(
+        !kernel.restart_requested(),
+        "an announcement inside activate must not ask for another activation"
+    );
+    assert!(host.pending_restarts().unwrap().is_empty());
+    // Reactivating does not start an endless restart cycle either.
+    drop(kernel);
+    let kernel = host.reactivate(handle).unwrap();
+    assert!(!kernel.restart_requested());
+    assert!(host.pending_restarts().unwrap().is_empty());
+
+    // A request made after activation is still surfaced.
+    request_restart(&instance, 96);
+    assert!(kernel.restart_requested());
+
+    ANNOUNCE_LATENCY.set(false);
+    LATENCY_FRAMES.set(64);
+    drop(kernel);
+    drop(instance);
+    host.deactivate(handle).unwrap();
+    host.unload(handle).unwrap();
+    take_log();
+}
