@@ -82,7 +82,7 @@ fn W_patch_shared_code_renders_like_its_own() {
         let n = 512;
         let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
         let z = vec![0f32; n];
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: 0,
                 start_tick: ScoreTick(0),
@@ -104,7 +104,6 @@ fn W_patch_shared_code_renders_like_its_own() {
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: n,
-                sample_rate: 48_000,
             },
         );
         l

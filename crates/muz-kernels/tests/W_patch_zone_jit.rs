@@ -62,7 +62,7 @@ fn note_off(at: usize, slot: u16, tone: u64) -> GestureEvent {
 fn render(k: &mut dyn AudioKernel, frame: usize, n: usize, events: &[GestureEvent]) -> Vec<u32> {
     let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
     let z = vec![0f32; n];
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_frame: frame as u64,
             start_tick: ScoreTick(0),
@@ -75,7 +75,6 @@ fn render(k: &mut dyn AudioKernel, frame: usize, n: usize, events: &[GestureEven
             sidechain: &[],
             outputs: &mut [&mut l, &mut r],
             frames: n,
-            sample_rate: RATE,
         },
     );
     l.iter().chain(&r).map(|x| x.to_bits()).collect()

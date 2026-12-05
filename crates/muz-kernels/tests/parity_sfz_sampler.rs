@@ -77,7 +77,7 @@ fn render(
             kind,
         })
         .collect::<Vec<_>>();
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -90,7 +90,6 @@ fn render(
             outputs: &mut [&mut out],
             sidechain: &[],
             frames: n,
-            sample_rate: RATE,
         },
     );
     out

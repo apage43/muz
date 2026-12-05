@@ -575,7 +575,7 @@ mod tests {
                 let render = |k: &mut VoicePatchKernel| {
                     let mut l = [0.; 256];
                     let mut r = l;
-                    k.process(
+                    let _ = k.process(
                         TransportSlice {
                             start_frame: 256 * b as u64,
                             frames: 256,
@@ -588,7 +588,6 @@ mod tests {
                             sidechain: &[],
                             outputs: &mut [&mut l, &mut r],
                             frames: 256,
-                            sample_rate: 48_000,
                         },
                     );
                     (l.map(f32::to_bits), r.map(f32::to_bits))

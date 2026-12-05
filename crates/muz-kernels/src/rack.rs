@@ -310,7 +310,12 @@ impl AudioKernel for RackKernel {
             }
         }
     }
-    fn process(&mut self, t: TransportSlice, events: &[GestureEvent], a: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        t: TransportSlice,
+        events: &[GestureEvent],
+        a: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         if self.branches.is_empty()
             && events.is_empty()
             && self.params.iter().all(|ramp| ramp.remaining == 0)
@@ -323,8 +328,9 @@ impl AudioKernel for RackKernel {
                     out[..a.frames].fill(0.);
                 }
             }
-            return;
+            return ProcessStatus::SOUNDING;
         }
+        let mut latency_changed = false;
         let mut ev = events.iter().peekable();
         for start in (0..a.frames).step_by(TILE) {
             let n = TILE.min(a.frames - start);
@@ -345,11 +351,8 @@ impl AudioKernel for RackKernel {
             for m in &mut self.mods {
                 for i in 0..n {
                     let level = detector[0][i].abs().max(detector[1][i].abs());
-                    m.values[i] = m.value(
-                        slice.start_frame + i as u64,
-                        a.sample_rate.max(1) as f32,
-                        level,
-                    );
+                    m.values[i] =
+                        m.value(slice.start_frame + i as u64, self.rate.max(1) as f32, level);
                 }
             }
             for (b, chain) in self.branches.iter_mut().enumerate() {
@@ -381,17 +384,18 @@ impl AudioKernel for RackKernel {
                         }
                     }
                     let [l, r] = &mut output;
-                    k.process(
-                        slice,
-                        &self.mod_events,
-                        &mut AudioBlock {
-                            inputs: &[&input[0][..n], &input[1][..n]],
-                            outputs: &mut [&mut l[..n], &mut r[..n]],
-                            sidechain: if a.sidechain.is_empty() { &[] } else { &sc },
-                            frames: n,
-                            sample_rate: a.sample_rate,
-                        },
-                    );
+                    latency_changed |= k
+                        .process(
+                            slice,
+                            &self.mod_events,
+                            &mut AudioBlock {
+                                inputs: &[&input[0][..n], &input[1][..n]],
+                                outputs: &mut [&mut l[..n], &mut r[..n]],
+                                sidechain: if a.sidechain.is_empty() { &[] } else { &sc },
+                                frames: n,
+                            },
+                        )
+                        .latency_changed;
                     std::mem::swap(&mut input, &mut output);
                 }
                 let branch_mods = self.mods.iter().filter(|m| {
@@ -495,5 +499,6 @@ impl AudioKernel for RackKernel {
                 }
             }
         }
+        ProcessStatus::SOUNDING.with_latency_change(latency_changed)
     }
 }

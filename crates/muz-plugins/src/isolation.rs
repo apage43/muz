@@ -18,7 +18,7 @@ use crate::host::{
     ActivationConfig, MainThreadHost, ParamMapping, ParamSlot, PluginError, PluginHandle,
     resolve_param_key,
 };
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::{
     DeviceInstanceSpec, DeviceSpec, FormSpine, GestureEvent, NodeId, ParamIdx, RenderHorizon,
     TransportSlice,
@@ -700,6 +700,19 @@ impl AudioKernel for IsolatedPluginKernel {
         transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
+        let before = self.latency_frames;
+        self.render(transport, events, audio);
+        ProcessStatus::SOUNDING.with_latency_change(self.latency_frames != before)
+    }
+}
+
+impl IsolatedPluginKernel {
+    fn render(
+        &mut self,
+        transport: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
     ) {
         if self.failed {
             silence(audio);
@@ -732,7 +745,7 @@ impl AudioKernel for IsolatedPluginKernel {
                 samples,
             )) if samples.len() == usize::from(channels) * frames => {
                 copy_output(audio, channels, &samples);
-                // The graph notices the new value before its next block.
+                // Reported to the graph from `process`.
                 if let Some(latency_frames) = latency_frames {
                     self.latency_frames = latency_frames;
                 }
@@ -839,7 +852,7 @@ pub fn serve_plugin_host(
                 rendered.resize(outputs * frames, 0.0);
                 let mut output_channels: Vec<&mut [f32]> =
                     rendered.chunks_mut(frames.max(1)).take(outputs).collect();
-                kernel.process(
+                let _ = kernel.process(
                     transport,
                     &events,
                     &mut AudioBlock {
@@ -847,7 +860,6 @@ pub fn serve_plugin_host(
                         sidechain: side_channels,
                         outputs: &mut output_channels,
                         frames,
-                        sample_rate: config.sample_rate,
                     },
                 );
                 let channels = u16::try_from(outputs).unwrap_or(u16::MAX);

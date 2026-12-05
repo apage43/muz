@@ -183,7 +183,7 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> St
     let mut out: Stereo = [vec![0.; FRAMES], vec![0.; FRAMES]];
     let silence = vec![0.; FRAMES];
     let [left, right] = &mut out;
-    kernel.process(
+    let _ = kernel.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -196,7 +196,6 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> St
             sidechain: &[],
             outputs: &mut [left, right],
             frames: FRAMES,
-            sample_rate: RATE,
         },
     );
     out

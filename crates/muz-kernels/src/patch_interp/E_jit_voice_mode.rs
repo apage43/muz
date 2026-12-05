@@ -78,7 +78,7 @@ fn render(k: &mut dyn AudioKernel, frame: usize, n: usize, events: &[GestureEven
     let ticks = |f: usize| ScoreTick((2 * CANONICAL_PPQ * f as i64) / i64::from(rate));
     let zero = vec![0.; n];
     let [mut l, mut r] = [vec![0.; n], vec![0.; n]];
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_frame: frame as u64,
             start_tick: ticks(frame),
@@ -91,7 +91,6 @@ fn render(k: &mut dyn AudioKernel, frame: usize, n: usize, events: &[GestureEven
             sidechain: &[],
             outputs: &mut [&mut l, &mut r],
             frames: n,
-            sample_rate: rate,
         },
     );
     l.into_iter().chain(r).map(f32::to_bits).collect()

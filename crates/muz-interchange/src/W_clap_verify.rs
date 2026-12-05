@@ -147,7 +147,7 @@ fn render_tones(spec: &muz_types::DeviceSpec, first_tone: u64) -> Option<Vec<f32
     gestures.sort_by_key(|g| g.sample_offset);
     let silence = vec![0.0; FRAMES];
     let (mut left, mut right) = (vec![0.0; FRAMES], vec![0.0; FRAMES]);
-    kernel.process(
+    let _ = kernel.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -160,7 +160,6 @@ fn render_tones(spec: &muz_types::DeviceSpec, first_tone: u64) -> Option<Vec<f32
             sidechain: &[],
             outputs: &mut [&mut left, &mut right],
             frames: FRAMES,
-            sample_rate: 48_000,
         },
     );
     left.extend(right);

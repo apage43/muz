@@ -14,7 +14,7 @@ pub(crate) fn process(
         start_tick: ScoreTick(0),
         end_tick: ScoreTick(0),
     };
-    k.process(
+    let _ = k.process(
         transport,
         events,
         &mut AudioBlock {
@@ -22,7 +22,6 @@ pub(crate) fn process(
             sidechain: side,
             outputs: &mut [&mut out],
             frames: input.len(),
-            sample_rate: RATE,
         },
     );
     out
@@ -174,7 +173,7 @@ fn stereo(
     let frames = left.len();
     let mut out = [vec![0.; frames], vec![0.; frames]];
     let [l, r] = &mut out;
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -186,7 +185,6 @@ fn stereo(
             inputs: &[left, right],
             sidechain: &[],
             outputs: &mut [l, r],
-            sample_rate: RATE,
             frames,
         },
     );

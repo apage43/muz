@@ -555,9 +555,8 @@ fn lifecycle_audio_state_and_teardown() {
             sidechain: &[],
             outputs: &mut outputs,
             frames: 384,
-            sample_rate: 48_000,
         };
-        kernel.process(transport, events, &mut audio);
+        let _ = kernel.process(transport, events, &mut audio);
         (left[0], right[383])
     };
     assert_eq!(render(&mut kernel, &events), (0.5, 0.5));
@@ -703,7 +702,6 @@ fn block(kernel: &mut HostedPluginKernel, events: &[GestureEvent], frames: usize
         sidechain: &[],
         outputs: &mut outputs,
         frames,
-        sample_rate: 48_000,
     };
     let transport = TransportSlice {
         start_tick: ScoreTick(0),
@@ -711,7 +709,7 @@ fn block(kernel: &mut HostedPluginKernel, events: &[GestureEvent], frames: usize
         start_frame: 0,
         frames: frames as u32,
     };
-    kernel.process(transport, events, &mut audio);
+    let _ = kernel.process(transport, events, &mut audio);
     left[0]
 }
 
@@ -1038,7 +1036,6 @@ fn midi_forwarding_stays_off_the_heap() {
         sidechain: &[],
         outputs: &mut outputs,
         frames: 128,
-        sample_rate: 48_000,
     };
     let transport = TransportSlice {
         start_tick: ScoreTick(0),
@@ -1049,9 +1046,9 @@ fn midi_forwarding_stays_off_the_heap() {
     let events = performance();
     QUIET.set(true);
     let ops = heap_ops_during(|| {
-        kernel.process(transport, &events, &mut audio);
+        let _ = kernel.process(transport, &events, &mut audio);
         kernel.reset(48_000);
-        kernel.process(transport, &events, &mut audio);
+        let _ = kernel.process(transport, &events, &mut audio);
     });
     QUIET.set(false);
     DIALECTS.set(0);
@@ -1073,7 +1070,7 @@ fn sleeping_effect_wakes_on_signal_transport_and_host_request() {
         let input = [sample; 64];
         let mut left = [1.; 64];
         let mut right = [1.; 64];
-        kernel.process(
+        let _ = kernel.process(
             TransportSlice {
                 start_frame: frame,
                 start_tick: ScoreTick((frame * 40) as i64),
@@ -1086,7 +1083,6 @@ fn sleeping_effect_wakes_on_signal_transport_and_host_request() {
                 sidechain: &[],
                 outputs: &mut [&mut left, &mut right],
                 frames: 64,
-                sample_rate: 48_000,
             },
         );
         left[0]

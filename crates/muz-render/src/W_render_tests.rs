@@ -450,7 +450,7 @@ impl muz_rt::AudioKernel for Poison {
         transport: muz_types::TransportSlice,
         _: &[muz_types::GestureEvent],
         audio: &mut muz_rt::AudioBlock<'_>,
-    ) {
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             let poisoned = transport.start_frame + i as u64 >= 120_000;
             for (ch, out) in audio.outputs.iter_mut().enumerate() {
@@ -458,6 +458,7 @@ impl muz_rt::AudioKernel for Poison {
                 out[i] = if poisoned { f32::NAN } else { input };
             }
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 

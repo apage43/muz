@@ -1565,7 +1565,7 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
         transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    ) {
+    ) -> muz_rt::ProcessStatus {
         self.0.unit.ticks_per_frame = (transport.end_tick.0 as i128
             - transport.start_tick.0 as i128) as f64
             / f64::from(transport.frames.max(1));
@@ -1584,7 +1584,7 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
                 let end = pending
                     .peek()
                     .map_or(audio.frames, |e| audio.frames.min(e.sample_offset as usize));
-                self.0.process(
+                let _ = self.0.process(
                     transport,
                     &[],
                     &mut AudioBlock {
@@ -1592,13 +1592,13 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
                         sidechain: &[],
                         outputs: &mut [&mut left[0][position..end], &mut right[0][position..end]],
                         frames: end - position,
-                        sample_rate: audio.sample_rate,
                     },
                 );
                 position = end;
             }
+            muz_rt::ProcessStatus::SOUNDING
         } else {
-            self.0.process(transport, events, audio);
+            self.0.process(transport, events, audio)
         }
     }
 }

@@ -484,9 +484,15 @@ mod tests {
         fn horizon(&self) -> RenderHorizon {
             RenderHorizon::ExactFiniteHistory { frames: 0 }
         }
-        fn process(&mut self, _: TransportSlice, _: &[GestureEvent], b: &mut AudioBlock<'_>) {
+        fn process(
+            &mut self,
+            _: TransportSlice,
+            _: &[GestureEvent],
+            b: &mut AudioBlock<'_>,
+        ) -> muz_rt::ProcessStatus {
             b.outputs[0][..b.frames].fill(self.l);
             b.outputs[1][..b.frames].fill(self.r);
+            muz_rt::ProcessStatus::SOUNDING
         }
         fn reset(&mut self, _: u32) {}
     }
@@ -513,12 +519,18 @@ mod tests {
         fn horizon(&self) -> RenderHorizon {
             RenderHorizon::ExactFiniteHistory { frames: 0 }
         }
-        fn process(&mut self, _: TransportSlice, _: &[GestureEvent], b: &mut AudioBlock<'_>) {
+        fn process(
+            &mut self,
+            _: TransportSlice,
+            _: &[GestureEvent],
+            b: &mut AudioBlock<'_>,
+        ) -> muz_rt::ProcessStatus {
             for ch in 0..2 {
                 for i in 0..b.frames {
                     b.outputs[ch][i] = b.inputs[ch][i] * self.scale;
                 }
             }
+            muz_rt::ProcessStatus::SOUNDING
         }
         fn reset(&mut self, _: u32) {}
     }

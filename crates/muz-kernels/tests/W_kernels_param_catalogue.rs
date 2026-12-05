@@ -185,7 +185,7 @@ fn render(k: &mut dyn AudioKernel, instrument: bool, extra: &[GestureEvent]) -> 
             })
             .collect();
         let inputs: [&[f32]; 2] = [&x[0], &x[1]];
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: (b * BLOCK) as u64,
                 frames: BLOCK as u32,
@@ -198,7 +198,6 @@ fn render(k: &mut dyn AudioKernel, instrument: bool, extra: &[GestureEvent]) -> 
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: BLOCK,
-                sample_rate: RATE,
             },
         );
         out.extend(l.iter().zip(&r).flat_map(|(&a, &b)| [a, b]));

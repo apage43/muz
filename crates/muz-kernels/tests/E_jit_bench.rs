@@ -290,7 +290,7 @@ fn time(k: &mut dyn AudioKernel) -> (Duration, u64) {
             vec![]
         };
         let start = Instant::now();
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: frame as u64,
                 start_tick: ScoreTick(0),
@@ -303,7 +303,6 @@ fn time(k: &mut dyn AudioKernel) -> (Duration, u64) {
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: BLOCK,
-                sample_rate: RATE,
             },
         );
         spent += start.elapsed();

@@ -40,7 +40,12 @@ impl AudioKernel for Probe {
     fn reset(&mut self, _: u32) {
         self.counter = 0;
     }
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             for (ch, out) in audio.outputs.iter_mut().enumerate() {
                 out[i] = if self.id == NodeId(2) {
@@ -53,6 +58,7 @@ impl AudioKernel for Probe {
             }
             self.counter += 1;
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 fn session() -> SessionTopology {
@@ -292,11 +298,17 @@ fn independent_opaque_processors_can_overlap() {
             RenderHorizon::OpaqueCachedStem { input_digest: 0 }
         }
         fn reset(&mut self, _: u32) {}
-        fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+        fn process(
+            &mut self,
+            _: TransportSlice,
+            _: &[GestureEvent],
+            _: &mut AudioBlock<'_>,
+        ) -> muz_rt::ProcessStatus {
             self.send.send(()).unwrap();
             self.receive
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("independent processor was not dispatched");
+            muz_rt::ProcessStatus::SOUNDING
         }
     }
     let mut t = session();

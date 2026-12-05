@@ -8,9 +8,16 @@ pub(crate) trait Unit: State + Send {
     fn latency_frames(&self) -> u32 {
         0
     }
+    /// Whether the block is silent and the unit has no tail left, in which
+    /// case its output is zero-filled without ticking.
     fn advance_silence(&mut self, _audio: &AudioBlock<'_>) -> bool {
         false
     }
+    /// A block [`Self::advance_silence`] accepts leaves every piece of state
+    /// that affects later output unchanged, so the kernel reports
+    /// [`Tail::Silent`] and the host may skip such blocks. Units that
+    /// advance a clock or counter while silent keep this `false`.
+    const STATIC_SILENCE: bool = false;
     // Returning true consumes the whole event-free interval, including its ramps.
     fn process_span(
         &mut self,
@@ -145,13 +152,18 @@ impl<U: Unit> AudioKernel for Engine<U> {
             r.set(v, 0);
         }
     }
-    fn process(&mut self, _t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _t: TransportSlice,
+        events: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         if events.is_empty() {
             if self.ramps.iter().all(|r| r.remaining == 0) && self.unit.advance_silence(audio) {
                 for out in &mut *audio.outputs {
                     out[..audio.frames].fill(0.);
                 }
-                return;
+                return ProcessStatus::silent_if(U::STATIC_SILENCE);
             }
             for (v, ramp) in self.values.iter_mut().zip(&self.ramps) {
                 *v = ramp.value;
@@ -160,7 +172,7 @@ impl<U: Unit> AudioKernel for Engine<U> {
                 .unit
                 .process_span(&self.values, &mut self.ramps, self.rate as f32, audio)
             {
-                return;
+                return ProcessStatus::SOUNDING;
             }
         }
         let mut events = events.iter().peekable();
@@ -190,5 +202,6 @@ impl<U: Unit> AudioKernel for Engine<U> {
                 out[i] = y[ch % 2];
             }
         }
+        ProcessStatus::SOUNDING
     }
 }

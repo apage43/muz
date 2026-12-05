@@ -81,13 +81,12 @@ fn render_kernel(
         {
             let mut outputs: [&mut [f32]; 2] = [&mut bl, &mut br];
             let mut ab = AudioBlock {
-                sample_rate: SR,
                 frames: n,
                 inputs: &inputs,
                 sidechain: &[],
                 outputs: &mut outputs,
             };
-            k.process(transport(pos, n), &blk_events, &mut ab);
+            let _ = k.process(transport(pos, n), &blk_events, &mut ab);
         }
         out_l[pos..pos + n].copy_from_slice(&bl);
         out_r[pos..pos + n].copy_from_slice(&br);

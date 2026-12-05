@@ -316,6 +316,7 @@ impl Stage {
 
 impl Unit for Stage {
     const MAGIC: u32 = 0x53544732; // "STG2"
+    const STATIC_SILENCE: bool = true;
 
     fn reset(&mut self, rate: u32) {
         let r = rate.max(8000) as f32;

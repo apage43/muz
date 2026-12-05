@@ -139,9 +139,8 @@ impl<D: Dsp> AudioKernel for Processor<D> {
         _transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    ) {
-        let rate = audio.sample_rate.max(1);
-        self.rate = rate;
+    ) -> ProcessStatus {
+        let rate = self.rate.max(1);
         if events.is_empty()
             && self.dsp.settled()
             && self.params.iter().all(|r| r.remaining == 0)
@@ -155,7 +154,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
             for out in &mut *audio.outputs {
                 out[..audio.frames].fill(0.);
             }
-            return;
+            return ProcessStatus::SILENT;
         }
         let mut events = events.iter().peekable();
         let mut refresh = true;
@@ -202,6 +201,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
                 out[i] = sample[ch % 2];
             }
         }
+        ProcessStatus::SOUNDING
     }
 }
 pub(crate) fn db_gain(db: f32) -> f32 {

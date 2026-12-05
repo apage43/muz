@@ -34,10 +34,16 @@ impl AudioKernel for Dc {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for out in audio.outputs.iter_mut() {
             out[..audio.frames].fill(LEVEL);
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 

@@ -19,6 +19,7 @@ impl GraphExecutor {
             .find(|node| node.id == id)
             .ok_or(GraphError::UnknownNode(id))?;
         let old = std::mem::replace(&mut node.kernel, kernel);
+        node.silent = false;
         self.aligned_next = None;
         self.live_next = None;
         Ok(old)

@@ -590,7 +590,12 @@ impl AudioKernel for Opaque {
     fn reset(&mut self, _: u32) {
         self.1 = 0.;
     }
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> muz_rt::ProcessStatus {
         for i in 0..audio.frames {
             // A one-pole smoother: state that a parameter-only save loses.
             for ch in 0..2 {
@@ -598,6 +603,7 @@ impl AudioKernel for Opaque {
                 audio.outputs[ch][i] = self.1 + audio.inputs[ch][i];
             }
         }
+        muz_rt::ProcessStatus::SOUNDING
     }
 }
 

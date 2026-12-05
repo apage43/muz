@@ -590,9 +590,8 @@ fn lifecycle_audio_state_and_teardown() {
             sidechain: &[],
             outputs: &mut outputs,
             frames: 128,
-            sample_rate: 48_000,
         };
-        kernel.process(transport, &events, &mut audio);
+        let _ = kernel.process(transport, &events, &mut audio);
         (left[0], right[127])
     };
     assert_eq!(render(&mut kernel), (0.25, 0.25));
@@ -683,7 +682,7 @@ fn editor_contract_and_ui_edits() {
     assert!(edits.contains(&(1, 3.0)), "{edits:?}");
     let (mut left, mut right) = (vec![0.0; 16], vec![0.0; 16]);
     take_log();
-    kernel.process(
+    let _ = kernel.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(640),
@@ -696,7 +695,6 @@ fn editor_contract_and_ui_edits() {
             sidechain: &[],
             outputs: &mut [&mut left, &mut right],
             frames: 16,
-            sample_rate: 48_000,
         },
     );
     assert!(take_log().contains(&"0 param 22 0.75".to_owned()));
@@ -745,7 +743,6 @@ fn midi_block(map_bend: bool) -> Vec<String> {
         sidechain: &[],
         outputs: &mut outputs,
         frames: 128,
-        sample_rate: 48_000,
     };
     let transport = TransportSlice {
         start_tick: ScoreTick(0),
@@ -753,11 +750,13 @@ fn midi_block(map_bend: bool) -> Vec<String> {
         start_frame: 0,
         frames: 128,
     };
-    kernel.process(transport, &events, &mut audio);
+    let _ = kernel.process(transport, &events, &mut audio);
     let log = take_log();
     QUIET.set(true);
     assert_eq!(
-        heap_ops_during(|| kernel.process(transport, &events, &mut audio)),
+        heap_ops_during(|| {
+            let _ = kernel.process(transport, &events, &mut audio);
+        }),
         0
     );
     QUIET.set(false);

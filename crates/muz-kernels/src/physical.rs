@@ -309,6 +309,7 @@ impl Reverb {
 }
 
 impl Unit for Reverb {
+    const STATIC_SILENCE: bool = true;
     // 0x52564235: true stereo injection, modulated fractional lines, silence state.
     const MAGIC: u32 = 0x52564235;
     fn reset(&mut self, rate: u32) {

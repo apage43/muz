@@ -178,9 +178,10 @@ fn run(kernel: &mut HostedPluginKernel, events: &[GestureEvent], left: &mut [f32
         sidechain: &[],
         outputs: &mut outputs,
         frames,
-        sample_rate: 48_000,
     };
-    let ops = heap_ops_during(|| kernel.process(transport(frames as u32), events, &mut audio));
+    let ops = heap_ops_during(|| {
+        let _ = kernel.process(transport(frames as u32), events, &mut audio);
+    });
     assert_eq!(ops, 0, "audio path touched the heap");
 }
 

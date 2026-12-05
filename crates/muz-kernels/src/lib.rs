@@ -2,7 +2,7 @@
 //! lexical-`node` `voice_patch` interpreter & Cranelift `patch_jit`, waveguides,
 //! convolution, dynamics, EQ, reverb, delay) implementing `muz_rt::AudioKernel`.
 
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 
 pub struct GainKernel {
@@ -75,7 +75,13 @@ impl AudioKernel for GainKernel {
         _transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    ) {
+    ) -> ProcessStatus {
+        let quiet = events.is_empty()
+            && self.ramp.remaining == 0
+            && audio
+                .inputs
+                .iter()
+                .all(|ch| ch[..audio.frames].iter().all(|&v| v == 0.));
         use muz_types::{GestureKind, ParamIdx};
         let mut events = events.iter().peekable();
         for i in 0..audio.frames {
@@ -113,6 +119,7 @@ impl AudioKernel for GainKernel {
                 self.linear_gain = processor::db_gain(self.ramp.value);
             }
         }
+        ProcessStatus::silent_if(quiet)
     }
 }
 

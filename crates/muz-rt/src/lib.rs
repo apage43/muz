@@ -10,13 +10,20 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 
-/// Stereo or multi-channel planar audio block borrowed from pre-allocated engine arenas.
+/// Planar audio block borrowed from pre-allocated engine arenas.
+///
+/// The channel layout is stereo: a host hands two output channels and up to
+/// two main and two sidechain input channels (a recorded decision; nothing in
+/// the engine produces another layout). `frames` is at most the host's block
+/// size, which is a host setting, so kernels must accept any length.
+///
+/// There is no sample rate here: a kernel learns its rate from
+/// [`AudioKernel::reset`] (or its constructor) and keeps it.
 pub struct AudioBlock<'a> {
     pub inputs: &'a [&'a [f32]],
     pub sidechain: &'a [&'a [f32]],
     pub outputs: &'a mut [&'a mut [f32]],
     pub frames: usize,
-    pub sample_rate: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,72 +37,88 @@ pub enum SnapshotError {
 
 /// Flat byte-arena snapshot interface backing `RenderHorizon::ExactCheckpoint`
 /// without `Rc` graphs or per-voice heap allocations.
+///
+/// `sample_rate` is not a second rate source: it is the rate the host expects
+/// the snapshot to be taken or restored at, recorded in the snapshot header so
+/// that state taken at one rate is never restored into a kernel running at
+/// another ([`SnapshotError::SampleRateMismatch`]).
 pub trait SnapshotBlob {
     fn snapshot_byte_len(&self) -> usize;
     fn write_snapshot(&self, sample_rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError>;
     fn read_snapshot(&mut self, sample_rate: u32, src: &[u8]) -> Result<(), SnapshotError>;
 }
 
+/// Whether a kernel's output can still sound without new input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tail {
+    /// The block may hold sound, and later blocks may sound even with silent
+    /// input and no events (voices ringing, a reverb or delay tail).
+    Sounding,
+    /// The block is silent, and so is every later block for as long as the
+    /// inputs stay silent and no event arrives. Processing such a block would
+    /// leave every piece of state that affects later output as it is, so the
+    /// host may skip it. A kernel whose output depends on the transport
+    /// position alone (playback of rendered audio) never reports this.
+    Silent,
+}
+
+/// What a kernel reports about the block it just processed.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessStatus {
+    pub tail: Tail,
+    /// [`AudioKernel::latency_frames`] now returns a different value from
+    /// the one it returned before this block. The host re-reads every
+    /// kernel's latency and recompensates before its next block.
+    pub latency_changed: bool,
+}
+
+impl ProcessStatus {
+    pub const SOUNDING: Self = Self {
+        tail: Tail::Sounding,
+        latency_changed: false,
+    };
+    pub const SILENT: Self = Self {
+        tail: Tail::Silent,
+        latency_changed: false,
+    };
+    /// `SILENT` when `silent`, otherwise `SOUNDING`.
+    pub const fn silent_if(silent: bool) -> Self {
+        if silent { Self::SILENT } else { Self::SOUNDING }
+    }
+    /// The same status, also reporting a latency change when `changed`.
+    pub const fn with_latency_change(self, changed: bool) -> Self {
+        Self {
+            tail: self.tail,
+            latency_changed: self.latency_changed || changed,
+        }
+    }
+}
+
 /// Zero-allocation DSP node contract implemented by native synthesis/FX kernels
 /// and real-time plugin adapters.
+///
+/// The sample rate has one source: [`Self::reset`] (and the constructor that
+/// built the kernel). Hosts reset a kernel before processing at a new rate.
 pub trait AudioKernel: SnapshotBlob + Send {
     fn node_id(&self) -> NodeId;
+    /// Processing delay the host compensates for. A kernel whose latency
+    /// changes while processing says so through
+    /// [`ProcessStatus::latency_changed`]; after [`Self::reset`] or a
+    /// change made outside `process` (a plugin restart) the host re-reads it
+    /// unprompted.
     fn latency_frames(&self) -> u32 {
         0
     }
     fn horizon(&self) -> RenderHorizon;
+    /// Clears all state and sets the rate every later block runs at.
     fn reset(&mut self, sample_rate: u32);
     fn process(
         &mut self,
         transport: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
-    );
-}
-
-/// Fixed-capacity stack/arena bitmask for strip crossfades (`FadeMask<4>` = 256 strips,
-/// `FadeMask<8>` = 512 strips), eliminating v1's `1_u32 << index` / `1_u16 << (index + 1)`
-/// bitshift overflows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FadeMask<const WORDS: usize = 4> {
-    words: [u64; WORDS],
-}
-
-impl<const WORDS: usize> Default for FadeMask<WORDS> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const WORDS: usize> FadeMask<WORDS> {
-    pub const fn new() -> Self {
-        Self { words: [0; WORDS] }
-    }
-
-    pub const fn capacity(&self) -> usize {
-        WORDS * 64
-    }
-
-    pub fn clear(&mut self) {
-        self.words.fill(0);
-    }
-
-    pub fn set(&mut self, index: usize) -> bool {
-        let word = index / 64;
-        if let Some(slot) = self.words.get_mut(word) {
-            *slot |= 1_u64 << (index % 64);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn test(&self, index: usize) -> bool {
-        let word = index / 64;
-        self.words
-            .get(word)
-            .is_some_and(|w| (*w & (1_u64 << (index % 64))) != 0)
-    }
+    ) -> ProcessStatus;
 }
 
 /// Wait-free monotonic SPSC frame-ring cursor pair decoupling hardware audio callbacks
@@ -155,23 +178,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fade_mask_handles_96_and_255_strips_without_overflow() {
-        let mut mask: FadeMask<4> = FadeMask::new();
-        assert!(mask.set(0));
-        assert!(mask.set(31));
-        assert!(mask.set(32));
-        assert!(mask.set(95));
-        assert!(mask.set(255));
-        assert!(!mask.set(256));
-
-        assert!(mask.test(0));
-        assert!(mask.test(32));
-        assert!(mask.test(95));
-        assert!(mask.test(255));
-        assert!(!mask.test(94));
-    }
-
-    #[test]
     fn pcm_ring_cursors_never_block_on_underrun() {
         let ring = PcmRingCursors::new(1024);
         ring.commit_write(256);
@@ -182,24 +188,3 @@ mod tests {
 
 mod snapshot;
 pub use snapshot::{SnapshotReader, SnapshotWriter};
-
-pub fn apply_strip_crossfade<const WORDS: usize>(
-    audio: &mut AudioBlock<'_>,
-    strip: usize,
-    mask: &FadeMask<WORDS>,
-    fade_in: bool,
-) {
-    if !mask.test(strip) {
-        return;
-    }
-    for channel in &mut *audio.outputs {
-        for (i, sample) in channel[..audio.frames].iter_mut().enumerate() {
-            let t = if audio.frames == 1 {
-                1.0
-            } else {
-                i as f32 / (audio.frames - 1) as f32
-            };
-            *sample *= if fade_in { t } else { 1.0 - t };
-        }
-    }
-}

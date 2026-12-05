@@ -93,6 +93,11 @@ pub enum GraphError {
     },
     /// A range render's progress callback asked it to stop.
     Cancelled,
+    /// [`GraphExecutor::set_block_frames`] was given a block size outside
+    /// `1..=MAX_BLOCK_FRAMES`.
+    InvalidBlockFrames {
+        frames: usize,
+    },
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {

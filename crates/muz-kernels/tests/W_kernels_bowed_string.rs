@@ -73,7 +73,7 @@ fn play(k: &mut dyn AudioKernel, events: &[GestureEvent], frames: usize) -> Vec<
                 ..*e
             })
             .collect();
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: (b * BLOCK) as u64,
                 frames: BLOCK as u32,
@@ -86,7 +86,6 @@ fn play(k: &mut dyn AudioKernel, events: &[GestureEvent], frames: usize) -> Vec<
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: BLOCK,
-                sample_rate: RATE,
             },
         );
         out.extend(l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)));

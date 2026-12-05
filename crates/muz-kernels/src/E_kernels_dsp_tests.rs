@@ -52,7 +52,7 @@ pub(crate) fn render(
             })
             .collect();
         let [l, r] = &mut out;
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_tick: ScoreTick(0),
                 end_tick: ScoreTick(0),
@@ -64,7 +64,6 @@ pub(crate) fn render(
                 inputs: &[&left[start..start + n], &right[start..start + n]],
                 sidechain: &[],
                 outputs: &mut [&mut l[start..start + n], &mut r[start..start + n]],
-                sample_rate: RATE,
                 frames: n,
             },
         );

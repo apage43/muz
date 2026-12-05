@@ -75,7 +75,7 @@ fn samplers(dir: &Path) -> Vec<(&'static str, Box<dyn AudioKernel>)> {
 
 fn play(k: &mut dyn AudioKernel, frames: usize, events: &[GestureEvent]) -> Vec<f32> {
     let mut out = vec![0.; frames];
-    k.process(
+    let _ = k.process(
         TransportSlice {
             start_tick: ScoreTick(0),
             end_tick: ScoreTick(0),
@@ -88,7 +88,6 @@ fn play(k: &mut dyn AudioKernel, frames: usize, events: &[GestureEvent]) -> Vec<
             outputs: &mut [&mut out],
             sidechain: &[],
             frames,
-            sample_rate: RATE,
         },
     );
     assert!(out.iter().all(|y| y.is_finite()));

@@ -112,7 +112,7 @@ fn play(k: &mut dyn AudioKernel, events: &[GestureEvent], frames: usize) -> [Vec
                 ..*e
             })
             .collect();
-        k.process(
+        let _ = k.process(
             TransportSlice {
                 start_frame: (b * BLOCK) as u64,
                 frames: BLOCK as u32,
@@ -125,7 +125,6 @@ fn play(k: &mut dyn AudioKernel, events: &[GestureEvent], frames: usize) -> [Vec
                 sidechain: &[],
                 outputs: &mut [&mut l, &mut r],
                 frames: BLOCK,
-                sample_rate: RATE,
             },
         );
         out[0].extend(l);
@@ -641,7 +640,7 @@ fn W_kernels_sfz_layouts_restore_from_a_snapshot_exactly() {
         for b in 8..16 {
             let mut l = vec![0.; BLOCK];
             let mut r = vec![0.; BLOCK];
-            second.process(
+            let _ = second.process(
                 TransportSlice {
                     start_frame: (b * BLOCK) as u64,
                     frames: BLOCK as u32,
@@ -654,7 +653,6 @@ fn W_kernels_sfz_layouts_restore_from_a_snapshot_exactly() {
                     sidechain: &[],
                     outputs: &mut [&mut l, &mut r],
                     frames: BLOCK,
-                    sample_rate: RATE,
                 },
             );
             tail[0].extend(l);

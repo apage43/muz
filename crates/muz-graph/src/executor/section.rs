@@ -15,10 +15,12 @@ use std::ops::Range;
 
 /// Tail chunks start at the range end and are this long, as a full render's.
 const TAIL_CHUNK: u64 = 4096;
-/// Discarded prefix audio is rendered in pieces of at most this many frames.
+/// Discarded prefix audio is rendered in pieces of about this many frames
+/// (rounded up to a multiple of the block size).
 const PREFIX_CHUNK: u64 = 1 << 20;
-/// With a progress callback, rendering stops to report at least this often
-/// (a multiple of the block size, and long enough for the parallel pipeline).
+/// With a progress callback, rendering stops to report about this often
+/// (rounded up to a multiple of the block size; long enough for the parallel
+/// pipeline).
 const PROGRESS_CHUNK: u64 = 1 << 16;
 const MAGIC: &[u8; 8] = b"MZCKPT01";
 
@@ -203,8 +205,13 @@ struct Writer<'a> {
     enabled: bool,
 }
 
-fn block_floor(frame: u64) -> u64 {
-    frame - frame % BLOCK as u64
+fn block_floor(frame: u64, block: usize) -> u64 {
+    frame - frame % block as u64
+}
+
+/// `frames` rounded up to a whole number of blocks.
+fn whole_blocks(frames: u64, block: usize) -> u64 {
+    frames.div_ceil(block as u64).saturating_mul(block as u64)
 }
 
 impl GraphExecutor {
@@ -239,7 +246,7 @@ impl GraphExecutor {
         check_range(&request.range)?;
         self.clear_live_overrides();
         self.reset_all(rate);
-        let body_from = block_floor(request.range.start);
+        let body_from = block_floor(request.range.start, self.block_frames);
         let mut issues = Vec::new();
         let mut writer = None;
         if let Some(store) = store {
@@ -303,11 +310,7 @@ impl GraphExecutor {
         }
         let mut cuts = BTreeSet::new();
         if let Some(writer) = &writer {
-            let interval = writer
-                .store
-                .interval_frames(rate)
-                .div_ceil(BLOCK as u64)
-                .saturating_mul(BLOCK as u64);
+            let interval = whole_blocks(writer.store.interval_frames(rate), self.block_frames);
             if let Some(index) = position.checked_div(interval) {
                 let mut at = (index + 1).saturating_mul(interval);
                 while at < request.range.end {
@@ -316,7 +319,7 @@ impl GraphExecutor {
                 }
             }
             cuts.insert(body_from);
-            cuts.insert(block_floor(request.range.end));
+            cuts.insert(block_floor(request.range.end, self.block_frames));
             cuts.retain(|&at| at > position);
         }
         let mut render = self.render_range(schedule, rate, request, position, cuts, writer)?;
@@ -341,7 +344,10 @@ impl GraphExecutor {
         check_range(&request.range)?;
         self.clear_live_overrides();
         self.reset_all(rate);
-        let from = block_floor(request.range.start.saturating_sub(pre_roll_frames));
+        let from = block_floor(
+            request.range.start.saturating_sub(pre_roll_frames),
+            self.block_frames,
+        );
         let mut render = self.render_range(schedule, rate, request, from, BTreeSet::new(), None)?;
         render.start = RangeStart::Preview { from_frame: from };
         Ok(render)
@@ -366,17 +372,19 @@ impl GraphExecutor {
             node_captures,
             progress,
         } = request;
-        let body_from = block_floor(range.start).max(position);
+        let body_from = block_floor(range.start, self.block_frames).max(position);
+        let progress_chunk = whole_blocks(PROGRESS_CHUNK, self.block_frames);
+        let prefix_chunk = whole_blocks(PREFIX_CHUNK, self.block_frames);
         let mut issues = Vec::new();
         let mut written = 0;
         let mut stops = cuts.clone();
         stops.insert(body_from);
         stops.insert(range.end);
         if progress.is_some() {
-            let mut at = (position / PROGRESS_CHUNK + 1) * PROGRESS_CHUNK;
+            let mut at = (position / progress_chunk + 1) * progress_chunk;
             while at < range.end {
                 stops.insert(at);
-                at += PROGRESS_CHUNK;
+                at += progress_chunk;
             }
         }
         stops.retain(|&at| at > position);
@@ -393,7 +401,7 @@ impl GraphExecutor {
         for stop in stops {
             if stop <= body_from {
                 while position < stop {
-                    let to = stop.min(position.saturating_add(PREFIX_CHUNK));
+                    let to = stop.min(position.saturating_add(prefix_chunk));
                     self.try_render_scheduled(schedule, rate, position, (to - position) as usize)?;
                     position = to;
                 }
@@ -576,7 +584,7 @@ impl GraphExecutor {
         hash.update(b"muz-graph-checkpoint-v1");
         hash.update(salt.to_le_bytes());
         hash.update(rate.to_le_bytes());
-        hash.update((BLOCK as u64).to_le_bytes());
+        hash.update((self.block_frames as u64).to_le_bytes());
         hash.update(self.total_latency.to_le_bytes());
         for slot in &self.slots {
             hash.update(slot.id.0.to_le_bytes());
