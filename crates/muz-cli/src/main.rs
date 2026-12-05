@@ -562,9 +562,12 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         // Build every device once, as the render would: a missing external
         // asset is a warning, any other device that cannot be built an error.
         let (kernel_errors, kernel_warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
-            cli_kernels::kernel_diagnostics(&ws, &topo, DEFAULT_SAMPLE_RATE, |dev| {
-                is_external_plugin_device(dev)
-            })
+            cli_kernels::kernel_diagnostics(
+                &ws,
+                &topo,
+                DEFAULT_SAMPLE_RATE,
+                is_external_plugin_device,
+            )
             .into_iter()
             .partition(|d| d.severity == DiagnosticSeverity::Error);
         compile_warnings.extend(kernel_warnings);
