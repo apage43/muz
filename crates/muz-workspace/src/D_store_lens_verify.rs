@@ -277,3 +277,34 @@ fn an_anchor_file_with_syntax_errors_is_refused_with_its_diagnostics() -> Result
     assert!(err.to_string().contains(&first.code), "{err}");
     Ok(())
 }
+
+#[test]
+fn rebase_conflicts_say_why_they_did_not_resolve() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let piece = "piece p\nform a:1\npart lead in a : Poly { score { | c4:w | } }\n\
+track lead_trk = lead -> synth.studio() -> master @ -3dB\n";
+    fs::write(root.join("piece.mz"), piece)?;
+    let store = CollaborationStore::open(root)?;
+    let stale = record(root, &store, vec![param("lead_trk", "gain_db", -3.0, -4.0)])?;
+    let gone = record(root, &store, vec![param("ghost_trk", "gain_db", 0.0, -1.0)])?;
+    store.stage_change(&stale)?;
+    store.stage_change(&gone)?;
+    // The fader moves underneath the staged record.
+    fs::write(root.join("piece.mz"), piece.replace("@ -3dB", "@ -6dB"))?;
+    let (rebased, conflicts) = store.rebase_changes_explained(&compute_mz_tree_digest(root)?)?;
+    assert!(rebased.is_empty());
+    let reasons: Vec<(&str, &StoreError)> = conflicts
+        .iter()
+        .map(|(id, e)| (id.as_str(), store_error(e)))
+        .collect();
+    assert!(
+        matches!(reasons[0], (id, StoreError::Param { source: LensEditError::StaleFromValue { current, .. }, .. }) if id == stale.ulid && (*current + 6.0).abs() < 1e-6),
+        "{reasons:?}"
+    );
+    assert!(
+        matches!(reasons[1], (id, StoreError::MissingAnchor { anchor }) if id == gone.ulid && anchor == "ghost_trk"),
+        "{reasons:?}"
+    );
+    Ok(())
+}

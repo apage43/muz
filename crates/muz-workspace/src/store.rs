@@ -1125,8 +1125,19 @@ impl CollaborationStore {
 
     /// Re-stage every staged change that no longer matches the current tree against
     /// `new_tree_digest`: changes that still resolve get a new record (the old one becomes
-    /// superseded by it); the rest are reported as conflicts and left staged.
+    /// superseded by it); the rest are reported as conflicts and left staged. See
+    /// [`Self::rebase_changes_explained`] for why each conflict did not resolve.
     pub fn rebase_changes(&self, new_tree_digest: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let (rebased, conflicts) = self.rebase_changes_explained(new_tree_digest)?;
+        Ok((rebased, conflicts.into_iter().map(|(id, _)| id).collect()))
+    }
+
+    /// [`Self::rebase_changes`], with each conflict paired with the error that stopped it from
+    /// resolving against the current tree (usually a [`StoreError`]).
+    pub fn rebase_changes_explained(
+        &self,
+        new_tree_digest: &str,
+    ) -> Result<(Vec<String>, Vec<(String, anyhow::Error)>)> {
         let _lock = self.lock()?;
         let files = tree(&self.root)?;
         ensure!(
@@ -1146,8 +1157,8 @@ impl CollaborationStore {
             {
                 continue;
             }
-            if self.resolve(&files, &change).is_err() {
-                conflicts.push(change.ulid);
+            if let Err(reason) = self.resolve(&files, &change) {
+                conflicts.push((change.ulid, reason));
                 continue;
             }
             let new_id = generate_ulid();
