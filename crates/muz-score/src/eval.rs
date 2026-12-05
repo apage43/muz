@@ -836,6 +836,8 @@ pub struct ClosureVal {
     pub body: ClosureBody,
     pub captured: BTreeMap<String, Value>,
     pub module_key: String,
+    /// The declared return type of a `fn`, checked against each result.
+    pub return_ty: Option<TypeRef>,
 }
 
 #[derive(Clone, Debug)]
@@ -885,6 +887,24 @@ impl Value {
             body,
             captured,
             module_key,
+            return_ty: None,
+        }))
+    }
+
+    /// A `fn` declaration: a closure whose results are checked against its
+    /// declared return type (`fn f(x): Freq = x` called with `3s` is an error).
+    pub fn function(
+        params: Vec<ParamDecl>,
+        body: ClosureBody,
+        module_key: String,
+        return_ty: Option<TypeRef>,
+    ) -> Self {
+        Self::Closure(Rc::new(ClosureVal {
+            params,
+            body,
+            captured: BTreeMap::new(),
+            module_key,
+            return_ty,
         }))
     }
 
@@ -2538,12 +2558,17 @@ impl Evaluator {
             }
             call_locals.insert(p.name.name.clone(), val);
         }
-        match &cl.body {
+        let result = match &cl.body {
             ClosureBody::Expr(e) => self.eval_expr(e, &call_locals),
             ClosureBody::Block { stmts, tail } => {
                 self.eval_block(stmts, tail.as_deref(), &call_locals)
             }
+        }?;
+        let returned = format!("{callee_name}(...)");
+        if let Some(kind) = annotation_mismatch(&returned, cl.return_ty.as_ref(), &result) {
+            return self.fail(kind);
         }
+        Ok(result)
     }
 
     fn eval_method(

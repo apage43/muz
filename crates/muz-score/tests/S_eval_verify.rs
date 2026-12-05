@@ -338,3 +338,23 @@ fn conditions_are_true_or_false_not_truthy() {
         Value::List(xs) if xs.len() == 2
     ));
 }
+
+#[test]
+fn a_declared_return_type_is_checked_at_run_time() {
+    // The static checker cannot see through a parameter.
+    let error = failure("fn g(x): Freq = x\nlet y = g(3s)");
+    assert_eq!(error.code(), Some("E0350"), "{}", error.message);
+    assert!(
+        error.message.contains("`g(...)` is declared `Freq`"),
+        "{}",
+        error.message
+    );
+    assert_eq!(num("fn g(x): Freq = x\nlet y = g(3Hz)"), (3.0, DimHint::Hz));
+    assert_eq!(num("fn g(x): Freq = x\nlet y = g(3)"), (3.0, DimHint::None));
+    let errors = compile_errors("fn g(x): Pattern = x\nlet y = g(3)\n");
+    assert!(
+        messages(&errors).contains("declared `Pattern`"),
+        "{}",
+        messages(&errors)
+    );
+}

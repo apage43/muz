@@ -653,14 +653,14 @@ fn compile_loaded_sources_with_imports(
         // Bind all `fn` declarations upfront so mutual recursion and forward calls work within a module!
         for item in &analysis.ast.items {
             if let Item::Fn(fd) = item {
-                let closure = Value::closure(
+                let closure = Value::function(
                     fd.params.clone(),
                     ClosureBody::Block {
                         stmts: fd.body.clone(),
                         tail: fd.tail.clone(),
                     },
-                    BTreeMap::new(),
                     mod_key.clone(),
+                    fd.return_ty.clone(),
                 );
                 eval.module_env_mut(&mod_key)
                     .insert(fd.name.name.clone(), closure);

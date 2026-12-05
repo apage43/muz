@@ -27,11 +27,11 @@ fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
                 stmts: fd.body.clone(),
                 tail: fd.tail.clone(),
             };
-            let closure = Value::closure(
+            let closure = Value::function(
                 fd.params.clone(),
                 body,
-                BTreeMap::new(),
                 "probe.mz".to_owned(),
+                fd.return_ty.clone(),
             );
             eval.module_env_mut("probe.mz")
                 .insert(fd.name.name.clone(), closure);

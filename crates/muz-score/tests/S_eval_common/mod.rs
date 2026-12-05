@@ -5,7 +5,6 @@ use muz_score::eval::{ClosureBody, EvalError, EvalErrorKind, Evaluator, Value};
 use muz_score::{CompiledWorkspace, compile_source_str};
 use muz_syntax::Item;
 use muz_types::{Diagnostic, DiagnosticSeverity, ParamIdx};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const HEAD: &str = "piece boundaries\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:2\n";
@@ -25,11 +24,11 @@ pub fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
                 stmts: fd.body.clone(),
                 tail: fd.tail.clone(),
             };
-            let closure = Value::closure(
+            let closure = Value::function(
                 fd.params.clone(),
                 body,
-                BTreeMap::new(),
                 "probe.mz".to_owned(),
+                fd.return_ty.clone(),
             );
             eval.module_env_mut("probe.mz")
                 .insert(fd.name.name.clone(), closure);
