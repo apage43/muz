@@ -31,11 +31,12 @@ pub enum TailPolicy {
     None,
     /// Exactly `frames` more frames.
     Fixed { frames: u64 },
-    /// Up to `max_frames` more frames, stopping once master and every
-    /// requested stem and node capture have stayed below `peak` for
-    /// `quiet_frames` consecutive frames. Frames before timeline frame
-    /// `quiet_from` (the last scheduled event, typically) never count as
-    /// quiet. The stopping frame itself is kept.
+    /// Up to `max_frames` more frames, stopping once master has stayed
+    /// below `peak` for `quiet_frames` consecutive frames. Frames before
+    /// timeline frame `quiet_from` (the last scheduled event, typically)
+    /// never count as quiet. The stopping frame itself is kept. Only master
+    /// decides: requested stems and node captures are cut to the same
+    /// length, so asking for them never changes the length of master.
     UntilSilent {
         max_frames: u64,
         quiet_from: u64,
@@ -180,13 +181,10 @@ impl Pcm {
             .flat_map(|n| n.values_mut())
             .for_each(trim);
     }
+    /// Whether master is below `peak` at frame `i`.
     fn quiet_at(&self, i: usize, peak: f32) -> bool {
-        let below = |(l, r): &StereoBuffer| {
-            l.get(i).is_none_or(|x| x.abs() < peak) && r.get(i).is_none_or(|x| x.abs() < peak)
-        };
-        below(&self.master)
-            && self.stems.iter().flat_map(|s| s.values()).all(below)
-            && self.nodes.iter().flat_map(|n| n.values()).all(below)
+        let (l, r) = &self.master;
+        l.get(i).is_none_or(|x| x.abs() < peak) && r.get(i).is_none_or(|x| x.abs() < peak)
     }
 }
 

@@ -385,3 +385,67 @@ fn X_kernels_the_last_section_ends_on_the_form_end_frame() {
     assert_eq!(muz_graph::ceil_frame(1.5 / f64::from(RATE), RATE), 2);
     assert_eq!(muz_graph::ceil_frame(2. / f64::from(RATE), RATE), 2);
 }
+
+/// A constant source behind a fader at zero gain: master is silent while the
+/// source node keeps sounding.
+fn hidden_drone() -> (SessionTopology, GraphExecutor) {
+    let mut s = Session::new();
+    let source = s.instrument(Ramp(NodeId(1)));
+    let fader = s.effect(Gain {
+        id: NodeId(2),
+        gain: 0.,
+    });
+    let bus = s.effect(Pass(NodeId(3)));
+    s.track("t", source, &[fader], Some(bus));
+    s.master(bus, &[]);
+    s.build()
+}
+
+/// The tail length is decided by master alone, so a render that also
+/// captures stems and nodes (`mz check --audio`) is as long as one that asks
+/// for master only (`mz render`).
+#[test]
+fn X_kernels_captures_do_not_change_where_the_tail_stops() {
+    let (topo, mut exec) = hidden_drone();
+    let schedule = GestureSchedule::new(&topo.automations, &topo.spine, RATE);
+    let range = 0..u64::from(RATE);
+    let tail = muz_graph::TailPolicy::UntilSilent {
+        max_frames: 4 * u64::from(RATE),
+        quiet_from: 0,
+        quiet_frames: u64::from(RATE) / 2,
+        peak: 0.000_031_622_777,
+    };
+    let master_only = exec
+        .render_exact(
+            &schedule,
+            RATE,
+            RangeRequest::new(range.clone()).tail(tail),
+            None,
+        )
+        .unwrap();
+    assert_eq!(master_only.tail_frames, u64::from(RATE) / 2);
+
+    let (_, mut exec) = hidden_drone();
+    let mut stems = BTreeMap::new();
+    let mut nodes = BTreeMap::from([(NodeId(1), Default::default())]);
+    let captured = exec
+        .render_exact(
+            &schedule,
+            RATE,
+            RangeRequest::new(range.clone())
+                .tail(tail)
+                .stems(&mut stems)
+                .node_captures(&mut nodes),
+            None,
+        )
+        .unwrap();
+    assert_eq!(captured.tail_frames, master_only.tail_frames);
+    assert!(captured.master == master_only.master);
+    let length = master_only.master.0.len();
+    assert_eq!(nodes[&NodeId(1)].0.len(), length);
+    assert!(
+        nodes[&NodeId(1)].0[length - 1].abs() > 0.1,
+        "the source still sounds"
+    );
+    assert_eq!(stems["t"].0.len(), length);
+}
