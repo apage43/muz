@@ -453,6 +453,10 @@ fn write_gestures(
                     report.dropped("gesture.cc_invalid", part_id);
                     continue;
                 }
+                if cc == HIRES_VELOCITY_CC {
+                    // Receivers read it as the next note's velocity LSB.
+                    report.approximated("gesture.cc_reserved", part_id);
+                }
                 let at = place(spine, gesture.at, gesture.at_s, report, part_id);
                 let source = f64::from(value);
                 if !source.is_finite() || !(0.0..=1.0).contains(&source) {

@@ -13,6 +13,40 @@ use std::collections::BTreeMap;
 
 type Elements = Vec<(String, BTreeMap<String, String>)>;
 
+#[test]
+fn smf_reports_controller_resolution_and_reserved_controllers() {
+    let ws = compile(
+        r#"piece cc_probe
+meter 4/4
+tempo 120bpm
+key C major
+form a:1
+
+part keys in a : Poly {
+  score {
+    | c4:q@cc(1, 0.5) e4:q@cc(88, 1.0) g4:q@cc(7, 1.0) c5:q |
+  }
+}
+
+track keys_trk = keys -> synth.studio () -> master @ -3dB
+"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("cc.mid");
+    let report =
+        export_smf_performed(&ws.topology, &ws.parts, &ws.part_performance, &out, false).unwrap();
+    let codes: Vec<_> = report.non_exact().iter().map(|i| i.code.as_str()).collect();
+    assert_eq!(codes, ["gesture.cc_quantized", "gesture.cc_reserved"]);
+    let import = read_smf_file(&out).unwrap();
+    let controls: Vec<_> = import.tracks[1]
+        .controls
+        .iter()
+        .map(|c| (c.cc, (c.value * 127.0).round() as u8))
+        .collect();
+    // CC 88 reads back as a velocity prefix, hence the reported conflict.
+    assert_eq!(controls, [(1, 64), (7, 127)]);
+}
+
 fn compile(source: &str) -> CompiledWorkspace {
     compile_source_str("probe.mz", source).expect("fixture compiles")
 }

@@ -50,6 +50,8 @@ pub struct SmfTrack {
     pub name: Option<String>,
     /// Sorted by `(start, key)`.
     pub notes: Vec<SmfNote>,
+    /// Controllers in file order, except CC 88, which is read as the High
+    /// Resolution Velocity Prefix of the following note-on.
     pub controls: Vec<SmfControl>,
     pub pitch_bends: Vec<SmfPitchBend>,
 }
@@ -289,7 +291,11 @@ pub fn read_smf(bytes: &[u8]) -> Result<SmfImport, SmfReadError> {
                         MidiMessage::Controller { controller, value } => {
                             let (cc, value) = (controller.as_int(), value.as_int());
                             match cc {
-                                HIRES_VELOCITY_CC => state.velocity_lsb = Some(value),
+                                HIRES_VELOCITY_CC => {
+                                    // Part of the next note's velocity, not a control.
+                                    state.velocity_lsb = Some(value);
+                                    continue;
+                                }
                                 101 => state.rpn.0 = value,
                                 100 => state.rpn.1 = value,
                                 6 if state.rpn == (0, 0) => state.bend_range = f32::from(value),
