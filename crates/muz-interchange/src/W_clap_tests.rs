@@ -20,7 +20,7 @@ type Elements = Vec<(String, BTreeMap<String, String>)>;
 fn export(ws: &CompiledWorkspace) -> (FidelityReport, Elements) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("x.dawproject");
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,

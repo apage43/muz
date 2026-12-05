@@ -35,8 +35,7 @@ track keys_trk = keys -> synth.studio () -> master @ -3dB
     );
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("cc.mid");
-    let report =
-        export_smf_performed(&ws.topology, &ws.parts, &ws.part_performance, &out, false).unwrap();
+    let report = export_smf(&ws.topology, &ws.parts, &ws.part_performance, &out, false).unwrap();
     let codes: Vec<_> = report.non_exact().iter().map(|i| i.code.as_str()).collect();
     assert_eq!(codes, ["gesture.cc_quantized", "gesture.cc_reserved"]);
     let import = read_smf_file(&out).unwrap();
@@ -185,7 +184,7 @@ fn dawproject_notes_follow_the_performed_timeline() {
     let ws = compile(PERFORMED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("performed.dawproject");
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -238,7 +237,7 @@ fn dawproject_carries_pedal_and_vibrato_gestures() {
     let ws = compile(PERFORMED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("gestures.dawproject");
-    export_dawproject_performed(
+    export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -303,8 +302,7 @@ fn smf_notes_and_gestures_follow_the_performed_timeline() {
     let ws = compile(PERFORMED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("performed.mid");
-    let report =
-        export_smf_performed(&ws.topology, &ws.parts, &ws.part_performance, &out, false).unwrap();
+    let report = export_smf(&ws.topology, &ws.parts, &ws.part_performance, &out, false).unwrap();
     // Neither quantisation nor velocity resolution loses anything here.
     assert!(
         report.issues.iter().all(|i| !matches!(
@@ -427,9 +425,9 @@ track keys_trk = keys -> synth.studio () -> master @ -3dB
     for name in ["ks.dawproject", "ks.mid"] {
         let out = dir.path().join(name);
         let result = if name.ends_with(".mid") {
-            export_smf_performed(&ws.topology, &ws.parts, &ws.part_performance, &out, true)
+            export_smf(&ws.topology, &ws.parts, &ws.part_performance, &out, true)
         } else {
-            export_dawproject_performed(
+            export_dawproject(
                 &ws.topology,
                 &ws.parts,
                 &ws.part_performance,
@@ -463,7 +461,7 @@ fn smf_strict_is_satisfiable_and_the_graph_is_listed_outside_the_format() {
 
     // Only a master bus: nothing to report at all.
     let empty = compile("piece empty\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:2\n");
-    let report = export_smf_performed(
+    let report = export_smf(
         &empty.topology,
         &empty.parts,
         &empty.part_performance,
@@ -502,8 +500,7 @@ track keys_trk = keys -> synth.studio () -> master @ -3dB
 track perc_trk = perc -> synth.studio () -> [reverb()] -> master @ -6dB
 "#,
     );
-    let report =
-        export_smf_performed(&ws.topology, &ws.parts, &ws.part_performance, &out, true).unwrap();
+    let report = export_smf(&ws.topology, &ws.parts, &ws.part_performance, &out, true).unwrap();
     assert!(report.passes_strict(), "{report:?}");
     let outside = |code: &str, path: &str| {
         report
@@ -690,7 +687,7 @@ fn dawproject_pans_once_and_exports_aux_sends() {
     let ws = compile(ROUTED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("routed.dawproject");
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -759,7 +756,7 @@ track bass_trk = bass -> synth.studio () -> [vst3("/nonexistent/FakeFx.vst3", {}
     );
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("ext.dawproject");
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -820,7 +817,7 @@ fn external_plugin_state_and_native_parameters_travel() {
         ..Default::default()
     }));
     let out = dir.path().join("state.dawproject");
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -858,7 +855,7 @@ fn external_plugin_state_and_native_parameters_travel() {
 
     // A missing state file is a reported loss, not a silent default.
     std::fs::remove_file(&state_file).unwrap();
-    let Err(InterchangeError::StrictFidelityRejected(report)) = export_dawproject_performed(
+    let Err(InterchangeError::StrictFidelityRejected(report)) = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,
@@ -910,7 +907,7 @@ fn dawproject_embeds_stems_and_multi_point_automation() {
     let stems = AudioStems::from([("keys_trk".to_owned(), (48_000, vec![0.5; 8], vec![0.5; 8]))]);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("stems.dawproject");
-    export_dawproject_performed(
+    export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,

@@ -37,7 +37,7 @@ type Stems = AudioStems;
 /// Sample rate whose frame grid automation breakpoints are rendered on.
 const AUTOMATION_RATE: u32 = 48_000;
 
-/// Options for [`export_dawproject_performed`].
+/// Options for [`export_dawproject`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DawProjectOptions<'a> {
     /// Reject the export, writing nothing, on any non-`Exact` record.
@@ -1677,33 +1677,11 @@ fn stem_wav(rate: u32, left: &[f32], right: &[f32]) -> Result<Vec<u8>, Interchan
     Ok(bytes.into_inner())
 }
 
-/// Exports a session as a `.dawproject` archive without performance data.
-/// Equivalent to [`export_dawproject_performed`] with no part carrying `with`
-/// modifiers, gestures or expression.
-pub fn export_dawproject(
-    topology: &SessionTopology,
-    parts: &BTreeMap<String, PartScore>,
-    audio_stems: &BTreeMap<String, (u32, Vec<f32>, Vec<f32>)>,
-    out_zip_path: &Path,
-    strict: bool,
-) -> Result<FidelityReport, InterchangeError> {
-    export_dawproject_performed(
-        topology,
-        parts,
-        &BTreeMap::new(),
-        &DawProjectOptions {
-            strict,
-            audio_stems: Some(audio_stems),
-        },
-        out_zip_path,
-    )
-}
-
 /// Exports the performed session as a `.dawproject` archive. `performance` is
 /// the compiled workspace's per-part performance table. With
 /// `options.strict`, any non-`Exact` fidelity record rejects the export before
 /// anything is written.
-pub fn export_dawproject_performed(
+pub fn export_dawproject(
     topology: &SessionTopology,
     parts: &BTreeMap<String, PartScore>,
     performance: &BTreeMap<String, PartPerformanceData>,

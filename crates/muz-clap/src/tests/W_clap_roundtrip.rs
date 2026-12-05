@@ -4,7 +4,7 @@
 
 use super::{RawEvent, raw_event};
 use crate::{plugin::translate, *};
-use muz_interchange::{DawProjectOptions, export_dawproject_performed};
+use muz_interchange::{DawProjectOptions, export_dawproject};
 use muz_kernels::instantiate_kernel;
 use muz_perform::{lower_part_performed, lower_performed_to_gestures};
 use muz_rt::AudioBlock;
@@ -368,7 +368,7 @@ fn replay(
         strict,
         ..DawProjectOptions::default()
     };
-    let report = export_dawproject_performed(
+    let report = export_dawproject(
         &ws.topology,
         &ws.parts,
         &ws.part_performance,

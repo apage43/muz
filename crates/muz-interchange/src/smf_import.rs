@@ -3,7 +3,7 @@
 //! language layer can turn into a pattern (for example a desk-recorded take
 //! referenced by `asset x = "takes/....mid"`).
 //!
-//! Reads what [`crate::export_smf_performed`] writes: the High Resolution
+//! Reads what [`crate::export_smf`] writes: the High Resolution
 //! Velocity Prefix (CC 88) and the pitch-bend range set with RPN 0.
 
 use crate::smf::HIRES_VELOCITY_CC;

@@ -31,15 +31,13 @@ pub mod smf_import;
 #[cfg(test)]
 mod tests;
 
-pub use dawproject::{
-    AudioStems, DawProjectOptions, export_dawproject, export_dawproject_performed,
-};
+pub use dawproject::{AudioStems, DawProjectOptions, export_dawproject};
 pub use device_state::{
     DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError, MUZ2_FX_PLUGIN_ID,
     MUZ2_INSTRUMENT_PLUGIN_ID, MUZ2_PITCH_BEND_RANGE_SEMITONES, MUZ2_RESERVED_CONTROLLERS,
     NATIVE_DEVICE_TYPE_IDS, muz2_tuning_is_lane,
 };
-pub use smf::{SMF_TICKS_PER_BEAT, export_smf, export_smf_performed};
+pub use smf::{SMF_TICKS_PER_BEAT, export_smf};
 pub use smf_import::{
     SmfControl, SmfImport, SmfMeter, SmfNote, SmfPitchBend, SmfReadError, SmfReadIssue, SmfTempo,
     SmfTrack, read_smf, read_smf_file,
