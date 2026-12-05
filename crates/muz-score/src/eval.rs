@@ -5723,23 +5723,7 @@ fn value_to_key(v: &Value) -> String {
 }
 
 pub fn default_drum_midi(name: &str) -> f64 {
-    match name.to_ascii_lowercase().as_str() {
-        "kick" | "bd" | "bass_drum" => 36.0,
-        "rim" | "sidestick" | "rimshot" => 37.0,
-        "snare" | "sd" => 38.0,
-        "clap" | "handclap" => 39.0,
-        "low_tom" | "tom_low" | "floor_tom" | "ftom" => 41.0,
-        "hat" | "hh" | "chh" | "closed_hat" | "hihat" => 42.0,
-        "mid_tom" | "tom_mid" | "tom2" => 45.0,
-        "open_hat" | "ohh" | "open_hihat" => 46.0,
-        "high_tom" | "tom_high" | "tom1" => 48.0,
-        "crash" | "crash1" => 49.0,
-        "ride" | "ride1" => 51.0,
-        "bell" | "ride_bell" => 53.0,
-        "splash" => 55.0,
-        "cowbell" => 56.0,
-        _ => 60.0,
-    }
+    crate::score_lower::drum_lane_midi(name).unwrap_or(60.0)
 }
 
 pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {

@@ -272,7 +272,7 @@ pub(crate) fn unknown_drum_lane(name: &str) -> BindIssue {
 /// beat count (subdivisions, tuplets of every beat) or a divisor of it.
 pub fn drum_steps_fit(steps: usize, meter: Meter) -> bool {
     let beats = meter.beats.max(1) as usize;
-    steps > 0 && (steps % beats == 0 || beats % steps == 0)
+    steps > 0 && (steps.is_multiple_of(beats) || beats.is_multiple_of(steps))
 }
 
 /// Pitch of a `^n` degree note over `chord`; see the module documentation.
