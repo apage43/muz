@@ -8,7 +8,7 @@
 
 mod live_chase;
 mod profile;
-use live_chase::{ChaseContext, LiveChase, catch_up, score_events};
+use live_chase::{ChaseContext, LiveChase, catch_up, live_param_events, score_events};
 pub use live_chase::{LIVE_CHECKPOINT_BUDGET_BYTES, LIVE_CHECKPOINT_INTERVAL_SECS};
 pub use profile::{DeskBlockProfile, profile_workspace};
 
@@ -1685,6 +1685,9 @@ struct EngineWorker {
     /// Time every node of every block (the headless profiler), not one block in
     /// [`NODE_CPU_SAMPLE_BLOCKS`].
     profile_nodes: bool,
+    /// Device parameters moved live (desk knobs) in this revision. Saved states and resets
+    /// may predate them, so they are set again after every catch-up or reset.
+    live_params: BTreeMap<(NodeId, ParamIdx), f32>,
     audition_cache: AuditionCache,
     warm_next: Option<u64>,
     warm_completed: Option<u64>,
@@ -1758,6 +1761,7 @@ impl EngineWorker {
             staged: None,
             blocks_rendered: 0,
             profile_nodes: false,
+            live_params: BTreeMap::new(),
             audition_cache: AuditionCache::default(),
             warm_next: None,
             warm_completed: None,
@@ -1953,6 +1957,7 @@ impl EngineWorker {
         self.restart_slots = prep.restart_slots;
         self.strip_nodes = prep.strip_nodes;
         self.live = live;
+        self.live_params.clear();
         self.update_loop_frames();
 
         self.smooth_node_cpu = self
@@ -2073,6 +2078,7 @@ impl EngineWorker {
             schedule: &self.schedule,
             score_muted: &self.score_muted_nodes,
             mix: &self.mix_overrides,
+            live_params: &self.live_params,
             sample_rate: self.sample_rate,
         };
         let result = catch_up(
@@ -2120,10 +2126,12 @@ impl EngineWorker {
         let result = match prep.executor.as_mut() {
             Some(exec) => {
                 prep.audition_cache.set_transport_active(true);
+                // Knob moves belong to the revision they were made on.
                 let cx = ChaseContext {
                     schedule: &prep.schedule,
                     score_muted: &self.score_muted_nodes,
                     mix: &self.mix_overrides,
+                    live_params: &BTreeMap::new(),
                     sample_rate: self.sample_rate,
                 };
                 catch_up(exec, live, &cx, target, Some(Instant::now() + budget))
@@ -2434,6 +2442,7 @@ impl EngineWorker {
                     .and_then(|d| d.spec.params.iter().find(|p| p.index == param))
                     .map(|p| p.scale);
                 let kind = live_param_gesture(scale, param, value, self.sample_rate);
+                self.live_params.insert((node_id, param), value);
                 // While paused, keep rendering until the glide has landed so it does not
                 // finish audibly at the next start.
                 let glide_frames = match kind {
@@ -2780,6 +2789,7 @@ impl EngineWorker {
                     exec.reset_all(sample_rate);
                 }
                 self.live.lose_position();
+                self.live.params_due = true;
             }
             let Some(exec) = self.executor.as_mut() else {
                 return;
@@ -2798,6 +2808,8 @@ impl EngineWorker {
             let pending = &self.pending_gestures;
             let score_muted = &self.score_muted_nodes;
             let replay_ref = self.noodle_replay.as_ref();
+            let live_params =
+                std::mem::take(&mut self.live.params_due).then_some(&self.live_params);
             let sample_cpu =
                 self.profile_nodes || self.blocks_rendered.is_multiple_of(NODE_CPU_SAMPLE_BLOCKS);
             self.blocks_rendered += 1;
@@ -2813,6 +2825,9 @@ impl EngineWorker {
                 |node_id, slice, out_events| {
                     if playing {
                         score_events(schedule, score_muted, node_id, slice, out_events);
+                    }
+                    if let Some(params) = live_params {
+                        live_param_events(params, node_id, out_events);
                     }
                     // Live input is played now, in whatever slice the node is on.
                     let last = slice.frames.saturating_sub(1) as u64;

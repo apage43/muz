@@ -451,3 +451,55 @@ track td = d -> synth.studio() -> master @ -6.0dB
         assert!(flushing);
     }
 }
+
+#[test]
+fn X_desk_a_knob_moved_live_survives_a_seek() {
+    let src = r#"piece desk_live_knob
+meter 4/4
+tempo 120bpm
+key C major
+form a:2
+
+patch hold() : Instrument {
+  node env = env.adsr(0ms, 1ms, 100%, 5ms)
+  out stereo(osc.sine(note.freq) * env * note.vel * 0.2)
+}
+part pa in a : Mono {
+  score { | c5:8 | }
+}
+track ta = pa -> hold() -> [fx("fx.gain", { gain_db: 0dB, invert: false })] -> master @ 0dB
+"#;
+    let ws = compile("desk_live_knob", src);
+    let mut h = loaded(&ws);
+    let (node, param) = h
+        .worker
+        .topo
+        .devices
+        .iter()
+        .find_map(|d| {
+            let p = d.spec.params.iter().find(|p| p.id == "gain_db")?;
+            (d.spec.type_id == "fx.gain").then_some((d.node_id, p.index))
+        })
+        .expect("gain insert");
+    h.worker.handle_cmd(EngineCmd::Play);
+    let loud = take(&mut h, 12_000);
+    assert!(loud[6_000..].iter().any(|x| x.abs() > 0.1));
+    h.worker.handle_cmd(EngineCmd::SetDeviceParam {
+        node_id: node,
+        param,
+        value: -60.0,
+    });
+    let quiet = take(&mut h, 12_000);
+    assert!(
+        quiet[6_000..].iter().all(|x| x.abs() < 1e-3),
+        "the knob took"
+    );
+
+    h.worker
+        .handle_cmd(EngineCmd::SeekTick(ScoreTick(CANONICAL_PPQ / 2)));
+    let after_seek = take(&mut h, 6_000);
+    assert!(
+        after_seek.iter().all(|x| x.abs() < 1e-3),
+        "the restored state gets the knob's value again"
+    );
+}

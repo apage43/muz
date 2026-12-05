@@ -10,14 +10,16 @@
 //! plugins) is still caught up exactly, always from frame zero.
 //!
 //! Live mix moves (faders, pans, mutes, solos) are gestures on top of the score and do
-//! not invalidate checkpoints; they apply from the restored point on. Live notes, knob
-//! gestures and auditions make the running stream inexact, so it takes no checkpoints
-//! until the next catch-up.
+//! not invalidate checkpoints; they apply from the restored point on. Device parameters
+//! moved live (desk knobs) are set again whenever the kernels are restored or reset, at
+//! the start of the catch-up so their glide is not heard. Live notes, knob gestures and
+//! auditions make the running stream inexact, so it takes no checkpoints until the next
+//! catch-up.
 
 use super::{ENGINE_BLOCK_FRAMES, is_score_note_gesture};
 use muz_graph::{GraphCheckpoint, GraphError, GraphExecutor, LiveMixOverride};
 use muz_perform::GestureSchedule;
-use muz_types::{GestureEvent, NodeId, TransportSlice};
+use muz_types::{GestureEvent, GestureKind, NodeId, ParamIdx, TransportSlice};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -41,6 +43,9 @@ pub(super) struct LiveChase {
     pub interval: u64,
     /// A kernel cannot snapshot its state; seeks render from frame zero.
     unsupported: bool,
+    /// The kernels were restored or reset and the next block has not yet set the live
+    /// device parameters again.
+    pub params_due: bool,
     /// Frame the last catch-up restarted from: a restored checkpoint, or zero after a
     /// reset. A catch-up that continues the running stream leaves it.
     pub last_start: Option<u64>,
@@ -57,6 +62,7 @@ impl LiveChase {
             interval: u64::from(sample_rate) * LIVE_CHECKPOINT_INTERVAL_SECS,
             unsupported: false,
             last_start: None,
+            params_due: false,
         }
     }
 
@@ -153,7 +159,25 @@ pub(super) struct ChaseContext<'a> {
     pub schedule: &'a GestureSchedule,
     pub score_muted: &'a BTreeSet<NodeId>,
     pub mix: &'a BTreeMap<NodeId, LiveMixOverride>,
+    pub live_params: &'a BTreeMap<(NodeId, ParamIdx), f32>,
     pub sample_rate: u32,
+}
+
+/// Sets `node`'s live device parameters at the start of a block, after the score's own
+/// events there.
+pub(super) fn live_param_events(
+    params: &BTreeMap<(NodeId, ParamIdx), f32>,
+    node: NodeId,
+    out: &mut Vec<GestureEvent>,
+) {
+    let at = out.partition_point(|e| e.sample_offset == 0);
+    let sets = params
+        .range((node, ParamIdx(0))..=(node, ParamIdx(u16::MAX)))
+        .map(|(&(_, param), &value)| GestureEvent {
+            sample_offset: 0,
+            kind: GestureKind::ParamSet { param, value },
+        });
+    out.splice(at..at, sets);
 }
 
 /// The score's events for one node's slice of a live block, without the written notes
@@ -203,6 +227,7 @@ pub(super) fn catch_up(
                     chase.position = Some(frame);
                     chase.exact = true;
                     chase.last_start = Some(frame);
+                    chase.params_due = true;
                 }
                 Err(error @ (GraphError::KernelPanicked { .. } | GraphError::WorkerLost)) => {
                     return Err(error);
@@ -216,18 +241,25 @@ pub(super) fn catch_up(
             chase.position = Some(0);
             chase.exact = true;
             chase.last_start = Some(0);
+            chase.params_due = true;
         }
     }
     let mut silent_l = [0.0_f32; ENGINE_BLOCK_FRAMES];
     let mut silent_r = [0.0_f32; ENGINE_BLOCK_FRAMES];
     while let Some(at) = chase.position.filter(|&at| at < target) {
         let frames = (target - at).min(ENGINE_BLOCK_FRAMES as u64) as usize;
+        let params = std::mem::take(&mut chase.params_due).then_some(cx.live_params);
         exec.try_render_block_live(
             &cx.schedule.tempo,
             cx.sample_rate,
             at,
             frames,
-            |node, slice, out| score_events(cx.schedule, cx.score_muted, node, slice, out),
+            |node, slice, out| {
+                score_events(cx.schedule, cx.score_muted, node, slice, out);
+                if let Some(params) = params {
+                    live_param_events(params, node, out);
+                }
+            },
             cx.mix,
             &[],
             &mut silent_l[..frames],
