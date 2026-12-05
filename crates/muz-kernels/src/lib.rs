@@ -132,6 +132,7 @@ mod patch_jit;
 #[cfg(test)]
 mod tests;
 pub use patch_interp::{PatchError, PatchJitKernel, VoicePatchKernel};
+pub use patch_jit::{JitReport, JitStage};
 mod bowed_string;
 mod convolution;
 mod creative_fx;

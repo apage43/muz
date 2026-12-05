@@ -2,7 +2,7 @@ use crate::{
     engine::{Engine, Unit},
     fx::FilterState,
     mono::{HeldNotes, is_mono},
-    patch_jit::Native,
+    patch_jit::{Arenas, Frame, JitReport, JitStage, Native},
     processor::Ramp,
     state::State,
 };
@@ -10,16 +10,54 @@ use muz_rt::{
     AudioBlock, AudioKernel, SnapshotBlob, SnapshotError, SnapshotReader, SnapshotWriter,
 };
 use muz_types::*;
-use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::TAU;
 use std::path::Path;
+mod footprint;
+mod tables;
 mod tiles;
+pub(crate) use footprint::footprint;
+pub(crate) use tables::{BAND_SCALE, BANDS, BandSelection, Level, Shapes, Waves};
 use tiles::Tiles;
 
-const LINE: usize = 4096;
-pub(crate) const STRIDE: usize = LINE + 4;
+pub(crate) const LINE: usize = 4096;
+pub(crate) const STRIDE: usize = LINE + 1 + STRING_HEADER;
 
-// Delay memory holds the cursor, previous allpass input/output and damping memory.
+// A string line holds the previous allpass input and output, the damping
+// memory, then the samples. Its write cursor is kept outside the line.
+const STRING_HEADER: usize = 3;
+pub(crate) const STRING_STRIDE: usize = LINE + STRING_HEADER;
+// A delay line holds its damping memory, then the samples.
+pub(crate) const DELAY_HEADER: usize = 1;
+
+pub(crate) fn string_tick(
+    cursor: &mut u32,
+    line: &mut [f32],
+    excite: f32,
+    freq: f32,
+    feedback: f32,
+    damping: f32,
+    rate: f32,
+) -> f32 {
+    let at = *cursor as usize % LINE;
+    let delay = (rate / freq.max(1.)).clamp(2., (LINE - 1) as f32);
+    let tap = line[STRING_HEADER + (at + LINE - delay as usize) % LINE];
+    let frac = delay.fract();
+    let coeff = (1. - frac) / (1. + frac);
+    let y = if frac < 1e-5 {
+        tap
+    } else {
+        coeff * (tap - line[1]) + line[0]
+    };
+    line[0] = tap;
+    line[1] = y;
+    line[2] += (1. - damping.clamp(0., 0.999)) * (y - line[2]);
+    line[STRING_HEADER + at] = excite + feedback.clamp(-0.99999, 0.99999) * line[2];
+    *cursor = ((at + 1) % LINE) as u32;
+    y
+}
+
+// The waveguide device keeps each line as one `STRIDE` block whose first
+// element is the cursor, followed by a `string_tick` line.
 pub(crate) fn string_step(
     line: &mut [f32],
     excite: f32,
@@ -28,21 +66,17 @@ pub(crate) fn string_step(
     damping: f32,
     rate: f32,
 ) -> f32 {
-    let cursor = (line[0] as usize) % LINE;
-    let delay = (rate / freq.max(1.)).clamp(2., (LINE - 1) as f32);
-    let tap = line[4 + (cursor + LINE - delay as usize) % LINE];
-    let frac = delay.fract();
-    let coeff = (1. - frac) / (1. + frac);
-    let y = if frac < 1e-5 {
-        tap
-    } else {
-        coeff * (tap - line[2]) + line[1]
-    };
-    line[1] = tap;
-    line[2] = y;
-    line[3] += (1. - damping.clamp(0., 0.999)) * (y - line[3]);
-    line[4 + cursor] = excite + feedback.clamp(-0.99999, 0.99999) * line[3];
-    line[0] = ((cursor + 1) % LINE) as f32;
+    let mut cursor = line[0] as u32;
+    let y = string_tick(
+        &mut cursor,
+        &mut line[1..],
+        excite,
+        freq,
+        feedback,
+        damping,
+        rate,
+    );
+    line[0] = cursor as f32;
     y
 }
 
@@ -128,102 +162,10 @@ fn white_noise_step(slot_ref: &mut f32, state_slot: u16, voice: u16) -> f32 {
     (mix32(st) as i32) as f32 * (1.0 / 2_147_483_648.0)
 }
 
-fn node(
-    op: &PatchOp,
-    v: impl Fn(u16) -> f32,
-    s: &mut [f32],
-    base: usize,
-    rate: f32,
-    voice: u16,
-) -> f32 {
-    use PatchOp::*;
-    match op {
-        &Tanh(i) => v(i).tanh(),
-        &Clip { src, min, max } => v(src).clamp(min, max),
-        &OscSine { state_slot, freq }
-        | &OscSaw { state_slot, freq }
-        | &OscSquare {
-            state_slot, freq, ..
-        } => {
-            let phase = &mut s[state_slot as usize];
-            let x = *phase;
-            let step = (finite(v(freq)) / rate).clamp(0., 0.5);
-            *phase = advance_phase(x, step);
-            match op {
-                OscSine { .. } => (x * TAU).sin(),
-                &OscSquare { duty, .. } => {
-                    let width = finite(v(duty)).clamp(0.02, 0.98);
-                    (if x < width { 1. } else { -1. }) + blep(x, step)
-                        - blep((x - width).rem_euclid(1.), step)
-                }
-                _ => 2. * x - 1. - blep(x, step),
-            }
-        }
-        &NoiseWhite { state_slot } => {
-            white_noise_step(&mut s[state_slot as usize], state_slot, voice)
-        }
-        &FilterSvfLp {
-            state_slot,
-            input,
-            cutoff_hz,
-            q,
-        }
-        | &FilterSvfHp {
-            state_slot,
-            input,
-            cutoff_hz,
-            q,
-        }
-        | &FilterSvfBp {
-            state_slot,
-            input,
-            cutoff_hz,
-            q,
-        } => {
-            let i = state_slot as usize;
-            let mut filter = FilterState {
-                ic1: s[i],
-                ic2: s[i + 1],
-            };
-            let mode = match op {
-                FilterSvfHp { .. } => 1,
-                FilterSvfBp { .. } => 2,
-                _ => 0,
-            };
-            let y = filter.filter(v(input), v(cutoff_hz), v(q), mode, rate);
-            s[i] = filter.ic1;
-            s[i + 1] = filter.ic2;
-            y
-        }
-        &OnePoleLp {
-            state_slot,
-            input,
-            cutoff_hz,
-        } => {
-            let p = &mut s[state_slot as usize];
-            *p += (v(input) - *p) * -(-TAU * (v(cutoff_hz) / rate).clamp(0., 0.5)).exp_m1();
-            *p
-        }
-        &WaveguideString {
-            delay_slot,
-            excite,
-            freq_hz,
-            feedback,
-            damping,
-        } => string_step(
-            &mut s[base + delay_slot as usize * STRIDE..],
-            v(excite),
-            v(freq_hz),
-            v(feedback),
-            v(damping),
-            rate,
-        ),
-        _ => 0.0,
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchError {
     InvalidProgram,
+    /// The host has no native code generator.
     UnsupportedTarget,
     /// `sample_zones[zone]` could not be loaded (missing or unreadable file,
     /// or an empty region).
@@ -231,6 +173,8 @@ pub enum PatchError {
         zone: u16,
         kind: std::io::ErrorKind,
     },
+    /// Native code generation stopped at the named stage.
+    Jit(JitStage),
 }
 /// Loads every sample zone in order, so zone indices in the program stay valid.
 fn load_zones(p: &PatchProgram) -> Result<Vec<Zone>, PatchError> {
@@ -245,177 +189,41 @@ fn load_zones(p: &PatchProgram) -> Result<Vec<Zone>, PatchError> {
         })
         .collect()
 }
-fn validate(p: &PatchProgram) -> Result<(), PatchError> {
-    use PatchOp::*;
+pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     let len = p.ops.len();
     if len > 65536 || usize::from(p.out_left) >= len || usize::from(p.out_right) >= len {
         return Err(PatchError::InvalidProgram);
     }
+    // A waveguide string owns its delay slot outright.
+    let mut strings = vec![0usize; usize::from(p.delay_line_slots)];
+    let mut lines = vec![0usize; usize::from(p.delay_line_slots)];
     for (i, op) in p.ops.iter().enumerate() {
-        let reg = |n: u16| usize::from(n) < i;
-        let slot = |n: u16, count: usize| usize::from(n) + count <= usize::from(p.state_f32_slots);
-        let regs = |r: &[u16]| r.iter().copied().all(reg);
-        let ok = match op {
-            Const(_) | Param(_) | NoteFreq | NoteVelocity | NoteGate | DetuneRatio { .. } => true,
-            &Add(a, b) | &Sub(a, b) | &Mul(a, b) | &Div(a, b) => reg(a) && reg(b),
-            &Tanh(a) => reg(a),
-            &Clip { src, min, max } => reg(src) && min <= max,
-            &NoiseWhite { state_slot } => slot(state_slot, 1),
-            &OscSquare {
-                state_slot,
-                freq,
-                duty,
-            } => slot(state_slot, 1) && reg(freq) && reg(duty),
-            &OscSaw { state_slot, freq }
-            | &OscTriangle { state_slot, freq }
-            | &OscSine { state_slot, freq } => slot(state_slot, 1) && reg(freq),
-            &OnePoleLp {
-                state_slot,
-                input,
-                cutoff_hz,
-            } => slot(state_slot, 1) && reg(input) && reg(cutoff_hz),
-            &FilterSvfLp {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            }
-            | &FilterSvfBp {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            }
-            | &FilterSvfHp {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            } => slot(state_slot, 2) && reg(input) && reg(cutoff_hz) && reg(q),
-            &EnvAdsr { state_slot, .. } => slot(state_slot, 4),
-            &WaveguideString {
-                delay_slot,
-                excite,
-                freq_hz,
-                feedback,
-                damping,
-            } => {
-                delay_slot < p.delay_line_slots
-                    && [excite, freq_hz, feedback, damping].into_iter().all(reg)
-            }
-            AudioInL
-            | AudioInR
-            | TargetFreq
-            | NoteAge
-            | SongBeats
-            | SongSeconds
-            | Tempo
-            | SampleRate
-            | KeysHeld { .. }
-            | NoteExpr { .. } => true,
-            &Osc {
-                state_slot,
-                waveform,
-                freq,
-                duty,
-                fm,
-                phase,
-            } => slot(state_slot, 1) && waveform <= 3 && regs(&[freq, duty, fm, phase]),
-            &Wavetable {
-                state_slot,
-                table_idx,
-                freq,
-                position,
-                warp_mode,
-                warp,
-            } => {
-                slot(state_slot, 1)
-                    && usize::from(table_idx) < p.wavetables.len()
-                    && warp_mode <= 4
-                    && regs(&[freq, position, warp])
-            }
-            &Shape {
-                state_slot,
-                table_idx,
-                src,
-                ..
-            } => slot(state_slot, 1) && usize::from(table_idx) < p.shape_tables.len() && reg(src),
-            &BowJunction {
-                state_slot,
-                v_h,
-                v_bow,
-                force,
-                v_hr,
-                z_eff,
-                ..
-            } => slot(state_slot, 1) && regs(&[v_h, v_bow, force, v_hr, z_eff]),
-            &Resonator {
-                state_slot,
-                input,
-                freq_hz,
-                decay_s,
-            } => slot(state_slot, 1) && regs(&[input, freq_hz, decay_s]),
-            &DelayRead {
-                delay_slot,
-                delay_s,
-                max_s,
-                interp,
-            } => {
-                delay_slot < p.delay_line_slots
-                    && reg(delay_s)
-                    && max_s.is_finite()
-                    && max_s >= 0.
-                    && interp <= 2
-            }
-            &DelayWrite {
-                delay_slot,
-                input,
-                feedback,
-                damping,
-            } => {
-                delay_slot < p.delay_line_slots
-                    && usize::from(input) < len
-                    && regs(&[feedback, damping])
-            }
-            &OnePoleHp {
-                state_slot,
-                input,
-                cutoff_hz,
-            }
-            | &Allpass1 {
-                state_slot,
-                input,
-                freq_hz: cutoff_hz,
-            } => slot(state_slot, 1) && regs(&[input, cutoff_hz]),
-            &FilterNotch {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            } => slot(state_slot, 1) && regs(&[input, cutoff_hz, q]),
-            &Mseg { state_slot, .. } => slot(state_slot, 1),
-            &Slew {
-                state_slot,
-                input,
-                rise_s,
-                fall_s,
-            } => slot(state_slot, 1) && regs(&[input, rise_s, fall_s]),
-            &Hold {
-                state_slot,
-                input,
-                rate_hz,
-            } => slot(state_slot, 1) && regs(&[input, rate_hz]),
-            &Clamp { src, min, max } => regs(&[src, min, max]),
-            &Abs(x) | &Recip(x) | &Exp2(x) | &Log2(x) | &Sqrt(x) => reg(x),
-            &ZoneReader {
-                state_slot,
-                speed,
-                channel,
-            } => slot(state_slot, 1) && channel <= 2 && reg(speed),
-        };
+        let f = footprint(op, p);
+        let ok = f.constants_ok
+            && f.inputs().iter().all(|&r| usize::from(r) < i)
+            && f.deferred.is_none_or(|r| usize::from(r) < len)
+            && f.state.is_none_or(|(slot, count)| {
+                usize::from(slot) + count <= usize::from(p.state_f32_slots)
+            })
+            && f.delay.is_none_or(|slot| slot < p.delay_line_slots);
         if !ok {
             return Err(PatchError::InvalidProgram);
         }
+        if let Some(slot) = f.delay {
+            let users = if matches!(op, PatchOp::WaveguideString { .. }) {
+                &mut strings
+            } else {
+                &mut lines
+            };
+            users[usize::from(slot)] += 1;
+        }
+    }
+    if strings
+        .iter()
+        .zip(&lines)
+        .any(|(&s, &l)| s > 1 || (s == 1 && l > 0))
+    {
+        return Err(PatchError::InvalidProgram);
     }
     for &(a, b) in &p.feedback_edges {
         if usize::from(a) >= len || usize::from(b) >= len {
@@ -425,13 +233,18 @@ fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     Ok(())
 }
 
+// Evaluates every instruction of one voice for one sample into `r`, then
+// writes the delay lines.
 pub(crate) trait Backend: Send {
-    fn try_step(&self, r: &mut [f32], frame: &mut StepContext<'_>) -> bool;
+    fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>);
 }
 pub struct Interpreter;
 impl Backend for Interpreter {
-    fn try_step(&self, _: &mut [f32], _: &mut StepContext<'_>) -> bool {
-        false
+    fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>) {
+        for i in 0..r.len() {
+            r[i] = frame.eval(i, r);
+        }
+        frame.finish(r);
     }
 }
 
@@ -459,27 +272,32 @@ state!(
     }
 );
 state!(
-    struct NodeState {
+    pub(crate) struct NodeState {
         position: f64,
         data: [f32; 6],
     }
 );
 
 #[derive(Clone, Copy)]
-struct DelayLayout {
-    offset: usize,
-    len: usize,
+#[repr(C)]
+pub(crate) struct DelayLayout {
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
 }
-struct Assets {
-    waves: Vec<Vec<MipFrame>>,
-    shapes: Vec<Shape>,
+pub(crate) struct Assets {
+    pub(crate) waves: Waves,
+    pub(crate) shapes: Shapes,
     zones: Vec<Zone>,
 }
-struct DelayWritePlan {
+// One delay-line write, performed after every instruction of a sample has run.
+#[derive(Clone, Copy)]
+pub(crate) struct DelayWritePlan {
+    pub(crate) slot: usize,
+    pub(crate) input: usize,
+    pub(crate) feedback: usize,
+    pub(crate) damping: usize,
+    pub(crate) tap: Option<usize>,
     op: usize,
-    slot: usize,
-    input: usize,
-    tap: Option<usize>,
 }
 
 struct Plan {
@@ -514,11 +332,16 @@ impl Plan {
                         lengths[delay_slot as usize].max(length.saturating_add(4));
                 }
                 DelayWrite {
-                    delay_slot, input, ..
+                    delay_slot,
+                    input,
+                    feedback,
+                    damping,
                 } => writes.push(DelayWritePlan {
                     op: i,
                     slot: delay_slot as usize,
                     input: input as usize,
+                    feedback: feedback as usize,
+                    damping: damping as usize,
                     tap: None,
                 }),
                 Wavetable { .. } => {
@@ -529,21 +352,7 @@ impl Plan {
                 KeysHeld { gap_s } => keys.push((i, gap_s)),
                 _ => {}
             }
-            if matches!(
-                op,
-                Osc { .. }
-                    | OscTriangle { .. }
-                    | Shape { adaa: true, .. }
-                    | BowJunction { .. }
-                    | Resonator { .. }
-                    | FilterNotch { .. }
-                    | Mseg { .. }
-                    | Slew { .. }
-                    | Hold { .. }
-                    | ZoneReader { .. }
-                    | KeysHeld { .. }
-                    | DelayRead { interp: 1 | 2, .. }
-            ) {
+            if footprint(op, p).node {
                 slots[i] = nodes;
                 nodes += 1;
             }
@@ -565,7 +374,7 @@ impl Plan {
         }
         let mut stride = p.state_f32_slots as usize;
         if legacy_delay {
-            stride += STRIDE * p.delay_line_slots as usize;
+            stride += STRING_STRIDE * p.delay_line_slots as usize;
         }
         let delay = lengths
             .into_iter()
@@ -575,7 +384,7 @@ impl Plan {
                     offset: stride,
                     len,
                 };
-                stride += len + 4;
+                stride += DELAY_HEADER + len;
                 layout
             })
             .collect();
@@ -592,167 +401,16 @@ impl Plan {
     }
 }
 
-struct Shape {
-    points: Vec<[f64; 2]>,
-    area: Vec<f64>,
-}
-impl Shape {
-    fn new(points: &[[f32; 2]]) -> Self {
-        let mut points: Vec<_> = points
-            .iter()
-            .filter(|p| p.iter().all(|x| x.is_finite()))
-            .map(|p| p.map(f64::from))
-            .collect();
-        points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        points.dedup_by(|a, b| a[0] == b[0]);
-        if points.is_empty() {
-            points.push([0., 0.]);
-        }
-        let mut area = vec![0.; points.len()];
-        for i in 1..points.len() {
-            area[i] = area[i - 1]
-                + (points[i][0] - points[i - 1][0]) * (points[i][1] + points[i - 1][1]) * 0.5;
-        }
-        Self { points, area }
+impl Assets {
+    /// The program's tables and sample zones. A zone that cannot load is an
+    /// error, never a silently missing zone.
+    pub(crate) fn new(p: &PatchProgram) -> Result<Self, PatchError> {
+        Ok(Self {
+            waves: Waves::new(&p.wavetables),
+            shapes: Shapes::new(&p.shape_tables),
+            zones: load_zones(p)?,
+        })
     }
-    fn evaluate(&self, x: f64) -> (f64, f64) {
-        let i = self.points.partition_point(|p| p[0] <= x).saturating_sub(1);
-        let [start, a] = self.points[i];
-        let dx = x - start;
-        let y = match self.points.get(i + 1) {
-            Some([end, b]) if dx > 0. => a + (b - a) * dx / (end - start),
-            _ => a,
-        };
-        (y, self.area[i] + 0.5 * (a + y) * dx)
-    }
-}
-
-// Harmonic limits for the half-octave bands.
-const MIP_MAX_HARMONIC: [usize; 19] = [
-    1023, 724, 512, 362, 256, 181, 128, 90, 64, 45, 32, 22, 16, 11, 8, 5, 4, 2, 1,
-];
-
-#[derive(Default, Clone, Copy)]
-struct BandSelection {
-    step: f32,
-    index: usize,
-    blend: f32,
-}
-
-struct MipFrame {
-    levels: Vec<Vec<[f32; 4]>>,
-    level_indices: [usize; MIP_MAX_HARMONIC.len()],
-}
-impl MipFrame {
-    fn new(samples: &[f32], planner: &mut FftPlanner<f32>) -> Self {
-        let n = samples.len().max(2);
-        let mut spectrum = vec![Complex32::default(); n];
-        for (bin, &sample) in spectrum.iter_mut().zip(samples) {
-            bin.re = finite(sample);
-        }
-        planner.plan_fft_forward(n).process(&mut spectrum);
-        let mut levels = Vec::new();
-        let mut level_indices = [0; MIP_MAX_HARMONIC.len()];
-        let mut previous = 0;
-        for (level, max_harmonic) in level_indices.iter_mut().zip(MIP_MAX_HARMONIC) {
-            let keep = (n / 2).min(max_harmonic);
-            if keep == previous {
-                *level = levels.len() - 1;
-                continue;
-            }
-            previous = keep;
-            *level = levels.len();
-            let length = n.min((keep * 4).next_power_of_two().max(64));
-            let mut band = vec![Complex32::default(); length];
-            band[0] = spectrum[0];
-            for k in 1..=keep {
-                band[k] = spectrum[k];
-                band[length - k] = spectrum[n - k];
-            }
-            planner.plan_fft_inverse(length).process(&mut band);
-            let cycle: Vec<_> = band.iter().map(|z| z.re / n as f32).collect();
-            let mut padded = Vec::with_capacity(length + 3);
-            padded.push(cycle[length - 1]);
-            padded.extend_from_slice(&cycle);
-            padded.extend_from_slice(&cycle[..2]);
-            levels.push(
-                padded
-                    .windows(4)
-                    .map(|w| {
-                        let [a, b, c, d]: [f32; 4] = w.try_into().unwrap();
-                        [b, c - a, 2. * a - 5. * b + 4. * c - d, 3. * (b - c) + d - a]
-                    })
-                    .collect(),
-            );
-        }
-        Self {
-            levels,
-            level_indices,
-        }
-    }
-    fn select_band(&self, step: f32, band_selection: &mut BandSelection) {
-        if band_selection.step != step {
-            // Finish fading each band before its highest partial reaches Nyquist.
-            let level = (2. * (step * (1024. / 0.48)).log2() + 1.)
-                .clamp(0., (MIP_MAX_HARMONIC.len() - 1) as f32);
-            let index = level as usize;
-            *band_selection = BandSelection {
-                step,
-                index,
-                blend: level - index as f32,
-            };
-        }
-    }
-    fn sample(&self, phase: f32, step: f32, band_selection: &mut BandSelection) -> f32 {
-        self.select_band(step, band_selection);
-        self.sample_band(phase, *band_selection)
-    }
-    #[inline]
-    fn sample_band(&self, phase: f32, band_selection: BandSelection) -> f32 {
-        let read = |wave: &[[f32; 4]]| {
-            let n = wave.len();
-            let position = f64::from(phase) * n as f64;
-            let whole = position as usize;
-            let i = if whole < n { whole } else { 0 };
-            let t = (position - whole as f64) as f32;
-            let [b, c1, c2, c3] = wave[i];
-            b + 0.5 * t * (c1 + t * (c2 + t * c3))
-        };
-        let i = band_selection.index;
-        let first = self.level_indices[i];
-        let a = read(&self.levels[first]);
-        if band_selection.blend == 0. {
-            return a;
-        }
-        let second = self.level_indices[i + 1];
-        if first == second {
-            return a;
-        }
-        let b = read(&self.levels[second]);
-        a + (b - a) * band_selection.blend
-    }
-}
-
-#[inline]
-fn table_sample(
-    table: &[MipFrame],
-    phase: f32,
-    step: f32,
-    position: f32,
-    band: &mut BandSelection,
-) -> f32 {
-    if table.is_empty() {
-        return 0.;
-    }
-    let pos = finite(position).clamp(0., 1.) * (table.len() - 1) as f32;
-    let j = pos as usize;
-    let frac = pos - j as f32;
-    let a = table[j].sample(phase, step, band);
-    if frac == 0. {
-        return a;
-    }
-    let b = table[(j + 1).min(table.len() - 1)].sample(phase, step, band);
-    a + (b - a) * frac
 }
 
 struct Zone {
@@ -855,6 +513,26 @@ impl Zone {
 fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0. }
 }
+// The comparison forms below fix the sign of a zero result, which `f32::min`
+// and `f32::max` leave open, so every backend agrees bit for bit.
+#[inline]
+pub(crate) fn non_negative(x: f32) -> f32 {
+    if x > 0. { x } else { 0. }
+}
+// Equal bounds, including zeros of either sign, both resolve to `lo`.
+#[inline]
+pub(crate) fn clamp_bounds(lo: f32, hi: f32) -> (f32, f32) {
+    (if hi < lo { hi } else { lo }, if hi > lo { hi } else { lo })
+}
+#[inline]
+pub(crate) fn segment_seconds(seconds: f32) -> f64 {
+    f64::from(finite(seconds).max(0.))
+}
+// Normalizes the exponential segment curve to reach one at the segment end.
+#[inline]
+pub(crate) fn exponential_curve_scale() -> f32 {
+    -(-5f32).exp_m1()
+}
 #[inline]
 fn advance_phase(phase: f32, step: f32) -> f32 {
     let next = phase + step;
@@ -956,7 +634,7 @@ fn envelope(
             }
             return *value;
         };
-        let frames = f64::from(finite(seconds).max(0.)) * f64::from(rate);
+        let frames = segment_seconds(seconds) * f64::from(rate);
         let frames = frames.round();
         if frames == 0. {
             *value = target;
@@ -968,7 +646,7 @@ fn envelope(
         let t = (state.position / frames).min(1.) as f32;
         let t = match curve.round() as u32 {
             1 => t * t * (3. - 2. * t),
-            2 => -(-5. * t).exp_m1() / -(-5f32).exp_m1(),
+            2 => -(-5. * t).exp_m1() / exponential_curve_scale(),
             _ => t,
         };
         *value = *start + (target - *start) * t;
@@ -1002,6 +680,8 @@ pub(crate) struct StepContext<'a> {
     plan: &'a Plan,
     assets: &'a Assets,
     s: &'a mut [f32],
+    // Write cursors of this voice's delay lines and strings, by delay slot.
+    cursors: &'a mut [u32],
     nodes: &'a mut [NodeState],
     bands: &'a mut [BandSelection],
     pub(crate) params: &'a [f32],
@@ -1013,8 +693,59 @@ impl StepContext<'_> {
         self.p.ops.len()
     }
 
-    pub(crate) fn note(&self) -> [f32; 4] {
-        self.c.note
+    // Raw views of this voice for native code. Call `refresh` after any use of
+    // `self` so the arena pointers are derived again.
+    pub(crate) fn native_frame(&mut self) -> Frame {
+        Frame {
+            state: self.s.as_mut_ptr(),
+            cursors: self.cursors.as_mut_ptr(),
+            nodes: self.nodes.as_mut_ptr(),
+            bands: self.bands.as_mut_ptr(),
+            params: self.params.as_ptr(),
+            expression: self.c.expression.as_ptr(),
+            delay: self.plan.delay.as_ptr(),
+            waves: self.assets.waves.data.as_ptr(),
+            rows: self.assets.waves.rows.as_ptr(),
+            shapes: self.assets.shapes.data.as_ptr(),
+            note: self.c.note,
+            target: self.c.target,
+            age: self.c.age,
+            beats: self.c.beats,
+            seconds: self.c.seconds,
+            tempo: self.c.tempo,
+            input: self.c.input,
+            voice_age: self.c.voice_age as f32,
+            voice: u32::from(self.c.voice),
+            scratch: [0.; 2],
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, frame: &mut Frame) {
+        frame.state = self.s.as_mut_ptr();
+        frame.cursors = self.cursors.as_mut_ptr();
+        frame.nodes = self.nodes.as_mut_ptr();
+        frame.bands = self.bands.as_mut_ptr();
+    }
+
+    pub(crate) fn arenas(&self, regs: usize) -> Arenas {
+        Arenas {
+            regs,
+            state: self.s.len(),
+            cursors: self.cursors.len(),
+            nodes: self.nodes.len(),
+            bands: self.bands.len(),
+            params: self.params.len(),
+            expression: self.c.expression.len(),
+            delays: self
+                .plan
+                .delay
+                .iter()
+                .take_while(|d| d.offset + DELAY_HEADER + d.len <= self.s.len())
+                .count(),
+            waves: self.assets.waves.data.len(),
+            rows: self.assets.waves.rows.len(),
+            shapes: self.assets.shapes.data.len(),
+        }
     }
 
     pub(crate) fn eval(&mut self, i: usize, r: &[f32]) -> f32 {
@@ -1028,6 +759,7 @@ impl StepContext<'_> {
             plan,
             assets,
             s,
+            cursors,
             nodes,
             bands,
             params,
@@ -1120,10 +852,15 @@ impl StepContext<'_> {
             } => {
                 let step = (finite(at(freq)) / rate).clamp(0., 0.45);
                 let phase = &mut s[state_slot as usize];
-                let table = &assets.waves[table_idx as usize];
                 let (u, dt) = warp_phase(*phase, step, warp_mode, finite(at(warp)));
                 *phase = advance_phase(*phase, step);
-                table_sample(table, u, dt, at(position), &mut bands[plan.slots[i]])
+                assets.waves.sample(
+                    usize::from(table_idx),
+                    u,
+                    dt,
+                    at(position),
+                    &mut bands[plan.slots[i]],
+                )
             }
             Shape {
                 table_idx,
@@ -1131,10 +868,10 @@ impl StepContext<'_> {
                 adaa,
                 ..
             } => {
-                let shape = &assets.shapes[table_idx as usize];
+                let shape = |x| assets.shapes.evaluate(usize::from(table_idx), x);
                 let x = f64::from(finite(at(src)));
                 if !adaa {
-                    shape.evaluate(x).0 as f32
+                    shape(x).0 as f32
                 } else {
                     let state = &mut nodes[plan.slots[i]];
                     let last = state.position;
@@ -1142,11 +879,11 @@ impl StepContext<'_> {
                     let dx = x - last;
                     if state.data[0] == 0. {
                         state.data[0] = 1.;
-                        shape.evaluate(x).0 as f32
+                        shape(x).0 as f32
                     } else if dx.abs() < 1e-5 {
-                        shape.evaluate((x + last) * 0.5).0 as f32
+                        shape((x + last) * 0.5).0 as f32
                     } else {
-                        ((shape.evaluate(x).1 - shape.evaluate(last).1) / dx) as f32
+                        ((shape(x).1 - shape(last).1) / dx) as f32
                     }
                 }
             }
@@ -1191,11 +928,11 @@ impl StepContext<'_> {
                 max_s,
             } => {
                 let d = plan.delay[delay_slot as usize];
-                let line = &s[d.offset..d.offset + d.len + 4];
+                let line = &s[d.offset + DELAY_HEADER..d.offset + DELAY_HEADER + d.len];
                 let max = (max_s * rate).clamp(1., (d.len - 3) as f32);
                 let delay = (finite(at(delay_s)) * rate).clamp(1., max);
-                let cursor = line[0].to_bits() as usize % d.len;
-                let tap = |back: usize| line[4 + (cursor + d.len - back) % d.len];
+                let cursor = cursors[delay_slot as usize] as usize % d.len;
+                let tap = |back: usize| line[(cursor + d.len - back) % d.len];
                 let linear = || {
                     let whole = delay as usize;
                     tap(whole) + delay.fract() * (tap(whole + 1) - tap(whole))
@@ -1314,8 +1051,8 @@ impl StepContext<'_> {
                 st[1]
             }
             Clamp { src, min, max } => {
-                let (lo, hi) = (finite(at(min)), finite(at(max)));
-                at(src).clamp(lo.min(hi), lo.max(hi))
+                let (lo, hi) = clamp_bounds(finite(at(min)), finite(at(max)));
+                at(src).clamp(lo, hi)
             }
             Abs(x) => at(x).abs(),
             Recip(x) => {
@@ -1327,7 +1064,7 @@ impl StepContext<'_> {
             }
             Exp2(x) => at(x).clamp(-100., 100.).exp2(),
             Log2(x) => at(x).max(1e-20).log2(),
-            Sqrt(x) => at(x).max(0.).sqrt(),
+            Sqrt(x) => non_negative(at(x)).sqrt(),
             ZoneReader { channel, speed, .. } => {
                 let state = &mut nodes[plan.slots[i]];
                 if state.data[1] == 0. {
@@ -1344,42 +1081,116 @@ impl StepContext<'_> {
                         zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
                     })
             }
-            _ => node(op, at, s, p.state_f32_slots as usize, rate, c.voice),
+            Tanh(x) => at(x).tanh(),
+            Clip { src, min, max } => at(src).clamp(min, max),
+            OscSine { state_slot, freq }
+            | OscSaw { state_slot, freq }
+            | OscSquare {
+                state_slot, freq, ..
+            } => {
+                let phase = &mut s[state_slot as usize];
+                let x = *phase;
+                let step = (finite(at(freq)) / rate).clamp(0., 0.5);
+                *phase = advance_phase(x, step);
+                match *op {
+                    OscSine { .. } => (x * TAU).sin(),
+                    OscSquare { duty, .. } => {
+                        let width = finite(at(duty)).clamp(0.02, 0.98);
+                        (if x < width { 1. } else { -1. }) + blep(x, step)
+                            - blep((x - width).rem_euclid(1.), step)
+                    }
+                    _ => 2. * x - 1. - blep(x, step),
+                }
+            }
+            NoiseWhite { state_slot } => {
+                white_noise_step(&mut s[state_slot as usize], state_slot, c.voice)
+            }
+            FilterSvfLp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            }
+            | FilterSvfHp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            }
+            | FilterSvfBp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            } => {
+                let i = state_slot as usize;
+                let mut filter = FilterState {
+                    ic1: s[i],
+                    ic2: s[i + 1],
+                };
+                let mode = match *op {
+                    FilterSvfHp { .. } => 1,
+                    FilterSvfBp { .. } => 2,
+                    _ => 0,
+                };
+                let y = filter.filter(at(input), at(cutoff_hz), at(q), mode, rate);
+                s[i] = filter.ic1;
+                s[i + 1] = filter.ic2;
+                y
+            }
+            OnePoleLp {
+                state_slot,
+                input,
+                cutoff_hz,
+            } => {
+                let y = &mut s[state_slot as usize];
+                *y += (at(input) - *y) * -(-TAU * (at(cutoff_hz) / rate).clamp(0., 0.5)).exp_m1();
+                *y
+            }
+            WaveguideString {
+                delay_slot,
+                excite,
+                freq_hz,
+                feedback,
+                damping,
+            } => string_tick(
+                &mut cursors[usize::from(delay_slot)],
+                &mut s[usize::from(p.state_f32_slots) + usize::from(delay_slot) * STRING_STRIDE..],
+                at(excite),
+                at(freq_hz),
+                at(feedback),
+                at(damping),
+                rate,
+            ),
         }
     }
 
-    fn finish(self, r: &[f32]) {
-        let Self { p, plan, s, c, .. } = self;
+    // Writes every delay line once all instructions of the sample have run.
+    fn finish(&mut self, r: &[f32]) {
+        let Self {
+            plan, s, cursors, ..
+        } = self;
         for &DelayWritePlan {
-            op,
             slot,
             input,
+            feedback,
+            damping,
             tap,
+            ..
         } in &plan.writes
         {
-            let PatchOp::DelayWrite {
-                feedback, damping, ..
-            } = p.ops[op]
-            else {
-                unreachable!()
-            };
             let d = plan.delay[slot];
-            let line = &mut s[d.offset..d.offset + d.len + 4];
-            let cursor = line[0].to_bits() as usize % d.len;
+            let (memory, line) = s[d.offset..d.offset + DELAY_HEADER + d.len].split_at_mut(1);
+            let memory = &mut memory[0];
+            let cursor = cursors[slot] as usize % d.len;
             let returned = tap.map_or(0., |i| r[i]);
-            let damping = finite(r[damping as usize]);
-            // Small values express damping directly. Frequency-valued controls
-            // use a one-pole low-pass cutoff in Hz.
-            let retain = if damping > 1. {
-                (-TAU * (damping / c.note[3]).min(0.49)).exp()
-            } else {
-                damping.clamp(0., 0.9999)
-            };
-            line[2] += (1. - retain) * (returned - line[2]);
-            line[4 + cursor] = finite(
-                finite(r[input]) + finite(r[feedback as usize]).clamp(-0.99999, 0.99999) * line[2],
-            );
-            line[0] = f32::from_bits(((cursor + 1) % d.len) as u32);
+            // The fraction of the damping memory kept each sample, as for a
+            // waveguide string: zero passes the returned signal unfiltered.
+            let retain = finite(r[damping]).clamp(0., 0.9999);
+            *memory += (1. - retain) * (returned - *memory);
+            line[cursor] =
+                finite(finite(r[input]) + finite(r[feedback]).clamp(-0.99999, 0.99999) * *memory);
+            cursors[slot] = ((cursor + 1) % d.len) as u32;
         }
     }
 }
@@ -1542,6 +1353,7 @@ pub struct Patch<B> {
     key_cursor: u32,
     clock: u64,
     memory: Vec<f32>,
+    cursors: Vec<u32>,
     nodes: Vec<NodeState>,
     bands: Vec<BandSelection>,
     frequencies: Vec<[(u32, f32); 2]>,
@@ -1567,6 +1379,7 @@ impl<B> State for Patch<B> {
             + self.key_cursor.bytes()
             + self.clock.bytes()
             + self.memory.bytes()
+            + self.cursors.bytes()
             + self.nodes.bytes()
             + self.expression.bytes()
             + self.up.bytes()
@@ -1581,6 +1394,7 @@ impl<B> State for Patch<B> {
         self.key_cursor.encode(w)?;
         self.clock.encode(w)?;
         self.memory.encode(w)?;
+        self.cursors.encode(w)?;
         self.nodes.encode(w)?;
         self.expression.encode(w)?;
         self.up.encode(w)?;
@@ -1595,6 +1409,7 @@ impl<B> State for Patch<B> {
         self.key_cursor.decode(r)?;
         self.clock.decode(r)?;
         self.memory.decode(r)?;
+        self.cursors.decode(r)?;
         self.nodes.decode(r)?;
         self.expression.decode(r)?;
         self.up.decode(r)?;
@@ -1609,8 +1424,7 @@ pub type PatchJitKernel = PatchKernel<Native>;
 impl VoicePatchKernel {
     pub fn new(id: NodeId, rate: u32, p: PatchProgram) -> Result<Self, PatchError> {
         validate(&p)?;
-        let zones = load_zones(&p)?;
-        Ok(build(id, rate, p, Interpreter, VoiceMode::Poly, zones))
+        build(id, rate, p, VoiceMode::Poly, |_, _, _| Ok(Interpreter))
     }
 }
 impl PatchJitKernel {
@@ -1625,9 +1439,14 @@ impl PatchJitKernel {
         mode: VoiceMode,
     ) -> Result<Self, PatchError> {
         validate(&p)?;
-        let zones = load_zones(&p)?;
-        let native = Native::compile(&p);
-        Ok(build(id, rate, p, native, mode, zones))
+        build(id, rate, p, mode, |p, plan, assets| {
+            Native::compile(p, &plan.slots, plan.nodes, &plan.writes, assets)
+        })
+    }
+
+    /// How this program's instructions were lowered to native code.
+    pub fn jit_report(&self) -> JitReport {
+        self.0.unit.backend.report()
     }
 }
 #[allow(private_bounds)]
@@ -1728,30 +1547,17 @@ fn build<B: Backend>(
     id: NodeId,
     rate: u32,
     p: PatchProgram,
-    backend: B,
     mode: VoiceMode,
-    zones: Vec<Zone>,
-) -> PatchKernel<B> {
+    backend: impl FnOnce(&PatchProgram, &Plan, &Assets) -> Result<B, PatchError>,
+) -> Result<PatchKernel<B>, PatchError> {
     let factor = match p.oversample {
         2 => 2,
         4 => 4,
         _ => 1,
     };
     let plan = Plan::new(&p, rate.saturating_mul(factor));
-    let mut fft = FftPlanner::new();
-    let assets = Assets {
-        waves: p
-            .wavetables
-            .iter()
-            .map(|table| table.iter().map(|f| MipFrame::new(f, &mut fft)).collect())
-            .collect(),
-        shapes: p
-            .shape_tables
-            .iter()
-            .map(|points| Shape::new(points))
-            .collect(),
-        zones,
-    };
+    let assets = Assets::new(&p)?;
+    let backend = backend(&p, &plan, &assets)?;
     let count = p
         .ops
         .iter()
@@ -1808,9 +1614,10 @@ fn build<B: Backend>(
         .fold(0., f32::max);
     let voices = if p.is_fx || is_mono(&mode) { 1 } else { 16 };
     let memory = vec![0.; voices * plan.stride];
+    let cursors = vec![0; voices * usize::from(p.delay_line_slots)];
     let nodes = vec![NodeState::default(); voices * plan.nodes];
     let regs = vec![0.; p.ops.len()];
-    PatchKernel(Engine::build(
+    Ok(PatchKernel(Engine::build(
         id,
         rate,
         Patch {
@@ -1833,6 +1640,7 @@ fn build<B: Backend>(
             key_cursor: 0,
             clock: 0,
             memory,
+            cursors,
             nodes,
             expression: vec![f32::NAN; expression_stride * voices],
             expression_stride,
@@ -1852,7 +1660,7 @@ fn build<B: Backend>(
             },
         },
         vec![0.; count],
-    ))
+    )))
 }
 
 impl<B: Backend> Patch<B> {
@@ -1918,6 +1726,7 @@ impl<B: Backend> Patch<B> {
         let ppq = CANONICAL_PPQ as f64;
         let frames = t.start_frame as f64 + subframe;
         let effective_rate = self.effective_rate;
+        let lines = usize::from(self.program.delay_line_slots);
         let mut mask = if self.program.is_fx {
             1
         } else {
@@ -1949,6 +1758,7 @@ impl<B: Backend> Patch<B> {
                 plan: &self.plan,
                 assets: &self.assets,
                 s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
+                cursors: &mut self.cursors[i * lines..(i + 1) * lines],
                 nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
                 bands: &mut self.bands[i * self.plan.wave_count..(i + 1) * self.plan.wave_count],
                 params,
@@ -1967,12 +1777,7 @@ impl<B: Backend> Patch<B> {
                     gains: n.gains,
                 },
             };
-            if !self.backend.try_step(&mut self.regs, &mut frame) {
-                for i in 0..self.regs.len() {
-                    self.regs[i] = frame.eval(i, &self.regs);
-                }
-            }
-            frame.finish(&self.regs);
+            self.backend.step(&mut self.regs, &mut frame);
             let mut gains = if self.program.is_fx { [1.; 2] } else { n.gains };
             if n.choke_total != 0 {
                 let choke = n.choke as f32 / n.choke_total as f32;
@@ -1987,7 +1792,7 @@ impl<B: Backend> Patch<B> {
 }
 
 impl<B: Backend> Unit for Patch<B> {
-    const MAGIC: u32 = 0x50415435;
+    const MAGIC: u32 = 0x50415436;
     fn advance_silence(&mut self, audio: &muz_rt::AudioBlock<'_>) -> bool {
         let frames = audio.frames;
         // Oversampled voices still have a decimation filter tail.
@@ -2040,6 +1845,7 @@ impl<B: Backend> Unit for Patch<B> {
         self.clock = 0;
         self.bend = 0.;
         self.memory.fill(0.);
+        self.cursors.fill(0);
         self.nodes.fill(NodeState::default());
         self.expression.fill(f32::NAN);
         self.up = Default::default();
@@ -2086,6 +1892,8 @@ impl<B: Backend> Unit for Patch<B> {
                 }
                 if !glide || retrigger {
                     self.memory[i * self.plan.stride..(i + 1) * self.plan.stride].fill(0.);
+                    let k = usize::from(self.program.delay_line_slots);
+                    self.cursors[i * k..(i + 1) * k].fill(0);
                     self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes]
                         .fill(NodeState::default());
                     self.notes[i].age = 0;
@@ -2283,3 +2091,13 @@ impl<B> Patch<B> {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_cursor;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_footprint;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_voice_mode;

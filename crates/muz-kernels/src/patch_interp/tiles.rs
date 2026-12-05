@@ -22,35 +22,20 @@ impl Tiles {
         let mut scalar = Vec::with_capacity(p.ops.len());
         let mut values = Vec::with_capacity(p.ops.len());
         for op in &p.ops {
-            // Each stateful instruction must own its memory across the whole tile.
-            let span = match *op {
-                OscSine { state_slot, .. }
-                | OscSaw { state_slot, .. }
-                | OscSquare { state_slot, .. }
-                | OscTriangle { state_slot, .. }
-                | NoiseWhite { state_slot }
-                | OnePoleLp { state_slot, .. }
-                | OnePoleHp { state_slot, .. }
-                | Allpass1 { state_slot, .. }
-                | Osc { state_slot, .. }
-                | Wavetable { state_slot, .. }
-                | Shape { state_slot, .. }
-                | Resonator { state_slot, .. }
-                | FilterNotch { state_slot, .. }
-                | Slew { state_slot, .. }
-                | Hold { state_slot, .. } => Some((state_slot, 1)),
-                FilterSvfLp { state_slot, .. }
-                | FilterSvfHp { state_slot, .. }
-                | FilterSvfBp { state_slot, .. } => Some((state_slot, 2)),
-                EnvAdsr { state_slot, .. } => Some((state_slot, 4)),
+            // Delay lines, sample readers and audio inputs run per sample.
+            if matches!(
+                op,
                 ZoneReader { .. }
-                | WaveguideString { .. }
-                | DelayWrite { .. }
-                | DelayRead { .. }
-                | AudioInL
-                | AudioInR => return None,
-                _ => None,
-            };
+                    | WaveguideString { .. }
+                    | DelayWrite { .. }
+                    | DelayRead { .. }
+                    | AudioInL
+                    | AudioInR
+            ) {
+                return None;
+            }
+            // Each stateful instruction must own its memory across the whole tile.
+            let span = footprint(op, p).state;
             if let Some((slot, len)) = span {
                 for used in occupied.get_mut(usize::from(slot)..usize::from(slot) + len)? {
                     if std::mem::replace(used, true) {
@@ -165,7 +150,8 @@ impl Tiles {
                     && (warp_mode == 0 || scalar[warp as usize])
                     && (0. ..1.).contains(&frame.s[state_slot as usize]) =>
                 {
-                    let table = &frame.assets.waves[table_idx as usize];
+                    let waves = &frame.assets.waves;
+                    let (first, frames) = waves.tables[usize::from(table_idx)];
                     let phase = &mut frame.s[state_slot as usize];
                     let step = (finite(prior[freq as usize][0]) / frame.c.note[3]).clamp(0., 0.45);
                     let warp = finite(prior[warp as usize][0]);
@@ -181,31 +167,30 @@ impl Tiles {
                             warp_phase(p, step, warp_mode, warp).0
                         }
                     };
-                    if !table.is_empty() && (scalar[position as usize] || table.len() == 1) {
-                        let pos = finite(prior[position as usize][0]).clamp(0., 1.)
-                            * (table.len() - 1) as f32;
+                    if frames != 0 && (scalar[position as usize] || frames == 1) {
+                        let pos =
+                            finite(prior[position as usize][0]).clamp(0., 1.) * (frames - 1) as f32;
                         let index = pos as usize;
                         let blend = pos - index as f32;
-                        let a = &table[index];
-                        a.select_band(dt, band);
-                        let first = *band;
+                        let a = first + index;
+                        Waves::select_band(dt, band);
+                        let selected = *band;
                         if blend == 0. {
                             for v in dest {
-                                *v = a.sample_band(next_phase(), first);
+                                *v = waves.sample_frame(a, next_phase(), selected);
                             }
                         } else {
-                            let b = &table[(index + 1).min(table.len() - 1)];
-                            b.select_band(dt, band);
+                            let b = first + (index + 1).min(frames - 1);
                             for v in dest {
                                 let p = next_phase();
-                                let lo = a.sample_band(p, first);
-                                *v = lo + (b.sample_band(p, *band) - lo) * blend;
+                                let lo = waves.sample_frame(a, p, selected);
+                                *v = lo + (waves.sample_frame(b, p, selected) - lo) * blend;
                             }
                         }
                     } else {
                         for (k, v) in dest.iter_mut().enumerate() {
-                            *v = table_sample(
-                                table,
+                            *v = waves.sample(
+                                usize::from(table_idx),
                                 next_phase(),
                                 dt,
                                 prior[position as usize][k],
@@ -226,9 +211,11 @@ impl Tiles {
                 }
                 Clamp { src, min, max } => {
                     for (k, v) in dest.iter_mut().enumerate() {
-                        let lo = finite(prior[min as usize][k]);
-                        let hi = finite(prior[max as usize][k]);
-                        *v = prior[src as usize][k].clamp(lo.min(hi), lo.max(hi));
+                        let (lo, hi) = clamp_bounds(
+                            finite(prior[min as usize][k]),
+                            finite(prior[max as usize][k]),
+                        );
+                        *v = prior[src as usize][k].clamp(lo, hi);
                     }
                 }
                 FilterSvfLp {
@@ -415,6 +402,8 @@ impl<B: Backend> Patch<B> {
                     plan: &self.plan,
                     assets: &self.assets,
                     s: &mut self.memory[i * self.plan.stride..(i + 1) * self.plan.stride],
+                    // Tiled programs have no delay lines.
+                    cursors: &mut [],
                     nodes: &mut self.nodes[i * self.plan.nodes..(i + 1) * self.plan.nodes],
                     bands: &mut self.bands
                         [i * self.plan.wave_count..(i + 1) * self.plan.wave_count],
