@@ -1332,6 +1332,21 @@ impl Evaluator {
         Ok(ticks)
     }
 
+    /// A condition of `if`, `!`, `&&`, `||` or a predicate: `true` or `false`.
+    /// A number, string, list or `null` used to count as truthy or falsy, so
+    /// `if n.velocity` or a predicate returning a note passed silently.
+    fn condition(&mut self, what: &str, value: Value) -> Result<bool, String> {
+        match value {
+            Value::Bool(b) => Ok(b),
+            other => self.fail(EvalErrorKind::ArgumentType {
+                callee: what.to_owned(),
+                name: "condition".to_owned(),
+                expected: "`true` or `false`",
+                found: other.type_name(),
+            }),
+        }
+    }
+
     /// The `velocity` (0 to 1) and `gate` (0.01 to 2) of `note` or `chord`.
     /// Values outside those ranges are errors, not clamped.
     fn velocity_and_gate(
@@ -1746,24 +1761,26 @@ impl Evaluator {
                             rhs: None,
                         }),
                     },
-                    UnaryOp::Not => Ok(Value::Bool(!v.as_bool())),
+                    UnaryOp::Not => Ok(Value::Bool(!self.condition("!", v)?)),
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 // Short-circuit && and ||
                 if *op == BinaryOp::And {
                     let lv = self.eval_expr(lhs, locals)?;
-                    if !lv.as_bool() {
+                    if !self.condition("&&", lv)? {
                         return Ok(Value::Bool(false));
                     }
-                    return Ok(Value::Bool(self.eval_expr(rhs, locals)?.as_bool()));
+                    let rv = self.eval_expr(rhs, locals)?;
+                    return Ok(Value::Bool(self.condition("&&", rv)?));
                 }
                 if *op == BinaryOp::Or {
                     let lv = self.eval_expr(lhs, locals)?;
-                    if lv.as_bool() {
+                    if self.condition("||", lv)? {
                         return Ok(Value::Bool(true));
                     }
-                    return Ok(Value::Bool(self.eval_expr(rhs, locals)?.as_bool()));
+                    let rv = self.eval_expr(rhs, locals)?;
+                    return Ok(Value::Bool(self.condition("||", rv)?));
                 }
                 if *op == BinaryOp::SendAt {
                     let lv = self.eval_expr(lhs, locals)?;
@@ -1861,7 +1878,8 @@ impl Evaluator {
                 then_branch,
                 else_branch,
             } => {
-                if self.eval_expr(cond, locals)?.as_bool() {
+                let c = self.eval_expr(cond, locals)?;
+                if self.condition("if", c)? {
                     self.eval_expr(then_branch, locals)
                 } else if let Some(eb) = else_branch {
                     self.eval_expr(eb, locals)
@@ -2803,9 +2821,8 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
-                        let keep = self
-                            .invoke_callback(func.clone(), vec![n.to_record()])?
-                            .as_bool();
+                        let kept = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let keep = self.condition("pattern.filter_notes", kept)?;
                         if keep {
                             out.push(n.clone());
                         }
@@ -3133,10 +3150,8 @@ impl Evaluator {
                 };
                 let mut out = Vec::new();
                 for item in xs.iter() {
-                    if self
-                        .invoke_callback(func.clone(), vec![item.clone()])?
-                        .as_bool()
-                    {
+                    let kept = self.invoke_callback(func.clone(), vec![item.clone()])?;
+                    if self.condition("filter", kept)? {
                         out.push(item.clone());
                     }
                 }
@@ -3283,10 +3298,8 @@ impl Evaluator {
             "any" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
                     for x in xs.iter() {
-                        if self
-                            .invoke_callback(f.clone(), vec![x.clone()])?
-                            .as_bool()
-                        {
+                        let hit = self.invoke_callback(f.clone(), vec![x.clone()])?;
+                        if self.condition("any", hit)? {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -3296,10 +3309,8 @@ impl Evaluator {
             "all" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
                     for x in xs.iter() {
-                        if !self
-                            .invoke_callback(f.clone(), vec![x.clone()])?
-                            .as_bool()
-                        {
+                        let hit = self.invoke_callback(f.clone(), vec![x.clone()])?;
+                        if !self.condition("all", hit)? {
                             return Ok(Value::Bool(false));
                         }
                     }
@@ -3324,10 +3335,8 @@ impl Evaluator {
             "find" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
                     for x in xs.iter() {
-                        if self
-                            .invoke_callback(f.clone(), vec![x.clone()])?
-                            .as_bool()
-                        {
+                        let hit = self.invoke_callback(f.clone(), vec![x.clone()])?;
+                        if self.condition("find", hit)? {
                             return Ok(x.clone());
                         }
                     }

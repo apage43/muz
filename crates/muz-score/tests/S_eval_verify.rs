@@ -305,3 +305,36 @@ fn at_takes_a_whole_bar_and_a_beat_inside_it() {
         "{PART}check at(\"a\", 1, 4.5) == 3.5beats\ncheck at(\"a\", 2, 1) == 4beats\ncheck at(\"a\", 3, 1) == 8beats\n"
     ));
 }
+
+#[test]
+fn conditions_are_true_or_false_not_truthy() {
+    for src in [
+        "let x = if 3 { 1 } else { 2 }",
+        "let x = if \"no\" { 1 } else { 2 }",
+        "let x = if null { 1 } else { 2 }",
+        "let x = !3",
+        "let x = 1 && 2",
+        "let x = true && 3",
+        "let x = false || [1]",
+        "let x = filter([1, 2], fn(v) => v)",
+        "let x = any([1, 2], fn(v) => v)",
+        "let x = all([1, 2], fn(v) => v)",
+        "let x = find([1, 2], fn(v) => v)",
+        "let x = note(c4, 1beats).filter_notes(fn(n) => n.pitch)",
+    ] {
+        assert_eq!(code(src), "E0327", "{src}");
+    }
+    assert!(matches!(
+        value("let x = if 1 < 2 && !false { true } else { false }"),
+        Value::Bool(true)
+    ));
+    // Short-circuiting still skips the right operand.
+    assert!(matches!(
+        value("let x = false && undefined_name"),
+        Value::Bool(false)
+    ));
+    assert!(matches!(
+        value("let x = filter([1, 2, 3], fn(v) => v > 1)"),
+        Value::List(xs) if xs.len() == 2
+    ));
+}
