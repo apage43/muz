@@ -21,6 +21,7 @@ use crate::vocals::{DeskVocals, extract_vocals};
 use crate::watcher::{WatchEvent, WorkspaceWatcher};
 use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions, MidiInputRouter, MidiRoute};
 use crate::midi_input::{MidiInputEvent, MidiInputLink};
+use crate::rt_sched::RealtimeScheduling;
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
     ShmTelemetrySnapshot, SketchCoordinateSpace,
@@ -1202,6 +1203,8 @@ pub struct DeskState {
     pub midi_router: MidiInputRouter,
     /// Hardware MIDI messages the keyboard path has no use for (pitch bend, other controllers).
     pub midi_ignored: u64,
+    /// Scheduling the engine's audio producer thread obtained, as last read from the engine.
+    pub audio_scheduling: RealtimeScheduling,
     /// Tracks whose compiled score notes are silenced while keeping their instrument, FX,
     /// sends, and live auditioning active (live play-through / noodling over the band).
     pub score_muted_tracks: BTreeSet<String>,
@@ -1601,6 +1604,7 @@ impl DeskState {
             midi_input: None,
             midi_router: MidiInputRouter::default(),
             midi_ignored: 0,
+            audio_scheduling: RealtimeScheduling::NotRequested,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
             score_muted_tracks: BTreeSet::new(),
@@ -4803,6 +4807,28 @@ impl DeskState {
         self.noodle.panic(self.engine.as_ref());
     }
 
+    /// Record the audio producer's scheduling; a refusal of real-time priority is reported
+    /// once in the status line. Returns `true` when it changed.
+    pub fn note_audio_scheduling(&mut self, sched: RealtimeScheduling) -> bool {
+        if sched == self.audio_scheduling {
+            return false;
+        }
+        self.audio_scheduling = sched;
+        match sched {
+            RealtimeScheduling::Denied { errno, rlimit } => {
+                self.set_status(format!(
+                    "Audio runs without real-time priority (errno {errno}, RLIMIT_RTPRIO {})",
+                    rlimit.map_or_else(|| "unlimited".to_owned(), |l| l.to_string())
+                ));
+            }
+            RealtimeScheduling::Unsupported => {
+                self.set_status("Audio runs without real-time priority on this platform");
+            }
+            RealtimeScheduling::NotRequested | RealtimeScheduling::Fifo { .. } => {}
+        }
+        true
+    }
+
     // ---- Hardware MIDI Input ----
 
     /// Open the hardware MIDI input the session asked for, unless one is already open.
@@ -5733,6 +5759,9 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     if let Some(eng) = s.engine.clone() {
         if let Some(err) = eng.take_error() {
             s.set_error(err);
+            structural_change = true;
+        }
+        if s.note_audio_scheduling(eng.realtime_scheduling()) {
             structural_change = true;
         }
         let seq = eng.telemetry_seq();

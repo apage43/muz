@@ -18,6 +18,7 @@ pub mod mix;
 pub mod mixer_view;
 pub mod noodle;
 pub mod player;
+pub mod rt_sched;
 pub mod scenes;
 pub mod sketch_view;
 pub mod source_view;

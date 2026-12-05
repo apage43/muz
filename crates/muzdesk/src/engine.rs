@@ -12,6 +12,7 @@ pub use profile::{DeskBlockProfile, profile_workspace};
 use crate::player::{BounceClip, BouncePlayer};
 use crate::state::AbxSide;
 use anyhow::{Context, Result};
+use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
 use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
@@ -1431,6 +1432,8 @@ pub struct SharedTelemetry {
     output_label: Mutex<String>,
     /// Largest frame count one output callback has asked for (`0` until the first one).
     sink_callback_frames: AtomicU32,
+    /// Scheduling the `mz-desk-engine` producer thread obtained when it started.
+    realtime: Mutex<RealtimeScheduling>,
 }
 
 impl SharedTelemetry {
@@ -1447,6 +1450,7 @@ impl SharedTelemetry {
             audio_error: Mutex::new(None),
             output_label: Mutex::new(output_label),
             sink_callback_frames: AtomicU32::new(0),
+            realtime: Mutex::new(RealtimeScheduling::NotRequested),
         }
     }
 
@@ -1531,6 +1535,14 @@ impl SharedTelemetry {
 
     pub fn take_error(&self) -> Option<String> {
         self.audio_error.lock().unwrap().take()
+    }
+
+    fn set_realtime(&self, sched: RealtimeScheduling) {
+        *self.realtime.lock().unwrap() = sched;
+    }
+
+    fn realtime(&self) -> RealtimeScheduling {
+        *self.realtime.lock().unwrap()
     }
 
     fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
@@ -1781,6 +1793,13 @@ impl EngineHandle {
         let worker = std::thread::Builder::new()
             .name("mz-desk-engine".into())
             .spawn(move || {
+                // Best effort, live sessions only: a refusal leaves normal scheduling and
+                // is reported through the telemetry, never retried in a loop.
+                worker_tel.set_realtime(if silent {
+                    RealtimeScheduling::NotRequested
+                } else {
+                    promote_current_thread()
+                });
                 let mut rt = EngineWorker::new(
                     out_rate,
                     producer,
@@ -1910,6 +1929,12 @@ impl EngineHandle {
 
     pub fn is_silent(&self) -> bool {
         self.inner.silent
+    }
+
+    /// Scheduling the audio producer thread obtained (`NotRequested` until it has started,
+    /// and always in a silent session).
+    pub fn realtime_scheduling(&self) -> RealtimeScheduling {
+        self.inner.telemetry.realtime()
     }
 
     pub fn shutdown(&self) {

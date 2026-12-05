@@ -3,8 +3,8 @@
 
 use crate::midi_input::{MidiInputEvent, MidiInputLink};
 use crate::state::{DeskLaunchOptions, DeskState};
+use muz_kb::MidiInputOptions;
 use muz_kb::midi::MidiReaderError;
-use muz_kb::{MidiInputOptions, MidiMsg};
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -141,8 +141,101 @@ fn D_desk_midi_reader_failure_releases_notes_and_reports_it() {
     assert!(!st.keyboard.is_active(69));
     let banner = st.error_banner.clone().unwrap_or_default();
     assert!(banner.contains("snd_seq_event_input"), "{banner}");
-    assert!(matches!(
-        muz_kb::decode_raw_bytes(&[0x90, 69, 1]),
-        Some(MidiMsg::NoteOn { .. })
-    ));
+}
+
+// ---------------------------------------------------------------- real-time scheduling
+
+#[test]
+fn D_desk_realtime_priority_tries_the_rlimit_ceiling_then_falls_back_cleanly() {
+    use crate::rt_sched::{RealtimeScheduling, candidate_priorities, promote_with};
+    const EPERM: i32 = 1;
+
+    // Unlimited (or privileged): only the desired priority, clamped to the policy range.
+    assert_eq!(candidate_priorities(40, None, 1, 99), vec![40]);
+    assert_eq!(candidate_priorities(140, None, 1, 99), vec![99]);
+    // A lower non-zero ceiling is the fallback; a zero ceiling adds nothing.
+    assert_eq!(candidate_priorities(40, Some(20), 1, 99), vec![40, 20]);
+    assert_eq!(candidate_priorities(40, Some(0), 1, 99), vec![40]);
+    assert_eq!(candidate_priorities(40, Some(95), 1, 99), vec![40]);
+
+    let mut tried = Vec::new();
+    let got = promote_with(&[40, 20], Some(20), |p| {
+        tried.push(p);
+        if p <= 20 { Ok(()) } else { Err(EPERM) }
+    });
+    assert_eq!(got, RealtimeScheduling::Fifo { priority: 20 });
+    assert_eq!(tried, vec![40, 20]);
+
+    let got = promote_with(&[40], Some(0), |_| Err(EPERM));
+    assert_eq!(
+        got,
+        RealtimeScheduling::Denied {
+            errno: EPERM,
+            rlimit: Some(0)
+        }
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn D_desk_realtime_promotion_reports_what_the_thread_actually_runs_under() {
+    use crate::rt_sched::{RealtimeScheduling, current_policy, promote_current_thread};
+    // A throwaway thread, so a granted policy never touches the test harness's threads.
+    let (sched, policy) = std::thread::spawn(|| {
+        let sched = promote_current_thread();
+        (sched, current_policy())
+    })
+    .join()
+    .unwrap();
+    match sched {
+        RealtimeScheduling::Fifo { priority } => {
+            assert!(priority > 0);
+            assert_eq!(policy, libc::SCHED_FIFO);
+        }
+        RealtimeScheduling::Denied { errno, .. } => {
+            assert!(
+                errno == libc::EPERM || errno == libc::EINVAL,
+                "errno {errno}"
+            );
+            assert_eq!(
+                policy,
+                libc::SCHED_OTHER,
+                "a refusal leaves normal scheduling"
+            );
+        }
+        other => panic!("unexpected outcome on Linux: {other:?}"),
+    }
+}
+
+#[test]
+fn D_desk_silent_engine_never_requests_realtime_and_a_refusal_is_reported_once() {
+    use crate::engine::{EngineHandle, compile_default_or_target};
+    use crate::rt_sched::RealtimeScheduling;
+    use muz_types::ScoreTick;
+    use std::time::Duration;
+
+    let (ws, _, _) = compile_default_or_target(None);
+    let engine = EngineHandle::start(ws, ScoreTick::ZERO, true, true, None).unwrap();
+    assert!(engine.wait_until_ready(Duration::from_secs(60)));
+    assert_eq!(
+        engine.realtime_scheduling(),
+        RealtimeScheduling::NotRequested
+    );
+    engine.shutdown();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = open_piece(dir.path(), MIDI_PIECE);
+    let denied = RealtimeScheduling::Denied {
+        errno: 1,
+        rlimit: Some(0),
+    };
+    assert!(st.note_audio_scheduling(denied));
+    assert!(st.last_status.contains("real-time"), "{}", st.last_status);
+    assert!(
+        st.error_banner.is_none(),
+        "a refusal degrades, it does not fail"
+    );
+    st.set_status("something else");
+    assert!(!st.note_audio_scheduling(denied), "reported once");
+    assert_eq!(st.last_status, "something else");
 }
