@@ -286,7 +286,12 @@ pub struct PartBody {
     pub local_harmony: Option<(Vec<HarmonyBar>, u32)>,
     pub score: Option<ScoreBlock>,
     pub drums: Option<DrumsBlock>,
+    /// `lyrics "..."` written as a plain string literal.
     pub lyrics: Option<(String, ByteSpan)>,
+    /// `lyrics <expr>` written as any other expression (for example a shared `let`), to be
+    /// evaluated to a string by the compiler. At most one of `lyrics` and `lyrics_expr` is set.
+    #[serde(default)]
+    pub lyrics_expr: Option<Expr>,
     pub modifiers: Vec<Expr>,
     pub span: ByteSpan,
 }
