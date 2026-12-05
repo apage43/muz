@@ -473,8 +473,10 @@ fn read_capture(path: &Path) -> io::Result<StereoBuffer> {
         let mut bytes = vec![0u8; frames as usize * 4];
         input.read_exact(&mut bytes)?;
         Ok(bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect())
     };
     let left = channel()?;
@@ -573,7 +575,7 @@ pub struct DaemonRender {
 #[derive(Debug)]
 pub enum DaemonRenderError {
     /// The render pipeline refused, as it would have in-process.
-    Failed(RenderFailure),
+    Failed(Box<RenderFailure>),
     Attach(AttachError),
 }
 impl DaemonRenderError {
@@ -636,7 +638,7 @@ pub fn render(
     let rendered = match session.request(&DaemonRequest::Render(job)) {
         Ok(DaemonResponse::Rendered(rendered)) => rendered,
         Ok(DaemonResponse::RenderFailed(failure)) => {
-            return Err(DaemonRenderError::Failed(failure));
+            return Err(DaemonRenderError::Failed(Box::new(failure)));
         }
         Ok(other) => {
             return Err(

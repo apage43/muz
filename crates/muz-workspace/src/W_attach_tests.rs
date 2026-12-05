@@ -393,7 +393,7 @@ fn W_attach_render_failures_keep_their_code_and_failed_check() {
         failure.message
     );
     assert!(failure.failed_check.is_none());
-    let error = DaemonRenderError::Failed(failure);
+    let error = DaemonRenderError::Failed(Box::new(failure));
     assert_eq!(error.code(), "E0526");
     assert!(error.as_failed_check(None).is_none());
 
@@ -404,13 +404,13 @@ fn W_attach_render_failures_keep_their_code_and_failed_check() {
         muz_types::GateSeverity::Fail,
     );
     metric.section = None;
-    let error = DaemonRenderError::Failed(RenderFailure {
+    let error = DaemonRenderError::Failed(Box::new(RenderFailure {
         code: "E0524".into(),
         message: "non-finite".into(),
         warnings: Vec::new(),
         failed_check: Some(metric),
         diagnostics: Vec::new(),
-    });
+    }));
     assert_eq!(
         error
             .as_failed_check(Some("a#1"))
