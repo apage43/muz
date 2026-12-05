@@ -26,6 +26,8 @@ pub const SCENES: &[(&str, fn(&mut DeskState))] = &[
 pub fn apply_scene(state: &mut DeskState, name: &str) -> bool {
     if let Some((_, f)) = SCENES.iter().find(|(n, _)| *n == name) {
         state.project_root = None;
+        // The scene's worker runs inline without a project, so nothing reaches the store.
+        state.rebuild_desk_worker(false);
         f(state);
         state.sync_live_bindings();
         true

@@ -866,9 +866,8 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                     .h(24.0)
                     .on_press(|st: &mut DeskState| {
                         if st.changes.is_empty() {
-                            let _ = st.stage_sketch_override();
-                        }
-                        if !st.changes.is_empty() {
+                            let _ = st.stage_and_apply_sketch_override();
+                        } else {
                             let _ = st.apply_change_card(0);
                         }
                     }),

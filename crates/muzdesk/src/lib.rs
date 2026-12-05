@@ -9,6 +9,7 @@ pub mod audition;
 pub mod clock;
 pub mod collab;
 pub mod collab_view;
+pub mod desk_worker;
 pub mod engine;
 pub mod headless;
 pub mod keys;
@@ -101,6 +102,14 @@ mod D_desk_live_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod D_desk_verify_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_desk_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_desk_verify_tests;
 
 #[cfg(test)]
 mod tests {
