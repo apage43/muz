@@ -24,10 +24,11 @@ pub const FMT_REFUSAL_CODE: &str = "E0149";
 /// Formats `.mz` source code canonically.
 ///
 /// Returns `Err(diagnostics)` if the source has syntax errors, or a single
-/// `E0149` diagnostic if the formatted text would not parse to the same program.
+/// `E0149` diagnostic (spanned in `src`) if the formatted text would not parse to
+/// the same program or would lose or alter a comment.
 pub fn format_source(path: &str, src: &str) -> Result<String, Vec<Diagnostic>> {
     let parsed = parse(path, src);
-    if !parsed.diagnostics.is_empty() {
+    if has_errors(&parsed.diagnostics) {
         return Err(parsed.diagnostics);
     }
     let facts = AstFacts::collect(&parsed.file);
@@ -55,9 +56,10 @@ pub fn format_cst(root: &SyntaxNode) -> String {
 /// Why the formatter refused to produce output.
 #[derive(Clone, Debug, PartialEq)]
 enum FmtRefusal {
-    /// The formatted text has parse diagnostics; `first` is the first of them.
-    OutputDoesNotParse { first: Diagnostic },
-    /// The formatted text lexes to a different token sequence.
+    /// The formatted text has a parse error; `first` is the first of them and `at`
+    /// the span of the corresponding token in the original source.
+    OutputDoesNotParse { at: ByteSpan, first: Diagnostic },
+    /// The formatted text lexes to a different token (or comment) sequence.
     TokensChanged {
         at: ByteSpan,
         expected: String,
@@ -67,11 +69,24 @@ enum FmtRefusal {
     MeaningChanged { at: ByteSpan },
 }
 
+/// Longest token excerpt quoted in a refusal message.
+const EXCERPT_CHARS: usize = 32;
+
+/// The first line of `text`, cut to [`EXCERPT_CHARS`] characters.
+fn excerpt(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("");
+    let mut out: String = line.chars().take(EXCERPT_CHARS).collect();
+    if out.len() < text.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 impl FmtRefusal {
     fn into_diagnostic(self, path: &str) -> Diagnostic {
         let (span, message) = match self {
-            Self::OutputDoesNotParse { first } => (
-                first.span,
+            Self::OutputDoesNotParse { at, first } => (
+                at,
                 format!(
                     "formatter output would not parse ({}: {}); file left unchanged",
                     first.code, first.message
@@ -84,8 +99,11 @@ impl FmtRefusal {
             } => (
                 at,
                 format!(
-                    "formatter output would re-lex `{expected}` as `{}`; file left unchanged",
-                    found.as_deref().unwrap_or("end of file")
+                    "formatter output would re-lex `{}` as `{}`; file left unchanged",
+                    excerpt(&expected),
+                    found
+                        .as_deref()
+                        .map_or_else(|| "end of file".to_owned(), excerpt)
                 ),
             ),
             Self::MeaningChanged { at } => (
@@ -104,16 +122,19 @@ impl FmtRefusal {
     }
 }
 
+fn has_errors(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error)
+}
+
 fn verify_formatted(path: &str, original: &ParseOutput, formatted: &str) -> Result<(), FmtRefusal> {
     let reparsed = parse(path, formatted);
-    if let Some(first) = reparsed.diagnostics.first() {
-        return Err(FmtRefusal::OutputDoesNotParse {
-            first: first.clone(),
-        });
-    }
 
-    let before: Vec<&SyntaxToken> = code_tokens(&original.cst);
-    let after: Vec<&SyntaxToken> = code_tokens(&reparsed.cst);
+    // Tokens first: the CST is lossless even when the parse fails, and a token
+    // mismatch can be reported at a span of the original source.
+    let before = verified_tokens(&original.cst);
+    let after = verified_tokens(&reparsed.cst);
     for (i, b) in before.iter().enumerate() {
         match after.get(i) {
             Some(a) if a.kind == b.kind && a.text == b.text => {}
@@ -126,12 +147,28 @@ fn verify_formatted(path: &str, original: &ParseOutput, formatted: &str) -> Resu
             }
         }
     }
+    let end = original.cst.span.end;
+    let eof = ByteSpan { start: end, end };
     if let Some(extra) = after.get(before.len()) {
-        let end = original.cst.span.end;
         return Err(FmtRefusal::TokensChanged {
-            at: ByteSpan { start: end, end },
+            at: eof,
             expected: String::new(),
             found: Some(extra.text.clone()),
+        });
+    }
+
+    if let Some(first) = reparsed
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == DiagnosticSeverity::Error)
+    {
+        // Same tokens in the same order: the token the error starts in has the
+        // same index in the original.
+        let k = after.partition_point(|t| t.span.end <= first.span.start);
+        let at = before.get(k).map_or(eof, |t| t.span);
+        return Err(FmtRefusal::OutputDoesNotParse {
+            at,
+            first: first.clone(),
         });
     }
 
@@ -141,26 +178,30 @@ fn verify_formatted(path: &str, original: &ParseOutput, formatted: &str) -> Resu
         });
     }
     for (b, a) in original.file.items.iter().zip(&reparsed.file.items) {
-        if spanless(b) != spanless(a) {
-            return Err(FmtRefusal::MeaningChanged { at: b.span() });
+        match (spanless(b), spanless(a)) {
+            (Some(x), Some(y)) if x == y => {}
+            // Unequal, or not comparable: never assume the meaning survived.
+            _ => return Err(FmtRefusal::MeaningChanged { at: b.span() }),
         }
     }
     Ok(())
 }
 
-/// Every non-trivia token in source order.
-fn code_tokens(root: &SyntaxNode) -> Vec<&SyntaxToken> {
+/// Every token except whitespace and newlines, in source order. Comments are
+/// included so that a lost or altered comment is refused like a changed token.
+fn verified_tokens(root: &SyntaxNode) -> Vec<&SyntaxToken> {
     root.tokens()
         .into_iter()
-        .filter(|t| !t.kind.is_trivia())
+        .filter(|t| !matches!(t.kind, SyntaxKind::Whitespace | SyntaxKind::Newline))
         .collect()
 }
 
 /// Structural value of an AST fragment with every `ByteSpan` erased.
-fn spanless<T: serde::Serialize>(item: &T) -> Value {
-    let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
+/// `None` if the fragment cannot be serialized.
+fn spanless<T: serde::Serialize>(item: &T) -> Option<Value> {
+    let mut v = serde_json::to_value(item).ok()?;
     erase_spans(&mut v);
-    v
+    Some(v)
 }
 
 /// Returns the `(start, end)` of a serialized `ByteSpan` (an object with exactly
@@ -200,7 +241,8 @@ struct AstFacts {
     /// just before it is the operator. (A parenthesised unary expression takes the
     /// span of its parentheses, so the expression's own start is not the operator.)
     unary_operand_at: Vec<u32>,
-    /// `lhs.span.end` of every binary `+` / `-`; the next `+`/`-` is the operator.
+    /// `lhs.span.end` of every binary expression; the next operator token is its
+    /// operator.
     binary_after: Vec<u32>,
 }
 
@@ -246,7 +288,6 @@ impl AstFacts {
                 self.index_after.push(end);
             }
         } else if let Some(b) = kind.get("Binary")
-            && matches!(b.get("op").and_then(Value::as_str), Some("Add" | "Sub"))
             && let Some(end) = end_of(b.get("lhs"))
         {
             self.binary_after.push(end);
@@ -266,7 +307,7 @@ enum Role {
     IndexOpen,
     /// Unary `-` / `+`.
     UnaryOp,
-    /// Binary `-` / `+`.
+    /// The operator of a binary expression (`-`, `*`, `&&`, `->`, ...).
     BinaryOp,
 }
 
@@ -312,6 +353,28 @@ fn flatten<'a>(node: &'a SyntaxNode, out: &mut Vec<FlatTok<'a>>) {
     }
 }
 
+fn is_binary_operator(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::Plus
+            | SyntaxKind::Minus
+            | SyntaxKind::Star
+            | SyntaxKind::Slash
+            | SyntaxKind::Percent
+            | SyntaxKind::EqEq
+            | SyntaxKind::NotEq
+            | SyntaxKind::Lt
+            | SyntaxKind::LtEq
+            | SyntaxKind::Gt
+            | SyntaxKind::GtEq
+            | SyntaxKind::AmpAmp
+            | SyntaxKind::PipePipe
+            | SyntaxKind::DotDot
+            | SyntaxKind::Arrow
+            | SyntaxKind::At
+    )
+}
+
 /// Marks index brackets and unary/binary `+`/`-` using the AST facts.
 fn assign_roles(flat: &mut [FlatTok<'_>], facts: &AstFacts) {
     let code: Vec<usize> = (0..flat.len())
@@ -332,7 +395,7 @@ fn assign_roles(flat: &mut [FlatTok<'_>], facts: &AstFacts) {
     }
     for &end in &facts.binary_after {
         if let Some(i) = next_code_at(end)
-            && matches!(flat[i].tok.kind, SyntaxKind::Plus | SyntaxKind::Minus)
+            && is_binary_operator(flat[i].tok.kind)
         {
             marks.push((i, Role::BinaryOp));
         }
@@ -434,22 +497,39 @@ fn format_with_facts(root: &SyntaxNode, facts: &AstFacts) -> String {
     out
 }
 
+/// An unclosed bracket.
+struct Open {
+    kind: SyntaxKind,
+    parent: SyntaxKind,
+    /// Indentation of the line that opened it.
+    indent: usize,
+    /// Index of the code line that opened it.
+    line: usize,
+}
+
 /// Bracket and continuation state carried from line to line.
 #[derive(Default)]
 struct Layout {
-    /// Open brackets: `(kind and parent of the opener, indentation of its line)`.
-    open: Vec<(SyntaxKind, SyntaxKind, usize)>,
+    open: Vec<Open>,
     /// Kind and parent of the last code token of the previous code line.
     prev_last: Option<(SyntaxKind, SyntaxKind)>,
+    /// Number of code lines laid out so far.
+    code_lines: usize,
 }
 
 impl Layout {
     fn indent_for(&self, first: Option<&FlatTok<'_>>) -> usize {
         if first.is_some_and(is_closer) {
-            return self.open.last().map_or(0, |o| o.2);
+            return self.open.last().map_or(0, |o| o.indent);
         }
-        let base = self.open.last().map_or(0, |o| o.2 + 1);
-        base + usize::from(self.continues(first))
+        let base = self.open.last().map_or(0, |o| o.indent + 1);
+        // A bracket opened on the line before already indents this line one level;
+        // continuing that same line (`map(xs, fn(v) =>`) does not add another.
+        let fresh = self
+            .open
+            .last()
+            .is_some_and(|o| o.line + 1 == self.code_lines);
+        base + usize::from(!fresh && self.continues(first))
     }
 
     /// Whether a line starting with `first` continues the statement of the line before.
@@ -457,12 +537,21 @@ impl Layout {
         if let Some(f) = first
             && !is_modal(f.parent)
         {
-            // `-> stage` pipeline lines and `.method()` chains.
-            if matches!(f.tok.kind, SyntaxKind::Arrow | SyntaxKind::Dot) {
+            // `-> stage` pipeline lines, `.method()` chains and lines that start
+            // with the operator of a binary expression begun on the line before.
+            if matches!(f.tok.kind, SyntaxKind::Arrow | SyntaxKind::Dot) || f.role == Role::BinaryOp
+            {
                 return true;
             }
-            // Bars of a multi-line `harmony` declaration.
-            if f.tok.kind == SyntaxKind::Pipe && f.parent == SyntaxKind::HarmonyDecl {
+            // Bars of a multi-line `harmony` declaration, unless its braces
+            // (`harmony v = { ... }`) already indent them.
+            if f.tok.kind == SyntaxKind::Pipe
+                && f.parent == SyntaxKind::HarmonyDecl
+                && !self
+                    .open
+                    .last()
+                    .is_some_and(|o| o.parent == SyntaxKind::HarmonyDecl)
+            {
                 return true;
             }
         }
@@ -502,16 +591,19 @@ impl Layout {
     fn in_statement_context(&self) -> bool {
         match self.open.last() {
             None => true,
-            Some((kind, parent, _)) => {
-                *kind == SyntaxKind::LBrace && *parent != SyntaxKind::RecordExpr
-            }
+            Some(o) => o.kind == SyntaxKind::LBrace && o.parent != SyntaxKind::RecordExpr,
         }
     }
 
     fn after_line(&mut self, line: &[FlatTok<'_>], indent: usize) {
         for t in line {
             if is_opener(t) {
-                self.open.push((t.tok.kind, t.parent, indent));
+                self.open.push(Open {
+                    kind: t.tok.kind,
+                    parent: t.parent,
+                    indent,
+                    line: self.code_lines,
+                });
             } else if is_closer(t) {
                 self.open.pop();
             }
@@ -519,6 +611,7 @@ impl Layout {
         if let Some(last) = line.iter().rev().find(|t| !t.tok.kind.is_comment()) {
             self.prev_last = Some((last.tok.kind, last.parent));
         }
+        self.code_lines += 1;
     }
 }
 
@@ -814,10 +907,67 @@ mod S_fmt_verify_tests {
             src,
             "form A:4 B:4 A:4\npart p in A#2 = score { | c4:w | }\n",
         );
+        // `A`, `#`, `2` re-lexes as the pitch literal `A#2`; reported at the
+        // original `A`, not at an offset into the formatted text.
+        let Some(FmtRefusal::TokensChanged {
+            at,
+            expected,
+            found,
+        }) = r
+        else {
+            panic!("{r:?}");
+        };
+        assert_eq!((expected.as_str(), found.as_deref()), ("A", Some("A#2")));
+        assert_eq!(at.start as usize, src.find("A #2").unwrap());
+    }
+
+    #[test]
+    fn a_parse_error_in_the_output_is_reported_at_the_original_token() {
+        // Same tokens, but a newline before `(` ends the statement, so `(1)` is
+        // stranded at top level.
+        let src = "let a =        f(1)\n";
+        let candidate = "let a = f\n(1)\n";
+        let r = refusal(src, candidate);
+        let Some(FmtRefusal::OutputDoesNotParse { at, first }) = r.clone() else {
+            panic!("{r:?}");
+        };
+        // The error's own span is an offset into the formatted text; the refusal
+        // points at the same token in the original.
+        let formatted_tok = &candidate[first.span.start as usize..];
+        let original_tok = &src[at.start as usize..at.end as usize];
         assert!(
-            matches!(r, Some(FmtRefusal::OutputDoesNotParse { .. })),
+            formatted_tok.starts_with(original_tok),
+            "{original_tok:?} vs {formatted_tok:?}"
+        );
+        assert!(at.start >= 10, "{at:?} must point past the first line");
+        let d = r.unwrap().into_diagnostic("probe.mz");
+        assert_eq!(d.span, at);
+    }
+
+    #[test]
+    fn a_dropped_or_altered_comment_is_refused() {
+        let src = "let a = 1 // keep me\n/* and me */\nlet b = 2\n";
+        assert_eq!(refusal(src, src), None);
+        let r = refusal(src, "let a = 1\n/* and me */\nlet b = 2\n");
+        assert!(
+            matches!(&r, Some(FmtRefusal::TokensChanged { expected, .. }) if expected == "// keep me"),
             "{r:?}"
         );
+        let r = refusal(src, "let a = 1 // keep me\n/* and  me */\nlet b = 2\n");
+        assert!(matches!(r, Some(FmtRefusal::TokensChanged { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn refusal_messages_quote_at_most_one_short_line() {
+        let long = "x".repeat(200);
+        let d = FmtRefusal::TokensChanged {
+            at: ByteSpan { start: 0, end: 1 },
+            expected: format!("\"{long}\nmore"),
+            found: Some(format!("{long}2")),
+        }
+        .into_diagnostic("probe.mz");
+        assert!(d.message.len() < 160, "{}", d.message);
+        assert!(!d.message.contains('\n'), "{}", d.message);
     }
 
     #[test]

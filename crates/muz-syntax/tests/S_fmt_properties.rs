@@ -580,6 +580,64 @@ harmony verse =
 }
 
 #[test]
+fn s_fmt_braced_harmony_bars_are_indented_once() {
+    let src = "harmony v = {\n| Em7 | Cmaj7 |\n    | G | D |\n}\nlet x = 1\n";
+    let formatted = assert_fmt_properties("braced harmony", src);
+    assert_eq!(
+        formatted,
+        "harmony v = {\n  | Em7 | Cmaj7 |\n  | G | D |\n}\nlet x = 1\n"
+    );
+}
+
+#[test]
+fn s_fmt_a_continuation_inside_a_fresh_bracket_is_indented_once() {
+    let src = "\
+let ys = map(xs, fn(v) =>
+v * 2)
+let zs = fold(xs, 0, fn(acc, v) => acc +
+v)
+let ws = map(xs, fn(i) =>
+if i > 0 {
+i
+} else {
+-i
+}
+)
+let total = f(1,
+2) +
+3
+";
+    let formatted = assert_fmt_properties("fresh bracket continuation", src);
+    let expected = "\
+let ys = map(xs, fn(v) =>
+  v * 2)
+let zs = fold(xs, 0, fn(acc, v) => acc +
+  v)
+let ws = map(xs, fn(i) =>
+  if i > 0 {
+    i
+  } else {
+    -i
+  }
+)
+let total = f(1,
+  2) +
+  3
+";
+    assert_eq!(formatted, expected);
+}
+
+#[test]
+fn s_fmt_a_line_starting_with_a_binary_operator_is_indented() {
+    let src = "let x = 1\nlet y = x\n- 2\nlet z = y\n* 3\nlet t = -4\n";
+    let formatted = assert_fmt_properties("leading operator", src);
+    assert_eq!(
+        formatted,
+        "let x = 1\nlet y = x\n  - 2\nlet z = y\n  * 3\nlet t = -4\n"
+    );
+}
+
+#[test]
 fn s_fmt_refuses_with_a_diagnostic_instead_of_emitting_a_broken_file() {
     // Syntax errors are reported, never formatted.
     let err = format_source("broken.mz", "let = 3\n").unwrap_err();
