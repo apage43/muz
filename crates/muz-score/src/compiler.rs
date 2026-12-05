@@ -689,7 +689,7 @@ fn compile_loaded_sources_with_imports(
                     if defer_remaining_lets {
                         deferred_lets.push((mod_key.clone(), ld.clone()));
                     } else {
-                        match eval.eval_expr(&ld.value, &BTreeMap::new()) {
+                        match eval.eval_let(ld) {
                             Ok(v) => {
                                 eval.module_env_mut(&mod_key)
                                     .insert(ld.name.name.clone(), v);
@@ -1130,7 +1130,7 @@ fn compile_loaded_sources_with_imports(
 
     // Re-evaluate `let` bindings that depended on `part` values (e.g. `part_lyrics(lead)`).
     for (mk, ld) in &deferred_lets {
-        match eval.eval_in_module(mk, &ld.value, &BTreeMap::new()) {
+        match eval.eval_let_in_module(mk, ld) {
             Ok(v) => {
                 eval.module_env_mut(mk).insert(ld.name.name.clone(), v);
             }
@@ -4344,6 +4344,9 @@ fn eval_track_device(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> (DeviceVal, Option<VocalSynthOptions>) {
     let mut dev = eval_device_value(mod_key, expr, eval, diagnostics);
+    if let Err(msg) = eval.check_device_role(&dev, crate::eval::DeviceRole::Instrument) {
+        diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
+    }
     let vocal_opt = dev.vocal_opts.take();
     (dev, vocal_opt)
 }
@@ -4360,13 +4363,7 @@ fn eval_device_value(
             DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
         }
         Err(msg) => {
-            diagnostics.push(Diagnostic {
-                code: "E0302".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mod_key.to_owned(),
-                span: expr.span,
-                message: msg,
-            });
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
             let spec = eval.builtins["synth.studio"].clone();
             let param_values = spec
                 .params
@@ -4450,15 +4447,16 @@ fn eval_fx_chain_values(
 ) -> Vec<DeviceVal> {
     let mut out = Vec::new();
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(v) => collect_fx_values(v, &mut out),
+        Ok(v) => {
+            collect_fx_values(v, &mut out);
+            for dev in &out {
+                if let Err(msg) = eval.check_device_role(dev, crate::eval::DeviceRole::Effect) {
+                    diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
+                }
+            }
+        }
         Err(msg) => {
-            diagnostics.push(Diagnostic {
-                code: "E0302".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mod_key.to_owned(),
-                span: expr.span,
-                message: msg,
-            });
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
         }
     }
     out

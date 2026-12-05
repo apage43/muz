@@ -140,6 +140,51 @@ pub enum EvalErrorKind {
         name: String,
         valid: Vec<String>,
     },
+    /// A number of the wrong dimension for a device, patch or modifier
+    /// argument: `fx.gain(gain_db = 50%)`, `humanize(timing = 0.02beats)`.
+    ArgumentUnit {
+        callee: String,
+        name: String,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// A modifier argument outside the range it can mean.
+    ArgumentRange {
+        callee: String,
+        name: String,
+        value: f64,
+        min: f64,
+        max: f64,
+    },
+    /// A name or index that selects no value of an enumerated parameter.
+    ParameterValue {
+        device: String,
+        name: String,
+        found: String,
+        valid: Vec<String>,
+    },
+    /// A note record field that notes do not have.
+    UnknownNoteField {
+        callee: String,
+        field: String,
+        candidates: Vec<String>,
+    },
+    /// A value that does not match its type annotation.
+    AnnotationMismatch {
+        name: String,
+        expected: String,
+        found: String,
+    },
+    /// An instrument where an effect belongs, or the reverse.
+    DeviceRole {
+        device: String,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// A `sampler.zones` entry without a sample path.
+    ZoneWithoutPath {
+        index: usize,
+    },
     /// An error that has no structured form yet; only the message is known.
     Other,
 }
@@ -174,6 +219,13 @@ impl EvalErrorKind {
             Self::AutomationUnknownSection { .. } => "E0343",
             Self::AutomationBars { .. } => "E0344",
             Self::PositionOutsideSection { .. } => "E0345",
+            Self::ArgumentUnit { .. } => "E0346",
+            Self::ArgumentRange { .. } => "E0347",
+            Self::ParameterValue { .. } => "E0348",
+            Self::UnknownNoteField { .. } => "E0349",
+            Self::AnnotationMismatch { .. } => "E0350",
+            Self::DeviceRole { .. } => "E0351",
+            Self::ZoneWithoutPath { .. } => "E0352",
             Self::Other => return None,
         })
     }
@@ -187,7 +239,10 @@ impl EvalErrorKind {
             | Self::UnknownDevice { candidates, .. }
             | Self::AutomationUnknownSection { candidates, .. } => candidates,
             Self::UnknownArgument { accepted, .. } => accepted,
-            Self::UnknownDeviceParameter { valid, .. } => valid,
+            Self::UnknownDeviceParameter { valid, .. } | Self::ParameterValue { valid, .. } => {
+                valid
+            }
+            Self::UnknownNoteField { candidates, .. } => candidates,
             Self::MissingField { available, .. } => available,
             _ => &[],
         }
@@ -334,6 +389,49 @@ impl EvalErrorKind {
             } => format!(
                 "unknown parameter `{name}` for device `{device}` (valid parameters: {})",
                 valid.join(", ")
+            ),
+            Self::ArgumentUnit {
+                callee,
+                name,
+                expected,
+                found,
+            } => format!("`{callee}` expects {expected} for `{name}`, found {found}"),
+            Self::ArgumentRange {
+                callee,
+                name,
+                value,
+                min,
+                max,
+            } => format!("`{callee}` `{name}` must be between {min} and {max}, found {value}"),
+            Self::ParameterValue {
+                device,
+                name,
+                found,
+                valid,
+            } => format!(
+                "`{found}` is not a value of `{name}` on `{device}`{}",
+                listed("valid", valid)
+            ),
+            Self::UnknownNoteField {
+                callee,
+                field,
+                candidates,
+            } => format!(
+                "`{callee}` returned unknown note field `{field}`{}",
+                hint(candidates)
+            ),
+            Self::AnnotationMismatch {
+                name,
+                expected,
+                found,
+            } => format!("`{name}` is declared `{expected}` but its value is {found}"),
+            Self::DeviceRole {
+                device,
+                expected,
+                found,
+            } => format!("`{device}` is {found} and cannot be used as {expected}"),
+            Self::ZoneWithoutPath { index } => format!(
+                "`sampler.zones` entry {index} has no sample `path`, so it could never sound"
             ),
             Self::Other => String::new(),
         }

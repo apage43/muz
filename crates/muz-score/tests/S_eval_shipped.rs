@@ -160,7 +160,8 @@ fn sample_argument(param: &muz_syntax::ParamDecl) -> Option<&'static str> {
             "Pattern" => Some("__probe_pattern"),
             "Int" => Some("2"),
             "Db" => Some("-6dB"),
-            "Time" => Some("0.5beats"),
+            // `Time` is a duration in seconds, as for patch parameters.
+            "Time" => Some("7ms"),
             "Bpm" => Some("120bpm"),
             "Freq" => Some("440Hz"),
             "Ratio" => Some("50%"),

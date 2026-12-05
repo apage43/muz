@@ -13,7 +13,7 @@ use muz_syntax::*;
 use muz_types::{
     ByteSpan, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, Diagnostic,
     DiagnosticSeverity, FormSpine,
-    KitSpec, KitVoiceSource, KitVoiceSpec, Meter, NodeId, ParamIdx, ProceduralIrSpec,
+    KitSpec, KitVoiceSource, KitVoiceSpec, Meter, NodeId, ParamIdx, ParamSpec, ProceduralIrSpec,
     RackBranchSpec, RackModSource, RackModSpec, RackModTarget, RackSpec, SampleZoneSpec,
     ScoreTick, Seconds, SendRoute, SfzProgramOptions, StrumDirection, VoiceMode, WarpMode,
 };
@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 mod errors;
 mod signatures;
+mod units;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use signatures::Sig;
@@ -101,6 +102,129 @@ impl DimHint {
             Self::Semitones => "interval",
             Self::Pitch => "pitch",
         }
+    }
+}
+
+/// The numeric dimension a type annotation names; `None` for plain numbers
+/// and for types that are not numbers.
+fn dim_of_type(name: &str) -> DimHint {
+    match muz_sema::DimType::from_type_ref(&TypeRef {
+        name: name.to_owned(),
+        span: ByteSpan::default(),
+    }) {
+        muz_sema::DimType::ScoreTick => DimHint::Ticks,
+        muz_sema::DimType::Seconds => DimHint::Seconds,
+        muz_sema::DimType::Hz => DimHint::Hz,
+        muz_sema::DimType::Db => DimHint::Db,
+        muz_sema::DimType::Ratio => DimHint::Ratio,
+        muz_sema::DimType::Bpm => DimHint::Bpm,
+        muz_sema::DimType::Semitones => DimHint::Semitones,
+        muz_sema::DimType::Pitch => DimHint::Pitch,
+        _ => DimHint::None,
+    }
+}
+
+/// The role a device plays where it is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceRole {
+    /// A track's sound source.
+    Instrument,
+    /// An insert on a track or bus.
+    Effect,
+}
+
+impl DeviceRole {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Instrument => "an instrument",
+            Self::Effect => "an effect",
+        }
+    }
+}
+
+/// The role a device of `spec` plays, or `None` when it declares none.
+fn role_of(spec: &DeviceSpec) -> Option<DeviceRole> {
+    match spec.category {
+        DeviceCategory::Instrument | DeviceCategory::VocalSynth => Some(DeviceRole::Instrument),
+        DeviceCategory::InsertFx | DeviceCategory::BusFx => Some(DeviceRole::Effect),
+        DeviceCategory::ExternalPlugin => None,
+    }
+}
+
+fn device_role_mismatch(spec: &DeviceSpec, wanted: DeviceRole) -> Option<EvalErrorKind> {
+    let found = role_of(spec)?;
+    (found != wanted).then(|| EvalErrorKind::DeviceRole {
+        device: spec.type_id.clone(),
+        expected: wanted.label(),
+        found: found.label(),
+    })
+}
+
+/// Why `value`, bound to `name`, does not match annotation `ty`. A plain
+/// number is accepted for a dimensioned type (the static checker reports
+/// literals); a number of another dimension is not. `null` matches every
+/// type. Unknown type names are reported by the static checker.
+fn annotation_mismatch(name: &str, ty: Option<&TypeRef>, value: &Value) -> Option<EvalErrorKind> {
+    let ty = ty?;
+    let mismatch = |found: String| {
+        Some(EvalErrorKind::AnnotationMismatch {
+            name: name.to_owned(),
+            expected: ty.name.clone(),
+            found,
+        })
+    };
+    let device_spec = match value {
+        Value::Device(d) => Some(&d.spec),
+        Value::PatchRef { compiled, .. } => Some(&compiled.device_spec),
+        _ => None,
+    };
+    let fits = match (ty.name.as_str(), value) {
+        (_, Value::Null) => true,
+        ("Instrument" | "Fx", _) => {
+            let wanted = if ty.name == "Instrument" {
+                DeviceRole::Instrument
+            } else {
+                DeviceRole::Effect
+            };
+            match device_spec {
+                Some(spec) => match role_of(spec) {
+                    Some(role) if role != wanted => {
+                        return mismatch(format!("`{}`, {}", spec.type_id, role.label()));
+                    }
+                    _ => true,
+                },
+                None => false,
+            }
+        }
+        ("Device", _) => device_spec.is_some(),
+        ("Modifier", v) => matches!(v, Value::Modifier(_)),
+        ("Pattern", v) => matches!(v, Value::Pattern(_)),
+        ("Curve", v) => matches!(v, Value::Curve(_)),
+        ("String", v) => matches!(v, Value::Str(_)),
+        ("Bool", v) => matches!(v, Value::Bool(_)),
+        ("List" | "Array" | "FxChain", v) => matches!(v, Value::List(_)),
+        ("Record" | "Map", v) => matches!(v, Value::Record(_)),
+        ("Fn", v) => matches!(v, Value::Closure(_) | Value::PatchRef { .. }),
+        ("Int", v) => matches!(v, Value::Num { value, dim: DimHint::None } if value.fract() == 0.0),
+        ("Float" | "Number" | "Scalar", v) => {
+            matches!(v, Value::Num { dim: DimHint::None | DimHint::Ratio, .. })
+        }
+        ("Pitch", Value::Str(s)) => parse_scientific_pitch(s).is_some(),
+        (other, v) => match dim_of_type(other) {
+            // `Signal`, `Stereo` and names the static checker reports.
+            DimHint::None => true,
+            want => matches!(v, Value::Num { dim, .. } if *dim == DimHint::None || *dim == want),
+        },
+    };
+    if fits {
+        None
+    } else {
+        let found = match value {
+            Value::Num { dim, .. } if *dim != DimHint::None => format!("a {}", dim.label()),
+            Value::Device(d) => format!("a `{}` device", d.spec.type_id),
+            other => format!("a {}", other.type_name()),
+        };
+        mismatch(found)
     }
 }
 
@@ -722,42 +846,6 @@ impl Value {
         }
     }
 
-    /// Converts a value for a specific `ParamSpec` (auto-converting Seconds -> ms for `*_ms` params).
-    pub fn to_device_param_f32(&self, param_id: &str) -> Option<f32> {
-        match self {
-            Self::Num { value, dim } => {
-                if param_id.ends_with("_ms") && *dim == DimHint::Seconds {
-                    Some((*value * 1000.0) as f32)
-                } else {
-                    Some(*value as f32)
-                }
-            }
-            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Self::Str(s) => {
-                if param_id == "preset" {
-                    return match s.to_ascii_lowercase().as_str() {
-                        "svf" => Some(6.),
-                        "neuro_talk" => Some(0.),
-                        "dual_notch" => Some(1.),
-                        "vowel_morph" => Some(2.),
-                        "liquid_sweep" => Some(3.),
-                        "acid_comb" => Some(4.),
-                        "band_sculpt" => Some(5.),
-                        _ => None,
-                    };
-                }
-                // Handle named enum modes on `fx.eq`, `fx.drive`, `fx.envelope_filter`, `fx.dynamic_eq`
-                match s.to_ascii_lowercase().as_str() {
-                    "bell" | "peak" | "lp" | "lowpass" | "tanh" | "soft" => Some(0.0),
-                    "low_shelf" | "ls" | "hp" | "highpass" | "hard" | "clip" => Some(1.0),
-                    "high_shelf" | "hs" | "bp" | "bandpass" | "tube" | "asym" => Some(2.0),
-                    "notch" | "fold" | "fuzz" => Some(3.0),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
 }
 
 pub struct Evaluator {
@@ -782,6 +870,9 @@ pub struct Evaluator {
     entry_module: String,
     /// Spans of the calls in progress that are written in `entry_module`.
     entry_call_sites: Vec<ByteSpan>,
+    /// Declared dimension of each parameter of every `patch` by name; `None`
+    /// when two loaded files declare patches of one name differently.
+    patch_param_dims: BTreeMap<String, Option<Vec<DimHint>>>,
 }
 
 impl Evaluator {
@@ -806,6 +897,7 @@ impl Evaluator {
             pending_error: None,
             entry_module: String::new(),
             entry_call_sites: Vec::new(),
+            patch_param_dims: BTreeMap::new(),
         }
     }
 
@@ -822,6 +914,21 @@ impl Evaluator {
                 Item::Track(t) => self.declare_routing_symbol(&t.name.name),
                 Item::Bus(b) => self.declare_routing_symbol(&b.name.name),
                 Item::Part(p) => self.declare_routing_symbol(&p.name.name),
+                Item::Patch(pd) => {
+                    let dims: Vec<DimHint> = pd
+                        .params
+                        .iter()
+                        .map(|p| p.ty.as_ref().map_or(DimHint::None, |t| dim_of_type(&t.name)))
+                        .collect();
+                    self.patch_param_dims
+                        .entry(pd.name.name.clone())
+                        .and_modify(|known| {
+                            if known.as_ref() != Some(&dims) {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(Some(dims));
+                }
                 _ => {}
             }
         }
@@ -1650,6 +1757,45 @@ impl Evaluator {
         }
     }
 
+    /// Evaluates a top-level `let` and checks its value against its type
+    /// annotation.
+    pub fn eval_let(&mut self, ld: &LetDecl) -> Result<Value, String> {
+        let value = self.eval_expr(&ld.value, &BTreeMap::new())?;
+        self.check_let_annotation(ld, &value)?;
+        Ok(value)
+    }
+
+    /// `eval_let` with `module_key` as the current module.
+    pub fn eval_let_in_module(&mut self, module_key: &str, ld: &LetDecl) -> Result<Value, String> {
+        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let res = self.eval_let(ld);
+        self.current_module = prev;
+        res
+    }
+
+    /// An error when `value` does not match the annotation of `ld`, pointing
+    /// at the bound expression.
+    fn check_let_annotation(&mut self, ld: &LetDecl, value: &Value) -> Result<(), String> {
+        match annotation_mismatch(&ld.name.name, ld.ty.as_ref(), value) {
+            None => Ok(()),
+            Some(kind) => {
+                let message = self.fail::<()>(kind).unwrap_err();
+                self.locate_error(&message, ld.value.span);
+                Err(message)
+            }
+        }
+    }
+
+    /// Checks a device against the role its position needs: an instrument
+    /// for a track, an effect in an insert chain. External plugins declare no
+    /// role and pass.
+    pub fn check_device_role(&mut self, device: &DeviceVal, role: DeviceRole) -> Result<(), String> {
+        match device_role_mismatch(&device.spec, role) {
+            None => Ok(()),
+            Some(kind) => self.fail(kind),
+        }
+    }
+
     fn eval_block(
         &mut self,
         stmts: &[Stmt],
@@ -1669,6 +1815,7 @@ impl Evaluator {
             match stmt {
                 Stmt::Let(ld) => {
                     let v = self.eval_expr(&ld.value, &scope)?;
+                    self.check_let_annotation(ld, &v)?;
                     scope.insert(ld.name.name.clone(), v);
                 }
                 Stmt::Return(Some(e), _) => {
@@ -1988,16 +2135,10 @@ impl Evaluator {
                 let mut given: BTreeSet<ParamIdx> = BTreeSet::new();
                 for (idx, v) in pos.iter().enumerate() {
                     let ps = &spec.params[idx];
-                    let Some(f) = v.to_device_param_f32(&ps.id) else {
-                        return self.fail(EvalErrorKind::ArgumentType {
-                            callee: name,
-                            name: ps.id.clone(),
-                            expected: "a number",
-                            found: v.type_name(),
-                        });
-                    };
                     given.insert(ps.index);
-                    set_param(&mut param_values, ps.index, f);
+                    if let Some(f) = self.device_param(spec, ps, &ps.id, v)? {
+                        set_param(&mut param_values, ps.index, f);
+                    }
                 }
                 for (k, v) in &named {
                     if k == "voice_mode" {
@@ -2025,21 +2166,14 @@ impl Evaluator {
                             name: k.clone(),
                         });
                     }
-                    let pid = spec
+                    let ps = spec
                         .params
                         .iter()
                         .find(|p| p.index == pidx)
-                        .map(|p| p.id.as_str())
-                        .unwrap_or(k.as_str());
-                    let Some(f) = v.to_device_param_f32(pid) else {
-                        return self.fail(EvalErrorKind::ArgumentType {
-                            callee: name,
-                            name: k.clone(),
-                            expected: "a number",
-                            found: v.type_name(),
-                        });
-                    };
-                    set_param(&mut param_values, pidx, f);
+                        .expect("resolved parameter exists");
+                    if let Some(f) = self.device_param(spec, ps, k, v)? {
+                        set_param(&mut param_values, pidx, f);
+                    }
                 }
                 Ok(Value::Device(Rc::new(DeviceVal {
                     short_name: name,
@@ -2083,6 +2217,9 @@ impl Evaluator {
                     name: p.name.name.clone(),
                 });
             };
+            if let Some(kind) = annotation_mismatch(&p.name.name, p.ty.as_ref(), &val) {
+                return self.fail(kind);
+            }
             call_locals.insert(p.name.name.clone(), val);
         }
         match &cl.body {
@@ -4604,29 +4741,21 @@ impl Evaluator {
                             found: param_pos + 1,
                         });
                     };
-                    let Some(f) = other.to_device_param_f32(&p.id) else {
-                        return self.fail(EvalErrorKind::ArgumentType {
-                            callee: spec.type_id.clone(),
-                            name: p.id.clone(),
-                            expected: "a number",
-                            found: other.type_name(),
-                        });
-                    };
-                    if param_pos == 0
+                    // The studio synths take a level or, written in Hz, a
+                    // cutoff first: the unit decides, never the magnitude.
+                    let p = if param_pos == 0
                         && matches!(spec.type_id.as_str(), "synth.studio" | "sampler.clean_strat")
-                        && spec.params.len() > 1
+                        && matches!(other, Value::Num { dim: DimHint::Hz, .. })
                     {
-                        let idx = if f > 24.0 {
-                            ParamIdx(1)
-                        } else {
-                            spec.params[0].index
-                        };
-                        set_param(&mut param_values, idx, f);
-                        positional.push(idx);
+                        &spec.params[1]
                     } else {
-                        set_param(&mut param_values, p.index, f);
-                        positional.push(p.index);
+                        p
+                    };
+                    let (idx, written) = (p.index, p.id.clone());
+                    if let Some(f) = self.device_param(&spec, p, &written, &other)? {
+                        set_param(&mut param_values, idx, f);
                     }
+                    positional.push(idx);
                     param_pos += 1;
                 }
             }
@@ -4677,6 +4806,138 @@ impl Evaluator {
         })
     }
 
+    /// The unit of a parameter of `spec`: a patch parameter's declared type,
+    /// otherwise the catalogue's naming.
+    fn param_unit(&self, spec: &DeviceSpec, param: &ParamSpec) -> units::ParamUnit {
+        if let Some(name) = spec.type_id.strip_prefix("patch.")
+            && let Some(Some(dims)) = self.patch_param_dims.get(name)
+            && let Some(dim) = dims.get(usize::from(param.index.0))
+            && dims.len() == spec.params.len()
+        {
+            return units::ParamUnit::from_dim(*dim);
+        }
+        units::param_unit(spec, param)
+    }
+
+    /// The engine value of parameter `param` of `spec` set to `value` (written
+    /// as `written`), or `None` for `null`, which leaves the default. A number
+    /// of another dimension, a name the parameter does not have and an index
+    /// outside an enumeration are errors.
+    fn device_param(
+        &mut self,
+        spec: &DeviceSpec,
+        param: &ParamSpec,
+        written: &str,
+        value: &Value,
+    ) -> Result<Option<f32>, String> {
+        let unit = self.param_unit(spec, param);
+        let valid = || units::valid_values(&spec.type_id, &param.id, &param.scale);
+        // A patch is called by its own name.
+        let callee = spec
+            .type_id
+            .strip_prefix("patch.")
+            .unwrap_or(&spec.type_id)
+            .to_owned();
+        let number = match value {
+            Value::Null => return Ok(None),
+            Value::Str(s) => {
+                if let Some(index) = units::named_value(&spec.type_id, &param.id, s) {
+                    return Ok(Some(index));
+                }
+                if units::param_names(&spec.type_id, &param.id).is_empty() {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: callee.clone(),
+                        name: written.to_owned(),
+                        expected: unit.expected(),
+                        found: "string",
+                    });
+                }
+                return self.fail(EvalErrorKind::ParameterValue {
+                    device: callee.clone(),
+                    name: written.to_owned(),
+                    found: format!("\"{s}\""),
+                    valid: valid(),
+                });
+            }
+            Value::Bool(b) if unit == units::ParamUnit::Scalar => f64::from(u8::from(*b)),
+            Value::Num { value, dim } => match unit.convert(*value, *dim) {
+                Some(native) => native,
+                None => {
+                    return self.fail(EvalErrorKind::ArgumentUnit {
+                        callee: callee.clone(),
+                        name: written.to_owned(),
+                        expected: unit.expected(),
+                        found: dim.label(),
+                    });
+                }
+            },
+            other => {
+                return self.fail(EvalErrorKind::ArgumentType {
+                    callee: callee.clone(),
+                    name: written.to_owned(),
+                    expected: unit.expected(),
+                    found: other.type_name(),
+                });
+            }
+        };
+        if !units::discrete_value_ok(&spec.type_id, param, number) {
+            return self.fail(EvalErrorKind::ParameterValue {
+                device: callee.clone(),
+                name: written.to_owned(),
+                found: number.to_string(),
+                valid: valid(),
+            });
+        }
+        Ok(Some(number as f32))
+    }
+
+    /// `value` in `unit`, for a device option that is not itself a parameter
+    /// (`decay`, `damping_hz`, `drive_db`, ...). `null` is `None`.
+    fn option_in_unit(
+        &mut self,
+        callee: &str,
+        written: &str,
+        unit: units::ParamUnit,
+        value: &Value,
+    ) -> Result<Option<f64>, String> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Num { value, dim } => match unit.convert(*value, *dim) {
+                Some(native) => Ok(Some(native)),
+                None => self.fail(EvalErrorKind::ArgumentUnit {
+                    callee: callee.to_owned(),
+                    name: written.to_owned(),
+                    expected: unit.expected(),
+                    found: dim.label(),
+                }),
+            },
+            other => self.fail(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: written.to_owned(),
+                expected: unit.expected(),
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    /// Seconds of a time option that may also be written in beats, read at
+    /// the piece's tempo (`fx.delay(time = 0.5beats)`).
+    fn tempo_synced_seconds(
+        &mut self,
+        callee: &str,
+        written: &str,
+        value: &Value,
+    ) -> Result<Option<f64>, String> {
+        if let Value::Num {
+            value,
+            dim: DimHint::Ticks,
+        } = value
+        {
+            return Ok(Some((*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm()));
+        }
+        self.option_in_unit(callee, written, units::ParamUnit::Seconds, value)
+    }
+
     /// Sets a `vocal.synth` parameter from an options record. A key that is
     /// neither a vocal option nor a parameter, or a value of the wrong kind,
     /// is an error.
@@ -4696,23 +4957,13 @@ impl Evaluator {
                 valid,
             });
         };
-        let pid = spec
+        let param = spec
             .params
             .iter()
             .find(|p| p.index == pidx)
-            .map(|p| p.id.as_str())
-            .unwrap_or(key);
-        match value.to_device_param_f32(pid) {
-            Some(f) => set_param(param_values, pidx, f),
-            None if matches!(value, Value::Null) => {}
-            None => {
-                return self.fail(EvalErrorKind::ArgumentType {
-                    callee: spec.type_id.clone(),
-                    name: key.to_owned(),
-                    expected: "a number",
-                    found: value.type_name(),
-                });
-            }
+            .expect("resolved parameter exists");
+        if let Some(f) = self.device_param(spec, param, key, value)? {
+            set_param(param_values, pidx, f);
         }
         Ok(())
     }
@@ -4806,30 +5057,28 @@ impl Evaluator {
                 }
             }
             "decay" | "decay_s" if spec.type_id == "fx.reverb" => {
-                if let Some(seconds) = v.as_f64() {
+                let unit = units::ParamUnit::Seconds;
+                if let Some(seconds) = self.option_in_unit(&spec.type_id, k, unit, v)? {
                     let feedback = (-6.9078 * 1423. / (seconds.max(0.01) * 48000.)).exp();
                     set_param(param_values, ParamIdx(0), feedback as f32);
-                } else {
-                    return self.fail(mismatch("a number"));
                 }
             }
             "damping_hz" if spec.type_id == "fx.reverb" => {
-                if let Some(hz) = v.as_f64() {
+                let unit = units::ParamUnit::Hz;
+                if let Some(hz) = self.option_in_unit(&spec.type_id, k, unit, v)? {
                     let pole = (-std::f64::consts::TAU * hz.max(0.) / 48000.).exp();
                     set_param(param_values, ParamIdx(1), pole as f32);
-                } else {
-                    return self.fail(mismatch("a number"));
                 }
             }
             "drive_db" if spec.type_id == "fx.drive" => {
-                if let Some(db) = v.as_f64() {
+                let unit = units::ParamUnit::Db;
+                if let Some(db) = self.option_in_unit(&spec.type_id, k, unit, v)? {
                     set_param(param_values, ParamIdx(0), 10_f64.powf(db / 20.) as f32);
-                } else {
-                    return self.fail(mismatch("a number"));
                 }
             }
             "up_ratio" if spec.type_id == "fx.comp" => {
-                if let Some(ratio) = v.as_f64() {
+                let unit = units::ParamUnit::Scalar;
+                if let Some(ratio) = self.option_in_unit(&spec.type_id, k, unit, v)? {
                     set_param(param_values, ParamIdx(7), ratio as f32);
                     // An explicit ratio enables v1-style upward compression.
                     if param_values
@@ -4839,39 +5088,22 @@ impl Evaluator {
                     {
                         set_param(param_values, ParamIdx(5), f32::from(ratio > 1.));
                     }
-                } else {
-                    return self.fail(mismatch("a number"));
                 }
             }
             "time" | "time_s" if spec.type_id == "fx.delay" => {
-                if let Value::Num { value, dim } = v {
-                    let seconds = if *dim == DimHint::Ticks {
-                        (*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm()
-                    } else {
-                        *value
-                    };
+                if let Some(seconds) = self.tempo_synced_seconds(&spec.type_id, k, v)? {
                     set_param(param_values, ParamIdx(0), seconds as f32);
-                } else {
-                    return self.fail(mismatch("a number"));
                 }
             }
             "slice" | "slice_s" if spec.type_id == "fx.stutter" => {
-                if let Value::Num { value, dim } = v {
-                    let seconds = if *dim == DimHint::Ticks {
-                        (*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm()
-                    } else {
-                        *value
-                    };
+                if let Some(seconds) = self.tempo_synced_seconds(&spec.type_id, k, v)? {
                     set_param(param_values, ParamIdx(1), seconds as f32);
-                } else {
-                    return self.fail(mismatch("a number"));
                 }
             }
             "release_ms" if spec.type_id == "sampler.zones" => {
-                if let Some(ms) = v.to_device_param_f32("release_ms") {
-                    set_param(param_values, ParamIdx(2), ms * 0.001);
-                } else {
-                    return self.fail(mismatch("a number"));
+                let unit = units::ParamUnit::Millis;
+                if let Some(ms) = self.option_in_unit(&spec.type_id, k, unit, v)? {
+                    set_param(param_values, ParamIdx(2), (ms * 0.001) as f32);
                 }
             }
             "asset" | "sfz" | "path" => {
@@ -4899,24 +5131,14 @@ impl Evaluator {
             },
             other => {
                 if let Some(pidx) = resolve_param_idx(spec, other) {
-                    let pid = spec
+                    let param = spec
                         .params
                         .iter()
                         .find(|p| p.index == pidx)
-                        .map(|p| p.id.as_str())
-                        .unwrap_or(other);
-                    match v.to_device_param_f32(pid) {
-                        Some(f) => set_param(param_values, pidx, f),
-                        // `null` leaves the parameter at its default.
-                        None if matches!(v, Value::Null) => {}
-                        None => {
-                            return self.fail(EvalErrorKind::ArgumentType {
-                                callee: spec.type_id.clone(),
-                                name: other.to_owned(),
-                                expected: "a number",
-                                found: v.type_name(),
-                            });
-                        }
+                        .expect("resolved parameter exists");
+                    // `null` leaves the parameter at its default.
+                    if let Some(f) = self.device_param(spec, param, other, v)? {
+                        set_param(param_values, pidx, f);
                     }
                 } else if spec.type_id == "vocal.synth" {
                     let mut valid: Vec<String> =
@@ -5068,16 +5290,17 @@ impl Evaluator {
                         .unwrap_or(1.0) as f32;
                     let depth = r.get("depth").and_then(Value::as_f64).unwrap_or(0.5) as f32;
                     let phase = r.get("phase").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                    let attack_ms = r
-                        .get("attack_ms")
-                        .or_else(|| r.get("attack"))
-                        .and_then(|v| v.to_device_param_f32("attack_ms"))
-                        .unwrap_or(10.0);
-                    let release_ms = r
-                        .get("release_ms")
-                        .or_else(|| r.get("release"))
-                        .and_then(|v| v.to_device_param_f32("release_ms"))
-                        .unwrap_or(80.0);
+                    let ms = units::ParamUnit::Millis;
+                    let attack_ms = match r.get("attack_ms").or_else(|| r.get("attack")) {
+                        Some(v) => self.option_in_unit("fx.rack mod", "attack_ms", ms, v)?,
+                        None => None,
+                    }
+                    .unwrap_or(10.0) as f32;
+                    let release_ms = match r.get("release_ms").or_else(|| r.get("release")) {
+                        Some(v) => self.option_in_unit("fx.rack mod", "release_ms", ms, v)?,
+                        None => None,
+                    }
+                    .unwrap_or(80.0) as f32;
                     modulations.push(RackModSpec {
                         source,
                         target: RackModTarget {
