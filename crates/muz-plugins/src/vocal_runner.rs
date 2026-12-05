@@ -209,10 +209,7 @@ impl VocalFallbackPolicy {
         let allowed = var(VOCAL_ALLOW_FALLBACK_ENV)
             .and_then(|v| v.into_string().ok())
             .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes"
-                )
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
         if allowed {
             Self::AllowBuiltin
@@ -314,10 +311,7 @@ pub enum VocalBackendOrigin {
     /// `$MZ_VOCAL_BACKEND=builtin` explicitly selected the built-in formant synth.
     EnvBuiltin,
     /// Loaded from `$XDG_CONFIG_HOME/mz/vocals.json` (or `~/.config/mz/vocals.json`).
-    ConfigFile {
-        path: PathBuf,
-        backend_name: String,
-    },
+    ConfigFile { path: PathBuf, backend_name: String },
     /// Neither `$MZ_VOCAL_BACKEND` nor `vocals.json` configured an external backend.
     UnconfiguredFallback { checked_config: Option<PathBuf> },
     /// A `vocals.json` could not select a backend. Only the infallible
@@ -766,7 +760,12 @@ fn resolve_voice_entry_with(
     piece_root: Option<&Path>,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Option<(ResolvedVoiceConfig, serde_json::Value)> {
-    const RESERVED_KEYS: &[&str] = &["backends", "default_backend", "default_prompt_dir", "voices"];
+    const RESERVED_KEYS: &[&str] = &[
+        "backends",
+        "default_backend",
+        "default_prompt_dir",
+        "voices",
+    ];
 
     let voice_id = voice_id.trim();
     if voice_id.is_empty() {
@@ -837,7 +836,11 @@ fn resolve_backend_from_config_file(
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(config_error(VocalConfigProblem::Unreadable { kind: e.kind() })),
+        Err(e) => {
+            return Err(config_error(VocalConfigProblem::Unreadable {
+                kind: e.kind(),
+            }));
+        }
     };
     let parse_error = |e: serde_json::Error| {
         config_error(VocalConfigProblem::Parse {
@@ -882,13 +885,12 @@ fn resolve_backend_from_config_file(
         }));
     };
     let raw_entry = raw.get("backends").and_then(|b| b.get(name));
-    let backend = backend_from_config_entry(name, entry, raw_entry, cfg_dir, home).ok_or_else(
-        || {
+    let backend =
+        backend_from_config_entry(name, entry, raw_entry, cfg_dir, home).ok_or_else(|| {
             config_error(VocalConfigProblem::EmptyCommand {
                 name: name.to_owned(),
             })
-        },
-    )?;
+        })?;
     Ok(Some(resolution(backend, name)))
 }
 
@@ -944,9 +946,7 @@ impl VocalBackend {
     }
 
     /// Deterministic variant of [`Self::resolve_from_env`] reading environment variables via `var`.
-    pub fn resolve_from_env_with(
-        var: impl Fn(&str) -> Option<OsString>,
-    ) -> VocalBackendResolution {
+    pub fn resolve_from_env_with(var: impl Fn(&str) -> Option<OsString>) -> VocalBackendResolution {
         Self::resolve_for_piece_with(None, var)
     }
 
@@ -1211,10 +1211,10 @@ fn tree_fingerprint(root: &Path) -> Result<Vec<u8>, VocalError> {
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let digest = memoized_file_digest(&path)?
             .ok_or_else(|| unreadable(&path, io::Error::from(io::ErrorKind::NotFound)))?;
-        fingerprint.extend_from_slice(&crate::lru::key_digest(&[
-            relative.as_os_str().as_encoded_bytes(),
-            &digest,
-        ]).into_bytes());
+        fingerprint.extend_from_slice(
+            &crate::lru::key_digest(&[relative.as_os_str().as_encoded_bytes(), &digest])
+                .into_bytes(),
+        );
     }
     Ok(fingerprint)
 }
@@ -1313,7 +1313,11 @@ impl VocalCache {
         if !create && !dir.is_dir() {
             return Ok(None);
         }
-        Ok(Some(DiskLru::open(dir, self.builtin_max_bytes(), EXTENSION)?))
+        Ok(Some(DiskLru::open(
+            dir,
+            self.builtin_max_bytes(),
+            EXTENSION,
+        )?))
     }
 
     pub fn total_bytes(&self) -> io::Result<u64> {
@@ -1685,7 +1689,10 @@ struct Backend<'a> {
     timeout: Duration,
 }
 
-fn worker_env_for_piece(cache: &VocalCache, piece_root: Option<&Path>) -> Vec<(OsString, OsString)> {
+fn worker_env_for_piece(
+    cache: &VocalCache,
+    piece_root: Option<&Path>,
+) -> Vec<(OsString, OsString)> {
     let mut env = vec![(
         OsString::from(VOCAL_CACHE_DIR_ENV),
         cache.root().as_os_str().to_os_string(),
@@ -1697,13 +1704,8 @@ fn worker_env_for_piece(cache: &VocalCache, piece_root: Option<&Path>) -> Vec<(O
         ));
         let env_config_set = std::env::var_os(VOCAL_CONFIG_ENV)
             .is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
-        if !env_config_set
-            && let Some(piece_cfg) = discover_piece_vocal_config(root)
-        {
-            env.push((
-                OsString::from(VOCAL_CONFIG_ENV),
-                piece_cfg.into_os_string(),
-            ));
+        if !env_config_set && let Some(piece_cfg) = discover_piece_vocal_config(root) {
+            env.push((OsString::from(VOCAL_CONFIG_ENV), piece_cfg.into_os_string()));
         }
     }
     env

@@ -1684,10 +1684,9 @@ impl Vst3Processor {
                         NoteExpressionTypeIDs_::kVolumeTypeID,
                         (value / 4.0).clamp(0.0, 1.0),
                     ),
-                    NoteExpressionKind::Pan => (
-                        NoteExpressionTypeIDs_::kPanTypeID,
-                        value.clamp(0.0, 1.0),
-                    ),
+                    NoteExpressionKind::Pan => {
+                        (NoteExpressionTypeIDs_::kPanTypeID, value.clamp(0.0, 1.0))
+                    }
                     NoteExpressionKind::Tuning => (
                         NoteExpressionTypeIDs_::kTuningTypeID,
                         (0.5 + value / TUNING_SPAN).clamp(0.0, 1.0),

@@ -81,7 +81,12 @@ fn calls(dir: &Path, tag: &str) -> usize {
 }
 
 fn first_sample(output: &VocalRenderOutput) -> f32 {
-    output.left.iter().copied().find(|s| *s != 0.0).unwrap_or(0.0)
+    output
+        .left
+        .iter()
+        .copied()
+        .find(|s| *s != 0.0)
+        .unwrap_or(0.0)
 }
 
 fn digests(request: &VocalSynthRequest, backend: &VocalBackend) -> Vec<String> {
@@ -107,7 +112,8 @@ fn switching_backend_never_replays_another_backends_phrases() {
     assert_ne!(digests(&request(), &a), digests(&request(), &b));
 
     // The built-in voice plays neither.
-    let builtin = synthesize_vocals_with(&request(), &cache, &VocalBackend::Builtin, false).unwrap();
+    let builtin =
+        synthesize_vocals_with(&request(), &cache, &VocalBackend::Builtin, false).unwrap();
     assert_eq!(builtin.source, VocalSource::BuiltinFormant);
     assert_eq!(builtin.left, vocal_formant::render(&request()));
     // Nor does the live preview when the built-in voice is selected.
@@ -179,7 +185,11 @@ fn worker_private_profile_options_and_fingerprint_paths_are_keyed() {
     assert_eq!(identity().unwrap(), base);
 
     config(2, "a.wav", &worker_path);
-    assert_ne!(identity().unwrap(), base, "a worker-private option is keyed");
+    assert_ne!(
+        identity().unwrap(),
+        base,
+        "a worker-private option is keyed"
+    );
 
     // The prompt path reaches the key through the request, by content.
     config(1, "b.wav", &worker_path);
@@ -244,7 +254,11 @@ fn a_worker_speaking_another_protocol_is_a_typed_error() {
         synthesize_vocals_with(&request(), &cache, &old, false),
         Err(VocalError::ProtocolMismatch { found: Some(2), .. })
     ));
-    assert_eq!(cache.total_bytes().unwrap(), 0, "nothing it wrote is cached");
+    assert_eq!(
+        cache.total_bytes().unwrap(),
+        0,
+        "nothing it wrote is cached"
+    );
 }
 
 #[test]

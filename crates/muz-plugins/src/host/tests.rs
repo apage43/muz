@@ -998,6 +998,11 @@ fn voice_expression_legato_notes_nih_state_automations_and_meter_map() {
         .collect();
     assert_eq!(
         note_seq,
-        vec![(0, "on", 60), (20, "on", 62), (20, "off", 60), (40, "off", 62)]
+        vec![
+            (0, "on", 60),
+            (20, "on", 62),
+            (20, "off", 60),
+            (40, "off", 62)
+        ]
     );
 }

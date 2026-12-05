@@ -13,7 +13,7 @@ mod plugin;
 mod tests;
 
 pub use instance::{
-    HostTransport, MUZ2_BLOCK_FRAMES, MUZ2_VOICES, Muz2ClapInstance, Muz2Error, Muz2Event,
-    Muz2EventKind, Muz2Expression, Muz2PluginKind, NoteAddress,
+    HostTransport, MUZ2_BLOCK_FRAMES, MUZ2_TAIL_INFINITE, MUZ2_VOICES, Muz2ClapInstance, Muz2Error,
+    Muz2Event, Muz2EventKind, Muz2Expression, Muz2PluginKind, NoteAddress,
 };
 pub use plugin::clap_entry;

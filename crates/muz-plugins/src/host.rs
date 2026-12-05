@@ -1269,12 +1269,7 @@ pub fn resolve_external_automations(
         if seg.param != muz_types::UNRESOLVED_EXTERNAL_PARAM {
             continue;
         }
-        let key = seg
-            .node_path
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let key = seg.node_path.rsplit('.').next().unwrap_or("").trim();
         if key.is_empty() {
             warnings.push(format!(
                 "automation target `{}` is missing a parameter name",
@@ -1348,7 +1343,13 @@ pub fn plugin_input_fingerprint(
             mix_str(&mut h, pid);
         }
         let options = PluginDeviceOptions::from_instance(instance, &resolved);
-        mix(&mut h, &[u8::from(options.offline_render), u8::from(options.legato_notes)]);
+        mix(
+            &mut h,
+            &[
+                u8::from(options.offline_render),
+                u8::from(options.legato_notes),
+            ],
+        );
         mix(&mut h, &options.bend_range.up.to_bits().to_le_bytes());
         mix(&mut h, &options.bend_range.down.to_bits().to_le_bytes());
         mix(&mut h, &[options.keyswitch_mode as u8]);
@@ -2157,9 +2158,17 @@ impl HostedPluginKernel {
         let mut raw: Vec<(f64, u16, u16)> = Vec::new();
         for sec in &spine.sections {
             let s_beat = sec.span.start.to_beats().0;
-            raw.push((s_beat, u16::from(sec.meter.beats), u16::from(sec.meter.unit)));
+            raw.push((
+                s_beat,
+                u16::from(sec.meter.beats),
+                u16::from(sec.meter.unit),
+            ));
             for &(tick, meter) in &sec.meter_changes {
-                raw.push((tick.to_beats().0, u16::from(meter.beats), u16::from(meter.unit)));
+                raw.push((
+                    tick.to_beats().0,
+                    u16::from(meter.beats),
+                    u16::from(meter.unit),
+                ));
             }
         }
         raw.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2176,9 +2185,9 @@ impl HostedPluginKernel {
                     prev.bar_beats = bar_beats;
                     continue;
                 }
-                let elapsed_bars =
-                    ((start_beat - prev.start_beat).max(0.0) / prev.bar_beats.max(1e-6)).round()
-                        as i32;
+                let elapsed_bars = ((start_beat - prev.start_beat).max(0.0)
+                    / prev.bar_beats.max(1e-6))
+                .round() as i32;
                 bar_cursor = prev.start_bar.saturating_add(elapsed_bars);
             }
             spans.push(MeterSpan {

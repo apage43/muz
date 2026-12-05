@@ -35,13 +35,19 @@ fn latency_change_is_surfaced_and_reactivation_reads_it() {
     assert_eq!(kernel.latency_frames(), 64);
 
     // Never reconfigured while its processor is alive.
-    assert_eq!(host.reactivate(handle).err(), Some(HostError::KernelAttached));
+    assert_eq!(
+        host.reactivate(handle).err(),
+        Some(HostError::KernelAttached)
+    );
     take_log();
     drop(kernel);
     let mut kernel = host.reactivate(handle).unwrap();
     let log = take_log();
     let deactivated = log.iter().position(|l| l == "deactivate").unwrap();
-    let activated = log.iter().position(|l| l == "activate 48000 1 256").unwrap();
+    let activated = log
+        .iter()
+        .position(|l| l == "activate 48000 1 256")
+        .unwrap();
     assert!(deactivated < activated, "{log:?}");
     assert_eq!(kernel.latency_frames(), 128);
     assert_eq!(kernel.node_id(), NodeId(4));
@@ -74,7 +80,10 @@ fn a_parameter_info_rescan_also_requests_a_restart() {
     let host_ptr: *const clap_host = &instance.shared.host;
     // SAFETY: the host outlives the call.
     unsafe { params.rescan.unwrap()(host_ptr, clap_sys::ext::params::CLAP_PARAM_RESCAN_VALUES) };
-    assert!(!kernel.restart_requested(), "a value rescan needs no restart");
+    assert!(
+        !kernel.restart_requested(),
+        "a value rescan needs no restart"
+    );
     unsafe { params.rescan.unwrap()(host_ptr, CLAP_PARAM_RESCAN_INFO) };
     assert!(kernel.restart_requested());
     assert_eq!(host.pending_restarts().unwrap(), [handle]);

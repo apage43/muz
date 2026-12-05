@@ -236,7 +236,10 @@ fn calls(dir: &Path) -> usize {
 }
 
 /// The phrases of `request` keyed as `backend` caches them.
-fn plan(request: &VocalSynthRequest, backend: &VocalBackend) -> Result<Vec<VocalPhrase>, VocalError> {
+fn plan(
+    request: &VocalSynthRequest,
+    backend: &VocalBackend,
+) -> Result<Vec<VocalPhrase>, VocalError> {
     plan_vocal_phrases_for(request, &backend.identity(&request.voice_id, None)?)
 }
 
@@ -469,11 +472,7 @@ fn phrases_split_at_rests_but_not_inside_words_or_slurs() {
     let phrases = layout(&short).unwrap();
     assert_eq!(phrases.len(), 1);
     assert_eq!(phrases[0].request.total_frames, 55_200);
-    assert!(
-        layout(&request("empty", Vec::new()))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(layout(&request("empty", Vec::new())).unwrap().is_empty());
 }
 
 #[test]
@@ -748,7 +747,10 @@ exit 1"#,
     assert!(output.phrases[0].cache_hit && !output.phrases[1].cache_hit);
 
     // A batch claiming nothing is an error, not a loop.
-    let idle = mock_backend(dir.path(), r#"echo '{"ok":true,"protocol":3,"rendered":[]}'"#);
+    let idle = mock_backend(
+        dir.path(),
+        r#"echo '{"ok":true,"protocol":3,"rendered":[]}'"#,
+    );
     assert!(matches!(
         synthesize_vocals_with(&song(), &cache, &idle, true),
         Err(VocalError::MissingAudioPath)
@@ -768,10 +770,7 @@ fn every_request_field_changes_the_cache_keys() {
     let keys = |request: &VocalSynthRequest| {
         (
             VocalCache::key(request),
-            layout(request).unwrap()[0]
-                .request
-                .request_digest
-                .clone(),
+            layout(request).unwrap()[0].request.request_digest.clone(),
         )
     };
     let original = keys(&base);
@@ -852,10 +851,7 @@ fn new_fields_are_validated() {
     for edit in edits {
         let mut request = phrase();
         edit(&mut request);
-        assert!(matches!(
-            layout(&request),
-            Err(VocalError::InvalidRequest)
-        ));
+        assert!(matches!(layout(&request), Err(VocalError::InvalidRequest)));
     }
 }
 
@@ -1029,8 +1025,14 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
     .unwrap();
 
     // 4. MZ_VOCAL_BACKEND=builtin overrides vocals.json and flags ExplicitBuiltin
-    assert_eq!(VocalBackend::parse(OsStr::new("builtin")), VocalBackend::Builtin);
-    assert_eq!(VocalBackend::parse(OsStr::new("BUILTIN")), VocalBackend::Builtin);
+    assert_eq!(
+        VocalBackend::parse(OsStr::new("builtin")),
+        VocalBackend::Builtin
+    );
+    assert_eq!(
+        VocalBackend::parse(OsStr::new("BUILTIN")),
+        VocalBackend::Builtin
+    );
     let res_builtin = VocalBackend::resolve_from_env_with(|k| match k {
         VOCAL_BACKEND_ENV => Some(OsString::from("builtin")),
         "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
@@ -1083,7 +1085,10 @@ fn vocals_json_backend_discovery_and_explicit_builtin_override() {
     assert_eq!(
         resolved_tenor,
         Some((
-            mz_cfg.join("prompts/tenor.wav").to_string_lossy().into_owned(),
+            mz_cfg
+                .join("prompts/tenor.wav")
+                .to_string_lossy()
+                .into_owned(),
             Some("shine".to_owned()),
         ))
     );
@@ -1332,7 +1337,11 @@ fn builtin_cache_is_isolated_from_external_phrases_and_preview_is_non_blocking()
         r.total_frames = u64::from(RATE) * 4;
         let out = synthesize_vocals_with(&r, &cache, &VocalBackend::Builtin, false).unwrap();
         assert_eq!(out.source, VocalSource::BuiltinFormant);
-        assert!(out.audio_path.unwrap().starts_with(cache.root().join("builtin")));
+        assert!(
+            out.audio_path
+                .unwrap()
+                .starts_with(cache.root().join("builtin"))
+        );
     }
 
     // 3. Cached-or-preview returns 100% external hit without invoking the backend.
@@ -1347,12 +1356,15 @@ fn builtin_cache_is_isolated_from_external_phrases_and_preview_is_non_blocking()
     //    in-memory formant preview, and the external backend is NEVER spawned.
     let mut edited = song();
     edited.notes[0].lyric = "edited".into();
-    let partial =
-        synthesize_vocals_cached_or_preview_as(&edited, &cache, Some(&identity)).unwrap();
+    let partial = synthesize_vocals_cached_or_preview_as(&edited, &cache, Some(&identity)).unwrap();
     assert_eq!(partial.source, VocalSource::ExternalBackend);
     assert!(!partial.cache_hit);
     assert_eq!(
-        partial.phrases.iter().map(|p| p.cache_hit).collect::<Vec<_>>(),
+        partial
+            .phrases
+            .iter()
+            .map(|p| p.cache_hit)
+            .collect::<Vec<_>>(),
         vec![true, false]
     );
     assert_eq!(calls(dir.path()), 1);
@@ -1379,8 +1391,8 @@ printf '{{"ok":true,"protocol":3,"rendered":["%s"]}}\n' "$id""#,
         env_dump.display()
     );
     let backend = mock_backend(dir.path(), &script_body);
-    let out = synthesize_vocals_with_piece(&phrase(), &cache, &backend, Some(&piece), false)
-        .unwrap();
+    let out =
+        synthesize_vocals_with_piece(&phrase(), &cache, &backend, Some(&piece), false).unwrap();
     assert_eq!(out.source, VocalSource::ExternalBackend);
     let dumped = fs::read_to_string(&env_dump).unwrap();
     assert!(
