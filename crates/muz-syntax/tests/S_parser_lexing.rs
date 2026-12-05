@@ -78,3 +78,91 @@ fn legacy_guard_ignores_comments_strings_and_user_functions() {
     assert!(diags.iter().all(|d| d.code == "E0002"));
     assert_eq!(diags[0].span.start as usize, legacy.find("phrase").unwrap());
 }
+
+#[test]
+fn sharp_and_flat_spellings_cross_the_octave_boundary() {
+    use muz_syntax::parse_scientific_pitch;
+    assert_eq!(parse_scientific_pitch("b#4"), Some(72.0));
+    assert_eq!(parse_scientific_pitch("cb4"), Some(59.0));
+    assert_eq!(parse_scientific_pitch("B#3"), Some(60.0));
+    assert_eq!(parse_scientific_pitch("Cb5"), Some(71.0));
+    assert_eq!(parse_scientific_pitch("e#4"), Some(65.0));
+    assert_eq!(parse_scientific_pitch("fb4"), Some(64.0));
+    assert_eq!(parse_scientific_pitch("c4"), Some(60.0));
+    // Pitch classes still wrap: the key/chord root of `B#` is C.
+    assert_eq!(
+        muz_syntax::parse_pitch_class("B#").map(|p| p.0),
+        Some(muz_types::PitchClass::C)
+    );
+    // Score blocks use the same rule.
+    let parsed = parse("t.mz", "let p = score { | b#4:q cb4:q | }\n");
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Let(l) = &parsed.file.items[0] else {
+        panic!()
+    };
+    let ExprKind::Score(blk) = &l.value.kind else {
+        panic!()
+    };
+    let midis: Vec<f64> = blk.segments[0].bars[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            muz_syntax::ScoreItem::Note { pitch, .. } => match &pitch.from {
+                muz_syntax::PitchAtom::Scientific { midi, .. } => Some(*midi),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(midis, vec![72.0, 59.0]);
+}
+
+#[test]
+fn parenthesized_chord_extensions_parse() {
+    use muz_syntax::parse_chord_spec;
+    let a = parse_chord_spec("Em(add9)").unwrap();
+    assert_eq!(
+        a.intervals_semitones,
+        parse_chord_spec("Emadd9").unwrap().intervals_semitones
+    );
+    let b = parse_chord_spec("G7(b9,#11)").unwrap();
+    assert_eq!(b.intervals_semitones, vec![0, 4, 7, 10, 13, 18]);
+    // A bare number in parentheses adds only that tension.
+    assert_eq!(
+        parse_chord_spec("C7(13)").unwrap().intervals_semitones,
+        vec![0, 4, 7, 10, 21]
+    );
+    assert_eq!(
+        parse_chord_spec("C(6/9)").unwrap().intervals_semitones,
+        vec![0, 4, 7, 9, 14]
+    );
+    assert_eq!(
+        parse_chord_spec("C7(b9)/E").unwrap().bass,
+        muz_types::PitchClass::E
+    );
+    assert_eq!(
+        parse_chord_spec("C7sus2").unwrap().intervals_semitones,
+        vec![0, 2, 7, 10]
+    );
+    assert!(parse_chord_spec("Cm(add9").unwrap_err().contains("unclosed"));
+    assert!(parse_chord_spec("Cm()").is_err());
+    assert!(parse_chord_spec("Cm(zz)").unwrap_err().contains("zz"));
+    let src = "harmony verse = | Em(add9) | G7(b9,#11) |\n";
+    let parsed = parse("t.mz", src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+}
+
+#[test]
+fn scientific_notation_number_literals() {
+    let num = |src: &str| match let_value(src, "x") {
+        ExprKind::Number { value, unit, .. } => (value, unit),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(num("let x = 1e3").0, 1000.0);
+    assert_eq!(num("let x = 2.5E-4").0, 2.5e-4);
+    assert_eq!(num("let x = 1e+2").0, 100.0);
+    assert_eq!(
+        num("let x = 1e3Hz"),
+        (1000.0, muz_syntax::UnitSuffix::Hz)
+    );
+}

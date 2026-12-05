@@ -439,6 +439,20 @@ impl<'a> Parser<'a> {
                     i += 1;
                 }
             }
+            // Scientific notation: `1e3`, `2.5E-4`, `1e3Hz`
+            if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                let mut j = i + 1;
+                if matches!(bytes.get(j), Some(b'+' | b'-')) {
+                    j += 1;
+                }
+                if bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
+                    while bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
+                        j += 1;
+                    }
+                    is_float = true;
+                    i = j;
+                }
+            }
             // Check rational literal with unit suffix: `1/32beats`, `3/4beats`, `1/2s`
             if !is_float
                 && bytes.get(i) == Some(&b'/')
