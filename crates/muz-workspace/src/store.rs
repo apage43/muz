@@ -100,6 +100,14 @@ fn valid(id: &str) -> bool {
     id.len() == 26 && id.as_bytes()[0] <= b'7' && id.bytes().all(|b| ALPHABET.contains(&b))
 }
 
+fn check_id(id: &str) -> Result<(), StoreError> {
+    if valid(id) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidId { id: id.to_owned() })
+    }
+}
+
 /// Where a change record is in its lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeStatus {
@@ -131,6 +139,10 @@ const CHANGE_DIRS: [&str; 4] = [
 /// part involved; [`StoreError::code`] gives a stable machine code.
 #[derive(Debug)]
 pub enum StoreError {
+    /// The id is not a record id (a 26-character ULID).
+    InvalidId {
+        id: String,
+    },
     /// The change is not in the staged state (unknown id, or already applied or discarded).
     NotStaged {
         id: String,
@@ -220,6 +232,7 @@ pub enum StoreError {
 impl StoreError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InvalidId { .. } => "store.ulid",
             Self::NotStaged { .. } => "store.not_staged",
             Self::Superseded { .. } => "store.superseded",
             Self::Discarded { .. } => "store.discarded",
@@ -250,10 +263,22 @@ fn first_error(diagnostics: &[Diagnostic]) -> String {
         .unwrap_or_default()
 }
 
+/// How a message names a record's compile entry: the root directory itself is the empty path.
+fn entry_name(file: &Path) -> String {
+    if file.as_os_str().is_empty() {
+        "the project".to_owned()
+    } else {
+        file.display().to_string()
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let code = self.code();
         match self {
+            Self::InvalidId { id } => {
+                write!(f, "{code}: `{id}` is not a record id (a 26-character ULID)")
+            }
             Self::NotStaged { id } => write!(f, "{code}: change {id} is not staged"),
             Self::Superseded { id, by } => write!(f, "{code}: change {id} was replaced by {by}"),
             Self::Discarded { id } => write!(f, "{code}: change {id} was discarded"),
@@ -312,13 +337,13 @@ impl fmt::Display for StoreError {
             Self::BaseDoesNotCompile { file, diagnostics } => write!(
                 f,
                 "{code}: {} does not compile before the change: {}",
-                file.display(),
+                entry_name(file),
                 first_error(diagnostics)
             ),
             Self::EditedProjectDoesNotCompile { file, diagnostics } => write!(
                 f,
                 "{code}: the change would break {}: {}",
-                file.display(),
+                entry_name(file),
                 first_error(diagnostics)
             ),
             Self::HardLinked { file, links } => write!(
@@ -335,15 +360,10 @@ impl fmt::Display for StoreError {
     }
 }
 
-impl std::error::Error for StoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Param { source, .. } | Self::Score { source, .. } => Some(source),
-            Self::Xattr { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
+/// The message of every variant already ends with the text of its `source` field, so no
+/// variant reports it again as an error source (an error chain would print it twice: in
+/// `Caused by:`, in `{:#}` and in daemon error messages).
+impl std::error::Error for StoreError {}
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -928,7 +948,7 @@ impl CollaborationStore {
         Ok(self.state()?.revision)
     }
     fn record_path(&self, kind: &str, id: &str) -> Result<PathBuf> {
-        ensure!(valid(id), "store.ulid");
+        check_id(id)?;
         Ok(self.desk.join(kind).join(format!("{id}.toml")))
     }
     fn ids_in(&self, kind: &str) -> Result<Vec<String>> {
@@ -995,7 +1015,7 @@ impl CollaborationStore {
     /// contents is [`StoreError::RecordExists`] — use [`Self::replace_staged_change`].
     pub fn stage_change(&self, record: &ChangeRecord) -> Result<()> {
         let _lock = self.lock()?;
-        ensure!(valid(&record.ulid), "store.ulid");
+        check_id(&record.ulid)?;
         if let Some(status) = self.state()?.status(&record.ulid) {
             return Err(self.not_staged_error(&record.ulid, status).into());
         }
@@ -1026,7 +1046,7 @@ impl CollaborationStore {
     }
     pub fn change_status(&self, id: &str) -> Result<ChangeStatus> {
         let _lock = self.lock()?;
-        ensure!(valid(id), "store.ulid");
+        check_id(id)?;
         match self.state()?.status(id) {
             Some(status) => Ok(status),
             None if self.record_path("changes", id)?.is_file() => Ok(ChangeStatus::Staged),
@@ -1165,7 +1185,7 @@ impl CollaborationStore {
     }
     /// Read a staged record, refusing ids that are superseded, discarded or unknown.
     fn staged(&self, state: &State, id: &str) -> Result<(ChangeRecord, String)> {
-        ensure!(valid(id), "store.ulid");
+        check_id(id)?;
         if let Some(status) = state.status(id) {
             return Err(self.not_staged_error(id, status).into());
         }
@@ -1190,7 +1210,7 @@ impl CollaborationStore {
         let _lock = self.lock()?;
         let mut state = self.state()?;
         let (_, text) = self.staged(&state, old_id)?;
-        ensure!(valid(&new.ulid), "store.ulid");
+        check_id(&new.ulid)?;
         if new.ulid == old_id {
             return Err(StoreError::SameId {
                 id: old_id.to_owned(),
@@ -1239,7 +1259,7 @@ impl CollaborationStore {
         }
         let _lock = self.lock()?;
         let mut state = self.state()?;
-        ensure!(valid(id), "store.ulid");
+        check_id(id)?;
         if state.applied.contains(id) {
             return Ok(state.revision);
         }

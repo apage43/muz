@@ -1,5 +1,7 @@
+mod cli_changes;
 mod cli_check;
 mod cli_daemon;
+mod cli_device_state;
 mod cli_diag;
 mod cli_eval;
 mod cli_kernels;
@@ -174,7 +176,7 @@ enum Command {
         #[arg(long)]
         fresh: bool,
     },
-    /// List built-in devices or inspect built-in and external CLAP/VST3 plugin parameters
+    /// List built-in devices, inspect device and plugin parameters, or write a plugin's state
     Devices {
         #[command(subcommand)]
         action: DevicesCommand,
@@ -222,9 +224,11 @@ enum Command {
         candidates: Vec<String>,
         #[arg(long)]
         answer: Option<String>,
-        #[arg(long)]
+        /// The candidate the answer picks (with `--answer`)
+        #[arg(long, requires = "answer")]
         pick: Option<String>,
-        #[arg(long)]
+        /// A comment on the answer (with `--answer`)
+        #[arg(long, requires = "answer")]
         comment: Option<String>,
         #[arg(long)]
         json: bool,
@@ -256,6 +260,11 @@ enum Command {
         #[command(flatten)]
         daemon: cli_daemon::DaemonFlags,
     },
+    /// List, rebase or discard staged `.muzdesk/changes/` records
+    Changes {
+        #[command(subcommand)]
+        action: cli_changes::ChangesCommand,
+    },
     /// Read bundled `mz` language and stdlib documentation topics
     Docs { topic: Option<String> },
     /// Host one external plugin for an offline render over stdin/stdout (`mz` starts this
@@ -278,6 +287,19 @@ enum DevicesCommand {
         json: bool,
         #[command(flatten)]
         daemon: cli_daemon::DaemonFlags,
+    },
+    /// Write the state an external CLAP/VST3 plugin saves (for a project `state = "..."` file)
+    State {
+        alias_or_path: String,
+        /// Plugin id (CLAP) or class id (VST3) inside the module; overrides the alias's
+        #[arg(long = "class")]
+        class: Option<String>,
+        /// Load this state file into the plugin first, so the plugin checks and re-saves it
+        #[arg(long)]
+        load: Option<PathBuf>,
+        /// Where to write the state
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 
@@ -413,6 +435,16 @@ fn main() -> Result<()> {
                 let out = cli_daemon::devices_inspect(&daemon.choice(), &alias_or_path, json)?;
                 println!("{out}");
             }
+            DevicesCommand::State {
+                alias_or_path,
+                class,
+                load,
+                out,
+            } => {
+                let msg =
+                    cli_device_state::run(&alias_or_path, class.as_deref(), load.as_deref(), &out)?;
+                println!("{msg}");
+            }
         },
         Command::Docs { topic } => {
             let doc = run_docs(topic.as_deref())?;
@@ -540,6 +572,10 @@ fn main() -> Result<()> {
         }
         Command::PluginHost => {
             muz_plugins::serve_plugin_host_stdio(|host, device| host.load_device(device))?;
+        }
+        Command::Changes { action } => {
+            let out = cli_changes::run(action)?;
+            println!("{out}");
         }
     }
     Ok(())
@@ -1841,6 +1877,9 @@ pub fn run_request(
 ) -> Result<String> {
     let store = CollaborationStore::open(root)?;
     if let Some(request_ulid) = answer_for {
+        if pick.is_none() && comment.is_none() {
+            bail!("an answer needs `--pick <candidate>`, `--comment <text>`, or both");
+        }
         let ans = AnswerRecord {
             ulid: generate_ulid(),
             request_ulid: request_ulid.clone(),
@@ -1851,9 +1890,13 @@ pub fn run_request(
         if json {
             return Ok(serde_json::to_string_pretty(&ans)?);
         }
+        let what = match &pick {
+            Some(candidate) => format!("picked {candidate}"),
+            None => "comment only".to_owned(),
+        };
         return Ok(format!(
-            "recorded answer {} for request {} (chosen={:?})",
-            ans.ulid, request_ulid, pick
+            "recorded answer {} for request {request_ulid}: {what}",
+            ans.ulid
         ));
     }
     if let Some(prompt_text) = prompt {
@@ -1918,12 +1961,16 @@ pub fn run_request(
             .filter(|a| a.request_ulid == r.ulid)
             .map(|a| a.chosen_candidate_id.as_deref().unwrap_or("comment"))
             .collect::<Vec<_>>();
+        let ans_summary = if ans_summary.is_empty() {
+            "none".to_owned()
+        } else {
+            ans_summary.join(", ")
+        };
         out.push_str(&format!(
-            "  - [{}] rev={} ({} candidates, answers={:?}): {}\n",
+            "  - [{}] rev={} ({} candidates, answers: {ans_summary}): {}\n",
             r.ulid,
             r.base_revision,
             r.candidates.len(),
-            ans_summary,
             r.prompt
         ));
     }
@@ -1974,6 +2021,9 @@ pub fn run_stage_param(
 }
 
 pub fn run_apply(root: &Path, change_ulid: &str) -> Result<String> {
+    if let Some(report) = cli_changes::already_applied(root, change_ulid)? {
+        return Ok(report);
+    }
     let t0 = std::time::Instant::now();
     let store = CollaborationStore::open(root)?;
     let new_rev = store.apply_staged_change(change_ulid, 0, None)?;
@@ -2077,20 +2127,23 @@ pub fn run_docs(topic: Option<&str>) -> Result<String> {
     const GATES: &str = include_str!("../../../docs/cli-and-gates.md");
     const DESK: &str = include_str!("../../../docs/desk-and-collaboration.md");
     const FRICTION: &str = include_str!("../../../docs/composer-friction.md");
+    const STD: &str = include_str!("../../../std/README.md");
+    const PACKS: &str = include_str!("../../../packs/README.md");
+    const TOPICS: &str = "index, lang, check, desk, architecture, friction, std, packs";
 
     let key = topic.unwrap_or("index").trim().to_ascii_lowercase();
     match key.as_str() {
         "" | "index" | "readme" => Ok(format!(
-            "{INDEX}\n\nAvailable `mz docs <topic>` topics: index, lang, check, desk, architecture, friction"
+            "{INDEX}\n\nAvailable `mz docs <topic>` topics: {TOPICS}"
         )),
+        "std" | "stdlib" | "library" => Ok(STD.to_owned()),
+        "packs" | "pack" => Ok(PACKS.to_owned()),
         "lang" | "language" | "language-reference" | "syntax" => Ok(LANG.to_owned()),
         "check" | "checks" | "gates" | "cli" | "cli-and-gates" => Ok(GATES.to_owned()),
         "desk" | "collab" | "desk-and-collaboration" => Ok(DESK.to_owned()),
         "arch" | "architecture" => Ok(ARCH.to_owned()),
         "friction" | "composer-friction" => Ok(FRICTION.to_owned()),
-        other => bail!(
-            "unknown docs topic `{other}` (expected one of: index, lang, check, desk, architecture, friction)"
-        ),
+        other => bail!("unknown docs topic `{other}` (expected one of: {TOPICS})"),
     }
 }
 

@@ -116,8 +116,12 @@ pub enum BindIssue {
     UnroutedPart { part: String },
     /// One drum group lists the same lane twice, so both land in one bar.
     DuplicateDrumLane { lane: String },
-    /// A `use` whose module was not loaded.
-    ModuleNotLoaded { import: String },
+    /// A `use` whose module was not loaded; `reason` says why a module this binary carries
+    /// could not be loaded from its built-in copy.
+    ModuleNotLoaded {
+        import: String,
+        reason: Option<String>,
+    },
     /// An expression in a spine declaration failed to evaluate.
     SpineEval { item: &'static str, message: String },
     /// An expression in a spine declaration has the wrong type.
@@ -414,9 +418,14 @@ impl BindIssue {
             Self::DuplicateDrumLane { lane } => format!(
                 "drum lane `{lane}` appears twice in one group, so both rows land in the same bar; end each bar's rows with `* 1`"
             ),
-            Self::ModuleNotLoaded { import } => {
-                format!("could not resolve imported `.mz` module `{import}`")
-            }
+            Self::ModuleNotLoaded {
+                import,
+                reason: None,
+            } => format!("could not resolve imported `.mz` module `{import}`"),
+            Self::ModuleNotLoaded {
+                import,
+                reason: Some(reason),
+            } => format!("could not load imported `.mz` module `{import}`: {reason}"),
             Self::SpineEval { item, message } => format!("{item}: {message}"),
             Self::SpineType {
                 item,

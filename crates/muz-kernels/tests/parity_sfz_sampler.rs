@@ -316,12 +316,17 @@ fn files(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
         }
     }
 }
+/// Reads the sample packs installed on this machine, so it runs only when asked for:
+/// `cargo test -p muz-kernels --test parity_sfz_sampler -- --ignored`. Every installed pack
+/// must render, and at least one must be installed.
 #[test]
+#[ignore = "machine-dependent: renders the packs installed under $XDG_DATA_HOME/mz/packs"]
 fn installed_programs_render() {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap();
+    let mut rendered = 0;
     for (pack, preferred, switch, pitch) in [
         ("sonatina", "Viola Solo Pizzicato.sfz", 0, 60),
         ("virtuosity-drums", "03-kick-mic.sfz", 0, 36),
@@ -344,13 +349,11 @@ fn installed_programs_render() {
         } else if pack == "karoryfer" {
             let mut waves = vec![];
             files(&root, "wav", &mut waves);
-            if waves.is_empty() {
-                continue;
-            }
+            assert!(!waves.is_empty(), "{pack} is installed with no samples");
             waves.sort();
             waves[0].parent().unwrap().into()
         } else {
-            continue;
+            panic!("{pack} is installed with no .sfz program");
         };
         let mut k =
             SfzKernel::load(NodeId(1), RATE, &path).unwrap_or_else(|e| panic!("{pack}: {e}"));
@@ -371,7 +374,13 @@ fn installed_programs_render() {
             }
         }
         assert!(sum > 0., "{pack}");
+        rendered += 1;
     }
+    assert!(
+        rendered > 0,
+        "no sample pack is installed under {}",
+        data.join("mz/packs").display()
+    );
 }
 
 #[test]

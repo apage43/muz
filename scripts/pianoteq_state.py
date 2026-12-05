@@ -3,7 +3,8 @@
 
 Resolves plugin aliases from `$MZ_PLUGIN_CONFIG` (default:
 `$XDG_CONFIG_HOME/mz/plugins.json`, falling back to `$XDG_CONFIG_HOME/muz/plugins.json`)
-and validates/wraps Linux Pianoteq 9.2.4 PrVK component states cleanly.
+and validates/wraps Linux Pianoteq 9.2.4 PrVK component states cleanly. The plugin itself
+frames, loads and re-saves each state through `mz devices state`.
 """
 
 from __future__ import annotations
@@ -326,6 +327,25 @@ def saved_factory_fxp(inputs: argparse.Namespace, copied: Path, env: dict[str, s
     return saved[0]
 
 
+FRAME_MAGIC = b"MZV3"
+
+
+def component_state(state: bytes) -> bytes:
+    """The component state inside `mz devices state` output.
+
+    For VST3, `mz devices state` writes an `MZV3` frame: the magic, the component length
+    (u32 little-endian), the component state, then the controller state.
+    """
+    if not state.startswith(FRAME_MAGIC):
+        return state
+    if len(state) < 8:
+        raise ValueError("truncated MZV3 state frame")
+    n = struct.unpack_from("<I", state, 4)[0]
+    if n > len(state) - 8:
+        raise ValueError("MZV3 state frame component overruns the file")
+    return state[8 : 8 + n]
+
+
 def device_state(inputs: argparse.Namespace, env: dict[str, str], output: Path, load: Path | None = None) -> None:
     command = [str(inputs.mz), "devices", "state", str(inputs.plugin)]
     if inputs.class_id is not None:
@@ -340,13 +360,16 @@ def wrap_program(inputs: argparse.Namespace, env: dict[str, str], work: Path, pa
     base = work / "base.state"
     device_state(inputs, env, base)
     staged = work / "staged.state"
-    staged.write_bytes(with_program(read_state(base), payload))
+    staged.write_bytes(with_program(component_state(read_state(base)), payload))
     checked = work / "checked.state"
     device_state(inputs, env, checked, load=staged)
-    resaved = component_preset(read_state(checked))
+    component = component_state(read_state(checked))
+    resaved = component_preset(component)
     if not has_preset_identity(resaved, name) or LEAN in resaved:
         raise ValueError(f"plugin did not retain preset {name!r}")
-    os.replace(checked, inputs.output)
+    published = work / "published.state"
+    published.write_bytes(component)
+    os.replace(published, inputs.output)
 
 
 def capture_user(inputs: argparse.Namespace) -> int:

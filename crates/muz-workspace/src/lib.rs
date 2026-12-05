@@ -31,4 +31,7 @@ pub use worker::{SupervisedWorkerPool, WorkerFailure};
 #[allow(non_snake_case)]
 mod D_daemon_tests;
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod X_cli_store_messages;
+#[cfg(test)]
 mod tests;
