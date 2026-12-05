@@ -4,7 +4,7 @@
 use crate::check_report;
 use crate::cli_check::static_check_metrics;
 use crate::cli_diag::render_diagnostics_with;
-use crate::eval_json::build_eval_json;
+use crate::eval_json;
 use crate::{compile_or_report, render_diagnostics};
 use anyhow::{Result, bail};
 use muz_render::ensure_renderable_topology;
@@ -321,9 +321,9 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
         .filter(|m| m.severity == GateSeverity::Fail)
         .collect();
     if json {
-        let mut payload = build_eval_json(&ws)?;
-        payload["failing_checks"] = check_report::metrics_to_json(&failing)?;
-        return Ok(serde_json::to_string_pretty(&payload)?);
+        let performed = eval_json::perform_parts(&ws)?;
+        let report = eval_json::eval_report(&ws, &performed, &failing);
+        return Ok(serde_json::to_string_pretty(&report)?);
     }
 
     let mut out = String::new();

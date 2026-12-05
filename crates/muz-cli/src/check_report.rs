@@ -423,14 +423,6 @@ pub(crate) fn diagnostic_metrics(diags: &[Diagnostic]) -> Vec<GateMetric> {
 
 const NUMBER_FIELDS: [&str; 3] = ["value", "threshold", "baseline_delta"];
 
-/// `metrics` as a JSON array. A non-finite `value`, `threshold` or
-/// `baseline_delta` is written as the string `"NaN"`, `"+inf"` or `"-inf"`
-/// (JSON has no such numbers), never clamped or dropped.
-pub(crate) fn metrics_to_json(metrics: &[GateMetric]) -> Result<serde_json::Value> {
-    let rows: Vec<MetricRow<'_>> = metrics.iter().map(MetricRow::from).collect();
-    Ok(serde_json::to_value(rows)?)
-}
-
 /// A number that JSON can hold, or its non-finite spelling.
 struct JsonNumber(f64);
 
@@ -445,7 +437,7 @@ impl serde::Serialize for JsonNumber {
 
 /// A [`GateMetric`] in its own field order, with [`JsonNumber`]s.
 #[derive(serde::Serialize)]
-struct MetricRow<'a> {
+pub(crate) struct MetricRow<'a> {
     gate_id: &'a str,
     target: &'a str,
     section: &'a Option<String>,
@@ -487,7 +479,10 @@ impl<'a> From<&'a GateMetric> for MetricRow<'a> {
     }
 }
 
-/// [`metrics_to_json`] pretty-printed, fields in [`GateMetric`] order.
+/// `metrics` as a pretty-printed JSON array, fields in [`GateMetric`] order.
+/// A non-finite `value`, `threshold` or `baseline_delta` is written as the
+/// string `"NaN"`, `"+inf"` or `"-inf"` (JSON has no such numbers), never
+/// clamped or dropped.
 pub(crate) fn metrics_json_string(metrics: &[GateMetric]) -> Result<String> {
     let rows: Vec<MetricRow<'_>> = metrics.iter().map(MetricRow::from).collect();
     Ok(serde_json::to_string_pretty(&rows)?)
@@ -502,7 +497,7 @@ fn non_finite_from_word(word: &str) -> Option<f64> {
     }
 }
 
-/// Reads metrics written by [`metrics_to_json`] (a saved baseline), turning
+/// Reads metrics written by [`metrics_json_string`] (a saved baseline), turning
 /// the non-finite spellings back into numbers.
 pub(crate) fn metrics_from_json(raw: &str) -> Result<Vec<GateMetric>> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(raw)?;
