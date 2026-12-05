@@ -229,4 +229,4 @@ An installed `mz` binary with no source checkout still compiles pieces that impo
 | `MZ_VOCAL_CACHE_MAX_BYTES` | Maximum size in bytes of the external vocal phrase cache (default 8 GiB). |
 | `MZ_DAEMON` | Path to the `mz-daemon` executable that `mz desk` starts (default: `mz-daemon` next to `mz`, else on `PATH`). |
 | `MZ_PROFILE` | Enable render profiling output (`1`, `full`, `audition`, or `offline`). Incompatible with `--daemon` (`E0543`). |
-| `MUZ_LIBRARY` | Colon-separated extra piece-library root directories scanned by `mz desk`. |
+| `MZ_LIBRARY` | Colon-separated extra piece-library root directories scanned by `mz desk`. |

@@ -154,7 +154,7 @@ pub fn compile_concrete_target(
 /// 1. Explicit `path` if provided (supports single `.mz` file, piece dir with
 ///    `spine.mz`/`piece.mz`/`song.mz`, or a multi-piece library directory).
 /// 2. `default_library` in `$XDG_CONFIG_HOME/mz/desk.toml`.
-/// 3. `$MUZ_LIBRARY`.
+/// 3. `$MZ_LIBRARY`.
 /// 4. Current working directory if it is a piece.
 /// 5. `examples/centrifuge_band.mz` on disk if present.
 /// 6. Embedded `examples/centrifuge_band.mz` compiled in-memory.

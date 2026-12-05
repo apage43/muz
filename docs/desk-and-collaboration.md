@@ -7,7 +7,7 @@
 ## 1. `mz desk` Workspace Layout
 
 1. **Top Transport & Workspace Bar:**
-   - Piece/library switcher (additional library roots can be configured via `MUZ_LIBRARY`), transport controls (`Play`/`Pause`, `Loop`, `Follow`), `bar:beat` + `Seconds` readout, active section/chord/meter/tempo context readout, live stereo master meter, playhead lyric readout when vocal parts carry lyrics, the A/B/X render-comparison pill when comparing rendered clips, and workspace tabs (`Mix`, `Flow`, `Sketch`, `Keys`, `Source`, `Review`).
+   - Piece/library switcher (additional library roots can be configured via `MZ_LIBRARY`), transport controls (`Play`/`Pause`, `Loop`, `Follow`), `bar:beat` + `Seconds` readout, active section/chord/meter/tempo context readout, live stereo master meter, playhead lyric readout when vocal parts carry lyrics, the A/B/X render-comparison pill when comparing rendered clips, and workspace tabs (`Mix`, `Flow`, `Sketch`, `Keys`, `Source`, `Review`).
 2. **Center Stage & Bottom Dock:**
    - **Arrangement (`Timeline`) or `Source` Stage:** `FormSpine` section markers, chord ruler (`ChordSpec`), and per-track lanes with live peak meters, or a full-stage `.mz` source browser (`This piece`, `Project modules`, `Standard library`) with pending-edit diff previews.
    - **Bottom Dock (one at a time, resizable):**

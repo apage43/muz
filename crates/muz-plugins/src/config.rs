@@ -71,9 +71,9 @@ pub enum AliasIssue {
     InvalidField(&'static str),
 }
 
-/// Alias files in priority order: `$MZ_PLUGIN_CONFIG` alone when set, otherwise
-/// `$XDG_CONFIG_HOME/mz/plugins.json` (default `~/.config/mz/plugins.json`)
-/// followed by the `muz/plugins.json` files of earlier installations.
+/// The alias file: `$MZ_PLUGIN_CONFIG` when set, otherwise
+/// `$XDG_CONFIG_HOME/mz/plugins.json` (default `~/.config/mz/plugins.json`).
+/// Empty when neither variable gives an absolute location.
 pub fn plugin_config_paths() -> Vec<PathBuf> {
     config_paths_from(|name| std::env::var_os(name))
 }
@@ -84,21 +84,10 @@ fn config_paths_from(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     }
     // The XDG specification ignores relative values.
     let absolute = |name| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let xdg = absolute("XDG_CONFIG_HOME");
-    let home = absolute("HOME").map(|h| h.join(".config"));
-    let mut paths: Vec<PathBuf> = xdg
-        .iter()
-        .chain(&home)
-        .take(1)
-        .map(|base| base.join("mz").join("plugins.json"))
-        .collect();
-    for base in xdg.iter().chain(&home) {
-        let legacy = base.join("muz").join("plugins.json");
-        if !paths.contains(&legacy) {
-            paths.push(legacy);
-        }
-    }
-    paths
+    let base = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config")));
+    base.map(|base| base.join("mz").join("plugins.json"))
+        .into_iter()
+        .collect()
 }
 
 /// Resolves an alias name or a plugin path using the user's alias files.

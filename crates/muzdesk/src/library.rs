@@ -1,4 +1,4 @@
-//! Recursive piece library scanner (`desk.toml`, `$MUZ_LIBRARY`, `../muz2-projects`,
+//! Recursive piece library scanner (`desk.toml`, `$MZ_LIBRARY`, `../muz2-projects`,
 //! CWD, `examples/`, `revisions/v*`), multi-piece library launch resolver, and
 //! searchable `Ctrl+K` piece switcher modal state.
 
@@ -66,9 +66,9 @@ impl DeskConfig {
     }
 }
 
-/// Read `$MUZ_LIBRARY`.
+/// Read `$MZ_LIBRARY`.
 pub fn env_library_var() -> Option<String> {
-    std::env::var("MUZ_LIBRARY")
+    std::env::var("MZ_LIBRARY")
         .ok()
         .filter(|s| !s.trim().is_empty())
 }
@@ -212,7 +212,7 @@ pub struct ResolvedLaunch {
 ///
 /// Priority when `explicit_path` is `None`:
 /// 1. `default_library` in `$XDG_CONFIG_HOME/mz/desk.toml` (most recently modified piece)
-/// 2. `$MUZ_LIBRARY` (most recently modified piece)
+/// 2. `$MZ_LIBRARY` (most recently modified piece)
 /// 3. Current working directory if it is a piece (`spine.mz`, `piece.mz`, `song.mz`, or `*.mz`)
 /// 4. `examples/centrifuge_band.mz` if present
 /// 5. Embedded fallback (`compile_target = None`)
@@ -297,7 +297,7 @@ pub fn resolve_launch_target(
         }
     }
 
-    // 2. $MUZ_LIBRARY (colon-separated roots)
+    // 2. $MZ_LIBRARY (colon-separated roots)
     if let Some(raw_env) = env_library {
         let mut seen = BTreeSet::new();
         let mut entries = Vec::new();
@@ -322,7 +322,7 @@ pub fn resolve_launch_target(
                 primary_library_root: first_dir,
                 launched_on_library_dir: false,
                 status_hint: Some(format!(
-                    "Loaded {} from MUZ_LIBRARY ({} pieces)",
+                    "Loaded {} from MZ_LIBRARY ({} pieces)",
                     best.name,
                     entries.len()
                 )),
@@ -433,7 +433,7 @@ impl LibraryState {
             }
         }
 
-        // 3. $MUZ_LIBRARY (colon-separated)
+        // 3. $MZ_LIBRARY (colon-separated)
         if let Some(env_roots) = env_library {
             for part in env_roots.split(':') {
                 let p = part.trim();

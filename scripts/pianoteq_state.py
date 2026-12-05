@@ -2,7 +2,7 @@
 """Capture an exact Pianoteq factory or user preset as project-owned VST3 component state.
 
 Resolves plugin aliases from `$MZ_PLUGIN_CONFIG` (default:
-`$XDG_CONFIG_HOME/mz/plugins.json`, falling back to `$XDG_CONFIG_HOME/muz/plugins.json`)
+`$XDG_CONFIG_HOME/mz/plugins.json`)
 and validates/wraps Linux Pianoteq 9.2.4 PrVK component states cleanly. The plugin itself
 frames, loads and re-saves each state through `mz devices state`.
 """
@@ -35,16 +35,9 @@ def config_root(env: dict[str, str]) -> Path:
 
 
 def plugin_config_path(env: dict[str, str]) -> Path:
-    for var in ("MZ_PLUGIN_CONFIG", "MUZ_PLUGIN_CONFIG"):
-        if env.get(var):
-            return Path(env[var]).expanduser().resolve()
-    primary = config_root(env) / "mz" / "plugins.json"
-    if primary.exists():
-        return primary.resolve()
-    legacy = config_root(env) / "muz" / "plugins.json"
-    if legacy.exists():
-        return legacy.resolve()
-    return primary.resolve()
+    if env.get("MZ_PLUGIN_CONFIG"):
+        return Path(env["MZ_PLUGIN_CONFIG"]).expanduser().resolve()
+    return (config_root(env) / "mz" / "plugins.json").resolve()
 
 
 def resolve_plugin(value: str, class_id: str | None, env: dict[str, str]):

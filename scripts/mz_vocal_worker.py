@@ -56,7 +56,7 @@ Every response, including `{"ok": false, "error": "..."}`, carries
 `"protocol": 3`. A batched request naming a newer protocol is refused.
 
 Environment variables:
-  - `MZ_SOULX_DIR` (or `MUZ_SOULX_DIR`): Path to SoulX-Singer checkout.
+  - `MZ_SOULX_DIR`: Path to SoulX-Singer checkout.
     Defaults to `$XDG_CACHE_HOME/mz/vocals/SoulX-Singer` (fallback `~/.cache/mz/vocals/SoulX-Singer`).
   - `MZ_VOCAL_CACHE_DIR`: Directory for stitched track WAV outputs.
     Defaults to `$XDG_CACHE_HOME/mz/vocals` (fallback `~/.cache/mz/vocals`).
@@ -106,9 +106,8 @@ def _xdg_config_dir() -> Path:
 
 
 def _default_soulx_dir() -> Path:
-    for var in ("MZ_SOULX_DIR", "MUZ_SOULX_DIR"):
-        if os.environ.get(var):
-            return Path(os.environ[var]).expanduser()
+    if os.environ.get("MZ_SOULX_DIR"):
+        return Path(os.environ["MZ_SOULX_DIR"]).expanduser()
     primary = _xdg_cache_dir() / "mz" / "vocals" / "SoulX-Singer"
     if primary.exists():
         return primary

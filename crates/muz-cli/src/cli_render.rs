@@ -175,13 +175,16 @@ pub(crate) fn prepare_render(
 pub(crate) fn describe_section_render(output: &RenderOutput, sample_rate: u32) -> Option<String> {
     let section = output.section.as_deref()?;
     let seconds = |frame: u64| frame as f64 / f64::from(sample_rate);
-    let window = format!(
+    let mut window = format!(
         "frames {}..{} ({:.2}s..{:.2}s)",
         output.start_frame,
         output.end_frame,
         seconds(output.start_frame),
         seconds(output.end_frame)
     );
+    if output.tail_frames > 0 {
+        window.push_str(&format!(" plus a {:.2}s tail", seconds(output.tail_frames)));
+    }
     Some(match output.exactness {
         Exactness::Exact {
             from_checkpoint: Some(frame),
@@ -411,5 +414,34 @@ fn describe_sample_format(format: SampleFormat) -> &'static str {
         SampleFormat::Int16 => "16-bit",
         SampleFormat::Int24 => "24-bit",
         SampleFormat::Float32 => "32-bit float",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_section_report_counts_the_tail_it_writes() {
+        let output = RenderOutput {
+            section: Some("outro".into()),
+            master: (Vec::new(), Vec::new()),
+            stems: Default::default(),
+            buses: Default::default(),
+            nodes: Default::default(),
+            start_frame: 6_912_000,
+            end_frame: 7_142_400,
+            tail_frames: 153_600,
+            exactness: Exactness::Exact {
+                from_checkpoint: None,
+            },
+            checkpoints_written: 0,
+            warnings: Vec::new(),
+        };
+        let text = describe_section_render(&output, 48_000).unwrap();
+        assert!(
+            text.contains("(144.00s..148.80s) plus a 3.20s tail"),
+            "{text}"
+        );
     }
 }

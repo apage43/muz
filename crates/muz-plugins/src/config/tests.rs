@@ -10,34 +10,23 @@ fn paths(vars: &[(&str, &str)]) -> Vec<PathBuf> {
 }
 
 #[test]
-fn search_order_follows_the_environment() {
+fn the_alias_file_follows_the_environment() {
     assert_eq!(
         paths(&[(PLUGIN_CONFIG_ENV, "/elsewhere/p.json"), ("HOME", "/h")]),
         [PathBuf::from("/elsewhere/p.json")]
     );
     assert_eq!(
         paths(&[(PLUGIN_CONFIG_ENV, ""), ("HOME", "/h")]),
-        [
-            PathBuf::from("/h/.config/mz/plugins.json"),
-            "/h/.config/muz/plugins.json".into(),
-        ]
+        [PathBuf::from("/h/.config/mz/plugins.json")]
     );
     assert_eq!(
         paths(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")]),
-        [
-            PathBuf::from("/x/mz/plugins.json"),
-            "/x/muz/plugins.json".into(),
-            "/h/.config/muz/plugins.json".into(),
-        ]
+        [PathBuf::from("/x/mz/plugins.json")]
     );
-    // Relative XDG values are ignored; identical bases are listed once.
+    // A relative XDG value is ignored.
     assert_eq!(
-        paths(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/h")]).len(),
-        2
-    );
-    assert_eq!(
-        paths(&[("XDG_CONFIG_HOME", "/h/.config"), ("HOME", "/h")]).len(),
-        2
+        paths(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/h")]),
+        [PathBuf::from("/h/.config/mz/plugins.json")]
     );
     assert!(paths(&[]).is_empty());
 }
