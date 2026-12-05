@@ -498,7 +498,7 @@ impl<'a> ExprChecker<'a> {
                 }
             }
         }
-        for m in &body.modifiers {
+        for m in body.modifiers.iter().chain(&body.lyrics_expr) {
             let (_, e) = self.check_expr(m);
             eff = eff.union(e);
         }

@@ -960,6 +960,11 @@ fn compile_loaded_sources_with_imports(
             }
         } else {
             let secs = matching_sections(&spine, p.section.as_ref());
+            let lyrics = resolve_part_lyrics(&p.body, mod_key, &mut eval)
+                .unwrap_or_else(|d| {
+                    diagnostics.push(d);
+                    None
+                });
             for sec in secs {
                 let local_meter = spine
                     .meter_at(&p.name.name, sec.span.start)
@@ -967,6 +972,7 @@ fn compile_loaded_sources_with_imports(
                 let (evs, syls, perf_chunk, pat_chunk, sec_opts) = lower_part_body(
                     &p.name.name,
                     &p.body,
+                    lyrics.as_ref(),
                     sec.span.start,
                     sec.span.end,
                     local_meter,
@@ -1007,6 +1013,10 @@ fn compile_loaded_sources_with_imports(
 
     for (mod_key, ov) in &override_decls {
         let secs = matching_sections(&spine, Some(&ov.section));
+        let lyrics = resolve_part_lyrics(&ov.body, mod_key, &mut eval).unwrap_or_else(|d| {
+            diagnostics.push(d);
+            None
+        });
         for sec in secs {
             let bar_ticks = spine
                 .meter_at(&ov.part.name, sec.span.start)
@@ -1041,6 +1051,7 @@ fn compile_loaded_sources_with_imports(
             let (evs, syls, perf_chunk, ov_pat_chunk, ov_opts) = lower_part_body(
                 &ov.part.name,
                 &ov.body,
+                lyrics.as_ref(),
                 win_start,
                 win_end,
                 local_meter,
@@ -1837,10 +1848,56 @@ fn warn_lyric_mismatch(
     }
 }
 
+/// The lyric text of a part body: the literal of `lyrics "..."`, or the value of a
+/// `lyrics <expr>` evaluated in the module. A value that is not a string is an error.
+fn resolve_part_lyrics(
+    body: &PartBody,
+    mod_key: &str,
+    eval: &mut Evaluator,
+) -> Result<Option<(String, ByteSpan)>, Diagnostic> {
+    if let Some(lit) = &body.lyrics {
+        return Ok(Some(lit.clone()));
+    }
+    let Some(expr) = &body.lyrics_expr else {
+        return Ok(None);
+    };
+    let error = |message: String| Diagnostic {
+        code: "E0303".to_owned(),
+        severity: DiagnosticSeverity::Error,
+        file: mod_key.to_owned(),
+        span: expr.span,
+        message,
+    };
+    // The evaluator reads an unbound bare name as its own text; for lyrics that would sing
+    // the misspelled name of the shared text instead of reporting it.
+    if let ExprKind::Ident(name) = &expr.kind
+        && eval.get_binding(mod_key, name).is_none()
+    {
+        return Err(error(format!("undefined name `{name}` in `lyrics`")));
+    }
+    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Ok(Value::Str(s)) => Ok(Some((s, expr.span))),
+        Ok(other) => {
+            let found = match other {
+                Value::Null => "null",
+                Value::Bool(_) => "a boolean",
+                Value::Num { .. } => "a number",
+                Value::List(_) => "a list",
+                Value::Record(_) => "a record",
+                Value::Pattern(_) => "a pattern",
+                _ => "a non-string value",
+            };
+            Err(error(format!("`lyrics` expects a string, found {found}")))
+        }
+        Err(msg) => Err(error(msg)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_part_body(
     part_id: &str,
     body: &PartBody,
+    lyrics: Option<&(String, ByteSpan)>,
     section_start: ScoreTick,
     section_end: ScoreTick,
     meter: Meter,
@@ -2187,7 +2244,7 @@ fn lower_part_body(
         }
     }
 
-    let syllables = if let Some((lyr, span)) = &body.lyrics {
+    let syllables = if let Some((lyr, span)) = lyrics {
         let (syllables, mismatch) = align_lyrics(lyr, &events, bar_ticks, section_start);
         if let Some(mismatch) = mismatch {
             let lowered = TickSpan {

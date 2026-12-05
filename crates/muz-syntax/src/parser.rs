@@ -3,7 +3,7 @@
 //! Guarantees exact CST losslessness: `parse(path, src).cst.text() == src` for every input.
 
 use crate::ast::*;
-use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, parse_scientific_pitch};
+use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, spelled_pitch_number};
 use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity, Meter, VocalMode};
 
@@ -27,30 +27,52 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
                 .to_owned(),
         });
     }
-    for (needle, msg) in [
-        (
-            "phrase(\"",
-            "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`",
-        ),
-        (
-            "drum_grid(\"",
-            "legacy string `drum_grid(\"...\")` is replaced by typed `drums { | ... | }` blocks in `.mz`",
-        ),
-    ] {
-        let mut search_from = 0;
-        while let Some(rel) = src[search_from..].find(needle) {
-            let offset = search_from + rel;
+    // Work on the token stream so comments, string contents and user functions whose names
+    // merely end in `phrase` are never flagged.
+    let lexer = Parser::new(path, src);
+    let mut toks: Vec<(SyntaxKind, &str, usize, usize)> = Vec::new();
+    let mut pos = 0;
+    loop {
+        let start = lexer.peek_non_trivia_from(pos);
+        let Some(tok) = lexer.scan_normal_at(start) else {
+            break;
+        };
+        pos = tok.3;
+        toks.push(tok);
+    }
+    // A file that defines its own `phrase` or `drum_grid` is calling that, not the v1 idiom.
+    let defined_here = |name: &str| {
+        toks.windows(2)
+            .any(|w| matches!(w[0].0, SyntaxKind::KwFn | SyntaxKind::KwLet) && w[1].1 == name)
+    };
+    for (i, &(kind, text, start, _)) in toks.iter().enumerate() {
+        let msg = match text {
+            "phrase" => {
+                "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`"
+            }
+            "drum_grid" => {
+                "legacy string `drum_grid(\"...\")` is replaced by typed `drums { | ... | }` blocks in `.mz`"
+            }
+            _ => continue,
+        };
+        let after_dot = i > 0 && toks[i - 1].0 == SyntaxKind::Dot;
+        let is_legacy_call = kind == SyntaxKind::Ident
+            && !after_dot
+            && toks.get(i + 1).is_some_and(|t| t.0 == SyntaxKind::LParen)
+            && toks.get(i + 2).is_some_and(|t| t.0 == SyntaxKind::StringLit)
+            && !defined_here(text);
+        if is_legacy_call {
+            let string_start = toks[i + 2].2;
             out.push(Diagnostic {
                 code: "E0002".to_owned(),
                 severity: DiagnosticSeverity::Error,
                 file: path.to_owned(),
                 span: ByteSpan {
-                    start: offset as u32,
-                    end: (offset + needle.len()) as u32,
+                    start: start as u32,
+                    end: (string_start + 1) as u32,
                 },
                 message: msg.to_owned(),
             });
-            search_from = offset + needle.len();
         }
     }
     out
@@ -82,7 +104,32 @@ struct Parser<'a> {
     pos: usize,
     stack: Vec<NodeBuilder>,
     diagnostics: Vec<Diagnostic>,
+    /// True in statement context (top level, `{ }` blocks, part bodies), where a line break
+    /// before an infix operator ends the expression. False inside `( )`, `[ ]`, record
+    /// literals and `#{ }`, where line breaks are insignificant.
+    nl_ends_expr: bool,
+    /// Current expression nesting depth, bounded by `MAX_EXPR_DEPTH`.
+    expr_depth: u32,
+    /// Set once the nesting limit is hit: further diagnostics are suppressed until the
+    /// top level resynchronises, so one runaway nest reports once.
+    too_deep: bool,
+    /// Set just before parsing a check rule's argument list, where prefix comparators are
+    /// allowed; consumed by that list so nested calls do not inherit it.
+    allow_prefix_cmp: bool,
+    /// Diagnostics still allowed in the current `score` / `drums` block. Text that is not
+    /// music (for example code swallowed by a stray `drums {`) would otherwise give one
+    /// error per word.
+    modal_errors_left: u32,
+    /// An end-of-file error has been reported (see `eof_error_already_reported`).
+    eof_reported: bool,
 }
+
+/// Maximum diagnostics reported from one `score` or `drums` block.
+const MODAL_ERROR_LIMIT: u32 = 3;
+
+/// Maximum expression nesting. Deeper input is a diagnostic instead of a stack overflow in
+/// the parser or in the recursive passes that walk the AST.
+const MAX_EXPR_DEPTH: u32 = 100;
 
 impl<'a> Parser<'a> {
     fn new(file: &'a str, src: &'a str) -> Self {
@@ -96,6 +143,47 @@ impl<'a> Parser<'a> {
                 children: Vec::new(),
             }],
             diagnostics: Vec::new(),
+            nl_ends_expr: true,
+            expr_depth: 0,
+            too_deep: false,
+            allow_prefix_cmp: false,
+            modal_errors_left: u32::MAX,
+            eof_reported: false,
+        }
+    }
+
+    /// Reports a diagnostic from inside a `score` / `drums` block, within that block's budget.
+    fn modal_error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+        if self.modal_errors_left > 0 {
+            self.modal_errors_left -= 1;
+            self.error(code, span, msg);
+        }
+    }
+
+    /// Runs `f` with line breaks significant (`true`) or insignificant (`false`).
+    fn with_nl<T>(&mut self, significant: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.nl_ends_expr, significant);
+        let out = f(self);
+        self.nl_ends_expr = saved;
+        out
+    }
+
+    /// Peeks the next token as a candidate infix operator. In statement context an operator
+    /// at the start of a new line does not continue the previous expression (`.` and `->`
+    /// continuation lines are handled by their own parsers and are unaffected).
+    fn peek_infix_kind(&self) -> Option<SyntaxKind> {
+        if self.nl_ends_expr && self.peek_is_newline_before_token() {
+            return None;
+        }
+        self.peek_normal_kind()
+    }
+
+    fn eat_infix(&mut self, kind: SyntaxKind) -> bool {
+        if self.peek_infix_kind() == Some(kind) {
+            self.bump_normal();
+            true
+        } else {
+            false
         }
     }
 
@@ -141,6 +229,16 @@ impl<'a> Parser<'a> {
     }
 
     fn push_token(&mut self, kind: SyntaxKind, start: usize, end: usize) -> SyntaxToken {
+        if kind == SyntaxKind::StringLit && !string_lit_terminated(&self.src[start..end]) {
+            self.error(
+                "E0130",
+                ByteSpan {
+                    start: start as u32,
+                    end: end as u32,
+                },
+                "unterminated string literal; close it with `\"` before the end of the line",
+            );
+        }
         let tok = SyntaxToken {
             kind,
             text: self.src[start..end].to_owned(),
@@ -158,6 +256,9 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+        if self.too_deep {
+            return;
+        }
         self.diagnostics.push(Diagnostic {
             code: code.to_owned(),
             severity: DiagnosticSeverity::Error,
@@ -213,35 +314,41 @@ impl<'a> Parser<'a> {
                 }
                 self.push_token(SyntaxKind::LineComment, s, self.pos);
             } else if rem.starts_with("/*") {
-                let s = self.pos;
-                self.pos += 2;
-                let mut depth = 1usize;
-                while self.pos < self.src.len() && depth > 0 {
-                    if self.remaining().starts_with("/*") {
-                        depth += 1;
-                        self.pos += 2;
-                    } else if self.remaining().starts_with("*/") {
-                        depth -= 1;
-                        self.pos += 2;
-                    } else {
-                        self.pos += self.remaining().chars().next().unwrap().len_utf8();
-                    }
-                }
-                if depth > 0 {
-                    self.error(
-                        "E0100",
-                        ByteSpan {
-                            start: s as u32,
-                            end: self.pos as u32,
-                        },
-                        "unterminated block comment `/*`",
-                    );
-                }
-                self.push_token(SyntaxKind::BlockComment, s, self.pos);
+                self.lex_block_comment();
             } else {
                 break;
             }
         }
+    }
+
+    /// Lexes a (nestable) `/* ... */` comment at the cursor, reporting E0100 at the opener
+    /// when it runs to end of file.
+    fn lex_block_comment(&mut self) {
+        let s = self.pos;
+        self.pos += 2;
+        let mut depth = 1usize;
+        while self.pos < self.src.len() && depth > 0 {
+            if self.remaining().starts_with("/*") {
+                depth += 1;
+                self.pos += 2;
+            } else if self.remaining().starts_with("*/") {
+                depth -= 1;
+                self.pos += 2;
+            } else {
+                self.pos += self.remaining().chars().next().unwrap().len_utf8();
+            }
+        }
+        if depth > 0 {
+            self.error(
+                "E0100",
+                ByteSpan {
+                    start: s as u32,
+                    end: (s + 2) as u32,
+                },
+                "unterminated block comment `/*`",
+            );
+        }
+        self.push_token(SyntaxKind::BlockComment, s, self.pos);
     }
 
     /// Consumes horizontal whitespace and comments, stopping before newlines.
@@ -271,21 +378,7 @@ impl<'a> Parser<'a> {
                 }
                 self.push_token(SyntaxKind::LineComment, s, self.pos);
             } else if rem.starts_with("/*") {
-                let s = self.pos;
-                self.pos += 2;
-                let mut depth = 1usize;
-                while self.pos < self.src.len() && depth > 0 {
-                    if self.remaining().starts_with("/*") {
-                        depth += 1;
-                        self.pos += 2;
-                    } else if self.remaining().starts_with("*/") {
-                        depth -= 1;
-                        self.pos += 2;
-                    } else {
-                        self.pos += self.remaining().chars().next().unwrap().len_utf8();
-                    }
-                }
-                self.push_token(SyntaxKind::BlockComment, s, self.pos);
+                self.lex_block_comment();
             } else {
                 break;
             }
@@ -384,11 +477,15 @@ impl<'a> Parser<'a> {
             return Some((SyntaxKind::PipePipe, "||", start, start + 2));
         }
 
-        // String literal
+        // String literal. A string cannot span lines: an unterminated literal ends at the end
+        // of its line (reported as E0130 when the token is pushed) so it cannot swallow the file.
         if bytes[0] == b'"' {
             let mut i = 1;
             while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if matches!(bytes[i], b'\n' | b'\r') {
+                    break;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r') {
                     i += 2;
                 } else if bytes[i] == b'"' {
                     i += 1;
@@ -415,6 +512,20 @@ impl<'a> Parser<'a> {
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
+                }
+            }
+            // Scientific notation: `1e3`, `2.5E-4`, `1e3Hz`
+            if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                let mut j = i + 1;
+                if matches!(bytes.get(j), Some(b'+' | b'-')) {
+                    j += 1;
+                }
+                if bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
+                    while bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
+                        j += 1;
+                    }
+                    is_float = true;
+                    i = j;
                 }
             }
             // Check rational literal with unit suffix: `1/32beats`, `3/4beats`, `1/2s`
@@ -516,17 +627,213 @@ impl<'a> Parser<'a> {
         if let Some(tok) = self.eat_normal(expected) {
             Some(tok)
         } else {
+            if self.absorb_broken_string() || self.eof_error_already_reported() {
+                return None;
+            }
             let p = self.peek_non_trivia_pos() as u32;
-            let found = self
-                .peek_normal()
-                .map(|(_, t, _, _)| format!("`{t}`"))
-                .unwrap_or_else(|| "end of file".to_owned());
+            let (found, end) = match self.peek_normal() {
+                Some((SyntaxKind::PitchLit, t, _, e)) => (format!("pitch literal `{t}`"), e),
+                Some((_, t, _, e)) => (format!("`{t}`"), e),
+                None => ("end of file".to_owned(), p as usize),
+            };
             self.error(
                 "E0101",
-                ByteSpan { start: p, end: p },
+                ByteSpan {
+                    start: p,
+                    end: end as u32,
+                },
                 format!("expected {what}, found {found}"),
             );
             None
+        }
+    }
+
+    /// When the next token is an unterminated string, consumes it (reporting E0130 once)
+    /// instead of piling an "expected ..., found `\"...`" error on top of it.
+    fn absorb_broken_string(&mut self) -> bool {
+        match self.peek_normal() {
+            Some((SyntaxKind::StringLit, text, _, _)) if !string_lit_terminated(text) => {
+                self.bump_normal();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// At end of file only the innermost missing piece is reported; the enclosing
+    /// constructs that are consequently unclosed add nothing new.
+    fn eof_error_already_reported(&mut self) -> bool {
+        if self.peek_normal().is_some() {
+            return false;
+        }
+        std::mem::replace(&mut self.eof_reported, true)
+    }
+
+    /// Expects the closer matching `open`. When it is missing at end of file, or the parser
+    /// has reached a line that starts a new top-level declaration, the diagnostic (E0131)
+    /// cites the opener; otherwise it points at the unexpected token.
+    fn expect_closer(&mut self, close: SyntaxKind, open: &SyntaxToken) -> Option<SyntaxToken> {
+        if let Some(tok) = self.eat_normal(close) {
+            return Some(tok);
+        }
+        self.report_unclosed(close, open);
+        None
+    }
+
+    fn report_unclosed(&mut self, close: SyntaxKind, open: &SyntaxToken) {
+        if self.absorb_broken_string() || self.eof_error_already_reported() {
+            return;
+        }
+        let closer = match close {
+            SyntaxKind::RBrace => "}",
+            SyntaxKind::RParen => ")",
+            SyntaxKind::RBracket => "]",
+            SyntaxKind::Pipe => "|",
+            _ => "closing delimiter",
+        };
+        let opener_line = self.line_of(open.span.start as usize);
+        match self.peek_normal() {
+            None => self.error(
+                "E0131",
+                open.span,
+                format!(
+                    "unclosed `{}` from line {opener_line}: expected `{closer}` before end of file",
+                    open.text
+                ),
+            ),
+            Some((kind, text, start, end)) => {
+                if self.starts_top_level_decl(kind, text, start) {
+                    let line = self.line_of(start);
+                    self.error(
+                        "E0131",
+                        open.span,
+                        format!(
+                            "unclosed `{}` from line {opener_line}: expected `{closer}` before `{text}` on line {line}",
+                            open.text
+                        ),
+                    );
+                } else {
+                    self.error(
+                        "E0101",
+                        ByteSpan {
+                            start: start as u32,
+                            end: end as u32,
+                        },
+                        format!(
+                            "expected `{closer}` to close the `{}` from line {opener_line}, found `{text}`",
+                            open.text
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        self.src.as_bytes()[..offset.min(self.src.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1
+    }
+
+    /// True when only horizontal whitespace precedes `start` on its line.
+    fn token_starts_line(&self, start: usize) -> bool {
+        self.src.as_bytes()[..start]
+            .iter()
+            .rev()
+            .take_while(|&&b| b != b'\n')
+            .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
+    }
+
+    /// A token at the start of a line that can only continue an expression (`* 2`, `+ b`,
+    /// `&& c`) is reported as E0141: a line break ends the expression on the line above, so
+    /// the operator does not join it. Returns whether it reported.
+    fn report_leading_operator(&mut self, kind: SyntaxKind, text: &str, start: usize, end: usize) -> bool {
+        let continues = is_infix_only(kind) || matches!(kind, SyntaxKind::Plus | SyntaxKind::Minus);
+        if !continues || !self.token_starts_line(start) {
+            return false;
+        }
+        self.error(
+            "E0141",
+            ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            },
+            format!(
+                "this line starts with `{text}`, but a line break ends the expression on the line above; end that line with `{text}` or wrap the whole expression in parentheses"
+            ),
+        );
+        true
+    }
+
+    /// When the source just before `start` is a number with a `%` suffix (`10% 3`), a hint
+    /// that `%` there was read as a percentage, not the remainder operator.
+    fn percent_hint(&self, start: usize) -> &'static str {
+        let before = self.src[..start].trim_end_matches([' ', '\t']);
+        let digit_before_percent = before
+            .strip_suffix('%')
+            .and_then(|b| b.as_bytes().last())
+            .is_some_and(|b| b.is_ascii_digit());
+        if digit_before_percent {
+            "; `%` directly after a number and before a space is a percentage, so for the remainder put a space before it (`a % b`)"
+        } else {
+            ""
+        }
+    }
+
+    /// A pitch's MIDI number, reporting E0143 (and clamping) when the spelling lies outside
+    /// MIDI 0..=127, for example `b#9` or `cb-1`.
+    fn checked_midi(&mut self, number: i32, text: &str, span: ByteSpan) -> f64 {
+        if !(0..=127).contains(&number) {
+            let msg = format!(
+                "pitch `{text}` is MIDI note {number}, outside the playable range `c-1` (0) to `g9` (127)"
+            );
+            // Outside `score` / `drums` blocks the budget is unlimited.
+            self.modal_error("E0143", span, msg);
+        }
+        f64::from(number.clamp(0, 127))
+    }
+
+    /// True when the token at `start` is the first on its line and is a keyword that begins
+    /// a top-level declaration.
+    fn starts_top_level_decl(&self, kind: SyntaxKind, text: &str, start: usize) -> bool {
+        is_top_level_decl_keyword(kind, text) && self.token_starts_line(start)
+    }
+
+    /// Inside a construct that should have been closed already: a declaration keyword in
+    /// column 0, followed on the same line by a name or literal, means the opener was never
+    /// closed. Block contents stop there so the declaration is parsed at top level.
+    fn at_column0_decl(&self, in_statement_block: bool) -> bool {
+        let Some((kind, text, start, end)) = self.peek_normal() else {
+            return false;
+        };
+        let column0 = start == 0 || self.src.as_bytes()[start - 1] == b'\n';
+        if !column0 || !is_top_level_decl_keyword(kind, text) {
+            return false;
+        }
+        // `let` may start a statement in a `{ }` block even when unindented.
+        if in_statement_block && kind == SyntaxKind::KwLet {
+            return false;
+        }
+        let next = self.peek_non_trivia_from(end);
+        if self.src[end..next].contains('\n') {
+            return false;
+        }
+        match self.scan_normal_at(next) {
+            Some((k, _, _, _)) => {
+                k == SyntaxKind::Ident
+                    || k.is_keyword()
+                    || matches!(
+                        k,
+                        SyntaxKind::StringLit
+                            | SyntaxKind::IntLit
+                            | SyntaxKind::FloatLit
+                            | SyntaxKind::UnitLit
+                            | SyntaxKind::PitchLit
+                    )
+            }
+            None => false,
         }
     }
 
@@ -554,10 +861,66 @@ impl<'a> Parser<'a> {
                     start: start as u32,
                     end: end as u32,
                 },
-                format!("expected {what}, found `{}`", &self.src[start..end]),
+                if kind == SyntaxKind::PitchLit {
+                    format!("expected {what}, found pitch literal `{}`", &self.src[start..end])
+                } else {
+                    format!("expected {what}, found `{}`", &self.src[start..end])
+                },
             );
             None
         }
+    }
+
+    /// Expects a name in a binding position (let, fn, parameter, part, track, bus, asset,
+    /// patch, node, section, alias). Contextual keywords are accepted; reserved keywords and
+    /// uppercase pitch literals such as `F1` get one diagnostic and are still consumed as the
+    /// name so the declaration parses on without a cascade.
+    fn expect_binding_name(&mut self, what: &str) -> Option<Ident> {
+        self.consume_trivia();
+        let Some((kind, text, start, end)) = self.scan_normal_at(self.pos) else {
+            return self.expect_ident_or_kw(what);
+        };
+        let span = ByteSpan {
+            start: start as u32,
+            end: end as u32,
+        };
+        if kind == SyntaxKind::PitchLit {
+            self.error(
+                "E0132",
+                span,
+                format!(
+                    "`{text}` is reserved as a pitch literal and cannot be used as a {what}; choose a name that does not read as a note, for example `{}_`",
+                    text.to_ascii_lowercase()
+                ),
+            );
+        } else if is_reserved_keyword(kind) {
+            self.error(
+                "E0133",
+                span,
+                format!("`{text}` is a reserved word and cannot be used as a {what}"),
+            );
+        } else {
+            return self.expect_ident_or_kw(what);
+        }
+        self.pos = end;
+        let tok = self.push_token(SyntaxKind::Ident, start, end);
+        Some(Ident {
+            name: tok.text,
+            span: tok.span,
+        })
+    }
+
+    /// Expects a label: a field name, record key, named argument or rule name. Every keyword
+    /// and pitch-shaped word such as `C1` is a valid label.
+    fn expect_label(&mut self, what: &str) -> Option<Ident> {
+        if self.peek_normal_kind() == Some(SyntaxKind::PitchLit) {
+            let tok = self.bump_normal()?;
+            return Some(Ident {
+                name: tok.text,
+                span: tok.span,
+            });
+        }
+        self.expect_ident_or_kw(what)
     }
 
     fn expect_string_lit(&mut self) -> Option<(String, ByteSpan)> {
@@ -576,10 +939,12 @@ impl<'a> Parser<'a> {
             if self.is_eof() {
                 break;
             }
-            let Some((kind, text, _, _)) = self.peek_normal() else {
+            let Some((kind, text, start, end)) = self.peek_normal() else {
                 break;
             };
             let before = self.pos;
+            let diags_before = self.diagnostics.len();
+            let stack_depth = self.stack.len();
             let item = match kind {
                 SyntaxKind::KwPiece => self.parse_piece_decl().map(Item::Piece),
                 SyntaxKind::KwUse => self.parse_use_decl().map(Item::Use),
@@ -608,27 +973,104 @@ impl<'a> Parser<'a> {
                     None
                 }
                 _ => {
-                    if let Some(tok) = self.bump_normal() {
+                    if !items.is_empty() && self.report_leading_operator(kind, text, start, end) {
+                        // Reported as a line that tried to continue the previous one.
+                    } else if !items.is_empty() && !self.token_starts_line(start) {
+                        let hint = self.percent_hint(start);
                         self.error(
                             "E0102",
-                            tok.span,
-                            format!("unexpected token `{}` at top level", tok.text),
+                            ByteSpan {
+                                start: start as u32,
+                                end: end as u32,
+                            },
+                            format!(
+                                "unexpected token `{text}` after the end of the declaration on this line{hint}"
+                            ),
+                        );
+                    } else {
+                        let suggestion = nearest_decl_keyword(text)
+                            .map(|k| format!("; did you mean `{k}`?"))
+                            .unwrap_or_default();
+                        self.error(
+                            "E0102",
+                            ByteSpan {
+                                start: start as u32,
+                                end: end as u32,
+                            },
+                            format!("unexpected token `{text}` at top level{suggestion}"),
                         );
                     }
                     None
                 }
             };
+            // A failed declaration may have left CST nodes open; close them here so later
+            // items are not nested under it.
+            self.unwind_to(stack_depth);
             if let Some(it) = item {
                 items.push(it);
             }
-            if self.pos == before {
-                // Guarantee forward progress on malformed input
-                let s = self.pos;
-                self.pos += self.remaining().chars().next().map_or(1, |c| c.len_utf8());
-                self.push_token(SyntaxKind::ErrorToken, s, self.pos);
+            let failed = self.diagnostics.len() > diags_before || self.too_deep;
+            self.too_deep = false;
+            if failed || self.pos == before {
+                // Report once, then skip to the next declaration.
+                self.sync_top_level(self.pos == before);
             }
         }
         SourceFile { items }
+    }
+
+    /// Error recovery at top level: skips tokens up to the next line that starts a
+    /// declaration outside any brackets opened while skipping, or the next declaration
+    /// keyword in column 0. With `force`, at least one token is consumed.
+    fn sync_top_level(&mut self, force: bool) {
+        let mut depth: i32 = 0;
+        let mut first = true;
+        while let Some((kind, text, start, _)) = self.peek_normal() {
+            if !(first && force) && is_top_level_decl_keyword(kind, text) {
+                let column0 = start == 0 || self.src.as_bytes()[start - 1] == b'\n';
+                if column0 || (depth <= 0 && self.token_starts_line(start)) {
+                    break;
+                }
+            }
+            first = false;
+            depth += bracket_delta(kind);
+            self.bump_normal();
+        }
+    }
+
+    /// Error recovery inside a statement list (blocks, part bodies): skips the rest of the
+    /// broken statement, stopping at a line break or `;` outside brackets, before a `}` that
+    /// closes the enclosing block, or before a column-0 declaration. With `force`, at least
+    /// one token is consumed.
+    fn sync_statement(&mut self, force: bool, stop_at_clause: bool) {
+        let mut depth: i32 = 0;
+        let mut first = true;
+        while let Some((kind, _, _, _)) = self.peek_normal() {
+            let forced = first && force && kind != SyntaxKind::RBrace;
+            first = false;
+            if !forced {
+                if depth <= 0 {
+                    if kind == SyntaxKind::RBrace {
+                        break;
+                    }
+                    if kind == SyntaxKind::Semi {
+                        self.bump_normal();
+                        break;
+                    }
+                    if self.peek_is_newline_before_token() {
+                        break;
+                    }
+                }
+                if stop_at_clause && depth <= 0 && is_part_body_clause(kind) {
+                    break;
+                }
+                if self.at_column0_decl(!stop_at_clause) {
+                    break;
+                }
+            }
+            depth = (depth + bracket_delta(kind)).max(0);
+            self.bump_normal();
+        }
     }
 
     fn parse_pub_item(&mut self) -> Option<Item> {
@@ -658,7 +1100,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::PieceDecl);
         self.bump_normal(); // piece
-        let name = self.expect_ident_or_kw("piece name")?;
+        let name = self.expect_binding_name("piece name")?;
         let span = self.finish_node();
         Some(PieceDecl { name, span })
     }
@@ -669,7 +1111,7 @@ impl<'a> Parser<'a> {
         self.bump_normal(); // use
         let (path, _) = self.expect_string_lit()?;
         let alias = if self.eat_normal(SyntaxKind::KwAs).is_some() {
-            self.expect_ident_or_kw("import alias")
+            self.expect_binding_name("import alias")
         } else {
             None
         };
@@ -681,7 +1123,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::AssetDecl);
         self.bump_normal(); // asset
-        let name = self.expect_ident_or_kw("asset name")?;
+        let name = self.expect_binding_name("asset name")?;
         self.expect_normal(SyntaxKind::Eq, "`=`")?;
         let (path, _) = self.expect_string_lit()?;
         let span = self.finish_node();
@@ -697,7 +1139,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::LetDecl);
         self.bump_normal(); // let
-        let name = self.expect_ident_or_kw("binding name")?;
+        let name = self.expect_binding_name("binding name")?;
         let ty = if self.eat_normal(SyntaxKind::Colon).is_some() {
             self.parse_type_ref()
         } else {
@@ -725,20 +1167,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_param_list(&mut self) -> Vec<ParamDecl> {
+        self.with_nl(false, Self::parse_param_list_inner)
+    }
+
+    fn parse_param_list_inner(&mut self) -> Vec<ParamDecl> {
         let mut params = Vec::new();
         self.consume_trivia();
         self.start_node(SyntaxKind::ParamList);
-        if self.expect_normal(SyntaxKind::LParen, "`(`").is_none() {
+        let Some(open) = self.expect_normal(SyntaxKind::LParen, "`(`") else {
             self.finish_node();
             return params;
-        }
+        };
         loop {
             if self.peek_normal_kind() == Some(SyntaxKind::RParen) || self.peek_normal().is_none() {
                 break;
             }
             self.consume_trivia();
             self.start_node(SyntaxKind::Param);
-            let Some(name) = self.expect_ident_or_kw("parameter name") else {
+            let Some(name) = self.expect_binding_name("parameter name") else {
                 self.finish_node();
                 break;
             };
@@ -763,7 +1209,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_normal(SyntaxKind::RParen, "`)`");
+        self.expect_closer(SyntaxKind::RParen, &open);
         self.finish_node();
         params
     }
@@ -772,7 +1218,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::FnDecl);
         self.bump_normal(); // fn
-        let name = self.expect_ident_or_kw("function name")?;
+        let name = self.expect_binding_name("function name")?;
         let params = self.parse_param_list();
         let return_ty = if self.eat_normal(SyntaxKind::Colon).is_some()
             || self.eat_normal(SyntaxKind::Arrow).is_some()
@@ -785,11 +1231,17 @@ impl<'a> Parser<'a> {
         let mut tail = None;
         if self.eat_normal(SyntaxKind::Eq).is_some() {
             tail = self.parse_expr().map(Box::new);
-        } else if self.expect_normal(SyntaxKind::LBrace, "`{`").is_some() {
+        } else if self.peek_normal_kind() == Some(SyntaxKind::LBrace)
+            && self.looks_like_record_literal()
+            && !self.brace_is_empty()
+        {
+            // `fn f() { a: 1 }` returns the record, the same as `fn f() = { a: 1 }`.
+            tail = self.parse_record_expr().map(Box::new);
+        } else if let Some(open) = self.expect_normal(SyntaxKind::LBrace, "`{`") {
             let (stmts, t) = self.parse_block_contents();
             body = stmts;
             tail = t;
-            self.expect_normal(SyntaxKind::RBrace, "`}`");
+            self.expect_closer(SyntaxKind::RBrace, &open);
         }
         let span = self.finish_node();
         Some(FnDecl {
@@ -804,13 +1256,25 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_contents(&mut self) -> (Vec<Stmt>, Option<Box<Expr>>) {
+        self.with_nl(true, Self::parse_block_contents_inner)
+    }
+
+    fn parse_block_contents_inner(&mut self) -> (Vec<Stmt>, Option<Box<Expr>>) {
         let mut stmts = Vec::new();
         let mut tail: Option<Box<Expr>> = None;
+        let mut quiet = false;
         loop {
             if self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.peek_normal().is_none() {
                 break;
             }
+            // A declaration in column 0 means this block's `}` is missing; stop so the
+            // caller reports the unclosed opener and the declaration parses at top level.
+            if self.at_column0_decl(true) {
+                break;
+            }
             let before = self.pos;
+            let diags_before = self.diagnostics.len();
+            let stack_depth = self.stack.len();
             match self.peek_normal_kind() {
                 Some(SyntaxKind::KwLet) => {
                     if let Some(ld) = self.parse_let_decl(false) {
@@ -892,31 +1356,116 @@ impl<'a> Parser<'a> {
                     self.eat_normal(SyntaxKind::Semi);
                     stmts.push(Stmt::Return(val, tok.span));
                 }
+                Some(kind)
+                    if is_infix_only(kind)
+                        && !stmts.is_empty()
+                        && self.peek_normal().is_some_and(|(k, t, s, e)| {
+                            self.report_leading_operator(k, t, s, e)
+                        }) => {}
                 _ => {
                     if let Some(expr) = self.parse_expr() {
                         let has_semi = self.eat_normal(SyntaxKind::Semi).is_some();
                         if !has_semi && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
                             tail = Some(Box::new(expr));
                         } else {
+                            // A line break ends a statement, so `let x = a` followed by a
+                            // line `- b` is two statements and the second value is dropped.
+                            // That is almost always a continuation written the wrong way.
+                            if let ExprKind::Unary {
+                                op: UnaryOp::Neg | UnaryOp::Pos,
+                                ..
+                            } = expr.kind
+                            {
+                                let sign = &self.src[expr.span.start as usize..][..1];
+                                self.error(
+                                    "E0141",
+                                    expr.span,
+                                    format!(
+                                        "this line is a separate statement starting with `{sign}`, and its value is discarded; to continue the previous line, end that line with the operator or wrap the expression in parentheses"
+                                    ),
+                                );
+                            }
                             stmts.push(Stmt::Expr(expr));
                         }
                     }
                 }
             }
-            if self.pos == before {
-                self.bump_normal();
+            self.unwind_to(stack_depth);
+            let failed = self.diagnostics.len() > diags_before;
+            if failed || self.pos == before {
+                if let Some((_, text, start, end)) = self.peek_normal().filter(|_| !failed) {
+                    self.error(
+                        "E0114",
+                        ByteSpan {
+                            start: start as u32,
+                            end: end as u32,
+                        },
+                        format!("expected a statement or expression, found `{text}`"),
+                    );
+                }
+                // After one failure, stay quiet until a statement parses cleanly to the end
+                // of its line: text that is not code (say, a table swallowed by a stray
+                // brace) otherwise reports once per line.
+                if quiet {
+                    self.diagnostics.truncate(diags_before);
+                }
+                quiet = true;
+                self.sync_statement(self.pos == before, false);
+            } else if self.peek_is_newline_before_token()
+                || matches!(self.peek_normal_kind(), Some(SyntaxKind::RBrace) | None)
+                || self.src[..self.pos].ends_with(';')
+            {
+                quiet = false;
+            } else if let Some((_, text, start, end)) = self.peek_normal() {
+                // Two statements on one line with nothing between them (`{ a b }`, or
+                // `{ 16% n }` where `16%` is a percentage) would silently drop the first.
+                if !quiet {
+                    let hint = self.percent_hint(start);
+                    self.error(
+                        "E0142",
+                        ByteSpan {
+                            start: start as u32,
+                            end: end as u32,
+                        },
+                        format!(
+                            "expected a line break or `;` before `{text}`; the statement before it ends here{hint}"
+                        ),
+                    );
+                }
+                quiet = true;
+                self.sync_statement(false, false);
             }
         }
         (stmts, tail)
     }
 
     fn parse_section_ref(&mut self) -> Option<SectionRef> {
-        let name = self.expect_ident_or_kw("section name")?;
+        // `A#2` lexes as a pitch literal; in section position it is occurrence 2 of `A`.
+        self.consume_trivia();
+        if let Some((SyntaxKind::PitchLit, text, start, end)) = self.scan_normal_at(self.pos)
+            && text.len() == 3
+            && text.as_bytes()[1] == b'#'
+        {
+            self.pos = end;
+            let name_tok = self.push_token(SyntaxKind::Ident, start, start + 1);
+            self.push_token(SyntaxKind::Hash, start + 1, start + 2);
+            let num_tok = self.push_token(SyntaxKind::IntLit, start + 2, end);
+            let occurrence = self.parse_count(&num_tok, "section occurrence");
+            return Some(SectionRef {
+                name: name_tok.text,
+                occurrence,
+                span: ByteSpan {
+                    start: start as u32,
+                    end: end as u32,
+                },
+            });
+        }
+        let name = self.expect_binding_name("section name")?;
         let mut end = name.span.end;
         let occurrence = if self.eat_normal(SyntaxKind::Hash).is_some() {
             let num_tok = self.expect_normal(SyntaxKind::IntLit, "section occurrence number")?;
             end = num_tok.span.end;
-            num_tok.text.parse::<u32>().ok()
+            self.parse_count(&num_tok, "section occurrence")
         } else {
             None
         };
@@ -930,19 +1479,58 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses a positive count (repeat, bar count, bar number, occurrence). Zero and values
+    /// that do not fit are E0138 rather than a silent default.
+    fn parse_count(&mut self, tok: &SyntaxToken, what: &str) -> Option<u32> {
+        match tok.text.replace('_', "").parse::<u32>() {
+            Ok(0) => {
+                self.error("E0138", tok.span, format!("{what} must be at least 1, found `0`"));
+                None
+            }
+            Ok(n) => Some(n),
+            Err(_) => {
+                self.error(
+                    "E0138",
+                    tok.span,
+                    format!("{what} `{}` is out of range", tok.text),
+                );
+                None
+            }
+        }
+    }
+
     fn parse_meter_value(&mut self) -> Option<Meter> {
         let num_tok = self.expect_normal(SyntaxKind::IntLit, "meter numerator")?;
         self.expect_normal(SyntaxKind::Slash, "`/`")?;
         let den_tok = self.expect_normal(SyntaxKind::IntLit, "meter denominator")?;
-        let beats = num_tok.text.parse::<u8>().unwrap_or(4);
-        let unit = den_tok.text.parse::<u8>().unwrap_or(4);
-        if unit == 0 || !unit.is_power_of_two() {
-            self.error(
-                "E0103",
-                den_tok.span,
-                format!("meter denominator `{unit}` must be a positive power of two"),
-            );
-        }
+        let beats = match num_tok.text.parse::<u8>() {
+            Ok(b) if b > 0 => b,
+            _ => {
+                self.error(
+                    "E0138",
+                    num_tok.span,
+                    format!(
+                        "meter numerator `{}` must be between 1 and 255",
+                        num_tok.text
+                    ),
+                );
+                4
+            }
+        };
+        let unit = match den_tok.text.parse::<u8>() {
+            Ok(u) if u > 0 && u.is_power_of_two() => u,
+            _ => {
+                self.error(
+                    "E0103",
+                    den_tok.span,
+                    format!(
+                        "meter denominator `{}` must be a positive power of two",
+                        den_tok.text
+                    ),
+                );
+                4
+            }
+        };
         Some(Meter { beats, unit })
     }
 
@@ -985,10 +1573,19 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let Some(tok) = self.expect_normal(SyntaxKind::IntLit, "bar number") {
-                    at_bar = tok.text.parse::<u32>().ok();
+                    at_bar = self.parse_count(&tok, "bar number");
                 }
-                if self.eat_normal(SyntaxKind::DotDot).is_some() {
-                    let _ = self.expect_normal(SyntaxKind::IntLit, "end bar number");
+                if let Some(dots) = self.eat_normal(SyntaxKind::DotDot) {
+                    let end_tok = self.expect_normal(SyntaxKind::IntLit, "end bar number");
+                    let end = end_tok.map_or(dots.span.end, |t| t.span.end);
+                    self.error(
+                        "E0139",
+                        ByteSpan {
+                            start: dots.span.start,
+                            end,
+                        },
+                        "a meter override starts at one bar and lasts to the end of the section; a bar range is not supported here, write `[bar N]`",
+                    );
                 }
                 self.expect_normal(SyntaxKind::RBracket, "`]`");
             } else if self.eat_normal(SyntaxKind::At).is_some() {
@@ -1141,7 +1738,7 @@ impl<'a> Parser<'a> {
             let Some((kind, _, _, after_name)) = self.peek_normal() else {
                 break;
             };
-            if kind != SyntaxKind::Ident && !kind.is_keyword() {
+            if kind != SyntaxKind::Ident && kind != SyntaxKind::PitchLit && !kind.is_keyword() {
                 break;
             }
             // Peek after the identifier to verify `:` follows
@@ -1163,10 +1760,12 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
-            let section = self.expect_ident_or_kw("section name")?;
+            let section = self.expect_binding_name("section name")?;
             self.expect_normal(SyntaxKind::Colon, "`:`")?;
             let bars_tok = self.expect_normal(SyntaxKind::IntLit, "bar count")?;
-            let bars = bars_tok.text.parse::<u32>().unwrap_or(4);
+            // On an invalid count (already reported) keep the section so later references to
+            // it do not cascade into unknown-section errors.
+            let bars = self.parse_count(&bars_tok, "bar count").unwrap_or(1);
             let span = ByteSpan {
                 start: section.span.start,
                 end: bars_tok.span.end,
@@ -1202,7 +1801,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_harmony_bars(&mut self) -> Option<(Vec<HarmonyBar>, u32)> {
-        let braced = self.eat_normal(SyntaxKind::LBrace).is_some();
+        let open = self.eat_normal(SyntaxKind::LBrace);
+        let braced = open.is_some();
         self.expect_normal(SyntaxKind::Pipe, "`|` to begin harmony bars")?;
         let mut bars = Vec::new();
         loop {
@@ -1214,7 +1814,9 @@ impl<'a> Parser<'a> {
             if self.is_eof() {
                 break;
             }
-            if braced && self.peek_normal_kind() == Some(SyntaxKind::RBrace) {
+            if braced
+                && (self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.at_column0_decl(false))
+            {
                 break;
             }
             if !braced && self.peek_is_newline_before_token() {
@@ -1310,12 +1912,12 @@ impl<'a> Parser<'a> {
         }
         let repeat = if self.eat_normal(SyntaxKind::Star).is_some() {
             let tok = self.expect_normal(SyntaxKind::IntLit, "repeat count")?;
-            tok.text.parse::<u32>().unwrap_or(1)
+            self.parse_count(&tok, "repeat count").unwrap_or(1)
         } else {
             1
         };
-        if braced {
-            self.expect_normal(SyntaxKind::RBrace, "`}`");
+        if let Some(open) = &open {
+            self.expect_closer(SyntaxKind::RBrace, open);
         }
         Some((bars, repeat))
     }
@@ -1328,7 +1930,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::NodeStmt);
         self.bump_normal(); // node
-        let name = self.expect_ident_or_kw("node identifier")?;
+        let name = self.expect_binding_name("node identifier")?;
         self.expect_normal(SyntaxKind::Eq, "`=`")?;
         let value = self.parse_expr()?;
         self.eat_normal(SyntaxKind::Semi);
@@ -1340,7 +1942,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::PatchDecl);
         self.bump_normal(); // patch
-        let name = self.expect_ident_or_kw("patch name")?;
+        let name = self.expect_binding_name("patch name")?;
         let params = self.parse_param_list();
         let kind = if self.eat_normal(SyntaxKind::Colon).is_some() {
             let k_ident = self.expect_ident_or_kw("`Instrument` or `Fx`")?;
@@ -1359,7 +1961,7 @@ impl<'a> Parser<'a> {
         } else {
             PatchKind::Instrument
         };
-        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
         let (stmts, tail) = self.parse_block_contents();
         let mut out_expr = tail.map(|b| *b);
         for s in &stmts {
@@ -1367,7 +1969,7 @@ impl<'a> Parser<'a> {
                 out_expr = Some(e.clone());
             }
         }
-        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(PatchDecl {
             is_pub,
@@ -1397,30 +1999,75 @@ impl<'a> Parser<'a> {
                 let mut mode = VocalMode::Melody;
                 if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
                     let args = self.parse_call_args();
+                    let mut seen_voice = false;
+                    let mut seen_mode = false;
+                    let mut positional = 0usize;
                     for arg in args {
-                        match arg.name.as_ref().map(|i| i.name.as_str()) {
-                            Some("voice") => {
-                                if let ExprKind::StringLit(s) = arg.value.kind {
-                                    voice = s;
-                                }
-                            }
-                            Some("mode") => {
-                                if let ExprKind::Ident(m) = arg.value.kind {
-                                    mode = match m.as_str() {
-                                        "Melody" => VocalMode::Melody,
-                                        "Rap" => VocalMode::Rap,
-                                        "Spoken" => VocalMode::Spoken,
-                                        "Choir" => VocalMode::Choir,
-                                        _ => VocalMode::Melody,
-                                    };
-                                }
-                            }
+                        let slot = match arg.name.as_ref().map(|i| i.name.as_str()) {
+                            Some("voice") => "voice",
+                            Some("mode") => "mode",
                             None => {
-                                if let ExprKind::StringLit(s) = arg.value.kind {
-                                    voice = s;
+                                positional += 1;
+                                if positional == 1 {
+                                    "voice"
+                                } else {
+                                    self.error(
+                                        "E0137",
+                                        arg.span,
+                                        "`Vocal(...)` takes one positional argument, the voice name",
+                                    );
+                                    continue;
                                 }
                             }
-                            _ => {}
+                            Some(other) => {
+                                self.error(
+                                    "E0137",
+                                    arg.name.as_ref().map_or(arg.span, |n| n.span),
+                                    format!(
+                                        "unknown `Vocal(...)` argument `{other}`; expected `voice` or `mode`"
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
+                        let seen = if slot == "voice" {
+                            &mut seen_voice
+                        } else {
+                            &mut seen_mode
+                        };
+                        if std::mem::replace(seen, true) {
+                            self.error(
+                                "E0137",
+                                arg.span,
+                                format!("`Vocal(...)` argument `{slot}` is given twice"),
+                            );
+                            continue;
+                        }
+                        match (slot, arg.value.kind) {
+                            ("voice", ExprKind::StringLit(s)) => voice = s,
+                            ("voice", _) => self.error(
+                                "E0137",
+                                arg.value.span,
+                                "`Vocal(...)` voice must be a string literal, for example `voice = \"alto\"`",
+                            ),
+                            (_, ExprKind::Ident(m)) => match m.as_str() {
+                                "Melody" => mode = VocalMode::Melody,
+                                "Rap" => mode = VocalMode::Rap,
+                                "Spoken" => mode = VocalMode::Spoken,
+                                "Choir" => mode = VocalMode::Choir,
+                                other => self.error(
+                                    "E0137",
+                                    arg.value.span,
+                                    format!(
+                                        "unknown vocal mode `{other}`; expected Melody, Rap, Spoken, or Choir"
+                                    ),
+                                ),
+                            },
+                            (_, _) => self.error(
+                                "E0137",
+                                arg.value.span,
+                                "vocal mode must be one of Melody, Rap, Spoken, or Choir",
+                            ),
                         }
                     }
                 }
@@ -1441,7 +2088,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::PartDecl);
         self.bump_normal(); // part
-        let name = self.expect_ident_or_kw("part name")?;
+        let name = self.expect_binding_name("part name")?;
         let section = if self.eat_normal(SyntaxKind::KwIn).is_some() {
             self.parse_section_ref()
         } else {
@@ -1463,6 +2110,7 @@ impl<'a> Parser<'a> {
                     score: None,
                     drums: None,
                     lyrics: None,
+                    lyrics_expr: None,
                     modifiers: Vec::new(),
                     span: empty_span,
                 },
@@ -1493,9 +2141,11 @@ impl<'a> Parser<'a> {
         self.expect_normal(SyntaxKind::DotDot, "`..`")?;
         let end_tok = self.expect_normal(SyntaxKind::IntLit, "end bar number")?;
         let close = self.expect_normal(SyntaxKind::RBracket, "`]`")?;
+        let start_bar = self.parse_count(&start_tok, "start bar number")?;
+        let end_bar = self.parse_count(&end_tok, "end bar number")?;
         Some(BarRange {
-            start_bar: start_tok.text.parse().unwrap_or(1),
-            end_bar: end_tok.text.parse().unwrap_or(1),
+            start_bar,
+            end_bar,
             span: ByteSpan {
                 start: open.span.start,
                 end: close.span.end,
@@ -1509,7 +2159,7 @@ impl<'a> Parser<'a> {
         self.bump_normal(); // override
         let section = self.parse_section_ref()?;
         self.expect_normal(SyntaxKind::Slash, "`/`")?;
-        let part = self.expect_ident_or_kw("part name")?;
+        let part = self.expect_binding_name("part name")?;
         let bars = self.parse_bar_range_brackets();
         let body = self.parse_part_body()?;
         let span = self.finish_node();
@@ -1523,47 +2173,101 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_part_body(&mut self) -> Option<PartBody> {
+        self.with_nl(true, Self::parse_part_body_inner)
+    }
+
+    fn parse_part_body_inner(&mut self) -> Option<PartBody> {
         self.consume_trivia();
         self.start_node(SyntaxKind::Block);
-        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
         let mut local_meter = None;
         let mut local_harmony = None;
         let mut score = None;
         let mut drums = None;
         let mut lyrics = None;
+        let mut lyrics_expr = None;
         let mut modifiers = Vec::new();
+        // First occurrence of each single-use clause, to diagnose a second one.
+        let mut seen: Vec<(SyntaxKind, ByteSpan)> = Vec::new();
 
-        loop {
-            if self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.peek_normal().is_none() {
+        while let Some((kind, text, start, end)) = self.peek_normal() {
+            if kind == SyntaxKind::RBrace {
+                break;
+            }
+            if !is_part_body_clause(kind) && self.at_column0_decl(false) {
                 break;
             }
             let before = self.pos;
-            match self.peek_normal_kind() {
-                Some(SyntaxKind::KwMeter) => {
-                    self.bump_normal();
-                    local_meter = self.parse_meter_value();
+            let diags_before = self.diagnostics.len();
+            let stack_depth = self.stack.len();
+            let clause_span = ByteSpan {
+                start: start as u32,
+                end: end as u32,
+            };
+            if kind != SyntaxKind::KwWith && is_part_body_clause(kind) {
+                if let Some((_, first)) = seen.iter().find(|(k, _)| *k == kind) {
+                    let line = self.line_of(first.start as usize);
+                    self.error(
+                        "E0136",
+                        clause_span,
+                        format!(
+                            "duplicate `{text}` clause in part body; the first one is on line {line}"
+                        ),
+                    );
+                } else {
+                    seen.push((kind, clause_span));
                 }
-                Some(SyntaxKind::KwHarmony) => {
+            }
+            let first_of_kind = seen.iter().any(|(k, s)| *k == kind && *s == clause_span);
+            match kind {
+                SyntaxKind::KwMeter => {
+                    self.bump_normal();
+                    let m = self.parse_meter_value();
+                    if first_of_kind {
+                        local_meter = m;
+                    }
+                }
+                SyntaxKind::KwHarmony => {
                     self.bump_normal();
                     self.eat_normal(SyntaxKind::Eq);
-                    local_harmony = self.parse_harmony_bars();
+                    let h = self.parse_harmony_bars();
+                    if first_of_kind {
+                        local_harmony = h;
+                    }
                 }
-                Some(SyntaxKind::KwScore) => {
-                    score = self.parse_score_block();
+                SyntaxKind::KwScore => {
+                    let s = self.parse_score_block();
+                    if first_of_kind {
+                        score = s;
+                    }
                 }
-                Some(SyntaxKind::KwDrums) => {
-                    drums = self.parse_drums_block();
+                SyntaxKind::KwDrums => {
+                    let d = self.parse_drums_block();
+                    if first_of_kind {
+                        drums = d;
+                    }
                 }
-                Some(SyntaxKind::KwLyrics) => {
+                SyntaxKind::KwLyrics => {
                     self.consume_trivia();
                     self.start_node(SyntaxKind::LyricsClause);
                     self.bump_normal();
-                    if let Some((text, sp)) = self.expect_string_lit() {
-                        lyrics = Some((text, sp));
+                    // `lyrics` takes any string expression; a plain literal is also kept as
+                    // text so it can be aligned without evaluation.
+                    let expr = match self.parse_multiline_lyrics_literal() {
+                        Some(lit) => Some(lit),
+                        None => self.parse_expr(),
+                    };
+                    if let Some(expr) = expr
+                        && first_of_kind
+                    {
+                        match &expr.kind {
+                            ExprKind::StringLit(s) => lyrics = Some((s.clone(), expr.span)),
+                            _ => lyrics_expr = Some(expr),
+                        }
                     }
                     self.finish_node();
                 }
-                Some(SyntaxKind::KwWith) => {
+                SyntaxKind::KwWith => {
                     self.consume_trivia();
                     self.start_node(SyntaxKind::WithClause);
                     self.bump_normal();
@@ -1577,21 +2281,24 @@ impl<'a> Parser<'a> {
                     }
                     self.finish_node();
                 }
+                _ if (!seen.is_empty() || !modifiers.is_empty())
+                    && self.report_leading_operator(kind, text, start, end) => {}
                 _ => {
-                    if let Some(tok) = self.bump_normal() {
-                        self.error(
-                            "E0109",
-                            tok.span,
-                            format!("unexpected `{}` inside part body", tok.text),
-                        );
-                    }
+                    self.error(
+                        "E0109",
+                        clause_span,
+                        format!(
+                            "unexpected `{text}` inside part body; expected `score`, `drums`, `lyrics`, `with`, `meter`, or `harmony`"
+                        ),
+                    );
                 }
             }
-            if self.pos == before {
-                self.bump_normal();
+            self.unwind_to(stack_depth);
+            if self.diagnostics.len() > diags_before || self.pos == before {
+                self.sync_statement(self.pos == before, true);
             }
         }
-        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(PartBody {
             local_meter,
@@ -1599,8 +2306,36 @@ impl<'a> Parser<'a> {
             score,
             drums,
             lyrics,
+            lyrics_expr,
             modifiers,
             span,
+        })
+    }
+
+    /// A string literal written directly after `lyrics` may span lines, so a song's text can
+    /// be laid out a line per phrase. Elsewhere a string ends at its line (E0130). Returns
+    /// `None`, consuming nothing, when the next token is not such a literal or the literal
+    /// is never closed; the caller then parses (and reports) it as an ordinary expression.
+    fn parse_multiline_lyrics_literal(&mut self) -> Option<Expr> {
+        let (kind, text, start, _) = self.peek_normal()?;
+        if kind != SyntaxKind::StringLit || string_lit_terminated(text) {
+            return None;
+        }
+        let bytes = self.src.as_bytes();
+        let mut i = start + 1;
+        let end = loop {
+            match bytes.get(i)? {
+                b'\\' => i += 2,
+                b'"' => break i + 1,
+                _ => i += 1,
+            }
+        };
+        self.consume_trivia();
+        self.pos = end;
+        let tok = self.push_token(SyntaxKind::StringLit, start, end);
+        Some(Expr {
+            kind: ExprKind::StringLit(unquote_string(&tok.text)),
+            span: tok.span,
         })
     }
 
@@ -1609,14 +2344,21 @@ impl<'a> Parser<'a> {
     // ========================================================================
 
     fn parse_score_block(&mut self) -> Option<ScoreBlock> {
+        let saved = std::mem::replace(&mut self.modal_errors_left, MODAL_ERROR_LIMIT);
+        let out = self.parse_score_block_inner();
+        self.modal_errors_left = saved;
+        out
+    }
+
+    fn parse_score_block_inner(&mut self) -> Option<ScoreBlock> {
         self.consume_trivia();
         self.start_node(SyntaxKind::ScoreBlock);
         self.bump_normal(); // score
-        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
         let mut segments = Vec::new();
         loop {
             self.consume_trivia();
-            if self.is_eof() || self.remaining().starts_with('}') {
+            if self.is_eof() || self.remaining().starts_with('}') || self.at_column0_decl(false) {
                 break;
             }
             let seg_start = self.pos as u32;
@@ -1631,6 +2373,7 @@ impl<'a> Parser<'a> {
                 if self.is_eof()
                     || self.remaining().starts_with('}')
                     || self.remaining().starts_with('*')
+                    || self.at_column0_decl(false)
                 {
                     break;
                 }
@@ -1660,7 +2403,7 @@ impl<'a> Parser<'a> {
             }
             let repeat = if self.eat_normal(SyntaxKind::Star).is_some() {
                 self.expect_normal(SyntaxKind::IntLit, "bar repeat count")
-                    .and_then(|t| t.text.parse::<u32>().ok())
+                    .and_then(|t| self.parse_count(&t, "bar repeat count"))
                     .unwrap_or(1)
             } else {
                 1
@@ -1677,7 +2420,7 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(ScoreBlock { segments, span })
     }
@@ -1696,6 +2439,9 @@ impl<'a> Parser<'a> {
             }
             if rem.starts_with('\n') || rem.starts_with("\r\n") {
                 self.consume_trivia();
+                if self.at_column0_decl(false) {
+                    break;
+                }
                 continue;
             }
             if rem.starts_with('|') {
@@ -1776,18 +2522,31 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.pos == before {
-                let s = self.pos;
-                self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
-                let tok = self.push_token(SyntaxKind::ErrorToken, s, self.pos);
-                self.error(
+                let tok = self.consume_error_run();
+                self.modal_error(
                     "E0110",
                     tok.span,
-                    format!("unexpected token `{}` inside `score` block", tok.text),
+                    format!("unexpected `{}` inside `score` block", tok.text),
                 );
             }
         }
         let span = self.finish_node();
         ScoreBar { items, span }
+    }
+
+    /// Consumes one malformed word in a modal block (at least one character, then up to the
+    /// next space or structural delimiter) as a single error token, so one typo gives one
+    /// diagnostic instead of one per character.
+    fn consume_error_run(&mut self) -> SyntaxToken {
+        let s = self.pos;
+        self.pos += self.remaining().chars().next().map_or(1, |c| c.len_utf8());
+        while let Some(c) = self.remaining().chars().next() {
+            if c.is_whitespace() || matches!(c, '|' | '}' | ']' | '[' | '(' | ')' | '"') {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+        self.push_token(SyntaxKind::ErrorToken, s, self.pos)
     }
 
     fn parse_score_chord(&mut self) -> Option<ScoreItem> {
@@ -1799,16 +2558,17 @@ impl<'a> Parser<'a> {
         loop {
             self.consume_inline_trivia();
             let rem = self.remaining();
-            if rem.is_empty() || rem.starts_with(']') || rem.starts_with('|') || rem.starts_with('}') {
+            if rem.is_empty()
+                || rem.starts_with([']', '|', '}', '\n'])
+                || rem.starts_with("\r\n")
+            {
                 break;
             }
             if let Some(gp) = self.parse_gliding_pitch() {
                 pitches.push(gp);
             } else {
-                let err_s = self.pos;
-                self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
-                let tok = self.push_token(SyntaxKind::ErrorToken, err_s, self.pos);
-                self.error(
+                let tok = self.consume_error_run();
+                self.modal_error(
                     "E0110",
                     tok.span,
                     format!("unexpected `{}` inside chord `[...]`", tok.text),
@@ -1821,7 +2581,7 @@ impl<'a> Parser<'a> {
             self.push_token(SyntaxKind::RBracket, cs, self.pos);
         } else {
             let p = self.pos as u32;
-            self.error("E0110", ByteSpan { start: p, end: p }, "expected `]` to close chord");
+            self.modal_error("E0110", ByteSpan { start: p, end: p }, "expected `]` to close chord");
         }
         let duration = self.try_parse_duration();
         let (slur_start, slur_end, annotations) = self.parse_post_note_modifiers();
@@ -1894,7 +2654,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.pos == name_start {
-            self.error(
+            self.modal_error(
                 "E0111",
                 ByteSpan {
                     start: at_start as u32,
@@ -1960,7 +2720,7 @@ impl<'a> Parser<'a> {
             to = self.parse_pitch_atom();
             if to.is_none() {
                 let p = self.pos as u32;
-                self.error(
+                self.modal_error(
                     "E0110",
                     ByteSpan { start: p, end: p },
                     "expected target pitch after `~>`",
@@ -2020,8 +2780,10 @@ impl<'a> Parser<'a> {
             if i == deg_start {
                 return None;
             }
-            let degree = rem[deg_start..i].parse::<i8>().unwrap_or(1);
-            let mut octave: i8 = 4;
+            let degree_text = &rem[deg_start..i];
+            let degree = degree_text.parse::<i8>().ok();
+            let mut octave: Option<i8> = Some(4);
+            let mut octave_text = None;
             if rem.as_bytes().get(i) == Some(&b'_') {
                 let oct_start = i + 1;
                 let mut j = oct_start;
@@ -2032,12 +2794,32 @@ impl<'a> Parser<'a> {
                     j += 1;
                 }
                 if j > oct_start {
-                    octave = rem[oct_start..j].parse::<i8>().unwrap_or(4);
+                    octave_text = Some(&rem[oct_start..j]);
+                    octave = rem[oct_start..j]
+                        .parse::<i8>()
+                        .ok()
+                        .filter(|o| (-2..=10).contains(o));
                     i = j;
                 }
             }
             self.pos += i;
             let tok = self.push_token(SyntaxKind::DegreeLit, s, self.pos);
+            // An unreadable degree or octave is reported rather than replaced by a default.
+            if degree.is_none() {
+                self.modal_error(
+                    "E0138",
+                    tok.span,
+                    format!("chord degree `{degree_text}` is out of range"),
+                );
+            }
+            if let (None, Some(text)) = (octave, octave_text) {
+                self.modal_error(
+                    "E0138",
+                    tok.span,
+                    format!("octave `{text}` is out of range; expected -2 to 10"),
+                );
+            }
+            let (degree, octave) = (degree.unwrap_or(1), octave.unwrap_or(4));
             return Some(PitchAtom::ChordDegree {
                 degree,
                 accidental,
@@ -2049,9 +2831,10 @@ impl<'a> Parser<'a> {
         // Scientific pitch: `[a-gA-G][#b]?-?[0-9]`
         if let Some(len) = scan_any_pitch_lit(rem) {
             let text = rem[..len].to_owned();
-            if let Some(midi) = parse_scientific_pitch(&text) {
+            if let Some(number) = spelled_pitch_number(&text) {
                 self.pos += len;
                 let tok = self.push_token(SyntaxKind::PitchLit, s, self.pos);
+                let midi = self.checked_midi(number, &text, tok.span);
                 return Some(PitchAtom::Scientific {
                     text,
                     midi,
@@ -2073,6 +2856,9 @@ impl<'a> Parser<'a> {
         if bytes.is_empty() {
             return None;
         }
+        // Digit runs (byte ranges within `rem`) still to be read as positive counts; reported
+        // with E0138 when zero, missing or too large instead of silently becoming 1.
+        let mut numbers: Vec<(&str, (usize, usize))> = Vec::new();
         let (mut numer, mut denom): (i64, i64) = match bytes[0] {
             b'w' => {
                 i = 1;
@@ -2102,18 +2888,17 @@ impl<'a> Parser<'a> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n = rem[..i].parse::<i64>().unwrap_or(1);
+                let n = (0, i);
                 if bytes.get(i) == Some(&b'/') {
                     i += 1;
                     let d_start = i;
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
-                    let d = rem[d_start..i].parse::<i64>().unwrap_or(1).max(1);
-                    (n, d)
-                } else {
-                    (n, 1)
+                    numbers.push(("duration denominator", (d_start, i)));
                 }
+                numbers.push(("duration", n));
+                (1, 1)
             }
             _ => return None,
         };
@@ -2134,13 +2919,32 @@ impl<'a> Parser<'a> {
                 j += 1;
             }
             if j > i + 1 {
-                let div = rem[i + 1..j].parse::<i64>().unwrap_or(1).max(1);
-                denom *= div;
+                numbers.push(("tuplet divisor", (i + 1, j)));
                 i = j;
             }
         }
         self.pos = s + 1 + i;
         let tok = self.push_token(SyntaxKind::DurationLit, s, self.pos);
+        for (what, (a, b)) in numbers {
+            let text = &rem[a..b];
+            let value = match text.parse::<u16>() {
+                Ok(0) => None,
+                Ok(v) => Some(i64::from(v)),
+                Err(_) => None,
+            };
+            match (what, value) {
+                ("duration", Some(v)) => numer *= v,
+                ("duration denominator" | "tuplet divisor", Some(v)) => denom *= v,
+                _ => {
+                    let found = if text.is_empty() { "nothing" } else { text };
+                    self.modal_error(
+                        "E0138",
+                        tok.span,
+                        format!("{what} must be a whole number from 1 to 65535, found `{found}`"),
+                    );
+                }
+            }
+        }
         Some(DurationSpec {
             beats_numer: numer,
             beats_denom: denom,
@@ -2154,14 +2958,21 @@ impl<'a> Parser<'a> {
     // ========================================================================
 
     fn parse_drums_block(&mut self) -> Option<DrumsBlock> {
+        let saved = std::mem::replace(&mut self.modal_errors_left, MODAL_ERROR_LIMIT);
+        let out = self.parse_drums_block_inner();
+        self.modal_errors_left = saved;
+        out
+    }
+
+    fn parse_drums_block_inner(&mut self) -> Option<DrumsBlock> {
         self.consume_trivia();
         self.start_node(SyntaxKind::DrumsBlock);
         self.bump_normal(); // drums
-        self.expect_normal(SyntaxKind::LBrace, "`{`")?;
+        let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
         let mut groups = Vec::new();
         loop {
             self.consume_trivia();
-            if self.is_eof() || self.remaining().starts_with('}') {
+            if self.is_eof() || self.remaining().starts_with('}') || self.at_column0_decl(false) {
                 break;
             }
             let group_start = self.pos as u32;
@@ -2171,6 +2982,7 @@ impl<'a> Parser<'a> {
                 if self.is_eof()
                     || self.remaining().starts_with('}')
                     || self.remaining().starts_with('*')
+                    || self.at_column0_decl(false)
                 {
                     break;
                 }
@@ -2197,7 +3009,7 @@ impl<'a> Parser<'a> {
             }
             let repeat = if self.eat_normal(SyntaxKind::Star).is_some() {
                 self.expect_normal(SyntaxKind::IntLit, "drum repeat count")
-                    .and_then(|t| t.text.parse::<u32>().ok())
+                    .and_then(|t| self.parse_count(&t, "drum repeat count"))
                     .unwrap_or(1)
             } else {
                 1
@@ -2216,7 +3028,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(DrumsBlock { groups, span })
     }
@@ -2244,7 +3056,7 @@ impl<'a> Parser<'a> {
             self.push_token(SyntaxKind::Colon, cs, self.pos);
         } else {
             let p = self.pos as u32;
-            self.error("E0112", ByteSpan { start: p, end: p }, "expected `:` after drum lane name");
+            self.modal_error("E0112", ByteSpan { start: p, end: p }, "expected `:` after drum lane name");
         }
         let mut steps = Vec::new();
         loop {
@@ -2277,7 +3089,7 @@ impl<'a> Parser<'a> {
                 let ss = self.pos;
                 self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
                 let tok = self.push_token(SyntaxKind::ErrorToken, ss, self.pos);
-                self.error(
+                self.modal_error(
                     "E0112",
                     tok.span,
                     format!("invalid drum step `{}`; expected x, X, o, g, or .", tok.text),
@@ -2342,7 +3154,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::TrackDecl);
         self.bump_normal(); // track
-        let name = self.expect_ident_or_kw("track name")?;
+        let name = self.expect_binding_name("track name")?;
         self.expect_normal(SyntaxKind::Eq, "`=`")?;
 
         let mut stages = Vec::new();
@@ -2443,7 +3255,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::BusDecl);
         self.bump_normal(); // bus
-        let name = self.expect_ident_or_kw("bus name")?;
+        let name = self.expect_binding_name("bus name")?;
         self.expect_normal(SyntaxKind::Eq, "`=`")?;
 
         let mut stages = Vec::new();
@@ -2647,7 +3459,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let args = if self.peek_normal_kind() == Some(SyntaxKind::LParen) {
-                self.parse_call_args()
+                self.parse_check_rule_args()
             } else {
                 Vec::new()
             };
@@ -2697,11 +3509,24 @@ impl<'a> Parser<'a> {
         self.start_node(SyntaxKind::Interpolation);
         let s = self.pos;
         self.pos += 2; // #{
-        self.push_token(SyntaxKind::HashLBrace, s, self.pos);
-        let expr = self.parse_expr()?;
-        self.expect_normal(SyntaxKind::RBrace, "`}` to close `#{...}` interpolation");
+        let open = self.push_token(SyntaxKind::HashLBrace, s, self.pos);
+        let expr = self.with_nl(false, Self::parse_expr);
+        if expr.is_some() {
+            self.expect_closer(SyntaxKind::RBrace, &open);
+        } else {
+            // Already reported; skip the rest of the interpolation on this line.
+            while let Some((kind, _, _, _)) = self.peek_normal() {
+                if self.peek_is_newline_before_token() {
+                    break;
+                }
+                self.bump_normal();
+                if kind == SyntaxKind::RBrace {
+                    break;
+                }
+            }
+        }
         self.finish_node();
-        Some(expr)
+        expr
     }
 
     /// Parses a single pipeline stage (stops before `->` and `@`).
@@ -2710,12 +3535,45 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Option<Expr> {
-        self.parse_send_expr()
+        self.nested(Self::parse_send_expr)
+    }
+
+    /// Runs one level of expression nesting under the depth guard, and closes any CST nodes
+    /// a failed sub-parse left open so later items are not nested under it.
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Option<Expr>) -> Option<Expr> {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            if !self.too_deep {
+                let p = self.peek_non_trivia_pos();
+                let end = self.peek_normal().map_or(p, |(_, _, _, e)| e);
+                self.error(
+                    "E0140",
+                    ByteSpan {
+                        start: p as u32,
+                        end: end as u32,
+                    },
+                    format!("expression nesting is deeper than {MAX_EXPR_DEPTH} levels"),
+                );
+                self.too_deep = true;
+            }
+            return None;
+        }
+        self.expr_depth += 1;
+        let stack_depth = self.stack.len();
+        let out = f(self);
+        self.unwind_to(stack_depth);
+        self.expr_depth -= 1;
+        out
+    }
+
+    fn unwind_to(&mut self, depth: usize) {
+        while self.stack.len() > depth {
+            self.finish_node();
+        }
     }
 
     fn parse_send_expr(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_range_expr()?;
-        if self.eat_normal(SyntaxKind::At).is_some() {
+        if self.eat_infix(SyntaxKind::At) {
             let rhs = self.parse_range_expr()?;
             let span = ByteSpan {
                 start: lhs.span.start,
@@ -2734,20 +3592,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_range_expr(&mut self) -> Option<Expr> {
-        // Prefix comparison in gate rules: `< -1.0dBTP`, `> 0.95`
-        if let Some(op) = match self.peek_normal_kind() {
-            Some(SyntaxKind::Lt) => Some(BinaryOp::Lt),
-            Some(SyntaxKind::LtEq) => Some(BinaryOp::LtEq),
-            Some(SyntaxKind::Gt) => Some(BinaryOp::Gt),
-            Some(SyntaxKind::GtEq) => Some(BinaryOp::GtEq),
-            _ => None,
-        } {
+        // A prefix comparison (`< -1.0dBTP`, `> 0.95`) is only meaningful as a check-rule
+        // argument (see `parse_arg_value`). Anywhere else it is reported, and still parsed
+        // so the rest of the expression does not cascade.
+        if let Some(op) = prefix_cmp_op(self.peek_normal_kind()) {
             let tok = self.bump_normal()?;
             let rhs = self.parse_or_expr()?;
             let span = ByteSpan {
                 start: tok.span.start,
                 end: rhs.span.end,
             };
+            self.error(
+                "E0135",
+                span,
+                format!(
+                    "a comparator such as `{} ...` is only valid as a check-rule argument, for example `check master: true_peak(< -1dBTP)`",
+                    tok.text
+                ),
+            );
             return Some(Expr {
                 kind: ExprKind::PrefixCmp {
                     op,
@@ -2757,7 +3619,7 @@ impl<'a> Parser<'a> {
             });
         }
         let mut lhs = self.parse_or_expr()?;
-        if self.eat_normal(SyntaxKind::DotDot).is_some() {
+        if self.eat_infix(SyntaxKind::DotDot) {
             let rhs = self.parse_or_expr()?;
             let span = ByteSpan {
                 start: lhs.span.start,
@@ -2791,7 +3653,7 @@ impl<'a> Parser<'a> {
 
     fn parse_or_expr(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_and_expr()?;
-        while self.eat_normal(SyntaxKind::PipePipe).is_some() {
+        while self.eat_infix(SyntaxKind::PipePipe) {
             let rhs = self.parse_and_expr()?;
             let span = ByteSpan {
                 start: lhs.span.start,
@@ -2811,7 +3673,7 @@ impl<'a> Parser<'a> {
 
     fn parse_and_expr(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_comparison_expr()?;
-        while self.eat_normal(SyntaxKind::AmpAmp).is_some() {
+        while self.eat_infix(SyntaxKind::AmpAmp) {
             let rhs = self.parse_comparison_expr()?;
             let span = ByteSpan {
                 start: lhs.span.start,
@@ -2831,7 +3693,7 @@ impl<'a> Parser<'a> {
 
     fn parse_comparison_expr(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_additive_expr()?;
-        while let Some(op) = match self.peek_normal_kind() {
+        while let Some(op) = match self.peek_infix_kind() {
             Some(SyntaxKind::EqEq) => Some(BinaryOp::Eq),
             Some(SyntaxKind::NotEq) => Some(BinaryOp::NotEq),
             Some(SyntaxKind::Lt) => Some(BinaryOp::Lt),
@@ -2860,7 +3722,7 @@ impl<'a> Parser<'a> {
 
     fn parse_additive_expr(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_mul_expr()?;
-        while let Some(op) = match self.peek_normal_kind() {
+        while let Some(op) = match self.peek_infix_kind() {
             Some(SyntaxKind::Plus) => Some(BinaryOp::Add),
             Some(SyntaxKind::Minus) => Some(BinaryOp::Sub),
             _ => None,
@@ -2885,7 +3747,7 @@ impl<'a> Parser<'a> {
 
     fn parse_mul_expr(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_unary_expr()?;
-        while let Some(op) = match self.peek_normal_kind() {
+        while let Some(op) = match self.peek_infix_kind() {
             Some(SyntaxKind::Star) => Some(BinaryOp::Mul),
             Some(SyntaxKind::Slash) => Some(BinaryOp::Div),
             Some(SyntaxKind::Percent) => Some(BinaryOp::Mod),
@@ -2910,6 +3772,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary_expr(&mut self) -> Option<Expr> {
+        if matches!(
+            self.peek_normal_kind(),
+            Some(SyntaxKind::Minus | SyntaxKind::Plus | SyntaxKind::Bang)
+        ) {
+            self.nested(Self::parse_unary_expr_inner)
+        } else {
+            self.parse_postfix_expr()
+        }
+    }
+
+    fn parse_unary_expr_inner(&mut self) -> Option<Expr> {
         match self.peek_normal_kind() {
             Some(SyntaxKind::Minus) => {
                 let tok = self.bump_normal()?;
@@ -2964,7 +3837,7 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_primary_expr()?;
         loop {
             if self.eat_normal(SyntaxKind::Dot).is_some() {
-                let field = self.expect_ident_or_kw("field name")?;
+                let field = self.expect_label("field name")?;
                 let span = ByteSpan {
                     start: expr.span.start,
                     end: field.span.end,
@@ -2994,9 +3867,13 @@ impl<'a> Parser<'a> {
             } else if !self.peek_is_newline_before_token()
                 && self.peek_normal_kind() == Some(SyntaxKind::LBracket)
             {
-                self.bump_normal(); // [
-                let index = self.parse_expr()?;
-                let close = self.expect_normal(SyntaxKind::RBracket, "`]`");
+                let open = self.bump_normal()?; // [
+                let (index, close) = self.with_nl(false, |p| {
+                    let index = p.parse_expr();
+                    let close = p.expect_closer(SyntaxKind::RBracket, &open);
+                    (index, close)
+                });
+                let index = index?;
                 let span = ByteSpan {
                     start: expr.span.start,
                     end: close.map_or(self.pos as u32, |c| c.span.end),
@@ -3016,13 +3893,46 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call_args(&mut self) -> Vec<CallArg> {
+        self.with_nl(false, Self::parse_call_args_inner)
+    }
+
+    /// Parses the argument list of a check rule, where an argument may be a prefix
+    /// comparator such as `< -1dBTP` or `> 0.95`.
+    fn parse_check_rule_args(&mut self) -> Vec<CallArg> {
+        self.allow_prefix_cmp = true;
+        self.parse_call_args()
+    }
+
+    /// One argument value; in a check-rule argument list a leading comparator makes a
+    /// `PrefixCmp`.
+    fn parse_arg_value(&mut self, allow_prefix_cmp: bool) -> Option<Expr> {
+        if allow_prefix_cmp && let Some(op) = prefix_cmp_op(self.peek_normal_kind()) {
+            let tok = self.bump_normal()?;
+            let rhs = self.parse_or_expr()?;
+            return Some(Expr {
+                span: ByteSpan {
+                    start: tok.span.start,
+                    end: rhs.span.end,
+                },
+                kind: ExprKind::PrefixCmp {
+                    op,
+                    rhs: Box::new(rhs),
+                },
+            });
+        }
+        self.parse_expr()
+    }
+
+    fn parse_call_args_inner(&mut self) -> Vec<CallArg> {
+        // Only this list's own arguments may be prefix comparators, not nested calls.
+        let allow_prefix_cmp = std::mem::take(&mut self.allow_prefix_cmp);
         let mut args = Vec::new();
         self.consume_trivia();
         self.start_node(SyntaxKind::ArgList);
-        if self.expect_normal(SyntaxKind::LParen, "`(`").is_none() {
+        let Some(open) = self.expect_normal(SyntaxKind::LParen, "`(`") else {
             self.finish_node();
             return args;
-        }
+        };
         loop {
             if self.peek_normal_kind() == Some(SyntaxKind::RParen) || self.peek_normal().is_none() {
                 break;
@@ -3031,7 +3941,7 @@ impl<'a> Parser<'a> {
             self.start_node(SyntaxKind::Arg);
             // Check for named argument `<ident> = <expr>`
             let named = if let Some((kind, _, _, after_ident)) = self.peek_normal() {
-                if kind == SyntaxKind::Ident || kind.is_keyword() {
+                if kind == SyntaxKind::Ident || kind == SyntaxKind::PitchLit || kind.is_keyword() {
                     let mut p = after_ident;
                     let bytes = self.src.as_bytes();
                     while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
@@ -3048,13 +3958,13 @@ impl<'a> Parser<'a> {
             };
 
             let arg = if named {
-                let name = self.expect_ident_or_kw("argument name");
+                let name = self.expect_label("argument name");
                 self.expect_normal(SyntaxKind::Eq, "`=`");
-                let value = self.parse_expr();
+                let value = self.parse_arg_value(allow_prefix_cmp);
                 let span = self.finish_node();
                 value.map(|v| CallArg { name, value: v, span })
             } else {
-                let value = self.parse_expr();
+                let value = self.parse_arg_value(allow_prefix_cmp);
                 let span = self.finish_node();
                 value.map(|v| CallArg {
                     name: None,
@@ -3090,13 +4000,24 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_normal(SyntaxKind::RParen, "`)`");
+        self.expect_closer(SyntaxKind::RParen, &open);
         self.finish_node();
         args
     }
 
     fn parse_primary_expr(&mut self) -> Option<Expr> {
-        let (kind, _, _, _) = self.peek_normal()?;
+        let Some((kind, _, _, _)) = self.peek_normal() else {
+            if self.eof_error_already_reported() {
+                return None;
+            }
+            let p = self.src.len() as u32;
+            self.error(
+                "E0114",
+                ByteSpan { start: p, end: p },
+                "expected expression, found end of file",
+            );
+            return None;
+        };
         match kind {
             SyntaxKind::IntLit | SyntaxKind::FloatLit => {
                 let tok = self.bump_normal()?;
@@ -3145,7 +4066,9 @@ impl<'a> Parser<'a> {
             }
             SyntaxKind::PitchLit => {
                 let tok = self.bump_normal()?;
-                let midi = parse_scientific_pitch(&tok.text).unwrap_or(60.0);
+                // The lexer only produces well-formed spellings, so the number always exists.
+                let number = spelled_pitch_number(&tok.text).unwrap_or(60);
+                let midi = self.checked_midi(number, &tok.text, tok.span);
                 Some(Expr {
                     kind: ExprKind::PitchLit {
                         text: tok.text,
@@ -3200,7 +4123,7 @@ impl<'a> Parser<'a> {
                 let body = if self.eat_normal(SyntaxKind::FatArrow).is_some() {
                     self.parse_expr()?
                 } else {
-                    self.parse_primary_expr()?
+                    self.nested(Self::parse_primary_expr)?
                 };
                 let span = self.finish_node();
                 Some(Expr {
@@ -3220,7 +4143,7 @@ impl<'a> Parser<'a> {
                     while self.peek_normal_kind() != Some(SyntaxKind::Pipe)
                         && self.peek_normal().is_some()
                     {
-                        let Some(name) = self.expect_ident_or_kw("lambda parameter") else {
+                        let Some(name) = self.expect_binding_name("lambda parameter") else {
                             break;
                         };
                         let ty = if self.eat_normal(SyntaxKind::Colon).is_some() {
@@ -3256,7 +4179,14 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            // Every contextual keyword (see `is_reserved_keyword`) is a name here.
             SyntaxKind::Ident
+            | SyntaxKind::KwPiece
+            | SyntaxKind::KwUse
+            | SyntaxKind::KwAsset
+            | SyntaxKind::KwPub
+            | SyntaxKind::KwOverride
+            | SyntaxKind::KwAutomate
             | SyntaxKind::KwGate
             | SyntaxKind::KwCheck
             | SyntaxKind::KwPickup
@@ -3282,92 +4212,15 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            SyntaxKind::LParen => {
-                let open = self.bump_normal()?;
-                let first = self.parse_expr()?;
-                if self.eat_normal(SyntaxKind::Comma).is_some() {
-                    let mut elems = vec![first];
-                    loop {
-                        if self.peek_normal_kind() == Some(SyntaxKind::RParen)
-                            || self.peek_normal().is_none()
-                        {
-                            break;
-                        }
-                        if let Some(el) = self.parse_expr() {
-                            elems.push(el);
-                        } else {
-                            break;
-                        }
-                        if self.eat_normal(SyntaxKind::Comma).is_none() {
-                            break;
-                        }
-                    }
-                    let close = self.expect_normal(SyntaxKind::RParen, "`)`");
-                    Some(Expr {
-                        kind: ExprKind::List(elems),
-                        span: ByteSpan {
-                            start: open.span.start,
-                            end: close.map_or(self.pos as u32, |c| c.span.end),
-                        },
-                    })
-                } else {
-                    let close = self.expect_normal(SyntaxKind::RParen, "`)`");
-                    Some(Expr {
-                        kind: first.kind,
-                        span: ByteSpan {
-                            start: open.span.start,
-                            end: close.map_or(first.span.end, |c| c.span.end),
-                        },
-                    })
-                }
-            }
-            SyntaxKind::LBracket => {
-                let open = self.bump_normal()?;
-                let mut elems = Vec::new();
-                loop {
-                    if self.peek_normal_kind() == Some(SyntaxKind::RBracket)
-                        || self.peek_normal().is_none()
-                    {
-                        break;
-                    }
-                    if let Some(dots) = self.eat_normal(SyntaxKind::DotDotDot) {
-                        if let Some(el) = self.parse_expr() {
-                            let span = ByteSpan {
-                                start: dots.span.start,
-                                end: el.span.end,
-                            };
-                            elems.push(Expr {
-                                kind: ExprKind::Spread(Box::new(el)),
-                                span,
-                            });
-                        } else {
-                            break;
-                        }
-                    } else if let Some(el) = self.parse_expr() {
-                        elems.push(el);
-                    } else {
-                        break;
-                    }
-                    if self.eat_normal(SyntaxKind::Comma).is_none() {
-                        break;
-                    }
-                }
-                let close = self.expect_normal(SyntaxKind::RBracket, "`]`");
-                Some(Expr {
-                    kind: ExprKind::List(elems),
-                    span: ByteSpan {
-                        start: open.span.start,
-                        end: close.map_or(self.pos as u32, |c| c.span.end),
-                    },
-                })
-            }
+            SyntaxKind::LParen => self.with_nl(false, Self::parse_paren_expr),
+            SyntaxKind::LBracket => self.with_nl(false, Self::parse_list_expr),
             SyntaxKind::LBrace => {
                 if self.looks_like_record_literal() {
                     self.parse_record_expr()
                 } else {
                     let open = self.bump_normal()?;
                     let (stmts, tail) = self.parse_block_contents();
-                    let close = self.expect_normal(SyntaxKind::RBrace, "`}`");
+                    let close = self.expect_closer(SyntaxKind::RBrace, &open);
                     Some(Expr {
                         kind: ExprKind::Block { stmts, tail },
                         span: ByteSpan {
@@ -3380,9 +4233,9 @@ impl<'a> Parser<'a> {
             SyntaxKind::KwIf => {
                 let tok = self.bump_normal()?;
                 let cond = self.parse_expr()?;
-                let then_branch = self.parse_primary_expr()?;
+                let then_branch = self.nested(Self::parse_primary_expr)?;
                 let else_branch = if self.eat_normal(SyntaxKind::KwElse).is_some() {
-                    self.parse_primary_expr().map(Box::new)
+                    self.nested(Self::parse_primary_expr).map(Box::new)
                 } else {
                     None
                 };
@@ -3402,15 +4255,105 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => {
-                let tok = self.bump_normal()?;
+                // Report without consuming: the enclosing construct's recovery decides how
+                // far to skip, so a closer or the next declaration is not swallowed here.
+                let (_, text, start, end) = self.peek_normal()?;
+                let found = if is_reserved_keyword(kind) {
+                    format!("reserved word `{text}`")
+                } else {
+                    format!("`{text}`")
+                };
                 self.error(
                     "E0114",
-                    tok.span,
-                    format!("expected expression, found `{}`", tok.text),
+                    ByteSpan {
+                        start: start as u32,
+                        end: end as u32,
+                    },
+                    format!("expected expression, found {found}"),
                 );
                 None
             }
         }
+    }
+
+    /// `( expr )` or a tuple-style list `(a, b, ...)`.
+    fn parse_paren_expr(&mut self) -> Option<Expr> {
+        let open = self.bump_normal()?;
+        let first = self.parse_expr()?;
+        if self.eat_normal(SyntaxKind::Comma).is_some() {
+            let mut elems = vec![first];
+            loop {
+                if self.peek_normal_kind() == Some(SyntaxKind::RParen) || self.peek_normal().is_none()
+                {
+                    break;
+                }
+                if let Some(el) = self.parse_expr() {
+                    elems.push(el);
+                } else {
+                    break;
+                }
+                if self.eat_normal(SyntaxKind::Comma).is_none() {
+                    break;
+                }
+            }
+            let close = self.expect_closer(SyntaxKind::RParen, &open);
+            Some(Expr {
+                kind: ExprKind::List(elems),
+                span: ByteSpan {
+                    start: open.span.start,
+                    end: close.map_or(self.pos as u32, |c| c.span.end),
+                },
+            })
+        } else {
+            let close = self.expect_closer(SyntaxKind::RParen, &open);
+            Some(Expr {
+                kind: first.kind,
+                span: ByteSpan {
+                    start: open.span.start,
+                    end: close.map_or(first.span.end, |c| c.span.end),
+                },
+            })
+        }
+    }
+
+    /// `[a, b, ...spread]`.
+    fn parse_list_expr(&mut self) -> Option<Expr> {
+        let open = self.bump_normal()?;
+        let mut elems = Vec::new();
+        loop {
+            if self.peek_normal_kind() == Some(SyntaxKind::RBracket) || self.peek_normal().is_none() {
+                break;
+            }
+            if let Some(dots) = self.eat_normal(SyntaxKind::DotDotDot) {
+                if let Some(el) = self.parse_expr() {
+                    let span = ByteSpan {
+                        start: dots.span.start,
+                        end: el.span.end,
+                    };
+                    elems.push(Expr {
+                        kind: ExprKind::Spread(Box::new(el)),
+                        span,
+                    });
+                } else {
+                    break;
+                }
+            } else if let Some(el) = self.parse_expr() {
+                elems.push(el);
+            } else {
+                break;
+            }
+            if self.eat_normal(SyntaxKind::Comma).is_none() {
+                break;
+            }
+        }
+        let close = self.expect_closer(SyntaxKind::RBracket, &open);
+        Some(Expr {
+            kind: ExprKind::List(elems),
+            span: ByteSpan {
+                start: open.span.start,
+                end: close.map_or(self.pos as u32, |c| c.span.end),
+            },
+        })
     }
 
     fn peek_non_trivia_from(&self, start: usize) -> usize {
@@ -3454,21 +4397,17 @@ impl<'a> Parser<'a> {
         let Some((k1, _, _, after_k1)) = self.scan_normal_at(first_pos) else {
             return false;
         };
+        // `{ <key> :` is always a record: no block statement starts with a word and a colon.
         match k1 {
             SyntaxKind::RBrace | SyntaxKind::DotDotDot => true,
-            SyntaxKind::StringLit | SyntaxKind::Ident => {
-                let p2 = self.peek_non_trivia_from(after_k1);
-                self.src.as_bytes().get(p2) == Some(&b':')
-            }
             k if k.is_keyword()
-                && !matches!(
+                || matches!(
                     k,
-                    SyntaxKind::KwLet
-                        | SyntaxKind::KwNode
-                        | SyntaxKind::KwOut
-                        | SyntaxKind::KwReturn
-                        | SyntaxKind::KwIf
-                        | SyntaxKind::KwElse
+                    SyntaxKind::StringLit
+                        | SyntaxKind::Ident
+                        | SyntaxKind::PitchLit
+                        | SyntaxKind::IntLit
+                        | SyntaxKind::FloatLit
                 ) =>
             {
                 let p2 = self.peek_non_trivia_from(after_k1);
@@ -3478,10 +4417,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// True when the next token is `{` immediately followed (past trivia) by `}`.
+    fn brace_is_empty(&self) -> bool {
+        let Some((_, _, _, after_brace)) = self.peek_normal() else {
+            return false;
+        };
+        let p = self.peek_non_trivia_from(after_brace);
+        self.src.as_bytes().get(p) == Some(&b'}')
+    }
+
     fn parse_record_expr(&mut self) -> Option<Expr> {
+        self.with_nl(false, Self::parse_record_expr_inner)
+    }
+
+    fn parse_record_expr_inner(&mut self) -> Option<Expr> {
         self.consume_trivia();
         self.start_node(SyntaxKind::RecordExpr);
-        self.bump_normal(); // {
+        let open = self.bump_normal()?; // {
         let mut entries = Vec::new();
         loop {
             if self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.peek_normal().is_none() {
@@ -3503,8 +4455,22 @@ impl<'a> Parser<'a> {
                         break;
                     };
                     (s, sp.start)
+                } else if matches!(
+                    self.peek_normal_kind(),
+                    Some(SyntaxKind::IntLit | SyntaxKind::FloatLit)
+                ) {
+                    let tok = self.bump_normal()?;
+                    self.error(
+                        "E0134",
+                        tok.span,
+                        format!(
+                            "record keys are names or strings; write `\"{}\"` for a numeric key",
+                            tok.text
+                        ),
+                    );
+                    (tok.text, tok.span.start)
                 } else {
-                    let Some(id) = self.expect_ident_or_kw("record field name") else {
+                    let Some(id) = self.expect_label("record key") else {
                         break;
                     };
                     (id.name, id.span.start)
@@ -3523,7 +4489,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_normal(SyntaxKind::RBrace, "`}`");
+        self.expect_closer(SyntaxKind::RBrace, &open);
         let span = self.finish_node();
         Some(Expr {
             kind: ExprKind::Record(entries),
@@ -3588,6 +4554,149 @@ fn keyword_kind(s: &str) -> Option<SyntaxKind> {
     }
 }
 
+fn prefix_cmp_op(kind: Option<SyntaxKind>) -> Option<BinaryOp> {
+    match kind {
+        Some(SyntaxKind::Lt) => Some(BinaryOp::Lt),
+        Some(SyntaxKind::LtEq) => Some(BinaryOp::LtEq),
+        Some(SyntaxKind::Gt) => Some(BinaryOp::Gt),
+        Some(SyntaxKind::GtEq) => Some(BinaryOp::GtEq),
+        _ => None,
+    }
+}
+
+/// Operators that can only appear between two operands, never at the start of an
+/// expression. (`-` and `+` are also unary; `<`, `>`, `<=`, `>=` also start a check-rule
+/// comparator, which is valid only inside an argument list.)
+fn is_infix_only(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::Star
+            | SyntaxKind::Slash
+            | SyntaxKind::Percent
+            | SyntaxKind::AmpAmp
+            | SyntaxKind::PipePipe
+            | SyntaxKind::EqEq
+            | SyntaxKind::NotEq
+            | SyntaxKind::Lt
+            | SyntaxKind::LtEq
+            | SyntaxKind::Gt
+            | SyntaxKind::GtEq
+            | SyntaxKind::DotDot
+            | SyntaxKind::At
+    )
+}
+
+fn bracket_delta(kind: SyntaxKind) -> i32 {
+    match kind {
+        SyntaxKind::LBrace | SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::HashLBrace => 1,
+        SyntaxKind::RBrace | SyntaxKind::RParen | SyntaxKind::RBracket => -1,
+        _ => 0,
+    }
+}
+
+fn is_part_body_clause(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::KwMeter
+            | SyntaxKind::KwHarmony
+            | SyntaxKind::KwScore
+            | SyntaxKind::KwDrums
+            | SyntaxKind::KwLyrics
+            | SyntaxKind::KwWith
+    )
+}
+
+/// The declaration keyword within edit distance 2 of a misspelled top-level word, if any.
+fn nearest_decl_keyword(word: &str) -> Option<&'static str> {
+    const DECLS: &[&str] = &[
+        "piece", "use", "pub", "asset", "let", "fn", "pickup", "tail", "meter", "tempo", "key",
+        "form", "harmony", "patch", "part", "override", "track", "bus", "automate", "mute",
+        "check",
+    ];
+    if word.len() < 2 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    DECLS
+        .iter()
+        .map(|k| (edit_distance(word, k), *k))
+        .filter(|(d, k)| *d <= 2 && *d < k.len())
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+/// Optimal-string-alignment distance: insertions, deletions, substitutions and adjacent
+/// transpositions (`prat` for `part`) each cost 1.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Keywords (plus the contextual `tail`) that begin a top-level declaration.
+fn is_top_level_decl_keyword(kind: SyntaxKind, text: &str) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::KwPiece
+            | SyntaxKind::KwUse
+            | SyntaxKind::KwPub
+            | SyntaxKind::KwAsset
+            | SyntaxKind::KwLet
+            | SyntaxKind::KwFn
+            | SyntaxKind::KwPickup
+            | SyntaxKind::KwMeter
+            | SyntaxKind::KwTempo
+            | SyntaxKind::KwKey
+            | SyntaxKind::KwForm
+            | SyntaxKind::KwHarmony
+            | SyntaxKind::KwPatch
+            | SyntaxKind::KwPart
+            | SyntaxKind::KwOverride
+            | SyntaxKind::KwTrack
+            | SyntaxKind::KwBus
+            | SyntaxKind::KwAutomate
+            | SyntaxKind::KwMute
+            | SyntaxKind::KwCheck
+            | SyntaxKind::KwGate
+    ) || (kind == SyntaxKind::Ident && text == "tail")
+}
+
+/// Keywords that can never be a name. Every other keyword is contextual: it starts its
+/// declaration or clause where one is expected and is an ordinary name everywhere else, in
+/// binding and reference positions alike.
+fn is_reserved_keyword(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::KwLet
+            | SyntaxKind::KwFn
+            | SyntaxKind::KwIf
+            | SyntaxKind::KwElse
+            | SyntaxKind::KwReturn
+            | SyntaxKind::KwTrue
+            | SyntaxKind::KwFalse
+            | SyntaxKind::KwNode
+            | SyntaxKind::KwIn
+            | SyntaxKind::KwWith
+            | SyntaxKind::KwAs
+    )
+}
+
 fn scan_unit_suffix(rem: &str) -> usize {
     const UNITS: &[&str] = &[
         "ticks", "beats", "dBTP", "LUFS", "kHz", "bpm", "Hz", "ms", "dB", "LU", "st", "%", "s",
@@ -3595,7 +4704,17 @@ fn scan_unit_suffix(rem: &str) -> usize {
     ];
     for &u in UNITS {
         if let Some(after) = rem.strip_prefix(u) {
-            if u == "%" || after.as_bytes().first().is_none_or(|b| !is_ident_continue(*b)) {
+            if u == "%" {
+                // `50%` is a percentage, but in `16%n` or `10%3` the `%` is the modulo
+                // operator: it is a unit unless an operand follows it directly. (`68% smooth`
+                // stays a percentage.)
+                let next = after.as_bytes().first();
+                if next.is_some_and(|b| is_ident_start(*b) || b.is_ascii_digit() || *b == b'(') {
+                    return 0;
+                }
+                return 1;
+            }
+            if after.as_bytes().first().is_none_or(|b| !is_ident_continue(*b)) {
                 return u.len();
             }
         }
@@ -3637,6 +4756,8 @@ pub fn parse_number_with_unit(raw: &str) -> (f64, UnitSuffix) {
     (val, UnitSuffix::None)
 }
 
+/// Uppercase pitch literal in normal mode: `[A-G][#b]?[0-9]`. A negative octave is not
+/// accepted here because `A-1` must stay a subtraction when `A` is a binding.
 fn scan_uppercase_pitch_lit(rem: &str) -> Option<usize> {
     let bytes = rem.as_bytes();
     if bytes.is_empty() || !matches!(bytes[0], b'A'..=b'G') {
@@ -3646,9 +4767,7 @@ fn scan_uppercase_pitch_lit(rem: &str) -> Option<usize> {
     if matches!(bytes.get(i), Some(b'#' | b'b')) {
         i += 1;
     }
-    if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
-        i += 2;
-    } else if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+    if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
         i += 1;
     } else {
         return None;
@@ -3695,11 +4814,27 @@ fn dynamic_velocity(name: &str) -> Option<f32> {
     }
 }
 
+/// True when a lexed string token ends with its closing (unescaped) quote.
+fn string_lit_terminated(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1 == bytes.len(),
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn unquote_string(raw: &str) -> String {
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
+    let body = raw.strip_prefix('"').unwrap_or(raw);
+    let inner = if string_lit_terminated(raw) {
+        body.strip_suffix('"').unwrap_or(body)
+    } else {
+        body
+    };
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
