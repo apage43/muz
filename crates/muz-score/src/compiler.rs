@@ -922,9 +922,13 @@ fn publish_part(
     scopes: &Scopes,
     eval: &mut Evaluator,
 ) {
-    let Some(pv) = state.part_patterns.get(name).cloned() else {
-        return;
-    };
+    if let Some(pv) = state.part_patterns.get(name) {
+        publish_pattern(name, home, pv.clone(), scopes, eval);
+    }
+}
+
+/// [`publish_part`] with the pattern value given.
+fn publish_pattern(name: &str, home: &str, pv: PatternVal, scopes: &Scopes, eval: &mut Evaluator) {
     let pat_rc = Rc::new(pv);
     eval.register_part_pattern(name, &pat_rc);
     for (key, scope) in &scopes.modules {
@@ -1023,10 +1027,12 @@ fn lower_part_decl(
     let vm = part_kind_to_voice_mode(&p.kind);
     let level = section_level(p.section.as_ref());
     // A more specific declaration of the same part owns its section occurrences.
+    let can_be_outranked = levels.values().any(|l| *l > level);
     let outranked = |tick: ScoreTick| {
-        section_id_at(spine, tick)
-            .and_then(|id| levels.get(id))
-            .is_some_and(|l| *l > level)
+        can_be_outranked
+            && section_id_at(spine, tick)
+                .and_then(|id| levels.get(id))
+                .is_some_and(|l| *l > level)
     };
     let entry = state
         .parts
@@ -2349,8 +2355,11 @@ fn compile_pass(
                     publish_part(&name, mod_key, &state, &scopes, &mut eval);
                 }
             }
-            if let Some(home) = unpublished {
-                publish_part(&name, home, &state, &scopes, &mut eval);
+            // Nothing changes the part after its last step; its value moves to the envs.
+            if let Some(home) = unpublished
+                && let Some(pv) = state.part_patterns.remove(&name)
+            {
+                publish_pattern(&name, home, pv, &scopes, &mut eval);
             }
             lowered_parts.insert(name);
         }

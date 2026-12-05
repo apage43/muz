@@ -7,9 +7,10 @@
 //!   (`compile_patch_with_extern`);
 //! - the lowering of each part block body (`score`, `drums`, `lyrics`, `with`) into one
 //!   place, when every name the body reads is unbound in its module (so it can only mean a
-//!   built-in) and the lowering reported nothing. Its key is the declaration's semantic
-//!   hash, the place, the form spine and meters; a body that reads a `let`, `fn`, part or
-//!   routing id is lowered afresh. Every note takes the evaluator's next voicing-group id,
+//!   built-in) or bound to plain data (numbers, strings, modifiers, lists and records of
+//!   them), and the lowering reported nothing. Its key is the declaration's semantic hash,
+//!   the place, the form spine and meters, and the values of the names it reads; a body
+//!   that reads a function, a pattern, a part or a routing id is lowered afresh. Every note takes the evaluator's next voicing-group id,
 //!   so a body is replayed with its group ids moved to where the counter now stands; a
 //!   body with `${...}` interpolations, whose ids need not move that way, also keys on the
 //!   counter.
@@ -28,7 +29,7 @@ use crate::compiler::{
     BodyLowering, CompiledWorkspace, compile_loaded_sources_with, compile_source_str_with,
     compile_target_with,
 };
-use crate::eval::Evaluator;
+use crate::eval::{Evaluator, Value};
 use muz_sema::{
     CompiledPatch, DimType, ModuleAnalysis, PatchExternData, QueryDb, RecomputedDecl,
     RelocatableDiagnostics, compile_patch_with_extern, fingerprint_of, semantic_hash_of,
@@ -203,25 +204,9 @@ pub(crate) struct BodySite<'a> {
     pub place: &'a str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct BodyKey {
-    file: String,
-    /// Semantic hash of the whole part or override declaration.
-    decl: SemanticHash,
-    part: String,
-    scope: String,
-    place: String,
-    lyrics: Option<String>,
-    start: i64,
-    end: i64,
-    meter: Meter,
-    written_in: i64,
-    /// The evaluator's next voicing-group id for a body with interpolations; `0` for a
-    /// plain body, whose group ids are moved on replay.
-    group: u64,
-    /// Hash of the form spine, the meters and the root directory of this pass.
-    env: u64,
-}
+/// Hash of everything a body lowering reads (see [`BodyMemo::key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BodyKey(u64);
 
 #[derive(Debug)]
 struct MemoBody {
@@ -268,8 +253,8 @@ pub(crate) struct BodyMemo {
     enabled: bool,
     current: HashMap<BodyKey, MemoBody>,
     previous: HashMap<BodyKey, MemoBody>,
-    /// This pass's part and override declarations by `(file, body start)`.
-    decls: HashMap<(String, u32), BodyDecl>,
+    /// This pass's part and override declarations by file and body start.
+    decls: HashMap<String, HashMap<u32, BodyDecl>>,
     env: u64,
     recomputed: Vec<RecomputedBody>,
 }
@@ -294,8 +279,8 @@ impl BodyMemo {
                     Item::Override(o) => &o.body,
                     _ => continue,
                 };
-                self.decls.insert(
-                    (file.to_string(), body.span.start),
+                self.decls.entry(file.to_string()).or_default().insert(
+                    body.span.start,
                     BodyDecl {
                         hash: decl.semantic_hash,
                         body_end: body.span.end,
@@ -323,8 +308,14 @@ impl BodyMemo {
     }
 
     /// The memo key of `site`, or `None` when its lowering must be computed: the memo is
-    /// off, the declaration is unknown, or the body reads a name bound in its module or a
-    /// routing id (so its value is not part of the key).
+    /// off, the declaration is unknown, or the body reads a name whose value cannot be put
+    /// in the key (a function, pattern, device or other non-plain value, or a routing id).
+    ///
+    /// The key hashes the declaration's semantic hash, the place (`file`, part, scope,
+    /// place, start, end, meter, `written_in`), the resolved lyrics, this pass's spine and
+    /// meters, the value of every name the body reads, and, for a body with an
+    /// interpolation, the evaluator's next voicing-group id (a plain body's group ids are
+    /// moved on replay instead).
     fn key(
         &mut self,
         site: &BodySite<'_>,
@@ -336,7 +327,8 @@ impl BodyMemo {
         }
         let decl = self
             .decls
-            .get_mut(&(site.file.to_owned(), site.body.span.start))
+            .get_mut(site.file)?
+            .get_mut(&site.body.span.start)
             .filter(|d| d.body_end == site.body.span.end)?;
         let (reads, plain) = decl.reads.get_or_insert_with(|| {
             let mut free = FreeVars::default();
@@ -352,26 +344,39 @@ impl BodyMemo {
             });
             (free.names.into_keys().collect(), plain)
         });
-        if reads
-            .iter()
-            .any(|n| eval.get_binding(site.file, n).is_some() || eval.is_routing_symbol(n))
-        {
-            return None;
+        let mut h = DefaultHasher::new();
+        for name in reads.iter() {
+            if eval.is_routing_symbol(name) {
+                return None;
+            }
+            name.hash(&mut h);
+            match eval.get_binding(site.file, name) {
+                None => 0u8.hash(&mut h),
+                Some(v) => {
+                    1u8.hash(&mut h);
+                    let mut budget = PLAIN_VALUE_BUDGET;
+                    if !hash_plain_value(v, &mut h, &mut budget) {
+                        return None;
+                    }
+                }
+            }
         }
-        Some(BodyKey {
-            file: site.file.to_owned(),
-            decl: decl.hash,
-            part: site.part.to_owned(),
-            scope: site.scope.to_owned(),
-            place: site.place.to_owned(),
-            lyrics: site.lyrics.map(str::to_owned),
-            start: site.start.0,
-            end: site.end.0,
-            meter: site.meter,
-            written_in: written_in.0,
-            group: if *plain { 0 } else { eval.next_group_id },
-            env: self.env,
-        })
+        (
+            site.file,
+            decl.hash,
+            site.part,
+            site.scope,
+            site.place,
+            site.lyrics,
+            site.start,
+            site.end,
+            site.meter,
+            written_in,
+        )
+            .hash(&mut h);
+        (if *plain { 0 } else { eval.next_group_id }).hash(&mut h);
+        self.env.hash(&mut h);
+        Some(BodyKey(h.finish()))
     }
 
     /// Lowers the body at `site` with `compute` (which is `lower_part_body`), or returns
@@ -388,7 +393,7 @@ impl BodyMemo {
         let key = self.key(&site, eval, *written_end);
         if let Some(key) = &key {
             let hit = match self.previous.remove(key) {
-                Some(m) => Some(self.current.entry(key.clone()).or_insert(m)),
+                Some(m) => Some(self.current.entry(*key).or_insert(m)),
                 None => self.current.get_mut(key),
             };
             if let Some(hit) = hit {
@@ -429,6 +434,44 @@ impl BodyMemo {
         }
         lowered
     }
+}
+
+/// How many values one name's plain value may hold before it is not worth keying on.
+const PLAIN_VALUE_BUDGET: usize = 256;
+
+/// Hashes `v` when it is plain data whose every effect on evaluation is its content:
+/// null, booleans, numbers with their dimension, strings, ranges, sends, modifiers, and
+/// lists and records of these. Returns false for anything else (functions, patterns,
+/// devices, curves, modules, patches) or past `budget` values.
+fn hash_plain_value(v: &Value, h: &mut DefaultHasher, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => (1u8, b).hash(h),
+        Value::Num { value, dim } => (2u8, value.to_bits(), format!("{dim:?}")).hash(h),
+        Value::Str(s) => (3u8, s).hash(h),
+        Value::Range { start, end, dim } => {
+            (4u8, start.to_bits(), end.to_bits(), format!("{dim:?}")).hash(h)
+        }
+        Value::SendAt { target, gain_db } => (5u8, target, gain_db.to_bits()).hash(h),
+        Value::Modifier(m) => (6u8, format!("{m:?}")).hash(h),
+        Value::List(xs) => {
+            (7u8, xs.len()).hash(h);
+            return xs.iter().all(|x| hash_plain_value(x, h, budget));
+        }
+        Value::Record(r) => {
+            (8u8, r.len()).hash(h);
+            return r.iter().all(|(k, x)| {
+                k.hash(h);
+                hash_plain_value(x, h, budget)
+            });
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Whether `list` holds a diagnostic a lowering of the body at `span` of `file` could

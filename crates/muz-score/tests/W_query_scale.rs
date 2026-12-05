@@ -49,6 +49,7 @@ fn piece(s: Scale) -> String {
         let _ = writeln!(out, "let gain_{i}: Db = -{}dB", 3 + i % 9);
         let _ = writeln!(out, "let cut_{i}: Freq = {}Hz", 600 + 20 * i);
         let _ = writeln!(out, "let jitter_{i} = {}ms", 2 + i % 5);
+        let _ = writeln!(out, "fn soft_{i}() = {}%", 4 + i % 5);
         let _ = writeln!(out, "fn lift_{i}(p) = p.transpose({}st)", i % 5);
         let _ = writeln!(
             out,
@@ -73,11 +74,12 @@ fn piece(s: Scale) -> String {
 
     for t in 0..s.tracks {
         let h = t % s.helpers;
-        // Most bodies read only built-ins; every eighth reads a `let` in its clause.
-        let clause = if t % 8 == 7 {
-            format!("humanize(time = jitter_{h}, vel = 6%)")
-        } else {
-            "humanize(time = 5ms, vel = 6%)".to_owned()
+        // Most bodies read only built-ins; one in eight reads a `let` in its clause, and
+        // one in eight calls a `fn` there.
+        let clause = match t % 8 {
+            7 => format!("humanize(time = jitter_{h}, vel = 6%)"),
+            5 => format!("humanize(time = 5ms, vel = soft_{h}())"),
+            _ => "humanize(time = 5ms, vel = 6%)".to_owned(),
         };
         for k in 0..s.sections {
             let a = t + k;
@@ -142,11 +144,11 @@ fn whitespace_edit(src: &str) -> String {
     edited.replacen("track t0 =", "track   t0   =", 1)
 }
 
-/// Parts whose bodies read a `let`, so they are lowered afresh on every compile.
-fn reads_a_let(part: &str) -> bool {
+/// Parts whose bodies call a `fn`, so they are lowered afresh on every compile.
+fn calls_a_fn(part: &str) -> bool {
     part.strip_prefix('p')
         .and_then(|t| t.parse::<usize>().ok())
-        .is_some_and(|t| t % 8 == 7)
+        .is_some_and(|t| t % 8 == 5)
 }
 
 const SMALL: Scale = Scale {
@@ -190,12 +192,10 @@ fn W_query_scale_whitespace_only_recompile_recomputes_zero_declarations() {
         r.analysis_recomputed
     );
     assert!(r.patches_recomputed.is_empty(), "{r:?}");
-    // Only the bodies that read a `let` are lowered again.
+    // Only the bodies that call a `fn` are lowered again.
     assert!(!r.part_bodies_recomputed.is_empty());
     assert!(
-        r.part_bodies_recomputed
-            .iter()
-            .all(|b| reads_a_let(&b.part)),
+        r.part_bodies_recomputed.iter().all(|b| calls_a_fn(&b.part)),
         "{:?}",
         r.part_bodies_recomputed
     );
@@ -218,17 +218,39 @@ fn W_query_scale_one_line_edit_recomputes_only_that_part() {
         .collect();
     assert_eq!(names, vec![format!("p{EDITED_TRACK}@s0")]);
     assert!(r.patches_recomputed.is_empty());
-    // The edited body in each of the three occurrences of `s0`, and the bodies that read
-    // a `let`.
+    // The edited body in each of the three occurrences of `s0`, and the bodies that call
+    // a `fn`.
     let edited_part = format!("p{EDITED_TRACK}");
     let (edited_bodies, others): (Vec<_>, Vec<_>) = r
         .part_bodies_recomputed
         .iter()
         .partition(|b| b.part == edited_part);
     assert_eq!(edited_bodies.len(), 3, "{edited_bodies:?}");
-    assert!(others.iter().all(|b| reads_a_let(&b.part)), "{others:?}");
+    assert!(others.iter().all(|b| calls_a_fn(&b.part)), "{others:?}");
     let cold = compile_source_str("scale.mz", &edited).unwrap();
     assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+}
+
+#[test]
+fn W_query_scale_a_let_edit_relowers_only_the_bodies_that_read_it() {
+    let src = piece(SMALL);
+    let mut s = CompileSession::new();
+    s.compile_source_str("scale.mz", &src).unwrap();
+    // `jitter_7` is read by the clause of track 7's parts only.
+    let edited = src.replacen("let jitter_7 = 4ms", "let jitter_7 = 9ms", 1);
+    assert_ne!(edited, src);
+    let warm = s.compile_source_str("scale.mz", &edited);
+    assert_eq!(
+        shown(&warm),
+        shown(&compile_source_str("scale.mz", &edited))
+    );
+    let r = s.last_report();
+    let (p7, others): (Vec<_>, Vec<_>) = r
+        .part_bodies_recomputed
+        .iter()
+        .partition(|b| b.part == "p7");
+    assert_eq!(p7.len(), 3 * SMALL.sections, "{p7:?}");
+    assert!(others.iter().all(|b| calls_a_fn(&b.part)), "{others:?}");
 }
 
 /// The group id of the first note of part `p9`, shown by a failing check (which prints
@@ -259,7 +281,7 @@ fn W_query_scale_a_new_note_moves_later_voicing_groups_like_a_cold_compile() {
     assert!(
         r.part_bodies_recomputed
             .iter()
-            .all(|b| b.part == "p0" || reads_a_let(&b.part)),
+            .all(|b| b.part == "p0" || calls_a_fn(&b.part)),
         "{r:?}"
     );
     assert_eq!(
