@@ -130,6 +130,9 @@ mod engine;
 mod patch_interp;
 mod patch_jit;
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod E_kernels_dsp_tests;
+#[cfg(test)]
 mod tests;
 pub use patch_interp::{PatchError, PatchJitKernel, VoicePatchKernel};
 mod bowed_string;
@@ -156,7 +159,7 @@ mod wavpack;
 pub use convolution::ConvolutionKernel;
 pub use ir_gen::generate_procedural_ir;
 pub use kit::KitKernel;
-pub use physical::{DelayKernel, ParametricEqKernel, ReverbKernel, WaveguideKernel};
+pub use physical::{DelayKernel, ReverbKernel, WaveguideKernel};
 pub use rack::{RackBranch, RackKernel};
 pub use sfz::SfzKernel;
 pub use wavpack::{read_wavpack_stereo, write_wavpack_stereo};

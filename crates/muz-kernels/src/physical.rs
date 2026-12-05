@@ -318,34 +318,3 @@ impl Unit for Reverb {
         std::array::from_fn(|ch| x[ch] * (1. - mix) + wet[ch] * mix)
     }
 }
-state!(
-    pub struct EqBand {
-        z1: [f32; 2],
-        z2: [f32; 2],
-    }
-);
-pub type ParametricEqKernel = crate::processor::Processor<EqBand>;
-impl ParametricEqKernel {
-    pub fn new(id: NodeId, rate: u32) -> Self {
-        Self::build(id, rate, &[1000., 0.707, 0.])
-    }
-}
-impl crate::processor::Dsp for EqBand {
-    const MAGIC: u32 = 0x45514232;
-    fn sample(&mut self, p: &[f32; 12], rate: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
-        let w = std::f32::consts::TAU * (p[0] / rate).clamp(0.00001, 0.49);
-        let a = db_gain(p[2] * 0.5);
-        let alpha = w.sin() / (2. * p[1].clamp(0.1, 32.));
-        let inv = 1. / (1. + alpha / a);
-        let b0 = (1. + alpha * a) * inv;
-        let a1 = -2. * w.cos() * inv;
-        let b2 = (1. - alpha * a) * inv;
-        let a2 = (1. - alpha / a) * inv;
-        std::array::from_fn(|i| {
-            let y = b0 * x[i] + self.z1[i];
-            self.z1[i] = a1 * (x[i] - y) + self.z2[i];
-            self.z2[i] = b2 * x[i] - a2 * y;
-            y
-        })
-    }
-}

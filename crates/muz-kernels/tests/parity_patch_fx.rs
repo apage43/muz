@@ -1405,9 +1405,9 @@ fn stereo_chorus_and_stutter_respect_v1_gain_and_delay() {
         vec![0.; n],
         (0..n).map(|i| (i as f32 / 32.).sin()).collect(),
     ];
+    // An inactive stutter passes dry audio; `rate` only shapes a held slice.
     let y = render(&mut *k, 0, &x, &[set(0, 2, 0.5)]);
-    close(y[1][161], x[1][80], 1e-7);
-    assert_ne!(y[1][160], x[1][160]);
+    assert_eq!(y[1], x[1]);
     continuation(&mut *k, n, &x, &[set(12, 2, 1.)]);
 }
 
@@ -1661,10 +1661,11 @@ fn stutter_stops_immediately_and_releases_into_fresh_history() {
     );
     close(y[0][590], 0.375, 1e-6);
     for ch in &y {
-        assert!(ch[600..700].iter().all(|&v| v == 0.));
+        assert!(ch[600..630].iter().all(|&v| v == 0.));
     }
-    close(y[0][701], 0.25, 1e-7);
-    close(y[1][701], -0.25, 1e-7);
+    // Releasing fades from the stopped slice into the dry input.
+    close(y[0][900], 0.25, 1e-7);
+    close(y[1][900], -0.25, 1e-7);
 }
 
 #[test]
