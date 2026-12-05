@@ -49,7 +49,7 @@ fn band() -> CompiledWorkspace {
     compile_source_str("bundle_demo.mz", BAND).expect("fixture compiles")
 }
 
-fn read_entry(path: &std::path::Path, name: &str) -> Vec<u8> {
+pub(crate) fn read_entry(path: &std::path::Path, name: &str) -> Vec<u8> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
     let mut bytes = Vec::new();
     archive
@@ -61,7 +61,7 @@ fn read_entry(path: &std::path::Path, name: &str) -> Vec<u8> {
 }
 
 /// Checks tag balance and returns `(element name, attributes)` in order.
-fn parse_xml(text: &str) -> Vec<(String, BTreeMap<String, String>)> {
+pub(crate) fn parse_xml(text: &str) -> Vec<(String, BTreeMap<String, String>)> {
     let mut stack = Vec::new();
     let mut elements = Vec::new();
     let mut rest = text;
@@ -394,7 +394,10 @@ fn strict_dawproject_rejects_genuine_losses_without_writing() {
             .iter()
             .any(|i| i.code == code && i.severity == severity)
     };
-    assert!(has("device.external_unhosted", FidelitySeverity::Dropped));
+    assert!(has(
+        "device.external_params_unresolved",
+        FidelitySeverity::Approximated
+    ));
     assert!(has("edge.sidechain", FidelitySeverity::Dropped));
     assert!(has("transport.tempo_ramp", FidelitySeverity::Approximated));
 
@@ -494,7 +497,10 @@ fn smf_flags_chord_glides_and_strict_rejects_them() {
     let bytes = std::fs::read(&out).unwrap();
     let smf = Smf::parse(&bytes).unwrap();
     assert_eq!(smf.header.format, Format::Parallel);
-    assert_eq!(smf.header.timing, Timing::Metrical(960.into()));
+    assert_eq!(
+        smf.header.timing,
+        Timing::Metrical(SMF_TICKS_PER_BEAT.into())
+    );
     assert_eq!(smf.tracks.len(), 2);
     assert!(smf.tracks[0].iter().any(|e| matches!(
         e.kind,
@@ -509,12 +515,12 @@ fn smf_flags_chord_glides_and_strict_rejects_them() {
         vec![
             (0, true, 60),
             (0, true, 64),
-            (960, false, 60),
-            (960, false, 64),
-            (960, true, 62),
-            (960, true, 65),
-            (1920, false, 62),
-            (1920, false, 65),
+            (30_000, false, 60),
+            (30_000, false, 64),
+            (30_000, true, 62),
+            (30_000, true, 65),
+            (60_000, false, 62),
+            (60_000, false, 65),
         ]
     );
 }
@@ -536,7 +542,7 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
     let bytes = std::fs::read(&out).unwrap();
     assert_eq!(
         note_messages(&Smf::parse(&bytes).unwrap(), 1),
-        vec![(0, true, 60), (1920, false, 60)]
+        vec![(0, true, 60), (60_000, false, 60)]
     );
 
     let (_, microtonal) = bare_session(vec![voicing(10, 0, vec![tone(1, 60.5, None)])]);
@@ -550,12 +556,15 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
 
     let ws = band();
     let report = export_smf(&ws.topology, &ws.parts, &out, false).unwrap();
+    // The glides are performance losses; the graph is outside the format.
     assert!(!report.passes_strict());
+    assert!(report.issues.iter().any(|i| i.code == "note.tie_glide"));
+    assert!(report.issues.iter().all(|i| !i.code.starts_with("graph.")));
     assert!(
         report
-            .issues
+            .outside_format
             .iter()
-            .any(|i| i.code == "graph.instrument_not_midi")
+            .any(|i| i.code == "graph.instrument" && i.node_path == "lead_trk.instrument")
     );
     let bytes = std::fs::read(&out).unwrap();
     assert_eq!(Smf::parse(&bytes).unwrap().tracks.len(), 4);

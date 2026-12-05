@@ -1,6 +1,8 @@
-//! Session interchange (`DAWProject`, SMF loss-reporting adapter, single-source
-//! `DeviceState`). Emits typed `FidelityIssue` lists; `--strict` rejects only
-//! genuine `Approximated` / `Dropped` fidelity issues.
+//! Session interchange (`DAWProject`, SMF loss-reporting adapter and reader,
+//! single-source `DeviceState`). Exports the performed timeline (every `with`
+//! modifier, gesture and per-note expression, as `mz render` plays it) and emits
+//! typed `FidelityIssue` lists; `--strict` rejects only genuine `Approximated` /
+//! `Dropped` fidelity issues.
 
 use muz_types::{FidelityIssue, FidelitySeverity};
 use serde::{Deserialize, Serialize};
@@ -12,23 +14,39 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_interchange_tests;
 pub mod dawproject;
 pub mod device_state;
 mod notes;
 pub mod smf;
+pub mod smf_import;
 #[cfg(test)]
 mod tests;
 
-pub use dawproject::export_dawproject;
+pub use dawproject::{
+    AudioStems, DawProjectOptions, export_dawproject, export_dawproject_performed,
+};
 pub use device_state::{
     DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError, MUZ2_FX_PLUGIN_ID,
     MUZ2_INSTRUMENT_PLUGIN_ID, NATIVE_DEVICE_TYPE_IDS,
 };
-pub use smf::export_smf;
+pub use smf::{SMF_TICKS_PER_BEAT, export_smf, export_smf_performed};
+pub use smf_import::{
+    SmfControl, SmfImport, SmfMeter, SmfNote, SmfPitchBend, SmfReadError, SmfReadIssue, SmfTempo,
+    SmfTrack, read_smf, read_smf_file,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FidelityReport {
+    /// Every record about content the target format is meant to carry.
     pub issues: Vec<FidelityIssue>,
+    /// Content the target format does not model by design (the audio graph of
+    /// a Standard MIDI File, which carries the performance only). Listed so
+    /// nothing disappears unreported; never considered by `--strict`.
+    #[serde(default)]
+    pub outside_format: Vec<FidelityIssue>,
 }
 
 impl FidelityReport {
@@ -36,6 +54,33 @@ impl FidelityReport {
         self.issues
             .iter()
             .all(|i| i.severity == FidelitySeverity::Exact)
+    }
+
+    /// Every `Approximated` or `Dropped` record, in report order.
+    pub fn non_exact(&self) -> Vec<&FidelityIssue> {
+        self.issues
+            .iter()
+            .filter(|i| i.severity != FidelitySeverity::Exact)
+            .collect()
+    }
+
+    /// Number of records with `severity` (format-scope records only).
+    pub fn count(&self, severity: FidelitySeverity) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == severity)
+            .count()
+    }
+
+    pub(crate) fn outside(&mut self, code: &str, node_path: &str, severity: FidelitySeverity) {
+        let issue = FidelityIssue {
+            code: code.to_owned(),
+            node_path: node_path.to_owned(),
+            severity,
+        };
+        if !self.outside_format.contains(&issue) {
+            self.outside_format.push(issue);
+        }
     }
 
     /// Appends an issue unless an identical record is already present.
