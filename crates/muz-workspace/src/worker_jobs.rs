@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::ensure;
 use muz_gates::{
     AcousticCheckInput, StaticCheckInput, evaluate_acoustic_checks, evaluate_static_checks,
 };

@@ -1,209 +1,685 @@
-use crate::{CollaborationStore, SupervisedWorkerPool, TelemetryShmWriter};
-use anyhow::{Result, ensure};
+//! `mz-daemon`: one process per project root that serves `mz desk` and CLI invocations over a
+//! Unix socket, fences collaboration writes with leases, and runs renders, checks and plugin
+//! scans in supervised worker processes.
+//!
+//! Client identity is bound to the connection: the first request on a connection that names a
+//! `client_id` (normally `Hello`) binds it, a connection cannot act as another client, and a
+//! client id can be bound to only one live connection. When a connection closes — cleanly or
+//! because the client crashed — its binding and every lease it holds are released.
+//!
+//! Leases: the edit lease and the transport lease are independent, each with its own epoch.
+//! Fenced commands (`StageChange`, `ApplyChange`, `RebaseChanges`) require the caller to hold
+//! the edit lease and carry the edit-lease epoch; acquiring or releasing the transport lease
+//! never invalidates them. The transport-lease holder is the client that runs the audio engine.
+use crate::{
+    CollaborationStore, SupervisedWorkerPool,
+    shm::{ensure_runtime_dir, publish_idle_if_unowned},
+};
+use anyhow::Result;
 use muz_proto::*;
 use muz_types::FencedCommand;
 use std::{
-    collections::VecDeque,
-    fs::{self, File, OpenOptions, Permissions},
+    collections::{HashMap, VecDeque},
+    fmt,
+    fs::{self, File, OpenOptions, Permissions, TryLockError},
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+const RETIRED_OPS: usize = 1024;
 
+/// Daemon-assigned identity of one accepted connection.
+pub type ConnectionId = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LeaseKind {
+    Edit,
+    Transport,
+}
+impl fmt::Display for LeaseKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Edit => "edit",
+            Self::Transport => "transport",
+        })
+    }
+}
+
+/// Session and lease refusals that are not `FenceError`s.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DaemonError {
+    #[error("client {client_id} is bound to another live connection")]
+    ClientIdInUse { client_id: u64 },
+    #[error("connection is bound to client {bound}; request names client {claimed}")]
+    ClientMismatch { bound: u64, claimed: u64 },
+    #[error("{lease} lease required")]
+    LeaseRequired { lease: LeaseKind },
+    #[error("{lease} lease held by client {holder_client_id}")]
+    LeaseHeld {
+        lease: LeaseKind,
+        holder_client_id: u64,
+    },
+    #[error("protocol {received} unsupported; daemon speaks {supported}")]
+    Protocol { supported: u32, received: u32 },
+    #[error("request is not a collaboration request")]
+    NotCollaboration,
+    /// A fenced command reused an op id this client already spent on a different command.
+    /// It is refused rather than reported as a duplicate, which would drop it silently.
+    #[error("client {client_id} already used op id {op_id} for a different command")]
+    OpIdReused { client_id: u64, op_id: u64 },
+}
+
+/// Wire error codes carried in `DaemonResponse::Error::code`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    StaleRevision,
+    StaleLeaseEpoch,
+    ActiveAgentLease,
+    DirtySourceTreeMismatch,
+    OpIdReused,
+    LeaseRequired,
+    LeaseHeld,
+    ClientIdInUse,
+    ClientMismatch,
+    Protocol,
+    /// The worker process died (signal or non-zero exit) or its pipe broke.
+    WorkerCrashed,
+    WorkerTimeout,
+    /// The job panicked inside the worker; the worker reported it and exited.
+    WorkerPanicked,
+    /// The worker answered with something that is not a response frame.
+    WorkerProtocol,
+    WorkerSpawn,
+    /// The job ran and returned an error (compile error, missing file, ...).
+    TargetFailed,
+    /// Malformed or unsupported request, or a store error.
+    Request,
+    Other(String),
+}
+impl ErrorCode {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::StaleRevision => "fence.stale_revision",
+            Self::StaleLeaseEpoch => "fence.stale_lease_epoch",
+            Self::ActiveAgentLease => "fence.active_agent_lease",
+            Self::DirtySourceTreeMismatch => "fence.dirty_source_tree_mismatch",
+            Self::OpIdReused => "fence.op_id_reused",
+            Self::LeaseRequired => "lease.required",
+            Self::LeaseHeld => "lease.held",
+            Self::ClientIdInUse => "client.id_in_use",
+            Self::ClientMismatch => "client.mismatch",
+            Self::Protocol => "daemon.protocol",
+            Self::WorkerCrashed => "worker.crashed",
+            Self::WorkerTimeout => "worker.timeout",
+            Self::WorkerPanicked => "worker.panicked",
+            Self::WorkerProtocol => "worker.protocol",
+            Self::WorkerSpawn => "worker.spawn",
+            Self::TargetFailed => "target.failed",
+            Self::Request => "daemon.request",
+            Self::Other(code) => code,
+        }
+    }
+    pub fn parse(code: &str) -> Self {
+        [
+            Self::StaleRevision,
+            Self::StaleLeaseEpoch,
+            Self::ActiveAgentLease,
+            Self::DirtySourceTreeMismatch,
+            Self::OpIdReused,
+            Self::LeaseRequired,
+            Self::LeaseHeld,
+            Self::ClientIdInUse,
+            Self::ClientMismatch,
+            Self::Protocol,
+            Self::WorkerCrashed,
+            Self::WorkerTimeout,
+            Self::WorkerPanicked,
+            Self::WorkerProtocol,
+            Self::WorkerSpawn,
+            Self::TargetFailed,
+            Self::Request,
+        ]
+        .into_iter()
+        .find(|known| known.as_str() == code)
+        .unwrap_or_else(|| Self::Other(code.to_owned()))
+    }
+    pub(crate) fn of(err: &anyhow::Error) -> Self {
+        if let Some(fence) = err.downcast_ref::<FenceError>() {
+            return match fence {
+                FenceError::StaleRevision { .. } => Self::StaleRevision,
+                FenceError::StaleLeaseEpoch { .. } => Self::StaleLeaseEpoch,
+                FenceError::ActiveAgentLease { .. } => Self::ActiveAgentLease,
+                FenceError::DirtySourceTreeMismatch => Self::DirtySourceTreeMismatch,
+            };
+        }
+        match err.downcast_ref::<DaemonError>() {
+            Some(DaemonError::ClientIdInUse { .. }) => Self::ClientIdInUse,
+            Some(DaemonError::ClientMismatch { .. }) => Self::ClientMismatch,
+            Some(DaemonError::LeaseRequired { .. }) => Self::LeaseRequired,
+            Some(DaemonError::LeaseHeld { .. }) => Self::LeaseHeld,
+            Some(DaemonError::Protocol { .. }) => Self::Protocol,
+            Some(DaemonError::OpIdReused { .. }) => Self::OpIdReused,
+            Some(DaemonError::NotCollaboration) | None => Self::Request,
+        }
+    }
+}
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub(crate) fn error_response(err: anyhow::Error) -> DaemonResponse {
+    DaemonResponse::Error {
+        code: ErrorCode::of(&err).as_str().into(),
+        message: format!("{err:#}"),
+    }
+}
+
+/// Why `DaemonServer::bind` refused.
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    /// Another daemon holds `<socket>.lock`, so it owns the socket path.
+    #[error("a daemon already serves {}", socket.display())]
+    AlreadyRunning { socket: PathBuf },
+    #[error("{} exists and is not a socket", path.display())]
+    NotASocket { path: PathBuf },
+}
+
+/// What a closed connection gave up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Disconnected {
+    pub client_id: Option<u64>,
+    pub released: Vec<LeaseKind>,
+}
+
+struct Lease {
+    holder: Option<u64>,
+    epoch: u64,
+}
+
+struct RetiredOp {
+    client_id: u64,
+    op_id: u64,
+    fingerprint: u64,
+}
+
+/// Identity of a fenced command apart from its fence: a retry after a reconnect carries a
+/// newer lease epoch and possibly a newer expected revision, but the same command.
+fn command_fingerprint(request: &DaemonRequest) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut request = request.clone();
+    if let DaemonRequest::StageChange { fence, .. }
+    | DaemonRequest::ApplyChange { fence, .. }
+    | DaemonRequest::RebaseChanges { fence, .. } = &mut request
+    {
+        fence.lease_epoch = 0;
+        fence.expected_revision = 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&serde_json::to_vec(&request).unwrap_or_default());
+    hasher.finish()
+}
+
+/// The collaboration state machine shared by the daemon and in-process sessions.
 pub struct DaemonState {
-    pub transport_lease_holder: Option<u64>,
-    pub edit_lease_holder: Option<u64>,
-    pub lease_epoch: u64,
-    pub revision: u64,
-    retired_ops: VecDeque<(u64, u64)>,
+    edit: Lease,
+    transport: Lease,
+    revision: u64,
+    /// `(client_id, op_id, command fingerprint)` of recently applied fenced commands.
+    retired_ops: VecDeque<RetiredOp>,
+    clients: HashMap<ConnectionId, u64>,
+    root: PathBuf,
     store: CollaborationStore,
 }
 impl DaemonState {
     pub fn open(root: &Path) -> Result<Self> {
-        let store = CollaborationStore::open(root)?;
+        let root = root.canonicalize()?;
+        let store = CollaborationStore::open(&root)?;
+        // Epochs start from the clock so that a restarted daemon never repeats one.
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         Ok(Self {
             revision: store.revision()?,
             store,
-            transport_lease_holder: None,
-            edit_lease_holder: None,
-            lease_epoch: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
+            root,
+            edit: Lease {
+                holder: None,
+                epoch,
+            },
+            transport: Lease {
+                holder: None,
+                epoch,
+            },
             retired_ops: VecDeque::new(),
+            clients: HashMap::new(),
         })
     }
-    fn grant(&mut self) -> DaemonResponse {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// Epoch of the edit lease; fenced commands must carry it.
+    pub fn lease_epoch(&self) -> u64 {
+        self.edit.epoch
+    }
+    pub fn transport_epoch(&self) -> u64 {
+        self.transport.epoch
+    }
+    pub fn edit_lease_holder(&self) -> Option<u64> {
+        self.edit.holder
+    }
+    pub fn transport_lease_holder(&self) -> Option<u64> {
+        self.transport.holder
+    }
+    pub fn client_of(&self, conn: ConnectionId) -> Option<u64> {
+        self.clients.get(&conn).copied()
+    }
+    fn lease(&mut self, kind: LeaseKind) -> &mut Lease {
+        match kind {
+            LeaseKind::Edit => &mut self.edit,
+            LeaseKind::Transport => &mut self.transport,
+        }
+    }
+    fn bind(&mut self, conn: ConnectionId, client_id: u64) -> Result<(), DaemonError> {
+        if let Some(&bound) = self.clients.get(&conn) {
+            return if bound == client_id {
+                Ok(())
+            } else {
+                Err(DaemonError::ClientMismatch {
+                    bound,
+                    claimed: client_id,
+                })
+            };
+        }
+        if self.clients.values().any(|&c| c == client_id) {
+            return Err(DaemonError::ClientIdInUse { client_id });
+        }
+        self.clients.insert(conn, client_id);
+        Ok(())
+    }
+    /// Ends `conn`'s binding and releases every lease its client holds.
+    pub fn disconnect(&mut self, conn: ConnectionId) -> Disconnected {
+        let Some(client_id) = self.clients.remove(&conn) else {
+            return Disconnected::default();
+        };
+        let mut released = Vec::new();
+        for kind in [LeaseKind::Edit, LeaseKind::Transport] {
+            let lease = self.lease(kind);
+            if lease.holder == Some(client_id) {
+                lease.holder = None;
+                lease.epoch += 1;
+                released.push(kind);
+            }
+        }
+        Disconnected {
+            client_id: Some(client_id),
+            released,
+        }
+    }
+    fn grant(&mut self, kind: LeaseKind) -> DaemonResponse {
         DaemonResponse::LeaseGranted {
-            lease_epoch: self.lease_epoch,
+            lease_epoch: self.lease(kind).epoch,
             revision: self.revision,
         }
+    }
+    fn acquire(&mut self, kind: LeaseKind, client_id: u64) -> Result<DaemonResponse> {
+        let lease = self.lease(kind);
+        match lease.holder {
+            Some(holder_client_id) if holder_client_id != client_id => Err(match kind {
+                LeaseKind::Edit => FenceError::ActiveAgentLease { holder_client_id }.into(),
+                LeaseKind::Transport => DaemonError::LeaseHeld {
+                    lease: kind,
+                    holder_client_id,
+                }
+                .into(),
+            }),
+            Some(_) => Ok(self.grant(kind)),
+            None => {
+                lease.epoch += 1;
+                lease.holder = Some(client_id);
+                Ok(self.grant(kind))
+            }
+        }
+    }
+    fn release(&mut self, kind: LeaseKind, client_id: u64, epoch: u64) -> Result<()> {
+        let lease = self.lease(kind);
+        if lease.holder != Some(client_id) {
+            return Err(DaemonError::LeaseRequired { lease: kind }.into());
+        }
+        if lease.epoch != epoch {
+            return Err(FenceError::StaleLeaseEpoch {
+                active: lease.epoch,
+                received: epoch,
+            }
+            .into());
+        }
+        lease.holder = None;
+        lease.epoch += 1;
+        Ok(())
     }
     fn fenced(
         &mut self,
         fence: FencedCommand,
+        fingerprint: u64,
         action: impl FnOnce(&mut Self) -> Result<DaemonResponse>,
     ) -> Result<DaemonResponse> {
-        let retired: Vec<_> = self
+        if let Some(retired) = self
             .retired_ops
             .iter()
-            .filter(|(id, _)| *id == fence.client_id)
-            .map(|(_, op)| *op)
-            .collect();
-        let verdict = validate_fenced_command(fence, self.lease_epoch, self.revision, &retired)?;
-        if verdict == FenceVerdict::IdempotentDuplicateIgnored {
-            return Ok(DaemonResponse::FenceOutcome(verdict));
+            .find(|r| (r.client_id, r.op_id) == (fence.client_id, fence.op_id))
+        {
+            if retired.fingerprint != fingerprint {
+                return Err(DaemonError::OpIdReused {
+                    client_id: fence.client_id,
+                    op_id: fence.op_id,
+                }
+                .into());
+            }
+            return Ok(DaemonResponse::FenceOutcome(
+                FenceVerdict::IdempotentDuplicateIgnored,
+            ));
         }
-        if let Some(holder_client_id) = self.edit_lease_holder.filter(|id| *id != fence.client_id) {
-            return Err(FenceError::ActiveAgentLease { holder_client_id }.into());
+        match self.edit.holder {
+            Some(holder) if holder == fence.client_id => {}
+            Some(holder_client_id) => {
+                return Err(FenceError::ActiveAgentLease { holder_client_id }.into());
+            }
+            None => {
+                return Err(DaemonError::LeaseRequired {
+                    lease: LeaseKind::Edit,
+                }
+                .into());
+            }
         }
+        validate_fenced_command(fence, self.edit.epoch, self.revision, &[])?;
         let response = action(self)?;
-        if self.retired_ops.len() == 1024 {
+        if self.retired_ops.len() == RETIRED_OPS {
             self.retired_ops.pop_front();
         }
-        self.retired_ops.push_back((fence.client_id, fence.op_id));
+        self.retired_ops.push_back(RetiredOp {
+            client_id: fence.client_id,
+            op_id: fence.op_id,
+            fingerprint,
+        });
         Ok(response)
     }
-    fn collaboration(&mut self, request: DaemonRequest) -> Result<DaemonResponse> {
+    /// Handles one collaboration request arriving on `conn`.
+    pub fn handle(&mut self, conn: ConnectionId, request: DaemonRequest) -> Result<DaemonResponse> {
         use DaemonRequest::*;
+        if let Hello { protocol, .. } = request
+            && protocol != DAEMON_PROTOCOL_VERSION
+        {
+            return Err(DaemonError::Protocol {
+                supported: DAEMON_PROTOCOL_VERSION,
+                received: protocol,
+            }
+            .into());
+        }
+        if let Some(client_id) = claimed_client(&request) {
+            self.bind(conn, client_id)?;
+        }
+        let fingerprint = match request {
+            StageChange { .. } | ApplyChange { .. } | RebaseChanges { .. } => {
+                command_fingerprint(&request)
+            }
+            _ => 0,
+        };
         self.revision = self.store.revision()?;
         let accepted = DaemonResponse::FenceOutcome(FenceVerdict::Accepted);
         Ok(match request {
+            Hello { client_id, .. } => DaemonResponse::Welcome {
+                client_id,
+                protocol: DAEMON_PROTOCOL_VERSION,
+                lease_epoch: self.edit.epoch,
+                revision: self.revision,
+                root: self.root.to_string_lossy().into_owned(),
+            },
             Ping => DaemonResponse::Pong {
                 revision: self.revision,
-                lease_epoch: self.lease_epoch,
+                lease_epoch: self.edit.epoch,
             },
-            AcquireTransportLease { client_id } => {
-                if self.transport_lease_holder != Some(client_id) {
-                    self.lease_epoch += 1;
-                    self.transport_lease_holder = Some(client_id);
-                }
-                self.grant()
-            }
-            AcquireEditLease { client_id } => {
-                if let Some(holder_client_id) = self.edit_lease_holder.filter(|h| *h != client_id) {
-                    return Err(FenceError::ActiveAgentLease { holder_client_id }.into());
-                }
-                if self.edit_lease_holder.is_none() {
-                    self.lease_epoch += 1;
-                    self.edit_lease_holder = Some(client_id);
-                }
-                self.grant()
-            }
+            AcquireTransportLease { client_id } => self.acquire(LeaseKind::Transport, client_id)?,
+            AcquireEditLease { client_id } => self.acquire(LeaseKind::Edit, client_id)?,
             ReleaseEditLease {
                 client_id,
                 lease_epoch,
             } => {
-                ensure!(
-                    lease_epoch == self.lease_epoch,
-                    FenceError::StaleLeaseEpoch {
-                        active: self.lease_epoch,
-                        received: lease_epoch
-                    }
-                );
-                ensure!(self.edit_lease_holder == Some(client_id), "lease.required");
-                self.edit_lease_holder = None;
-                self.lease_epoch += 1;
+                self.release(LeaseKind::Edit, client_id, lease_epoch)?;
                 DaemonResponse::LeaseReleased {
                     revision: self.revision,
                 }
             }
-            StageChange { fence, change } => self.fenced(fence, |s| {
-                ensure!(
-                    change.base_revision == s.revision,
-                    FenceError::StaleRevision {
+            ReleaseTransportLease {
+                client_id,
+                lease_epoch,
+            } => {
+                self.release(LeaseKind::Transport, client_id, lease_epoch)?;
+                DaemonResponse::TransportLeaseReleased
+            }
+            StageChange { fence, change } => self.fenced(fence, fingerprint, |s| {
+                if change.base_revision != s.revision {
+                    return Err(FenceError::StaleRevision {
                         current: s.revision,
-                        received: change.base_revision
+                        received: change.base_revision,
                     }
-                );
-                s.store.stage_change(&change)?;
+                    .into());
+                }
+                let existing = |s: &Self| s.store.load_change(&change.ulid).ok();
+                write_once(s, s.store.stage_change(&change), existing, &change)?;
                 Ok(accepted)
             })?,
-            ApplyChange { fence, change_ulid } => self.fenced(fence, |s| {
-                s.revision = s.store.apply_staged_change(
-                    &change_ulid,
-                    fence.client_id,
-                    s.edit_lease_holder,
-                )?;
+            ApplyChange { fence, change_ulid } => self.fenced(fence, fingerprint, |s| {
+                s.revision =
+                    s.store
+                        .apply_staged_change(&change_ulid, fence.client_id, s.edit.holder)?;
                 Ok(accepted)
             })?,
             RebaseChanges {
                 fence,
                 new_tree_digest,
-            } => self.fenced(fence, |s| {
+            } => self.fenced(fence, fingerprint, |s| {
                 let (rebased_ulids, conflicted_ulids) = s.store.rebase_changes(&new_tree_digest)?;
                 Ok(DaemonResponse::RebaseCompleted {
                     rebased_ulids,
                     conflicted_ulids,
                 })
             })?,
+            // Notes, requests and answers are immutable, ULID-named records: writing one cannot
+            // conflict with an edit, so they need no lease. A retried identical write succeeds.
             RecordNote { note } => {
-                self.store.write_note(&note)?;
+                let existing = |s: &Self| find(s.store.list_notes(), |r| r.ulid == note.ulid);
+                write_once(self, self.store.write_note(&note), existing, &note)?;
                 accepted
             }
             RecordRequest { request } => {
-                self.store.write_request(&request)?;
+                let existing = |s: &Self| find(s.store.list_requests(), |r| r.ulid == request.ulid);
+                write_once(self, self.store.write_request(&request), existing, &request)?;
                 accepted
             }
             RecordAnswer { answer } => {
-                self.store.write_answer(&answer)?;
+                let existing = |s: &Self| find(s.store.list_answers(), |r| r.ulid == answer.ulid);
+                write_once(self, self.store.write_answer(&answer), existing, &answer)?;
                 accepted
             }
             ListCollaborationRecords => self.store.snapshot()?,
-            _ => anyhow::bail!("daemon.request"),
+            CheckTarget { .. } | RenderTarget { .. } | ScanPlugins { .. } | RunGates { .. } => {
+                return Err(DaemonError::NotCollaboration.into());
+            }
         })
     }
 }
-fn error(err: anyhow::Error) -> DaemonResponse {
-    let code = match err.downcast_ref::<FenceError>() {
-        Some(FenceError::StaleRevision { .. }) => "fence.stale_revision",
-        Some(FenceError::StaleLeaseEpoch { .. }) => "fence.stale_lease_epoch",
-        Some(FenceError::ActiveAgentLease { .. }) => "fence.active_agent_lease",
-        Some(FenceError::DirtySourceTreeMismatch) => "fence.dirty_source_tree_mismatch",
-        None => "daemon.request",
-    };
-    DaemonResponse::Error {
-        code: code.into(),
-        message: err.to_string(),
+
+fn find<T>(records: Result<Vec<T>>, pred: impl Fn(&T) -> bool) -> Option<T> {
+    records.ok()?.into_iter().find(pred)
+}
+
+/// Accepts a failed create-once write when an identical record is already stored.
+fn write_once<T: PartialEq>(
+    state: &DaemonState,
+    written: Result<()>,
+    existing: impl FnOnce(&DaemonState) -> Option<T>,
+    record: &T,
+) -> Result<()> {
+    match written {
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+                && existing(state).as_ref() == Some(record) =>
+        {
+            Ok(())
+        }
+        other => other,
     }
 }
+
+fn claimed_client(request: &DaemonRequest) -> Option<u64> {
+    use DaemonRequest::*;
+    match request {
+        Hello { client_id, .. }
+        | AcquireTransportLease { client_id }
+        | AcquireEditLease { client_id }
+        | ReleaseEditLease { client_id, .. }
+        | ReleaseTransportLease { client_id, .. } => Some(*client_id),
+        StageChange { fence, .. } | ApplyChange { fence, .. } | RebaseChanges { fence, .. } => {
+            Some(fence.client_id)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_worker_job(request: &DaemonRequest) -> bool {
+    matches!(
+        request,
+        DaemonRequest::CheckTarget { .. }
+            | DaemonRequest::RunGates { .. }
+            | DaemonRequest::RenderTarget { .. }
+            | DaemonRequest::ScanPlugins { .. }
+    )
+}
+
 struct Service {
     root: PathBuf,
     state: Mutex<DaemonState>,
     pool: SupervisedWorkerPool,
+    telemetry_path: PathBuf,
+    next_connection: AtomicU64,
 }
 impl Service {
-    fn handle(&self, request: DaemonRequest) -> DaemonResponse {
-        match &request {
-            DaemonRequest::CheckTarget { .. }
-            | DaemonRequest::RunGates { .. }
-            | DaemonRequest::RenderTarget { .. }
-            | DaemonRequest::ScanPlugins { .. } => self.pool.execute(&self.root, &request),
-            _ => self
-                .state
-                .lock()
-                .unwrap()
-                .collaboration(request)
-                .unwrap_or_else(error),
+    fn state(&self) -> MutexGuard<'_, DaemonState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// `None` once the connection has closed: its requests must not act any more.
+    fn handle(
+        &self,
+        conn: ConnectionId,
+        closed: &AtomicBool,
+        request: DaemonRequest,
+    ) -> Option<DaemonResponse> {
+        if is_worker_job(&request) {
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            return Some(self.pool.execute(&self.root, &request));
+        }
+        let releases_transport = matches!(request, DaemonRequest::ReleaseTransportLease { .. });
+        let response = {
+            let mut state = self.state();
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            state.handle(conn, request).unwrap_or_else(error_response)
+        };
+        if releases_transport && response == DaemonResponse::TransportLeaseReleased {
+            self.engine_gone();
+        }
+        Some(response)
+    }
+    fn close(&self, conn: ConnectionId, closed: &AtomicBool) {
+        let gone = {
+            let mut state = self.state();
+            closed.store(true, Ordering::SeqCst);
+            state.disconnect(conn)
+        };
+        if gone.released.contains(&LeaseKind::Transport) {
+            self.engine_gone();
         }
     }
-    fn connection(&self, stream: UnixStream) -> Result<()> {
+    /// The engine owner went away: replace a frozen "playing" frame with an idle one, unless
+    /// some engine still owns the telemetry region.
+    fn engine_gone(&self) {
+        let _ = publish_idle_if_unowned(&self.telemetry_path);
+    }
+    fn connection(self: Arc<Self>, stream: UnixStream) {
+        let conn = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        let closed = Arc::new(AtomicBool::new(false));
+        let Ok(mut writer) = stream.try_clone() else {
+            return;
+        };
+        // Requests are handled in order on a second thread so that a closed connection is
+        // noticed (and its leases released) even while a long worker job is running.
+        let (tx, rx) = mpsc::channel::<Result<DaemonRequest, String>>();
+        let handler = {
+            let service = self.clone();
+            let closed = closed.clone();
+            thread::spawn(move || {
+                for request in rx {
+                    let response = match request {
+                        Ok(request) => match service.handle(conn, &closed, request) {
+                            Some(response) => response,
+                            None => break,
+                        },
+                        Err(message) => DaemonResponse::Error {
+                            code: ErrorCode::Request.as_str().into(),
+                            message,
+                        },
+                    };
+                    if send(&mut writer, &response).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
         let mut reader = BufReader::new(stream);
-        while let Some(request) = receive(&mut reader)? {
-            send(reader.get_mut(), &self.handle(request))?;
+        while let Ok(Some(frame)) = read_frame(&mut reader) {
+            let request = serde_json::from_slice(&frame).map_err(|e| e.to_string());
+            if tx.send(request).is_err() {
+                break;
+            }
         }
-        Ok(())
+        self.close(conn, &closed);
+        drop(tx);
+        let _ = handler.join();
     }
 }
 
-fn receive<T: serde::de::DeserializeOwned>(
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("frame exceeds {FRAME_LIMIT} bytes or is not newline-terminated")]
+    Malformed,
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+pub(crate) fn read_frame(
     stream: &mut BufReader<UnixStream>,
-) -> Result<Option<T>> {
+) -> Result<Option<Vec<u8>>, FrameError> {
     let mut frame = Vec::new();
     let n = stream
         .take(FRAME_LIMIT as u64 + 1)
@@ -211,78 +687,136 @@ fn receive<T: serde::de::DeserializeOwned>(
     if n == 0 {
         return Ok(None);
     }
-    ensure!(
-        n <= FRAME_LIMIT && frame.last() == Some(&b'\n'),
-        "daemon.frame"
-    );
-    Ok(Some(serde_json::from_slice(&frame)?))
+    if n > FRAME_LIMIT || frame.last() != Some(&b'\n') {
+        return Err(FrameError::Malformed);
+    }
+    Ok(Some(frame))
 }
-fn send(stream: &mut UnixStream, msg: &impl serde::Serialize) -> Result<()> {
+pub(crate) fn send(stream: &mut UnixStream, msg: &impl serde::Serialize) -> Result<(), FrameError> {
     let mut bytes = serde_json::to_vec(msg)?;
-    ensure!(bytes.len() < FRAME_LIMIT, "daemon.frame");
+    if bytes.len() >= FRAME_LIMIT {
+        return Err(FrameError::Malformed);
+    }
     bytes.push(b'\n');
     Ok(stream.write_all(&bytes)?)
 }
+
 pub struct DaemonServer {
     listener: UnixListener,
     socket: PathBuf,
     service: Arc<Service>,
-    telemetry: TelemetryShmWriter,
     _lock: File,
 }
 impl DaemonServer {
+    /// Binds `socket` for the project at `root`.
+    ///
+    /// Ownership rule: the daemon that holds the exclusive lock on `<socket>.lock` owns the
+    /// socket path. A second daemon gets `BindError::AlreadyRunning`; the lock holder removes
+    /// a socket left behind by a daemon that died. The runtime directory is created (0700) if
+    /// missing. The telemetry region is never held: see `crate::shm`.
     pub fn bind(root: &Path, socket: &Path, pool: SupervisedWorkerPool) -> Result<Self> {
         let dir = socket.parent().unwrap_or(Path::new("."));
-        if !dir.as_os_str().is_empty() {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(dir)?;
-        }
+        ensure_runtime_dir(dir)?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(socket.with_extension("lock"))?;
-        lock.try_lock()?;
-        let root = root.canonicalize()?;
-        let state = Mutex::new(DaemonState::open(&root)?);
-        let telemetry = TelemetryShmWriter::create(&dir.join("telemetry.shm"))?;
-        if fs::symlink_metadata(socket).is_ok_and(|m| m.file_type().is_socket()) {
-            match UnixStream::connect(socket) {
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(socket)?,
-                _ => return Err(io::Error::from(io::ErrorKind::AddrInUse).into()),
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(BindError::AlreadyRunning {
+                    socket: socket.to_owned(),
+                }
+                .into());
             }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let state = DaemonState::open(root)?;
+        let root = state.root().to_owned();
+        match fs::symlink_metadata(socket) {
+            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(socket)?,
+            Ok(_) => {
+                return Err(BindError::NotASocket {
+                    path: socket.to_owned(),
+                }
+                .into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let listener = UnixListener::bind(socket)?;
         fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+        let telemetry_path = dir.join("telemetry.shm");
+        publish_idle_if_unowned(&telemetry_path)?;
         Ok(Self {
             listener,
             socket: socket.to_owned(),
-            service: Arc::new(Service { root, state, pool }),
-            telemetry,
+            service: Arc::new(Service {
+                root,
+                state: Mutex::new(state),
+                pool,
+                telemetry_path,
+                next_connection: AtomicU64::new(1),
+            }),
             _lock: lock,
         })
     }
-    pub fn telemetry(&mut self) -> &mut TelemetryShmWriter {
-        &mut self.telemetry
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
     pub fn worker_crash_count(&self) -> u64 {
         self.service.pool.worker_crash_count()
     }
+    /// `(edit, transport)` lease holders.
+    pub fn lease_holders(&self) -> (Option<u64>, Option<u64>) {
+        let state = self.service.state();
+        (state.edit_lease_holder(), state.transport_lease_holder())
+    }
     pub fn serve_connection(&self) -> io::Result<thread::JoinHandle<()>> {
         let (stream, _) = self.listener.accept()?;
         let service = self.service.clone();
-        thread::Builder::new().spawn(move || {
-            let _ = service.connection(stream);
-        })
+        thread::Builder::new().spawn(move || service.connection(stream))
     }
     pub fn serve(&self) -> io::Result<()> {
         loop {
-            self.serve_connection()?;
+            match self.serve_connection() {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
         }
+    }
+    /// Serves on a background thread until the returned handle is shut down or dropped.
+    pub fn spawn(self) -> io::Result<DaemonHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let socket = self.socket.clone();
+        let service = self.service.clone();
+        let thread = {
+            let stop = stop.clone();
+            thread::Builder::new().spawn(move || {
+                while let Ok((stream, _)) = self.listener.accept() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let service = self.service.clone();
+                    let _ = thread::Builder::new().spawn(move || service.connection(stream));
+                }
+                drop(self);
+            })?
+        };
+        Ok(DaemonHandle {
+            stop,
+            socket,
+            service,
+            thread: Some(thread),
+        })
     }
 }
 impl Drop for DaemonServer {
@@ -290,13 +824,41 @@ impl Drop for DaemonServer {
         let _ = fs::remove_file(&self.socket);
     }
 }
-pub struct DaemonClient(BufReader<UnixStream>);
-impl DaemonClient {
-    pub fn connect(socket: &Path) -> io::Result<Self> {
-        Ok(Self(BufReader::new(UnixStream::connect(socket)?)))
+
+/// A daemon serving on a background thread (see `DaemonServer::spawn`).
+pub struct DaemonHandle {
+    stop: Arc<AtomicBool>,
+    socket: PathBuf,
+    service: Arc<Service>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl DaemonHandle {
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
-    pub fn request(&mut self, request: &DaemonRequest) -> Result<DaemonResponse> {
-        send(self.0.get_mut(), request)?;
-        receive(&mut self.0)?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof).into())
+    pub fn worker_crash_count(&self) -> u64 {
+        self.service.pool.worker_crash_count()
+    }
+    /// `(edit, transport)` lease holders.
+    pub fn lease_holders(&self) -> (Option<u64>, Option<u64>) {
+        let state = self.service.state();
+        (state.edit_lease_holder(), state.transport_lease_holder())
+    }
+    /// Stops accepting, removes the socket and releases the socket lock. Connections already
+    /// accepted finish on their own threads.
+    pub fn shutdown(mut self) {
+        self.stop_now();
+    }
+    fn stop_now(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.socket);
+            let _ = thread.join();
+        }
+    }
+}
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.stop_now();
     }
 }
