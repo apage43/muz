@@ -53,10 +53,36 @@ fn S_patch_unsupported_forms_in_node_out_and_const_slots() {
         "E0231",
         "`cut` has no field `hz`",
     );
-    has(
-        &wrap("  out stereo(osc.saw(note.freq) * env.adsr(1ms, nomod.x))"),
-        "E0203",
-        "`nomod`",
+    // An unbound root in a compile-time slot may be an imported module the first pass
+    // cannot see; the complete compile reports it.
+    let src = wrap("  out stereo(osc.saw(note.freq) * env.adsr(1ms, nomod.x))");
+    assert!(diags(&src).is_empty(), "{:#?}", diags(&src));
+    let decl = QueryDb::check_source_once("probe.mz", &src)
+        .ast
+        .items
+        .into_iter()
+        .find_map(|it| match it {
+            muz_syntax::Item::Patch(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    let mut ds = Vec::new();
+    muz_sema::compile_patch_with_extern(
+        "probe.mz",
+        &decl,
+        &Default::default(),
+        &Default::default(),
+        &muz_sema::PatchExternData {
+            complete: true,
+            ..Default::default()
+        },
+        &mut ds,
+    );
+    assert!(
+        ds.iter().any(|d| d.code == "E0203"
+            && d.message.contains("`nomod`")
+            && d.span.end > d.span.start),
+        "{ds:#?}"
     );
 }
 

@@ -1701,6 +1701,9 @@ impl<'a> PatchLowerer<'a> {
                 {
                     return Ok(ConstVal::module_const(v, d));
                 }
+                if self.unseen_import_path(expr) {
+                    return Ok(ConstVal::module_const(f64::NAN, DimType::Any));
+                }
                 if let ExprKind::Ident(root) = &base.kind
                     && (self.env.contains_key(root) || self.param_values.contains_key(root))
                 {
@@ -2000,6 +2003,27 @@ impl<'a> PatchLowerer<'a> {
             params,
             unknown,
         })
+    }
+
+    /// True in the first pass (`extern_data.complete == false`) for a dotted name
+    /// `alias.name` whose root nothing in this compile binds: it may name a binding of an
+    /// imported module, which only the complete compile can see (and reports when it does
+    /// not exist), so the first pass reads it as a constant whose value is not known.
+    fn unseen_import_path(&self, expr: &Expr) -> bool {
+        if self.extern_data.complete {
+            return false;
+        }
+        let Some(full) = expr_dotted_name(expr) else {
+            return false;
+        };
+        let root = full.split('.').next().unwrap_or_default();
+        let prefix = format!("{root}.");
+        !matches!(root, "note" | "audio" | "song")
+            && !self.is_bound(root)
+            && !self.param_values.contains_key(root)
+            && !self.asset_names.contains(root)
+            && !self.global_consts.contains_key(root)
+            && !self.global_consts.keys().any(|k| k.starts_with(&prefix))
     }
 
     fn unknown_field_kind(&self, base: &Expr, field: &Ident) -> PatchErrorKind {
@@ -2411,6 +2435,9 @@ impl<'a> PatchLowerer<'a> {
                     if let Some(&(val, dim)) = self.global_consts.get(&full) {
                         return (self.push_op(PatchOp::Const(val as f32)), dim);
                     }
+                }
+                if self.unseen_import_path(expr) {
+                    return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
                 }
                 let kind = self.unknown_field_kind(base, field);
                 let span = if matches!(kind, PatchErrorKind::UndefinedIdent { .. }) {

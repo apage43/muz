@@ -147,14 +147,18 @@ impl Evaluator {
 
         let computed = computed_tables(decl);
         if !computed.is_empty() {
-            // Parameters the call leaves out read their declared defaults.
+            // Parameters the call leaves out read their declared defaults. A default that
+            // reads an earlier parameter reads that parameter's declared default, as the
+            // device spec and the compile-time slots do, not this call's value.
+            let mut defaults: BTreeMap<String, Value> = BTreeMap::new();
             for p in &decl.params {
-                if !locals.contains_key(&p.name.name)
-                    && let Some(def) = &p.default
-                {
-                    let v = self.eval_in_module(&source.module, def, &locals)?;
-                    locals.insert(p.name.name.clone(), v);
+                if let Some(def) = &p.default {
+                    let v = self.eval_in_module(&source.module, def, &defaults)?;
+                    defaults.insert(p.name.name.clone(), v);
                 }
+            }
+            for (name, v) in defaults {
+                locals.entry(name).or_insert(v);
             }
             let instance_key = locals
                 .iter()
