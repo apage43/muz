@@ -110,7 +110,16 @@ struct Parser<'a> {
     /// Set just before parsing a check rule's argument list, where prefix comparators are
     /// allowed; consumed by that list so nested calls do not inherit it.
     allow_prefix_cmp: bool,
+    /// Diagnostics still allowed in the current `score` / `drums` block. Text that is not
+    /// music (for example code swallowed by a stray `drums {`) would otherwise give one
+    /// error per word.
+    modal_errors_left: u32,
+    /// An end-of-file error has been reported (see `eof_error_already_reported`).
+    eof_reported: bool,
 }
+
+/// Maximum diagnostics reported from one `score` or `drums` block.
+const MODAL_ERROR_LIMIT: u32 = 3;
 
 /// Maximum expression nesting. Deeper input is a diagnostic instead of a stack overflow in
 /// the parser or in the recursive passes that walk the AST.
@@ -132,6 +141,16 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             too_deep: false,
             allow_prefix_cmp: false,
+            modal_errors_left: u32::MAX,
+            eof_reported: false,
+        }
+    }
+
+    /// Reports a diagnostic from inside a `score` / `drums` block, within that block's budget.
+    fn modal_error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
+        if self.modal_errors_left > 0 {
+            self.modal_errors_left -= 1;
+            self.error(code, span, msg);
         }
     }
 
@@ -602,24 +621,46 @@ impl<'a> Parser<'a> {
         if let Some(tok) = self.eat_normal(expected) {
             Some(tok)
         } else {
+            if self.absorb_broken_string() || self.eof_error_already_reported() {
+                return None;
+            }
             let p = self.peek_non_trivia_pos() as u32;
-            let found = self
-                .peek_normal()
-                .map(|(k, t, _, _)| {
-                    if k == SyntaxKind::PitchLit {
-                        format!("pitch literal `{t}`")
-                    } else {
-                        format!("`{t}`")
-                    }
-                })
-                .unwrap_or_else(|| "end of file".to_owned());
+            let (found, end) = match self.peek_normal() {
+                Some((SyntaxKind::PitchLit, t, _, e)) => (format!("pitch literal `{t}`"), e),
+                Some((_, t, _, e)) => (format!("`{t}`"), e),
+                None => ("end of file".to_owned(), p as usize),
+            };
             self.error(
                 "E0101",
-                ByteSpan { start: p, end: p },
+                ByteSpan {
+                    start: p,
+                    end: end as u32,
+                },
                 format!("expected {what}, found {found}"),
             );
             None
         }
+    }
+
+    /// When the next token is an unterminated string, consumes it (reporting E0130 once)
+    /// instead of piling an "expected ..., found `\"...`" error on top of it.
+    fn absorb_broken_string(&mut self) -> bool {
+        match self.peek_normal() {
+            Some((SyntaxKind::StringLit, text, _, _)) if !string_lit_terminated(text) => {
+                self.bump_normal();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// At end of file only the innermost missing piece is reported; the enclosing
+    /// constructs that are consequently unclosed add nothing new.
+    fn eof_error_already_reported(&mut self) -> bool {
+        if self.peek_normal().is_some() {
+            return false;
+        }
+        std::mem::replace(&mut self.eof_reported, true)
     }
 
     /// Expects the closer matching `open`. When it is missing at end of file, or the parser
@@ -634,6 +675,9 @@ impl<'a> Parser<'a> {
     }
 
     fn report_unclosed(&mut self, close: SyntaxKind, open: &SyntaxToken) {
+        if self.absorb_broken_string() || self.eof_error_already_reported() {
+            return;
+        }
         let closer = match close {
             SyntaxKind::RBrace => "}",
             SyntaxKind::RParen => ")",
@@ -1147,6 +1191,7 @@ impl<'a> Parser<'a> {
     fn parse_block_contents_inner(&mut self) -> (Vec<Stmt>, Option<Box<Expr>>) {
         let mut stmts = Vec::new();
         let mut tail: Option<Box<Expr>> = None;
+        let mut quiet = false;
         loop {
             if self.peek_normal_kind() == Some(SyntaxKind::RBrace) || self.peek_normal().is_none() {
                 break;
@@ -1266,7 +1311,19 @@ impl<'a> Parser<'a> {
                         );
                     }
                 }
+                // After one failure, stay quiet until a statement parses cleanly to the end
+                // of its line: text that is not code (say, a table swallowed by a stray
+                // brace) otherwise reports once per line.
+                if quiet {
+                    self.diagnostics.truncate(diags_before);
+                }
+                quiet = true;
                 self.sync_statement(self.pos == before, false);
+            } else if self.peek_is_newline_before_token()
+                || matches!(self.peek_normal_kind(), Some(SyntaxKind::RBrace) | None)
+                || self.src[..self.pos].ends_with(';')
+            {
+                quiet = false;
             }
         }
         (stmts, tail)
@@ -2146,6 +2203,13 @@ impl<'a> Parser<'a> {
     // ========================================================================
 
     fn parse_score_block(&mut self) -> Option<ScoreBlock> {
+        let saved = std::mem::replace(&mut self.modal_errors_left, MODAL_ERROR_LIMIT);
+        let out = self.parse_score_block_inner();
+        self.modal_errors_left = saved;
+        out
+    }
+
+    fn parse_score_block_inner(&mut self) -> Option<ScoreBlock> {
         self.consume_trivia();
         self.start_node(SyntaxKind::ScoreBlock);
         self.bump_normal(); // score
@@ -2318,7 +2382,7 @@ impl<'a> Parser<'a> {
             }
             if self.pos == before {
                 let tok = self.consume_error_run();
-                self.error(
+                self.modal_error(
                     "E0110",
                     tok.span,
                     format!("unexpected `{}` inside `score` block", tok.text),
@@ -2363,7 +2427,7 @@ impl<'a> Parser<'a> {
                 pitches.push(gp);
             } else {
                 let tok = self.consume_error_run();
-                self.error(
+                self.modal_error(
                     "E0110",
                     tok.span,
                     format!("unexpected `{}` inside chord `[...]`", tok.text),
@@ -2376,7 +2440,7 @@ impl<'a> Parser<'a> {
             self.push_token(SyntaxKind::RBracket, cs, self.pos);
         } else {
             let p = self.pos as u32;
-            self.error("E0110", ByteSpan { start: p, end: p }, "expected `]` to close chord");
+            self.modal_error("E0110", ByteSpan { start: p, end: p }, "expected `]` to close chord");
         }
         let duration = self.try_parse_duration();
         let (slur_start, slur_end, annotations) = self.parse_post_note_modifiers();
@@ -2449,7 +2513,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.pos == name_start {
-            self.error(
+            self.modal_error(
                 "E0111",
                 ByteSpan {
                     start: at_start as u32,
@@ -2515,7 +2579,7 @@ impl<'a> Parser<'a> {
             to = self.parse_pitch_atom();
             if to.is_none() {
                 let p = self.pos as u32;
-                self.error(
+                self.modal_error(
                     "E0110",
                     ByteSpan { start: p, end: p },
                     "expected target pitch after `~>`",
@@ -2709,6 +2773,13 @@ impl<'a> Parser<'a> {
     // ========================================================================
 
     fn parse_drums_block(&mut self) -> Option<DrumsBlock> {
+        let saved = std::mem::replace(&mut self.modal_errors_left, MODAL_ERROR_LIMIT);
+        let out = self.parse_drums_block_inner();
+        self.modal_errors_left = saved;
+        out
+    }
+
+    fn parse_drums_block_inner(&mut self) -> Option<DrumsBlock> {
         self.consume_trivia();
         self.start_node(SyntaxKind::DrumsBlock);
         self.bump_normal(); // drums
@@ -2800,7 +2871,7 @@ impl<'a> Parser<'a> {
             self.push_token(SyntaxKind::Colon, cs, self.pos);
         } else {
             let p = self.pos as u32;
-            self.error("E0112", ByteSpan { start: p, end: p }, "expected `:` after drum lane name");
+            self.modal_error("E0112", ByteSpan { start: p, end: p }, "expected `:` after drum lane name");
         }
         let mut steps = Vec::new();
         loop {
@@ -2833,7 +2904,7 @@ impl<'a> Parser<'a> {
                 let ss = self.pos;
                 self.pos += rem.chars().next().map_or(1, |c| c.len_utf8());
                 let tok = self.push_token(SyntaxKind::ErrorToken, ss, self.pos);
-                self.error(
+                self.modal_error(
                     "E0112",
                     tok.span,
                     format!("invalid drum step `{}`; expected x, X, o, g, or .", tok.text),
@@ -3749,6 +3820,9 @@ impl<'a> Parser<'a> {
 
     fn parse_primary_expr(&mut self) -> Option<Expr> {
         let Some((kind, _, _, _)) = self.peek_normal() else {
+            if self.eof_error_already_reported() {
+                return None;
+            }
             let p = self.src.len() as u32;
             self.error(
                 "E0114",
