@@ -111,11 +111,17 @@ pub enum BindIssue {
     /// A chord symbol produced by a `harmony` splice does not parse.
     BadChord { text: String },
     /// `@name` on a note is not an articulation the score knows.
-    UnknownAnnotation { name: String, candidates: Vec<String> },
+    UnknownAnnotation {
+        name: String,
+        candidates: Vec<String>,
+    },
     /// `@vel(...)` outside 0..1 (or 0%..100%).
     VelocityOutOfRange { found: f64 },
     /// A `drums` lane name that maps to no drum sound.
-    UnknownDrumLane { lane: String, candidates: Vec<String> },
+    UnknownDrumLane {
+        lane: String,
+        candidates: Vec<String>,
+    },
     /// A drum lane whose step count does not divide its bar evenly.
     UnevenDrumSteps {
         lane: String,

@@ -2920,19 +2920,23 @@ fn lower_part_body(
     let prev_module = std::mem::replace(&mut eval.current_module, mod_key.to_owned());
     // The score and the drums of one body are read by the same lowering as a
     // pattern value and placed side by side.
-    for (block, kind) in [(body.score.as_ref().map(|s| s.span), "score"), (body.drums.as_ref().map(|d| d.span), "drums")] {
-        let Some(src) = block else {
-            continue;
-        };
+    let blocks = (body.score.iter().map(Ok)).chain(body.drums.iter().map(Err));
+    for block in blocks {
         let mut frame = ScoreFrame::placed(grid, default_gate, strum);
-        let read = match (kind, &body.score, &body.drums) {
-            ("score", Some(score), _) => {
-                eval.eval_score_block_framed(score, &BTreeMap::new(), &mut frame)
-            }
-            (_, _, Some(drums)) => eval.eval_drums_block_framed(drums, &mut frame),
-            _ => continue,
+        let (read, src, kind) = match block {
+            Ok(score) => (
+                eval.eval_score_block_framed(score, &BTreeMap::new(), &mut frame),
+                score.span,
+                "score",
+            ),
+            Err(drums) => (
+                eval.eval_drums_block_framed(drums, &mut frame),
+                drums.span,
+                "drums",
+            ),
         };
-        report_score_issues(std::mem::take(&mut frame.issues), mod_key, diagnostics, eval);
+        let issues = std::mem::take(&mut frame.issues);
+        report_score_issues(issues, mod_key, diagnostics, eval);
         let pat = match read {
             Ok(pat) => pat,
             Err(message) => {

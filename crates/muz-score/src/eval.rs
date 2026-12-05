@@ -4743,7 +4743,10 @@ impl Evaluator {
             // Two rows for one lane share a bar. That is usually a second bar
             // written without closing the first group.
             for (i, lane) in group.lanes.iter().enumerate() {
-                if group.lanes[..i].iter().any(|l| l.name.name == lane.name.name) {
+                if group.lanes[..i]
+                    .iter()
+                    .any(|l| l.name.name == lane.name.name)
+                {
                     let issue = BindIssue::DuplicateDrumLane {
                         lane: lane.name.name.clone(),
                     };
@@ -4778,7 +4781,11 @@ impl Evaluator {
                             DrumStepKind::Hit => (base_midi, 0.80_f32),
                             DrumStepKind::Accent => (base_midi, 0.96_f32),
                             DrumStepKind::Open => {
-                                let open = if name.contains("hat") { 46.0 } else { base_midi };
+                                let open = if name.contains("hat") {
+                                    46.0
+                                } else {
+                                    base_midi
+                                };
                                 (open, 0.78_f32)
                             }
                             DrumStepKind::Ghost => (base_midi, 0.35_f32),
@@ -4911,10 +4918,8 @@ impl Evaluator {
                             (Some(cn), Some(v)) => {
                                 out.cc.push((cn.clamp(0.0, 127.0) as u8, v as f32))
                             }
-                            (None, _) => frame.bind(
-                                args[0].value.span,
-                                wrong("cc", expected, value_kind(&c)),
-                            )?,
+                            (None, _) => frame
+                                .bind(args[0].value.span, wrong("cc", expected, value_kind(&c)))?,
                             (_, None) => frame.bind(
                                 args[1].value.span,
                                 wrong("cc", expected, value_kind(&val)),
@@ -5022,7 +5027,11 @@ impl Evaluator {
             let half = (dur / 2).max(1);
             let first_vg = self.alloc_group();
             let second_vg = self.alloc_group();
-            let glide = if ann.glide_s > 0.0 { ann.glide_s } else { 0.035 };
+            let glide = if ann.glide_s > 0.0 {
+                ann.glide_s
+            } else {
+                0.035
+            };
             for gp in pitches {
                 out.push(PatternNote {
                     gate: 1.0,

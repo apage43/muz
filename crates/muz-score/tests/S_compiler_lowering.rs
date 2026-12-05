@@ -64,9 +64,11 @@ fn tone_ids(ws: &CompiledWorkspace, part: &str) -> Vec<DefId> {
     ws.parts[part]
         .events
         .iter()
-        .flat_map(|ScoreEvent::Voicing { voicing_id, tones, .. }| {
-            std::iter::once(*voicing_id).chain(tones.iter().map(|t| t.id))
-        })
+        .flat_map(
+            |ScoreEvent::Voicing {
+                 voicing_id, tones, ..
+             }| { std::iter::once(*voicing_id).chain(tones.iter().map(|t| t.id)) },
+        )
         .collect()
 }
 
@@ -137,9 +139,8 @@ fn degrees_count_from_the_chord_root_through_chord_then_key() {
                part t in d { score { | ^7:h ^0:h | } }\n\
                part o in e { score { | ^5:h ^7:h | } }\n";
     let ws = ok(src);
-    let pitches = |part: &str| -> Vec<i32> {
-        notes(&ws, part).into_iter().flat_map(|(_, p)| p).collect()
-    };
+    let pitches =
+        |part: &str| -> Vec<i32> { notes(&ws, part).into_iter().flat_map(|(_, p)| p).collect() };
     // Over G7 in C major: chord tones G B D F, other steps from the key.
     assert_eq!(pitches("g"), vec![67, 69, 71, 72, 74, 76, 77, 79]);
     // `^3` is the chord's own third; `b` lowers the result.
@@ -161,7 +162,12 @@ fn a_pattern_value_follows_the_harmony_of_each_place() {
     let ws = ok(src);
     assert_eq!(
         notes(&ws, "x"),
-        vec![(0.0, vec![67]), (2.0, vec![71]), (4.0, vec![65]), (6.0, vec![69])]
+        vec![
+            (0.0, vec![67]),
+            (2.0, vec![71]),
+            (4.0, vec![65]),
+            (6.0, vec![69])
+        ]
     );
 }
 
@@ -170,7 +176,11 @@ fn a_degree_where_no_chord_is_active_is_an_error() {
     let src = "piece nochord\nmeter 4/4\nkey C major\nform a:1 b:1\nharmony a = | C |\n\
                part x { score { | ^1:w | ^3:w | } }\n";
     let d = expect_code(src, "E0383");
-    assert!(d.message.contains("bar 1 of section `b#1`"), "{}", d.message);
+    assert!(
+        d.message.contains("bar 1 of section `b#1`"),
+        "{}",
+        d.message
+    );
     let src = "piece nochord\nmeter 4/4\nform a:1\nlet m = score { | ^1:w | }\npart x = m\n";
     expect_code(src, "E0383");
 }
@@ -218,7 +228,9 @@ fn editing_one_part_keeps_the_ids_of_another() {
 #[test]
 fn inserting_a_note_keeps_the_ids_of_notes_at_other_onsets() {
     let head = "piece ids\nmeter 4/4\nform a:1\n";
-    let before = ok(&format!("{head}part p {{ score {{ | c4:q d4 e4 f4 | }} }}\n"));
+    let before = ok(&format!(
+        "{head}part p {{ score {{ | c4:q d4 e4 f4 | }} }}\n"
+    ));
     let after = ok(&format!(
         "{head}part p {{ score {{ | c4:e c#4:e d4:q e4 f4 | }} }}\n"
     ));
@@ -265,7 +277,9 @@ fn an_unknown_drum_lane_is_an_error_in_both_forms() {
                  let d = drums { | tom9: x . x . | }\npart p : Drums = d\n";
     let diags = compile(value).expect_err("unknown lane in a value");
     assert!(
-        diags.iter().any(|d| d.message.contains("unknown drum lane `tom9`")),
+        diags
+            .iter()
+            .any(|d| d.message.contains("unknown drum lane `tom9`")),
         "{diags:#?}"
     );
 }
@@ -323,11 +337,23 @@ fn voicing(ws: &CompiledWorkspace, part: &str, beat: i64) -> (i64, f32, Vec<bool
     ws.parts[part]
         .events
         .iter()
-        .find_map(|ScoreEvent::Voicing { at, dur, gate, tones, .. }| {
-            (at.0 == beat * BEAT).then(|| {
-                (dur.0, *gate, tones.iter().map(|t| t.tie_from.is_some()).collect())
-            })
-        })
+        .find_map(
+            |ScoreEvent::Voicing {
+                 at,
+                 dur,
+                 gate,
+                 tones,
+                 ..
+             }| {
+                (at.0 == beat * BEAT).then(|| {
+                    (
+                        dur.0,
+                        *gate,
+                        tones.iter().map(|t| t.tie_from.is_some()).collect(),
+                    )
+                })
+            },
+        )
         .unwrap_or_else(|| panic!("no voicing at beat {beat}"))
 }
 
@@ -342,7 +368,11 @@ fn a_last_note_tied_to_nothing_rings_through_the_tail() {
     assert_eq!(dur, 5 * BEAT);
     assert_eq!(gate, 1.0);
     // The pattern span is unchanged, so span checks still hold.
-    assert!(ws.check_assertions.iter().all(|c| c.passed), "{:?}", ws.check_assertions);
+    assert!(
+        ws.check_assertions.iter().all(|c| c.passed),
+        "{:?}",
+        ws.check_assertions
+    );
     // Notes without a dangling tie keep their written length.
     assert_eq!(voicing(&ws, "p", 0).0, 2 * BEAT);
 }

@@ -302,7 +302,9 @@ fn chord_member(chord: &ChordSpec, step: u8) -> Option<u8> {
     let dim7 = has(3) && has(6) && has(9) && !has(10) && !has(11);
     match step {
         0 => Some(0),
-        1 => first(&[14, 13, 15]).map(|i| i - 12).or_else(|| first(&[2, 1])),
+        1 => first(&[14, 13, 15])
+            .map(|i| i - 12)
+            .or_else(|| first(&[2, 1])),
         2 => first(&[4, 3]),
         3 => first(&[17, 18]).map(|i| i - 12).or_else(|| first(&[5])),
         4 => first(&[7, 6, 8]),
@@ -357,7 +359,8 @@ impl IdScope {
         fnv(&mut h, &rel.to_le_bytes());
         fnv(&mut h, &ordinal.to_le_bytes());
         fnv(&mut h, &tone.to_le_bytes());
-        DefId(h)
+        // The top bits stay clear: `mz desk` numbers its live tones there.
+        DefId((h >> 4).max(1))
     }
 }
 
