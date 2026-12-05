@@ -33,6 +33,7 @@ use muz_types::{
     AutomationSegment, BoundaryPolicy, CANONICAL_PPQ, LensKind, Meter, NodeId, OccurrencePath,
     ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds, SectionSpine, SessionTopology,
     TempoCurve, TickSpan,
+    BusBinding, DeviceInstanceSpec, TrackBinding,
 };
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
 use rune::{TextEdit, Tx, Waker};
@@ -2291,7 +2292,7 @@ impl DeskState {
                 ws,
                 false,
                 false,
-                format!("Updated to Revision {}", self.revision),
+                "Loaded the updated source".to_owned(),
             );
         }
     }
@@ -5506,7 +5507,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
                         *ws,
                         false,
                         false,
-                        format!("Followed changes · Revision {}", s.revision),
+                        "Followed source changes".to_owned(),
                     );
                 } else {
                     s.pending_workspace = Some(*ws);
@@ -5719,6 +5720,17 @@ fn compile_mutated_workspace(
     muz_score::compile_target(&compile_p).map_err(|d| format!("{d:?}"))
 }
 
+/// The compiler's post-insert `<track>.out` fader/pan stage (kit pads included).
+fn is_track_fader_stage(tr: &TrackBinding, dev: &DeviceInstanceSpec) -> bool {
+    Some(dev.node_id) != tr.instrument_node && dev.path == format!("{}.out", tr.track_id)
+}
+
+/// A bus's own input or fader stage: the bus node itself (`<bus>`, or the unity summing
+/// input `<bus>.in` when the bus has inserts) and the post-insert fader stage `<bus>`.
+fn is_bus_fader_stage(bus: &BusBinding, dev: &DeviceInstanceSpec) -> bool {
+    dev.node_id == bus.node_id || dev.path == bus.bus_id
+}
+
 fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
     let mut strips = Vec::new();
 
@@ -5738,6 +5750,12 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
 
         for (di, nid) in node_ids.iter().enumerate() {
             if let Some(dev) = topo.devices.iter().find(|d| d.node_id == *nid) {
+                // The `<track>.out` fader/pan stage is the strip's own fader and pan, staged
+                // as `gain_db` / `pan` on the track id. It is not a device written in the
+                // source, so it offers no knobs: an edit staged on it could never apply.
+                if is_track_fader_stage(tr, dev) {
+                    continue;
+                }
                 if device_label.is_empty() {
                     device_label = dev.spec.type_id.clone();
                 }
@@ -5819,27 +5837,25 @@ fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInfo> {
         let mut params = Vec::new();
         let mut dev_label = String::new();
         for (di, &nid) in chain_nodes.iter().enumerate() {
-            // With inserts, the bus node is the unity summing input `<bus>.in` in front of
-            // them. It is not written in the source, so it offers no knobs: an edit staged
-            // on it could never be applied. The bus fader and pan are the strip's own.
-            if nid == bus.node_id && !bus.insert_nodes.is_empty() {
-                continue;
-            }
             if let Some(dev) = topo.devices.iter().find(|d| d.node_id == nid) {
-                if dev_label.is_empty() && nid != bus.node_id {
+                // The bus input (`<bus>.in`, a unity summing node when the bus has inserts)
+                // and the bus fader stage (`<bus>`) are not devices written in the source:
+                // the bus fader and pan are the strip's own, staged as `gain_db` / `pan` on
+                // the bus id. They offer no knobs, since an edit staged on them could never
+                // apply.
+                if is_bus_fader_stage(bus, dev) {
+                    continue;
+                }
+                if dev_label.is_empty() {
                     dev_label = dev.spec.type_id.clone();
                 }
-                let group_title = if nid == bus.node_id {
-                    format!("Bus: {}", dev.spec.type_id)
-                } else {
-                    let ins_idx = bus
-                        .insert_nodes
-                        .iter()
-                        .position(|id| *id == nid)
-                        .map(|i| i + 1)
-                        .unwrap_or(di);
-                    format!("Insert {ins_idx}: {}", dev.spec.type_id)
-                };
+                let ins_idx = bus
+                    .insert_nodes
+                    .iter()
+                    .position(|id| *id == nid)
+                    .map(|i| i + 1)
+                    .unwrap_or(di);
+                let group_title = format!("Insert {ins_idx}: {}", dev.spec.type_id);
                 for pspec in &dev.spec.params {
                     let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
                     let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);

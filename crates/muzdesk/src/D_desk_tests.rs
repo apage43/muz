@@ -161,8 +161,9 @@ fn D_desk_strips_stage_canonical_fader_pan_and_device_knob_ids() {
     );
     assert!(st.changes.iter().all(|c| c.lens_grade == LensKind::Iso));
 
-    // Every knob on offer addresses something written in the source: a device on a track
-    // or bus, or the bus's own fader stage. The bus's internal summing input has no knobs.
+    // Every knob on offer addresses a device written in the source, on a track or a bus.
+    // The compiler's fader stages (`<track>.out`, `<bus>`, `<bus>.in`, `master`) offer no
+    // knobs: they are the strips' own faders and pans, staged on the track or bus id.
     let knob_paths: std::collections::BTreeSet<&str> = st
         .strips
         .iter()
@@ -170,7 +171,13 @@ fn D_desk_strips_stage_canonical_fader_pan_and_device_knob_ids() {
         .collect();
     assert_eq!(
         knob_paths.into_iter().collect::<Vec<_>>(),
-        ["band", "band.comp", "bass_trk.comp", "bass_trk.instrument", "pad_trk.comp", "pad_trk.instrument"]
+        [
+            "band.comp",
+            "bass_trk.comp",
+            "bass_trk.instrument",
+            "pad_trk.comp",
+            "pad_trk.instrument"
+        ]
     );
 }
 
