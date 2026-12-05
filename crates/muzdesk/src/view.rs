@@ -687,6 +687,18 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .max_w(l.vw * 0.36)
                     .truncate(),
             )
+    } else if let Some(progress) = &s.desk_progress {
+        row()
+            .items_center()
+            .gap(8.0)
+            .min_w(0.0)
+            .child(dot(6.0, theme::accent()))
+            .child(
+                meta_text(progress, theme::accent())
+                    .max_w(l.vw * 0.36)
+                    .truncate()
+                    .help_when_truncated(progress),
+            )
     } else if s.render_play_active {
         let rev = s.render_play_revision.unwrap_or(s.revision);
         row()

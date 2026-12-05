@@ -2,7 +2,8 @@
 //! `.muzdesk/{notes,requests,answers,changes}` for auto-follow hot-reload or
 //! `● rev ready · Switch` badge updates.
 
-use muz_score::{CompiledWorkspace, compile_target};
+use crate::state::PreparedSource;
+use muz_score::compile_target;
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rune::Waker;
@@ -85,7 +86,8 @@ fn fingerprint_mz_sources(
 /// Events pushed from the background file watcher thread to `DeskState::poll`.
 #[derive(Debug)]
 pub enum WatchEvent {
-    Compiled(Box<CompiledWorkspace>),
+    /// The source changed and recompiled; prepared for display on the watcher thread.
+    Compiled(Box<PreparedSource>),
     CompileError(String),
     CollabChanged,
 }
@@ -101,8 +103,108 @@ impl std::fmt::Debug for WorkspaceWatcher {
     }
 }
 
+/// A point in the watcher's event stream: released once the watcher has observed the
+/// creation of the file `name` in the watched directory, and every event before it.
+struct Barrier {
+    name: std::ffi::OsString,
+    reply: mpsc::Sender<()>,
+}
+
+/// The watcher thread's state: what changed and has not been handled yet.
+struct WatchLoop {
+    watch_dir: PathBuf,
+    compile_path: PathBuf,
+    tracked_files: BTreeSet<PathBuf>,
+    last_mz_fingerprint: [u8; 32],
+    pending_mz: Option<Instant>,
+    pending_collab: Option<Instant>,
+    out_tx: mpsc::Sender<WatchEvent>,
+    waker: Option<Waker>,
+}
+
+impl WatchLoop {
+    const DEBOUNCE: Duration = Duration::from_millis(150);
+
+    fn observe(&mut self, ev: &Event) {
+        if !is_mutation_event(&ev.kind) {
+            return;
+        }
+        for p in &ev.paths {
+            if p.extension().is_some_and(|e| e == "mz") {
+                self.pending_mz = Some(Instant::now());
+            } else if p.components().any(|c| c.as_os_str() == ".muzdesk") {
+                self.pending_collab = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Handle changes whose debounce window has passed (all of them when `force`).
+    fn run_due(&mut self, now: Instant, force: bool) {
+        let due = |t: Option<Instant>| {
+            t.is_some_and(|t| force || now.duration_since(t) >= Self::DEBOUNCE)
+        };
+        if due(self.pending_mz) {
+            self.pending_mz = None;
+            self.recompile();
+        }
+        if due(self.pending_collab) {
+            self.pending_collab = None;
+            let _ = self.out_tx.send(WatchEvent::CollabChanged);
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    fn recompile(&mut self) {
+        let current_fp =
+            fingerprint_mz_sources(&self.watch_dir, &self.compile_path, &self.tracked_files);
+        if current_fp == self.last_mz_fingerprint {
+            return;
+        }
+        self.last_mz_fingerprint = current_fp;
+        match compile_target(&self.compile_path) {
+            Ok(ws) => {
+                let mut added_tracked = false;
+                for f in &ws.loaded_files {
+                    if f.extension().is_some_and(|e| e == "mz") {
+                        let canon = f.canonicalize().unwrap_or_else(|_| f.clone());
+                        if self.tracked_files.insert(canon) {
+                            added_tracked = true;
+                        }
+                    }
+                }
+                if added_tracked {
+                    self.last_mz_fingerprint = fingerprint_mz_sources(
+                        &self.watch_dir,
+                        &self.compile_path,
+                        &self.tracked_files,
+                    );
+                }
+                let _ = self
+                    .out_tx
+                    .send(WatchEvent::Compiled(Box::new(PreparedSource::prepare(ws))));
+            }
+            Err(diags) => {
+                let msg = diags
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "recompile failed".into());
+                let _ = self.out_tx.send(WatchEvent::CompileError(msg));
+            }
+        }
+        self.wake();
+    }
+}
+
 struct WatcherInner {
     rx: Mutex<mpsc::Receiver<WatchEvent>>,
+    barriers: Mutex<mpsc::Sender<Barrier>>,
+    watch_dir: PathBuf,
     stop: Arc<AtomicBool>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -172,87 +274,51 @@ impl WorkspaceWatcher {
 
         // Snapshot initial `.mz` contents synchronously after registering watches so
         // edits arriving right after `start()` always differ from this baseline.
-        let mut last_mz_fingerprint =
-            fingerprint_mz_sources(&watch_dir, &compile_path, &tracked_files);
+        let barrier_dir = watch_dir.clone();
+        let last_mz_fingerprint = fingerprint_mz_sources(&watch_dir, &compile_path, &tracked_files);
 
+        let (ctl_tx, ctl_rx) = mpsc::channel::<Barrier>();
+        let mut state = WatchLoop {
+            watch_dir,
+            compile_path,
+            tracked_files,
+            last_mz_fingerprint,
+            pending_mz: None,
+            pending_collab: None,
+            out_tx,
+            waker,
+        };
         let thread = std::thread::Builder::new()
             .name("mz-desk-watcher".into())
             .spawn(move || {
-                let debounce = Duration::from_millis(150);
-                let mut pending_mz: Option<Instant> = None;
-                let mut pending_collab: Option<Instant> = None;
-
+                let mut barriers: Vec<Barrier> = Vec::new();
                 while !stop_bg.load(Ordering::Relaxed) {
-                    match raw_rx.recv_timeout(Duration::from_millis(50)) {
+                    let received = raw_rx.recv_timeout(Duration::from_millis(50));
+                    // A barrier is registered before its file is written, so it is in this
+                    // channel by the time its event arrives.
+                    barriers.extend(ctl_rx.try_iter());
+                    let mut reached = Vec::new();
+                    match received {
                         Ok(Ok(ev)) => {
-                            if !is_mutation_event(&ev.kind) {
-                                continue;
-                            }
-                            for p in &ev.paths {
-                                if p.extension().is_some_and(|e| e == "mz") {
-                                    pending_mz = Some(Instant::now());
-                                } else if p.components().any(|c| c.as_os_str() == ".muzdesk") {
-                                    pending_collab = Some(Instant::now());
-                                }
+                            if let Some(i) = barriers.iter().position(|b| {
+                                ev.paths
+                                    .iter()
+                                    .any(|p| p.file_name() == Some(b.name.as_os_str()))
+                            }) {
+                                reached.push(barriers.swap_remove(i));
+                            } else {
+                                state.observe(&ev);
                             }
                         }
                         Ok(Err(_)) => {}
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-
-                    let now = Instant::now();
-                    if let Some(t) = pending_mz
-                        && now.duration_since(t) >= debounce
-                    {
-                        pending_mz = None;
-                        let current_fp =
-                            fingerprint_mz_sources(&watch_dir, &compile_path, &tracked_files);
-                        if current_fp == last_mz_fingerprint {
-                            continue;
-                        }
-                        last_mz_fingerprint = current_fp;
-                        match compile_target(&compile_path) {
-                            Ok(ws) => {
-                                let mut added_tracked = false;
-                                for f in &ws.loaded_files {
-                                    if f.extension().is_some_and(|e| e == "mz") {
-                                        let canon = f.canonicalize().unwrap_or_else(|_| f.clone());
-                                        if tracked_files.insert(canon) {
-                                            added_tracked = true;
-                                        }
-                                    }
-                                }
-                                if added_tracked {
-                                    last_mz_fingerprint = fingerprint_mz_sources(
-                                        &watch_dir,
-                                        &compile_path,
-                                        &tracked_files,
-                                    );
-                                }
-                                let _ = out_tx.send(WatchEvent::Compiled(Box::new(ws)));
-                            }
-                            Err(diags) => {
-                                let msg = diags
-                                    .first()
-                                    .map(|d| d.message.clone())
-                                    .unwrap_or_else(|| "recompile failed".into());
-                                let _ = out_tx.send(WatchEvent::CompileError(msg));
-                            }
-                        }
-                        if let Some(w) = &waker {
-                            w();
-                        }
-                    }
-
-                    if let Some(t) = pending_collab
-                        && now.duration_since(t) >= debounce
-                    {
-                        pending_collab = None;
-                        let _ = out_tx.send(WatchEvent::CollabChanged);
-                        if let Some(w) = &waker {
-                            w();
-                        }
+                    // Every event queued before a barrier's has been observed: run what they
+                    // asked for now instead of waiting out the debounce, then release it.
+                    state.run_due(Instant::now(), !reached.is_empty());
+                    for b in reached {
+                        let _ = b.reply.send(());
                     }
                 }
             })?;
@@ -260,6 +326,8 @@ impl WorkspaceWatcher {
         Ok(Self {
             inner: Arc::new(WatcherInner {
                 rx: Mutex::new(out_rx),
+                barriers: Mutex::new(ctl_tx),
+                watch_dir: barrier_dir,
                 stop,
                 _watcher: Mutex::new(Some(watcher)),
                 thread: Mutex::new(Some(thread)),
@@ -275,6 +343,31 @@ impl WorkspaceWatcher {
             }
         }
         out
+    }
+    /// Wait until the watcher has observed every file event that happened before this call
+    /// and handled what they asked for (debounce windows are cut short), so the next
+    /// [`Self::drain`] returns everything they produced. Creates and removes one empty
+    /// `.mz-watch-barrier-*` file in the watched directory. Returns `false` when the
+    /// watcher did not see it within `timeout`.
+    pub fn barrier(&self, timeout: Duration) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name =
+            std::ffi::OsString::from(format!(".mz-watch-barrier-{}-{n}", std::process::id()));
+        let path = self.inner.watch_dir.join(&name);
+        let (reply, released) = mpsc::channel();
+        let registered = self
+            .inner
+            .barriers
+            .lock()
+            .map(|tx| tx.send(Barrier { name, reply }).is_ok())
+            .unwrap_or(false);
+        if !registered || std::fs::write(&path, b"").is_err() {
+            return false;
+        }
+        let seen = released.recv_timeout(timeout).is_ok();
+        let _ = std::fs::remove_file(&path);
+        seen
     }
 }
 
@@ -348,6 +441,25 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
 
         let watcher =
             WorkspaceWatcher::start(tmp.path().to_path_buf(), piece_path.clone(), None).unwrap();
+        // Each barrier returns once the watcher has seen every file event before it and run
+        // what they asked for, so each drain below is complete: no sleeps, no timing windows.
+        let settle = |watcher: &WorkspaceWatcher| {
+            assert!(
+                watcher.barrier(Duration::from_secs(30)),
+                "the watcher saw its barrier file"
+            );
+            watcher.drain()
+        };
+        let compiled = |evs: &[WatchEvent]| {
+            evs.iter()
+                .filter(|e| matches!(e, WatchEvent::Compiled(_)))
+                .count()
+        };
+        let collab = |evs: &[WatchEvent]| {
+            evs.iter()
+                .filter(|e| matches!(e, WatchEvent::CollabChanged))
+                .count()
+        };
 
         // Read-only opens (including running compile_target) must NEVER emit events.
         for _ in 0..3 {
@@ -355,45 +467,46 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
             let _ = std::fs::read_to_string(&note_path).unwrap();
             let _ = compile_target(&piece_path).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(350));
+        let evs = settle(&watcher);
         assert!(
-            watcher.drain().is_empty(),
-            "read-only opens of .mz and .muzdesk/ must not trigger watcher events"
+            evs.is_empty(),
+            "read-only opens of .mz and .muzdesk/ must not trigger watcher events: {evs:?}"
         );
 
         // No-op rewrite with identical bytes must be suppressed by the .mz content guard.
         std::fs::write(&piece_path, v1).unwrap();
-        std::thread::sleep(Duration::from_millis(350));
+        let evs = settle(&watcher);
         assert!(
-            watcher.drain().is_empty(),
-            "identical-content .mz rewrite must not emit redundant WatchEvent::Compiled"
+            evs.is_empty(),
+            "identical-content .mz rewrite must not emit redundant WatchEvent::Compiled: {evs:?}"
         );
 
         // Actual .mz edit must trigger WatchEvent::Compiled once, with no self-triggering loop.
         std::fs::write(&piece_path, &v2).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut got_compiled = false;
-        while Instant::now() < deadline {
-            for ev in watcher.drain() {
-                if matches!(ev, WatchEvent::Compiled(_)) {
-                    got_compiled = true;
-                }
-            }
-            if got_compiled {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        assert!(
-            got_compiled,
-            "actual .mz write must emit WatchEvent::Compiled"
+        let evs = settle(&watcher);
+        assert_eq!(
+            compiled(&evs),
+            1,
+            "actual .mz write emits one Compiled: {evs:?}"
         );
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        match &evs[0] {
+            WatchEvent::Compiled(src) => assert!(
+                src.workspace
+                    .sources
+                    .values()
+                    .any(|text| text.contains("tempo 128bpm")),
+                "compiled from the edited source"
+            ),
+            other => panic!("{other:?}"),
+        }
 
-        // Waiting past another debounce window must NOT re-trigger after compile_target read the file.
-        std::thread::sleep(Duration::from_millis(350));
+        // The compile read the file; those reads came before the next barrier and must not
+        // trigger a second compile.
+        let evs = settle(&watcher);
         assert!(
-            watcher.drain().is_empty(),
-            "compile_target reading .mz must not self-trigger a second WatchEvent::Compiled"
+            evs.is_empty(),
+            "compile_target reading .mz must not self-trigger a second WatchEvent::Compiled: {evs:?}"
         );
 
         // Actual .muzdesk/ write must trigger WatchEvent::CollabChanged, and subsequent reads must not.
@@ -402,29 +515,19 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
             "ulid = \"01TESTNOTE\"\nbase_revision = 0\nbody = \"updated\"\nattached_changes = []\n",
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut got_collab = false;
-        while Instant::now() < deadline {
-            for ev in watcher.drain() {
-                if matches!(ev, WatchEvent::CollabChanged) {
-                    got_collab = true;
-                }
-            }
-            if got_collab {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        assert!(
-            got_collab,
-            "actual .muzdesk/ write must emit WatchEvent::CollabChanged"
+        let evs = settle(&watcher);
+        assert_eq!(
+            collab(&evs),
+            1,
+            "actual .muzdesk/ write emits CollabChanged: {evs:?}"
         );
+        assert_eq!(evs.len(), 1, "{evs:?}");
 
         let _ = std::fs::read_to_string(&note_path).unwrap();
-        std::thread::sleep(Duration::from_millis(350));
+        let evs = settle(&watcher);
         assert!(
-            watcher.drain().is_empty(),
-            "reading .muzdesk/ after CollabChanged must not self-trigger another CollabChanged"
+            evs.is_empty(),
+            "reading .muzdesk/ after CollabChanged must not self-trigger another CollabChanged: {evs:?}"
         );
     }
 }

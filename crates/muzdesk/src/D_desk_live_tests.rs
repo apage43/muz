@@ -288,6 +288,8 @@ fn knob_idx(st: &DeskState, node_path: &str, param_id: &str) -> (usize, usize) {
 /// Drive the audition machinery the way `poll` does until the engine plays the evaluation
 /// of the current pending records.
 fn settle_audition(st: &mut DeskState) {
+    // Staging runs on the desk worker once the runtime is up; its cards come back first.
+    assert!(st.wait_for_desk_worker(Duration::from_secs(60)));
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         st.sync_audition();
@@ -395,6 +397,7 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     // With nothing pending the engine goes back to the source.
     while !st.changes.is_empty() {
         st.revert_change_card(0);
+        assert!(st.wait_for_desk_worker(Duration::from_secs(60)));
     }
     settle_audition(&mut st);
     assert!(matches!(st.audition.playing, AuditionGraph::Source));

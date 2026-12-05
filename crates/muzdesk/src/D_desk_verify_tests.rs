@@ -77,6 +77,13 @@ fn to_value(record: &ChangeRecord) -> f32 {
     }
 }
 
+fn only_param_from(record: &ChangeRecord) -> f32 {
+    match record.mutations.as_slice() {
+        [ChangeMutation::Param(op)] => op.from_value,
+        other => panic!("expected one param mutation, got {other:?}"),
+    }
+}
+
 #[test]
 fn D_desk_master_bus_inserts_offer_knobs_and_its_fader_stage_does_not() {
     let tmp = tempfile::tempdir().unwrap();
@@ -145,13 +152,20 @@ fn D_desk_moving_a_control_whose_card_went_stale_stages_the_move() {
     assert_eq!(st.changes.len(), 1);
     assert_eq!(st.changes[0].record, on_disk[0]);
 
-    // The desk staged that move from the source value it last compiled, which the apply
-    // elsewhere changed: the store refuses to apply it rather than overwrite that apply.
-    let err = CollaborationStore::open(tmp.path())
+    // The apply elsewhere changed the source value. The desk stages the move from the value
+    // the source has now (not the one it last compiled), so the store applies it.
+    assert!(
+        (only_param_from(&on_disk[0]) - to_value(&first)).abs() < 1e-2,
+        "staged from the value the outside apply wrote"
+    );
+    assert!(
+        (st.strips[si].params[pi].default_value - to_value(&first)).abs() < 1e-2,
+        "the desk shows the refreshed source value"
+    );
+    CollaborationStore::open(tmp.path())
         .unwrap()
         .apply_staged_change(&on_disk[0].ulid, 0, None)
-        .unwrap_err();
-    assert!(err.to_string().contains("staged from"), "{err:#}");
+        .expect("a move staged after an apply elsewhere is not refused as stale");
 
     // Rebased elsewhere (superseded by a new id); the desk still holds the old id.
     let tmp = tempfile::tempdir().unwrap();

@@ -438,7 +438,9 @@ fn D_desk_revision_has_one_source_the_store() {
     );
 
     // Following a source edit reloads audio; it is not a revision.
-    st.pending_workspace = Some(st.workspace.clone());
+    st.pending_workspace = Some(Box::new(crate::state::PreparedSource::prepare(
+        st.workspace.clone(),
+    )));
     st.apply_pending_workspace();
     assert_eq!(st.revision, 0);
 
