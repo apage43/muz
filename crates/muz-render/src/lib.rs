@@ -50,3 +50,7 @@ mod W_render_live_tests;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod W_render_verify_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod X_sem_tail_ring_tests;

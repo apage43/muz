@@ -387,6 +387,15 @@ mod schema {
     }
 
     impl SectionSpine {
+        /// The tempo in force at the end of the section.
+        pub fn final_bpm(&self) -> f64 {
+            match &self.tempo {
+                TempoCurve::ConstantBpm(bpm) => *bpm,
+                TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
+                TempoCurve::PiecewisePoints(points) => points.last().map_or(120.0, |p| p.1),
+            }
+        }
+
         /// Meter in force at `tick` inside this section.
         pub fn meter_from(&self, tick: ScoreTick) -> Meter {
             let idx = self.meter_changes.partition_point(|(t, _)| *t <= tick);
@@ -694,6 +703,8 @@ mod schema {
             idx.checked_sub(1).and_then(|i| sec.harmony[i].1.as_ref())
         }
 
+        /// Seconds from the start of the form to `target`, carrying on past
+        /// the form's end at its final tempo.
         pub fn ticks_to_seconds(&self, target: ScoreTick) -> Seconds {
             let mut total = 0.0;
             for sec in &self.sections {
@@ -759,6 +770,14 @@ mod schema {
                         }
                     }
                 }
+            }
+            // Past the end of the form (a note ringing into the tail) time
+            // carries on at the tempo the form ends in.
+            if let Some(last) = self.sections.last()
+                && target > last.span.end
+            {
+                let beats = (target.0 - last.span.end.0) as f64 / CANONICAL_PPQ as f64;
+                total += beats * 60.0 / last.final_bpm().max(1e-6);
             }
             Seconds(total)
         }
