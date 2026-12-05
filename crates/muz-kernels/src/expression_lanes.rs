@@ -65,8 +65,7 @@ pub fn patch_expression_lanes(program: &PatchProgram) -> Vec<u16> {
 pub(crate) fn sfz_program_lanes<'a>(opcodes: impl IntoIterator<Item = &'a str>) -> Vec<u16> {
     let routes = |k: &str, cc: &str| {
         k.strip_suffix(cc).is_some_and(|rest| {
-            rest.ends_with("cc")
-                && !matches!(rest, "locc" | "hicc" | "on_locc" | "on_hicc")
+            rest.ends_with("cc") && !matches!(rest, "locc" | "hicc" | "on_locc" | "on_hicc")
         })
     };
     let mut lanes = SFZ.to_vec();

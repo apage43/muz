@@ -112,12 +112,7 @@ impl DimType {
     pub const fn is_physical_dimension(self) -> bool {
         matches!(
             self,
-            Self::ScoreTick
-                | Self::Seconds
-                | Self::Hz
-                | Self::Db
-                | Self::Bpm
-                | Self::Semitones
+            Self::ScoreTick | Self::Seconds | Self::Hz | Self::Db | Self::Bpm | Self::Semitones
         )
     }
 }
@@ -152,7 +147,9 @@ pub fn check_add_sub(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
         return Ok(lhs);
     }
     match (lhs, rhs) {
-        (DimType::Scalar, DimType::Ratio) | (DimType::Ratio, DimType::Scalar) => Ok(DimType::Scalar),
+        (DimType::Scalar, DimType::Ratio) | (DimType::Ratio, DimType::Scalar) => {
+            Ok(DimType::Scalar)
+        }
         (DimType::Signal, DimType::Scalar)
         | (DimType::Scalar, DimType::Signal)
         | (DimType::Signal, DimType::Ratio)
@@ -195,7 +192,9 @@ pub fn check_div(lhs: DimType, rhs: DimType) -> Result<DimType, String> {
     match (lhs, rhs) {
         (d, DimType::Scalar) | (d, DimType::Ratio) => Ok(d),
         (DimType::Scalar, DimType::Hz) | (DimType::Signal, DimType::Hz) => Ok(DimType::Seconds),
-        (DimType::Scalar, DimType::Seconds) | (DimType::Signal, DimType::Seconds) => Ok(DimType::Hz),
+        (DimType::Scalar, DimType::Seconds) | (DimType::Signal, DimType::Seconds) => {
+            Ok(DimType::Hz)
+        }
         (DimType::Signal, DimType::Signal) => Ok(DimType::Signal),
         _ => Err(format!(
             "cannot divide incompatible dimensions `{lhs}` by `{rhs}`"

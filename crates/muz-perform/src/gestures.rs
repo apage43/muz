@@ -638,9 +638,11 @@ impl PartChase {
                         open.remove(&voice_slot);
                     }
                 }
-                GestureKind::ControlChange { cc, value } => {
-                    chase.controllers.entry(cc).or_default().push((frame, value))
-                }
+                GestureKind::ControlChange { cc, value } => chase
+                    .controllers
+                    .entry(cc)
+                    .or_default()
+                    .push((frame, value)),
                 GestureKind::PitchBend { semitones } => chase.bends.push((frame, semitones)),
                 GestureKind::Keyswitch { key } => chase.keyswitches.push((frame, key)),
                 GestureKind::VoiceExpression {
@@ -1489,10 +1491,26 @@ part lead in verse : Poly {
             ],
         };
         let rate = 1000;
-        let smooth_events =
-            lower_to_gestures(&[], &[], &[smooth_seg.clone()], Some(node), &spine, rate, 0, 1001);
-        let linear_events =
-            lower_to_gestures(&[], &[], &[linear_seg.clone()], Some(node), &spine, rate, 0, 1001);
+        let smooth_events = lower_to_gestures(
+            &[],
+            &[],
+            &[smooth_seg.clone()],
+            Some(node),
+            &spine,
+            rate,
+            0,
+            1001,
+        );
+        let linear_events = lower_to_gestures(
+            &[],
+            &[],
+            &[linear_seg.clone()],
+            Some(node),
+            &spine,
+            rate,
+            0,
+            1001,
+        );
 
         let smooth_ramps: Vec<_> = smooth_events
             .iter()

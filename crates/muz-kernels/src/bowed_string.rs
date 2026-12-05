@@ -147,10 +147,10 @@ const FAMILIES: [FamilySpec; 4] = [
         attack_s: 0.098,
         release_s: 0.36,
         corpus_modes: [
-            (98.0, 4.6, 0.42),    // A0 deep wooden chest
-            (144.0, 5.4, 0.28),   // B1-
-            (196.0, 5.8, 0.36),   // B1+
-            (1220.0, 1.4, 0.40),  // Singing cello Bridge Hill
+            (98.0, 4.6, 0.42),   // A0 deep wooden chest
+            (144.0, 5.4, 0.28),  // B1-
+            (196.0, 5.8, 0.36),  // B1+
+            (1220.0, 1.4, 0.40), // Singing cello Bridge Hill
         ],
         rad_hp_hz: 54.0,
         mute_lp_hz: 920.0,
@@ -171,10 +171,10 @@ const FAMILIES: [FamilySpec; 4] = [
         attack_s: 0.112,
         release_s: 0.44,
         corpus_modes: [
-            (64.0, 4.5, 0.46),    // A0 Helmholtz
-            (106.0, 5.2, 0.32),   // B1-
-            (184.0, 5.6, 0.28),   // B1+
-            (660.0, 1.45, 0.36),  // Bridge/chest presence
+            (64.0, 4.5, 0.46),   // A0 Helmholtz
+            (106.0, 5.2, 0.32),  // B1-
+            (184.0, 5.6, 0.28),  // B1+
+            (660.0, 1.45, 0.36), // Bridge/chest presence
         ],
         rad_hp_hz: 29.0,
         mute_lp_hz: 620.0,
@@ -465,7 +465,11 @@ impl StringSlot {
         for i in 0..4 {
             let (f0, q, gain) = fam.corpus_modes[i];
             // Shift low corpus modes slightly per player; keep bridge hill tighter
-            let f_scale = if i < 3 { shift } else { 1.0 + (shift - 1.0) * 0.45 };
+            let f_scale = if i < 3 {
+                shift
+            } else {
+                1.0 + (shift - 1.0) * 0.45
+            };
             let fc = (f0 * f_scale).clamp(35.0, f64::from(rate) * 0.42);
             let g = (std::f64::consts::PI * fc / f64::from(rate)).tan() as f32;
             self.corpus_g.0[i] = g;
@@ -980,7 +984,8 @@ impl BowedString {
         rate: u32,
     ) {
         let mut found = false;
-        let default_frames = ((f64::from(self.last_glide_ms) * 0.001) * f64::from(rate)).round() as u32;
+        let default_frames =
+            ((f64::from(self.last_glide_ms) * 0.001) * f64::from(rate)).round() as u32;
         let frames = if glide_frames > 0 {
             glide_frames
         } else {
@@ -1413,7 +1418,10 @@ impl Unit for BowedString {
                 0.0
             };
 
-            if !slot.loop_cache.0.valid || (slot.core.age_samples & 15) == 1 || slot.core.glide_remaining > 0 {
+            if !slot.loop_cache.0.valid
+                || (slot.core.age_samples & 15) == 1
+                || slot.core.glide_remaining > 0
+            {
                 let vib_delay = match fam_idx {
                     0 => 0.22,
                     1 => 0.24,
@@ -1468,8 +1476,9 @@ impl Unit for BowedString {
                 // Shelved visco-thermal loop filter cutoff: the loop uses a 22% wet LP shelf
                 // (`0.78*raw + 0.22*lp`), preserving razor-sharp Helmholtz sawtooth harmonics up to
                 // 12 kHz instead of collapsing into a hollow pipe-organ sine/flute spectrum!
-                let loop_lp_hz = (p_bright * (0.65 + 0.70 * dyn_bright) * (0.85 + 0.25 * intensity))
-                    .clamp(1200.0, (os_rate * 0.36).min(16_000.0));
+                let loop_lp_hz =
+                    (p_bright * (0.65 + 0.70 * dyn_bright) * (0.85 + 0.25 * intensity))
+                        .clamp(1200.0, (os_rate * 0.36).min(16_000.0));
                 let a_bridge = (-TAU * loop_lp_hz / os_rate).exp();
                 let a_nut = (-TAU * (loop_lp_hz * 1.4).min(os_rate * 0.42) / os_rate).exp();
                 let a_tors = (-TAU * (loop_lp_hz * 0.50).min(os_rate * 0.35) / os_rate).exp();
@@ -1492,8 +1501,9 @@ impl Unit for BowedString {
                 let d_bridge_v = (eff_delay_v * beta).clamp(2.0, (BRIDGE_LEN - 5) as f64);
                 let d_nut_v = (eff_delay_v - d_bridge_v).clamp(2.0, (NUT_LEN - 5) as f64);
 
-                let d_tors = (total_period / fam.tors_speed_ratio - one_pole_phase_delay(a_tors, w0))
-                    .clamp(2.0, (TORS_LEN - 5) as f64);
+                let d_tors = (total_period / fam.tors_speed_ratio
+                    - one_pole_phase_delay(a_tors, w0))
+                .clamp(2.0, (TORS_LEN - 5) as f64);
 
                 slot.loop_cache.0 = LoopCache {
                     valid: true,
@@ -1522,7 +1532,10 @@ impl Unit for BowedString {
             // the entire compass instead of falling below F_min into 3rd/4th-harmonic multiple-slip!
             let base_v_bow = (0.095 + 0.175 * intensity) * p_speed * reg_v_scale * bow_arm_drift;
             let low_reg_f = 0.44 + 0.22 * (1.0 - high_reg);
-            let schelleng_f = z0 * base_v_bow * (low_reg_f / beta.powf(0.85)) * p_force
+            let schelleng_f = z0
+                * base_v_bow
+                * (low_reg_f / beta.powf(0.85))
+                * p_force
                 * (0.76 + 0.48 * dyn_press)
                 * hit_var;
 
@@ -1557,7 +1570,8 @@ impl Unit for BowedString {
                     } else {
                         ((1.0 - u) / 0.80).powf(0.55)
                     };
-                    catch_scrape = ((if is_down { 2.2 } else { 1.5 }) * (-age_s / 0.012).exp()) as f32;
+                    catch_scrape =
+                        ((if is_down { 2.2 } else { 1.5 }) * (-age_s / 0.012).exp()) as f32;
                     let v = base_v_bow * 1.65 * bow_dir_weight * (0.35 + 0.65 * v_env);
                     let f = schelleng_f * 1.52 * bow_dir_weight * f_env;
                     (v * f64::from(slot.core.bow_sign), f, 0.50 * f_env)
@@ -1620,10 +1634,22 @@ impl Unit for BowedString {
                     (0.08, 1.28, 0.14, 1.25, 0.68 + 0.14 * (stroke_u / 0.18))
                 } else if stroke_u < 0.45 {
                     let r = (stroke_u - 0.18) / 0.27;
-                    (0.55 + 0.95 * r, 1.50 - 0.35 * r, 0.015 * (1.0 - r), 4.6 * (1.0 - 0.55 * r), 0.82 + 0.36 * r)
+                    (
+                        0.55 + 0.95 * r,
+                        1.50 - 0.35 * r,
+                        0.015 * (1.0 - r),
+                        4.6 * (1.0 - 0.55 * r),
+                        0.82 + 0.36 * r,
+                    )
                 } else {
                     let r = (stroke_u - 0.45) / 0.55;
-                    (1.38 * (1.0 - 0.40 * r), 1.05 * (1.0 - 0.22 * r), 0.0, 1.15, 1.18 * (1.0 - 0.28 * r))
+                    (
+                        1.38 * (1.0 - 0.40 * r),
+                        1.05 * (1.0 - 0.22 * r),
+                        0.0,
+                        1.15,
+                        1.18 * (1.0 - 0.28 * r),
+                    )
                 };
                 trem_damp_pulse = stop_damp;
                 trem_amp_mod = stroke_env as f32;
@@ -1651,7 +1677,11 @@ impl Unit for BowedString {
                     let f_lead = (age_s / (atk_s * 0.50)).clamp(0.0, 1.0);
                     catch_scrape = (1.45 * dir_w * (-age_s / 0.016).exp()) as f32;
                     (
-                        base_v_bow * 1.16 * dir_w * (0.15 + 0.85 * atk) * f64::from(slot.core.bow_sign),
+                        base_v_bow
+                            * 1.16
+                            * dir_w
+                            * (0.15 + 0.85 * atk)
+                            * f64::from(slot.core.bow_sign),
                         schelleng_f * 1.18 * dir_w * (0.35 + 0.65 * f_lead),
                         0.34 * (-age_s / 0.018).exp(),
                     )
@@ -1690,8 +1720,15 @@ impl Unit for BowedString {
                         1.0
                     };
                     (
-                        base_v_bow * (0.06 + 0.94 * v_shaped) * phrase_bloom * bow_breath * f64::from(slot.core.bow_sign),
-                        schelleng_f * (0.30 + 0.70 * f_shaped) * phrase_bloom * (0.82 + 0.18 * bow_breath),
+                        base_v_bow
+                            * (0.06 + 0.94 * v_shaped)
+                            * phrase_bloom
+                            * bow_breath
+                            * f64::from(slot.core.bow_sign),
+                        schelleng_f
+                            * (0.30 + 0.70 * f_shaped)
+                            * phrase_bloom
+                            * (0.82 + 0.18 * bow_breath),
                         catch_rosin,
                     )
                 } else {
@@ -1827,10 +1864,12 @@ impl Unit for BowedString {
                         (0.0, 0.0, 0.0)
                     }
                 } else {
-                    let catch_seed = if (slot.core.age_samples < catch_window_samples || trem_damp_pulse > 0.05)
+                    let catch_seed = if (slot.core.age_samples < catch_window_samples
+                        || trem_damp_pulse > 0.05)
                         && force_now > 0.01
                     {
-                        slot.core.rng = slot.core.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        slot.core.rng =
+                            slot.core.rng.wrapping_mul(1664525).wrapping_add(1013904223);
                         let n = (slot.core.rng as i32) as f64 * (1.0 / 2147483648.0);
                         n * catch_gain * v_bow_now.abs().max(0.08)
                     } else {
@@ -1974,7 +2013,8 @@ impl Unit for BowedString {
                     + slot.core.last_slip.abs() * 0.40
                     + catch_scrape * 0.32)
                     .min(1.8);
-                let air_lvl = (0.11 * (0.45 + p_rosin as f32 * 0.95)
+                let air_lvl = (0.11
+                    * (0.45 + p_rosin as f32 * 0.95)
                     * (0.45 + 0.90 * dyn_bright as f32)
                     * (1.0 - 0.65 * p_mute)
                     * (1.0 + catch_scrape * 2.0))

@@ -101,7 +101,9 @@ pub fn compute_live_mix_state(topo: &SessionTopology, strips: &[StripInfo]) -> L
     let mut targeted_by_send: BTreeSet<&str> = BTreeSet::new();
 
     for tr in &topo.tracks {
-        *direct_child_tracks.entry(tr.output_bus.as_str()).or_default() += 1;
+        *direct_child_tracks
+            .entry(tr.output_bus.as_str())
+            .or_default() += 1;
         let sends = track_send_buses.entry(tr.track_id.as_str()).or_default();
         for sr in &tr.extra_sends {
             if sr.bus_id != tr.output_bus {
@@ -109,7 +111,11 @@ pub fn compute_live_mix_state(topo: &SessionTopology, strips: &[StripInfo]) -> L
                 targeted_by_send.insert(sr.bus_id.as_str());
             }
         }
-        for nid in tr.instrument_node.into_iter().chain(tr.insert_nodes.iter().copied()) {
+        for nid in tr
+            .instrument_node
+            .into_iter()
+            .chain(tr.insert_nodes.iter().copied())
+        {
             if let Some(outs) = non_sc_out.get(&nid) {
                 for &dst in outs {
                     if let Some(bid) = resolve_target_bus(dst)
@@ -364,7 +370,13 @@ pub fn param_to_norm(value: f32, scale: ParamScale) -> f32 {
             let max_step = steps.saturating_sub(1).max(1) as f32;
             (value / max_step).clamp(0.0, 1.0)
         }
-        ParamScale::Boolean => if value >= 0.5 { 1.0 } else { 0.0 },
+        ParamScale::Boolean => {
+            if value >= 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
     }
 }
 
@@ -383,7 +395,13 @@ pub fn norm_to_param(norm: f32, scale: ParamScale) -> f32 {
             let max_step = steps.saturating_sub(1) as f32;
             (t * max_step).round()
         }
-        ParamScale::Boolean => if t >= 0.5 { 1.0 } else { 0.0 },
+        ParamScale::Boolean => {
+            if t >= 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
     }
 }
 
@@ -403,7 +421,13 @@ pub fn format_param_value(value: f32, scale: ParamScale) -> String {
         }
         ParamScale::Linear { .. } => format!("{value:.2}"),
         ParamScale::Stepped { .. } => format!("{}", value.round() as i32),
-        ParamScale::Boolean => if value >= 0.5 { "ON".into() } else { "OFF".into() },
+        ParamScale::Boolean => {
+            if value >= 0.5 {
+                "ON".into()
+            } else {
+                "OFF".into()
+            }
+        }
     }
 }
 
@@ -580,13 +604,48 @@ mod tests {
                 dev_spec(NodeId(30), "master", DeviceCategory::BusFx),
             ],
             edges: vec![
-                AudioEdge { from: NodeId(1), to: NodeId(10), gain_db: 0.0, is_sidechain: false },
-                AudioEdge { from: NodeId(1), to: NodeId(20), gain_db: 0.0, is_sidechain: false },
-                AudioEdge { from: NodeId(2), to: NodeId(30), gain_db: 0.0, is_sidechain: false },
-                AudioEdge { from: NodeId(2), to: NodeId(20), gain_db: 0.0, is_sidechain: false },
-                AudioEdge { from: NodeId(3), to: NodeId(30), gain_db: 0.0, is_sidechain: false },
-                AudioEdge { from: NodeId(10), to: NodeId(30), gain_db: 0.0, is_sidechain: false },
-                AudioEdge { from: NodeId(20), to: NodeId(30), gain_db: 0.0, is_sidechain: false },
+                AudioEdge {
+                    from: NodeId(1),
+                    to: NodeId(10),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
+                AudioEdge {
+                    from: NodeId(1),
+                    to: NodeId(20),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
+                AudioEdge {
+                    from: NodeId(2),
+                    to: NodeId(30),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
+                AudioEdge {
+                    from: NodeId(2),
+                    to: NodeId(20),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
+                AudioEdge {
+                    from: NodeId(3),
+                    to: NodeId(30),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
+                AudioEdge {
+                    from: NodeId(10),
+                    to: NodeId(30),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
+                AudioEdge {
+                    from: NodeId(20),
+                    to: NodeId(30),
+                    gain_db: 0.0,
+                    is_sidechain: false,
+                },
             ],
             tracks: vec![
                 TrackBinding {
@@ -665,12 +724,51 @@ mod tests {
         };
 
         let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-        kernels.insert(NodeId(1), Box::new(ConstSource { id: NodeId(1), l: 0.5, r: 0.5 }));
-        kernels.insert(NodeId(2), Box::new(ConstSource { id: NodeId(2), l: 0.4, r: 0.4 }));
-        kernels.insert(NodeId(3), Box::new(ConstSource { id: NodeId(3), l: 0.3, r: 0.3 }));
-        kernels.insert(NodeId(10), Box::new(PassThrough { id: NodeId(10), scale: 1.0 }));
-        kernels.insert(NodeId(20), Box::new(PassThrough { id: NodeId(20), scale: 0.25 }));
-        kernels.insert(NodeId(30), Box::new(PassThrough { id: NodeId(30), scale: 1.0 }));
+        kernels.insert(
+            NodeId(1),
+            Box::new(ConstSource {
+                id: NodeId(1),
+                l: 0.5,
+                r: 0.5,
+            }),
+        );
+        kernels.insert(
+            NodeId(2),
+            Box::new(ConstSource {
+                id: NodeId(2),
+                l: 0.4,
+                r: 0.4,
+            }),
+        );
+        kernels.insert(
+            NodeId(3),
+            Box::new(ConstSource {
+                id: NodeId(3),
+                l: 0.3,
+                r: 0.3,
+            }),
+        );
+        kernels.insert(
+            NodeId(10),
+            Box::new(PassThrough {
+                id: NodeId(10),
+                scale: 1.0,
+            }),
+        );
+        kernels.insert(
+            NodeId(20),
+            Box::new(PassThrough {
+                id: NodeId(20),
+                scale: 0.25,
+            }),
+        );
+        kernels.insert(
+            NodeId(30),
+            Box::new(PassThrough {
+                id: NodeId(30),
+                scale: 1.0,
+            }),
+        );
 
         let mut exec = GraphExecutor::new(&topo, kernels).unwrap();
         let tempo_map = TempoMap::new(&spine);
@@ -678,7 +776,14 @@ mod tests {
         let mut out_r = [0.0f32; 64];
         let mut pl = [0.0f32; 6];
         let mut pr = [0.0f32; 6];
-        let strip_nodes = [NodeId(1), NodeId(2), NodeId(3), NodeId(10), NodeId(20), NodeId(30)];
+        let strip_nodes = [
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(10),
+            NodeId(20),
+            NodeId(30),
+        ];
 
         // Case A: Solo `room_fx` (Aux/FX return bus)
         let mut strips = vec![
@@ -694,8 +799,14 @@ mod tests {
         let mix = compute_live_mix_state(&topo, &strips);
         assert!(mix.overrides[&NodeId(1)].audible, "gtr feeds room_fx");
         assert!(mix.overrides[&NodeId(2)].audible, "cello feeds room_fx");
-        assert!(!mix.overrides[&NodeId(3)].audible, "dry_only does NOT feed room_fx");
-        assert!(!mix.overrides[&NodeId(10)].audible, "gtr_bus silenced while room_fx soloed");
+        assert!(
+            !mix.overrides[&NodeId(3)].audible,
+            "dry_only does NOT feed room_fx"
+        );
+        assert!(
+            !mix.overrides[&NodeId(10)].audible,
+            "gtr_bus silenced while room_fx soloed"
+        );
         assert!(mix.overrides[&NodeId(20)].audible, "room_fx soloed");
         assert!(
             mix.muted_edges.contains(&(NodeId(2), NodeId(30))),
@@ -735,8 +846,14 @@ mod tests {
         assert!(mix_b.overrides[&NodeId(1)].audible);
         assert!(!mix_b.overrides[&NodeId(2)].audible);
         assert!(!mix_b.overrides[&NodeId(3)].audible);
-        assert!(mix_b.overrides[&NodeId(10)].audible, "gtr_bus passes soloed gtr");
-        assert!(mix_b.overrides[&NodeId(20)].audible, "room_fx stays solo-safe for soloed gtr");
+        assert!(
+            mix_b.overrides[&NodeId(10)].audible,
+            "gtr_bus passes soloed gtr"
+        );
+        assert!(
+            mix_b.overrides[&NodeId(20)].audible,
+            "room_fx stays solo-safe for soloed gtr"
+        );
         assert!(mix_b.muted_edges.is_empty());
 
         exec.set_muted_edges(&mix_b.muted_edges);

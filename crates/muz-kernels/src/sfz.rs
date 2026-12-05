@@ -110,7 +110,10 @@ impl Gates {
             .find(|&(_, &(lo, hi))| lo < 0. || hi > 1. || lo > hi)
         {
             let get = |k: String| op.get(&k).map_or(String::new(), |v| format!("{k}={v}"));
-            let (lo, hi) = (get(format!("{prefix}locc{n}")), get(format!("{prefix}hicc{n}")));
+            let (lo, hi) = (
+                get(format!("{prefix}locc{n}")),
+                get(format!("{prefix}hicc{n}")),
+            );
             return Err(format!("{lo} {hi}").trim().to_string());
         }
         Ok(Self(
@@ -594,8 +597,7 @@ impl SfzKernel {
                 root: root.into(),
                 track: num("pitch_keytrack", 100.)? as f64 / 100.,
                 transpose: num("transpose", 0.)? as f64 + num("tune", 0.)? as f64 / 100.,
-                offset: dsp::Param::compile(&op, "offset", 0., &program.curves)
-                    .map_err(located)?,
+                offset: dsp::Param::compile(&op, "offset", 0., &program.curves).map_err(located)?,
                 polyphony: int("polyphony", u32::MAX)?.max(1) as usize,
                 note_polyphony: int("note_polyphony", u32::MAX)?.max(1) as usize,
                 sustain_cc: usize::try_from(int("sustain_cc", 64)?)
@@ -616,8 +618,7 @@ impl SfzKernel {
                 off_by: int("off_by", 0)?,
                 off,
                 off_time: num("off_time", 0.006)?.max(0.) as f64,
-                delay: dsp::Param::compile(&op, "delay", 0., &program.curves)
-                    .map_err(located)?,
+                delay: dsp::Param::compile(&op, "delay", 0., &program.curves).map_err(located)?,
                 delay_random: num("delay_random", 0.)? as f64,
                 amp_random: num("amp_random", 0.)?,
                 pitch_random: num("pitch_random", 0.)? as f64,
@@ -718,9 +719,10 @@ impl Sfz {
                 h.active
                     && !h.sustained
                     && h.voicing != voicing
-                    && self.voices.iter().any(|v| {
-                        v.active && !v.released && v.slot == s as u32 && v.tone == h.tone
-                    })
+                    && self
+                        .voices
+                        .iter()
+                        .any(|v| v.active && !v.released && v.slot == s as u32 && v.tone == h.tone)
             })
             .min_by(|&a, &b| {
                 let distance = |s: usize| (self.held[s].pitch - pitch).abs();

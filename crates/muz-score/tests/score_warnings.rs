@@ -90,7 +90,10 @@ fn a_mismatch_past_the_last_bar_names_the_parts_own_section() {
                 score { | c4:h d4:h | e4:h f4:h | }\n  lyrics \"zo ka | mi ru | po\"\n}\n\
                 track t = vox -> vocal.synth() -> master\n";
     let message = only(&warnings(head, body), "W0302");
-    assert!(message.contains("past the end of the part in section `verse#1`"), "{message}");
+    assert!(
+        message.contains("past the end of the part in section `verse#1`"),
+        "{message}"
+    );
     assert!(!message.contains("hook"), "{message}");
 }
 

@@ -167,7 +167,13 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
         match lower_part_performed(part, perf, &ws.topology.spine) {
             Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
                 let at = (target.clone(), ByteSpan::default());
-                diagnostic(w.code(), DiagnosticSeverity::Warning, at, part_id, w.to_string())
+                diagnostic(
+                    w.code(),
+                    DiagnosticSeverity::Warning,
+                    at,
+                    part_id,
+                    w.to_string(),
+                )
             })),
             Err(e) => {
                 let at = match &e {

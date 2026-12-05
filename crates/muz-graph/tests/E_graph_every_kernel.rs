@@ -183,7 +183,10 @@ fn every_builtin_kernel_restores_a_section_exactly() {
         // A device that plays an external asset (an SFZ program, a sample
         // directory) cannot be built without one, and is never substituted.
         if piece.topo.devices.iter().any(|d| {
-            matches!(instantiate_kernel(d, RATE), Err(KernelError::MissingAsset { .. }))
+            matches!(
+                instantiate_kernel(d, RATE),
+                Err(KernelError::MissingAsset { .. })
+            )
         }) {
             continue;
         }

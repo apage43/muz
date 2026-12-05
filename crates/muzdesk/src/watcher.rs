@@ -191,10 +191,7 @@ impl WorkspaceWatcher {
                             for p in &ev.paths {
                                 if p.extension().is_some_and(|e| e == "mz") {
                                     pending_mz = Some(Instant::now());
-                                } else if p
-                                    .components()
-                                    .any(|c| c.as_os_str() == ".muzdesk")
-                                {
+                                } else if p.components().any(|c| c.as_os_str() == ".muzdesk") {
                                     pending_collab = Some(Instant::now());
                                 }
                             }
@@ -220,8 +217,7 @@ impl WorkspaceWatcher {
                                 let mut added_tracked = false;
                                 for f in &ws.loaded_files {
                                     if f.extension().is_some_and(|e| e == "mz") {
-                                        let canon =
-                                            f.canonicalize().unwrap_or_else(|_| f.clone());
+                                        let canon = f.canonicalize().unwrap_or_else(|_| f.clone());
                                         if tracked_files.insert(canon) {
                                             added_tracked = true;
                                         }
@@ -350,12 +346,8 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
         )
         .unwrap();
 
-        let watcher = WorkspaceWatcher::start(
-            tmp.path().to_path_buf(),
-            piece_path.clone(),
-            None,
-        )
-        .unwrap();
+        let watcher =
+            WorkspaceWatcher::start(tmp.path().to_path_buf(), piece_path.clone(), None).unwrap();
 
         // Read-only opens (including running compile_target) must NEVER emit events.
         for _ in 0..3 {
@@ -392,7 +384,10 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert!(got_compiled, "actual .mz write must emit WatchEvent::Compiled");
+        assert!(
+            got_compiled,
+            "actual .mz write must emit WatchEvent::Compiled"
+        );
 
         // Waiting past another debounce window must NOT re-trigger after compile_target read the file.
         std::thread::sleep(Duration::from_millis(350));

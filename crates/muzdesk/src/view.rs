@@ -129,19 +129,21 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
                         .cursor(Cursor::ResizeRow)
                         .hover(theme::wash(0.10))
                         .help("Drag to resize panel")
-                        .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                            Phase::Down => d.data = init_ratio,
-                            Phase::Move => {
-                                st.dock_maximized = false;
-                                let next = (d.data - d.dy / avail_h).clamp(0.30, 0.72);
-                                st.dock_ratio = next;
-                                st.sync_live_bindings();
+                        .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| {
+                            match d.phase {
+                                Phase::Down => d.data = init_ratio,
+                                Phase::Move => {
+                                    st.dock_maximized = false;
+                                    let next = (d.data - d.dy / avail_h).clamp(0.30, 0.72);
+                                    st.dock_ratio = next;
+                                    st.sync_live_bindings();
+                                }
+                                Phase::Up if d.cancelled() => {
+                                    st.dock_ratio = d.data;
+                                    st.sync_live_bindings();
+                                }
+                                Phase::Up => {}
                             }
-                            Phase::Up if d.cancelled() => {
-                                st.dock_ratio = d.data;
-                                st.sync_live_bindings();
-                            }
-                            Phase::Up => {}
                         })
                         .child(el().size(42.0, 2.0).radius(1.0).fill(theme::line_strong())),
                 );
@@ -321,7 +323,9 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         let tip = if s.play_when_ready {
             format!("Queued to play {target} once ready ({phase}) — click or press Space to cancel")
         } else {
-            format!("{target} is still loading ({phase}) — click or press Space to play automatically when ready")
+            format!(
+                "{target} is still loading ({phase}) — click or press Space to play automatically when ready"
+            )
         };
         toggle(
             "transport-play",
@@ -545,8 +549,12 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .child(abx_mini(AbxSide::B))
                 .child(abx_mini(AbxSide::X))
                 .child(
-                    link("top-abx-back", "Back to live", "Exit A/B render and return to live engine")
-                        .on_press(|st: &mut DeskState| st.stop_abx_compare()),
+                    link(
+                        "top-abx-back",
+                        "Back to live",
+                        "Exit A/B render and return to live engine",
+                    )
+                    .on_press(|st: &mut DeskState| st.stop_abx_compare()),
                 ),
         );
     }
@@ -715,8 +723,12 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .gap(6.0)
                     .child(meta_mono(format!("{} {pct}%", job.label), theme::accent()))
                     .child(
-                        link("status-cancel-job", "Cancel", "Cancel active background job")
-                            .on_press(|st: &mut DeskState| st.cancel_active_bg_job()),
+                        link(
+                            "status-cancel-job",
+                            "Cancel",
+                            "Cancel active background job",
+                        )
+                        .on_press(|st: &mut DeskState| st.cancel_active_bg_job()),
                     )
             }))
     };
@@ -786,12 +798,8 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .live_text(&s.live.cpu_text),
         );
 
-    let shortcuts_link = link(
-        "status-shortcuts",
-        "Keys ?",
-        "Show keyboard shortcuts",
-    )
-    .on_press(|st: &mut DeskState| st.show_shortcuts_popup = !st.show_shortcuts_popup);
+    let shortcuts_link = link("status-shortcuts", "Keys ?", "Show keyboard shortcuts")
+        .on_press(|st: &mut DeskState| st.show_shortcuts_popup = !st.show_shortcuts_popup);
 
     row()
         .key("status-bar")
@@ -902,10 +910,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .h(22.0)
     };
 
-    let mut replay_controls = row()
-        .items_center()
-        .gap(4.0)
-        .child(replay_btn);
+    let mut replay_controls = row().items_center().gap(4.0).child(replay_btn);
 
     if captured_count > 0 {
         replay_controls = replay_controls
@@ -1137,7 +1142,8 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         for cn in &s.noodle.captured {
             let x0 = (((cn.start_tick.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
                 .clamp(0.0, max_cap_x0);
-            let raw_x1 = (((cn.start_tick.0 + cn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+            let raw_x1 = (((cn.start_tick.0 + cn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32
+                * roll_w)
                 .clamp(x0, roll_w);
             let norm_p = ((cn.pitch_midi.saturating_sub(p_lo)) as f32 / p_span).clamp(0.0, 1.0);
             let y = pad_y + (1.0 - norm_p) * usable_h;
@@ -1193,7 +1199,10 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .absolute(x0, y);
 
             if nw >= 28.0 && bar_h >= 10.0 {
-                pill = pill.child(meta_mono(muz_sketch::format_midi_name(midi), theme::well()).absolute(2.0, -1.0));
+                pill = pill.child(
+                    meta_mono(muz_sketch::format_midi_name(midi), theme::well())
+                        .absolute(2.0, -1.0),
+                );
             }
             replay_roll = replay_roll.child(pill);
         }
@@ -1203,7 +1212,8 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         for (hi_idx, hn) in held_notes.iter().enumerate() {
             let x0 = (((hn.start_tick.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
                 .clamp(0.0, max_held_x0);
-            let raw_x1 = (((hn.start_tick.0 + hn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32 * roll_w)
+            let raw_x1 = (((hn.start_tick.0 + hn.dur_ticks.0 - t_lo.0) as f64 / t_span) as f32
+                * roll_w)
                 .clamp(x0, roll_w);
             let nw = (raw_x1 - x0).max(8.0).min((roll_w - x0).max(1.0));
             let norm_p = ((hn.pitch_midi.saturating_sub(p_lo)) as f32 / p_span).clamp(0.0, 1.0);
@@ -1322,20 +1332,16 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 ),
         )
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    compact_button(
-                        "kb-panic-btn",
-                        "All notes off",
-                        "Stop all sounding audition & replay notes immediately",
-                    )
-                    .grow(1.0)
-                    .h(24.0)
-                    .on_press(|st: &mut DeskState| st.panic_audition()),
-                ),
+            row().w_full().gap(6.0).items_center().child(
+                compact_button(
+                    "kb-panic-btn",
+                    "All notes off",
+                    "Stop all sounding audition & replay notes immediately",
+                )
+                .grow(1.0)
+                .h(24.0)
+                .on_press(|st: &mut DeskState| st.panic_audition()),
+            ),
         );
 
     col()
@@ -1378,7 +1384,10 @@ fn shortcuts_overlay() -> El {
         ("← / → / Home", "Step bars / Jump to bar 1"),
         ("+ / − / 0", "Zoom timeline in / out / fit"),
         ("Ctrl+K / Ctrl+B", "Switch piece / Toggle Library"),
-        ("Esc", "Close popup -> disarm Keys -> clear selection -> close panels"),
+        (
+            "Esc",
+            "Close popup -> disarm Keys -> clear selection -> close panels",
+        ),
     ];
 
     let mut list = col().w_full().gap(6.0);

@@ -90,21 +90,61 @@ fn render_cap(
     prefix: &str,
 ) -> El {
     let (face, lip, ink, sub) = if cap.disabled {
-        (theme.disabled_face, theme.disabled_lip, theme.muted, theme.muted)
+        (
+            theme.disabled_face,
+            theme.disabled_lip,
+            theme.muted,
+            theme.muted,
+        )
     } else if cap.is_active {
-        (theme.accent, theme.accent_lip, theme.accent_ink, theme.accent_ink)
+        (
+            theme.accent,
+            theme.accent_lip,
+            theme.accent_ink,
+            theme.accent_ink,
+        )
     } else if cap.is_black && cap.in_chord {
-        (theme.black_chord_face, theme.black_chord_lip, theme.black_ink, theme.black_sub)
+        (
+            theme.black_chord_face,
+            theme.black_chord_lip,
+            theme.black_ink,
+            theme.black_sub,
+        )
     } else if cap.is_black && cap.in_scale {
-        (theme.black_scale_face, theme.black_scale_lip, theme.black_ink, theme.black_sub)
+        (
+            theme.black_scale_face,
+            theme.black_scale_lip,
+            theme.black_ink,
+            theme.black_sub,
+        )
     } else if cap.is_black {
-        (theme.black_face, theme.black_lip, theme.black_ink, theme.black_sub)
+        (
+            theme.black_face,
+            theme.black_lip,
+            theme.black_ink,
+            theme.black_sub,
+        )
     } else if cap.in_chord {
-        (theme.white_chord_face, theme.white_chord_lip, theme.white_ink, theme.white_sub)
+        (
+            theme.white_chord_face,
+            theme.white_chord_lip,
+            theme.white_ink,
+            theme.white_sub,
+        )
     } else if cap.in_scale {
-        (theme.white_scale_face, theme.white_scale_lip, theme.white_ink, theme.white_sub)
+        (
+            theme.white_scale_face,
+            theme.white_scale_lip,
+            theme.white_ink,
+            theme.white_sub,
+        )
     } else {
-        (theme.white_face, theme.white_lip, theme.white_ink, theme.white_sub)
+        (
+            theme.white_face,
+            theme.white_lip,
+            theme.white_ink,
+            theme.white_sub,
+        )
     };
 
     let lip_drop = if cap.is_active {
@@ -126,16 +166,12 @@ fn render_cap(
             11.0
         };
         let y_from_bottom = if cap.is_black { 14.5 } else { 13.5 };
-        top = top.child(
-            mono(cap.keycap, sz, ink).absolute(5.0, (face_h - y_from_bottom).max(2.0)),
-        );
+        top = top.child(mono(cap.keycap, sz, ink).absolute(5.0, (face_h - y_from_bottom).max(2.0)));
     }
 
     if !cap.is_black && show_note_names && cap.w >= 34.0 && face_h >= 24.0 {
         let x_off = if show_keycaps { 19.0 } else { 5.0 };
-        top = top.child(
-            mono(&cap.note_name, 8.5, sub).absolute(x_off, (face_h - 12.5).max(2.0)),
-        );
+        top = top.child(mono(&cap.note_name, 8.5, sub).absolute(x_off, (face_h - 12.5).max(2.0)));
     }
 
     if (cap.in_chord || cap.in_scale) && !cap.disabled {
@@ -154,7 +190,8 @@ fn render_cap(
         };
         let dsz = if cap.is_chord_root { 5.5 } else { 4.0 };
         top = top.child(
-            dot(dsz, dot_color).absolute((cap.w - dsz - 4.0).max(2.0), (face_h - dsz - 4.0).max(2.0)),
+            dot(dsz, dot_color)
+                .absolute((cap.w - dsz - 4.0).max(2.0), (face_h - dsz - 4.0).max(2.0)),
         );
     }
 
@@ -179,10 +216,7 @@ pub fn view_strip<S: 'static>(
     let compact = key_h < 76.0 || total_w < 540.0;
     let prefix = options.key_prefix.as_str();
 
-    let mut root = col()
-        .key(format!("{prefix}-strip"))
-        .w(total_w)
-        .gap(5.0);
+    let mut root = col().key(format!("{prefix}-strip")).w(total_w).gap(5.0);
 
     if options.show_bar {
         let pill_btn = |suffix: &str, text_lbl: String, active_fill: Option<Color>| {
@@ -226,16 +260,17 @@ pub fn view_strip<S: 'static>(
         let km_lay = bindings.kb_mut.clone();
         let oe_lay = bindings.on_event.clone();
         let oc_lay = bindings.on_change.clone();
-        let layout_btn = pill_btn("layout", kb.layout.label().into(), None).on_press(move |s: &mut S| {
-            let next = (km_lay)(s).layout.toggle();
-            let evs = (km_lay)(s).set_layout(next);
-            for ev in evs {
-                (oe_lay)(s, ev);
-            }
-            if let Some(cb) = &oc_lay {
-                cb(s);
-            }
-        });
+        let layout_btn =
+            pill_btn("layout", kb.layout.label().into(), None).on_press(move |s: &mut S| {
+                let next = (km_lay)(s).layout.toggle();
+                let evs = (km_lay)(s).set_layout(next);
+                for ev in evs {
+                    (oe_lay)(s, ev);
+                }
+                if let Some(cb) = &oc_lay {
+                    cb(s);
+                }
+            });
 
         let km_vel = bindings.kb_mut.clone();
         let oc_vel = bindings.on_change.clone();

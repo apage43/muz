@@ -47,7 +47,12 @@ pub fn should_show_chord_grid(
     visible_count > 0 && (total_px / visible_count as f32) >= CHORD_GRID_MIN_AVG_PX
 }
 
-fn handle_timeline_wheel(st: &mut DeskState, e: WheelEvent, origin_x: f32, timeline_w: f32) -> bool {
+fn handle_timeline_wheel(
+    st: &mut DeskState,
+    e: WheelEvent,
+    origin_x: f32,
+    timeline_w: f32,
+) -> bool {
     if e.mods.alt || ((e.mods.ctrl || e.mods.cmd) && e.mods.shift) {
         if e.dy.abs() < 1e-4 {
             return true;
@@ -271,12 +276,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 .on_press(|st: &mut DeskState| st.open_sketch_on_selection()),
             )
             .child(
-                compact_button(
-                    "arr-clear-sel",
-                    "Clear",
-                    "Clear bar selection",
-                )
-                .on_press(|st: &mut DeskState| st.clear_selection()),
+                compact_button("arr-clear-sel", "Clear", "Clear bar selection")
+                    .on_press(|st: &mut DeskState| st.clear_selection()),
             );
     }
 
@@ -330,10 +331,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                         st.collapsed_buses.insert(bid.clone());
                     }
                 }
-                st.bus_collapse_memory.insert(
-                    st.topology.piece_name.clone(),
-                    st.collapsed_buses.clone(),
-                );
+                st.bus_collapse_memory
+                    .insert(st.topology.piece_name.clone(), st.collapsed_buses.clone());
             }),
         );
     }
@@ -362,13 +361,9 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                 .items_center()
                 .gap(2.0)
                 .child(
-                    compact_button(
-                        "arr-hzoom-out",
-                        "H−",
-                        "Shorter lane height (Alt+Wheel)",
-                    )
-                    .px(6.0)
-                    .on_press(|st: &mut DeskState| st.step_lane_zoom(-1)),
+                    compact_button("arr-hzoom-out", "H−", "Shorter lane height (Alt+Wheel)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.step_lane_zoom(-1)),
                 )
                 .child(
                     compact_button(
@@ -384,13 +379,9 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .on_press(|st: &mut DeskState| st.cycle_lane_zoom()),
                 )
                 .child(
-                    compact_button(
-                        "arr-hzoom-in",
-                        "H+",
-                        "Taller lane height (Alt+Wheel)",
-                    )
-                    .px(6.0)
-                    .on_press(|st: &mut DeskState| st.step_lane_zoom(1)),
+                    compact_button("arr-hzoom-in", "H+", "Taller lane height (Alt+Wheel)")
+                        .px(6.0)
+                        .on_press(|st: &mut DeskState| st.step_lane_zoom(1)),
                 ),
         )
         .child(
@@ -555,9 +546,9 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                         if let Some(cur) = st.loop_span {
                             let ov = st.overview_geometry_for(timeline_w);
-                            let dx_ticks =
-                                ((d.dx as f64 / ov.px_per_beat.max(1e-6)) * CANONICAL_PPQ as f64)
-                                    .round() as i64;
+                            let dx_ticks = ((d.dx as f64 / ov.px_per_beat.max(1e-6))
+                                * CANONICAL_PPQ as f64)
+                                .round() as i64;
                             if d.phase == Phase::Down {
                                 d.data = cur.start.0 as f32;
                             } else if !d.cancelled() {
@@ -590,9 +581,9 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                         if let Some(cur) = st.loop_span {
                             let ov = st.overview_geometry_for(timeline_w);
-                            let dx_ticks =
-                                ((d.dx as f64 / ov.px_per_beat.max(1e-6)) * CANONICAL_PPQ as f64)
-                                    .round() as i64;
+                            let dx_ticks = ((d.dx as f64 / ov.px_per_beat.max(1e-6))
+                                * CANONICAL_PPQ as f64)
+                                .round() as i64;
                             if d.phase == Phase::Down {
                                 d.data = cur.end.0 as f32;
                             } else if !d.cancelled() {
@@ -736,7 +727,10 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
             let vis_x1 = x1.min(timeline_w);
             let cw = (vis_x1 - vis_x0).max(1.0);
             let is_now = ph_tick >= *t0 && ph_tick < *t1;
-            let bar_span = s.format_span_bars(TickSpan { start: *t0, end: *t1 });
+            let bar_span = s.format_span_bars(TickSpan {
+                start: *t0,
+                end: *t1,
+            });
             let pad_x = if cw >= 42.0 { 6.0 } else { 3.0 };
             let mut cell = row()
                 .key(format!("ch-{ci}"))
@@ -847,7 +841,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
 
     // ---- 4. Bus-Grouped Scrollable Track Lanes ----
     let lanes_area_h =
-        (h - header_h - sec_h - harmony_h - hscroll_h - hint_h - inner_pad * 2.0 - v_gaps).max(80.0);
+        (h - header_h - sec_h - harmony_h - hscroll_h - hint_h - inner_pad * 2.0 - v_gaps)
+            .max(80.0);
     let lane_meter_w = (l.lane_meter_w - 8.0).max(20.0);
     let group_h = if listen_mode {
         s.lane_group_height()
@@ -947,8 +942,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
 
             let bus_auto_lanes = s.automation_lanes_for_group(group, collapsed);
             let bus_auto_owner = AutoOwner::Bus(group.bus_id.clone());
-            let bus_auto_open = !bus_auto_lanes.is_empty()
-                && s.is_owner_automation_open(&bus_auto_owner);
+            let bus_auto_open =
+                !bus_auto_lanes.is_empty() && s.is_owner_automation_open(&bus_auto_owner);
             let bus_auto_pill = (!bus_auto_lanes.is_empty()).then(|| {
                 auto_badge_pill(
                     format!("auto-pill-bus-{}", group.bus_id),
@@ -989,9 +984,11 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                                         group.mute,
                                         &group.display_name,
                                     )
-                                    .on_press(move |st: &mut DeskState| {
-                                        st.toggle_bus_group_mute(&bus_id_mute)
-                                    }),
+                                    .on_press(
+                                        move |st: &mut DeskState| {
+                                            st.toggle_bus_group_mute(&bus_id_mute)
+                                        },
+                                    ),
                                 )
                                 .child(
                                     ms_toggle(
@@ -1000,9 +997,11 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                                         group.solo,
                                         &group.display_name,
                                     )
-                                    .on_press(move |st: &mut DeskState| {
-                                        st.toggle_bus_group_solo(&bus_id_solo)
-                                    }),
+                                    .on_press(
+                                        move |st: &mut DeskState| {
+                                            st.toggle_bus_group_solo(&bus_id_solo)
+                                        },
+                                    ),
                                 ),
                         ),
                 );
@@ -1100,10 +1099,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                         tr.track_id, group.display_name
                     )
                 } else {
-                    format!(
-                        "Select {} (double-click to open in Sketch)",
-                        tr.track_id
-                    )
+                    format!("Select {} (double-click to open in Sketch)", tr.track_id)
                 };
 
                 // Include single-track bus automation on the track row itself so no bus curves are hidden!
@@ -1112,8 +1108,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     tr_auto_lanes.extend(s.automation_lanes_for_bus(&tr.output_bus));
                 }
                 let tr_auto_owner = AutoOwner::Track(tr.track_id.clone());
-                let tr_auto_open = !tr_auto_lanes.is_empty()
-                    && s.is_owner_automation_open(&tr_auto_owner);
+                let tr_auto_open =
+                    !tr_auto_lanes.is_empty() && s.is_owner_automation_open(&tr_auto_owner);
                 let tr_auto_pill = (!tr_auto_lanes.is_empty()).then(|| {
                     auto_badge_pill(
                         format!("auto-pill-trk-{ti}"),
@@ -1151,7 +1147,11 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     .child(
                         body_bold(
                             &tr.track_id,
-                            if selected { theme::text() } else { theme::dim() },
+                            if selected {
+                                theme::text()
+                            } else {
+                                theme::dim()
+                            },
                         )
                         .min_w(0.0)
                         .truncate()
@@ -1159,17 +1159,16 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                     )
                     .children(frozen.then(|| tag("Frozen", theme::frozen_fill(), theme::frozen())));
 
-                let stereo_meter = if let (Some(bl), Some(br)) =
-                    (s.live.lane_l.get(ti), s.live.lane_r.get(ti))
-                {
-                    col()
-                        .size(lane_meter_w, 10.0)
-                        .gap(2.0)
-                        .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
-                        .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
-                } else {
-                    el().size(lane_meter_w, 10.0)
-                };
+                let stereo_meter =
+                    if let (Some(bl), Some(br)) = (s.live.lane_l.get(ti), s.live.lane_r.get(ti)) {
+                        col()
+                            .size(lane_meter_w, 10.0)
+                            .gap(2.0)
+                            .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
+                            .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
+                    } else {
+                        el().size(lane_meter_w, 10.0)
+                    };
 
                 let score_muted = s.is_track_score_muted(ti);
                 let score_mute_btn = el()
@@ -1244,14 +1243,20 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                             vt.status_summary()
                         )
                     };
-                    el()
-                        .key(format!("lane-vocal-badge-{ti}"))
+                    el().key(format!("lane-vocal-badge-{ti}"))
                         .h(20.0)
                         .px(5.0)
                         .center()
                         .radius(4.0)
                         .fill(badge_bg)
-                        .border(1.0, if needs_synth { theme::warn() } else { theme::line() })
+                        .border(
+                            1.0,
+                            if needs_synth {
+                                theme::warn()
+                            } else {
+                                theme::line()
+                            },
+                        )
                         .hover(theme::hover())
                         .press(theme::press())
                         .cursor(Cursor::Default)
@@ -1264,10 +1269,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                                 st.rail = Some(crate::state::Rail::Inspector);
                             }
                         })
-                        .child(meta_bold(
-                            if missing > 0 { "♪!" } else { "♪" },
-                            badge_fg,
-                        ))
+                        .child(meta_bold(if missing > 0 { "♪!" } else { "♪" }, badge_fg))
                 });
 
                 let lane_header = el()
@@ -1304,12 +1306,22 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                                     .child(stereo_meter)
                                     .child(score_mute_btn)
                                     .child(
-                                        ms_toggle(format!("lane-M-{ti}"), true, tr.mute, &tr.track_id)
-                                            .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
+                                        ms_toggle(
+                                            format!("lane-M-{ti}"),
+                                            true,
+                                            tr.mute,
+                                            &tr.track_id,
+                                        )
+                                        .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
                                     )
                                     .child(
-                                        ms_toggle(format!("lane-S-{ti}"), false, tr.solo, &tr.track_id)
-                                            .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
+                                        ms_toggle(
+                                            format!("lane-S-{ti}"),
+                                            false,
+                                            tr.solo,
+                                            &tr.track_id,
+                                        )
+                                        .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
                                     ),
                             ),
                     )
@@ -1407,8 +1419,8 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         let thumb_w = ((vis_b / total_b) as f32 * timeline_w).clamp(28.0, timeline_w);
         let max_scroll = geom.max_scroll_beat().max(1e-6);
         let max_thumb_x = (timeline_w - thumb_w).max(0.0);
-        let thumb_x = ((geom.scroll_beat / max_scroll) as f32 * max_thumb_x)
-            .clamp(0.0, max_thumb_x);
+        let thumb_x =
+            ((geom.scroll_beat / max_scroll) as f32 * max_thumb_x).clamp(0.0, max_thumb_x);
         let ph_overview_x = ((s.playhead_beat() / total_b) as f32 * timeline_w)
             .clamp(0.0, (timeline_w - 2.0).max(0.0));
         let init_scroll_beat = geom.scroll_beat;
@@ -1439,8 +1451,7 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
                             d.data = init_scroll_beat as f32;
                         } else {
                             // Clicked track outside thumb -> center viewport on clicked beat
-                            let target_beat = ((d.x / timeline_w.max(1.0)) as f64)
-                                * g.total_beats
+                            let target_beat = ((d.x / timeline_w.max(1.0)) as f64) * g.total_beats
                                 - g.visible_beats() * 0.5;
                             let clamped = target_beat.clamp(0.0, max_sb);
                             d.data = clamped as f32;
@@ -1662,29 +1673,14 @@ fn lane_timeline_body(
         // Mid (Snare/Clap/Tom), and Low (Kick/Sub) rows with velocity-scaled diamonds
         // and sharp attack transient stems.
         let shape = build_drum_lane_shape(s, track_indices, geom, lane_h, muted);
-        lane_body = lane_body.child(
-            canvas(shape)
-                .size(timeline_w, lane_h)
-                .absolute(0.0, 0.0),
-        );
+        lane_body = lane_body.child(canvas(shape).size(timeline_w, lane_h).absolute(0.0, 0.0));
     } else {
         // Pitched / melodic lanes: zero-truncation GPU vector bars with crisp proportions
         // (`note_h = (lane_h * 0.10).clamp(2.2, 4.5)`) and pixel-bucket coalescing above 500 notes
         // so 100% of bars across all child tracks ALWAYS render truthfully!
-        let shape = build_melodic_lane_shape(
-            s,
-            track_indices,
-            geom,
-            lane_h,
-            color,
-            dim_color,
-            muted,
-        );
-        lane_body = lane_body.child(
-            canvas(shape)
-                .size(timeline_w, lane_h)
-                .absolute(0.0, 0.0),
-        );
+        let shape =
+            build_melodic_lane_shape(s, track_indices, geom, lane_h, color, dim_color, muted);
+        lane_body = lane_body.child(canvas(shape).size(timeline_w, lane_h).absolute(0.0, 0.0));
 
         // Vocal track overlays (v1 parity):
         // 1) 2px amber bottom-edge warning strip on uncached phrases
@@ -1793,13 +1789,10 @@ fn lane_timeline_body(
                     } else {
                         drawn += 1;
                         lane_body = lane_body.child(
-                            el().size(2.0, 8.0)
-                                .radius(1.0)
-                                .fill(theme::dim())
-                                .absolute(
-                                    x.clamp(0.0, (timeline_w - 2.0).max(0.0)),
-                                    (lane_h - 10.0).max(2.0),
-                                ),
+                            el().size(2.0, 8.0).radius(1.0).fill(theme::dim()).absolute(
+                                x.clamp(0.0, (timeline_w - 2.0).max(0.0)),
+                                (lane_h - 10.0).max(2.0),
+                            ),
                         );
                     }
                 }
@@ -1860,8 +1853,8 @@ fn lane_timeline_body(
                                         .round()
                                         as i64;
                                     let cur_end = st.sketch.span.end.0;
-                                    let raw = (d.data as i64 + dx_ticks)
-                                        .clamp(0, (cur_end - bar).max(0));
+                                    let raw =
+                                        (d.data as i64 + dx_ticks).clamp(0, (cur_end - bar).max(0));
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
@@ -1946,17 +1939,19 @@ fn lane_bottom_resize_handle(key: String, lane_key: String, w: f32, cur_h: f32) 
         .help("Drag edge to resize this lane · double-click to reset")
         .absolute(0.0, (cur_h - 6.0).max(0.0))
         .on_double_press(move |st: &mut DeskState| st.reset_lane_height(&key_dbl))
-        .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-            Phase::Down => d.data = cur_h,
-            Phase::Move => {
-                let next_h = (d.data + d.dy).clamp(28.0, 180.0);
-                st.set_lane_height(key_drag.clone(), next_h);
-            }
-            Phase::Up if d.cancelled() => {
-                st.set_lane_height(key_drag.clone(), d.data);
-            }
-            Phase::Up => {}
-        })
+        .on_drag(
+            move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                Phase::Down => d.data = cur_h,
+                Phase::Move => {
+                    let next_h = (d.data + d.dy).clamp(28.0, 180.0);
+                    st.set_lane_height(key_drag.clone(), next_h);
+                }
+                Phase::Up if d.cancelled() => {
+                    st.set_lane_height(key_drag.clone(), d.data);
+                }
+                Phase::Up => {}
+            },
+        )
 }
 
 /// Slim `28px` timeline divider bar for an EXPANDED multi-track bus folder:
@@ -2031,11 +2026,7 @@ fn expanded_folder_divider_body(
         if muted { dim_color } else { color },
         muted,
     );
-    div = div.child(
-        canvas(shape)
-            .size(timeline_w, row_h)
-            .absolute(0.0, 0.0),
-    );
+    div = div.child(canvas(shape).size(timeline_w, row_h).absolute(0.0, 0.0));
 
     // Live 60fps playhead
     div.child(
@@ -2091,12 +2082,7 @@ fn build_folder_activity_ribbon_shape(
         let x0 = start_b as f32 * bin_px;
         let x1 = (b as f32 * bin_px).min(timeline_w).max(x0 + 2.0);
         shape = shape.fill(
-            vec![
-                [x0, y0],
-                [x1, y0],
-                [x1, y0 + ribbon_h],
-                [x0, y0 + ribbon_h],
-            ],
+            vec![[x0, y0], [x1, y0], [x1, y0 + ribbon_h], [x0, y0 + ribbon_h]],
             fill_col,
         );
     }
@@ -2207,12 +2193,7 @@ fn build_drum_lane_shape(
                 let crx = (rx * 0.42).max(1.0);
                 let cry = (ry * 0.42).max(1.0);
                 shape = shape.fill(
-                    vec![
-                        [x, cy - cry],
-                        [x + crx, cy],
-                        [x, cy + cry],
-                        [x - crx, cy],
-                    ],
+                    vec![[x, cy - cry], [x + crx, cy], [x, cy + cry], [x - crx, cy]],
                     theme::text().alpha(0.55),
                 );
             }
@@ -2309,8 +2290,7 @@ pub fn collect_melodic_lane_bars(
     let mut grid = vec![0.0_f32; num_rows * num_bins];
 
     for (x0, x1, pitch_norm, vel) in visible {
-        let row = (((1.0 - pitch_norm) * (num_rows - 1) as f32).round() as usize)
-            .min(num_rows - 1);
+        let row = (((1.0 - pitch_norm) * (num_rows - 1) as f32).round() as usize).min(num_rows - 1);
         let b0 = ((x0 / bin_px).floor() as usize).min(num_bins - 1);
         let b1 = (((x1 - 0.01).max(x0) / bin_px).floor() as usize).min(num_bins - 1);
         let row_off = row * num_bins;
@@ -2432,9 +2412,9 @@ fn build_melodic_lane_shape(
     let note_h = (lane_h * 0.11).clamp(2.4, 5.2);
     let pad_y = 4.0_f32;
     let usable_h = (lane_h - note_h - pad_y * 2.0).max(2.0);
-    let has_any_contour = clips.iter().any(|c| {
-        c.contour_idx.is_some() && track_indices.contains(&c.track_index)
-    });
+    let has_any_contour = clips
+        .iter()
+        .any(|c| c.contour_idx.is_some() && track_indices.contains(&c.track_index));
 
     if !has_any_contour {
         let bars = collect_melodic_lane_bars(clips, track_indices, geom, lane_h);
@@ -2480,7 +2460,10 @@ fn build_melodic_lane_shape(
         }
         let alpha = (0.48 + 0.50 * clip.velocity) * if muted { 0.55 } else { 1.0 };
         let (p_norm, range_st) = if let Some((lo, hi)) = group_pitch_range {
-            (((clip.midi - lo) / (hi - lo).max(1.0)).clamp(0.04, 0.96), (hi - lo).max(12.0))
+            (
+                ((clip.midi - lo) / (hi - lo).max(1.0)).clamp(0.04, 0.96),
+                (hi - lo).max(12.0),
+            )
         } else {
             let (lo, hi) = s
                 .track_pitch_ranges
@@ -2533,7 +2516,14 @@ fn auto_badge_pill(key: String, count: usize, open: bool, owner: AutoOwner) -> E
         } else {
             theme::accent_fill().alpha(0.55)
         })
-        .border(1.0, if open { theme::accent() } else { theme::line_strong() })
+        .border(
+            1.0,
+            if open {
+                theme::accent()
+            } else {
+                theme::line_strong()
+            },
+        )
         .hover(theme::hover())
         .press(theme::press())
         .hover_alone()
@@ -2609,11 +2599,7 @@ fn automation_sublane_row(
     for sec in &s.topology.spine.sections {
         let x = geom.tick_to_x(sec.span.start);
         if x >= 0.0 && x <= timeline_w {
-            sub_body = sub_body.child(
-                el().size(1.0, h)
-                    .fill(theme::line())
-                    .absolute(x, 0.0),
-            );
+            sub_body = sub_body.child(el().size(1.0, h).fill(theme::line()).absolute(x, 0.0));
         }
     }
 

@@ -479,10 +479,24 @@ pub struct DurationSpec {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NoteAnnotation {
-    Dynamic { name: String, velocity: f32, span: ByteSpan },
-    Velocity { expr: Expr, span: ByteSpan },
-    Glide { expr: Expr, span: ByteSpan },
-    Articulation { name: String, args: Vec<CallArg>, span: ByteSpan },
+    Dynamic {
+        name: String,
+        velocity: f32,
+        span: ByteSpan,
+    },
+    Velocity {
+        expr: Expr,
+        span: ByteSpan,
+    },
+    Glide {
+        expr: Expr,
+        span: ByteSpan,
+    },
+    Articulation {
+        name: String,
+        args: Vec<CallArg>,
+        span: ByteSpan,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

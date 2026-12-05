@@ -39,8 +39,9 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
     let header_h = 30.0;
     let unsaved_count = s.unsaved_mix_change_count();
     let unsaved_h = if unsaved_count > 0 { 30.0 } else { 0.0 };
-    let body_h = (h - pad * 2.0 - header_h - unsaved_h - if unsaved_count > 0 { 12.0 } else { 6.0 })
-        .max(140.0);
+    let body_h =
+        (h - pad * 2.0 - header_h - unsaved_h - if unsaved_count > 0 { 12.0 } else { 6.0 })
+            .max(140.0);
 
     let filter_btn = |f: MixFilter, lbl: &str, tip: &str| {
         compact_toggle(format!("mix-filter-{lbl}"), lbl, s.mix_filter == f, tip)
@@ -442,30 +443,39 @@ fn channel_strip_card(
         .justify_between()
         .radius(4.0)
         .fill(theme::well())
-        .border(1.0, if pan_dirty { theme::accent() } else { theme::line() })
+        .border(
+            1.0,
+            if pan_dirty {
+                theme::accent()
+            } else {
+                theme::line()
+            },
+        )
         .cursor(Cursor::ResizeColumn)
         .help(format!(
             "Pan {pan_str} (source {}) · drag left/right, Shift for fine, double-click to reset",
             format_pan_short(default_pan)
         ))
         .on_double_press(move |st: &mut DeskState| st.set_strip_pan(idx, default_pan, true))
-        .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => d.data = init_pan,
-            Phase::Move => {
-                let denom = if tx.mods().shift { 220.0 } else { 64.0 };
-                let next = (d.data + d.dx / denom).clamp(-1.0, 1.0);
-                st.set_strip_pan(idx, next, false);
-            }
-            Phase::Up => {
-                if d.cancelled() {
-                    st.set_strip_pan(idx, d.data, false);
-                } else if d.dx.abs() > 1.5 {
+        .on_drag(
+            move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => d.data = init_pan,
+                Phase::Move => {
                     let denom = if tx.mods().shift { 220.0 } else { 64.0 };
                     let next = (d.data + d.dx / denom).clamp(-1.0, 1.0);
-                    st.set_strip_pan(idx, next, true);
+                    st.set_strip_pan(idx, next, false);
                 }
-            }
-        })
+                Phase::Up => {
+                    if d.cancelled() {
+                        st.set_strip_pan(idx, d.data, false);
+                    } else if d.dx.abs() > 1.5 {
+                        let denom = if tx.mods().shift { 220.0 } else { 64.0 };
+                        let next = (d.data + d.dx / denom).clamp(-1.0, 1.0);
+                        st.set_strip_pan(idx, next, true);
+                    }
+                }
+            },
+        )
         .child(meta_text("Pan", theme::faint()))
         .child(meta_mono(&pan_str, theme::dim()));
 
@@ -564,7 +574,10 @@ fn channel_strip_card(
                         .items_center()
                         .gap(4.0)
                         .children(gain_dirty.then(|| dot(5.0, theme::accent())))
-                        .child(meta_mono(format!("{:+.1} dB", strip.gain_db), theme::text())),
+                        .child(meta_mono(
+                            format!("{:+.1} dB", strip.gain_db),
+                            theme::text(),
+                        )),
                 )
                 .child(pan_ctrl)
                 .child(
@@ -1587,7 +1600,10 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                     draft_nodes.push(DraftNode {
                         key: format!("fg-trk-out-{}", out_bus.id),
                         title: out_bus.id.clone(),
-                        subtitle: format!("→ {} · {:+.1} dB", out_bus.output_target, out_bus.gain_db),
+                        subtitle: format!(
+                            "→ {} · {:+.1} dB",
+                            out_bus.output_target, out_bus.gain_db
+                        ),
                         accent: if out_bus.id == "master" {
                             theme::ok()
                         } else {
@@ -1606,10 +1622,8 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                 }
                 if let Some(tr) = s.topology.tracks.get(*ti) {
                     for (ai, send) in tr.extra_sends.iter().enumerate() {
-                        if let Some(aux_bus) = s
-                            .strips
-                            .iter()
-                            .find(|b| b.is_bus && b.id == send.bus_id)
+                        if let Some(aux_bus) =
+                            s.strips.iter().find(|b| b.is_bus && b.id == send.bus_id)
                         {
                             let aux_idx = draft_nodes.len();
                             draft_nodes.push(DraftNode {
@@ -1777,9 +1791,9 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
         .into_iter()
         .enumerate()
         .map(|(idx, dn)| {
-            let selected = s.selected_flow_node.is_some_and(|sn| {
-                dn.inspect_nid == Some(sn) || dn.represented_nodes.contains(&sn)
-            });
+            let selected = s
+                .selected_flow_node
+                .is_some_and(|sn| dn.inspect_nid == Some(sn) || dn.represented_nodes.contains(&sn));
             FlowGraphNode {
                 key: dn.key,
                 title: dn.title,
@@ -1851,7 +1865,8 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
     let mut skip_lane_bot_count = 0usize;
     let bot_corridor_base = cards_top + max_col_h + 16.0;
     let mut max_canvas_y = cards_top + max_col_h + pad_y + 12.0;
-    let mut max_canvas_x = pad_x + num_cols as f32 * card_w + (num_cols.saturating_sub(1)) as f32 * col_gap + pad_x;
+    let mut max_canvas_x =
+        pad_x + num_cols as f32 * card_w + (num_cols.saturating_sub(1)) as f32 * col_gap + pad_x;
 
     let mut edges = Vec::with_capacity(unique_edges.len());
     for (ei, &(u, v, kind)) in unique_edges.iter().enumerate() {
@@ -2072,9 +2087,11 @@ fn build_flow_connectors_shape(layout: &FlowGraphLayout) -> Shape {
 
             if edge.waypoints.len() == 4 {
                 // Smooth cubic Bezier path
-                let path = Path::new()
-                    .move_to(edge.waypoints[0])
-                    .cubic_to(edge.waypoints[1], edge.waypoints[2], edge.waypoints[3]);
+                let path = Path::new().move_to(edge.waypoints[0]).cubic_to(
+                    edge.waypoints[1],
+                    edge.waypoints[2],
+                    edge.waypoints[3],
+                );
                 shape = shape.stroke_path(&path, stroke_w, LineCap::Round, col);
             } else if edge.waypoints.len() >= 2 {
                 // Rounded-corner orthogonal elbow path
@@ -2129,8 +2146,12 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
 
     // Breadcrumb navigation + Up button + Connector Legend
     let mut crumbs = row().items_center().gap(6.0).child(
-        link("fg-crumb-piece", &s.topology.piece_name, "Return to top-level piece bus overview")
-            .on_press(|st: &mut DeskState| st.flow_drill = FlowDrill::Piece),
+        link(
+            "fg-crumb-piece",
+            &s.topology.piece_name,
+            "Return to top-level piece bus overview",
+        )
+        .on_press(|st: &mut DeskState| st.flow_drill = FlowDrill::Piece),
     );
     match &s.flow_drill {
         FlowDrill::Piece => {}
@@ -2145,10 +2166,14 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                 crumbs = crumbs
                     .child(meta_text("›", theme::faint()))
                     .child(
-                        link("fg-crumb-bus", theme::humanize_bus_name(&bid), "Back to bus")
-                            .on_press(move |st: &mut DeskState| {
-                                st.flow_drill = FlowDrill::Bus(bid.clone());
-                            }),
+                        link(
+                            "fg-crumb-bus",
+                            theme::humanize_bus_name(&bid),
+                            "Back to bus",
+                        )
+                        .on_press(move |st: &mut DeskState| {
+                            st.flow_drill = FlowDrill::Bus(bid.clone());
+                        }),
                     )
                     .child(meta_text("›", theme::faint()))
                     .child(body_bold(&tr.track_id, theme::text()));
@@ -2316,7 +2341,9 @@ fn graph_node_card(
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
-        .help(format!("Select {title} in Inspector and highlight routing path"))
+        .help(format!(
+            "Select {title} in Inspector and highlight routing path"
+        ))
         .child(el().size(3.5, 26.0).radius(2.0).fill(accent))
         .child(
             col()
@@ -2342,9 +2369,13 @@ fn graph_node_card(
     }
 
     let drill_btn = on_drill.map(|cb| {
-        compact_button(format!("{key}-open"), "Open ›", format!("Drill into {title}"))
-            .hover_alone()
-            .on_press(move |st: &mut DeskState| cb(st))
+        compact_button(
+            format!("{key}-open"),
+            "Open ›",
+            format!("Drill into {title}"),
+        )
+        .hover_alone()
+        .on_press(move |st: &mut DeskState| cb(st))
     });
 
     let mut card = row()
@@ -2404,7 +2435,11 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                 .enumerate()
                 .find(|(_, st)| st.node_id == nid || st.chain_nodes.contains(&nid))
         })
-        .or_else(|| s.strips.get(s.selected_track).map(|st| (s.selected_track, st)));
+        .or_else(|| {
+            s.strips
+                .get(s.selected_track)
+                .map(|st| (s.selected_track, st))
+        });
 
     let Some((si, st)) = selected else {
         return col()
@@ -2427,7 +2462,10 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                             .on_press(|state: &mut DeskState| state.close_rail()),
                     ),
             )
-            .child(body_text("Select a track or bus to inspect its chain.", theme::dim()));
+            .child(body_text(
+                "Select a track or bus to inspect its chain.",
+                theme::dim(),
+            ));
     };
 
     let strip_id = st.id.clone();
@@ -2477,7 +2515,12 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         .items_center()
         .child(
             meta_text(
-                format!("→ {} · {:+.1} dB · {}", st.output_target, st.gain_db, format_pan_short(st.pan)),
+                format!(
+                    "→ {} · {:+.1} dB · {}",
+                    st.output_target,
+                    st.gain_db,
+                    format_pan_short(st.pan)
+                ),
                 theme::dim(),
             )
             .truncate(),
@@ -2506,7 +2549,11 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         let status_pill = if s.synthesizing_vocals {
             tag("Synthesizing…", theme::warn_fill(), theme::warn())
         } else if missing > 0 {
-            tag(format!("{missing} pending"), theme::warn_fill(), theme::warn())
+            tag(
+                format!("{missing} pending"),
+                theme::warn_fill(),
+                theme::warn(),
+            )
         } else if vt.phrases.is_empty() {
             tag("No lyrics", theme::well(), theme::dim())
         } else {
@@ -2612,12 +2659,20 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                     .child(meta_mono(bb, theme::faint()).w(36.0))
                     .child(meta_bold(
                         if ph.cached { "●" } else { "○" },
-                        if ph.cached { theme::ok() } else { theme::warn() },
+                        if ph.cached {
+                            theme::ok()
+                        } else {
+                            theme::warn()
+                        },
                     ))
                     .child(
                         meta_text(
                             &phrase_display,
-                            if is_active { theme::text() } else { theme::dim() },
+                            if is_active {
+                                theme::text()
+                            } else {
+                                theme::dim()
+                            },
                         )
                         .grow(1.0)
                         .min_w(0.0)
@@ -2692,7 +2747,10 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                                 .truncate()
                                 .help_when_truncated(&group_title),
                         )
-                        .child(meta_mono(format!("{} params", group_params.len()), theme::faint())),
+                        .child(meta_mono(
+                            format!("{} params", group_params.len()),
+                            theme::faint(),
+                        )),
                 );
 
             for &(pi, p) in &set_params {

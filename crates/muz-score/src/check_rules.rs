@@ -132,10 +132,16 @@ impl FoundUnit {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InvalidBound {
     /// `a .. b` with `a > b`.
-    Inverted { min: f64, max: f64 },
+    Inverted {
+        min: f64,
+        max: f64,
+    },
     NotFinite,
     /// Outside the values the measurement can take.
-    OutOfRange { min: f64, max: f64 },
+    OutOfRange {
+        min: f64,
+        max: f64,
+    },
     /// Zero or negative where only a positive value has meaning.
     NotPositive,
     Negative,
@@ -272,7 +278,9 @@ impl CheckError {
                 } else {
                     format!("{min} to {max}")
                 };
-                format!("check rule `{rule}` takes {expected} positional argument(s), found {found}")
+                format!(
+                    "check rule `{rule}` takes {expected} positional argument(s), found {found}"
+                )
             }
             CheckErrorKind::UnknownArgument { rule, name, valid } => {
                 if valid.is_empty() {
@@ -559,9 +567,9 @@ impl CheckTargets {
     }
 
     fn has_section(&self, name: &str) -> bool {
-        self.sections.iter().any(|id| {
-            id == name || (!name.contains('#') && id.split('#').next() == Some(name))
-        })
+        self.sections
+            .iter()
+            .any(|id| id == name || (!name.contains('#') && id.split('#').next() == Some(name)))
     }
 }
 
@@ -1068,10 +1076,8 @@ pub fn lower_check_rules_decl(
             .iter()
             .chain(&targets.tracks)
             .chain(&targets.buses);
-        let mut candidates: Vec<String> = nearest(&target.name, pool)
-            .into_iter()
-            .cloned()
-            .collect();
+        let mut candidates: Vec<String> =
+            nearest(&target.name, pool).into_iter().cloned().collect();
         candidates.dedup();
         errors.push(CheckError {
             kind: CheckErrorKind::UnknownTarget {

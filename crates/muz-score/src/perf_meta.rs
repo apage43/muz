@@ -368,19 +368,9 @@ pub struct TonePerformanceMeta {
 /// Score-level non-note gesture attached to a `PartScore` / `Pattern`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScoreGesture {
-    ControlChange {
-        at: ScoreTick,
-        cc: u8,
-        value: f32,
-    },
-    PitchBend {
-        at: ScoreTick,
-        semitones: f32,
-    },
-    Keyswitch {
-        at: ScoreTick,
-        key: u8,
-    },
+    ControlChange { at: ScoreTick, cc: u8, value: f32 },
+    PitchBend { at: ScoreTick, semitones: f32 },
+    Keyswitch { at: ScoreTick, key: u8 },
 }
 
 /// Performance side-table stored on `CompiledWorkspace` per part (keeps `PartScore` & `ToneAtom`

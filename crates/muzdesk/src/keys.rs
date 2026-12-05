@@ -57,7 +57,11 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Enter => {
                 if !repeat
-                    && let Some(idx) = s.library.picker.as_ref().and_then(|p| p.chosen_entry_index())
+                    && let Some(idx) = s
+                        .library
+                        .picker
+                        .as_ref()
+                        .and_then(|p| p.chosen_entry_index())
                     && let Some(entry) = s.library.entries.get(idx).cloned()
                 {
                     s.library.close_picker();

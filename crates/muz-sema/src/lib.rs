@@ -9,8 +9,8 @@ pub mod types;
 pub use hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
 pub use patch::{
     ArgDim, CompiledPatch, PatchError, PatchErrorKind, PatchExternData, PatchInstance,
-    PatchInstanceValue, automated_compile_time_param_error, compile_patch,
-    compile_patch_instance, compile_patch_with_extern, expr_dotted_name,
+    PatchInstanceValue, automated_compile_time_param_error, compile_patch, compile_patch_instance,
+    compile_patch_with_extern, expr_dotted_name,
 };
 pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb};
 pub use types::{
@@ -104,13 +104,34 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
             "unexpected diagnostics: {:?}",
             analysis.diagnostics
         );
-        let patch = analysis.patches.get("glass_lead").expect("glass_lead lowered");
+        let patch = analysis
+            .patches
+            .get("glass_lead")
+            .expect("glass_lead lowered");
         assert_eq!(patch.program.name, "glass_lead");
         // lfo(1) + osc1(1) + osc2(1) + flt(2) + env.adsr(4) = 9 f32 state slots
         assert_eq!(patch.program.state_f32_slots, 9);
-        assert!(patch.program.ops.iter().any(|op| matches!(op, PatchOp::OscSine { .. })));
-        assert!(patch.program.ops.iter().any(|op| matches!(op, PatchOp::FilterSvfLp { .. })));
-        assert!(patch.program.ops.iter().any(|op| matches!(op, PatchOp::EnvAdsr { .. })));
+        assert!(
+            patch
+                .program
+                .ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::OscSine { .. }))
+        );
+        assert!(
+            patch
+                .program
+                .ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::FilterSvfLp { .. }))
+        );
+        assert!(
+            patch
+                .program
+                .ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::EnvAdsr { .. }))
+        );
         assert_eq!(patch.device_spec.params.len(), 2);
         assert_eq!(patch.device_spec.params[0].id, "cutoff");
         assert_eq!(patch.device_spec.params[0].default_value, 1800.0);
@@ -212,7 +233,11 @@ fn human_groove() { humanize(12ms) }
 fn pure_scale(x: Freq) : Freq { x * 2 }
 "#;
         let analysis = QueryDb::check_source_once("effects.mz", src);
-        assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
         assert!(analysis.fn_effects["pure_scale"].is_pure());
         assert!(analysis.fn_effects["load_piano"].uses_asset);
         assert!(!analysis.fn_effects["load_piano"].uses_seed);
@@ -291,7 +316,10 @@ fn pure_scale(x: Freq) : Freq { x * 2 }
             "sampler.zones",
             "synth.kit",
         ] {
-            assert!(ids.contains(&expected), "missing canonical device {expected}");
+            assert!(
+                ids.contains(&expected),
+                "missing canonical device {expected}"
+            );
         }
         assert_eq!(resolve_builtin_type_id("limiter"), Some("fx.limiter"));
         assert_eq!(resolve_builtin_type_id("fx.gate"), Some("fx.gate"));
@@ -335,13 +363,41 @@ patch full_inst() : Instrument {
         assert_eq!(fx.shape_tables.len(), 1);
         assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::AudioInL)));
         assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::AudioInR)));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::DelayRead { interp: 2, .. })));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::DelayWrite { .. })));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::OnePoleHp { .. })));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Allpass1 { .. })));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::FilterNotch { .. })));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Shape { adaa: true, .. })));
-        assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Resonator { .. })));
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::DelayRead { interp: 2, .. }))
+        );
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::DelayWrite { .. }))
+        );
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::OnePoleHp { .. }))
+        );
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Allpass1 { .. }))
+        );
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::FilterNotch { .. }))
+        );
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Shape { adaa: true, .. }))
+        );
+        assert!(
+            fx.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Resonator { .. }))
+        );
         assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Slew { .. })));
         assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Hold { .. })));
         assert!(fx.ops.iter().any(|op| matches!(op, PatchOp::Clamp { .. })));
@@ -361,16 +417,52 @@ patch full_inst() : Instrument {
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::SongSeconds)));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Tempo)));
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::SampleRate)));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::KeysHeld { .. })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 6 })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 7 })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 2 })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::NoteExpr { slot: 3 })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Osc { waveform: 1, .. })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Wavetable { warp_mode: 1, .. })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::BowJunction { .. })));
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::KeysHeld { .. }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::NoteExpr { slot: 6 }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::NoteExpr { slot: 7 }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::NoteExpr { slot: 2 }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::NoteExpr { slot: 3 }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Osc { waveform: 1, .. }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Wavetable { warp_mode: 1, .. }))
+        );
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::BowJunction { .. }))
+        );
         assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::Mseg { .. })));
-        assert!(inst.ops.iter().any(|op| matches!(op, PatchOp::ZoneReader { .. })));
+        assert!(
+            inst.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::ZoneReader { .. }))
+        );
     }
 
     #[test]
@@ -442,7 +534,10 @@ patch tri_synth() : Instrument {
         let stutter = find_spec("fx.stutter");
         assert_eq!(
             stutter.params[2].scale,
-            muz_types::ParamScale::Linear { min: -2.0, max: 4.0 }
+            muz_types::ParamScale::Linear {
+                min: -2.0,
+                max: 4.0
+            }
         );
 
         let transient = find_spec("fx.transient");
@@ -505,44 +600,65 @@ patch lfo_tri_test() : Fx {
 
         // Minimal exact PatchOp evaluator matching `muz-kernels/src/patch_interp.rs`
         // for verifying `Osc` (at freq=0Hz), `SongBeats`, `Param`, `Const`, `Add`/`Sub`/`Mul`/`Abs`.
-        let eval_prog = |prog: &muz_types::PatchProgram, song_beats: f32, param0: f32| -> (f32, f32) {
-            let mut regs = vec![0.0_f32; prog.ops.len()];
-            for (i, op) in prog.ops.iter().enumerate() {
-                regs[i] = match op {
-                    PatchOp::Const(v) => *v,
-                    PatchOp::Param(idx) => if idx.0 == 0 { param0 } else { 0.0 },
-                    PatchOp::SongBeats => song_beats,
-                    PatchOp::Add(a, b) => regs[*a as usize] + regs[*b as usize],
-                    PatchOp::Sub(a, b) => regs[*a as usize] - regs[*b as usize],
-                    PatchOp::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
-                    PatchOp::Abs(a) => regs[*a as usize].abs(),
-                    PatchOp::Osc {
-                        waveform,
-                        freq,
-                        duty,
-                        fm,
-                        phase,
-                        ..
-                    } => {
-                        assert_eq!(regs[*freq as usize], 0.0);
-                        assert_eq!(regs[*fm as usize], 0.0);
-                        let u = regs[*phase as usize].rem_euclid(1.0);
-                        match *waveform {
-                            0 => (std::f32::consts::TAU * u).sin(),
-                            1 => 2.0 * u - 1.0,
-                            2 => if u < regs[*duty as usize] { 1.0 } else { -1.0 },
-                            _ => panic!("unexpected waveform {waveform} at freq=0"),
+        let eval_prog =
+            |prog: &muz_types::PatchProgram, song_beats: f32, param0: f32| -> (f32, f32) {
+                let mut regs = vec![0.0_f32; prog.ops.len()];
+                for (i, op) in prog.ops.iter().enumerate() {
+                    regs[i] = match op {
+                        PatchOp::Const(v) => *v,
+                        PatchOp::Param(idx) => {
+                            if idx.0 == 0 {
+                                param0
+                            } else {
+                                0.0
+                            }
                         }
-                    }
-                    other => panic!("unexpected op {other:?}"),
-                };
-            }
-            (regs[prog.out_left as usize], regs[prog.out_right as usize])
-        };
+                        PatchOp::SongBeats => song_beats,
+                        PatchOp::Add(a, b) => regs[*a as usize] + regs[*b as usize],
+                        PatchOp::Sub(a, b) => regs[*a as usize] - regs[*b as usize],
+                        PatchOp::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
+                        PatchOp::Abs(a) => regs[*a as usize].abs(),
+                        PatchOp::Osc {
+                            waveform,
+                            freq,
+                            duty,
+                            fm,
+                            phase,
+                            ..
+                        } => {
+                            assert_eq!(regs[*freq as usize], 0.0);
+                            assert_eq!(regs[*fm as usize], 0.0);
+                            let u = regs[*phase as usize].rem_euclid(1.0);
+                            match *waveform {
+                                0 => (std::f32::consts::TAU * u).sin(),
+                                1 => 2.0 * u - 1.0,
+                                2 => {
+                                    if u < regs[*duty as usize] {
+                                        1.0
+                                    } else {
+                                        -1.0
+                                    }
+                                }
+                                _ => panic!("unexpected waveform {waveform} at freq=0"),
+                            }
+                        }
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                }
+                (regs[prog.out_left as usize], regs[prog.out_right as usize])
+            };
 
         // 1. Verify exact `sin(x)` and `cos(x)` over positive and negative angles
         let trig = &analysis.patches["trig_test"].program;
-        for &angle in &[-2.5_f32, -1.0, 0.0, 0.5, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 5.2] {
+        for &angle in &[
+            -2.5_f32,
+            -1.0,
+            0.0,
+            0.5,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+            5.2,
+        ] {
             let (s, c) = eval_prog(trig, 0.0, angle);
             assert!(
                 (s - angle.sin()).abs() < 1e-5,
@@ -566,8 +682,14 @@ patch lfo_tri_test() : Fx {
             (2.0, 0.0, 1.0),
         ] {
             let (l, r) = eval_prog(lfo_sine, beats, 0.0);
-            assert!((l - exp_l).abs() < 1e-5, "lfo_sine({beats}) L={l} != {exp_l}");
-            assert!((r - exp_r).abs() < 1e-5, "lfo_sine({beats}) R={r} != {exp_r}");
+            assert!(
+                (l - exp_l).abs() < 1e-5,
+                "lfo_sine({beats}) L={l} != {exp_l}"
+            );
+            assert!(
+                (r - exp_r).abs() < 1e-5,
+                "lfo_sine({beats}) R={r} != {exp_r}"
+            );
         }
 
         // 3. Verify `lfo.sync(1.0, wave = "triangle")` and `wave = "saw"` produce exact waveforms
@@ -579,8 +701,14 @@ patch lfo_tri_test() : Fx {
             (0.75, -1.0, 0.5),
         ] {
             let (tri, saw) = eval_prog(lfo_tri, beats, 0.0);
-            assert!((tri - exp_tri).abs() < 1e-5, "lfo_tri({beats})={tri} != {exp_tri}");
-            assert!((saw - exp_saw).abs() < 1e-5, "lfo_saw({beats})={saw} != {exp_saw}");
+            assert!(
+                (tri - exp_tri).abs() < 1e-5,
+                "lfo_tri({beats})={tri} != {exp_tri}"
+            );
+            assert!(
+                (saw - exp_saw).abs() < 1e-5,
+                "lfo_saw({beats})={saw} != {exp_saw}"
+            );
         }
     }
 
@@ -747,7 +875,10 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
             },
         ) = (&prog.ops[hp_pos], &prog.ops[lp_pos])
         {
-            assert_eq!(*lp_in as usize, hp_pos, "lp input must wire directly from hp");
+            assert_eq!(
+                *lp_in as usize, hp_pos,
+                "lp input must wire directly from hp"
+            );
             assert!(
                 *hp_slot + 2 <= *lp_slot,
                 "hp and lp must own distinct monotonic state slots ({hp_slot} vs {lp_slot})"
@@ -764,11 +895,12 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
             .iter()
             .position(|op| matches!(op, PatchOp::FilterSvfBp { .. }))
             .expect("FilterSvfBp lowered");
-        assert!(noise_pos < bp_pos, "inline noise.white() must precede filter.svf_bp");
+        assert!(
+            noise_pos < bp_pos,
+            "inline noise.white() must precede filter.svf_bp"
+        );
         if let (
-            PatchOp::NoiseWhite {
-                state_slot: n_slot,
-            },
+            PatchOp::NoiseWhite { state_slot: n_slot },
             PatchOp::FilterSvfBp {
                 state_slot: bp_slot,
                 input: bp_in,
@@ -787,14 +919,28 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
             "out stereo(tanh(filter.one_pole_hp(...))) must lower OnePoleHp"
         );
         assert!(
-            prog.ops.iter().any(|op| matches!(op, PatchOp::EnvAdsr { .. })),
+            prog.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::EnvAdsr { .. })),
             "out env.adsr(...) must lower EnvAdsr"
         );
 
         let reed = &analysis.patches["warm_reed"].program;
-        assert!(reed.ops.iter().any(|op| matches!(op, PatchOp::Clamp { .. })));
-        assert!(reed.ops.iter().any(|op| matches!(op, PatchOp::OnePoleHp { .. })));
-        assert!(reed.ops.iter().any(|op| matches!(op, PatchOp::EnvAdsr { .. })));
+        assert!(
+            reed.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::Clamp { .. }))
+        );
+        assert!(
+            reed.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::OnePoleHp { .. }))
+        );
+        assert!(
+            reed.ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::EnvAdsr { .. }))
+        );
     }
 
     #[test]
@@ -823,7 +969,10 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
             );
             checked += 1;
         }
-        assert!(checked >= 15, "expected to check all std/*.mz files, checked {checked}");
+        assert!(
+            checked >= 15,
+            "expected to check all std/*.mz files, checked {checked}"
+        );
 
         // Verify `std/synthesis.mz::moving_texture` resolved its local `curve_pts` table
         let synth_src = std::fs::read_to_string(std_dir.join("synthesis.mz")).unwrap();

@@ -257,21 +257,21 @@ impl Stage {
         }
 
         // Physical distance-proportional air absorption LP cutoff
-        let tree_cut = (17_500.0 - avg_tree_d * 720.0 - f64::from(damp) * 2800.0)
-            .clamp(3800.0, r * 0.44);
-        let out_cut = (15_500.0 - avg_out_d * 680.0 - f64::from(damp) * 3000.0)
-            .clamp(3200.0, r * 0.44);
+        let tree_cut =
+            (17_500.0 - avg_tree_d * 720.0 - f64::from(damp) * 2800.0).clamp(3800.0, r * 0.44);
+        let out_cut =
+            (15_500.0 - avg_out_d * 680.0 - f64::from(damp) * 3000.0).clamp(3200.0, r * 0.44);
         g.tree_air_a = (1.0 - (-TAU * tree_cut / r).exp()) as f32;
         g.out_air_a = (1.0 - (-TAU * out_cut / r).exp()) as f32;
 
         // 8 deterministic 1st/2nd-order image-source reflections (floor, canopy, walls, corners)
         let images: [([f64; 3], f64); 8] = [
-            ([xs, ys, -zs], 0.52),                       // Stage timber floor
-            ([xs, ys, 2.0 * height - zs], 0.44),         // Acoustic canopy / ceiling
-            ([-2.0 * half_w - xs, ys, zs], 0.46),        // Left stone/wood wall
-            ([2.0 * half_w - xs, ys, zs], 0.46),         // Right stone/wood wall
-            ([xs, 2.0 * depth - ys, zs], 0.42),          // Rear stage wall
-            ([xs, -2.5 - ys, zs], 0.36),                 // Podium/front wall
+            ([xs, ys, -zs], 0.52),                               // Stage timber floor
+            ([xs, ys, 2.0 * height - zs], 0.44),                 // Acoustic canopy / ceiling
+            ([-2.0 * half_w - xs, ys, zs], 0.46),                // Left stone/wood wall
+            ([2.0 * half_w - xs, ys, zs], 0.46),                 // Right stone/wood wall
+            ([xs, 2.0 * depth - ys, zs], 0.42),                  // Rear stage wall
+            ([xs, -2.5 - ys, zs], 0.36),                         // Podium/front wall
             ([-2.0 * half_w - xs, ys, 2.0 * height - zs], 0.32), // Left-canopy 2nd order
             ([2.0 * half_w - xs, ys, 2.0 * height - zs], 0.32),  // Right-canopy 2nd order
         ];
@@ -280,8 +280,10 @@ impl Stage {
         for (i, &(img, refl)) in images.iter().enumerate() {
             let dl = dist3(img, ear_l).max(2.0);
             let dr = dist3(img, ear_r).max(2.0);
-            g.early_delay_l[i] = (((dl - 1.2) / c_sound) * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f32 as f64) as f32;
-            g.early_delay_r[i] = (((dr - 1.2) / c_sound) * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f32 as f64) as f32;
+            g.early_delay_l[i] =
+                (((dl - 1.2) / c_sound) * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f32 as f64) as f32;
+            g.early_delay_r[i] =
+                (((dr - 1.2) / c_sound) * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f32 as f64) as f32;
             // Alternating polarity for diffuse image summation without comb peak buildup
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
             g.early_gain_l[i] = (sign * refl * (d_ref / dl).powf(0.85)) as f32;
@@ -300,7 +302,8 @@ impl Stage {
             // Midband RT60 gain: 10^(-3 * t_loop / rt60)
             g.fdn_g_mid[i] = (10.0_f64.powf(-3.0 * t_loop / f64::from(rt60))).min(0.996) as f32;
             // Warm timber hall low-band RT60 is ~1.18x midband RT60
-            g.fdn_g_low[i] = (10.0_f64.powf(-3.0 * t_loop / (f64::from(rt60) * 1.18))).min(0.997) as f32;
+            g.fdn_g_low[i] =
+                (10.0_f64.powf(-3.0 * t_loop / (f64::from(rt60) * 1.18))).min(0.997) as f32;
         }
         let hall_damp_hz = (8200.0 - f64::from(damp) * 5200.0).clamp(1800.0, r * 0.42);
         g.fdn_damp_a = (1.0 - (-TAU * hall_damp_hz / r).exp()) as f32;
@@ -404,10 +407,12 @@ impl Unit for Stage {
             self.air_tree[2] += (tr_raw - self.air_tree[2]) * g.tree_air_a;
 
             // Classic Decca Tree panning: L (88% L), C (center -3 dB), R (88% R)
-            tree_l_out = (self.air_tree[0] * 0.88 + self.air_tree[1] * 0.62 + self.air_tree[2] * 0.12)
-                * 0.56;
-            tree_r_out = (self.air_tree[2] * 0.88 + self.air_tree[1] * 0.62 + self.air_tree[0] * 0.12)
-                * 0.56;
+            tree_l_out =
+                (self.air_tree[0] * 0.88 + self.air_tree[1] * 0.62 + self.air_tree[2] * 0.12)
+                    * 0.56;
+            tree_r_out =
+                (self.air_tree[2] * 0.88 + self.air_tree[1] * 0.62 + self.air_tree[0] * 0.12)
+                    * 0.56;
         }
 
         // 3. Wide Outriggers (L / R)

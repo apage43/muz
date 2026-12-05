@@ -320,13 +320,18 @@ fn push_word(parts: &[&str], out: &mut Vec<Sung>) {
             return;
         };
         let following = rest
-            .map(|(onset_consonants, nucleus_vowel, coda_consonants, _)| SyllablePhones {
-                onset_consonants,
-                nucleus_vowel,
-                coda_consonants,
-            })
+            .map(
+                |(onset_consonants, nucleus_vowel, coda_consonants, _)| SyllablePhones {
+                    onset_consonants,
+                    nucleus_vowel,
+                    coda_consonants,
+                },
+            )
             .collect();
-        vec![(((onset, nucleus, coda), following), written_stress(parts[0]))]
+        vec![(
+            ((onset, nucleus, coda), following),
+            written_stress(parts[0]),
+        )]
     } else {
         out.extend(parts.iter().map(|part| sung(split_syllable_phones(part))));
         return;

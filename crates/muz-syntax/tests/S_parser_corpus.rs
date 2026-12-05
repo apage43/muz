@@ -9,7 +9,10 @@ use S_parser_common::shipped_mz_files;
 #[test]
 fn every_shipped_mz_file_parses_cleanly_and_losslessly() {
     let files = shipped_mz_files();
-    assert!(files.len() >= 20, "expected the shipped corpus, found {files:?}");
+    assert!(
+        files.len() >= 20,
+        "expected the shipped corpus, found {files:?}"
+    );
     let mut failures = Vec::new();
     for path in &files {
         let src = std::fs::read_to_string(path).unwrap();
@@ -20,5 +23,9 @@ fn every_shipped_mz_file_parses_cleanly_and_losslessly() {
             failures.push(format!("{name}: {} at {:?}: {}", d.code, d.span, d.message));
         }
     }
-    assert!(failures.is_empty(), "shipped files have parse diagnostics:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "shipped files have parse diagnostics:\n{}",
+        failures.join("\n")
+    );
 }

@@ -2,7 +2,7 @@
 //! Error recovery: one typo gives at most a few diagnostics, unclosed delimiters cite their
 //! opener, deep nesting is a diagnostic, and the CST stays lossless throughout.
 
-use muz_syntax::{ExprKind, Item, ParseOutput, Stmt, UnaryOp, BinaryOp, parse};
+use muz_syntax::{BinaryOp, ExprKind, Item, ParseOutput, Stmt, UnaryOp, parse};
 
 const BASE: &str = r#"piece probe
 
@@ -81,7 +81,11 @@ fn unclosed_patch_brace_cites_the_opener_and_later_items_parse() {
     assert_eq!(codes(&out), vec!["E0131"], "{:?}", out.diagnostics);
     let open = src.find("Instrument {").unwrap() + "Instrument ".len();
     assert_eq!(out.diagnostics[0].span.start as usize, open);
-    assert!(out.diagnostics[0].message.contains("line 8"), "{}", out.diagnostics[0].message);
+    assert!(
+        out.diagnostics[0].message.contains("line 8"),
+        "{}",
+        out.diagnostics[0].message
+    );
     let names = item_names(&out);
     assert!(names.contains(&"part lead".to_owned()), "{names:?}");
     assert_tail_items_survive(&out);
@@ -121,7 +125,10 @@ fn unclosed_paren_at_end_of_file_cites_the_opener() {
     let src = "let x = foo(1, 2";
     let out = p(src);
     assert_eq!(codes(&out), vec!["E0131"], "{:?}", out.diagnostics);
-    assert_eq!(out.diagnostics[0].span.start as usize, src.find('(').unwrap());
+    assert_eq!(
+        out.diagnostics[0].span.start as usize,
+        src.find('(').unwrap()
+    );
     let src = "let x = [1, 2\nlet y = 3\n";
     let out = p(src);
     assert_eq!(codes(&out), vec!["E0131"], "{:?}", out.diagnostics);
@@ -137,7 +144,10 @@ fn a_bad_statement_in_a_block_is_one_diagnostic() {
     let Item::Fn(f) = &out.file.items[0] else {
         panic!("fn survives")
     };
-    assert!(f.tail.is_some(), "tail after the bad statement still parses");
+    assert!(
+        f.tail.is_some(),
+        "tail after the bad statement still parses"
+    );
     // A missing value at end of file is reported.
     let out = p("let x =");
     assert_eq!(codes(&out), vec!["E0114"], "{:?}", out.diagnostics);
@@ -146,7 +156,8 @@ fn a_bad_statement_in_a_block_is_one_diagnostic() {
 #[test]
 fn a_failed_declaration_does_not_nest_later_items_in_the_cst() {
     use muz_syntax::{SyntaxElement, SyntaxKind};
-    let src = "let x = )\npatch p(a: Freq = ) : Instrument\nlet y = 1\nfn g() = fn(a) => \nlet z = 2\n";
+    let src =
+        "let x = )\npatch p(a: Freq = ) : Instrument\nlet y = 1\nfn g() = fn(a) => \nlet z = 2\n";
     let out = p(src);
     let top: Vec<SyntaxKind> = out
         .cst
@@ -158,7 +169,10 @@ fn a_failed_declaration_does_not_nest_later_items_in_the_cst() {
         })
         .collect();
     let lets = top.iter().filter(|k| **k == SyntaxKind::LetDecl).count();
-    assert_eq!(lets, 3, "every `let` is a direct child of the file: {top:?}");
+    assert_eq!(
+        lets, 3,
+        "every `let` is a direct child of the file: {top:?}"
+    );
 }
 
 #[test]
@@ -169,7 +183,12 @@ fn stray_top_level_tokens_are_reported_once_per_run() {
 }
 
 fn deep(open: &str, mid: &str, close: &str, n: usize) -> String {
-    format!("let x = {}{}{}\nlet after = 1\n", open.repeat(n), mid, close.repeat(n))
+    format!(
+        "let x = {}{}{}\nlet after = 1\n",
+        open.repeat(n),
+        mid,
+        close.repeat(n)
+    )
 }
 
 #[test]
@@ -183,8 +202,16 @@ fn deep_nesting_is_one_diagnostic_not_a_stack_overflow() {
         deep("fn(x) => ", "1", "", 5_000),
     ] {
         let out = p(&src);
-        assert_eq!(codes(&out), vec!["E0140"], "{:?}", &out.diagnostics[..out.diagnostics.len().min(3)]);
-        assert_eq!(item_names(&out).last().map(String::as_str), Some("let after"));
+        assert_eq!(
+            codes(&out),
+            vec!["E0140"],
+            "{:?}",
+            &out.diagnostics[..out.diagnostics.len().min(3)]
+        );
+        assert_eq!(
+            item_names(&out).last().map(String::as_str),
+            Some("let after")
+        );
     }
     // Ordinary nesting is fine.
     let out = p(&deep("(", "1", ")", 50));
@@ -202,7 +229,13 @@ fn fn_tail(out: &ParseOutput, idx: usize) -> &ExprKind {
 fn percent_before_an_operand_is_modulo() {
     let out = p("fn f(n) { 16%n }\nlet x = 10%3\nlet y = 50%\nlet z = x%(y)\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
-    assert!(matches!(fn_tail(&out, 0), ExprKind::Binary { op: BinaryOp::Mod, .. }));
+    assert!(matches!(
+        fn_tail(&out, 0),
+        ExprKind::Binary {
+            op: BinaryOp::Mod,
+            ..
+        }
+    ));
     let lets: Vec<_> = out
         .file
         .items
@@ -212,9 +245,27 @@ fn percent_before_an_operand_is_modulo() {
             _ => None,
         })
         .collect();
-    assert!(matches!(lets[0], ExprKind::Binary { op: BinaryOp::Mod, .. }));
-    assert!(matches!(lets[1], ExprKind::Number { unit: muz_syntax::UnitSuffix::Percent, .. }));
-    assert!(matches!(lets[2], ExprKind::Binary { op: BinaryOp::Mod, .. }));
+    assert!(matches!(
+        lets[0],
+        ExprKind::Binary {
+            op: BinaryOp::Mod,
+            ..
+        }
+    ));
+    assert!(matches!(
+        lets[1],
+        ExprKind::Number {
+            unit: muz_syntax::UnitSuffix::Percent,
+            ..
+        }
+    ));
+    assert!(matches!(
+        lets[2],
+        ExprKind::Binary {
+            op: BinaryOp::Mod,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -225,7 +276,13 @@ fn an_operator_at_the_start_of_a_line_does_not_continue_a_statement() {
         panic!()
     };
     assert!(matches!(&f.body[0], Stmt::Let(l) if matches!(l.value.kind, ExprKind::Ident(_))));
-    assert!(matches!(fn_tail(&out, 0), ExprKind::Unary { op: UnaryOp::Neg, .. }));
+    assert!(matches!(
+        fn_tail(&out, 0),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            ..
+        }
+    ));
     // A signed line that is not the block's value would be silently dropped: reported.
     let out = p("fn f(a) {\n  let x = a\n    - 1\n  x\n}\n");
     assert_eq!(codes(&out), vec!["E0141"], "{:?}", out.diagnostics);
@@ -237,12 +294,20 @@ fn an_operator_at_the_start_of_a_line_does_not_continue_a_statement() {
     };
     assert!(matches!(l.value.kind, ExprKind::Number { .. }));
     // Inside brackets line breaks stay insignificant, and `.` / `->` continuations work.
-    let out = p("let z = (1\n  - 2)\nlet w = [1\n  + 2]\nlet c = xs\n  .map(f)\n  .filter(g)\ntrack t = p -> inst()\n  -> master\n");
+    let out = p(
+        "let z = (1\n  - 2)\nlet w = [1\n  + 2]\nlet c = xs\n  .map(f)\n  .filter(g)\ntrack t = p -> inst()\n  -> master\n",
+    );
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
     let Item::Let(l) = &out.file.items[0] else {
         panic!()
     };
-    assert!(matches!(l.value.kind, ExprKind::Binary { op: BinaryOp::Sub, .. }));
+    assert!(matches!(
+        l.value.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Sub,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -253,13 +318,15 @@ fn prefix_comparators_are_valid_only_in_check_rule_arguments() {
     assert_eq!(codes(&out), vec!["E0135"], "{:?}", out.diagnostics);
     let out = p("let t = [< 3, > 0.95]\n");
     assert_eq!(codes(&out), vec!["E0135", "E0135"], "{:?}", out.diagnostics);
-    let out = p("check master: true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95), x(max = <= 3)\n");
+    let out =
+        p("check master: true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95), x(max = <= 3)\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 }
 
 #[test]
 fn malformed_declarations_are_diagnosed() {
-    let out = p("form a:1\npart lead in a : Mono {\n  score { | c4:w | }\n  score { | d4:w | }\n}\n");
+    let out =
+        p("form a:1\npart lead in a : Mono {\n  score { | c4:w | }\n  score { | d4:w | }\n}\n");
     assert_eq!(codes(&out), vec!["E0136"], "{:?}", out.diagnostics);
     let Item::Part(pd) = &out.file.items[1] else {
         panic!()
@@ -271,7 +338,12 @@ fn malformed_declarations_are_diagnosed() {
     let out = p("part v : Vocal(mode = Bogus, vioce = \"x\") { score { | c4:w | } }\n");
     assert_eq!(codes(&out), vec!["E0137", "E0137"], "{:?}", out.diagnostics);
     let out = p("part v : Vocal(\"a\", \"b\", voice = \"c\", mode = 3) { score { | c4:w | } }\n");
-    assert_eq!(codes(&out), vec!["E0137", "E0137", "E0137"], "{:?}", out.diagnostics);
+    assert_eq!(
+        codes(&out),
+        vec!["E0137", "E0137", "E0137"],
+        "{:?}",
+        out.diagnostics
+    );
     let out = p("part v : Vocal(voice = \"alto\", mode = Rap) { score { | c4:w | } }\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 
@@ -285,6 +357,13 @@ fn malformed_declarations_are_diagnosed() {
     assert_eq!(codes(&out), vec!["E0139"], "{:?}", out.diagnostics);
     let out = p("form a:0 b:99999999999\n");
     assert_eq!(codes(&out), vec!["E0138", "E0138"], "{:?}", out.diagnostics);
-    let out = p("let p = score { | c4:w | * 0 }\nharmony a = | C | * 0\noverride a#0 / p { score { | c4:w | } }\n");
-    assert_eq!(codes(&out), vec!["E0138", "E0138", "E0138"], "{:?}", out.diagnostics);
+    let out = p(
+        "let p = score { | c4:w | * 0 }\nharmony a = | C | * 0\noverride a#0 / p { score { | c4:w | } }\n",
+    );
+    assert_eq!(
+        codes(&out),
+        vec!["E0138", "E0138", "E0138"],
+        "{:?}",
+        out.diagnostics
+    );
 }

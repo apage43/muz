@@ -248,8 +248,16 @@ pub fn flow_sidechain() -> Color {
 /// Plain musician wording for staged change edit grades (no `Iso`/`Proj`/`Opaque` jargon).
 pub fn lens_colors(kind: LensKind) -> (Color, Color, &'static str) {
     match kind {
-        LensKind::Iso => (oklch(0.30, 0.08, 152.0), oklch(0.82, 0.13, 152.0), "Value edit"),
-        LensKind::Proj => (oklch(0.31, 0.09, 250.0), oklch(0.83, 0.12, 250.0), "Passage rewrite"),
+        LensKind::Iso => (
+            oklch(0.30, 0.08, 152.0),
+            oklch(0.82, 0.13, 152.0),
+            "Value edit",
+        ),
+        LensKind::Proj => (
+            oklch(0.31, 0.09, 250.0),
+            oklch(0.83, 0.12, 250.0),
+            "Passage rewrite",
+        ),
         LensKind::Opaque => (oklch(0.34, 0.09, 55.0), oklch(0.86, 0.14, 55.0), "Pinned"),
     }
 }
@@ -306,10 +314,7 @@ pub fn sanitize_status_text(raw: &str) -> String {
         }
         if token.starts_with('/') && token.len() > 1 {
             let p = std::path::Path::new(token);
-            let short = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(token);
+            let short = p.file_name().and_then(|n| n.to_str()).unwrap_or(token);
             out.push_str(short);
         } else {
             out.push_str(token);

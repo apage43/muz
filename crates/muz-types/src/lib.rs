@@ -17,13 +17,17 @@ use serde::{Deserialize, Serialize};
 /// and sample-accurate rational offsets without floating-point drift.
 pub const CANONICAL_PPQ: i64 = 960_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct ScoreTick(pub i64);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuarterBeats(pub f64);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct BarPos {
     pub bar: u32,
     pub offset: ScoreTick,
@@ -114,20 +118,30 @@ impl TransportSlice {
 // Identifiers & Dense Real-Time Indices
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct DefId(pub u64);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct SemanticHash(pub u64);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct NodeId(pub u32);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct PartId(pub u32);
 
 /// Dense compile-time/load-time parameter index; replaces string lookups in audio callbacks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct ParamIdx(pub u16);
 
 /// Compile-time placeholder for an `ExternalPlugin` automation target whose real `ParamIdx`
@@ -315,7 +329,9 @@ mod schema {
     use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
     /// Distinguishes sibling occurrences of a shared definition (`seq([place("a", motif), place("b", motif)])`).
-    #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[derive(
+        Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    )]
     pub struct OccurrencePath(pub Vec<String>);
 
     /// Line-shift-invariant span table separated from semantic AST hashes.
@@ -335,7 +351,10 @@ mod schema {
     impl ChordSpec {
         pub fn pitch_classes(&self) -> Vec<u8> {
             let r = self.root.semitone();
-            self.intervals_semitones.iter().map(|i| (r + i) % 12).collect()
+            self.intervals_semitones
+                .iter()
+                .map(|i| (r + i) % 12)
+                .collect()
         }
     }
 
@@ -347,7 +366,10 @@ mod schema {
         /// [`TempoCurve::PiecewisePoints`] ramp. The compiler lowers
         /// `ramp(a -> b)` to `PiecewisePoints`, so this variant only arrives
         /// from other producers.
-        LinearRamp { start_bpm: f64, end_bpm: f64 },
+        LinearRamp {
+            start_bpm: f64,
+            end_bpm: f64,
+        },
         /// Piecewise tempo breakpoints `(tick, bpm, smooth_ramp)`.
         /// When `smooth_ramp` is `true`, tempo ramps linearly to the next breakpoint;
         /// when `false`, tempo holds constant until the next breakpoint.
@@ -572,7 +594,11 @@ mod schema {
         /// Number of the first bar of each section, counting bars across the
         /// form from 1. The pickup bar is bar 0.
         pub fn section_start_bars(&self) -> Vec<u32> {
-            let mut next = if self.pickup_section().is_some() { 0 } else { 1 };
+            let mut next = if self.pickup_section().is_some() {
+                0
+            } else {
+                1
+            };
             self.sections
                 .iter()
                 .map(|s| {
@@ -598,7 +624,11 @@ mod schema {
                 TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
                 TempoCurve::PiecewisePoints(points) => points.last().map_or(120.0, |p| p.1),
             };
-            let bpm = if bpm.is_finite() && bpm > 0.0 { bpm } else { 120.0 };
+            let bpm = if bpm.is_finite() && bpm > 0.0 {
+                bpm
+            } else {
+                120.0
+            };
             // Rounded by hand: `f64::round` needs `std`.
             let ticks = (tail_s * bpm / 60.0 * CANONICAL_PPQ as f64 + 0.5) as i64;
             ScoreTick(last.span.end.0 + ticks)
@@ -652,7 +682,9 @@ mod schema {
                 .sections
                 .iter()
                 .find(|s| tick >= s.span.start && tick < s.span.end)?;
-            if let Some(ov) = self.part_overrides.get(&(sec.id.clone(), part_id.to_owned()))
+            if let Some(ov) = self
+                .part_overrides
+                .get(&(sec.id.clone(), part_id.to_owned()))
                 && !ov.local_harmony.is_empty()
             {
                 let idx = ov.local_harmony.partition_point(|(t, _)| *t <= tick);
@@ -778,7 +810,9 @@ mod schema {
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum ControlOwner {
-        ExclusiveTrack { part_id: String },
+        ExclusiveTrack {
+            part_id: String,
+        },
         SharedBus {
             bus_id: String,
             fed_by_parts: Vec<String>,
@@ -794,7 +828,9 @@ mod schema {
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum LensError {
-        CrossingSustainAmbiguity { count: usize },
+        CrossingSustainAmbiguity {
+            count: usize,
+        },
         SharedOwnerConflict {
             bus_id: String,
             affected_parts: Vec<String>,
@@ -977,24 +1013,64 @@ mod schema {
         NoteFreq,
         NoteVelocity,
         NoteGate,
-        DetuneRatio { cents: f32 },
+        DetuneRatio {
+            cents: f32,
+        },
         Add(u16, u16),
         Sub(u16, u16),
         Mul(u16, u16),
         Div(u16, u16),
         Tanh(u16),
-        Clip { src: u16, min: f32, max: f32 },
+        Clip {
+            src: u16,
+            min: f32,
+            max: f32,
+        },
         /// Stateful oscillator keyed by explicit lexical `state_slot`.
-        OscSine { state_slot: u16, freq: u16 },
-        OscSaw { state_slot: u16, freq: u16 },
-        OscSquare { state_slot: u16, freq: u16, duty: u16 },
-        OscTriangle { state_slot: u16, freq: u16 },
-        NoiseWhite { state_slot: u16 },
+        OscSine {
+            state_slot: u16,
+            freq: u16,
+        },
+        OscSaw {
+            state_slot: u16,
+            freq: u16,
+        },
+        OscSquare {
+            state_slot: u16,
+            freq: u16,
+            duty: u16,
+        },
+        OscTriangle {
+            state_slot: u16,
+            freq: u16,
+        },
+        NoiseWhite {
+            state_slot: u16,
+        },
         /// Stateful SVF filter keyed by explicit lexical `state_slot` (consumes 2 f32s in state).
-        FilterSvfLp { state_slot: u16, input: u16, cutoff_hz: u16, q: u16 },
-        FilterSvfHp { state_slot: u16, input: u16, cutoff_hz: u16, q: u16 },
-        FilterSvfBp { state_slot: u16, input: u16, cutoff_hz: u16, q: u16 },
-        OnePoleLp { state_slot: u16, input: u16, cutoff_hz: u16 },
+        FilterSvfLp {
+            state_slot: u16,
+            input: u16,
+            cutoff_hz: u16,
+            q: u16,
+        },
+        FilterSvfHp {
+            state_slot: u16,
+            input: u16,
+            cutoff_hz: u16,
+            q: u16,
+        },
+        FilterSvfBp {
+            state_slot: u16,
+            input: u16,
+            cutoff_hz: u16,
+            q: u16,
+        },
+        OnePoleLp {
+            state_slot: u16,
+            input: u16,
+            cutoff_hz: u16,
+        },
         /// Per-voice ADSR envelope keyed by explicit lexical `state_slot`.
         EnvAdsr {
             state_slot: u16,
@@ -1736,10 +1812,7 @@ mod tests {
 
     #[test]
     fn gesture_kind_extensions_remain_copy() {
-        let g1 = GestureKind::ControlChange {
-            cc: 64,
-            value: 1.0,
-        };
+        let g1 = GestureKind::ControlChange { cc: 64, value: 1.0 };
         let g2 = GestureKind::PitchBend { semitones: -2.0 };
         let g3 = GestureKind::Keyswitch { key: 24 };
         let copy = (g1, g2, g3);
@@ -1747,7 +1820,10 @@ mod tests {
     }
 
     #[cfg(feature = "alloc")]
-    fn one_section(tempo: TempoCurve, meter_changes: alloc::vec::Vec<(ScoreTick, Meter)>) -> FormSpine {
+    fn one_section(
+        tempo: TempoCurve,
+        meter_changes: alloc::vec::Vec<(ScoreTick, Meter)>,
+    ) -> FormSpine {
         FormSpine {
             sections: alloc::vec![SectionSpine {
                 id: "a#1".into(),
@@ -1804,7 +1880,10 @@ mod tests {
         let fives = sec.bars_in(Some(Meter { beats: 5, unit: 8 }));
         assert_eq!(fives.len(), 6);
         assert_eq!(fives[5].ticks(), 3 * beat / 2);
-        assert_eq!(spine.bar_at("p", ScoreTick(12 * beat)).map(|(n, _)| n), Some(4));
+        assert_eq!(
+            spine.bar_at("p", ScoreTick(12 * beat)).map(|(n, _)| n),
+            Some(4)
+        );
     }
 
     #[cfg(feature = "alloc")]
@@ -1828,9 +1907,7 @@ mod tests {
                     (ScoreTick(beat.0 * 6), 150.0, false),
                 ]),
                 harmony: alloc::vec::Vec::new(),
-                meter_changes: alloc::vec![
-                    (ScoreTick(beat.0 * 4), Meter { beats: 7, unit: 8 }),
-                ],
+                meter_changes: alloc::vec![(ScoreTick(beat.0 * 4), Meter { beats: 7, unit: 8 }),],
             }],
             part_overrides: alloc::collections::BTreeMap::new(),
             section_keys: alloc::collections::BTreeMap::new(),

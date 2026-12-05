@@ -1498,7 +1498,10 @@ fn compiler_degree_midi(
 ) -> Option<i32> {
     let degree = i8::try_from(degree).ok()?;
     let chord = spine.chord_at(part, tick)?;
-    Some(crate::score_lower::degree_midi(chord, spine.key_at(tick), degree, accidental, octave) as i32)
+    Some(
+        crate::score_lower::degree_midi(chord, spine.key_at(tick), degree, accidental, octave)
+            as i32,
+    )
 }
 
 /// Resolve a sketch atom to `(midi, token)`; `token` is a degree token only when it lowers back
@@ -1550,9 +1553,9 @@ fn pitch_token(
         }
         // The written octave of a degree is the chord root's octave, so a tone above the root
         // may need the octave below the sketch's.
-        let octave = [note.octave, note.octave - 1].into_iter().find(|oct| {
-            compiler_degree_midi(deg, acc, *oct, part, note.at, spine) == Some(midi)
-        })?;
+        let octave = [note.octave, note.octave - 1]
+            .into_iter()
+            .find(|oct| compiler_degree_midi(deg, acc, *oct, part, note.at, spine) == Some(midi))?;
         let acc = match acc {
             1 => "#",
             -1 => "b",

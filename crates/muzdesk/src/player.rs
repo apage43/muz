@@ -23,7 +23,12 @@ pub struct BounceClip {
 
 impl BounceClip {
     /// Construct a clip from planar stereo `f32` slices, measuring BS.1770 integrated LUFS.
-    pub fn from_planar(label: impl Into<String>, left: &[f32], right: &[f32], sample_rate: u32) -> Self {
+    pub fn from_planar(
+        label: impl Into<String>,
+        left: &[f32],
+        right: &[f32],
+        sample_rate: u32,
+    ) -> Self {
         let len = left.len().min(right.len());
         let mut frames = Vec::with_capacity(len);
         for i in 0..len {
@@ -62,10 +67,9 @@ impl BounceClip {
         let spec = reader.spec();
         let ch = spec.channels.max(1) as usize;
         let samples: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Float => reader
-                .samples::<f32>()
-                .map(|s| s.unwrap_or(0.0))
-                .collect(),
+            hound::SampleFormat::Float => {
+                reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect()
+            }
             hound::SampleFormat::Int => {
                 let scale = match spec.bits_per_sample {
                     8 => 128.0_f32,
@@ -257,10 +261,7 @@ impl BouncePlayer {
             if let Some((from, step)) = self.fade {
                 let w = step as f32 / CROSSFADE_FRAMES as f32;
                 let old = self.clips[from.min(self.clips.len() - 1)].sample_at(t);
-                s = [
-                    old[0] * (1.0 - w) + s[0] * w,
-                    old[1] * (1.0 - w) + s[1] * w,
-                ];
+                s = [old[0] * (1.0 - w) + s[0] * w, old[1] * (1.0 - w) + s[1] * w];
                 self.fade = if step + 1 >= CROSSFADE_FRAMES {
                     None
                 } else {

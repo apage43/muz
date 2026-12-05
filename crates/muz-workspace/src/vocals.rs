@@ -28,9 +28,7 @@ pub const DEFAULT_VOCAL_VIBRATO_DELAY_S: f32 = 0.20;
 
 /// Explicit non-negative `tail` declared on `topo.spine`, if any.
 pub fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
-    topo.spine
-        .tail_s
-        .filter(|t| t.is_finite() && *t >= 0.0)
+    topo.spine.tail_s.filter(|t| t.is_finite() && *t >= 0.0)
 }
 
 /// Song end frame (excluding tail) at `sample_rate`.
@@ -278,10 +276,7 @@ pub fn build_vocal_synth_requests(
                 Some(cfg) => {
                     let text = match eff_opts.prompt_text.as_deref() {
                         Some(explicit) if explicit != "ah" => Some(explicit.to_owned()),
-                        other => cfg
-                            .prompt_text
-                            .clone()
-                            .or_else(|| other.map(str::to_owned)),
+                        other => cfg.prompt_text.clone().or_else(|| other.map(str::to_owned)),
                     };
                     (Some(cfg.prompt_wav.clone()), text)
                 }

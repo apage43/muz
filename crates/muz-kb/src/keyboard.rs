@@ -81,7 +81,11 @@ pub const MOUSE_SOURCE: usize = 24;
 
 /// Format a MIDI pitch (`0..=127`) as a note name such as `"C4"` or `"F#3"`.
 pub fn note_name(pitch: u8) -> String {
-    format!("{}{}", NOTE_NAMES[(pitch % 12) as usize], pitch as i16 / 12 - 1)
+    format!(
+        "{}{}",
+        NOTE_NAMES[(pitch % 12) as usize],
+        pitch as i16 / 12 - 1
+    )
 }
 
 /// Base octave wrapper clamped safely to `-1..=8` (MIDI `0..=108`).
@@ -373,9 +377,12 @@ impl KeyCapLayout {
             return None;
         }
         // Check foreground (black) keys first in Piano layout.
-        if let Some(cap) = self.caps.iter().rev().find(|c| {
-            c.is_black && x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h
-        }) {
+        if let Some(cap) = self
+            .caps
+            .iter()
+            .rev()
+            .find(|c| c.is_black && x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
+        {
             return Some(cap.index);
         }
         self.caps
@@ -664,7 +671,8 @@ impl KeyboardState {
     pub fn trigger_chord_degree(&mut self, inversion: usize) -> Vec<KeyboardEvent> {
         let mut events = self.release_chord_latch();
         let root_pc = self.guide.chord_root_pc.unwrap_or(0);
-        let base_root = self.base_midi() + ((12 + root_pc as i16 - (self.base_midi() % 12) as i16) % 12) as u8;
+        let base_root =
+            self.base_midi() + ((12 + root_pc as i16 - (self.base_midi() % 12) as i16) % 12) as u8;
         let intervals: Vec<u8> = if !self.guide.chord_intervals.is_empty() {
             self.guide.chord_intervals.clone()
         } else {
@@ -796,7 +804,10 @@ impl KeyboardState {
                 let unit = width / 11.0;
 
                 for (wi, &idx) in WHITE.iter().enumerate() {
-                    let pitch = self.base_midi().checked_add(idx as u8).filter(|&p| p <= 127);
+                    let pitch = self
+                        .base_midi()
+                        .checked_add(idx as u8)
+                        .filter(|&p| p <= 127);
                     caps.push(self.make_cap(
                         idx,
                         piano_cap_label(idx),
@@ -809,7 +820,10 @@ impl KeyboardState {
                     ));
                 }
                 for &(idx, boundary) in &BLACK {
-                    let pitch = self.base_midi().checked_add(idx as u8).filter(|&p| p <= 127);
+                    let pitch = self
+                        .base_midi()
+                        .checked_add(idx as u8)
+                        .filter(|&p| p <= 127);
                     caps.push(self.make_cap(
                         idx,
                         piano_cap_label(idx),

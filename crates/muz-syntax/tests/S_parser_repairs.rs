@@ -21,13 +21,23 @@ fn nesting_through_lambda_and_if_bodies_is_bounded() {
     for prefix in ["fn() ", "if 1 ", "fn(x) "] {
         let src = format!("let x = {}1\nlet after = 1\n", prefix.repeat(20_000));
         let out = p(&src);
-        assert_eq!(codes(&out), vec!["E0140"], "{prefix}: {:?}", &out.diagnostics[..out.diagnostics.len().min(3)]);
+        assert_eq!(
+            codes(&out),
+            vec!["E0140"],
+            "{prefix}: {:?}",
+            &out.diagnostics[..out.diagnostics.len().min(3)]
+        );
         let d = &out.diagnostics[0];
-        assert!(d.span.end > d.span.start, "E0140 spans the token where nesting gives up");
+        assert!(
+            d.span.end > d.span.start,
+            "E0140 spans the token where nesting gives up"
+        );
         assert!(matches!(out.file.items.last(), Some(Item::Let(l)) if l.name.name == "after"));
     }
     // Ordinary if/else chains and curried lambdas still parse.
-    let out = p("fn f(x) = if x < 0 { 0 } else if x < 1 { 1 } else if x < 2 { 2 } else { 3 }\nlet g = fn(a) fn(b) a + b\n");
+    let out = p(
+        "fn f(x) = if x < 0 { 0 } else if x < 1 { 1 } else if x < 2 { 2 } else { 3 }\nlet g = fn(a) fn(b) a + b\n",
+    );
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 }
 
@@ -36,7 +46,11 @@ fn two_statements_on_one_line_are_an_error() {
     // `16% n` is the percentage `16%` followed by `n`: the block used to return `n` silently.
     let out = p("fn f(n) { 16% n }\n");
     assert_eq!(codes(&out), vec!["E0142"], "{:?}", out.diagnostics);
-    assert!(out.diagnostics[0].message.contains("percentage"), "{}", out.diagnostics[0].message);
+    assert!(
+        out.diagnostics[0].message.contains("percentage"),
+        "{}",
+        out.diagnostics[0].message
+    );
     let out = p("fn f(a, b) { a b }\n");
     assert_eq!(codes(&out), vec!["E0142"], "{:?}", out.diagnostics);
     assert!(!out.diagnostics[0].message.contains("percentage"));
@@ -44,9 +58,12 @@ fn two_statements_on_one_line_are_an_error() {
     let out = p("fn f() {\n  a b\n  c d\n  e f\n}\nlet z = 1\n");
     assert_eq!(codes(&out), vec!["E0142"], "{:?}", out.diagnostics);
     // `;`, line breaks and closers separate statements as before.
-    let out = p("fn f(n) { let a = 16 %n; let b = 16 % n; a + b }\nfn g(n) {\n  let a = n\n  a\n}\n");
+    let out =
+        p("fn f(n) { let a = 16 %n; let b = 16 % n; a + b }\nfn g(n) {\n  let a = n\n  a\n}\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
-    let Item::Fn(f) = &out.file.items[0] else { panic!() };
+    let Item::Fn(f) = &out.file.items[0] else {
+        panic!()
+    };
     assert_eq!(f.body.len(), 2);
 }
 
@@ -55,12 +72,23 @@ fn percent_followed_by_a_space_at_top_level_explains_itself() {
     let out = p("let x = 10% 3\nlet y = 2\n");
     assert_eq!(codes(&out), vec!["E0102"], "{:?}", out.diagnostics);
     let msg = &out.diagnostics[0].message;
-    assert!(msg.contains("after the end of the declaration") && msg.contains("percentage"), "{msg}");
+    assert!(
+        msg.contains("after the end of the declaration") && msg.contains("percentage"),
+        "{msg}"
+    );
     assert!(matches!(out.file.items.last(), Some(Item::Let(l)) if l.name.name == "y"));
     let out = p("let x = 10 % 3\n");
     assert!(out.diagnostics.is_empty());
-    let Item::Let(l) = &out.file.items[0] else { panic!() };
-    assert!(matches!(l.value.kind, ExprKind::Binary { op: BinaryOp::Mod, .. }));
+    let Item::Let(l) = &out.file.items[0] else {
+        panic!()
+    };
+    assert!(matches!(
+        l.value.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Mod,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -70,7 +98,11 @@ fn a_line_starting_with_an_operator_says_why_it_does_not_continue() {
         let src = format!("let total = base\n  {op}\nlet next = 1\n");
         let out = p(&src);
         assert_eq!(codes(&out), vec!["E0141"], "{op}: {:?}", out.diagnostics);
-        assert!(out.diagnostics[0].message.contains("line break ends the expression"));
+        assert!(
+            out.diagnostics[0]
+                .message
+                .contains("line break ends the expression")
+        );
         assert!(matches!(out.file.items.last(), Some(Item::Let(l)) if l.name.name == "next"));
     }
     // Inside a block: an operator that cannot start an expression.
@@ -88,16 +120,30 @@ fn a_line_starting_with_an_operator_says_why_it_does_not_continue() {
 fn pitch_shaped_named_arguments_are_labels() {
     let out = p("let r = kit(C1 = \"kick\", D1 = \"snare\")\n");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
-    let Item::Let(l) = &out.file.items[0] else { panic!() };
-    let ExprKind::Call { args, .. } = &l.value.kind else { panic!() };
-    let names: Vec<_> = args.iter().map(|a| a.name.as_ref().unwrap().name.as_str()).collect();
+    let Item::Let(l) = &out.file.items[0] else {
+        panic!()
+    };
+    let ExprKind::Call { args, .. } = &l.value.kind else {
+        panic!()
+    };
+    let names: Vec<_> = args
+        .iter()
+        .map(|a| a.name.as_ref().unwrap().name.as_str())
+        .collect();
     assert_eq!(names, ["C1", "D1"]);
 }
 
 fn score_items(out: &ParseOutput) -> Vec<muz_syntax::ScoreItem> {
-    let Item::Let(l) = &out.file.items[0] else { panic!() };
-    let ExprKind::Score(blk) = &l.value.kind else { panic!() };
-    blk.segments.iter().flat_map(|s| s.bars.iter().flat_map(|b| b.items.clone())).collect()
+    let Item::Let(l) = &out.file.items[0] else {
+        panic!()
+    };
+    let ExprKind::Score(blk) = &l.value.kind else {
+        panic!()
+    };
+    blk.segments
+        .iter()
+        .flat_map(|s| s.bars.iter().flat_map(|b| b.items.clone()))
+        .collect()
 }
 
 fn note_durations(src: &str) -> Vec<(i64, i64)> {
@@ -106,9 +152,9 @@ fn note_durations(src: &str) -> Vec<(i64, i64)> {
     score_items(&out)
         .into_iter()
         .filter_map(|i| match i {
-            muz_syntax::ScoreItem::Note { duration: Some(d), .. } => {
-                Some((d.beats_numer, d.beats_denom))
-            }
+            muz_syntax::ScoreItem::Note {
+                duration: Some(d), ..
+            } => Some((d.beats_numer, d.beats_denom)),
             _ => None,
         })
         .collect()
@@ -122,7 +168,14 @@ fn score_numbers_that_do_not_fit_are_reported_not_defaulted() {
         [(1, 16), (15, 16), (1, 3), (3, 1), (6, 2)]
     );
     // Zero, missing and overflowing numbers used to become 1 silently.
-    for bad in ["c4:0", "c4:1/0", "c4:q/0", "c4:99999999999999999999", "c4:1/", "c4:3/99999999"] {
+    for bad in [
+        "c4:0",
+        "c4:1/0",
+        "c4:q/0",
+        "c4:99999999999999999999",
+        "c4:1/",
+        "c4:3/99999999",
+    ] {
         let out = p(&format!("let s = score {{ | {bad} d4:q | }}\n"));
         assert_eq!(codes(&out), vec!["E0138"], "{bad}: {:?}", out.diagnostics);
         let span = out.diagnostics[0].span;
@@ -153,7 +206,9 @@ fn spellings_that_cross_out_of_the_midi_range_are_reported() {
     // Uppercase literals in expressions used to fall back to middle C.
     let out = p("let hi = G#9\nlet ok = G9\n");
     assert_eq!(codes(&out), vec!["E0143"], "{:?}", out.diagnostics);
-    let Item::Let(l) = &out.file.items[1] else { panic!() };
+    let Item::Let(l) = &out.file.items[1] else {
+        panic!()
+    };
     assert!(matches!(l.value.kind, ExprKind::PitchLit { midi, .. } if midi == 127.0));
 }
 
@@ -165,7 +220,12 @@ fn chord_symbols_c69_and_parenthesized_major_seventh() {
         parse_chord_spec("C69").unwrap().intervals_semitones,
         parse_chord_spec("C6/9").unwrap().intervals_semitones
     );
-    assert!(!parse_chord_spec("C69").unwrap().intervals_semitones.contains(&10));
+    assert!(
+        !parse_chord_spec("C69")
+            .unwrap()
+            .intervals_semitones
+            .contains(&10)
+    );
     assert_eq!(
         parse_chord_spec("Cm(maj7)").unwrap().intervals_semitones,
         parse_chord_spec("CmMaj7").unwrap().intervals_semitones
@@ -188,11 +248,20 @@ fn a_lyrics_literal_may_span_lines_but_other_strings_may_not() {
     let src = "form a:2\npart v in a : Vocal(voice = \"alto\") {\n  score { | c4:h d4:h | e4:w | }\n  lyrics \"one two |\n          three\"\n  with gate(90%)\n}\nlet z = 1\n";
     let out = p(src);
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
-    let Item::Part(part) = &out.file.items[1] else { panic!() };
+    let Item::Part(part) = &out.file.items[1] else {
+        panic!()
+    };
     let (text, span) = part.body.lyrics.as_ref().expect("literal lyrics");
     assert_eq!(text, "one two |\n          three");
-    assert_eq!(&src[span.start as usize..span.end as usize], "\"one two |\n          three\"");
-    assert_eq!(part.body.modifiers.len(), 1, "the clause after the lyrics still parses");
+    assert_eq!(
+        &src[span.start as usize..span.end as usize],
+        "\"one two |\n          three\""
+    );
+    assert_eq!(
+        part.body.modifiers.len(),
+        1,
+        "the clause after the lyrics still parses"
+    );
     // An unclosed lyrics literal is still one E0130 at its own line.
     let src = "form a:1\npart v in a : Vocal { score { | c4:w | }\n  lyrics \"la\n}\nlet z = 1\n";
     let out = p(src);

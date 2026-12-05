@@ -290,8 +290,15 @@ impl Evaluator {
                 )?,
                 // Ranges the performance layer cannot honour are rejected by
                 // `PerformModifier::check`, never clamped here.
-                grid_beats: self
-                    .modifier_value(n, pos, named, Some(1), &["grid"], Arg::Beats, 0.5)?,
+                grid_beats: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["grid"],
+                    Arg::Beats,
+                    0.5,
+                )?,
             },
             "groove" => PerformModifier::Groove {
                 timing_offsets_s: self.modifier_list(
@@ -307,8 +314,15 @@ impl Evaluator {
                     .into_iter()
                     .map(|v| v as f32)
                     .collect(),
-                grid_beats: self
-                    .modifier_value(n, pos, named, Some(2), &["grid"], Arg::Beats, 0.25)?,
+                grid_beats: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["grid"],
+                    Arg::Beats,
+                    0.25,
+                )?,
             },
             "displace" | "pocket" => PerformModifier::Displace {
                 offset_s: self.modifier_value(
@@ -331,8 +345,15 @@ impl Evaluator {
                     Arg::Seconds,
                     0.025,
                 )?,
-                period_beats: self
-                    .modifier_value(n, pos, named, Some(1), &["period"], Arg::Beats, 8.0)?,
+                period_beats: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["period"],
+                    Arg::Beats,
+                    8.0,
+                )?,
             },
             "flam" => PerformModifier::Flam {
                 grace_offset_s: self.modifier_value(

@@ -68,7 +68,12 @@ impl NoodleBuffer {
         ScoreTick(anchor_tick.0.saturating_add(ticks))
     }
 
-    pub fn effective_tick_readonly(&self, at_tick: ScoreTick, playing: bool, bpm: f64) -> ScoreTick {
+    pub fn effective_tick_readonly(
+        &self,
+        at_tick: ScoreTick,
+        playing: bool,
+        bpm: f64,
+    ) -> ScoreTick {
         if playing {
             return at_tick;
         }
@@ -391,7 +396,10 @@ impl NoodleBuffer {
         } else {
             let min_span = CANONICAL_PPQ * 2;
             let right_pad = CANONICAL_PPQ / 4;
-            (ScoreTick(lo), ScoreTick((hi + right_pad).max(lo + min_span)))
+            (
+                ScoreTick(lo),
+                ScoreTick((hi + right_pad).max(lo + min_span)),
+            )
         }
     }
 
@@ -487,11 +495,10 @@ impl NoodleBuffer {
         let step = sketch.grid.ticks().0.max(CANONICAL_PPQ / 4);
         for (idx, cn) in notes.iter().enumerate() {
             let at = if in_span {
-                ScoreTick(
-                    cn.start_tick
-                        .0
-                        .clamp(sketch.span.start.0, (sketch.span.end.0 - step).max(sketch.span.start.0)),
-                )
+                ScoreTick(cn.start_tick.0.clamp(
+                    sketch.span.start.0,
+                    (sketch.span.end.0 - step).max(sketch.span.start.0),
+                ))
             } else {
                 let rel = (cn.start_tick.0 - first_t).max(0);
                 let placed = if rel == 0 && idx > 0 {

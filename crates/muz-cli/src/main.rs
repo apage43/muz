@@ -40,13 +40,13 @@ use muz_types::{
     DiagnosticSeverity, GateMetric, GateRule, GateSeverity, NodeId, ParamIdx, ParamScale,
     SessionTopology, TrackBinding, VoiceMode,
 };
-#[cfg(test)]
-use muz_workspace::{
-    DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS, build_vocal_synth_request,
-};
 use muz_workspace::{
     CANONICAL_VOCAL_SAMPLE_RATE, CollaborationStore, build_vocal_synth_requests,
     compute_mz_tree_digest, generate_ulid, vocal_piece_frames,
+};
+#[cfg(test)]
+use muz_workspace::{
+    DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS, build_vocal_synth_request,
 };
 use muzdesk::{DeskLaunchOptions, run_check_engine, run_desk};
 use std::collections::{BTreeMap, BTreeSet};
@@ -283,8 +283,14 @@ fn main() -> Result<()> {
             preview,
             tail,
         } => {
-            let msg =
-                run_render_with_tail(&path, out.as_deref(), section.as_deref(), fresh, preview, tail)?;
+            let msg = run_render_with_tail(
+                &path,
+                out.as_deref(),
+                section.as_deref(),
+                fresh,
+                preview,
+                tail,
+            )?;
             println!("{msg}");
         }
         Command::Stems {
@@ -564,8 +570,12 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
             perform_errors.len()
         );
     }
-    let compile_warnings: Vec<Diagnostic> =
-        ws.warnings.iter().cloned().chain(perform_warnings).collect();
+    let compile_warnings: Vec<Diagnostic> = ws
+        .warnings
+        .iter()
+        .cloned()
+        .chain(perform_warnings)
+        .collect();
     let topo = ensure_renderable_topology(&ws);
     let run_audio = opts.audio
         || opts.section.is_some()
@@ -898,9 +908,7 @@ fn song_end_frame(topo: &SessionTopology, sample_rate: u32) -> u64 {
 }
 
 fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
-    topo.spine
-        .tail_s
-        .filter(|t| t.is_finite() && *t >= 0.0)
+    topo.spine.tail_s.filter(|t| t.is_finite() && *t >= 0.0)
 }
 
 fn total_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
@@ -976,9 +984,9 @@ fn render_full_piece_capturing(
                 let quiet_stems = stems.as_ref().is_none_or(|stems| {
                     stems.values().all(|(l, r)| below_floor(l[frame], r[frame]))
                 });
-                let quiet_nodes = node_captures.as_ref().is_none_or(|caps| {
-                    caps.values().all(|(l, r)| below_floor(l[frame], r[frame]))
-                });
+                let quiet_nodes = node_captures
+                    .as_ref()
+                    .is_none_or(|caps| caps.values().all(|(l, r)| below_floor(l[frame], r[frame])));
                 quiet = if quiet_stems && quiet_nodes && below_floor(tail_l[i], tail_r[i]) {
                     quiet + 1
                 } else {
@@ -1306,9 +1314,7 @@ fn synthesize_vocal_requests_for_part(
         }
     }
     let mixed = mix_vocal_renders(outputs, sample_rate, total_frames);
-    if !fell_back_on_error
-        && let Some(res) = last_resolution.as_ref()
-    {
+    if !fell_back_on_error && let Some(res) = last_resolution.as_ref() {
         emit_vocal_fallback_warning(part_id, res, &mixed, has_lyrics);
     }
     Ok(mixed)
@@ -1395,7 +1401,10 @@ fn prepare_graph_with_schedule(
     for dev in &topo.devices {
         let resolved_dev = muz_score::resolve_device_paths(dev, &ws.root_dir);
         if is_external_plugin_device(&resolved_dev) {
-            plugin_labels.insert(dev.node_id, plugin_reference_label(&resolved_dev).to_owned());
+            plugin_labels.insert(
+                dev.node_id,
+                plugin_reference_label(&resolved_dev).to_owned(),
+            );
             match plugin_session.host.load_device(&resolved_dev) {
                 Ok(handle) => {
                     loaded_handles.insert(dev.node_id, handle);
@@ -1615,7 +1624,9 @@ fn render_with_stem_cache(
     preview: bool,
     stems: Option<&mut BTreeMap<String, StereoBuffer>>,
 ) -> Result<StereoBuffer> {
-    render_with_stem_cache_and_nodes(prepared, topo, schedule, section, fresh, preview, stems, None)
+    render_with_stem_cache_and_nodes(
+        prepared, topo, schedule, section, fresh, preview, stems, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1837,14 +1848,8 @@ pub fn run_render_with_tail(
             live.audition.as_ref(),
         );
     }
-    let (mut prepared, schedule) = prepare_graph_with_schedule(
-        &ws,
-        &mut topo,
-        DEFAULT_SAMPLE_RATE,
-        true,
-        fresh,
-        false,
-    )?;
+    let (mut prepared, schedule) =
+        prepare_graph_with_schedule(&ws, &mut topo, DEFAULT_SAMPLE_RATE, true, fresh, false)?;
     prepared.executor.reserve_gestures(&schedule);
     if std::env::var("MZ_PROFILE").as_deref() == Ok("offline") {
         prepared.executor.set_node_profiling(true);
@@ -1902,14 +1907,8 @@ pub fn run_stems_with_buses(
         .unwrap_or_else(|| ws.root_dir.join("stems"));
     std::fs::create_dir_all(&stems_dir)?;
 
-    let (mut prepared, schedule) = prepare_graph_with_schedule(
-        &ws,
-        &mut topo,
-        DEFAULT_SAMPLE_RATE,
-        true,
-        false,
-        false,
-    )?;
+    let (mut prepared, schedule) =
+        prepare_graph_with_schedule(&ws, &mut topo, DEFAULT_SAMPLE_RATE, true, false, false)?;
     prepared.executor.reserve_gestures(&schedule);
     let mut stems = BTreeMap::new();
     let bus_nodes: Vec<(String, NodeId)> = if include_buses {
@@ -2408,9 +2407,7 @@ fn collab_target_file(path: &Path) -> Option<String> {
     if path.is_dir() {
         return Some(".".into());
     }
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned)
+    path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
 }
 
 /// Stage one parameter edit. It is resolved against the current tree first, exactly as
@@ -2466,19 +2463,17 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
 
     let total_frames = vocal_piece_frames(&ws.topology, CANONICAL_VOCAL_SAMPLE_RATE);
 
-    let dev_by_id: BTreeMap<NodeId, &DeviceInstanceSpec> = ws
-        .topology
-        .devices
-        .iter()
-        .map(|d| (d.node_id, d))
-        .collect();
+    let dev_by_id: BTreeMap<NodeId, &DeviceInstanceSpec> =
+        ws.topology.devices.iter().map(|d| (d.node_id, d)).collect();
     let dev_by_part: BTreeMap<&str, &DeviceInstanceSpec> = ws
         .topology
         .tracks
         .iter()
         .filter_map(|tr| {
             let pid = tr.part_id.as_deref()?;
-            let dev = tr.instrument_node.and_then(|nid| dev_by_id.get(&nid).copied())?;
+            let dev = tr
+                .instrument_node
+                .and_then(|nid| dev_by_id.get(&nid).copied())?;
             Some((pid, dev))
         })
         .collect();
@@ -2486,14 +2481,16 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
     let mut rendered_count = 0usize;
     for (part_id, part) in &ws.parts {
         let dev = dev_by_part.get(part_id.as_str()).copied();
-        let is_vocal_part = matches!(ws.part_voice_modes.get(part_id), Some(VoiceMode::Vocal { .. }))
-            || ws
-                .part_section_voice_modes
-                .get(part_id)
-                .is_some_and(|list| {
-                    list.iter()
-                        .any(|s| matches!(s.voice_mode, VoiceMode::Vocal { .. }))
-                })
+        let is_vocal_part = matches!(
+            ws.part_voice_modes.get(part_id),
+            Some(VoiceMode::Vocal { .. })
+        ) || ws
+            .part_section_voice_modes
+            .get(part_id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|s| matches!(s.voice_mode, VoiceMode::Vocal { .. }))
+            })
             || dev.is_some_and(|d| {
                 d.spec.type_id == "vocal.synth" || d.spec.category == DeviceCategory::VocalSynth
             })
@@ -2501,12 +2498,9 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         if !is_vocal_part {
             continue;
         }
-        let performed = lower_part_performed(
-            part,
-            ws.part_performance.get(part_id),
-            &ws.topology.spine,
-        )
-        .map_err(|e| anyhow::anyhow!("lowering vocal part `{part_id}` failed: {e}"))?;
+        let performed =
+            lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
+                .map_err(|e| anyhow::anyhow!("lowering vocal part `{part_id}` failed: {e}"))?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
             || !part.syllables.is_empty();
         let reqs = build_vocal_synth_requests(
@@ -2651,8 +2645,9 @@ fn build_eval_json(ws: &CompiledWorkspace) -> Result<serde_json::Value> {
                 let tags: &[String] = meta.map_or(&[], |m| m.tags.as_slice());
                 let articulation = meta.and_then(|m| m.articulation.as_deref());
                 let is_slur = tags.iter().any(|tag| tag.eq_ignore_ascii_case("slur"))
-                    || articulation
-                        .is_some_and(|a| a.eq_ignore_ascii_case("slur") || a.eq_ignore_ascii_case("legato"));
+                    || articulation.is_some_and(|a| {
+                        a.eq_ignore_ascii_case("slur") || a.eq_ignore_ascii_case("legato")
+                    });
                 let lyric = if !t.lyric.is_empty() {
                     t.lyric.clone()
                 } else if meta.and_then(|m| m.keyswitch).is_none() {
@@ -3168,8 +3163,7 @@ track lead = lead -> synth.studio(release = 1ms) -> master
     #[test]
     fn cli_devices_list_and_inspect_cover_builtins_and_plugin_errors() {
         let list_txt = run_devices_list(false).unwrap();
-        let expected_header =
-            format!("built-in devices ({}):", muz_types::BUILTIN_DEVICES.len());
+        let expected_header = format!("built-in devices ({}):", muz_types::BUILTIN_DEVICES.len());
         assert!(list_txt.contains(&expected_header));
         assert!(list_txt.contains("fx.comp"));
         assert!(list_txt.contains("vocal.synth"));
@@ -3236,14 +3230,24 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
         .unwrap();
         let sing = |level: f32| {
             let samples = vec![level; DEFAULT_SAMPLE_RATE as usize];
-            write_wav_stereo(&dir.join("voice.wav"), DEFAULT_SAMPLE_RATE, &samples, &samples)
-                .unwrap();
+            write_wav_stereo(
+                &dir.join("voice.wav"),
+                DEFAULT_SAMPLE_RATE,
+                &samples,
+                &samples,
+            )
+            .unwrap();
         };
         // The key under which stems of the whole mix would be cached.
         let master_digest = || {
             let ws = compile_or_report(&piece).unwrap();
             let mut topo = ensure_renderable_topology(&ws);
-            let master = topo.buses.iter().find(|b| b.bus_id == "master").unwrap().node_id;
+            let master = topo
+                .buses
+                .iter()
+                .find(|b| b.bus_id == "master")
+                .unwrap()
+                .node_id;
             let (prepared, _) = prepare_graph_with_schedule(
                 &ws,
                 &mut topo,
@@ -3257,10 +3261,18 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
         };
         sing(0.5);
         let before = master_digest();
-        assert_eq!(master_digest(), before, "unchanged vocals must keep their stems");
+        assert_eq!(
+            master_digest(),
+            before,
+            "unchanged vocals must keep their stems"
+        );
         sing(0.25);
         run_vocals(&piece, None, true).unwrap();
-        assert_ne!(master_digest(), before, "stems of the old vocals would be replayed");
+        assert_ne!(
+            master_digest(),
+            before,
+            "stems of the old vocals would be replayed"
+        );
     }
 
     #[test]
@@ -3320,11 +3332,11 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
     #[test]
     fn cli_vocal_synth_streams_through_inserts_and_handles_extra_sends_and_bus_pan() {
         with_builtin_vocal_backend(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let vocal_file = dir.path().join("vocal_demo.mz");
-        std::fs::write(
-            &vocal_file,
-            r#"piece vocal_demo
+            let dir = tempfile::tempdir().unwrap();
+            let vocal_file = dir.path().join("vocal_demo.mz");
+            std::fs::write(
+                &vocal_file,
+                r#"piece vocal_demo
 meter 4/4
 tempo 120bpm
 key C major
@@ -3340,107 +3352,108 @@ part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
 
 track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
 "#,
-        )
-        .unwrap();
-
-        let wav_path = dir.path().join("vocal_demo.wav");
-        let msg = run_render(&vocal_file, Some(&wav_path), None, true, false).unwrap();
-        assert!(msg.contains("rendered `vocal_demo`"));
-        let reader = hound::WavReader::open(&wav_path).unwrap();
-        assert_eq!(reader.spec().sample_rate, 48_000);
-        assert_eq!(reader.spec().channels, 2);
-        let samples: Vec<f32> = reader.into_samples::<f32>().map(|s| s.unwrap()).collect();
-        assert!(samples.iter().all(|s| s.is_finite()));
-        let peak = samples.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
-        assert!(
-            peak > 0.005,
-            "expected audible synthesized vocal output via VocalPlaybackKernel, got peak={peak}"
-        );
-
-        // Verify extra_sends routing & BusBinding::pan hard-left panning
-        let ws = compile_or_report(&vocal_file).unwrap();
-        let mut topo = ensure_renderable_topology(&ws);
-        let aux_id = NodeId(900);
-        let master_id = topo
-            .buses
-            .iter()
-            .find(|b| b.bus_id == "master")
-            .unwrap()
-            .node_id;
-        let bus_spec = builtin_device_specs()
-            .into_iter()
-            .find(|s| s.type_id == "bus.stereo")
+            )
             .unwrap();
-        topo.devices.push(DeviceInstanceSpec {
-            node_id: aux_id,
-            path: "aux_bus".to_owned(),
-            spec: bus_spec,
-            param_values: vec![(ParamIdx(0), 0.0)],
-            voice_mode: VoiceMode::Poly,
-            patch: None,
-            asset_path: None,
-            plugin_bundle_id: None,
-            extra: None,
-        });
-        topo.buses.push(BusBinding {
-            bus_id: "aux_bus".to_owned(),
-            node_id: aux_id,
-            insert_nodes: Vec::new(),
-            output_bus: Some("master".to_owned()),
-            gain_db: 0.0,
-            pan: -1.0,
-        });
-        // Route only via extra_sends -> aux_bus (hard left) -> master
-        topo.edges
-            .retain(|e| !(e.to == master_id && !e.is_sidechain));
-        topo.edges.push(AudioEdge {
-            from: aux_id,
-            to: master_id,
-            gain_db: 0.0,
-            is_sidechain: false,
-        });
-        topo.tracks[0].extra_sends.push(SendRoute {
-            bus_id: "aux_bus".to_owned(),
-            gain_db: 0.0,
-            pre_fader: true,
-        });
 
-        apply_extra_sends_and_bus_pan(&mut topo);
-        let edge_count_after_first = topo.edges.len();
-        apply_extra_sends_and_bus_pan(&mut topo);
-        assert_eq!(
-            topo.edges.len(),
-            edge_count_after_first,
-            "extra_sends edge must not be duplicated"
-        );
+            let wav_path = dir.path().join("vocal_demo.wav");
+            let msg = run_render(&vocal_file, Some(&wav_path), None, true, false).unwrap();
+            assert!(msg.contains("rendered `vocal_demo`"));
+            let reader = hound::WavReader::open(&wav_path).unwrap();
+            assert_eq!(reader.spec().sample_rate, 48_000);
+            assert_eq!(reader.spec().channels, 2);
+            let samples: Vec<f32> = reader.into_samples::<f32>().map(|s| s.unwrap()).collect();
+            assert!(samples.iter().all(|s| s.is_finite()));
+            let peak = samples.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+            assert!(
+                peak > 0.005,
+                "expected audible synthesized vocal output via VocalPlaybackKernel, got peak={peak}"
+            );
 
-        let mut lowered = BTreeMap::new();
-        let inst_id = topo.tracks[0].instrument_node.unwrap();
-        let part = ws.parts.get("lead_vox").unwrap();
-        let tones = lower_part(part, &topo.spine).unwrap();
-        let allocs = allocate_voices(&tones);
-        lowered.insert(inst_id, (tones, allocs));
+            // Verify extra_sends routing & BusBinding::pan hard-left panning
+            let ws = compile_or_report(&vocal_file).unwrap();
+            let mut topo = ensure_renderable_topology(&ws);
+            let aux_id = NodeId(900);
+            let master_id = topo
+                .buses
+                .iter()
+                .find(|b| b.bus_id == "master")
+                .unwrap()
+                .node_id;
+            let bus_spec = builtin_device_specs()
+                .into_iter()
+                .find(|s| s.type_id == "bus.stereo")
+                .unwrap();
+            topo.devices.push(DeviceInstanceSpec {
+                node_id: aux_id,
+                path: "aux_bus".to_owned(),
+                spec: bus_spec,
+                param_values: vec![(ParamIdx(0), 0.0)],
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+            });
+            topo.buses.push(BusBinding {
+                bus_id: "aux_bus".to_owned(),
+                node_id: aux_id,
+                insert_nodes: Vec::new(),
+                output_bus: Some("master".to_owned()),
+                gain_db: 0.0,
+                pan: -1.0,
+            });
+            // Route only via extra_sends -> aux_bus (hard left) -> master
+            topo.edges
+                .retain(|e| !(e.to == master_id && !e.is_sidechain));
+            topo.edges.push(AudioEdge {
+                from: aux_id,
+                to: master_id,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
+            topo.tracks[0].extra_sends.push(SendRoute {
+                bus_id: "aux_bus".to_owned(),
+                gain_db: 0.0,
+                pre_fader: true,
+            });
 
-        let mut prepared =
-            prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false, None).unwrap();
-        let (l, r) = prepared.executor.render(
-            &topo.spine,
-            DEFAULT_SAMPLE_RATE,
-            0,
-            DEFAULT_SAMPLE_RATE as usize * 2,
-            |_, _| Vec::new(),
-            None,
-        );
-        let l_peak = l.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
-        let r_peak = r.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
-        assert!(
-            l_peak > 0.005,
-            "expected audible left channel via extra_sends + hard-left aux_bus, got {l_peak}"
-        );
-        assert!(
-            r_peak < 1e-5,
-            "expected silent right channel for BusBinding::pan = -1.0, got {r_peak}"
-        );
+            apply_extra_sends_and_bus_pan(&mut topo);
+            let edge_count_after_first = topo.edges.len();
+            apply_extra_sends_and_bus_pan(&mut topo);
+            assert_eq!(
+                topo.edges.len(),
+                edge_count_after_first,
+                "extra_sends edge must not be duplicated"
+            );
+
+            let mut lowered = BTreeMap::new();
+            let inst_id = topo.tracks[0].instrument_node.unwrap();
+            let part = ws.parts.get("lead_vox").unwrap();
+            let tones = lower_part(part, &topo.spine).unwrap();
+            let allocs = allocate_voices(&tones);
+            lowered.insert(inst_id, (tones, allocs));
+
+            let mut prepared =
+                prepare_graph(&ws, &topo, &lowered, DEFAULT_SAMPLE_RATE, true, false, None)
+                    .unwrap();
+            let (l, r) = prepared.executor.render(
+                &topo.spine,
+                DEFAULT_SAMPLE_RATE,
+                0,
+                DEFAULT_SAMPLE_RATE as usize * 2,
+                |_, _| Vec::new(),
+                None,
+            );
+            let l_peak = l.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+            let r_peak = r.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+            assert!(
+                l_peak > 0.005,
+                "expected audible left channel via extra_sends + hard-left aux_bus, got {l_peak}"
+            );
+            assert!(
+                r_peak < 1e-5,
+                "expected silent right channel for BusBinding::pan = -1.0, got {r_peak}"
+            );
         });
     }
 
@@ -3706,9 +3719,15 @@ track t = p -> synth.studio() -> master
         assert!(msg1.contains("3.25s"), "expected 3.25s export, got: {msg1}");
 
         // CLI `--tail 2.5` overrides declared `tail 1.25s` -> 2.0s + 2.5s = 4.50s
-        let msg2 =
-            run_render_with_tail(&src_path, Some(&wav_override), None, false, false, Some(2.5))
-                .unwrap();
+        let msg2 = run_render_with_tail(
+            &src_path,
+            Some(&wav_override),
+            None,
+            false,
+            false,
+            Some(2.5),
+        )
+        .unwrap();
         assert!(msg2.contains("4.50s"), "expected 4.50s export, got: {msg2}");
     }
 
@@ -3825,7 +3844,11 @@ track vocal = lead_vox -> vocal.synth() -> master
             total_frames,
         )
         .unwrap();
-        assert_eq!(reqs.len(), 2, "two distinct section voices must not collapse");
+        assert_eq!(
+            reqs.len(),
+            2,
+            "two distinct section voices must not collapse"
+        );
         assert_eq!(reqs[0].voice_id, "alto_warm");
         assert_eq!(reqs[0].notes.len(), 2);
         assert!((reqs[0].notes[0].vibrato_rate_hz - 4.8).abs() < 1e-4);
@@ -3945,7 +3968,10 @@ automate vox.out.gain_db = curve([[0beats, -3.0dB], [4beats, 0.0dB]], "smooth")
         let wps = autos[0]["waypoints"].as_array().unwrap();
         let last = wps.last().unwrap()["time_s"].as_f64().unwrap();
         assert!((last - 6.0).abs() < 1e-6, "{wps:?}");
-        assert!((autos[0]["end_s"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{autos:?}");
+        assert!(
+            (autos[0]["end_s"].as_f64().unwrap() - 6.0).abs() < 1e-6,
+            "{autos:?}"
+        );
     }
 
     #[test]
@@ -3972,7 +3998,10 @@ track lead = p -> synth.studio() -> sub_bus
         .unwrap();
 
         let msg_default = run_stems(&src_path, Some(&default_dir)).unwrap();
-        assert!(msg_default.contains("1 WavPack + WAV"), "got: {msg_default}");
+        assert!(
+            msg_default.contains("1 WavPack + WAV"),
+            "got: {msg_default}"
+        );
         assert!(default_dir.join("lead.wav").is_file());
         assert!(default_dir.join("lead.wv").is_file());
         assert!(!default_dir.join("bus_sub_bus.wav").exists());
@@ -3984,14 +4013,30 @@ track lead = p -> synth.studio() -> sub_bus
             "expected 1 track + 2 bus stems, got: {msg_buses}"
         );
         for name in ["lead", "bus_sub_bus", "bus_master"] {
-            assert!(buses_dir.join(format!("{name}.wav")).is_file(), "missing {name}.wav");
-            assert!(buses_dir.join(format!("{name}.wv")).is_file(), "missing {name}.wv");
+            assert!(
+                buses_dir.join(format!("{name}.wav")).is_file(),
+                "missing {name}.wav"
+            );
+            assert!(
+                buses_dir.join(format!("{name}.wv")).is_file(),
+                "missing {name}.wv"
+            );
         }
         let lead_len = std::fs::metadata(buses_dir.join("lead.wav")).unwrap().len();
-        let sub_len = std::fs::metadata(buses_dir.join("bus_sub_bus.wav")).unwrap().len();
-        let master_len = std::fs::metadata(buses_dir.join("bus_master.wav")).unwrap().len();
-        assert_eq!(lead_len, sub_len, "bus stem length must match track stem length");
-        assert_eq!(lead_len, master_len, "master bus stem length must match track stem length");
+        let sub_len = std::fs::metadata(buses_dir.join("bus_sub_bus.wav"))
+            .unwrap()
+            .len();
+        let master_len = std::fs::metadata(buses_dir.join("bus_master.wav"))
+            .unwrap()
+            .len();
+        assert_eq!(
+            lead_len, sub_len,
+            "bus stem length must match track stem length"
+        );
+        assert_eq!(
+            lead_len, master_len,
+            "master bus stem length must match track stem length"
+        );
     }
 
     #[test]
@@ -4046,8 +4091,7 @@ check vocal_trk: prosody(max_phrase = 5.0s)
         assert!(run_check_with_options(&typo_path, &CheckOptions::default()).is_err());
         std::fs::write(&src_path, source).unwrap();
 
-        let (report, failed) =
-            run_check_with_options(&src_path, &CheckOptions::default()).unwrap();
+        let (report, failed) = run_check_with_options(&src_path, &CheckOptions::default()).unwrap();
         assert!(
             !failed,
             "warnings must not cause non-zero check failure; report:\n{report}"
@@ -4140,7 +4184,11 @@ track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
 
         // Verse (notes 0..2): inherits device vibrato_rate=5.0Hz + default depth/delay; NO chorus bleed!
         for n in &notes[0..2] {
-            assert!((n.vibrato_rate_hz - 5.0).abs() < 1e-4, "verse rate={}", n.vibrato_rate_hz);
+            assert!(
+                (n.vibrato_rate_hz - 5.0).abs() < 1e-4,
+                "verse rate={}",
+                n.vibrato_rate_hz
+            );
             assert!(
                 (n.vibrato_depth_cents - DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS).abs() < 1e-3,
                 "chorus vibrato bled into verse: depth={}",
@@ -4155,8 +4203,16 @@ track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
 
         // Bridge (notes 2..4): partial `with { vibrato_depth: 40c }` merges over device rate=5.0Hz & default delay
         for n in &notes[2..4] {
-            assert!((n.vibrato_rate_hz - 5.0).abs() < 1e-4, "bridge rate={}", n.vibrato_rate_hz);
-            assert!((n.vibrato_depth_cents - 40.0).abs() < 1e-3, "bridge depth={}", n.vibrato_depth_cents);
+            assert!(
+                (n.vibrato_rate_hz - 5.0).abs() < 1e-4,
+                "bridge rate={}",
+                n.vibrato_rate_hz
+            );
+            assert!(
+                (n.vibrato_depth_cents - 40.0).abs() < 1e-3,
+                "bridge depth={}",
+                n.vibrato_depth_cents
+            );
             assert!(
                 (n.vibrato_delay_s - DEFAULT_VOCAL_VIBRATO_DELAY_S).abs() < 1e-4,
                 "bridge delay={}",
@@ -4223,9 +4279,8 @@ track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
                 checked_config: Some(PathBuf::from("/tmp/empty-cfg/mz/vocals.json")),
             },
         };
-        let warn_msg =
-            format_vocal_fallback_warning("lead_vox", &unconfigured, &builtin_out, true)
-                .expect("unconfigured lyric vocal fallback must warn");
+        let warn_msg = format_vocal_fallback_warning("lead_vox", &unconfigured, &builtin_out, true)
+            .expect("unconfigured lyric vocal fallback must warn");
         assert!(warn_msg.contains("warning[vocal]"), "got: {warn_msg}");
         assert!(warn_msg.contains("lead_vox"), "got: {warn_msg}");
         assert!(
@@ -4279,8 +4334,19 @@ bus band = [fx.comp(ratio = 2)] -> master @ -1dB\n",
         // Hyphen-leading values parse as numbers, not flags.
         assert!(
             Cli::try_parse_from([
-                "mz", "stage", "piece.mz", "--summary", "s", "--node", "lead_trk", "--param",
-                "gain_db", "--from", "-3", "--to", "-6",
+                "mz",
+                "stage",
+                "piece.mz",
+                "--summary",
+                "s",
+                "--node",
+                "lead_trk",
+                "--param",
+                "gain_db",
+                "--from",
+                "-3",
+                "--to",
+                "-6",
             ])
             .is_ok()
         );
@@ -4293,9 +4359,8 @@ bus band = [fx.comp(ratio = 2)] -> master @ -1dB\n",
         };
         let target = collab_target_file(&piece);
         assert_eq!(target.as_deref(), Some("piece.mz"));
-        let stage = |op, ack: Vec<String>| {
-            run_stage_param(tmp.path(), "s".into(), op, target.clone(), ack)
-        };
+        let stage =
+            |op, ack: Vec<String>| run_stage_param(tmp.path(), "s".into(), op, target.clone(), ack);
         // Unknown device, stale source value and an unacknowledged shared bus are refused now.
         let err = stage(op("lead_trk.nowhere", "ratio", 2.0, 3.0), vec![]).unwrap_err();
         assert!(err.to_string().starts_with("store.param_anchor"), "{err:#}");

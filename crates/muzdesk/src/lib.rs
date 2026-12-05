@@ -13,8 +13,8 @@ pub mod engine;
 pub mod headless;
 pub mod keys;
 pub mod lanes_view;
-pub mod midi_input;
 pub mod library;
+pub mod midi_input;
 pub mod mix;
 pub mod mixer_view;
 pub mod noodle;
@@ -31,11 +31,11 @@ pub mod vocals;
 pub mod watcher;
 pub mod widgets;
 
-pub use muz_kb::{MidiConnect, MidiInputOptions};
 pub use headless::{
     EngineCheckReport, RenderBackend, RenderReport, count_dev_snd_fds, render_check_png,
     run_check_engine,
 };
+pub use muz_kb::{MidiConnect, MidiInputOptions};
 pub use state::{
     AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskLayout, DeskState, Dock, DockMode,
     DrumBand, FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, RailTab, ReviewTab,
@@ -161,7 +161,11 @@ mod tests {
         /// Share of pixels that differ from `other` (same size).
         fn differing_share(&self, other: &Self) -> f64 {
             assert_eq!((self.width, self.height), (other.width, other.height));
-            let differing = self.pixels().zip(other.pixels()).filter(|(a, b)| a != b).count();
+            let differing = self
+                .pixels()
+                .zip(other.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
             differing as f64 / self.pixel_count() as f64
         }
     }
@@ -286,9 +290,7 @@ part lead_part in chorus : Poly {
                     "bus bass_bus = [hp(35Hz), comp(thresh = -16dB, ratio = 3.0, sidechain = kick_main @ -6dB)] -> master @ -1.0dB\n",
                 );
             } else {
-                src.push_str(&format!(
-                    "bus {b} = [hp(40Hz)] -> {target} @ -1.0dB\n"
-                ));
+                src.push_str(&format!("bus {b} = [hp(40Hz)] -> {target} @ -1.0dB\n"));
             }
         }
         src.push_str("\n");
@@ -445,7 +447,11 @@ part lead_part in chorus : Poly {
         );
 
         assert_eq!(st.topology.tracks.len(), 25, "25 tracks compiled");
-        assert_eq!(st.topology.buses.len(), 12, "12 buses compiled (11 sub + master)");
+        assert_eq!(
+            st.topology.buses.len(),
+            12,
+            "12 buses compiled (11 sub + master)"
+        );
         assert!(!st.looping, "Loop must start OFF");
         assert!(
             !st.collapsed_buses.is_empty(),
@@ -476,9 +482,18 @@ part lead_part in chorus : Poly {
 
         // Missing candidate audio disables A/B/X and NEVER substitutes live-vs-staged!
         st.load_abx_for_request(1);
-        assert!(!st.abx.clips_loaded, "missing candidate audio must NOT load clips");
-        assert!(!st.abx.compare_active, "missing candidate audio must NOT activate compare");
-        assert!(st.abx.disabled_reason.is_some(), "must provide explicit disabled reason");
+        assert!(
+            !st.abx.clips_loaded,
+            "missing candidate audio must NOT load clips"
+        );
+        assert!(
+            !st.abx.compare_active,
+            "missing candidate audio must NOT activate compare"
+        );
+        assert!(
+            st.abx.disabled_reason.is_some(),
+            "must provide explicit disabled reason"
+        );
 
         // 3. Sketch truthfulness:
         // (a) Late-entry track silent in bars 1–8 auto-locates sounding bars >= 9 with inline notice!
@@ -495,7 +510,9 @@ part lead_part in chorus : Poly {
             "Sketch must auto-locate sounding bars on late-entry track"
         );
         assert!(
-            st.sketch_notice.as_deref().is_some_and(|n| n.contains("silent")),
+            st.sketch_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("silent")),
             "Auto-locate must display an explicit notice: {:?}",
             st.sketch_notice
         );
@@ -503,7 +520,13 @@ part lead_part in chorus : Poly {
         // (b) Dirty draft is preserved (pinned, never discarded) when switching tracks!
         let orig_count = st.sketch.notes.len();
         st.sketch
-            .add_note_midi(67.0, st.sketch.span.start, ScoreTick(CANONICAL_PPQ), 0.85, true)
+            .add_note_midi(
+                67.0,
+                st.sketch.span.start,
+                ScoreTick(CANONICAL_PPQ),
+                0.85,
+                true,
+            )
             .unwrap();
         assert_eq!(st.sketch.notes.len(), orig_count + 1);
         assert!(st.is_sketch_dirty());
@@ -540,11 +563,7 @@ part lead_part in chorus : Poly {
 
         // 4. Safe mixing: repeated edits to the same control leave 1 pending record holding
         //    the last value (earlier records are superseded in the store, not overwritten).
-        let p_strip = st
-            .strips
-            .iter()
-            .position(|s| !s.params.is_empty())
-            .unwrap();
+        let p_strip = st.strips.iter().position(|s| !s.params.is_empty()).unwrap();
         st.set_strip_param_norm(p_strip, 0, 0.40, true);
         st.set_strip_param_norm(p_strip, 0, 0.70, true);
         st.set_strip_param_norm(p_strip, 0, 0.85, true);
@@ -553,7 +572,11 @@ part lead_part in chorus : Poly {
             .unwrap()
             .list_pending_changes()
             .unwrap();
-        assert_eq!(pending.len(), 1, "3 drags on same control must leave 1 pending record");
+        assert_eq!(
+            pending.len(),
+            1,
+            "3 drags on same control must leave 1 pending record"
+        );
         st.reload_collaboration_from_disk(tmp.path());
         assert_eq!(st.changes.len(), 1, "rescan must keep 1 change card");
         assert_eq!(st.changes[0].record, pending[0]);
@@ -666,8 +689,8 @@ part lead_part in chorus : Poly {
         let state = DeskState::demo_session(true);
         let render = |scene_name: &str, w: u32, h: u32, tag: &str| -> RenderedPng {
             let out = tmp.path().join(format!("{scene_name}_{w}x{h}{tag}.png"));
-            let opts = DeskLaunchOptions::check_render(out.to_string_lossy(), w, h)
-                .with_scene(scene_name);
+            let opts =
+                DeskLaunchOptions::check_render(out.to_string_lossy(), w, h).with_scene(scene_name);
             let report = render_check_png(&state, &opts).expect("headless render succeeds");
             assert_eq!(report.backend, RenderBackend::WgpuRune);
             assert_eq!((report.width, report.height), (w, h));
@@ -737,7 +760,11 @@ part lead_part in chorus : Poly {
         // Same state, same scene, same picture (the blind A/B/X scene included).
         for scene_name in ["default", "review-abx"] {
             let again = render(scene_name, 1680, 980, "_again");
-            let first = &frames.iter().find(|(n, p)| *n == scene_name && p.width == 1680).unwrap().1;
+            let first = &frames
+                .iter()
+                .find(|(n, p)| *n == scene_name && p.width == 1680)
+                .unwrap()
+                .1;
             assert_eq!(
                 first.differing_share(&again),
                 0.0,
@@ -760,16 +787,26 @@ part lead_part in chorus : Poly {
     fn desk_state_compiles_real_default_piece_and_transitions_cleanly() {
         let mut state = DeskState::demo_session(true);
         assert_eq!(state.topology.piece_name, "centrifuge");
-        assert!(!state.timeline_clips.is_empty(), "real PartScore clips populated");
+        assert!(
+            !state.timeline_clips.is_empty(),
+            "real PartScore clips populated"
+        );
         assert!(!state.strips.is_empty(), "real mixer strips populated");
-        assert!(!state.sketch.notes.is_empty(), "real SketchRoll notes populated");
+        assert!(
+            !state.sketch.notes.is_empty(),
+            "real SketchRoll notes populated"
+        );
         assert_eq!(state.active_meter().beats, 4);
 
         state.switch_abx(AbxSide::X);
         assert_eq!(state.abx.active, AbxSide::X);
         assert_eq!(state.abx.status_text(), "Blind X");
         state.toggle_abx_reveal();
-        let x_was = if state.abx.hidden_x_is_b { "X = B" } else { "X = A" };
+        let x_was = if state.abx.hidden_x_is_b {
+            "X = B"
+        } else {
+            "X = A"
+        };
         assert_eq!(state.abx.status_text(), x_was);
 
         state.switch_sketch_space(SketchCoordinateSpace::ScaleDegree);
@@ -849,7 +886,11 @@ part lead_part in chorus : Poly {
             .position(|s| !s.params.is_empty())
             .expect("strip with params");
         let cur_norm = st.strips[strip_idx].params[0].normalized;
-        let next_norm = if (cur_norm - 0.75).abs() < 0.1 { 0.25 } else { 0.75 };
+        let next_norm = if (cur_norm - 0.75).abs() < 0.1 {
+            0.25
+        } else {
+            0.75
+        };
         st.set_strip_param_norm(strip_idx, 0, next_norm, true);
         assert_eq!(st.changes.len(), prev_changes + 1);
         assert_eq!(st.changes[0].lens_grade, muz_types::LensKind::Iso);
@@ -987,13 +1028,33 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         }
 
         std::fs::write(elec_a.join("spine.mz"), minimal_piece_src("pulse_study")).unwrap();
-        std::fs::write(studio_b.join("piece.mz"), minimal_piece_src("quartet_sketch")).unwrap();
+        std::fs::write(
+            studio_b.join("piece.mz"),
+            minimal_piece_src("quartet_sketch"),
+        )
+        .unwrap();
         std::fs::write(deep_c.join("song.mz"), minimal_piece_src("etude_song")).unwrap();
         std::fs::write(skipped_rev.join("spine.mz"), minimal_piece_src("pulse_v1")).unwrap();
-        std::fs::write(skipped_git.join("spine.mz"), minimal_piece_src("git_ignored")).unwrap();
-        std::fs::write(skipped_target.join("piece.mz"), minimal_piece_src("target_ignored")).unwrap();
-        std::fs::write(skipped_out.join("song.mz"), minimal_piece_src("out_ignored")).unwrap();
-        std::fs::write(examples.join("sample_etude.mz"), minimal_piece_src("sample_etude")).unwrap();
+        std::fs::write(
+            skipped_git.join("spine.mz"),
+            minimal_piece_src("git_ignored"),
+        )
+        .unwrap();
+        std::fs::write(
+            skipped_target.join("piece.mz"),
+            minimal_piece_src("target_ignored"),
+        )
+        .unwrap();
+        std::fs::write(
+            skipped_out.join("song.mz"),
+            minimal_piece_src("out_ignored"),
+        )
+        .unwrap();
+        std::fs::write(
+            examples.join("sample_etude.mz"),
+            minimal_piece_src("sample_etude"),
+        )
+        .unwrap();
 
         let lib = library::LibraryState::scan_with_roots(
             Some(&projects),
@@ -1013,9 +1074,17 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(names.contains(&("projects/studio", "quartet_sketch")));
         assert!(names.contains(&("projects/studio/series", "etude_song")));
         assert!(names.contains(&("examples", "sample_etude")));
-        assert!(!names.iter().any(|(_, n)| n.contains("ignored") || *n == "v1"));
+        assert!(
+            !names
+                .iter()
+                .any(|(_, n)| n.contains("ignored") || *n == "v1")
+        );
 
-        let pulse = lib.entries.iter().find(|e| e.name == "pulse_study").unwrap();
+        let pulse = lib
+            .entries
+            .iter()
+            .find(|e| e.name == "pulse_study")
+            .unwrap();
         assert_eq!(pulse.revisions.len(), 1);
     }
 
@@ -1028,9 +1097,17 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         std::fs::create_dir_all(&older_piece).unwrap();
         std::fs::create_dir_all(&newer_piece).unwrap();
 
-        std::fs::write(older_piece.join("spine.mz"), minimal_piece_src("older_track")).unwrap();
+        std::fs::write(
+            older_piece.join("spine.mz"),
+            minimal_piece_src("older_track"),
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
-        std::fs::write(newer_piece.join("song.mz"), minimal_piece_src("newer_track")).unwrap();
+        std::fs::write(
+            newer_piece.join("song.mz"),
+            minimal_piece_src("newer_track"),
+        )
+        .unwrap();
 
         let st = DeskState::load_with_env(
             Some(&projects),
@@ -1042,7 +1119,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
 
         assert_eq!(st.topology.piece_name, "newer_track");
         assert!(st.library.drawer_open);
-        assert_eq!(st.library.primary_root_label.as_deref(), Some("muz2-projects"));
+        assert_eq!(
+            st.library.primary_root_label.as_deref(),
+            Some("muz2-projects")
+        );
         assert!(st.is_listen_mode());
     }
 
@@ -1125,7 +1205,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(!st.strips[0].mute, "mute must reset on piece switch");
         assert!(!st.strips[0].solo, "solo must reset on piece switch");
         assert!(!st.looping, "loop must reset to OFF on piece switch");
-        assert!((st.camera.zoom - 1.0).abs() < 1e-3, "zoom must reset on piece switch");
+        assert!(
+            (st.camera.zoom - 1.0).abs() < 1e-3,
+            "zoom must reset on piece switch"
+        );
     }
 
     #[test]
@@ -1274,7 +1357,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             .iter()
             .position(|t| t.track_id == "gtr")
             .expect("centrifuge gtr track");
-        assert!(!st.is_drum_track(gtr_idx), "gtr track is melodic, not drums");
+        assert!(
+            !st.is_drum_track(gtr_idx),
+            "gtr track is melodic, not drums"
+        );
 
         let kit_bands: std::collections::HashSet<DrumBand> = st
             .timeline_clips
@@ -1282,9 +1368,18 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             .filter(|c| c.track_index == kit_idx)
             .filter_map(|c| c.drum_band)
             .collect();
-        assert!(kit_bands.contains(&DrumBand::Low), "kick hits mapped to Low band");
-        assert!(kit_bands.contains(&DrumBand::Mid), "snare hits mapped to Mid band");
-        assert!(kit_bands.contains(&DrumBand::High), "hat hits mapped to High band");
+        assert!(
+            kit_bands.contains(&DrumBand::Low),
+            "kick hits mapped to Low band"
+        );
+        assert!(
+            kit_bands.contains(&DrumBand::Mid),
+            "snare hits mapped to Mid band"
+        );
+        assert!(
+            kit_bands.contains(&DrumBand::High),
+            "hat hits mapped to High band"
+        );
 
         // Verify vertical lane height zoom steps cleanly across Compact / Medium / Tall
         st.lane_zoom_level = 0;
@@ -1338,7 +1433,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             "multi-hop buses (kick_bus -> drums_bus -> master) should produce >= 4 columns, got {}",
             layout.columns.len()
         );
-        assert!(!layout.edges.is_empty(), "piece graph must compute real routed edges");
+        assert!(
+            !layout.edges.is_empty(),
+            "piece graph must compute real routed edges"
+        );
         assert!(
             layout
                 .edges
@@ -1410,7 +1508,11 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         let broken = tmp.path().join("broken_piece.mz");
         std::fs::write(&a, minimal_piece_src("piece_async_a")).unwrap();
         std::fs::write(&b, minimal_piece_src("piece_async_b")).unwrap();
-        std::fs::write(&broken, "piece broken_piece\nthis is not valid syntax @@@\n").unwrap();
+        std::fs::write(
+            &broken,
+            "piece broken_piece\nthis is not valid syntax @@@\n",
+        )
+        .unwrap();
 
         let mut st = DeskState::load_project_dir(&a, true);
         assert_eq!(st.topology.piece_name, "piece_async_a");
@@ -1447,7 +1549,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             st.topology.piece_name, "piece_async_b",
             "compile failure must keep previous working piece live"
         );
-        assert!(st.error_banner.is_some(), "compile failure must display error banner");
+        assert!(
+            st.error_banner.is_some(),
+            "compile failure must display error banner"
+        );
     }
 
     #[test]
@@ -1537,7 +1642,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(!st.lane_heights.is_empty());
         st.step_lane_zoom(1);
         assert!(st.lane_heights.is_empty());
-        assert_eq!(st.lane_height_for(&t0, st.lane_track_height()), st.lane_track_height());
+        assert_eq!(
+            st.lane_height_for(&t0, st.lane_track_height()),
+            st.lane_track_height()
+        );
     }
 
     #[test]
@@ -1594,10 +1702,22 @@ track saw = rhythm_part -> synth.studio() -> master @ -4.0dB
         let bass = groups.iter().find(|g| g.bus_id == "bass_bus").unwrap();
         let master = groups.iter().find(|g| g.bus_id == "master").unwrap();
 
-        assert!(drums.is_collapsible_folder(), "multi-track drums_bus is a folder");
-        assert!(guitar.is_collapsible_folder(), "multi-track guitar_bus is a folder");
-        assert!(!bass.is_collapsible_folder(), "1-track bass_bus must NOT create a folder");
-        assert!(!master.is_collapsible_folder(), "direct-to-master tracks must NOT create a folder");
+        assert!(
+            drums.is_collapsible_folder(),
+            "multi-track drums_bus is a folder"
+        );
+        assert!(
+            guitar.is_collapsible_folder(),
+            "multi-track guitar_bus is a folder"
+        );
+        assert!(
+            !bass.is_collapsible_folder(),
+            "1-track bass_bus must NOT create a folder"
+        );
+        assert!(
+            !master.is_collapsible_folder(),
+            "direct-to-master tracks must NOT create a folder"
+        );
 
         let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -1605,11 +1725,15 @@ track saw = rhythm_part -> synth.studio() -> master @ -4.0dB
 
         let elems = rt.elements();
         assert!(
-            !elems.iter().any(|e| e.key.as_deref() == Some("bus-grp-row-bass_bus")),
+            !elems
+                .iter()
+                .any(|e| e.key.as_deref() == Some("bus-grp-row-bass_bus")),
             "1-track bass_bus must not render a duplicate folder header"
         );
         assert!(
-            !elems.iter().any(|e| e.key.as_deref() == Some("bus-grp-row-master")),
+            !elems
+                .iter()
+                .any(|e| e.key.as_deref() == Some("bus-grp-row-master")),
             "master tracks must not render under a Master folder header"
         );
         let (drums_rect, _) = rt
@@ -1763,11 +1887,20 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         // 2. Cache version key MUST NOT collide on same-length filenames (`bass.mz` vs `song.mz`)!
         let v_bass = source_view_version(Some(Path::new("/proj/bass.mz")), 40, 1, None, None);
         let v_song = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, None, None);
-        assert_ne!(v_bass, v_song, "same-length paths must hash to distinct versions");
+        assert_ne!(
+            v_bass, v_song,
+            "same-length paths must hash to distinct versions"
+        );
         let v_focus = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, Some(5), None);
-        assert_ne!(v_song, v_focus, "changing focus_line must bust virtual_rows version");
+        assert_ne!(
+            v_song, v_focus,
+            "changing focus_line must bust virtual_rows version"
+        );
         let v_play = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, None, Some(12));
-        assert_ne!(v_song, v_play, "changing playback_line must bust virtual_rows version");
+        assert_ne!(
+            v_song, v_play,
+            "changing playback_line must bust virtual_rows version"
+        );
 
         // 3. jump_to_source resolves exact file & line for tracks, buses, and patches (word-boundary safe!)
         let tmp = tempfile::tempdir().unwrap();
@@ -1778,10 +1911,9 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             patch_path.clone(),
             "// custom patches\npatch warm_cello {\n  osc(220Hz)\n}\n".into(),
         );
-        st.workspace.sources.insert(
-            Path::new("/std/fx.mz").to_path_buf(),
-            "// std\n".into(),
-        );
+        st.workspace
+            .sources
+            .insert(Path::new("/std/fx.mz").to_path_buf(), "// std\n".into());
         st.workspace.sources.insert(
             Path::new("/packs/kit.mz").to_path_buf(),
             "// packs\n".into(),
@@ -1793,11 +1925,23 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         assert_eq!(st.source_file_path.as_deref(), Some(spine_path.as_path()));
         let bass_line = st.source_focus_line.expect("bass_sub focus line");
         let spine_src = st.workspace.sources[&spine_path].clone();
-        assert!(spine_src.lines().nth(bass_line).unwrap().starts_with("track bass_sub"));
+        assert!(
+            spine_src
+                .lines()
+                .nth(bass_line)
+                .unwrap()
+                .starts_with("track bass_sub")
+        );
 
         st.jump_to_source_for_id("bass_bus");
         let bus_line = st.source_focus_line.expect("bass_bus focus line");
-        assert!(spine_src.lines().nth(bus_line).unwrap().starts_with("bus bass_bus"));
+        assert!(
+            spine_src
+                .lines()
+                .nth(bus_line)
+                .unwrap()
+                .starts_with("bus bass_bus")
+        );
 
         st.jump_to_source_for_id("warm_cello");
         assert_eq!(st.source_file_path.as_deref(), Some(patch_path.as_path()));
@@ -1808,14 +1952,32 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         st.source_follow_playhead = true;
         st.seek_to_section(0); // intro
         let l_intro = st.active_source_playback_line().expect("intro line");
-        assert!(spine_src.lines().nth(l_intro).unwrap().contains("harmony intro"));
+        assert!(
+            spine_src
+                .lines()
+                .nth(l_intro)
+                .unwrap()
+                .contains("harmony intro")
+        );
         st.seek_to_section(2); // chorus
         let l_chorus = st.active_source_playback_line().expect("chorus line");
-        assert!(spine_src.lines().nth(l_chorus).unwrap().contains("harmony chorus"));
+        assert!(
+            spine_src
+                .lines()
+                .nth(l_chorus)
+                .unwrap()
+                .contains("harmony chorus")
+        );
         assert_ne!(l_intro, l_chorus);
-        assert_eq!(find_section_line_in_source(&spine_src, "bridge#1"), Some(
-            spine_src.lines().position(|l| l.starts_with("harmony bridge")).unwrap()
-        ));
+        assert_eq!(
+            find_section_line_in_source(&spine_src, "bridge#1"),
+            Some(
+                spine_src
+                    .lines()
+                    .position(|l| l.starts_with("harmony bridge"))
+                    .unwrap()
+            )
+        );
 
         // 5. File tree grouping, collapse/expand, and `.mz files` <-> `Source changes` tabs
         let groups = st.source_tree_groups();
@@ -1844,12 +2006,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         st.collapsed_buses.clear();
         st.lane_zoom_level = 1; // 52px tracks
 
-        let mut rt = Runtime::new(
-            st,
-            view::desk_view,
-            (1680.0, 980.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
 
@@ -2039,12 +2196,8 @@ automate lead.gain in main [bars 1..3]: -6dB -> -1dB
 
         // 5. GPU curve shape renders cleanly for both unipolar and bipolar curves
         let geom = st.camera.geometry(16.0, 0.0, 1000.0);
-        let shape = lanes_view::build_automation_curve_shape(
-            &smooth_lane,
-            geom,
-            34.0,
-            theme::accent(),
-        );
+        let shape =
+            lanes_view::build_automation_curve_shape(&smooth_lane, geom, 34.0, theme::accent());
         let _ = shape;
 
         // 6. Scene `auto-lanes` activates cleanly in Runtime without panicking
@@ -2052,12 +2205,7 @@ automate lead.gain in main [bars 1..3]: -6dB -> -1dB
         rt_st.viewport = (1680.0, 980.0);
         assert!(scenes::apply_scene(&mut rt_st, "auto-lanes"));
         assert!(rt_st.show_all_automation);
-        let mut rt = Runtime::new(
-            rt_st,
-            view::desk_view,
-            (1680.0, 980.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(rt_st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("arr-toggle-auto").is_some());
@@ -2180,7 +2328,9 @@ track lead = lead -> synth.studio() -> master
         // 1. Box-select marquee selects ONLY the notes inside the dragged time + pitch box
         let grid_w = 800.0_f32; // 8 beats => 100 px/beat
         let row_h = 20.0_f32;
-        let rows = st.sketch.describe_chromatic_rows_fitted(st.sketch.span.start, 3, 14);
+        let rows = st
+            .sketch
+            .describe_chromatic_rows_fitted(st.sketch.span.start, 3, 14);
         let row_midis: Vec<f64> = rows.iter().map(|r| r.midi_hint).collect();
         let y_for_midi = |m: f64| -> f32 {
             let ri = row_midis
@@ -2202,8 +2352,20 @@ track lead = lead -> synth.studio() -> master
         // Shift+marquee preserves base selection and adds D5 (74) in bar 2
         st.sketch_marquee_base = st.sketch.selected_ids();
         let y_d5 = y_for_midi(74.0);
-        let add_count = st.apply_sketch_marquee(690.0, y_d5 - 4.0, 790.0, y_d5 + 4.0, grid_w, row_h, 0.0, &row_midis);
-        assert_eq!(add_count, 4, "Shift+marquee should preserve prior 3 notes + add D5");
+        let add_count = st.apply_sketch_marquee(
+            690.0,
+            y_d5 - 4.0,
+            790.0,
+            y_d5 + 4.0,
+            grid_w,
+            row_h,
+            0.0,
+            &row_midis,
+        );
+        assert_eq!(
+            add_count, 4,
+            "Shift+marquee should preserve prior 3 notes + add D5"
+        );
 
         // Dragging selected moves ALL 4 box-selected notes up by +2 semitones together!
         let moved = st.sketch.drag_selected(0, 2, false);
@@ -2245,7 +2407,10 @@ track lead = lead -> synth.studio() -> master
         st.transpose_noodle_buffer(12);
         assert_eq!(st.noodle.captured[0].pitch_midi, 72);
         assert_eq!(st.noodle.captured[1].pitch_midi, 76);
-        assert_eq!(st.noodle.captured[2].pitch_midi, 67, "unselected note must stay unchanged");
+        assert_eq!(
+            st.noodle.captured[2].pitch_midi, 67,
+            "unselected note must stay unchanged"
+        );
 
         // Replay payload uses selected subset (2 notes)
         assert_eq!(st.noodle.replay_payload().len(), 2);
@@ -2263,12 +2428,7 @@ track lead = lead -> synth.studio() -> master
         // Render upgraded Keys + Replay Buffer + Sketch UI in Runtime and verify all controls present
         st.keys_open = true;
         st.viewport = (1280.0, 800.0);
-        let mut rt = Runtime::new(
-            st,
-            view::desk_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("kb-replay-roll").is_some());
@@ -2312,7 +2472,10 @@ track lead = lead -> synth.studio() -> master
         }
         assert_eq!(st.topology.piece_name, "async_startup_piece");
         assert!(st.loading_piece_label.is_none());
-        assert!(st.engine.is_some(), "engine must start once initial compile lands");
+        assert!(
+            st.engine.is_some(),
+            "engine must start once initial compile lands"
+        );
         st.shutdown();
     }
 
@@ -2334,12 +2497,7 @@ track lead = lead -> synth.studio() -> master
         st.noodle
             .note_on(None, nid, 64, 110, ScoreTick(base_tick.0 + q / 2));
 
-        let mut rt = Runtime::new(
-            st,
-            view::desk_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("kb-replay-roll").is_some());
@@ -2374,8 +2532,14 @@ track lead = lead -> synth.studio() -> master
         st.open_piece_path(&piece_b);
 
         // Immediately paused old piece and entered switching state
-        assert!(!st.playing, "opening a new piece must immediately pause the old piece");
-        assert!(st.is_piece_loading(), "piece must report loading during compile");
+        assert!(
+            !st.playing,
+            "opening a new piece must immediately pause the old piece"
+        );
+        assert!(
+            st.is_piece_loading(),
+            "piece must report loading during compile"
+        );
 
         // Pressing Play / Space while switching queues playback instead of resuming the old piece
         st.toggle_play();
@@ -2389,12 +2553,7 @@ track lead = lead -> synth.studio() -> master
         );
 
         // Switching scrim & banner must render cleanly in the Arrangement stage
-        let mut rt = Runtime::new(
-            st,
-            view::desk_view,
-            (1440.0, 900.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(st, view::desk_view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("piece-loading-overlay").is_some());
@@ -2475,19 +2634,17 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         // Seeking to phrase 2 updates playhead and live lyric text
         let p1_tick = lead.phrases[1].start_tick;
         st.seek_to_tick(p1_tick);
-        let line1 = st.vocals.line_at(p1_tick).expect("live lyric line at phrase 2");
+        let line1 = st
+            .vocals
+            .line_at(p1_tick)
+            .expect("live lyric line at phrase 2");
         assert!(line1.contains("shadows fade"), "got: {line1}");
 
         // Render full UI with Inspector open and verify top-bar lyric, lane badge, and clickable phrases
         st.select_track(0);
         st.rail = Some(state::Rail::Inspector);
         st.viewport = (1680.0, 980.0);
-        let mut rt = Runtime::new(
-            st,
-            view::desk_view,
-            (1680.0, 980.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("top-live-lyric").is_some());

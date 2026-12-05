@@ -208,12 +208,22 @@ pub fn toggle(
         .justify_center()
         .radius(6.0)
         .fill(if active { active_fill } else { theme::raised() })
-        .border(1.0, if active { active_fill } else { theme::line_strong() })
+        .border(
+            1.0,
+            if active {
+                active_fill
+            } else {
+                theme::line_strong()
+            },
+        )
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
         .help(help)
-        .child(control_text(label, if active { active_fg } else { theme::dim() }))
+        .child(control_text(
+            label,
+            if active { active_fg } else { theme::dim() },
+        ))
 }
 
 /// Compact `24px` toggle (e.g. segmented control inside panel headers).
@@ -255,12 +265,7 @@ pub fn compact_toggle(
 }
 
 /// Unmistakable `26×24px` Mute (`M`) or Solo (`S`) toggle (`12px` bold sans, `.hover_alone()`).
-pub fn ms_toggle(
-    key: impl Into<String>,
-    is_mute: bool,
-    active: bool,
-    target_name: &str,
-) -> El {
+pub fn ms_toggle(key: impl Into<String>, is_mute: bool, active: bool, target_name: &str) -> El {
     let lbl = if is_mute { "M" } else { "S" };
     let active_fill = if is_mute { theme::bad() } else { theme::solo() };
     let help = if is_mute {

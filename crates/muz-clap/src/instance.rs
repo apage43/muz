@@ -129,7 +129,9 @@ pub struct HostTransport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Muz2Error {
     State(DeviceStateError),
-    WrongPluginKind { type_id: String },
+    WrongPluginKind {
+        type_id: String,
+    },
     InvalidSampleRate,
     Snapshot(SnapshotError),
     CorruptSnapshot,

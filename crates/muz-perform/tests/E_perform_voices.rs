@@ -7,7 +7,7 @@ use muz_perform::{
 };
 use muz_score::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_types::{
-    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, SectionSpine, Seconds, TempoCurve, TickSpan,
+    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, Seconds, SectionSpine, TempoCurve, TickSpan,
     TieFrom,
 };
 

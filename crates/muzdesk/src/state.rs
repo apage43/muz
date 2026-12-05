@@ -16,15 +16,15 @@ use crate::engine::{
     render_track_stem_offline, render_workspace_span_clip, synthesize_workspace_vocals_offline,
 };
 use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
+use crate::midi_input::{MidiInputEvent, MidiInputLink};
 use crate::mix::{compute_live_mix_state, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
 use crate::player::BounceClip;
+use crate::rt_sched::RealtimeScheduling;
 use crate::theme;
 use crate::vocals::{DeskVocals, extract_vocals};
 use crate::watcher::{WatchEvent, WorkspaceWatcher};
 use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions, MidiInputRouter, MidiRoute};
-use crate::midi_input::{MidiInputEvent, MidiInputLink};
-use crate::rt_sched::RealtimeScheduling;
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
     ShmTelemetrySnapshot, SketchCoordinateSpace,
@@ -35,10 +35,9 @@ use muz_score::{
 };
 use muz_sketch::{GridDivision, SketchNote, SketchRoll};
 use muz_types::{
-    AutomationSegment, BoundaryPolicy, CANONICAL_PPQ, LensKind, Meter, NodeId, OccurrencePath,
-    ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds, SectionSpine, SessionTopology,
-    TempoCurve, TickSpan,
-    BusBinding, DeviceInstanceSpec, TrackBinding,
+    AutomationSegment, BoundaryPolicy, BusBinding, CANONICAL_PPQ, DeviceInstanceSpec, LensKind,
+    Meter, NodeId, OccurrencePath, ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds,
+    SectionSpine, SessionTopology, TempoCurve, TickSpan, TrackBinding,
 };
 use muz_workspace::{CollaborationStore, compute_mz_tree_digest, generate_ulid};
 use rune::{TextEdit, Tx, Waker};
@@ -591,14 +590,23 @@ impl DeskLayout {
         };
         let right_w = match rail {
             Some(Rail::Review) => {
-                if compact { 340.0 } else { 396.0 }
+                if compact {
+                    340.0
+                } else {
+                    396.0
+                }
             }
             Some(Rail::Inspector) => {
-                if compact { 300.0 } else { 340.0 }
+                if compact {
+                    300.0
+                } else {
+                    340.0
+                }
             }
             None => 0.0,
         };
-        let h_gaps = (if drawer_open { 1.0 } else { 0.0 }) + (if right_w > 0.0 { 1.0 } else { 0.0 });
+        let h_gaps =
+            (if drawer_open { 1.0 } else { 0.0 }) + (if right_w > 0.0 { 1.0 } else { 0.0 });
         let body_h = (vh - bar_h - status_h - pad * 2.0).max(260.0);
         let center_w = (vw - drawer_w - right_w - pad * 2.0 - gap * h_gaps).max(360.0);
 
@@ -636,7 +644,11 @@ impl DeskLayout {
             }
         };
 
-        let arr_inner_pad = if dock.is_some() || rail.is_some() { 8.0 } else { 12.0 };
+        let arr_inner_pad = if dock.is_some() || rail.is_some() {
+            8.0
+        } else {
+            12.0
+        };
         let lane_hdr_w = if compact { 216.0 } else { 244.0 };
         let timeline_w = (center_w - arr_inner_pad * 2.0 - lane_hdr_w).max(180.0);
         let sketch_gutter_w = if compact { 82.0 } else { 96.0 };
@@ -1324,10 +1336,19 @@ impl DeskState {
             .to_owned();
         let safe_ident: String = label
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let piece_ident = if safe_ident.is_empty()
-            || safe_ident.chars().next().is_some_and(|c| c.is_ascii_digit())
+            || safe_ident
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
         {
             format!("p_{safe_ident}")
         } else {
@@ -1463,14 +1484,8 @@ impl DeskState {
             .or_else(|| topo.tracks.iter().position(|t| t.part_id.is_some()))
             .unwrap_or(0);
 
-        let sketch_build = build_sketch_for_track(
-            &ws,
-            &topo,
-            selected_track,
-            None,
-            initial_tick,
-            4,
-        );
+        let sketch_build =
+            build_sketch_for_track(&ws, &topo, selected_track, None, initial_tick, 4);
 
         let mut keyboard = KeyboardState::new();
         let active_part = topo
@@ -1527,11 +1542,8 @@ impl DeskState {
         collapsed_source_groups.insert("std".to_owned());
         collapsed_source_groups.insert("packs".to_owned());
 
-        let default_source = pick_default_source_path(
-            &ws,
-            project_root.as_deref(),
-            compile_target_path.as_deref(),
-        );
+        let default_source =
+            pick_default_source_path(&ws, project_root.as_deref(), compile_target_path.as_deref());
 
         let first_sec_span = topo.spine.sections.first().map(|s| s.span);
         let vocals = extract_vocals(&ws, &topo);
@@ -2054,11 +2066,14 @@ impl DeskState {
                             }
                             self.freeze_states
                                 .insert(track_id.clone(), FreezeStatus::Frozen);
-                            self.set_status(format!("Frozen {track_id} (fader, pan, M/S stay live)"));
+                            self.set_status(format!(
+                                "Frozen {track_id} (fader, pan, M/S stay live)"
+                            ));
                         }
                         Err(err) => {
                             if err.contains("cancelled") {
-                                self.freeze_states.insert(track_id.clone(), FreezeStatus::Live);
+                                self.freeze_states
+                                    .insert(track_id.clone(), FreezeStatus::Live);
                                 self.set_status(format!("Cancelled freeze for {track_id}"));
                             } else {
                                 self.freeze_states
@@ -2078,7 +2093,9 @@ impl DeskState {
                             if let Some(eng) = &self.engine {
                                 eng.send(EngineCmd::SetRenderPlayback(Some(clip)));
                             }
-                            self.set_status(format!("Playing rendered copy of Revision {revision}"));
+                            self.set_status(format!(
+                                "Playing rendered copy of Revision {revision}"
+                            ));
                         }
                         Err(err) => {
                             if err.contains("cancelled") {
@@ -2341,10 +2358,10 @@ impl DeskState {
 
         let secs = self.topology.spine.ticks_to_seconds(prev_tick).0;
         self.telemetry.current_tick = prev_tick.0;
-        self.telemetry.current_frame =
-            (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
-                .round()
-                .max(0.0) as u64;
+        self.telemetry.current_frame = (secs
+            * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+            .round()
+            .max(0.0) as u64;
 
         // Reload sketch cleanly, NEVER dropping dirty drafts on reload!
         if switching_piece || !self.is_sketch_dirty() {
@@ -2383,12 +2400,7 @@ impl DeskState {
 
     pub fn apply_pending_workspace(&mut self) {
         if let Some(ws) = self.pending_workspace.take() {
-            self.apply_workspace_hot(
-                ws,
-                false,
-                false,
-                "Loaded the updated source".to_owned(),
-            );
+            self.apply_workspace_hot(ws, false, false, "Loaded the updated source".to_owned());
         }
     }
 
@@ -2397,7 +2409,9 @@ impl DeskState {
     pub fn play(&mut self) {
         if let Some((target, _)) = self.piece_loading_summary() {
             self.play_when_ready = true;
-            self.set_status(format!("Will play {target} as soon as it finishes loading…"));
+            self.set_status(format!(
+                "Will play {target} as soon as it finishes loading…"
+            ));
             return;
         }
         if !self.looping && self.playhead_tick() >= self.total_ticks() {
@@ -2452,10 +2466,10 @@ impl DeskState {
         let clamped = ScoreTick(tick.0.clamp(0, self.total_ticks().0));
         let secs = self.topology.spine.ticks_to_seconds(clamped).0;
         self.telemetry.current_tick = clamped.0;
-        self.telemetry.current_frame =
-            (secs * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
-                .round()
-                .max(0.0) as u64;
+        self.telemetry.current_frame = (secs
+            * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+            .round()
+            .max(0.0) as u64;
         if let Some(eng) = &self.engine {
             eng.send(EngineCmd::SeekTick(clamped));
         }
@@ -2466,7 +2480,10 @@ impl DeskState {
     pub fn skip_to_first_sound(&mut self) {
         let t = first_sounding_tick(&self.workspace);
         self.seek_to_tick(t);
-        self.set_status(format!("Skipped to first sound ({})", self.playhead_bar_beat()));
+        self.set_status(format!(
+            "Skipped to first sound ({})",
+            self.playhead_bar_beat()
+        ));
     }
 
     pub fn first_sound_tick(&self) -> ScoreTick {
@@ -2551,7 +2568,13 @@ impl DeskState {
         }
         let cur_idx = self
             .active_section()
-            .and_then(|a| self.topology.spine.sections.iter().position(|s| s.id == a.id))
+            .and_then(|a| {
+                self.topology
+                    .spine
+                    .sections
+                    .iter()
+                    .position(|s| s.id == a.id)
+            })
             .unwrap_or(0);
         let next = (cur_idx as isize + delta).clamp(0, len as isize - 1) as usize;
         self.seek_to_section(next);
@@ -2861,7 +2884,10 @@ impl DeskState {
             self.expanded_auto_owners.clear();
         }
         self.set_status(if self.show_all_automation {
-            format!("Showing {} automation curve(s)", self.automation_lanes.len())
+            format!(
+                "Showing {} automation curve(s)",
+                self.automation_lanes.len()
+            )
         } else {
             "Automation curves hidden".into()
         });
@@ -3102,7 +3128,11 @@ impl DeskState {
                 &self.topology,
                 self.selected_track,
                 requested_span.unwrap_or_else(|| {
-                    bar_window_around(&self.topology.spine, self.playhead_tick(), self.sketch_window_bars)
+                    bar_window_around(
+                        &self.topology.spine,
+                        self.playhead_tick(),
+                        self.sketch_window_bars,
+                    )
                 }),
             )
         } else {
@@ -3198,11 +3228,10 @@ impl DeskState {
         let total = self.total_ticks();
         let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
         let clamped_start = ScoreTick(span.start.0.clamp(0, (total.0 - CANONICAL_PPQ).max(0)));
-        let clamped_end = ScoreTick(
-            span.end
-                .0
-                .clamp((clamped_start.0 + CANONICAL_PPQ).min(total.0), total.0.max(bar_ticks)),
-        );
+        let clamped_end = ScoreTick(span.end.0.clamp(
+            (clamped_start.0 + CANONICAL_PPQ).min(total.0),
+            total.0.max(bar_ticks),
+        ));
         let exact = TickSpan {
             start: clamped_start,
             end: clamped_end,
@@ -3283,13 +3312,7 @@ impl DeskState {
     pub fn sketch_load_active_section(&mut self) {
         let span = self.sketch_active_section_span();
         self.sketch_set_span(span);
-        if let Some(sec) = self
-            .topology
-            .spine
-            .sections
-            .iter()
-            .find(|s| s.span == span)
-        {
+        if let Some(sec) = self.topology.spine.sections.iter().find(|s| s.span == span) {
             let name = self.humanized_section_name(&sec.id);
             self.set_status(format!(
                 "Sketch loaded {name} (bars {})",
@@ -3662,12 +3685,7 @@ impl DeskState {
 
         if stage_change {
             self.stage_or_coalesce_param_override(
-                node_path,
-                param_idx,
-                param_id,
-                from_value,
-                value,
-                formatted,
+                node_path, param_idx, param_id, from_value, value, formatted,
             );
         }
     }
@@ -3997,7 +4015,9 @@ impl DeskState {
                     .first()
                     .map(|d| d.message.clone())
                     .unwrap_or_else(|| "recompile failed".into());
-                self.set_error(format!("{status}, but the source no longer compiles: {first}"));
+                self.set_error(format!(
+                    "{status}, but the source no longer compiles: {first}"
+                ));
             }
         }
     }
@@ -4066,7 +4086,10 @@ impl DeskState {
                         recompiled,
                         false,
                         false,
-                        format!("Applied {} (Revision {})", card.record.summary, self.revision),
+                        format!(
+                            "Applied {} (Revision {})",
+                            card.record.summary, self.revision
+                        ),
                     );
                     Ok((self.revision, None))
                 } else {
@@ -4088,7 +4111,9 @@ impl DeskState {
         }
         match self.rebase_pending_changes() {
             Ok((rebased, conflicts)) => {
-                self.set_status(format!("Updated {rebased} edit(s), {conflicts} conflict(s)"));
+                self.set_status(format!(
+                    "Updated {rebased} edit(s), {conflicts} conflict(s)"
+                ));
             }
             Err(e) => {
                 self.set_error(format!("Update failed: {e}"));
@@ -4394,7 +4419,8 @@ impl DeskState {
             attached_changes: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
         };
         if let Some(root) = self.project_root.clone() {
-            if let Err(e) = CollaborationStore::open(&root).and_then(|store| store.write_note(&record))
+            if let Err(e) =
+                CollaborationStore::open(&root).and_then(|store| store.write_note(&record))
             {
                 self.report_store_failure("Save note failed", &e);
                 return;
@@ -4646,7 +4672,9 @@ impl DeskState {
             eng.send(EngineCmd::SwitchAbx(self.abx.active));
         }
         if let (Some(la), Some(lb)) = (self.abx.lufs_a, self.abx.lufs_b) {
-            self.set_status(format!("A/B/X ready · level matched ({la:.1} / {lb:.1} LUFS)"));
+            self.set_status(format!(
+                "A/B/X ready · level matched ({la:.1} / {lb:.1} LUFS)"
+            ));
         } else {
             self.set_status("A/B/X ready");
         }
@@ -4715,12 +4743,7 @@ impl DeskState {
             .tracks
             .get(self.selected_track)
             .and_then(|t| t.instrument_node)
-            .or_else(|| {
-                self.topology
-                    .tracks
-                    .first()
-                    .and_then(|t| t.instrument_node)
-            })
+            .or_else(|| self.topology.tracks.first().and_then(|t| t.instrument_node))
     }
 
     pub fn active_bpm(&self) -> f64 {
@@ -5065,7 +5088,9 @@ impl DeskState {
             BoundaryPolicy::ClipIncomingSustainsAtStart => BoundaryPolicy::ForbidCrossingSustains,
         };
         let msg = match self.sketch.boundary_policy {
-            BoundaryPolicy::ClipIncomingSustainsAtStart => "Held notes entering window will be trimmed",
+            BoundaryPolicy::ClipIncomingSustainsAtStart => {
+                "Held notes entering window will be trimmed"
+            }
             BoundaryPolicy::ForbidCrossingSustains => "Held notes entering window are protected",
         };
         self.set_status(msg);
@@ -5272,10 +5297,7 @@ impl DeskState {
                         self.source_focus_line = Some(li);
                         self.stage = Stage::Source;
                         self.source_tab = SourceTab::Source;
-                        self.set_status(format!(
-                            "Opened source for {needle_id} (line {})",
-                            li + 1
-                        ));
+                        self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
                         self.sync_live_bindings();
                         return;
                     }
@@ -5435,7 +5457,10 @@ impl DeskState {
             self.project_root.as_deref(),
         );
         self.library.drawer_open = was_open;
-        self.set_status(format!("Library refreshed ({} pieces)", self.library.entries.len()));
+        self.set_status(format!(
+            "Library refreshed ({} pieces)",
+            self.library.entries.len()
+        ));
     }
 
     /// Esc ladder — one clean step per press:
@@ -5537,7 +5562,12 @@ impl DeskState {
     }
 
     pub fn total_duration_label(&self) -> String {
-        let secs = self.topology.spine.ticks_to_seconds(self.total_ticks()).0.max(0.0);
+        let secs = self
+            .topology
+            .spine
+            .ticks_to_seconds(self.total_ticks())
+            .0
+            .max(0.0);
         let mins = (secs / 60.0).floor() as u32;
         let rem = (secs % 60.0).round() as u32;
         format!("{mins}:{rem:02}")
@@ -5771,7 +5801,10 @@ impl DeskState {
         };
         let bb = self.playhead_bar_beat();
         let secs = self.playhead_seconds().0;
-        let lyric = self.vocals.line_at(self.playhead_tick()).unwrap_or_default();
+        let lyric = self
+            .vocals
+            .line_at(self.playhead_tick())
+            .unwrap_or_default();
         self.live.sync_from_telemetry(
             &self.telemetry,
             &bb,
@@ -5847,12 +5880,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
         match ev {
             WatchEvent::Compiled(ws) => {
                 if s.auto_follow {
-                    s.apply_workspace_hot(
-                        *ws,
-                        false,
-                        false,
-                        "Followed source changes".to_owned(),
-                    );
+                    s.apply_workspace_hot(*ws, false, false, "Followed source changes".to_owned());
                 } else {
                     s.pending_workspace = Some(*ws);
                     s.set_status("Source updated · click Update to load");
@@ -6470,9 +6498,7 @@ pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec
                 let mut distinct_notes: BTreeSet<i32> = BTreeSet::new();
                 let mut all_in_gm_drum_range = true;
                 for ev in &part.events {
-                    let ScoreEvent::Voicing {
-                        at, dur, tones, ..
-                    } = ev;
+                    let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                     if tones.is_empty() {
                         continue;
                     }
@@ -6539,11 +6565,10 @@ fn build_timeline_clips(
             let single_voice_track = distinct_pitches.len() <= 1;
 
             for ev in &part.events {
-                let ScoreEvent::Voicing {
-                    at, dur, tones, ..
-                } = ev;
+                let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                 for tone in tones {
-                    let midi = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(38.0);
+                    let midi =
+                        resolve_pitch(&tone.pitch, part_id, *at, &topo.spine).unwrap_or(38.0);
                     let band = if single_voice_track {
                         name_band.unwrap_or_else(|| classify_drum_midi(midi))
                     } else {
@@ -6607,9 +6632,7 @@ fn build_timeline_clips(
         let mut prev_note_end_midi: Option<(ScoreTick, f32)> = None;
 
         for ev in &part.events {
-            let ScoreEvent::Voicing {
-                at, dur, tones, ..
-            } = ev;
+            let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
             if tones.is_empty() {
                 continue;
             }
@@ -6721,9 +6744,14 @@ pub fn sample_note_contour(
             .or_else(|| m.express.get("pressure"))
             .or_else(|| m.express.get("aftertouch"))
     });
-    let bright_expr =
-        meta.and_then(|m| m.express.get("brightness").or_else(|| m.express.get("timbre")));
-    let tone_bend = meta.and_then(|m| m.bend_semitones).filter(|b| b.abs() > 0.02);
+    let bright_expr = meta.and_then(|m| {
+        m.express
+            .get("brightness")
+            .or_else(|| m.express.get("timbre"))
+    });
+    let tone_bend = meta
+        .and_then(|m| m.bend_semitones)
+        .filter(|b| b.abs() > 0.02);
 
     // Check whether any ScoreGesture::PitchBend is active during this note
     let mut active_bends: Vec<(ScoreTick, f32)> = Vec::new();
@@ -6830,7 +6858,10 @@ pub fn sample_note_contour(
 
 /// Extract and index ALL compiled parameter automation curves (`topo.automations`) plus
 /// per-track CC, score-level pitch-bend, and MPE expression curves for Arrangement sub-lanes.
-pub fn build_automation_lanes(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<AutomationLane> {
+pub fn build_automation_lanes(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+) -> Vec<AutomationLane> {
     let mut lanes = Vec::new();
 
     // Map node_id -> AutoOwner for tracks & buses
@@ -6978,7 +7009,10 @@ pub fn build_automation_lanes(ws: &CompiledWorkspace, topo: &SessionTopology) ->
                     min_db: p_min.min(-60.0),
                     max_db: p_max.max(6.0),
                 }
-            } else if param_id.contains("hz") || param_id.contains("freq") || param_id.contains("cutoff") {
+            } else if param_id.contains("hz")
+                || param_id.contains("freq")
+                || param_id.contains("cutoff")
+            {
                 ParamScale::LogHz {
                     min_hz: p_min.max(20.0).min(80.0),
                     max_hz: p_max.max(16_000.0),
@@ -6999,7 +7033,8 @@ pub fn build_automation_lanes(ws: &CompiledWorkspace, topo: &SessionTopology) ->
             ParamScale::Stepped { steps } => (0.0, steps.saturating_sub(1).max(1) as f32),
             ParamScale::Boolean => (0.0, 1.0),
         };
-        let bipolar = param_id == "pan" || (min_val < -0.01 && max_val > 0.01 && (min_val + max_val).abs() < 0.05);
+        let bipolar = param_id == "pan"
+            || (min_val < -0.01 && max_val > 0.01 && (min_val + max_val).abs() < 0.05);
 
         lanes.push(AutomationLane {
             owner,
@@ -7323,7 +7358,8 @@ fn append_express_curve_points(
         }
         ExpressCurve::Piecewise(pts) => {
             for (i, &(t_norm, v)) in pts.iter().enumerate() {
-                let tick = ScoreTick(at.0 + (t_norm.clamp(0.0, 1.0) as f64 * dur.0 as f64).round() as i64);
+                let tick =
+                    ScoreTick(at.0 + (t_norm.clamp(0.0, 1.0) as f64 * dur.0 as f64).round() as i64);
                 let interp = if i + 1 < pts.len() {
                     AutoInterp::Linear
                 } else {
@@ -7359,7 +7395,11 @@ struct SketchBuildResult {
     requested_span: Option<TickSpan>,
 }
 
-fn bar_window_around(spine: &muz_types::FormSpine, focus_tick: ScoreTick, window_bars: u32) -> TickSpan {
+fn bar_window_around(
+    spine: &muz_types::FormSpine,
+    focus_tick: ScoreTick,
+    window_bars: u32,
+) -> TickSpan {
     let sec = spine
         .sections
         .iter()

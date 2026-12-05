@@ -14,7 +14,6 @@ const CLUSTER_MIN_S: f64 = 0.09;
 // Stabilize threshold comparisons after subtracting absolute performed times.
 const TIME_EPSILON_S: f64 = 1e-9;
 
-
 fn rest_before(release: f64, onset: f64) -> bool {
     onset - release >= BREATH_S - TIME_EPSILON_S
 }
@@ -278,12 +277,8 @@ pub fn check_part_prosody(
 /// reports a warning.
 pub fn check_pitch_range(target: &str, tones: &[PerformedTone], bound: &GateBound) -> GateMetric {
     let worst = tones.iter().min_by(|a, b| {
-        let key = |tone: &PerformedTone| {
-            (
-                bound.admits(tone.pitch_midi),
-                bound.margin(tone.pitch_midi),
-            )
-        };
+        let key =
+            |tone: &PerformedTone| (bound.admits(tone.pitch_midi), bound.margin(tone.pitch_midi));
         let (a, b) = (key(a), key(b));
         a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
     });

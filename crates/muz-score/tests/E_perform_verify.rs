@@ -8,7 +8,9 @@ use muz_types::Diagnostic;
 const HEAD: &str = "piece verify\nmeter 4/4\ntempo 120bpm\nform a:1 a:1 b:1\n";
 
 fn part_with(with: &str) -> String {
-    format!("{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with {with}\n}}\n")
+    format!(
+        "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with {with}\n}}\n"
+    )
 }
 
 /// `(code, source text under the span)` of every diagnostic.
@@ -49,7 +51,11 @@ fn block_gate_and_ratio_ranges_are_errors() {
         let found = errors(&part_with(with));
         assert_eq!(found, [("E0358".to_owned(), with.to_owned())], "`{with}`");
     }
-    for with in ["humanize(vel = 200%)", "flam(30ms, -10%)", "humanize(seed = 1.5)"] {
+    for with in [
+        "humanize(vel = 200%)",
+        "flam(30ms, -10%)",
+        "humanize(seed = 1.5)",
+    ] {
         let found = errors(&part_with(with));
         assert_eq!(found, [("E0347".to_owned(), with.to_owned())], "`{with}`");
     }
@@ -60,7 +66,10 @@ fn an_override_clause_error_is_reported_once() {
     let src = format!(
         "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n}}\noverride a / lead [bars 1..2] {{\n  score {{ | c5:h d5:h | }}\n  with swing(162%)\n}}\n"
     );
-    assert_eq!(errors(&src), [("E0347".to_owned(), "swing(162%)".to_owned())]);
+    assert_eq!(
+        errors(&src),
+        [("E0347".to_owned(), "swing(162%)".to_owned())]
+    );
 }
 
 const TRACK: &str = "part lead in a : Poly {\n  score { | c4:w | }\n}\ntrack t = lead -> synth.studio() -> master\n";
@@ -79,7 +88,11 @@ fn automation_in_an_unknown_section_or_occurrence_is_an_error() {
         let found = errors(&automate(HEAD, line));
         assert_eq!(found.len(), 1, "`{line}`: {found:#?}");
         assert_eq!(found[0].0, "E0343", "`{line}`: {found:#?}");
-        assert!(line.contains(&found[0].1), "`{line}`: span {:?}", found[0].1);
+        assert!(
+            line.contains(&found[0].1),
+            "`{line}`: span {:?}",
+            found[0].1
+        );
     }
 }
 
@@ -106,7 +119,9 @@ fn curve_positions_are_read_in_one_unit() {
 
 #[test]
 fn a_list_valued_with_item_keeps_written_order() {
-    let ws = compile(&part_with("[displace(5ms), swing(60%)], humanize(time = 3ms, vel = 0%)"));
+    let ws = compile(&part_with(
+        "[displace(5ms), swing(60%)], humanize(time = 3ms, vel = 0%)",
+    ));
     let names: Vec<_> = ws.part_performance["lead"].scopes[0]
         .modifiers
         .iter()

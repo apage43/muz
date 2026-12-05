@@ -10,9 +10,9 @@ mod profile;
 pub use profile::{DeskBlockProfile, profile_workspace};
 
 use crate::player::{BounceClip, BouncePlayer};
+use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use crate::state::AbxSide;
 use anyhow::{Context, Result};
-use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphExecutor, LiveMixOverride};
 use muz_kernels::{GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel};
@@ -34,12 +34,12 @@ use muz_types::{
     ParamScale, RenderHorizon, ScoreTick, Seconds, SessionTopology, TickSpan, TrackBinding,
     TransportSlice, VoiceMode,
 };
-#[cfg(test)]
-use muz_workspace::{DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS};
 use muz_workspace::{
     CANONICAL_VOCAL_SAMPLE_RATE, TelemetryShmWriter, build_vocal_synth_request,
     build_vocal_synth_requests, vocal_piece_frames, xdg_runtime_dir,
 };
+#[cfg(test)]
+use muz_workspace::{DEFAULT_VOCAL_VIBRATO_DELAY_S, DEFAULT_VOCAL_VIBRATO_DEPTH_CENTS};
 use rune::Waker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -86,7 +86,8 @@ pub fn live_param_gesture(
             GestureKind::ParamLinearRamp {
                 param,
                 target: value,
-                duration_frames: ((LIVE_PARAM_RAMP_SECONDS * f64::from(sample_rate)).round() as u32)
+                duration_frames: ((LIVE_PARAM_RAMP_SECONDS * f64::from(sample_rate)).round()
+                    as u32)
                     .max(1),
             }
         }
@@ -115,10 +116,7 @@ pub fn compile_concrete_target(
             false
         };
         if has_mz {
-            let short_name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("piece.mz");
+            let short_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("piece.mz");
             match compile_target(p) {
                 Ok(ws) if !ws.topology.spine.sections.is_empty() => {
                     let root = if p.is_file() {
@@ -157,10 +155,7 @@ pub fn compile_concrete_target(
                 }
             }
         } else {
-            let short_name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("folder");
+            let short_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("folder");
             let fallback = compile_embedded_centrifuge();
             let root = if p.is_dir() {
                 Some(p.to_path_buf())
@@ -187,16 +182,14 @@ pub fn compile_concrete_target(
 /// 4. Current working directory if it is a piece.
 /// 5. `examples/centrifuge_band.mz` on disk if present.
 /// 6. Embedded `examples/centrifuge_band.mz` compiled in-memory.
-pub fn compile_default_or_target(path: Option<&Path>) -> (CompiledWorkspace, Option<PathBuf>, String) {
+pub fn compile_default_or_target(
+    path: Option<&Path>,
+) -> (CompiledWorkspace, Option<PathBuf>, String) {
     let cfg = crate::library::DeskConfig::load();
     let env_lib = crate::library::env_library_var();
     let cwd = std::env::current_dir().ok();
-    let resolved = crate::library::resolve_launch_target(
-        path,
-        &cfg,
-        env_lib.as_deref(),
-        cwd.as_deref(),
-    );
+    let resolved =
+        crate::library::resolve_launch_target(path, &cfg, env_lib.as_deref(), cwd.as_deref());
     compile_concrete_target(resolved.compile_target.as_deref(), resolved.status_hint)
 }
 
@@ -234,7 +227,11 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
             .unwrap_or(DeviceSpec {
                 type_id: type_id.to_owned(),
                 category: cat,
-                audio_in_channels: if cat == DeviceCategory::Instrument { 0 } else { 2 },
+                audio_in_channels: if cat == DeviceCategory::Instrument {
+                    0
+                } else {
+                    2
+                },
                 audio_out_channels: 2,
                 sidechain_in_channels: 0,
                 params: Vec::new(),
@@ -292,7 +289,11 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
             let inst_id = NodeId(next_id);
             next_id += 1;
             let is_drum = part_id.contains("drum") || part_id.contains("kit");
-            let type_id = if is_drum { "synth.drums" } else { "synth.studio" };
+            let type_id = if is_drum {
+                "synth.drums"
+            } else {
+                "synth.studio"
+            };
             let vm = ws
                 .part_voice_modes
                 .get(part_id)
@@ -473,9 +474,7 @@ const OFFLINE_TAIL_SILENCE_SECS: f64 = 0.5;
 const OFFLINE_TAIL_SILENCE_PEAK: f32 = 0.000_031_622_777; // -90 dBFS
 
 fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
-    topo.spine
-        .tail_s
-        .filter(|t| t.is_finite() && *t >= 0.0)
+    topo.spine.tail_s.filter(|t| t.is_finite() && *t >= 0.0)
 }
 
 pub(crate) fn build_vocal_synth_requests_for_track(
@@ -836,7 +835,11 @@ pub struct PartLoweringFailure {
 
 impl std::fmt::Display for PartLoweringFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "lowering part `{}` failed: {}", self.part_id, self.reason)
+        write!(
+            f,
+            "lowering part `{}` failed: {}",
+            self.part_id, self.reason
+        )
     }
 }
 
@@ -1074,8 +1077,8 @@ pub fn render_track_stem_offline(
         .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
     let tail_s = explicit_tail_seconds(&topo).unwrap_or(OFFLINE_DEFAULT_TAIL_SECS);
     let total_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5) + tail_s;
-    let total_frames = ((total_secs * sample_rate as f64).ceil() as usize)
-        .clamp(256, sample_rate as usize * 600);
+    let total_frames =
+        ((total_secs * sample_rate as f64).ceil() as usize).clamp(256, sample_rate as usize * 600);
     let chunk_frames = (sample_rate as usize / 2).max(4096); // ~0.5s chunks for responsive progress/cancel
 
     let mut out_l = Vec::with_capacity(total_frames);
@@ -1091,7 +1094,10 @@ pub fn render_track_stem_offline(
         }
         let n = (total_frames - done).min(chunk_frames);
         let mut stems = BTreeMap::new();
-        stems.insert(track_id.to_owned(), (Vec::with_capacity(n), Vec::with_capacity(n)));
+        stems.insert(
+            track_id.to_owned(),
+            (Vec::with_capacity(n), Vec::with_capacity(n)),
+        );
         let _ = exec.render_with_events(
             &schedule.tempo,
             sample_rate,
@@ -1165,11 +1171,11 @@ pub fn render_piece_bounce_offline(
         .map(|s| s.span.end)
         .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
     let score_secs = topo.spine.ticks_to_seconds(end_tick).0.max(0.5);
-    let score_frames = ((score_secs * sample_rate as f64).ceil() as usize)
-        .clamp(256, sample_rate as usize * 600);
+    let score_frames =
+        ((score_secs * sample_rate as f64).ceil() as usize).clamp(256, sample_rate as usize * 600);
     let explicit_tail = explicit_tail_seconds(&topo);
-    let max_tail_frames = (explicit_tail.unwrap_or(OFFLINE_DEFAULT_TAIL_SECS) * sample_rate as f64)
-        .round() as usize;
+    let max_tail_frames =
+        (explicit_tail.unwrap_or(OFFLINE_DEFAULT_TAIL_SECS) * sample_rate as f64).round() as usize;
     let total_frames = score_frames
         .saturating_add(max_tail_frames)
         .clamp(256, sample_rate as usize * 600);
@@ -1528,8 +1534,7 @@ impl SharedTelemetry {
     }
 
     pub fn is_active(&self) -> bool {
-        self.active_playing.load(Ordering::Relaxed)
-            || self.live_auditioning.load(Ordering::Relaxed)
+        self.active_playing.load(Ordering::Relaxed) || self.live_auditioning.load(Ordering::Relaxed)
     }
 
     pub fn output_label(&self) -> String {
@@ -1550,7 +1555,8 @@ impl SharedTelemetry {
 
     fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
         *self.snapshot.lock().unwrap() = snap;
-        self.active_playing.store(snap.playing != 0, Ordering::Relaxed);
+        self.active_playing
+            .store(snap.playing != 0, Ordering::Relaxed);
         self.live_auditioning.store(auditioning, Ordering::Relaxed);
         self.seq.store(snap.sequence, Ordering::Release);
     }
@@ -1744,8 +1750,9 @@ impl EngineHandle {
                     (OutputSink::Cpal(stream), sr)
                 }
                 Err(err) => {
-                    *telemetry.audio_error.lock().unwrap() =
-                        Some(format!("Audio device unavailable ({err}); falling back to silent sink"));
+                    *telemetry.audio_error.lock().unwrap() = Some(format!(
+                        "Audio device unavailable ({err}); falling back to silent sink"
+                    ));
                     *telemetry.output_label.lock().unwrap() = "silent (fallback)".into();
                     // Re-create ring for fallback null sink since consumer was moved into attempt
                     return Self::start(ws, initial_tick, true, fast_null_sink, waker);
@@ -2023,8 +2030,7 @@ fn run_loader_reaper_thread(
             } => {
                 // Latest-wins: skip superseded builds before doing expensive work
                 if !is_initial
-                    && (stop_flag.load(Ordering::Relaxed)
-                        || load_seq.load(Ordering::Acquire) > seq)
+                    && (stop_flag.load(Ordering::Relaxed) || load_seq.load(Ordering::Acquire) > seq)
                 {
                     continue;
                 }
@@ -2077,8 +2083,7 @@ fn run_loader_reaper_thread(
 
                 // Check again after building: if a newer save superseded us, retire immediately!
                 if !is_initial
-                    && (stop_flag.load(Ordering::Relaxed)
-                        || load_seq.load(Ordering::Acquire) > seq)
+                    && (stop_flag.load(Ordering::Relaxed) || load_seq.load(Ordering::Acquire) > seq)
                 {
                     drop(executor);
                     for handle in plugin_handles.drain(..) {
@@ -2729,7 +2734,9 @@ impl EngineWorker {
                 // While paused, keep rendering until the glide has landed so it does not
                 // finish audibly at the next start.
                 let glide_frames = match kind {
-                    GestureKind::ParamLinearRamp { duration_frames, .. } => duration_frames as usize,
+                    GestureKind::ParamLinearRamp {
+                        duration_frames, ..
+                    } => duration_frames as usize,
                     _ => 0,
                 };
                 self.pending_gestures.push((
@@ -2751,7 +2758,8 @@ impl EngineWorker {
                         tone_id,
                         ..
                     } => {
-                        self.active_live_voices.insert((node_id, voice_slot, tone_id.0));
+                        self.active_live_voices
+                            .insert((node_id, voice_slot, tone_id.0));
                         self.audition_tail_frames = self.sample_rate as usize;
                     }
                     GestureKind::NoteOff {
@@ -2761,10 +2769,12 @@ impl EngineWorker {
                     } => {
                         self.active_live_voices
                             .remove(&(node_id, voice_slot, tone_id.0));
-                        self.audition_tail_frames = self.audition_tail_frames.max(self.sample_rate as usize / 2);
+                        self.audition_tail_frames =
+                            self.audition_tail_frames.max(self.sample_rate as usize / 2);
                     }
                     _ => {
-                        self.audition_tail_frames = self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES);
+                        self.audition_tail_frames =
+                            self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES);
                     }
                 }
                 self.pending_gestures.push((
@@ -2852,10 +2862,11 @@ impl EngineWorker {
                         Vec::with_capacity(notes.len() * 2);
                     let mut end_frame = 0u64;
                     for (idx, &(start_rel, dur_ticks, pitch, vel)) in notes.iter().enumerate() {
-                        let start_f = ((start_rel.max(0) as f64) * secs_per_tick
-                            * self.sample_rate as f64)
-                            .round() as u64;
-                        let dur_f = ((dur_ticks.max(CANONICAL_PPQ / 16) as f64) * secs_per_tick
+                        let start_f =
+                            ((start_rel.max(0) as f64) * secs_per_tick * self.sample_rate as f64)
+                                .round() as u64;
+                        let dur_f = ((dur_ticks.max(CANONICAL_PPQ / 16) as f64)
+                            * secs_per_tick
                             * self.sample_rate as f64)
                             .round()
                             .max(64.0) as u64;
@@ -2863,9 +2874,8 @@ impl EngineWorker {
                         end_frame = end_frame.max(off_f);
                         let slot = crate::noodle::AUDITION_VOICE_BASE
                             + (pitch as u16 % crate::noodle::AUDITION_VOICE_COUNT);
-                        let tone_raw = 0xE000_0000_0000_0000
-                            | ((pitch as u64) << 32)
-                            | ((idx as u64) + 1);
+                        let tone_raw =
+                            0xE000_0000_0000_0000 | ((pitch as u64) << 32) | ((idx as u64) + 1);
                         events.push((
                             start_f,
                             1,
@@ -2919,7 +2929,8 @@ impl EngineWorker {
                             },
                         ));
                     }
-                    self.audition_tail_frames = self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES * 4);
+                    self.audition_tail_frames =
+                        self.audition_tail_frames.max(ENGINE_BLOCK_FRAMES * 4);
                 }
                 self.telemetry.set_noodle_replay_progress(None);
             }
@@ -3088,9 +3099,9 @@ impl EngineWorker {
                                     break;
                                 }
                                 if ev.frame >= r_start {
-                                    let sample_offset =
-                                        (ev.frame - r_start).min(slice.frames.saturating_sub(1) as u64)
-                                            as u32;
+                                    let sample_offset = (ev.frame - r_start)
+                                        .min(slice.frames.saturating_sub(1) as u64)
+                                        as u32;
                                     let ge = GestureEvent {
                                         sample_offset,
                                         kind: ev.kind,
@@ -3208,7 +3219,8 @@ impl EngineWorker {
                         replay.cursor += 1;
                     }
                     replay.frame = r_end;
-                    let prog = (replay.frame as f32 / replay.end_frame.max(1) as f32).clamp(0.0, 1.0);
+                    let prog =
+                        (replay.frame as f32 / replay.end_frame.max(1) as f32).clamp(0.0, 1.0);
                     self.telemetry.set_noodle_replay_progress(Some(prog));
                     if replay.frame >= replay.end_frame && replay.cursor >= replay.events.len() {
                         self.noodle_replay = None;
@@ -3310,8 +3322,7 @@ impl EngineWorker {
                 let silence_hold = (LIVE_TAIL_SILENCE_HOLD_SECS * self.sample_rate as f64) as usize;
 
                 if next >= quiet_start && past >= min_tail && block_peak < LIVE_TAIL_SILENCE_PEAK {
-                    self.tail_quiet_frames =
-                        self.tail_quiet_frames.saturating_add(frames as usize);
+                    self.tail_quiet_frames = self.tail_quiet_frames.saturating_add(frames as usize);
                 } else {
                     self.tail_quiet_frames = 0;
                 }
@@ -3621,7 +3632,10 @@ track pad = pad -> synth.studio() -> master @ -4.0dB
             std::thread::sleep(Duration::from_millis(5));
         }
         let pre = engine.telemetry();
-        assert!(pre.playing != 0, "engine should be playing before hot-reload");
+        assert!(
+            pre.playing != 0,
+            "engine should be playing before hot-reload"
+        );
         assert!(
             pre.master_peak_l.max(pre.master_peak_r) > 1e-4,
             "v1 audio must be audible before hot-reload"
@@ -3656,7 +3670,10 @@ track pad = pad -> synth.studio() -> master @ -4.0dB
             underruns_after, underruns_before,
             "mid-playback hot-reload must produce ZERO ring-buffer underruns"
         );
-        assert!(post.playing != 0, "playing state must be preserved across same-piece reload");
+        assert!(
+            post.playing != 0,
+            "playing state must be preserved across same-piece reload"
+        );
         assert!(
             post.current_frame > pre.current_frame,
             "playhead must continue advancing smoothly across reload"
@@ -3736,7 +3753,9 @@ part p in main : Poly { score { | C4:w | E4:w | G4:w | C5:w | } }
 track lead = p -> synth.studio() -> master
 "#;
         let ws = compile_source_str("score_mute_test.mz", src).expect("compile");
-        let lead_node = ws.topology.tracks[0].instrument_node.expect("instrument node");
+        let lead_node = ws.topology.tracks[0]
+            .instrument_node
+            .expect("instrument node");
 
         let engine = EngineHandle::start(ws, ScoreTick::ZERO, true, true, None)
             .expect("start fast silent engine");

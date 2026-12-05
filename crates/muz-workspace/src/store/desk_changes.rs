@@ -148,7 +148,11 @@ mod D_desk_store_tests {
                 .is_file()
         );
         assert_eq!(
-            code(store.apply_staged_change(&dropped.ulid, 1, None).unwrap_err()),
+            code(
+                store
+                    .apply_staged_change(&dropped.ulid, 1, None)
+                    .unwrap_err()
+            ),
             "store.discarded"
         );
         assert_eq!(store.apply_staged_change(&kept.ulid, 1, None)?, 1);

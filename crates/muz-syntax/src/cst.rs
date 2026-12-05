@@ -257,7 +257,8 @@ impl SyntaxNode {
 
     /// Reconstructs the exact source text covered by this CST node, including all trivia.
     pub fn text(&self) -> String {
-        let mut out = String::with_capacity((self.span.end.saturating_sub(self.span.start)) as usize);
+        let mut out =
+            String::with_capacity((self.span.end.saturating_sub(self.span.start)) as usize);
         self.write_text(&mut out);
         out
     }
@@ -315,7 +316,11 @@ impl SyntaxNode {
 /// whitespace included). This is a plain byte-range replacement: it checks only that the span
 /// lies inside `src` on character boundaries. Use [`splice_cst_span`] when the span comes from a
 /// parse of `src` and must not cut through a token.
-pub fn splice_token_span(src: &str, span: ByteSpan, replacement: &str) -> Result<String, &'static str> {
+pub fn splice_token_span(
+    src: &str,
+    span: ByteSpan,
+    replacement: &str,
+) -> Result<String, &'static str> {
     check_byte_span(src, span).map_err(|_| "invalid byte span for CST token splice")?;
     Ok(splice_unchecked(src, span, replacement))
 }
@@ -392,9 +397,7 @@ pub fn splice_cst_span(
     let on_boundary = |pos: u32| {
         pos == 0
             || pos as usize == src.len()
-            || tokens
-                .binary_search_by(|t| t.span.start.cmp(&pos))
-                .is_ok()
+            || tokens.binary_search_by(|t| t.span.start.cmp(&pos)).is_ok()
     };
     if !on_boundary(span.start) || !on_boundary(span.end) {
         return Err(err(SpliceErrorKind::InsideToken));

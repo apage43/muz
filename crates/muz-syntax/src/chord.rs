@@ -6,7 +6,10 @@ use muz_types::{ChordSpec, KeyMode, PitchClass};
 /// Parses a pitch class letter + optional `#`/`b` accidental.
 pub fn parse_pitch_class(s: &str) -> Option<(PitchClass, usize)> {
     let (semitone, consumed) = parse_spelled_semitone(s)?;
-    Some((pitch_class_from_semitone(semitone.rem_euclid(12) as u8), consumed))
+    Some((
+        pitch_class_from_semitone(semitone.rem_euclid(12) as u8),
+        consumed,
+    ))
 }
 
 /// Parses a letter + optional accidental into a semitone offset from C of the same octave,
@@ -137,7 +140,10 @@ pub fn parse_chord_spec(symbol: &str) -> Result<ChordSpec, String> {
     let mut is_minor = false;
     let mut is_dim = false;
 
-    if let Some(after) = rest.strip_prefix("maj").or_else(|| rest.strip_prefix("Maj")) {
+    if let Some(after) = rest
+        .strip_prefix("maj")
+        .or_else(|| rest.strip_prefix("Maj"))
+    {
         intervals = vec![0, 4, 7];
         if let Some(after_num) = after.strip_prefix("13") {
             intervals.extend_from_slice(&[11, 14, 17, 21]);
@@ -182,21 +188,24 @@ pub fn parse_chord_spec(symbol: &str) -> Result<ChordSpec, String> {
         } else {
             rest = after;
         }
-    } else if let Some(after) = rest
-        .strip_prefix("min")
-        .or_else(|| rest.strip_prefix('m'))
-    {
+    } else if let Some(after) = rest.strip_prefix("min").or_else(|| rest.strip_prefix('m')) {
         intervals = vec![0, 3, 7];
         is_minor = true;
         rest = after;
-        if let Some(after_maj) = rest.strip_prefix("Maj7").or_else(|| rest.strip_prefix("maj7")) {
+        if let Some(after_maj) = rest
+            .strip_prefix("Maj7")
+            .or_else(|| rest.strip_prefix("maj7"))
+        {
             intervals.push(11);
             rest = after_maj;
         }
     } else if let Some(after) = rest.strip_prefix("sus2") {
         intervals = vec![0, 2, 7];
         rest = after;
-    } else if let Some(after) = rest.strip_prefix("sus4").or_else(|| rest.strip_prefix("sus")) {
+    } else if let Some(after) = rest
+        .strip_prefix("sus4")
+        .or_else(|| rest.strip_prefix("sus"))
+    {
         intervals = vec![0, 5, 7];
         rest = after;
     } else if rest == "5" {

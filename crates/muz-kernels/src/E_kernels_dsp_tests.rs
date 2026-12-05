@@ -182,7 +182,8 @@ fn E_kernels_dsp_reverb_tail_never_goes_subnormal_and_falls_asleep() {
     let woke = render(&mut *k, &[], &again, &again);
     assert!(woke[0].iter().any(|v| v.abs() > 1e-3));
     // And a restored sleeping reverb wakes identically.
-    let mut restored = instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE).unwrap();
+    let mut restored =
+        instantiate_kernel(&device("fx.reverb", &[(0, 0.9), (2, 1.)]), RATE).unwrap();
     restored.read_snapshot(RATE, &blob).unwrap();
     assert_eq!(render(&mut *restored, &[], &again, &again), woke);
 }
@@ -241,7 +242,8 @@ fn E_kernels_dsp_amp_crunch_oversampling_rejects_aliases() {
     let mut k = instantiate_kernel(
         &device("fx.amp_crunch", &[(0, drive), (1, tone_hz), (2, 0.)]),
         RATE,
-    ).unwrap();
+    )
+    .unwrap();
     let [y, _] = render(&mut *k, &[], &x, &x);
     let settled = &y[1_024..];
     let legacy = legacy_crunch(&x, drive, tone_hz);
@@ -263,7 +265,8 @@ fn E_kernels_dsp_amp_crunch_reports_its_filter_latency() {
     let mut k = instantiate_kernel(
         &device("fx.amp_crunch", &[(0, 0.1), (1, 20_000.), (2, 0.)]),
         RATE,
-    ).unwrap();
+    )
+    .unwrap();
     let mut x = vec![0.; 256];
     x[0] = 1.;
     let [y, _] = render(&mut *k, &[], &x, &x);

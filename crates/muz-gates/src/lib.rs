@@ -69,15 +69,20 @@ pub(crate) fn overrunning_tones(
     for (index, (t, &(vid, is_glide))) in tones.iter().zip(allocations).enumerate() {
         let dur = (t.release.0 - t.onset.0).max(0.0);
         let continued = voice_state.get(&vid).copied().filter(|_| is_glide);
-        let Some(extent) = continued.map(|(extent, ..)| extent).or_else(|| extent_of(t)) else {
+        let Some(extent) = continued
+            .map(|(extent, ..)| extent)
+            .or_else(|| extent_of(t))
+        else {
             voice_state.remove(&vid);
             continue;
         };
         let root_midi = extent.root_midi;
         let rate_target = 2.0_f64.powf((t.pitch_midi - root_midi) / 12.0);
         let consumed = if is_glide {
-            let (prev_consumed, prev_pitch) =
-                continued.map_or((0.0, t.pitch_midi), |(_, consumed, pitch)| (consumed, pitch));
+            let (prev_consumed, prev_pitch) = continued
+                .map_or((0.0, t.pitch_midi), |(_, consumed, pitch)| {
+                    (consumed, pitch)
+                });
             let glide_s = t.tie_from.map_or(0.0, |tf| tf.glide.0).clamp(0.0, dur);
             let steady_s = dur - glide_s;
             let rate_start = 2.0_f64.powf((prev_pitch - root_midi) / 12.0);
@@ -330,9 +335,10 @@ fn target_tracks<'a>(topology: &'a SessionTopology, target: &str) -> Vec<&'a Tra
 }
 
 fn assertion_metric(assertion: &CheckAssertionResult) -> GateMetric {
-    let file = Path::new(&assertion.file)
-        .file_name()
-        .map_or_else(|| assertion.file.clone(), |n| n.to_string_lossy().into_owned());
+    let file = Path::new(&assertion.file).file_name().map_or_else(
+        || assertion.file.clone(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let target = if assertion.line > 0 {
         format!("{file}:{}", assertion.line)
     } else {
@@ -762,7 +768,12 @@ pub fn evaluate_acoustic_checks(input: &AcousticCheckInput<'_>) -> Vec<GateMetri
             continue;
         }
         let target = decl.target.as_str();
-        let stem = |id: &str| input.stems.get(id).map(|(l, r)| (l.as_slice(), r.as_slice()));
+        let stem = |id: &str| {
+            input
+                .stems
+                .get(id)
+                .map(|(l, r)| (l.as_slice(), r.as_slice()))
+        };
         let part_tracks: Vec<&TrackBinding> = topology
             .tracks
             .iter()

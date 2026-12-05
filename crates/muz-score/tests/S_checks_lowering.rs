@@ -140,7 +140,9 @@ fn written_comparators_survive_lowering() {
     };
     assert!((min - 0.95).abs() < 1e-9, "{min}");
     assert_eq!(
-        rules("check master: lufs(< -10LUFS), lufs(> -30LUFS), ms_ratio(> 3dB), stem_null(< -90dB)"),
+        rules(
+            "check master: lufs(< -10LUFS), lufs(> -30LUFS), ms_ratio(> 3dB), stem_null(< -90dB)"
+        ),
         [
             GateRule::Lufs {
                 bound: ceiling(-10.0),
@@ -273,7 +275,11 @@ fn unknown_rule_names_are_errors() {
     expect("check lead_trk: nonsense", "E0410", "nonsense");
     let src = format!("{BASE}check master: true_peek(< -1dBTP)\n");
     let errs = compile_source_str("checks.mz", &src).unwrap_err();
-    assert!(errs[0].message.contains("`true_peak`"), "{}", errs[0].message);
+    assert!(
+        errs[0].message.contains("`true_peak`"),
+        "{}",
+        errs[0].message
+    );
     // One bad rule does not hide the next.
     assert_eq!(
         errors("check master: bogus_rule(1), another_bogus, lra(< 8LU)")
@@ -293,7 +299,11 @@ fn malformed_arguments_are_errors_not_defaults() {
     expect("check master: true_peak", "E0411", "true_peak");
     expect("check master: lufs", "E0411", "lufs");
     expect("check lead: range", "E0411", "range");
-    expect("check master: ltas(60Hz .. 200Hz)", "E0411", "ltas(60Hz .. 200Hz)");
+    expect(
+        "check master: ltas(60Hz .. 200Hz)",
+        "E0411",
+        "ltas(60Hz .. 200Hz)",
+    );
     expect(
         "check lead: range(C4..C6, D1..D2)",
         "E0411",
@@ -363,9 +373,17 @@ fn unsupported_comparator_forms_are_errors() {
     );
     // A tolerance or a breath limit is one value, not a bound.
     expect("check lead: monophonic(> 1beats)", "E0415", "> 1beats");
-    expect("check lead: prosody(max_phrase = 2s .. 4s)", "E0415", "2s .. 4s");
+    expect(
+        "check lead: prosody(max_phrase = 2s .. 4s)",
+        "E0415",
+        "2s .. 4s",
+    );
     // The sub band is everything below the cutoff.
-    expect("check master: sub_mono_corr(> 150Hz, > 0.95)", "E0415", "> 150Hz");
+    expect(
+        "check master: sub_mono_corr(> 150Hz, > 0.95)",
+        "E0415",
+        "> 150Hz",
+    );
     assert_eq!(
         errors("check master: sub_mono_corr(> 0.95, < 150Hz)")
             .iter()
@@ -394,7 +412,11 @@ fn wrong_units_are_errors() {
     }
     expect("check lead: prosody(2beats)", "E0414", "2beats");
     expect("check lead: monophonic(10ms)", "E0414", "10ms");
-    expect("check master: sub_mono_corr(< 150dB, > 0.9)", "E0414", "150dB");
+    expect(
+        "check master: sub_mono_corr(< 150dB, > 0.9)",
+        "E0414",
+        "150dB",
+    );
     // Decibel units are not interchangeable where the reference differs.
     expect("check master: lufs(-14dB .. -10dB)", "E0414", "14dB");
     expect("check master: lra(< 8LUFS)", "E0414", "8LUFS");
@@ -421,8 +443,16 @@ fn bounds_that_cannot_hold_are_errors() {
         "E0418",
         "-10LUFS .. -14LUFS",
     );
-    expect("check master: sub_mono_corr(< 150Hz, > 95)", "E0418", "> 95");
-    expect("check master: sub_mono_corr(< 0Hz, > 0.9)", "E0418", "< 0Hz");
+    expect(
+        "check master: sub_mono_corr(< 150Hz, > 95)",
+        "E0418",
+        "> 95",
+    );
+    expect(
+        "check master: sub_mono_corr(< 0Hz, > 0.9)",
+        "E0418",
+        "< 0Hz",
+    );
     expect(
         "check master: ltas(200Hz .. 60Hz, < -6dB)",
         "E0418",
@@ -491,10 +521,22 @@ fn scope_qualifies_acoustic_rules() {
         ]
     );
 
-    expect("check master: lra(< 8LU, scope = sometimes)", "E0421", "sometimes");
+    expect(
+        "check master: lra(< 8LU, scope = sometimes)",
+        "E0421",
+        "sometimes",
+    );
     expect("check master: lra(< 8LU, scope = 3)", "E0421", "3");
-    expect("check master: lra(< 8LU, scope = \"bridge\")", "E0421", "\"bridge\"");
-    expect("check master: lra(< 8LU, scope = \"a#3\")", "E0421", "\"a#3\"");
+    expect(
+        "check master: lra(< 8LU, scope = \"bridge\")",
+        "E0421",
+        "\"bridge\"",
+    );
+    expect(
+        "check master: lra(< 8LU, scope = \"a#3\")",
+        "E0421",
+        "\"a#3\"",
+    );
     expect(
         "check master: lra(< 8LU, scope = full, scope = section)",
         "E0413",
@@ -514,7 +556,10 @@ fn rules_and_declarations_carry_their_source_location() {
     assert_eq!(text(location.span).trim_end(), checks);
     assert_eq!(decl.rule_locations.len(), decl.rules.len());
     assert_eq!(text(decl.rule_locations[0].span), "lra(< 8LU)");
-    assert_eq!(text(decl.rule_location(1).unwrap().span), "true_peak(< -1dBTP)");
+    assert_eq!(
+        text(decl.rule_location(1).unwrap().span),
+        "true_peak(< -1dBTP)"
+    );
 }
 
 /// K1: a bare comparator is a bound, never a value.
@@ -533,7 +578,8 @@ fn a_false_assertion_is_recorded_not_raised() {
     let checks = "let a = 3\nlet b = 5\ncheck a + 1 > b\ncheck a < b, \"a below b\"\n\
                   check a + 2 == b\ncheck [a, b] == [3, 4], \"lists differ\"\ncheck false";
     let src = format!("{BASE}{checks}\n");
-    let ws = compile_source_str("checks.mz", &src).expect("a false assertion is not a compile error");
+    let ws =
+        compile_source_str("checks.mz", &src).expect("a false assertion is not a compile error");
     let found = &ws.check_assertions;
     assert_eq!(
         found.iter().map(|a| a.passed).collect::<Vec<_>>(),
@@ -550,7 +596,11 @@ fn a_false_assertion_is_recorded_not_raised() {
     assert_eq!(first.message, None);
     let comparison = first.comparison.as_ref().unwrap();
     assert_eq!(
-        (comparison.op, comparison.lhs.as_str(), comparison.rhs.as_str()),
+        (
+            comparison.op,
+            comparison.lhs.as_str(),
+            comparison.rhs.as_str()
+        ),
         (GateCompareOp::Gt, "4", "5")
     );
     assert_eq!(first.operands, Some((4.0, 5.0)));
@@ -563,7 +613,11 @@ fn a_false_assertion_is_recorded_not_raised() {
     assert_eq!(lists.message.as_deref(), Some("lists differ"));
     let comparison = lists.comparison.as_ref().unwrap();
     assert_eq!(
-        (comparison.op, comparison.lhs.as_str(), comparison.rhs.as_str()),
+        (
+            comparison.op,
+            comparison.lhs.as_str(),
+            comparison.rhs.as_str()
+        ),
         (GateCompareOp::Eq, "[3, 5]", "[3, 4]")
     );
     assert_eq!(lists.operands, None);
@@ -595,7 +649,12 @@ fn shipped_examples_declare_only_valid_checks() {
     ] {
         match muz_score::compile_target(&examples.join(name)) {
             Ok(ws) => {
-                declared += ws.topology.gates.iter().map(|g| g.rules.len()).sum::<usize>();
+                declared += ws
+                    .topology
+                    .gates
+                    .iter()
+                    .map(|g| g.rules.len())
+                    .sum::<usize>();
                 assert!(ws.check_assertions.iter().all(|a| a.passed), "{name}");
             }
             // An example may fail to compile for reasons outside its checks.
@@ -608,7 +667,10 @@ fn shipped_examples_declare_only_valid_checks() {
             }
         }
     }
-    assert!(declared > 0, "no example compiled far enough to lower a check");
+    assert!(
+        declared > 0,
+        "no example compiled far enough to lower a check"
+    );
 }
 
 /// N2: an assertion must be a boolean; truthiness let misspellings pass.

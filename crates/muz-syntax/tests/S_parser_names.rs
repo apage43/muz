@@ -27,7 +27,12 @@ fn let_value<'a>(out: &'a ParseOutput, name: &str) -> &'a ExprKind {
 #[test]
 fn binding_a_pitch_shaped_name_is_one_clear_diagnostic() {
     let out = p("let F1 = [1, 2]\nlet G2 = [3]\nlet B1 = [4]\nlet ok = 1\n");
-    assert_eq!(codes(&out), vec!["E0132", "E0132", "E0132"], "{:?}", out.diagnostics);
+    assert_eq!(
+        codes(&out),
+        vec!["E0132", "E0132", "E0132"],
+        "{:?}",
+        out.diagnostics
+    );
     assert!(out.diagnostics[0].message.contains("pitch literal"));
     assert_eq!(out.diagnostics[0].span.start, 4);
     assert_eq!(out.file.items.len(), 4, "declarations still parse");
@@ -41,7 +46,9 @@ fn binding_a_pitch_shaped_name_is_one_clear_diagnostic() {
 
 #[test]
 fn section_occurrence_written_against_a_one_letter_section() {
-    let out = p("form A:4 B:4 A:4\npart p in A#2 = score { | c4:w | }\npart q in A #1 = score { | c4:w | }\n");
+    let out = p(
+        "form A:4 B:4 A:4\npart p in A#2 = score { | c4:w | }\npart q in A #1 = score { | c4:w | }\n",
+    );
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
     let secs: Vec<_> = out
         .file
@@ -126,7 +133,10 @@ fn record_keys_never_parse_as_blocks() {
         .items
         .iter()
         .map(|i| match i {
-            Item::Fn(f) => f.tail.as_ref().map(|t| matches!(t.kind, ExprKind::Record(_))),
+            Item::Fn(f) => f
+                .tail
+                .as_ref()
+                .map(|t| matches!(t.kind, ExprKind::Record(_))),
             _ => panic!(),
         })
         .collect();

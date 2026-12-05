@@ -105,7 +105,11 @@ fn a_ramp_is_a_straight_line_that_ends_on_its_tempo() {
     );
     // The time of 8 beats ramping 60 -> 120 bpm is 8 ln 2 seconds.
     let exact = 8.0 * std::f64::consts::LN_2;
-    assert!((seconds_at(&ramp, 8.0) - exact).abs() < 1e-9, "{}", seconds_at(&ramp, 8.0));
+    assert!(
+        (seconds_at(&ramp, 8.0) - exact).abs() < 1e-9,
+        "{}",
+        seconds_at(&ramp, 8.0)
+    );
     for beat in [1.0, 3.5, 6.0, 8.0, 12.0] {
         assert!((seconds_at(&ramp, beat) - seconds_at(&curve, beat)).abs() < 1e-9);
     }
@@ -119,7 +123,11 @@ fn a_default_ramp_runs_once_across_the_whole_form() {
     let ws = ok("piece p\ntempo ramp(60bpm -> 120bpm)\nform a:2 b:2\n");
     // One ramp over 16 beats: 16 ln 2 seconds, and 90 bpm at the boundary.
     let exact = 16.0 * std::f64::consts::LN_2;
-    assert!((seconds_at(&ws, 16.0) - exact).abs() < 1e-9, "{}", seconds_at(&ws, 16.0));
+    assert!(
+        (seconds_at(&ws, 16.0) - exact).abs() < 1e-9,
+        "{}",
+        seconds_at(&ws, 16.0)
+    );
     let a_end = seconds_at(&ws, 8.0);
     let half = 16.0 * 60.0 * (90.0f64 / 60.0).ln() / 60.0;
     assert!((a_end - half).abs() < 1e-9, "{a_end} vs {half}");
@@ -136,10 +144,19 @@ fn a_spine_declaration_written_twice_is_an_error() {
         ("form a:2\nform a:1 b:1\n", "`form`"),
         ("pickup 1beats\npickup 2beats\nform a:2\n", "`pickup`"),
         ("tail 2s\ntail 3s\nform a:2\n", "`tail`"),
-        ("form a:2\nharmony a = | C | G |\nharmony a = | F | F |\n", "`harmony` of `a`"),
-        ("form a:2 b:2\ntempo 90bpm, b: 80bpm, b: 70bpm\n", "tempo of `b`"),
+        (
+            "form a:2\nharmony a = | C | G |\nharmony a = | F | F |\n",
+            "`harmony` of `a`",
+        ),
+        (
+            "form a:2 b:2\ntempo 90bpm, b: 80bpm, b: 70bpm\n",
+            "tempo of `b`",
+        ),
         ("form a:2 b:2\nmeter 4/4, b: 3/4, b: 5/4\n", "meter of `b`"),
-        ("form a:2 b:2\nmeter 4/4, b [bar 2]: 3/4, b [bar 2]: 5/4\n", "bar 2 of `b`"),
+        (
+            "form a:2 b:2\nmeter 4/4, b [bar 2]: 3/4, b [bar 2]: 5/4\n",
+            "bar 2 of `b`",
+        ),
     ] {
         let d = expect_code(&format!("piece p\n{src}"), "E0384");
         assert!(d.message.contains(what), "{src}: {d:?}");
@@ -151,7 +168,11 @@ fn a_spine_declaration_written_twice_is_an_error() {
 #[test]
 fn a_repeat_in_another_file_names_the_first_file() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("spine.mz"), "piece p\nmeter 4/4\nform a:2\n").unwrap();
+    std::fs::write(
+        dir.path().join("spine.mz"),
+        "piece p\nmeter 4/4\nform a:2\n",
+    )
+    .unwrap();
     std::fs::write(dir.path().join("zz.mz"), "meter 3/4\n").unwrap();
     let diags = compile_target(dir.path()).err().expect("an error");
     let d = diags.iter().find(|d| d.code == "E0384").expect("E0384");
@@ -171,8 +192,10 @@ fn a_section_can_change_key() {
     );
     assert_eq!(sp.key_at(ScoreTick(8 * BEAT)), sp.key);
     // A degree step the chord lacks comes from the key of its section.
-    let ws = ok("piece p\nkey C major, b: E minor\nform a:1 b:1\nharmony a = | Em |\nharmony b = | Em |\n\
-         part lead : Mono { score { | ^2:w | ^2:w | } }\n");
+    let ws = ok(
+        "piece p\nkey C major, b: E minor\nform a:1 b:1\nharmony a = | Em |\nharmony b = | Em |\n\
+         part lead : Mono { score { | ^2:w | ^2:w | } }\n",
+    );
     // Over E minor, ^2 is F in C major and F# in E minor.
     assert_eq!(notes(&ws, "lead"), [(0.0, vec![65]), (4.0, vec![66])]);
     let json = serde_json::to_value(&ws.topology).unwrap();
@@ -203,7 +226,10 @@ fn a_pickup_bar_comes_before_bar_one() {
     assert!(ws.warnings.is_empty(), "{:#?}", ws.warnings);
     assert_eq!(
         sections(&ws),
-        [("pickup#1".to_owned(), 0.0, 1.0), ("a#1".to_owned(), 1.0, 9.0)]
+        [
+            ("pickup#1".to_owned(), 0.0, 1.0),
+            ("a#1".to_owned(), 1.0, 9.0)
+        ]
     );
     assert_eq!(spine(&ws).pickup_ticks, ScoreTick(BEAT));
     // A part without `in` starts with the pickup bar; one in `a` at bar 1.
@@ -220,9 +246,15 @@ fn a_pickup_bar_comes_before_bar_one() {
 
 #[test]
 fn a_full_bar_written_into_the_pickup_is_reported() {
-    let ws = ok("piece p\npickup 1beats\nform a:1\npart lead : Mono { score { | c4:h d4:h | e4:q | } }\n");
+    let ws = ok(
+        "piece p\npickup 1beats\nform a:1\npart lead : Mono { score { | c4:h d4:h | e4:q | } }\n",
+    );
     let w = ws.warnings.iter().find(|w| w.code == "W0301");
-    assert!(w.is_some_and(|w| w.message.contains("short bar")), "{:#?}", ws.warnings);
+    assert!(
+        w.is_some_and(|w| w.message.contains("short bar")),
+        "{:#?}",
+        ws.warnings
+    );
 }
 
 #[test]
@@ -247,7 +279,10 @@ fn an_override_without_lyrics_takes_the_old_words_with_it() {
         .iter()
         .map(|s| (beats(s.span.start), s.text.as_str()))
         .collect();
-    assert_eq!(sung, [(0.0, "one"), (1.0, "two"), (2.0, "three"), (3.0, "four")]);
+    assert_eq!(
+        sung,
+        [(0.0, "one"), (1.0, "two"), (2.0, "three"), (3.0, "four")]
+    );
 }
 
 #[test]
@@ -303,15 +338,25 @@ fn a_mid_section_meter_change_sets_the_section_length() {
 
 #[test]
 fn harmony_follows_the_bar_table() {
-    let ws = ok(&format!("{METER_CHANGE}harmony b = | C | F | G7 | C Am |\n"));
+    let ws = ok(&format!(
+        "{METER_CHANGE}harmony b = | C | F | G7 | C Am |\n"
+    ));
     let chords: Vec<(f64, String)> = spine(&ws).sections[1]
         .harmony
         .iter()
         .map(|(t, c)| (beats(*t), c.symbol.clone()))
         .collect();
-    let expected = [(8.0, "C"), (12.0, "F"), (16.0, "G7"), (19.0, "C"), (20.5, "Am")];
-    let expected: Vec<(f64, String)> =
-        expected.iter().map(|(b, c)| (*b, (*c).to_owned())).collect();
+    let expected = [
+        (8.0, "C"),
+        (12.0, "F"),
+        (16.0, "G7"),
+        (19.0, "C"),
+        (20.5, "Am"),
+    ];
+    let expected: Vec<(f64, String)> = expected
+        .iter()
+        .map(|(b, c)| (*b, (*c).to_owned()))
+        .collect();
     assert_eq!(chords, expected);
 }
 
@@ -322,7 +367,12 @@ fn notes_drums_and_lyrics_follow_the_bar_table() {
          part kit in b : Drums {{ drums {{ | kick: x | * 4 }} }}\n"
     ));
     assert!(ws.warnings.is_empty(), "{:#?}", ws.warnings);
-    let onsets = |part: &str| notes(&ws, part).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    let onsets = |part: &str| {
+        notes(&ws, part)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(onsets("lead"), [8.0, 12.0, 16.0, 19.0]);
     assert_eq!(onsets("kit"), [8.0, 12.0, 16.0, 19.0]);
     let sung: Vec<f64> = ws.parts["lead"]
@@ -341,7 +391,12 @@ fn an_override_window_is_counted_in_the_bar_table() {
     assert_eq!(sections(&ws), [("a#1".to_owned(), 0.0, 13.0)]);
     assert_eq!(
         notes(&ws, "lead"),
-        [(0.0, vec![60]), (4.0, vec![62]), (7.0, vec![84]), (10.0, vec![65])]
+        [
+            (0.0, vec![60]),
+            (4.0, vec![62]),
+            (7.0, vec![84]),
+            (10.0, vec![65])
+        ]
     );
 }
 

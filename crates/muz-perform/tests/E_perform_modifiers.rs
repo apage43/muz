@@ -10,7 +10,7 @@ use muz_score::{
     CompiledWorkspace, ModifierError, PartPerformanceData, PerformModifier, compile_source_str,
 };
 use muz_types::{
-    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, SectionSpine, Seconds, TempoCurve, TickSpan,
+    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, Seconds, SectionSpine, TempoCurve, TickSpan,
 };
 
 const BEAT: i64 = CANONICAL_PPQ;
@@ -218,7 +218,10 @@ fn bar_positions_follow_meter_changes_inside_a_section() {
             harmony: Vec::new(),
             meter_changes: vec![
                 (ScoreTick(4 * BEAT), Meter { beats: 7, unit: 8 }),
-                (ScoreTick(4 * BEAT + seven_eight), Meter { beats: 4, unit: 4 }),
+                (
+                    ScoreTick(4 * BEAT + seven_eight),
+                    Meter { beats: 4, unit: 4 },
+                ),
             ],
         }],
         ..Default::default()
@@ -278,7 +281,10 @@ fn a_with_clause_reaches_only_its_own_declaration_once_per_occurrence() {
         .iter()
         .map(|t| t.onset.0)
         .fold(f64::INFINITY, f64::min);
-    assert!((first - 0.010).abs() < 1e-9, "displaced once, not twice: {first}");
+    assert!(
+        (first - 0.010).abs() < 1e-9,
+        "displaced once, not twice: {first}"
+    );
     // Section `b` (beats 4..8, 2.0 s on) is neither displaced nor rolled.
     for beat in 4..8 {
         assert!((onset_at(&part, beat * BEAT) - beat as f64 * 0.5).abs() < 1e-9);
@@ -287,9 +293,12 @@ fn a_with_clause_reaches_only_its_own_declaration_once_per_occurrence() {
 
 #[test]
 fn the_shipped_band_example_humanizes_each_section_by_its_own_amount() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/centrifuge_band.mz");
-    let ws = muz_score::compile_target(std::path::Path::new(path))
-        .unwrap_or_else(|d| panic!("{d:#?}"));
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/centrifuge_band.mz"
+    );
+    let ws =
+        muz_score::compile_target(std::path::Path::new(path)).unwrap_or_else(|d| panic!("{d:#?}"));
     let spine = &ws.topology.spine;
     let mut checked = 0;
     for (part_id, score) in &ws.parts {
@@ -381,7 +390,13 @@ fn dynamics_ramp_runs_from_the_earliest_to_the_latest_onset() {
         end_scale: 1.0,
     }]);
     apply_part_performance(&mut tones, &perf, "lead", &spine).unwrap();
-    let velocity = |id: u64| tones.iter().find(|t| t.tone_id == DefId(id)).unwrap().velocity;
+    let velocity = |id: u64| {
+        tones
+            .iter()
+            .find(|t| t.tone_id == DefId(id))
+            .unwrap()
+            .velocity
+    };
     assert!((velocity(1) - 0.4).abs() < 1e-6);
     assert!((velocity(2) - 0.6).abs() < 1e-6);
     assert!((velocity(3) - 0.8).abs() < 1e-6);

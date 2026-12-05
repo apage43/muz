@@ -3,9 +3,7 @@
 
 use crate::hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
 use crate::patch::{CompiledPatch, compile_patch, expr_dotted_name};
-use crate::types::{
-    DimType, EffectSet, check_add_sub, check_div, check_mul, normalize_unit_value,
-};
+use crate::types::{DimType, EffectSet, check_add_sub, check_div, check_mul, normalize_unit_value};
 use muz_syntax::*;
 use muz_types::{ByteSpan, DefId, Diagnostic, DiagnosticSeverity, SemanticHash, SourceSpanTable};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,7 +65,11 @@ impl QueryDb {
     }
 
     /// Sets or updates the source text for `file` and incrementally updates its analysis.
-    pub fn set_source(&mut self, file: impl Into<String>, src: impl Into<String>) -> &ModuleAnalysis {
+    pub fn set_source(
+        &mut self,
+        file: impl Into<String>,
+        src: impl Into<String>,
+    ) -> &ModuleAnalysis {
         let file = file.into();
         let src = src.into();
         self.sources.insert(file.clone(), src.clone());
@@ -269,7 +271,12 @@ fn evaluate_item(
             }
         }
         Item::Fn(fd) => {
-            for ty in fd.params.iter().filter_map(|p| p.ty.as_ref()).chain(&fd.return_ty) {
+            for ty in fd
+                .params
+                .iter()
+                .filter_map(|p| p.ty.as_ref())
+                .chain(&fd.return_ty)
+            {
                 ctx.check_type_name(ty);
             }
             for p in &fd.params {
@@ -288,7 +295,8 @@ fn evaluate_item(
                         );
                     }
                 }
-                ctx.locals.insert(p.name.name.clone(), (p_dim, EffectSet::PURE));
+                ctx.locals
+                    .insert(p.name.name.clone(), (p_dim, EffectSet::PURE));
             }
             for stmt in &fd.body {
                 let eff = ctx.check_stmt(stmt);
@@ -450,11 +458,47 @@ struct ExprChecker<'a> {
 
 /// Every type name an annotation may use.
 const TYPE_NAMES: &[&str] = &[
-    "Any", "ScoreTick", "Ticks", "Beats", "Seconds", "Time", "Duration", "Freq", "Hz", "Db",
-    "Gain", "Level", "Ratio", "Percent", "Bpm", "Tempo", "Semitones", "Cents", "Interval",
-    "Float", "Int", "Number", "Scalar", "Signal", "Audio", "Stereo", "Bool", "String", "Pitch",
-    "Instrument", "Fx", "Device", "Modifier", "FxChain", "List", "Array", "Record", "Map",
-    "Pattern", "Curve", "Fn",
+    "Any",
+    "ScoreTick",
+    "Ticks",
+    "Beats",
+    "Seconds",
+    "Time",
+    "Duration",
+    "Freq",
+    "Hz",
+    "Db",
+    "Gain",
+    "Level",
+    "Ratio",
+    "Percent",
+    "Bpm",
+    "Tempo",
+    "Semitones",
+    "Cents",
+    "Interval",
+    "Float",
+    "Int",
+    "Number",
+    "Scalar",
+    "Signal",
+    "Audio",
+    "Stereo",
+    "Bool",
+    "String",
+    "Pitch",
+    "Instrument",
+    "Fx",
+    "Device",
+    "Modifier",
+    "FxChain",
+    "List",
+    "Array",
+    "Record",
+    "Map",
+    "Pattern",
+    "Curve",
+    "Fn",
 ];
 
 /// Up to three type names within a small edit distance of `name`.
@@ -495,7 +539,11 @@ impl<'a> ExprChecker<'a> {
         } else {
             format!("; did you mean `{}`?", candidates.join("`, `"))
         };
-        self.error("E0250", ty.span, format!("unknown type `{}`{hint}", ty.name));
+        self.error(
+            "E0250",
+            ty.span,
+            format!("unknown type `{}`{hint}", ty.name),
+        );
     }
 
     fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
@@ -635,8 +683,12 @@ impl<'a> ExprChecker<'a> {
                 let mut eff = EffectSet::PURE;
                 for entry in entries {
                     match entry {
-                        RecordEntry::Field { value, .. } => eff = eff.union(self.check_expr(value).1),
-                        RecordEntry::Spread { expr, .. } => eff = eff.union(self.check_expr(expr).1),
+                        RecordEntry::Field { value, .. } => {
+                            eff = eff.union(self.check_expr(value).1)
+                        }
+                        RecordEntry::Spread { expr, .. } => {
+                            eff = eff.union(self.check_expr(expr).1)
+                        }
                     }
                 }
                 (DimType::Record, eff)
@@ -652,7 +704,8 @@ impl<'a> ExprChecker<'a> {
                     if let Some(def) = &p.default {
                         eff = eff.union(self.check_expr(def).1);
                     }
-                    self.locals.insert(p.name.name.clone(), (p_dim, EffectSet::PURE));
+                    self.locals
+                        .insert(p.name.name.clone(), (p_dim, EffectSet::PURE));
                 }
                 eff = eff.union(self.check_expr(body).1);
                 self.locals = saved;
@@ -739,20 +792,25 @@ impl<'a> ExprChecker<'a> {
             }
             ExprKind::Call { callee, args } => {
                 let name = expr_dotted_name(callee).unwrap_or_default();
-                let mut eff = self.fn_effects.get(&name).copied().unwrap_or(EffectSet::PURE);
+                let mut eff = self
+                    .fn_effects
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(EffectSet::PURE);
                 if matches!(
                     name.as_str(),
-                    "seed" | "rand" | "humanize" | "humanize_timing" | "humanize_velocity" | "jitter"
+                    "seed"
+                        | "rand"
+                        | "humanize"
+                        | "humanize_timing"
+                        | "humanize_velocity"
+                        | "jitter"
                 ) {
                     eff.uses_seed = true;
                 }
                 if matches!(
                     name.as_str(),
-                    "sampler.sfz"
-                        | "sampler.dir"
-                        | "sampler.zones"
-                        | "audio_info"
-                        | "audio_onsets"
+                    "sampler.sfz" | "sampler.dir" | "sampler.zones" | "audio_info" | "audio_onsets"
                 ) {
                     eff.uses_asset = true;
                 }
@@ -781,8 +839,12 @@ impl<'a> ExprChecker<'a> {
                     "note" | "rest" | "chord" | "seq" | "stack" => DimType::Pattern,
                     "fx" | "rack" | "kit" | "plugin" | "clap" | "vst3" => DimType::Device,
                     "json_encode" | "part_lyrics" => DimType::String,
-                    other if crate::types::resolve_builtin_type_id(other).is_some()
-                        || matches!(other, "strum" | "gate" | "vibrato" | "swing" | "humanize") =>
+                    other
+                        if crate::types::resolve_builtin_type_id(other).is_some()
+                            || matches!(
+                                other,
+                                "strum" | "gate" | "vibrato" | "swing" | "humanize"
+                            ) =>
                     {
                         DimType::Device
                     }

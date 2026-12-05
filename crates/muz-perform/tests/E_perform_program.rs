@@ -8,7 +8,7 @@ use muz_perform::{
 };
 use muz_score::{PartPerformanceData, PerformModifier};
 use muz_types::{
-    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, SectionSpine, Seconds, StrumDirection,
+    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, Seconds, SectionSpine, StrumDirection,
     TempoCurve, TickSpan,
 };
 
@@ -118,7 +118,12 @@ fn every_modifier_lowers_to_ops_except_those_the_score_lowering_applies() {
             m,
             PerformModifier::Strum { .. } | PerformModifier::Gate { .. }
         );
-        assert_eq!(program.ops.is_empty(), score_side, "{m:?} -> {:?}", program.ops);
+        assert_eq!(
+            program.ops.is_empty(),
+            score_side,
+            "{m:?} -> {:?}",
+            program.ops
+        );
     }
 }
 
@@ -165,7 +170,10 @@ fn ops_follow_the_written_order_of_the_modifiers() {
     let (onset, warned) = run(vec![groove.clone(), displace.clone()]);
     assert!(onset.abs() < 1e-12 && warned == 1, "{onset} {warned}");
     let (onset, warned) = run(vec![displace, groove]);
-    assert!((onset - 0.03).abs() < 1e-12 && warned == 1, "{onset} {warned}");
+    assert!(
+        (onset - 0.03).abs() < 1e-12 && warned == 1,
+        "{onset} {warned}"
+    );
 }
 
 #[test]
@@ -207,7 +215,11 @@ fn the_radius_is_computed_per_program_and_enforced() {
     let before = tones.clone();
     assert!(
         narrowed
-            .execute(&mut tones, &PartClock::new(&spine, "p"), &mut Default::default())
+            .execute(
+                &mut tones,
+                &PartClock::new(&spine, "p"),
+                &mut Default::default()
+            )
             .is_err()
     );
     assert_eq!(tones, before, "nothing runs when verification fails");
@@ -250,7 +262,11 @@ fn the_radius_is_computed_per_program_and_enforced() {
     let mut tones: Vec<_> = (0..4).map(|i| tone(i, i as i64)).collect();
     tones[3].velocity = 0.2;
     within
-        .execute(&mut tones, &PartClock::new(&spine, "p"), &mut Default::default())
+        .execute(
+            &mut tones,
+            &PartClock::new(&spine, "p"),
+            &mut Default::default(),
+        )
         .unwrap();
     let velocities: Vec<f32> = tones.iter().map(|t| t.velocity).collect();
     for (got, want) in velocities.iter().zip([0.8, 0.2, 0.8, 0.2]) {
@@ -308,7 +324,10 @@ fn a_program_is_verified_as_a_whole() {
     });
     assert_eq!(groove(ConstRange { start: 0, len: 2 }, vec![0.01]), invalid);
     assert_eq!(groove(ConstRange { start: 0, len: 0 }, vec![0.01]), invalid);
-    assert_eq!(groove(ConstRange { start: 0, len: 1 }, vec![f64::NAN]), invalid);
+    assert_eq!(
+        groove(ConstRange { start: 0, len: 1 }, vec![f64::NAN]),
+        invalid
+    );
     assert_eq!(groove(ConstRange { start: 0, len: 1 }, vec![0.01]), Ok(()));
     assert_eq!(
         PerformProgram::new(
@@ -350,7 +369,11 @@ fn the_tone_table_keeps_phones_and_lyrics_with_their_tones() {
     let mut performed = tones.clone();
     let spine = spine();
     program
-        .execute(&mut performed, &PartClock::new(&spine, "p"), &mut Default::default())
+        .execute(
+            &mut performed,
+            &PartClock::new(&spine, "p"),
+            &mut Default::default(),
+        )
         .unwrap();
     let rows: Vec<(f64, &str)> = performed
         .iter()
@@ -358,7 +381,16 @@ fn the_tone_table_keeps_phones_and_lyrics_with_their_tones() {
         .collect();
     assert_eq!(
         rows,
-        [(61.0, "syl1"), (73.0, "syl1"), (62.0, "syl2"), (74.0, "syl2")]
+        [
+            (61.0, "syl1"),
+            (73.0, "syl1"),
+            (62.0, "syl2"),
+            (74.0, "syl2")
+        ]
     );
-    assert!(performed.iter().all(|t| t.phones == [format!("ph{}", t.lyric.trim_start_matches("syl"))]));
+    assert!(
+        performed
+            .iter()
+            .all(|t| t.phones == [format!("ph{}", t.lyric.trim_start_matches("syl"))])
+    );
 }

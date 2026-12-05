@@ -50,7 +50,11 @@ macro_rules! sig {
 pub const BUILTINS: &[Sig] = &[
     // Collections
     sig!("len", ["_value:sized"], 1),
-    sig!("range", ["_start_or_end:num_or_range", "_end:num", "_step:num"], 1),
+    sig!(
+        "range",
+        ["_start_or_end:num_or_range", "_end:num", "_step:num"],
+        1
+    ),
     sig!("map", ["_list:any", "_fn:any"], 2),
     sig!("flat_map", ["_list:any", "_fn:any"], 2),
     sig!("filter", ["_list:any", "_fn:any"], 2),
@@ -121,7 +125,11 @@ pub const BUILTINS: &[Sig] = &[
     // Curves
     sig!("curve", ["_points:list", "interp:str"], 1),
     sig!("curve_value", ["_curve:curve", "_x:num"], 2),
-    sig!("curve_integral", ["_curve:curve", "_from:num", "_to:num"], 3),
+    sig!(
+        "curve_integral",
+        ["_curve:curve", "_from:num", "_to:num"],
+        3
+    ),
     sig!("curve_map", ["_curve:curve", "_fn:fn"], 2),
     sig!("curve_add", ["_curve:curve", "_other:num_or_curve"], 2),
     sig!("curve_mul", ["_curve:curve", "_other:num_or_curve"], 2),
@@ -130,16 +138,38 @@ pub const BUILTINS: &[Sig] = &[
         "low_modes:list", "f_lo:num", "f_hi:num", "density:num", "eta_curve:list",
         "direct_ratio:list", "taps:num", "seed:num"
     ]),
-    sig!("modal_ir", ["modes:list_or_record", "taps|length:num", "direct:num"], 1),
-    sig!("minphase_ir", ["points|points_hz_db:list_or_record", "taps:num"], 1),
+    sig!(
+        "modal_ir",
+        ["modes:list_or_record", "taps|length:num", "direct:num"],
+        1
+    ),
+    sig!(
+        "minphase_ir",
+        ["points|points_hz_db:list_or_record", "taps:num"],
+        1
+    ),
     sig!("audio_info", ["path:str"], 1),
-    sig!("audio_onsets", ["path:str", "threshold:num", "min_gap_s|min_gap:num", "max_slices:num"], 1),
+    sig!(
+        "audio_onsets",
+        [
+            "path:str",
+            "threshold:num",
+            "min_gap_s|min_gap:num",
+            "max_slices:num"
+        ],
+        1
+    ),
     // Pattern builders and queries
     sig!("note", ["pitch:pitch", "dur:num", "velocity|vel:num"], 1, named [
         "gate:num", "tag:str", "articulation:str", "express:record"
     ]),
     sig!("rest", ["dur:num"], 0),
-    sig!("chord", ["pitches:list", "dur:num", "velocity|vel:num"], 1, named ["gate:num"]),
+    sig!(
+        "chord",
+        ["pitches:list", "dur:num", "velocity|vel:num"],
+        1,
+        named["gate:num"]
+    ),
     sig!("seq", [], 0, rest "any"),
     sig!("stack", [], 0, rest "any"),
     sig!("drums", ["lanes:record", "span:num", "voices:record"], 1),
@@ -149,32 +179,60 @@ pub const BUILTINS: &[Sig] = &[
     sig!("ks_event", ["key:pitch", "at:num"], 1),
     sig!("section", ["name:str"], 1),
     sig!("sections", [], 0),
-    sig!("at", ["section|name:str_or_record", "bar:num", "beat:num"], 1),
+    sig!(
+        "at",
+        ["section|name:str_or_record", "bar:num", "beat:num"],
+        1
+    ),
     sig!("harmony", ["section|name:str_or_record", "octave:num"], 1),
-    sig!("window", ["start:num", "end:num", "ramp:num", "floor_db|floor:num"], 2),
+    sig!(
+        "window",
+        ["start:num", "end:num", "ramp:num", "floor_db|floor:num"],
+        2
+    ),
     sig!("json_encode", ["value:any"], 1),
     sig!("part_lyrics", ["part|pattern:pattern"], 1),
     sig!("span", ["_pattern:pattern"], 1),
     sig!("notes", ["_pattern:pattern"], 1),
     sig!("from_notes", ["_notes:list", "span:num"], 1),
     sig!("disjoint", ["_a:pattern", "_b:pattern"], 2),
-    sig!("no_notes_in", ["_pattern:pattern", "start:num", "end:num"], 3),
+    sig!(
+        "no_notes_in",
+        ["_pattern:pattern", "start:num", "end:num"],
+        3
+    ),
     // Performance modifiers
     sig!("gate", ["ratio:num"], 0),
     sig!("strum", ["_direction_or_step:any", "_step:any"], 0, named [
         "direction:str", "dir:str", "step:num", "time:num"
     ]),
-    sig!("humanize", ["timing|time:num", "velocity|vel:num", "seed:num"], 0),
+    sig!(
+        "humanize",
+        ["timing|time:num", "velocity|vel:num", "seed:num"],
+        0
+    ),
     sig!("swing", ["ratio|amount:num", "grid:num"], 0),
-    sig!("groove", ["timing|offsets:list", "velocities|vel:list", "grid:num"], 0),
+    sig!(
+        "groove",
+        ["timing|offsets:list", "velocities|vel:list", "grid:num"],
+        0
+    ),
     sig!("displace", ["offset:num"], 0),
     sig!("pocket", ["offset:num"], 0),
     sig!("rubato", ["amount:num", "period:num"], 0),
     sig!("flam", ["offset:num", "velocity|vel:num"], 0),
-    sig!("roll", ["subdivisions|count:num", "start:num", "end:num"], 0),
+    sig!(
+        "roll",
+        ["subdivisions|count:num", "start:num", "end:num"],
+        0
+    ),
     sig!("dynamics", ["start|from:num_or_range", "end|to:num"], 0),
-    sig!("pedal", ["gap:num", "level|depth:num"], 0, named ["cc:num"]),
-    sig!("releases", ["offset:num", "velocity|vel:num", "dur|duration:num"], 0),
+    sig!("pedal", ["gap:num", "level|depth:num"], 0, named["cc:num"]),
+    sig!(
+        "releases",
+        ["offset:num", "velocity|vel:num", "dur|duration:num"],
+        0
+    ),
     sig!("vibrato", ["rate:num", "depth:num", "delay:num"], 0),
     sig!("slur", ["glide:num"], 0),
     sig!("accent_bar_start", ["boost:num"], 0),
@@ -182,7 +240,15 @@ pub const BUILTINS: &[Sig] = &[
 
 /// Device constructors that are resolved by name before the `DeviceSpec` catalogue.
 pub const DEVICE_CONSTRUCTORS: &[&str] = &[
-    "fx", "rack", "fx.rack", "kit", "synth.kit", "sampler.sfz", "sampler.zones", "plugin", "clap",
+    "fx",
+    "rack",
+    "fx.rack",
+    "kit",
+    "synth.kit",
+    "sampler.sfz",
+    "sampler.zones",
+    "plugin",
+    "clap",
     "vst3",
 ];
 
@@ -225,10 +291,7 @@ pub const STRING_METHODS: &[Sig] = &[
     sig!("to_upper", [], 0),
 ];
 
-pub const DEVICE_METHODS: &[Sig] = &[
-    sig!("id", ["id:str"], 1),
-    sig!("with", [], 0, open),
-];
+pub const DEVICE_METHODS: &[Sig] = &[sig!("id", ["id:str"], 1), sig!("with", [], 0, open)];
 
 /// Pattern methods that can also be called as `name(pattern, ...)`.
 pub const PATTERN_FUNCTION_FORMS: &[&str] = &[
@@ -488,7 +551,11 @@ mod S_eval_tests {
             }
         }
         let device = eval
-            .eval_builtin("fx", vec![Value::Str("fx.gain".to_owned())], BTreeMap::new())
+            .eval_builtin(
+                "fx",
+                vec![Value::Str("fx.gain".to_owned())],
+                BTreeMap::new(),
+            )
             .expect("fx.gain builds");
         let receivers = [
             (PATTERN_METHODS, Value::pattern(PatternVal::default())),
@@ -531,7 +598,10 @@ mod S_eval_tests {
             for spec in sig.params.iter().chain(sig.named_only) {
                 let p = Param::parse(spec);
                 assert!(!p.names.is_empty(), "{spec}");
-                assert!(p.kind == "any" || kind_label(p.kind) != "a value", "unknown kind in {spec}");
+                assert!(
+                    p.kind == "any" || kind_label(p.kind) != "a value",
+                    "unknown kind in {spec}"
+                );
             }
         }
     }

@@ -250,11 +250,17 @@ fn E_kernels_dsp_sfz_region_value_errors_name_file_line_and_opcode() {
     let in_articulation = |e: &SfzParseError| e.path.as_ref().unwrap().ends_with("art.sfz");
     // A region opcode value the sampler cannot play, in an included file.
     let e = load("<group>\nampeg_release=0.1\n<region>\nsample=a.wav loop_mode=forever\n");
-    assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 3, "loop_mode=forever"));
+    assert_eq!(
+        (e.kind, e.line, e.text.as_str()),
+        (BadValue, 3, "loop_mode=forever")
+    );
     assert!(in_articulation(&e), "{e}");
     // Inherited from the group header: the region that uses it is named.
     let e = load("<group> trigger=bogus\n\n<region> sample=a.wav\n");
-    assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 3, "trigger=bogus"));
+    assert_eq!(
+        (e.kind, e.line, e.text.as_str()),
+        (BadValue, 3, "trigger=bogus")
+    );
     assert!(in_articulation(&e), "{e}");
     for (opcode, text) in [
         ("lokey=x9", "lokey=x9"),
@@ -273,7 +279,10 @@ fn E_kernels_dsp_sfz_region_value_errors_name_file_line_and_opcode() {
     assert!(in_articulation(&e), "{e}");
     // Curve errors name the curve header.
     let e = load("<curve>\ncurve_index=7\nv064=loud\n<region> sample=a.wav\n");
-    assert_eq!((e.kind, e.line, e.text.as_str()), (BadValue, 1, "v064=loud"));
+    assert_eq!(
+        (e.kind, e.line, e.text.as_str()),
+        (BadValue, 1, "v064=loud")
+    );
     assert!(in_articulation(&e), "{e}");
 
     // A program without regions, and a directory without root-named samples, are typed.
@@ -282,7 +291,9 @@ fn E_kernels_dsp_sfz_region_value_errors_name_file_line_and_opcode() {
         .unwrap();
     assert_eq!(parse_error(err).kind, NoRegions);
     let empty = tempfile::tempdir().unwrap();
-    let err = SfzKernel::from_path(NodeId(1), RATE, empty.path()).err().unwrap();
+    let err = SfzKernel::from_path(NodeId(1), RATE, empty.path())
+        .err()
+        .unwrap();
     let e = parse_error(err);
     assert_eq!((e.kind, e.path.as_deref()), (NoRegions, Some(empty.path())));
 }
@@ -408,7 +419,9 @@ fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
         "vocal.synth",
         "sampler.clean_strat",
     ] {
-        assert_lane_data_matches(type_id, &|| instantiate_kernel(&device(type_id, &[]), RATE).unwrap());
+        assert_lane_data_matches(type_id, &|| {
+            instantiate_kernel(&device(type_id, &[]), RATE).unwrap()
+        });
     }
     for spec in builtin_device_specs() {
         assert!(
@@ -444,14 +457,22 @@ fn E_kernels_dsp_waveguide_lanes_scale_the_note_velocity() {
     assert_eq!(soft(&[lane(0, 0, 0, 1.)]), base, "volume 1 is neutral");
     assert_eq!(soft(&[lane(0, 0, 4, 1.)]), base, "level 1 is neutral");
     let both = soft(&[lane(0, 0, 0, 0.5), lane(0, 0, 4, 0.5)]);
-    assert!((peak(&both) / peak(&base) - 0.25).abs() < 1e-3, "{}", peak(&both) / peak(&base));
+    assert!(
+        (peak(&both) / peak(&base) - 0.25).abs() < 1e-3,
+        "{}",
+        peak(&both) / peak(&base)
+    );
     // A later note on the same slot starts with neutral lanes again.
     let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE).unwrap();
     let mut second = note_on(4_800, 0, 57.);
     if let GestureKind::NoteOn { velocity, .. } = &mut second.kind {
         *velocity = 0.5;
     }
-    let y = play(&mut *k, 9_600, &[note_on(0, 0, 57.), lane(0, 0, 0, 0.1), second]);
+    let y = play(
+        &mut *k,
+        9_600,
+        &[note_on(0, 0, 57.), lane(0, 0, 0, 0.1), second],
+    );
     assert_eq!(&y[4_800..], &base[..]);
 }
 
@@ -464,7 +485,10 @@ fn E_kernels_dsp_sfz_brightness_and_pressure_lanes_follow_the_program() {
     let base = "<region> sample=tone.wav pitch_keycenter=69";
     let programs = [
         ("", &[0, 1, 2, 3, 4][..]),
-        (" fil_type=lpf_2p cutoff=300 cutoff_oncc74=4800", &[0, 1, 2, 3, 4, 6]),
+        (
+            " fil_type=lpf_2p cutoff=300 cutoff_oncc74=4800",
+            &[0, 1, 2, 3, 4, 6],
+        ),
         (" volume_oncc129=-12", &[0, 1, 2, 3, 4, 7]),
         (" xfout_locc74=0 xfout_hicc74=127", &[0, 1, 2, 3, 4, 6]),
         // A channel-controller gate does not read the note's brightness.

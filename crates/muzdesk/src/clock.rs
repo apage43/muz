@@ -76,30 +76,24 @@ impl LiveBar {
 
     /// Build a horizontal `El` bound to this `LiveBar`.
     pub fn horizontal_el(&self, w: f32, h: f32, bg: Color) -> El {
-        el().size(w, h)
-            .radius(1.5)
-            .fill(bg)
-            .child(
-                el().absolute(0.0, 0.0)
-                    .size(0.0, h)
-                    .radius(1.5)
-                    .live_rect(&self.rect)
-                    .live_fill(&self.color),
-            )
+        el().size(w, h).radius(1.5).fill(bg).child(
+            el().absolute(0.0, 0.0)
+                .size(0.0, h)
+                .radius(1.5)
+                .live_rect(&self.rect)
+                .live_fill(&self.color),
+        )
     }
 
     /// Build a vertical `El` bound to this `LiveBar`.
     pub fn vertical_el(&self, w: f32, h: f32, bg: Color) -> El {
-        el().size(w, h)
-            .radius(2.0)
-            .fill(bg)
-            .child(
-                el().absolute(0.0, 0.0)
-                    .size(w, 0.0)
-                    .radius(2.0)
-                    .live_rect(&self.rect)
-                    .live_fill(&self.color),
-            )
+        el().size(w, h).radius(2.0).fill(bg).child(
+            el().absolute(0.0, 0.0)
+                .size(w, 0.0)
+                .radius(2.0)
+                .live_rect(&self.rect)
+                .live_fill(&self.color),
+        )
     }
 }
 

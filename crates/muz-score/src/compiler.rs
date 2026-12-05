@@ -1,22 +1,19 @@
 //! Spine-first workspace loader and Layer `S` (`FormSpine`, `PartScore`, `SessionTopology`) compiler
 //! backed by the pure functional `.mz` evaluator and qualified module loader.
 
-use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
-use crate::eval::{
-    ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
-    PatternNote, PatternVal, Value, record_to_sample_zone,
-    resolve_param_idx,
-};
 use crate::binding::{
     BindIssue, Binding, DeclKind, DepGraph, FreeVars, ModuleInput, Needs, NodeKey, PartRole,
     Scopes, UseEdge, nearest, value_kind,
 };
+use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
+use crate::eval::{
+    ClosureBody, CurveInterp, CurveVal, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal,
+    PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
+};
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
+use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
-};
-use crate::perf_meta::{
-    CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
@@ -27,10 +24,9 @@ use muz_syntax::*;
 use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, ChordSpec, DefId,
     DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
-    GateDecl as TypeGateDecl, KeySignature, LocalTonalScope, Meter, NodeId, ParamIdx,
-    PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick, Seconds, SectionSpine, SendRoute,
-    SessionTopology, SourceLocation, StrumDirection, TempoCurve, TickSpan, TrackBinding,
-    VoiceMode,
+    GateDecl as TypeGateDecl, KeySignature, LocalTonalScope, Meter, NodeId, PICKUP_SECTION,
+    PICKUP_SECTION_ID, ParamIdx, ScoreTick, Seconds, SectionSpine, SendRoute, SessionTopology,
+    SourceLocation, StrumDirection, TempoCurve, TickSpan, TrackBinding, VoiceMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -686,18 +682,14 @@ fn bind_imports(eval: &mut Evaluator, scopes: &Scopes, mod_key: &str, only: Opti
     };
     for (name, binding) in &scope.names {
         let value = match binding {
-            Binding::Import { origin } if only.is_none_or(|o| o == origin) => eval
-                .modules
-                .get(origin)
-                .and_then(|m| m.get(name))
-                .cloned(),
+            Binding::Import { origin } if only.is_none_or(|o| o == origin) => {
+                eval.modules.get(origin).and_then(|m| m.get(name)).cloned()
+            }
             Binding::Own {
                 kind: DeclKind::Alias,
                 target: Some(target),
                 ..
-            } if only.is_none_or(|o| o == target) => {
-                Some(module_alias_value(eval, scopes, target))
-            }
+            } if only.is_none_or(|o| o == target) => Some(module_alias_value(eval, scopes, target)),
             _ => None,
         };
         if let Some(v) = value {
@@ -774,9 +766,15 @@ fn bar_in_section(spine: &FormSpine, part: &str, tick: ScoreTick) -> Option<(Str
 fn bar_counted_in(spine: &FormSpine, part: &str, sec: &SectionSpine, tick: ScoreTick) -> u32 {
     let bars = spine.part_bars(part, sec);
     let fallback = Meter { beats: 4, unit: 4 };
-    BarLines::of_place(spine, part, sec.span.start, sec.span.end, bars.first().map_or(fallback, |b| b.meter))
-        .index_of(tick)
-        .max(0) as u32
+    BarLines::of_place(
+        spine,
+        part,
+        sec.span.start,
+        sec.span.end,
+        bars.first().map_or(fallback, |b| b.meter),
+    )
+    .index_of(tick)
+    .max(0) as u32
         + 1
 }
 
@@ -1461,7 +1459,9 @@ fn compile_pass(
                     for o in &m.overrides {
                         let target = o.section.display_key();
                         let item = match (o.at_bar, &o.at_offset) {
-                            (Some(bar), _) => format!("the meter change at bar {bar} of `{target}`"),
+                            (Some(bar), _) => {
+                                format!("the meter change at bar {bar} of `{target}`")
+                            }
                             (None, Some(_)) => continue,
                             (None, None) => format!("the meter of `{target}`"),
                         };
@@ -1595,14 +1595,15 @@ fn compile_pass(
     }
     // Only part of the project is loaded when one file is compiled beside its
     // `spine.mz`; a sibling file may declare what this one refers to.
-    let partial_project = spine_index.is_some() && !target_path.is_dir() && target_path != spine_path;
+    let partial_project =
+        spine_index.is_some() && !target_path.is_dir() && target_path != spine_path;
     let module_inputs: Vec<ModuleInput<'_>> = analyses
         .iter()
         .enumerate()
         .map(|(i, (_, analysis))| {
             let is_project = !library.contains(&module_keys[i]);
-            let sees_spine = spine_index
-                .is_some_and(|si| is_project && si < i && !spine_deps.contains(&i));
+            let sees_spine =
+                spine_index.is_some_and(|si| is_project && si < i && !spine_deps.contains(&i));
             ModuleInput {
                 key: module_keys[i].clone(),
                 items: &analysis.ast.items,
@@ -1777,10 +1778,8 @@ fn compile_pass(
                     }
                 }
                 Item::Patch(pd) => {
-                    let (mod_consts, mod_extern) = extract_patch_extern_data(
-                        eval.modules.get(&mod_key),
-                        &BTreeMap::new(),
-                    );
+                    let (mod_consts, mod_extern) =
+                        extract_patch_extern_data(eval.modules.get(&mod_key), &BTreeMap::new());
                     let mut patch_diags = Vec::new();
                     let compiled = compile_patch_with_extern(
                         &mod_key,
@@ -2310,7 +2309,10 @@ fn compile_pass(
         };
         let line = sources.get(Path::new(mod_key)).map_or(0, |src| {
             let end = (chk.span.start as usize).min(src.len());
-            1 + src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() as u32
+            1 + src.as_bytes()[..end]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count() as u32
         });
         let location = SourceLocation {
             file: mod_key.clone(),
@@ -2406,7 +2408,12 @@ fn compile_pass(
             .collect(),
         tracks: topology.tracks.iter().map(|t| t.track_id.clone()).collect(),
         buses: topology.buses.iter().map(|b| b.bus_id.clone()).collect(),
-        sections: topology.spine.sections.iter().map(|s| s.id.clone()).collect(),
+        sections: topology
+            .spine
+            .sections
+            .iter()
+            .map(|s| s.id.clone())
+            .collect(),
     };
     for (mod_key, chk) in &check_decls {
         let CheckKind::Rules { target, rules } = &chk.kind else {
@@ -2674,7 +2681,11 @@ fn section_name(id: &str) -> &str {
 }
 
 /// Meter written for the whole of one section occurrence, if any.
-fn section_wide_meter(meter_decl: Option<&(String, MeterDecl)>, id: &str, name: &str) -> Option<Meter> {
+fn section_wide_meter(
+    meter_decl: Option<&(String, MeterDecl)>,
+    id: &str,
+    name: &str,
+) -> Option<Meter> {
     let (_, m) = meter_decl?;
     let section_wide: Vec<&MeterOverride> = m
         .overrides
@@ -2816,7 +2827,10 @@ enum DefaultTempo {
     Curve(TempoCurve),
     /// `tempo ramp(a -> b)`: one straight ramp from the start of the form to
     /// its end, not one per section.
-    Ramp { start_bpm: f64, end_bpm: f64 },
+    Ramp {
+        start_bpm: f64,
+        end_bpm: f64,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2895,9 +2909,15 @@ fn build_form_spine(
         if pickup.is_some()
             && let Some(sink) = &mut issues
             && let Some((form_file, form)) = form_decl
-            && let Some(entry) = form.entries.iter().find(|e| e.section.name == PICKUP_SECTION)
+            && let Some(entry) = form
+                .entries
+                .iter()
+                .find(|e| e.section.name == PICKUP_SECTION)
         {
-            push_unique(sink, BindIssue::PickupSectionClash.diagnostic(form_file, entry.span));
+            push_unique(
+                sink,
+                BindIssue::PickupSectionClash.diagnostic(form_file, entry.span),
+            );
         }
     }
 
@@ -2920,8 +2940,16 @@ fn build_form_spine(
     let mut cursor = pickup.map_or(ScoreTick::ZERO, |(t, _)| t);
     for ((name, count), id) in entries.iter().zip(ids) {
         let meter = section_wide_meter(meter_decl, &id, name).unwrap_or(default_meter);
-        let (meter, meter_changes, end) =
-            layout_section_bars(&id, name, cursor, *count, meter, meter_decl, eval, &mut issues);
+        let (meter, meter_changes, end) = layout_section_bars(
+            &id,
+            name,
+            cursor,
+            *count,
+            meter,
+            meter_decl,
+            eval,
+            &mut issues,
+        );
         sections.push(SectionSpine {
             id,
             span: TickSpan { start: cursor, end },
@@ -3134,7 +3162,12 @@ fn lower_harmony_for_bars(
                             other => {
                                 let expected = "a chord symbol or a list of chord symbols";
                                 spine_type_issue(
-                                    "harmony", expected, other, mod_key, expr.span, &mut issues,
+                                    "harmony",
+                                    expected,
+                                    other,
+                                    mod_key,
+                                    expr.span,
+                                    &mut issues,
                                 );
                                 continue;
                             }
@@ -3186,7 +3219,10 @@ fn warn_lyric_mismatch(
     let found = if mismatch.at >= lowered.end
         && let Some(sec) = spine.section_at(last_of_place)
     {
-        Some((sec.id.clone(), bar_counted_in(spine, part_id, sec, mismatch.at)))
+        Some((
+            sec.id.clone(),
+            bar_counted_in(spine, part_id, sec, mismatch.at),
+        ))
     } else {
         bar_in_section(spine, part_id, mismatch.at)
     };
@@ -3839,12 +3875,12 @@ fn build_session_topology(
     //    deciding whether a `kit(...)` track can stay on the fast `KitKernel` path or must
     //    desugar to per-pad chains (`<track>.<pad>`).
     let mut track_inst_eval: Vec<DeviceVal> = Vec::with_capacity(track_decls.len());
-    let mut track_vocal_opts: Vec<Option<VocalSynthOptions>> = Vec::with_capacity(track_decls.len());
+    let mut track_vocal_opts: Vec<Option<VocalSynthOptions>> =
+        Vec::with_capacity(track_decls.len());
     let mut track_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> =
         Vec::with_capacity(track_decls.len());
     let mut track_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(track_decls.len());
-    let mut bus_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> =
-        Vec::with_capacity(bus_decls.len());
+    let mut bus_inserts_eval: Vec<Vec<(DeviceVal, ByteSpan)>> = Vec::with_capacity(bus_decls.len());
     let mut bus_sends_eval: Vec<Vec<SendRoute>> = Vec::with_capacity(bus_decls.len());
     let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
     let mut all_sidechain_targets: BTreeSet<String> = BTreeSet::new();
@@ -3953,7 +3989,10 @@ fn build_session_topology(
     let mut pad_keys: BTreeSet<String> = BTreeSet::new();
     let mut bus_out_nodes: BTreeMap<String, NodeId> = bus_nodes.clone();
     let mut pending_sidechains: Vec<(NodeId, String, f32, String, ByteSpan)> = Vec::new();
-    let track_names: BTreeSet<String> = track_decls.iter().map(|(_, t)| t.name.name.clone()).collect();
+    let track_names: BTreeSet<String> = track_decls
+        .iter()
+        .map(|(_, t)| t.name.name.clone())
+        .collect();
     let mut automated_sends: BTreeSet<(String, String)> = BTreeSet::new();
     for (_, auto) in automate_decls {
         let full_path: Vec<&str> = auto.target_path.iter().map(|i| i.name.as_str()).collect();
@@ -4078,8 +4117,10 @@ fn build_session_topology(
                         }
                     }
                 };
-                track_inst_aliases
-                    .insert(format!("{pad_key}.{}", pad_inst_val.short_name), pad_inst_id);
+                track_inst_aliases.insert(
+                    format!("{pad_key}.{}", pad_inst_val.short_name),
+                    pad_inst_id,
+                );
                 let pad_vm = pad_inst_val.voice_mode.clone().unwrap_or(VoiceMode::Poly);
                 let (mut pad_inst_dev, pad_sc) =
                     pad_inst_val.into_instance(pad_inst_id, format!("{pad_key}.instrument"));
@@ -4347,10 +4388,8 @@ fn build_session_topology(
 
     // Lower explicit buses (post-insert fader + single gain_db application + bus sends)
     let mut explicit_buses: BTreeSet<String> = BTreeSet::new();
-    for (((mk, b), fx_vals_all), extra_bus_sends) in bus_decls
-        .iter()
-        .zip(bus_inserts_eval)
-        .zip(bus_sends_eval)
+    for (((mk, b), fx_vals_all), extra_bus_sends) in
+        bus_decls.iter().zip(bus_inserts_eval).zip(bus_sends_eval)
     {
         explicit_buses.insert(b.name.name.clone());
         let bus_in_nid = bus_nodes[&b.name.name];
@@ -4649,7 +4688,11 @@ fn build_session_topology(
             let mut hint = if available.is_empty() {
                 String::new()
             } else {
-                format!("; available targets under `{}`: {}", full_path[0], available.join(", "))
+                format!(
+                    "; available targets under `{}`: {}",
+                    full_path[0],
+                    available.join(", ")
+                )
             };
             // Devices inside a rack are not graph nodes, so their ids are not
             // targets; say so rather than leave the id looking misspelled.
@@ -4754,7 +4797,8 @@ fn build_session_topology(
                                     found: "a non-finite number",
                                 },
                                 Err(msg) => {
-                                    diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                                    diagnostics
+                                        .push(eval.error_diagnostic("E0302", mk, expr.span, msg));
                                     return None;
                                 }
                             }
@@ -4859,7 +4903,10 @@ fn build_session_topology(
                     let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
                         Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
                     } else {
-                        let v = Value::Num { value: y, dim: c.y_dim };
+                        let v = Value::Num {
+                            value: y,
+                            dim: c.y_dim,
+                        };
                         eval.automation_value(&dev.spec, param, param_name, alias, &v)
                     };
                     match value {
@@ -4876,7 +4923,12 @@ fn build_session_topology(
                             break;
                         }
                         Err(msg) => {
-                            diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                            diagnostics.push(eval.error_diagnostic(
+                                "E0302",
+                                mk,
+                                curve_expr.span,
+                                msg,
+                            ));
                             failed = true;
                             break;
                         }
@@ -5137,7 +5189,11 @@ fn automation_windows(
 }
 
 /// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
-fn automation_diagnostic(kind: crate::eval::EvalErrorKind, file: &str, span: ByteSpan) -> Diagnostic {
+fn automation_diagnostic(
+    kind: crate::eval::EvalErrorKind,
+    file: &str,
+    span: ByteSpan,
+) -> Diagnostic {
     Diagnostic {
         code: kind.code().unwrap_or("E0302").to_owned(),
         severity: DiagnosticSeverity::Error,
@@ -5205,7 +5261,9 @@ fn parse_mute_windows(val: &Value) -> Result<Vec<MuteWindow>, String> {
                 return Ok(Vec::new());
             }
             // Disambiguate `(start, end)` pair of numbers vs list of window records/pairs.
-            if xs.len() == 2 && matches!(xs[0], Value::Num { .. }) && matches!(xs[1], Value::Num { .. })
+            if xs.len() == 2
+                && matches!(xs[0], Value::Num { .. })
+                && matches!(xs[1], Value::Num { .. })
             {
                 return Ok(vec![parse_one_mute_window(val)?]);
             }
@@ -5609,7 +5667,11 @@ fn parse_send_routes(val: Value) -> Vec<SendRoute> {
         Value::List(xs) => {
             for x in xs.iter() {
                 if let Value::Record(r) = x {
-                    if let Some(bus_id) = r.get("bus").or_else(|| r.get("bus_id")).and_then(Value::as_str) {
+                    if let Some(bus_id) = r
+                        .get("bus")
+                        .or_else(|| r.get("bus_id"))
+                        .and_then(Value::as_str)
+                    {
                         let gain_db = r
                             .get("gain_db")
                             .or_else(|| r.get("gain"))
@@ -5692,8 +5754,12 @@ track vocal = lead_vox -> vocal.synth(
 
         let verse_span = ws.topology.spine.sections[0].span;
         let chorus_span = ws.topology.spine.sections[1].span;
-        let verse_vm = ws.section_voice_mode_at("lead_vox", verse_span.start).unwrap();
-        let chorus_vm = ws.section_voice_mode_at("lead_vox", chorus_span.start).unwrap();
+        let verse_vm = ws
+            .section_voice_mode_at("lead_vox", verse_span.start)
+            .unwrap();
+        let chorus_vm = ws
+            .section_voice_mode_at("lead_vox", chorus_span.start)
+            .unwrap();
         assert_eq!(
             verse_vm.voice_mode,
             VoiceMode::Vocal {
@@ -5714,7 +5780,10 @@ track vocal = lead_vox -> vocal.synth(
         assert!((chorus_vm.synth_opts.vibrato_depth_cents.unwrap() - 40.0).abs() < 1e-4);
 
         let inst_node = ws.topology.tracks[0].instrument_node.unwrap();
-        let dev_opts = ws.device_vocal_opts.get(&inst_node).expect("device vocal opts");
+        let dev_opts = ws
+            .device_vocal_opts
+            .get(&inst_node)
+            .expect("device vocal opts");
         assert_eq!(dev_opts.prompt_wav.as_deref(), Some("prompts/custom.wav"));
         assert_eq!(dev_opts.control_mode.as_deref(), Some("melody"));
         assert!((dev_opts.cfg.unwrap() - 4.2).abs() < 1e-4);
@@ -5753,7 +5822,10 @@ track vocal = lead_vox -> vocal.synth(my_opts) -> master
 "#;
         let ws = compile_source_str("synth_opts_test.mz", src).expect("should compile");
         let inst_node = ws.topology.tracks[0].instrument_node.unwrap();
-        let dev_opts = ws.device_vocal_opts.get(&inst_node).expect("device vocal opts");
+        let dev_opts = ws
+            .device_vocal_opts
+            .get(&inst_node)
+            .expect("device vocal opts");
         assert_eq!(dev_opts.prompt_wav.as_deref(), Some("prompts/record.wav"));
         assert_eq!(dev_opts.prompt_text.as_deref(), Some("ah oh"));
         assert_eq!(dev_opts.control_mode.as_deref(), Some("melody"));
@@ -5762,7 +5834,9 @@ track vocal = lead_vox -> vocal.synth(my_opts) -> master
         assert_eq!(dev_opts.seed, Some(123));
         assert!((dev_opts.phrase_gap_s.unwrap() - 0.7).abs() < 1e-6);
 
-        let sec_vm = ws.section_voice_mode_at("lead_vox", ScoreTick::ZERO).unwrap();
+        let sec_vm = ws
+            .section_voice_mode_at("lead_vox", ScoreTick::ZERO)
+            .unwrap();
         assert_eq!(sec_vm.synth_opts.seed, Some(456));
         assert_eq!(sec_vm.synth_opts.control_mode.as_deref(), Some("score"));
     }
@@ -5817,7 +5891,9 @@ track vocal = lead_vox -> vocal.synth() -> master
         assert!((bar1.synth_opts.vibrato_depth_cents.unwrap() - 28.0).abs() < 1e-4);
 
         // Bar 2 (bars 2..3 override)
-        let bar2 = ws.section_voice_mode_at("lead_vox", ScoreTick(bar)).unwrap();
+        let bar2 = ws
+            .section_voice_mode_at("lead_vox", ScoreTick(bar))
+            .unwrap();
         assert_eq!(bar2.voice_mode, bar1.voice_mode);
         assert_eq!(bar2.synth_opts.seed, Some(99));
         assert_eq!(bar2.synth_opts.control_mode.as_deref(), Some("score"));

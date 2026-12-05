@@ -8,9 +8,7 @@ use crate::engine::{DEFAULT_SAMPLE_RATE, build_vocal_synth_requests_for_track};
 use muz_perform::lower_part_performed;
 use muz_plugins::vocal_runner::{VocalBackend, VocalCache, plan_vocal_phrases_for_piece};
 use muz_score::{CompiledWorkspace, ScoreEvent, resolve_pitch};
-use muz_types::{
-    DeviceCategory, NodeId, ScoreTick, SessionTopology, VocalMode, VoiceMode,
-};
+use muz_types::{DeviceCategory, NodeId, ScoreTick, SessionTopology, VocalMode, VoiceMode};
 use std::collections::BTreeMap;
 
 /// Maximum characters displayed in the top-bar live lyric readout (matches v1).
@@ -156,9 +154,7 @@ impl DeskVocals {
     }
 
     pub fn track_by_node(&self, node_id: NodeId) -> Option<&DeskVocalTrack> {
-        self.tracks
-            .iter()
-            .find(|t| t.device_node == Some(node_id))
+        self.tracks.iter().find(|t| t.device_node == Some(node_id))
     }
 
     /// Return the formatted live lyric line at `tick` (lead-over-harmony priority:
@@ -177,7 +173,11 @@ impl DeskVocals {
     }
 
     /// Return the active syllable label on `track_idx` at `tick` (used for subtle emphasis).
-    pub fn active_syllable_at(&self, track_idx: usize, tick: ScoreTick) -> Option<&DeskSyllableLabel> {
+    pub fn active_syllable_at(
+        &self,
+        track_idx: usize,
+        tick: ScoreTick,
+    ) -> Option<&DeskSyllableLabel> {
         self.track_by_index(track_idx).and_then(|tr| {
             tr.syllables
                 .iter()
@@ -227,7 +227,9 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
         let Some(part) = ws.parts.get(part_id) else {
             continue;
         };
-        let dev = tr.instrument_node.and_then(|nid| dev_by_id.get(&nid).copied());
+        let dev = tr
+            .instrument_node
+            .and_then(|nid| dev_by_id.get(&nid).copied());
         let is_vocal_device = dev.is_some_and(|d| d.spec.category == DeviceCategory::VocalSynth);
         let has_part_syllables = !part.syllables.is_empty();
         if !is_vocal_device && !has_part_syllables {
@@ -291,9 +293,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 .events
                 .iter()
                 .filter(|ev| match ev {
-                    ScoreEvent::Voicing { at, .. } => {
-                        *at >= syl.span.start && *at < syl.span.end
-                    }
+                    ScoreEvent::Voicing { at, .. } => *at >= syl.span.start && *at < syl.span.end,
                 })
                 .count();
             syllables.push(DeskSyllableLabel {
@@ -471,7 +471,10 @@ mod tests {
         assert_eq!(sung("wa- ter falls be- -hind"), "water falls behind");
         assert_eq!(sung("hold the light"), "hold the light");
         assert_eq!(clip_lyric("short line", 44), "short line");
-        let clipped = clip_lyric("a very long sung lyric phrase that exceeds twenty chars", 20);
+        let clipped = clip_lyric(
+            "a very long sung lyric phrase that exceeds twenty chars",
+            20,
+        );
         assert!(clipped.ends_with('…'));
         assert!(clipped.chars().count() <= 20);
     }
@@ -528,9 +531,12 @@ track vocal = lead_vox -> vocal.synth() -> master
             .devices
             .iter()
             .find(|d| d.spec.category == DeviceCategory::VocalSynth);
-        let performed =
-            lower_part_performed(part, ws.part_performance.get("lead_vox"), &ws.topology.spine)
-                .unwrap();
+        let performed = lower_part_performed(
+            part,
+            ws.part_performance.get("lead_vox"),
+            &ws.topology.spine,
+        )
+        .unwrap();
         let (reqs, _) = muz_workspace::build_vocal_synth_requests_canonical(
             &ws,
             "lead_vox",
@@ -675,6 +681,10 @@ track vocal = lead_vox -> vocal.synth() -> master
             .unwrap();
         assert!(status.success(), "shared cache child test failed");
         let calls = std::fs::read_to_string(piece_dir.join("calls.log")).unwrap();
-        assert_eq!(calls.lines().count(), 1, "worker must only run once: {calls}");
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "worker must only run once: {calls}"
+        );
     }
 }

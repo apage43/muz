@@ -9,7 +9,9 @@ use muz_types::{Diagnostic, DiagnosticSeverity, ScoreTick, TickSpan};
 const HEAD: &str = "piece with_demo\nmeter 4/4\ntempo 120bpm\nform a:1 a:1 b:1\n";
 
 fn part_with(with: &str) -> String {
-    format!("{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with {with}\n}}\n")
+    format!(
+        "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with {with}\n}}\n"
+    )
 }
 
 /// `(code, message, source text under the span)` of every error.
@@ -85,10 +87,7 @@ fn modifier_arguments_are_checked_by_name_count_and_unit() {
         with_error("humanize(time = \"tight\")"),
         ("E0327".into(), item("humanize(time = \"tight\")"))
     );
-    assert_eq!(
-        with_error("roll(2.5)"),
-        ("E0347".into(), item("roll(2.5)"))
-    );
+    assert_eq!(with_error("roll(2.5)"), ("E0347".into(), item("roll(2.5)")));
     assert_eq!(
         with_error("strum(\"sideways\", 4ms)"),
         ("E0327".into(), item("strum(\"sideways\", 4ms)"))
@@ -125,7 +124,10 @@ fn out_of_range_values_are_errors_not_clamps() {
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].0, "E0335", "{found:#?}");
     let (_, message, _) = errors(&part_with("swing(162%)")).remove(0);
-    assert_eq!(message, "`swing` `ratio` must be between 0 and 1, found 1.62");
+    assert_eq!(
+        message,
+        "`swing` `ratio` must be between 0 and 1, found 1.62"
+    );
 }
 
 #[test]
@@ -171,7 +173,12 @@ fn a_built_in_modifier_name_wins_in_with_position() {
     let src = format!(
         "{HEAD}fn tight() = humanize(time = 3ms, vel = 4%)\npart lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with tight()\n}}\n"
     );
-    assert_eq!(compile(&src).part_performance["lead"].scopes[0].modifiers.len(), 1);
+    assert_eq!(
+        compile(&src).part_performance["lead"].scopes[0]
+            .modifiers
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -194,7 +201,10 @@ fn each_clause_is_scoped_to_its_declaration_and_occurrence() {
     );
     let ws = compile(&src);
     let perf = &ws.part_performance["lead"];
-    assert!(perf.modifiers.is_empty(), "nothing applies to the whole part");
+    assert!(
+        perf.modifiers.is_empty(),
+        "nothing applies to the whole part"
+    );
     let bar = 4 * muz_types::CANONICAL_PPQ;
     let span = |from: i64, to: i64| TickSpan {
         start: ScoreTick(from * bar),
@@ -248,7 +258,11 @@ fn shipped_examples_carry_each_with_clause_once_per_occurrence() {
         let ws = compile_target(std::path::Path::new(&path)).unwrap_or_else(|d| panic!("{d:#?}"));
         let perf = &ws.part_performance[part];
         assert!(perf.modifiers.is_empty(), "{file}");
-        assert_eq!(perf.scopes.len(), humanizes, "{file}: one scope per occurrence");
+        assert_eq!(
+            perf.scopes.len(),
+            humanizes,
+            "{file}: one scope per occurrence"
+        );
         for (i, scope) in perf.scopes.iter().enumerate() {
             let count = scope
                 .modifiers
@@ -289,7 +303,10 @@ fn automation_ramp_shapes_lower_to_breakpoints() {
         lowered("step"),
         (
             false,
-            vec![(ScoreTick(0), 200.0, false), (ScoreTick(bar), 1000.0, false)]
+            vec![
+                (ScoreTick(0), 200.0, false),
+                (ScoreTick(bar), 1000.0, false)
+            ]
         )
     );
 }
@@ -302,7 +319,8 @@ fn an_undefined_or_empty_automation_curve_is_an_error() {
         (found[0].0.clone(), found[0].2.clone())
     };
     // A misspelled curve function must not pass as "no automation".
-    let (code, at) = one("automate t.instrument.cutoff_hz = no_such_function([[0, 0.0], [4, -12.0]])");
+    let (code, at) =
+        one("automate t.instrument.cutoff_hz = no_such_function([[0, 0.0], [4, -12.0]])");
     assert_eq!(code, "E0321");
     assert_eq!(at, "no_such_function([[0, 0.0], [4, -12.0]])");
 
@@ -333,7 +351,8 @@ fn a_malformed_curve_is_an_error_not_a_silent_default() {
         (found[0].0.clone(), found[0].1.clone())
     };
     // A misspelled interpolation used to fall back to `linear`.
-    let (code, message) = one("automate t.instrument.cutoff_hz = curve([[0, 200], [4, 900]], \"smoth\")");
+    let (code, message) =
+        one("automate t.instrument.cutoff_hz = curve([[0, 200], [4, 900]], \"smoth\")");
     assert_eq!(code, "E0327");
     assert!(message.contains("interp"), "{message}");
     // A point that is not a pair of numbers used to be skipped or read as zero.
@@ -372,7 +391,10 @@ fn automation_covers_every_occurrence_or_the_whole_form() {
             .collect()
     };
     // No section: one ramp across the whole three-bar form, not the first section only.
-    assert_eq!(spans("automate t.instrument.cutoff_hz: 200Hz -> 1kHz"), [(0, 3)]);
+    assert_eq!(
+        spans("automate t.instrument.cutoff_hz: 200Hz -> 1kHz"),
+        [(0, 3)]
+    );
     // A curve in a recurring section runs in each occurrence, like a ramp does.
     assert_eq!(
         spans("automate t.instrument.cutoff_hz in a = curve([[0beats, 200Hz], [2beats, 1kHz]])"),
@@ -383,7 +405,10 @@ fn automation_covers_every_occurrence_or_the_whole_form() {
     ));
     let second = &curve.topology.automations[1];
     assert_eq!(second.span.start, ScoreTick(bar));
-    assert_eq!(second.span.end, ScoreTick(bar + 2 * muz_types::CANONICAL_PPQ));
+    assert_eq!(
+        second.span.end,
+        ScoreTick(bar + 2 * muz_types::CANONICAL_PPQ)
+    );
 }
 
 #[test]
@@ -393,7 +418,10 @@ fn automation_breakpoints_may_lie_past_the_end_of_the_form() {
         "automate t.instrument.cutoff_hz = curve([[0beats, 1kHz], [12beats, 1kHz], [16beats, 200Hz]])",
     ));
     let a = &ws.topology.automations[0];
-    assert_eq!(a.waypoints.last().unwrap().0, ScoreTick(16 * muz_types::CANONICAL_PPQ));
+    assert_eq!(
+        a.waypoints.last().unwrap().0,
+        ScoreTick(16 * muz_types::CANONICAL_PPQ)
+    );
     assert_eq!(a.span.end, ScoreTick(16 * muz_types::CANONICAL_PPQ));
 }
 

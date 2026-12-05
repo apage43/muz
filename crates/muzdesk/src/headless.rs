@@ -122,7 +122,10 @@ pub(crate) fn render_check_png_with(
     if let Some(sc) = opts.scene.as_deref() {
         if !scenes::apply_scene(&mut render_state, sc) {
             let names: Vec<&str> = scenes::SCENES.iter().map(|(n, _)| *n).collect();
-            bail!("unknown desk scene `{sc}`; valid scenes: {}", names.join(", "));
+            bail!(
+                "unknown desk scene `{sc}`; valid scenes: {}",
+                names.join(", ")
+            );
         }
     } else {
         render_state.sync_live_bindings();
@@ -212,16 +215,20 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     // 2. Seek + SetLoop -> verify loop wraps cleanly back to loop_start
     let loop_start = initial_tick;
     let loop_end = ScoreTick(initial_tick.0 + CANONICAL_PPQ / 2);
-    let loop_start_frame =
-        (ws.topology.spine.ticks_to_seconds(loop_start).0 * DEFAULT_SAMPLE_RATE as f64).round() as u64;
-    let loop_end_frame =
-        (ws.topology.spine.ticks_to_seconds(loop_end).0 * DEFAULT_SAMPLE_RATE as f64).round() as u64;
+    let loop_start_frame = (ws.topology.spine.ticks_to_seconds(loop_start).0
+        * DEFAULT_SAMPLE_RATE as f64)
+        .round() as u64;
+    let loop_end_frame = (ws.topology.spine.ticks_to_seconds(loop_end).0
+        * DEFAULT_SAMPLE_RATE as f64)
+        .round() as u64;
     engine.send(EngineCmd::SetLoop(Some(TickSpan {
         start: loop_start,
         end: loop_end,
     })));
     engine.send(EngineCmd::SetLooping(true));
-    engine.send(EngineCmd::SeekTick(ScoreTick(loop_end.0 - CANONICAL_PPQ / 16)));
+    engine.send(EngineCmd::SeekTick(ScoreTick(
+        loop_end.0 - CANONICAL_PPQ / 16,
+    )));
     let mut saw_near_end = false;
     let mut loop_wrapped = false;
     let wrap_deadline = Instant::now() + Duration::from_secs(3);
@@ -311,7 +318,10 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     };
     store.stage_change(&param_change)?;
     let rev1 = store.apply_staged_change(&param_ulid, 1, None)?;
-    ensure!(rev1 == rev0 + 1, "CAS ParamOverrideOp did not increment revision");
+    ensure!(
+        rev1 == rev0 + 1,
+        "CAS ParamOverrideOp did not increment revision"
+    );
 
     let digest1 = compute_mz_tree_digest(&tmp_dir)?;
     let score_ulid = generate_ulid();
@@ -385,9 +395,15 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     std::thread::sleep(Duration::from_millis(25));
     engine.send(EngineCmd::SwitchAbx(AbxSide::X));
     std::thread::sleep(Duration::from_millis(25));
-    let abx_peak = engine.telemetry().master_peak_l.max(engine.telemetry().master_peak_r);
+    let abx_peak = engine
+        .telemetry()
+        .master_peak_l
+        .max(engine.telemetry().master_peak_r);
     let abx_switched = abx_peak > 1e-4;
-    ensure!(abx_switched, "A/B/X BouncePlayer produced silent output on NullSink");
+    ensure!(
+        abx_switched,
+        "A/B/X BouncePlayer produced silent output on NullSink"
+    );
 
     let snd_fd_count = count_dev_snd_fds();
     engine.shutdown();

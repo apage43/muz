@@ -36,7 +36,10 @@ fn ramps_that_meet_at_a_boundary_do_not_cancel_each_other() {
         let node = topo.automations[0].target_node;
         let schedule = GestureSchedule::new(&topo.automations, &topo.spine, RATE);
         // One bar is 2 s; the second ramp is half-way at 3 s.
-        assert!((chased(&schedule, node, 1000) - 500.0).abs() < 1e-3, "{lines:?}");
+        assert!(
+            (chased(&schedule, node, 1000) - 500.0).abs() < 1e-3,
+            "{lines:?}"
+        );
         let mid = chased(&schedule, node, 3000);
         assert!((mid - 650.0).abs() < 1e-3, "{lines:?}: {mid}");
 
@@ -99,7 +102,13 @@ fn a_push_before_the_start_is_refused_with_the_modifier_span() {
         "{err:?}"
     );
     assert!(
-        matches!(err.cause(), PerformError::OnsetBeforeStart { modifier: "displace", .. }),
+        matches!(
+            err.cause(),
+            PerformError::OnsetBeforeStart {
+                modifier: "displace",
+                ..
+            }
+        ),
         "{err:?}"
     );
     let found = performance_diagnostics(&ws);

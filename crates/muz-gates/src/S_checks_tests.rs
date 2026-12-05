@@ -288,9 +288,18 @@ fn every_acoustic_rule_honours_floor_ceiling_and_window() {
             (GateBound::at_most(value - 0.5), GateSeverity::Fail),
             (GateBound::at_least(value - 0.5), GateSeverity::Pass),
             (GateBound::at_least(value + 0.5), GateSeverity::Fail),
-            (GateBound::window(value - 0.5, value + 0.5), GateSeverity::Pass),
-            (GateBound::window(value + 0.5, value + 1.0), GateSeverity::Fail),
-            (GateBound::window(value - 1.0, value - 0.5), GateSeverity::Fail),
+            (
+                GateBound::window(value - 0.5, value + 0.5),
+                GateSeverity::Pass,
+            ),
+            (
+                GateBound::window(value + 0.5, value + 1.0),
+                GateSeverity::Fail,
+            ),
+            (
+                GateBound::window(value - 1.0, value - 0.5),
+                GateSeverity::Fail,
+            ),
         ];
         for (bound, expected) in cases {
             let decls = [GateDecl::new("master", vec![any_scope(make, bound)])];
@@ -467,8 +476,14 @@ fn acoustic_rules_run_on_buses_and_fail_on_targets_without_a_signal() {
         }]
     };
     let mut piece = Piece::new(&[(0.0, 1.0, 60.0)], synth());
-    piece.topology.tracks.push(track("pad_a", Some("pad"), None));
-    piece.topology.tracks.push(track("pad_b", Some("pad"), None));
+    piece
+        .topology
+        .tracks
+        .push(track("pad_a", Some("pad"), None));
+    piece
+        .topology
+        .tracks
+        .push(track("pad_b", Some("pad"), None));
     piece.topology.buses.push(bus("dry_bus", 92));
     piece.topology.gates = vec![
         GateDecl::new("mix_bus", ceiling()),
@@ -619,7 +634,10 @@ fn overrun_measures_held_notes_against_their_zone_recordings() {
         (0.0, Some(0.0), GateSeverity::Pass)
     );
 
-    let held = run(&[(0.0, 1.0, 60.0), (2.0, 2.0, 60.0), (5.0, 1.0, 72.0)], whole());
+    let held = run(
+        &[(0.0, 1.0, 60.0), (2.0, 2.0, 60.0), (5.0, 1.0, 72.0)],
+        whole(),
+    );
     assert_eq!((held.value, held.severity), (2.0, GateSeverity::Fail));
     let Some(GateDetail::Notes(notes)) = &held.detail else {
         panic!("no notes named: {held:?}");
@@ -634,15 +652,24 @@ fn overrun_measures_held_notes_against_their_zone_recordings() {
     let mut late = zone("tone.wav", 0, 127);
     late.offset_s = 0.5;
     late.end_s = Some(4.0);
-    assert_eq!(run(&[(0.0, 1.0, 60.0)], vec![late]).severity, GateSeverity::Fail);
+    assert_eq!(
+        run(&[(0.0, 1.0, 60.0)], vec![late]).severity,
+        GateSeverity::Fail
+    );
 
     // Looped and one-shot zones never run out.
     let mut looped = zone("tone.wav", 0, 127);
     looped.loop_bounds_s = Some((0.2, 0.8));
-    assert_eq!(run(&[(0.0, 4.0, 60.0)], vec![looped]).severity, GateSeverity::Pass);
+    assert_eq!(
+        run(&[(0.0, 4.0, 60.0)], vec![looped]).severity,
+        GateSeverity::Pass
+    );
     let mut one_shot = zone("tone.wav", 0, 127);
     one_shot.one_shot = true;
-    assert_eq!(run(&[(0.0, 4.0, 60.0)], vec![one_shot]).severity, GateSeverity::Pass);
+    assert_eq!(
+        run(&[(0.0, 4.0, 60.0)], vec![one_shot]).severity,
+        GateSeverity::Pass
+    );
 
     // A sample whose length cannot be read is reported, not assumed to fit.
     let missing = run(&[(0.0, 4.0, 60.0)], vec![zone("absent.wav", 0, 127)]);
@@ -695,7 +722,12 @@ fn overrun_follows_a_glide_through_the_same_recording() {
 fn notes_outside_every_sampler_zone_are_reported() {
     let zones = || vec![zone("a.wav", 36, 47), zone("b.wav", 60, 71)];
     let sampler = || device(1, "keys_trk.instrument", "sampler.zones", zones());
-    let notes = [(0.0, 1.0, 40.0), (1.0, 1.0, 50.0), (2.0, 1.0, 65.0), (3.0, 1.0, 72.0)];
+    let notes = [
+        (0.0, 1.0, 40.0),
+        (1.0, 1.0, 50.0),
+        (2.0, 1.0, 65.0),
+        (3.0, 1.0, 72.0),
+    ];
 
     // Undeclared: a warning names the track and the uncovered pitches.
     let piece = Piece::new(&notes, sampler());
@@ -808,7 +840,11 @@ fn assertions_become_metrics_with_location_and_operands() {
     assert_eq!(message.as_deref(), Some("a must exceed b"));
     let comparison = comparison.as_ref().unwrap();
     assert_eq!(
-        (comparison.op, comparison.lhs.as_str(), comparison.rhs.as_str()),
+        (
+            comparison.op,
+            comparison.lhs.as_str(),
+            comparison.rhs.as_str()
+        ),
         (GateCompareOp::Gt, "4", "5")
     );
 
@@ -862,9 +898,14 @@ fn metrics_carry_the_location_of_their_rule() {
     assert_eq!(find(&acoustic, "true_peak", "keys").location, Some(at(30)));
 
     // A metric without location or detail keeps the JSON shape it always had.
-    let json = serde_json::to_value(metric("lra", "master", None, 1.0, None, GateSeverity::Pass))
-        .unwrap();
-    let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+    let json =
+        serde_json::to_value(metric("lra", "master", None, 1.0, None, GateSeverity::Pass)).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     assert_eq!(
         keys,

@@ -1,13 +1,13 @@
 //! Pure functional evaluator for `.mz` expressions, qualified modules, first-class
 //! `Pattern` / `Device` / `Curve` / `Ir` / `Modifier` values, and built-in libraries.
 
+use crate::PitchSpec;
 use crate::audio_inspect::{detect_audio_onsets, read_audio_info};
+use crate::binding::{BindIssue, value_kind};
 use crate::compiler::{VocalSynthOptions, apply_vocal_synth_kv};
 use crate::perf_meta::{
     ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
 };
-use crate::PitchSpec;
-use crate::binding::{BindIssue, value_kind};
 use crate::score_lower::{
     ScoreFrame, ScoreIssueKind, drum_lane_midi, drum_steps_fit, is_articulation,
     unknown_annotation, unknown_drum_lane,
@@ -18,11 +18,11 @@ use muz_sema::{
 };
 use muz_syntax::*;
 use muz_types::{
-    ByteSpan, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec, Diagnostic,
-    DiagnosticSeverity, FormSpine,
-    KitSpec, KitVoiceSource, KitVoiceSpec, Meter, NodeId, ParamIdx, ParamSpec, ProceduralIrSpec,
-    RackBranchSpec, RackModSource, RackModSpec, RackModTarget, RackSpec, SampleZoneSpec,
-    ScoreTick, Seconds, SendRoute, SfzProgramOptions, StrumDirection, VoiceMode, WarpMode,
+    ByteSpan, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec, DeviceSpec,
+    Diagnostic, DiagnosticSeverity, FormSpine, KitSpec, KitVoiceSource, KitVoiceSpec, Meter,
+    NodeId, ParamIdx, ParamSpec, ProceduralIrSpec, RackBranchSpec, RackModSource, RackModSpec,
+    RackModTarget, RackSpec, SampleZoneSpec, ScoreTick, Seconds, SendRoute, SfzProgramOptions,
+    StrumDirection, VoiceMode, WarpMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -267,7 +267,13 @@ fn annotation_mismatch(name: &str, ty: Option<&TypeRef>, value: &Value) -> Optio
         ("Fn", v) => matches!(v, Value::Closure(_) | Value::PatchRef { .. }),
         ("Int", v) => matches!(v, Value::Num { value, dim: DimHint::None } if value.fract() == 0.0),
         ("Float" | "Number" | "Scalar", v) => {
-            matches!(v, Value::Num { dim: DimHint::None | DimHint::Ratio, .. })
+            matches!(
+                v,
+                Value::Num {
+                    dim: DimHint::None | DimHint::Ratio,
+                    ..
+                }
+            )
         }
         ("Pitch", Value::Str(s)) => parse_scientific_pitch(s).is_some(),
         (other, v) => match dim_of_type(other) {
@@ -457,10 +463,7 @@ impl PatternNote {
                 ExpressCurve::Piecewise(pts) => Value::list(
                     pts.iter()
                         .map(|(t, y)| {
-                            Value::list(vec![
-                                Value::num(*t as f64),
-                                Value::num(*y as f64),
-                            ])
+                            Value::list(vec![Value::num(*t as f64), Value::num(*y as f64)])
                         })
                         .collect(),
                 ),
@@ -535,12 +538,13 @@ impl PatternNote {
                 candidates: nearest_names(field, NOTE_FIELDS.iter().copied()),
             });
         }
-        let wrong_kind = |field: &str, expected: &'static str, found: &Value| EvalErrorKind::ArgumentType {
-            callee: callee.to_owned(),
-            name: field.to_owned(),
-            expected,
-            found: found.type_name(),
-        };
+        let wrong_kind =
+            |field: &str, expected: &'static str, found: &Value| EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: field.to_owned(),
+                expected,
+                found: found.type_name(),
+            };
         // A number of one of `dims` (or plain), read as is.
         let number = |field: &str, v: &Value, dims: &[DimHint], expected: &'static str| match v {
             Value::Num { value, dim } if *dim == DimHint::None || dims.contains(dim) => Ok(*value),
@@ -568,7 +572,12 @@ impl PatternNote {
         if let Some(v) = given("pitch") {
             let midi = match v {
                 Value::Str(s) => parse_scientific_pitch(s),
-                v => Some(number("pitch", v, &[DimHint::Pitch], "a pitch or a MIDI note number")?),
+                v => Some(number(
+                    "pitch",
+                    v,
+                    &[DimHint::Pitch],
+                    "a pitch or a MIDI note number",
+                )?),
             };
             let Some(midi) = midi else {
                 return Err(wrong_kind("pitch", "a pitch or a MIDI note number", v));
@@ -577,12 +586,22 @@ impl PatternNote {
         }
         for field in ["velocity", "vel"] {
             if let Some(v) = given(field) {
-                let f = number(field, v, &[DimHint::Ratio], "a ratio (`%`) or a plain number")?;
+                let f = number(
+                    field,
+                    v,
+                    &[DimHint::Ratio],
+                    "a ratio (`%`) or a plain number",
+                )?;
                 out.velocity = (f as f32).clamp(0.0, 1.0);
             }
         }
         if let Some(v) = given("gate") {
-            let f = number("gate", v, &[DimHint::Ratio], "a ratio (`%`) or a plain number")?;
+            let f = number(
+                "gate",
+                v,
+                &[DimHint::Ratio],
+                "a ratio (`%`) or a plain number",
+            )?;
             out.gate = (f as f32).clamp(0.01, 2.0);
         }
         if let Some(v) = given("tags") {
@@ -638,10 +657,12 @@ impl PatternNote {
         }
         if let Some(v) = given("cc") {
             let pair = |item: &Value| match item {
-                Value::List(pair) if pair.len() == 2 => match (pair[0].as_f64(), pair[1].as_f64()) {
-                    (Some(c), Some(val)) => Some((c.clamp(0.0, 127.0) as u8, val as f32)),
-                    _ => None,
-                },
+                Value::List(pair) if pair.len() == 2 => {
+                    match (pair[0].as_f64(), pair[1].as_f64()) {
+                        (Some(c), Some(val)) => Some((c.clamp(0.0, 127.0) as u8, val as f32)),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             let Value::List(ccs) = v else {
@@ -649,11 +670,18 @@ impl PatternNote {
             };
             out.cc = ccs
                 .iter()
-                .map(|item| pair(item).ok_or_else(|| wrong_kind("cc", "a [controller, value] pair", item)))
+                .map(|item| {
+                    pair(item).ok_or_else(|| wrong_kind("cc", "a [controller, value] pair", item))
+                })
                 .collect::<Result<_, _>>()?;
         }
         if let Some(v) = given("bend") {
-            let f = number("bend", v, &[DimHint::Semitones], "an interval (`st`) or a plain number of semitones")?;
+            let f = number(
+                "bend",
+                v,
+                &[DimHint::Semitones],
+                "an interval (`st`) or a plain number of semitones",
+            )?;
             out.bend = if f.abs() > 1e-6 { Some(f as f32) } else { None };
         }
         if let Some(v) = rec.get("ks") {
@@ -761,7 +789,9 @@ impl KitPadVal {
             KitPadSourceVal::Device(d) if d.patch.is_some() => {
                 KitVoiceSource::Patch(Box::new(d.patch.clone().unwrap()))
             }
-            KitPadSourceVal::Device(d) if d.asset_path.is_some() && d.spec.type_id != "sampler.sfz" => {
+            KitPadSourceVal::Device(d)
+                if d.asset_path.is_some() && d.spec.type_id != "sampler.sfz" =>
+            {
                 KitVoiceSource::Sample(Box::new(SampleZoneSpec {
                     path: d.asset_path.clone().unwrap(),
                     root_midi: self.midi_note as f64,
@@ -819,7 +849,11 @@ impl DeviceVal {
         }
     }
 
-    pub fn into_instance(self, node_id: NodeId, path: String) -> (DeviceInstanceSpec, Option<(String, f32)>) {
+    pub fn into_instance(
+        self,
+        node_id: NodeId,
+        path: String,
+    ) -> (DeviceInstanceSpec, Option<(String, f32)>) {
         let vm = self.voice_mode.unwrap_or(VoiceMode::Poly);
         (
             DeviceInstanceSpec {
@@ -861,12 +895,22 @@ pub struct ClosureVal {
 pub enum Value {
     Null,
     Bool(bool),
-    Num { value: f64, dim: DimHint },
+    Num {
+        value: f64,
+        dim: DimHint,
+    },
     Str(String),
     List(Rc<Vec<Value>>),
     Record(Rc<BTreeMap<String, Value>>),
-    Range { start: f64, end: f64, dim: DimHint },
-    SendAt { target: String, gain_db: f32 },
+    Range {
+        start: f64,
+        end: f64,
+        dim: DimHint,
+    },
+    SendAt {
+        target: String,
+        gain_db: f32,
+    },
     Closure(Rc<ClosureVal>),
     Module(Rc<BTreeMap<String, Value>>),
     Pattern(Rc<PatternVal>),
@@ -1037,7 +1081,6 @@ impl Value {
             _ => false,
         }
     }
-
 }
 
 pub struct Evaluator {
@@ -1114,7 +1157,10 @@ impl Evaluator {
                     let dims: Vec<DimHint> = pd
                         .params
                         .iter()
-                        .map(|p| p.ty.as_ref().map_or(DimHint::None, |t| dim_of_type(&t.name)))
+                        .map(|p| {
+                            p.ty.as_ref()
+                                .map_or(DimHint::None, |t| dim_of_type(&t.name))
+                        })
                         .collect();
                     self.patch_param_dims
                         .entry(pd.name.name.clone())
@@ -1148,7 +1194,12 @@ impl Evaluator {
 
     /// The dimension shared by two arguments of `function`. A plain number
     /// adopts the other's dimension; two different dimensions are an error.
-    fn common_dim(&mut self, function: &'static str, a: DimHint, b: DimHint) -> Result<DimHint, String> {
+    fn common_dim(
+        &mut self,
+        function: &'static str,
+        a: DimHint,
+        b: DimHint,
+    ) -> Result<DimHint, String> {
         match (a, b) {
             (DimHint::None, d) | (d, DimHint::None) => Ok(d),
             (x, y) if x == y => Ok(x),
@@ -1161,7 +1212,12 @@ impl Evaluator {
     }
 
     /// `result` of `function` applied to `input`, or an error when it overflowed.
-    fn finite_result(&mut self, function: &'static str, input: f64, result: f64) -> Result<Value, String> {
+    fn finite_result(
+        &mut self,
+        function: &'static str,
+        input: f64,
+        result: f64,
+    ) -> Result<Value, String> {
         if result.is_finite() || !input.is_finite() {
             Ok(Value::num(result))
         } else {
@@ -1264,8 +1320,7 @@ impl Evaluator {
         let expected = expected.max(1);
         let length = literal.unwrap_or(measured);
         let rest = length % expected;
-        let whole_bars =
-            length >= expected - TOLERANCE && rest.min(expected - rest) <= TOLERANCE;
+        let whole_bars = length >= expected - TOLERANCE && rest.min(expected - rest) <= TOLERANCE;
         let fits = if literal.is_some() {
             (length - expected).abs() <= TOLERANCE || (bar.items.len() == 1 && whole_bars)
         } else {
@@ -1369,7 +1424,8 @@ impl Evaluator {
         index: usize,
         sounding: bool,
     ) -> Result<i64, String> {
-        let beats = self.modifier_value(callee, pos, named, Some(index), &["dur"], Arg::Beats, 1.0)?;
+        let beats =
+            self.modifier_value(callee, pos, named, Some(index), &["dur"], Arg::Beats, 1.0)?;
         let ticks = (beats * CANONICAL_PPQ as f64).round() as i64;
         let min = i64::from(sounding);
         if ticks < min {
@@ -1407,9 +1463,24 @@ impl Evaluator {
         pos: &[Value],
         named: &BTreeMap<String, Value>,
     ) -> Result<(f32, f32), String> {
-        let velocity =
-            self.modifier_value(callee, pos, named, Some(2), &["velocity", "vel"], Arg::Ratio(0.0, 1.0), 0.8)?;
-        let gate = self.modifier_value(callee, pos, named, None, &["gate"], Arg::Ratio(0.01, 2.0), 0.92)?;
+        let velocity = self.modifier_value(
+            callee,
+            pos,
+            named,
+            Some(2),
+            &["velocity", "vel"],
+            Arg::Ratio(0.0, 1.0),
+            0.8,
+        )?;
+        let gate = self.modifier_value(
+            callee,
+            pos,
+            named,
+            None,
+            &["gate"],
+            Arg::Ratio(0.01, 2.0),
+            0.92,
+        )?;
         Ok((velocity as f32, gate as f32))
     }
 
@@ -1726,7 +1797,9 @@ impl Evaluator {
             }
         }
         match (b, idx) {
-            (b, Value::Num { value, .. } | Value::Range { start: value, .. }) if value.fract() != 0.0 => {
+            (b, Value::Num { value, .. } | Value::Range { start: value, .. })
+                if value.fract() != 0.0 =>
+            {
                 self.fail(fractional(&b))
             }
             (b, Value::Range { end, .. }) if end.fract() != 0.0 => self.fail(fractional(&b)),
@@ -1831,10 +1904,7 @@ impl Evaluator {
                 match op {
                     UnaryOp::Pos => Ok(v),
                     UnaryOp::Neg => match v {
-                        Value::Num { value, dim } => Ok(Value::Num {
-                            value: -value,
-                            dim,
-                        }),
+                        Value::Num { value, dim } => Ok(Value::Num { value: -value, dim }),
                         Value::Bool(b) => Ok(Value::num(if b { -1.0 } else { 0.0 })),
                         other => self.fail(EvalErrorKind::OperandType {
                             op: "-",
@@ -2006,7 +2076,8 @@ impl Evaluator {
         };
         // Operands were checked above, so a pair of numbers always has a
         // result dimension; `true`/`false` carry none.
-        let result_dim = |da: DimHint, db: DimHint| arithmetic_dim(op, da, db).unwrap_or(DimHint::None);
+        let result_dim =
+            |da: DimHint, db: DimHint| arithmetic_dim(op, da, db).unwrap_or(DimHint::None);
         let mismatch = |lv: &Value, rv: &Value| EvalErrorKind::OperandType {
             op: symbol,
             lhs: lv.type_name(),
@@ -2040,7 +2111,12 @@ impl Evaluator {
         // error; a plain number compares with anything.
         if matches!(
             op,
-            BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
         ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
         {
             if *da != DimHint::None && *db != DimHint::None && da != db {
@@ -2081,7 +2157,8 @@ impl Evaluator {
             },
             BinaryOp::Mul => match (lv, rv) {
                 (Value::Pattern(p), n @ Value::Num { .. }) => {
-                    let count = self.modifier_number("*", "count", &n, Arg::Count(0.0, MAX_REPEAT))?;
+                    let count =
+                        self.modifier_number("*", "count", &n, Arg::Count(0.0, MAX_REPEAT))?;
                     Ok(Value::pattern(repeat_pattern(&p, count as usize)))
                 }
                 (a, b) => match numbers(&a, &b) {
@@ -2191,7 +2268,11 @@ impl Evaluator {
     /// Checks a device against the role its position needs: an instrument
     /// for a track, an effect in an insert chain. External plugins declare no
     /// role and pass.
-    pub fn check_device_role(&mut self, device: &DeviceVal, role: DeviceRole) -> Result<(), String> {
+    pub fn check_device_role(
+        &mut self,
+        device: &DeviceVal,
+        role: DeviceRole,
+    ) -> Result<(), String> {
         match device_role_mismatch(&device.spec, role) {
             None => Ok(()),
             Some(kind) => self.fail(kind),
@@ -2433,17 +2514,22 @@ impl Evaluator {
         pos: &mut [Value],
         named: &mut BTreeMap<String, Value>,
     ) -> Result<(), String> {
-        let has_text = pos.iter().chain(named.values()).any(|v| matches!(v, Value::Str(_)));
+        let has_text = pos
+            .iter()
+            .chain(named.values())
+            .any(|v| matches!(v, Value::Str(_)));
         let pattern_params = if has_text {
             signatures::params_of_kind(sig, "pattern")
         } else {
             Vec::new()
         };
         for (i, names) in pattern_params {
-            let slots = pos
-                .get_mut(i)
-                .into_iter()
-                .chain(named.iter_mut().filter(|(k, _)| names.contains(&k.as_str())).map(|(_, v)| v));
+            let slots = pos.get_mut(i).into_iter().chain(
+                named
+                    .iter_mut()
+                    .filter(|(k, _)| names.contains(&k.as_str()))
+                    .map(|(_, v)| v),
+            );
             for slot in slots {
                 if let Value::Str(name) = slot
                     && let Some(p) = self.part_patterns_by_name.get(name.as_str())
@@ -2672,7 +2758,8 @@ impl Evaluator {
             // List and record methods are the builtins of the same name.
             Value::List(_) | Value::Record(_) => {
                 if signatures::builtin(method).is_none() {
-                    let candidates = nearest_names(method, signatures::BUILTINS.iter().map(|s| s.name));
+                    let candidates =
+                        nearest_names(method, signatures::BUILTINS.iter().map(|s| s.name));
                     return self.fail(EvalErrorKind::UnknownMethod {
                         receiver: receiver.type_name(),
                         name: method.to_owned(),
@@ -2705,9 +2792,15 @@ impl Evaluator {
         match receiver {
             Value::Pattern(mut p_rc) => match method {
                 "gate" => {
-                    let ratio =
-                        self.modifier_value(&callee, &pos, &named, Some(0), &["ratio"], Arg::Ratio(0.01, 2.0), 0.92)?
-                            as f32;
+                    let ratio = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["ratio"],
+                        Arg::Ratio(0.01, 2.0),
+                        0.92,
+                    )? as f32;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.gate = ratio;
@@ -2746,8 +2839,15 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "transpose" => {
-                    let st =
-                        self.modifier_value(&callee, &pos, &named, Some(0), &["semitones"], Arg::Semitones, 0.0)?;
+                    let st = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["semitones"],
+                        Arg::Semitones,
+                        0.0,
+                    )?;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         if let PitchSpec::Midi(m) = &mut n.pitch {
@@ -2770,9 +2870,24 @@ impl Evaluator {
                 }
                 "slice" => {
                     let beats = |ticks: i64| ticks as f64 / CANONICAL_PPQ as f64;
-                    let start = self.modifier_value(&callee, &pos, &named, Some(0), &["start"], Arg::Beats, 0.0)?;
-                    let end =
-                        self.modifier_value(&callee, &pos, &named, Some(1), &["end"], Arg::Beats, beats(p_rc.span_ticks))?;
+                    let start = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["start"],
+                        Arg::Beats,
+                        0.0,
+                    )?;
+                    let end = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(1),
+                        &["end"],
+                        Arg::Beats,
+                        beats(p_rc.span_ticks),
+                    )?;
                     // A reversed slice is empty by mistake, not by intent.
                     if end < start {
                         return self.fail(EvalErrorKind::ArgumentRange {
@@ -2810,7 +2925,15 @@ impl Evaluator {
                     }))
                 }
                 "shift" | "at" => {
-                    let delta = self.modifier_value(&callee, &pos, &named, Some(0), &["offset"], Arg::Beats, 0.0)?;
+                    let delta = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["offset"],
+                        Arg::Beats,
+                        0.0,
+                    )?;
                     let delta = (delta * CANONICAL_PPQ as f64).round() as i64;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
@@ -2823,8 +2946,15 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "scale_vel" => {
-                    let f = self.modifier_value(&callee, &pos, &named, Some(0), &["factor"], Arg::Ratio(0.0, 100.0), 1.0)?
-                        as f32;
+                    let f = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["factor"],
+                        Arg::Ratio(0.0, 100.0),
+                        1.0,
+                    )? as f32;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.velocity = (n.velocity * f).clamp(0.0, 1.0);
@@ -2832,8 +2962,15 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "vel" | "velocity" => {
-                    let v = self.modifier_value(&callee, &pos, &named, Some(0), &["velocity"], Arg::Ratio(0.0, 1.0), 0.8)?
-                        as f32;
+                    let v = self.modifier_value(
+                        &callee,
+                        &pos,
+                        &named,
+                        Some(0),
+                        &["velocity"],
+                        Arg::Ratio(0.0, 1.0),
+                        0.8,
+                    )? as f32;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.velocity = v;
@@ -2850,10 +2987,12 @@ impl Evaluator {
                     for n in &p_rc.notes {
                         let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
                         match res {
-                            Value::Record(rec) => match PatternNote::from_record(&rec, Some(n), "pattern.map_notes") {
-                                Ok(note) => mapped.push(note),
-                                Err(kind) => return self.fail(kind),
-                            },
+                            Value::Record(rec) => {
+                                match PatternNote::from_record(&rec, Some(n), "pattern.map_notes") {
+                                    Ok(note) => mapped.push(note),
+                                    Err(kind) => return self.fail(kind),
+                                }
+                            }
                             Value::Null => {}
                             other => {
                                 return self.fail(EvalErrorKind::ArgumentType {
@@ -2872,10 +3011,9 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "flat_map_notes" => {
-                    let func = pos
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`flat_map_notes` requires a function argument".to_owned())?;
+                    let func = pos.into_iter().next().ok_or_else(|| {
+                        "`flat_map_notes` requires a function argument".to_owned()
+                    })?;
                     let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
@@ -2885,7 +3023,11 @@ impl Evaluator {
                                 for it in items.iter() {
                                     match it {
                                         Value::Record(rec) => {
-                                            match PatternNote::from_record(rec, Some(n), "pattern.flat_map_notes") {
+                                            match PatternNote::from_record(
+                                                rec,
+                                                Some(n),
+                                                "pattern.flat_map_notes",
+                                            ) {
                                                 Ok(note) => out.push(note),
                                                 Err(kind) => return self.fail(kind),
                                             }
@@ -2902,7 +3044,11 @@ impl Evaluator {
                                 }
                             }
                             Value::Pattern(sub) => out.extend(sub.notes.iter().cloned()),
-                            Value::Record(rec) => match PatternNote::from_record(&rec, Some(n), "pattern.flat_map_notes") {
+                            Value::Record(rec) => match PatternNote::from_record(
+                                &rec,
+                                Some(n),
+                                "pattern.flat_map_notes",
+                            ) {
                                 Ok(note) => out.push(note),
                                 Err(kind) => return self.fail(kind),
                             },
@@ -2986,8 +3132,14 @@ impl Evaluator {
                     let mut dims = Vec::with_capacity(c.points.len());
                     for &(x, y) in &c.points {
                         let args = vec![
-                            Value::Num { value: y, dim: c.y_dim },
-                            Value::Num { value: x, dim: c.x_dim },
+                            Value::Num {
+                                value: y,
+                                dim: c.y_dim,
+                            },
+                            Value::Num {
+                                value: x,
+                                dim: c.x_dim,
+                            },
                         ];
                         let mapped = self.invoke_callback(f.clone(), args)?;
                         let Value::Num { value: ny, dim } = mapped else {
@@ -3132,13 +3284,14 @@ impl Evaluator {
         if let Some(sig) = signatures::builtin(name) {
             self.check_signature(sig, name, &mut pos, &mut named)?;
         }
-        let wrong_type =
-            |callee: &str, arg: &str, expected: &'static str, found: &Value| EvalErrorKind::ArgumentType {
+        let wrong_type = |callee: &str, arg: &str, expected: &'static str, found: &Value| {
+            EvalErrorKind::ArgumentType {
                 callee: callee.to_owned(),
                 name: arg.to_owned(),
                 expected,
                 found: found.type_name(),
-            };
+            }
+        };
 
         // 1. Collection & higher-order builtins
         match name {
@@ -3159,8 +3312,14 @@ impl Evaluator {
                 let (start, end, step) = match (pos.len(), pos.first()) {
                     (1, Some(Value::Range { start, end, dim })) => {
                         let (start, end) = (
-                            Value::Num { value: *start, dim: *dim },
-                            Value::Num { value: *end, dim: *dim },
+                            Value::Num {
+                                value: *start,
+                                dim: *dim,
+                            },
+                            Value::Num {
+                                value: *end,
+                                dim: *dim,
+                            },
                         );
                         (
                             self.modifier_number(name, "start", &start, whole)?,
@@ -3212,9 +3371,7 @@ impl Evaluator {
             "map" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
-                        (xs.clone(), f.clone())
-                    }
+                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => (xs.clone(), f.clone()),
                     (Some(other), _) => {
                         let kind = wrong_type(name, "list", "a list", other);
                         return self.fail(kind);
@@ -3223,18 +3380,17 @@ impl Evaluator {
                 };
                 let mut out = Vec::with_capacity(xs.len());
                 for (idx, item) in xs.iter().enumerate() {
-                    out.push(
-                        self.invoke_callback(func.clone(), vec![item.clone(), Value::num(idx as f64)])?,
-                    );
+                    out.push(self.invoke_callback(
+                        func.clone(),
+                        vec![item.clone(), Value::num(idx as f64)],
+                    )?);
                 }
                 return Ok(Value::list(out));
             }
             "flat_map" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
-                        (xs.clone(), f.clone())
-                    }
+                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => (xs.clone(), f.clone()),
                     (Some(other), _) => {
                         let kind = wrong_type(name, "list", "a list", other);
                         return self.fail(kind);
@@ -3253,9 +3409,7 @@ impl Evaluator {
             "filter" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
-                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => {
-                        (xs.clone(), f.clone())
-                    }
+                    (Some(f @ Value::Closure(_)), Some(Value::List(xs))) => (xs.clone(), f.clone()),
                     (Some(other), _) => {
                         let kind = wrong_type(name, "list", "a list", other);
                         return self.fail(kind);
@@ -3523,7 +3677,9 @@ impl Evaluator {
                 ));
             }
             "float" | "num" => {
-                return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0)));
+                return Ok(Value::num(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0),
+                ));
             }
             "join" => {
                 let sep = pos.get(1).and_then(Value::as_str).unwrap_or("");
@@ -3580,12 +3736,19 @@ impl Evaluator {
         // Functions of a pure number reject a dimensioned argument instead of
         // dropping its unit: `sin(1s)`, `sqrt(4Hz)`, `midi_to_hz(1s)`.
         let accepted: Option<(&[DimHint], &'static str)> = match name {
-            "sin" | "cos" | "tan" | "atan" | "atan2" | "tanh" | "exp" | "exp2" | "log" | "ln" | "log2" | "sqrt"
-            | "pow" | "lin_to_db" | "db_of" => Some((&[DimHint::Ratio], "a plain number or a ratio (`%`)")),
+            "sin" | "cos" | "tan" | "atan" | "atan2" | "tanh" | "exp" | "exp2" | "log" | "ln"
+            | "log2" | "sqrt" | "pow" | "lin_to_db" | "db_of" => {
+                Some((&[DimHint::Ratio], "a plain number or a ratio (`%`)"))
+            }
             "midi_to_hz" => Some((&[DimHint::Pitch], "a pitch or a plain MIDI note number")),
             "hz_to_midi" => Some((&[DimHint::Hz], "a frequency (`Hz`) or a plain number of Hz")),
-            "db_to_lin" | "gain_of" => Some((&[DimHint::Db], "a level in `dB` or a plain number of dB")),
-            "detune" => Some((&[DimHint::Semitones], "an interval (`st`, `c`) or a plain number of cents")),
+            "db_to_lin" | "gain_of" => {
+                Some((&[DimHint::Db], "a level in `dB` or a plain number of dB"))
+            }
+            "detune" => Some((
+                &[DimHint::Semitones],
+                "an interval (`st`, `c`) or a plain number of cents",
+            )),
             _ => None,
         };
         if let Some((dims, expected)) = accepted {
@@ -3610,7 +3773,11 @@ impl Evaluator {
                 let mut dim = val_dim(pos.first());
                 for v in &pos[1..] {
                     let x = v.as_f64().unwrap_or(value);
-                    value = if name == "min" { value.min(x) } else { value.max(x) };
+                    value = if name == "min" {
+                        value.min(x)
+                    } else {
+                        value.max(x)
+                    };
                     let function = if name == "min" { "min" } else { "max" };
                     dim = self.common_dim(function, dim, val_dim(Some(v)))?;
                 }
@@ -3638,16 +3805,36 @@ impl Evaluator {
                     dim,
                 });
             }
-            "sin" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).sin())),
-            "cos" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).cos())),
-            "tan" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).tan())),
-            "atan" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).atan())),
+            "sin" => {
+                return Ok(Value::num(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).sin(),
+                ));
+            }
+            "cos" => {
+                return Ok(Value::num(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).cos(),
+                ));
+            }
+            "tan" => {
+                return Ok(Value::num(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).tan(),
+                ));
+            }
+            "atan" => {
+                return Ok(Value::num(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).atan(),
+                ));
+            }
             "atan2" => {
                 let y = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let x = pos.get(1).and_then(Value::as_f64).unwrap_or(1.0);
                 return Ok(Value::num(y.atan2(x)));
             }
-            "tanh" => return Ok(Value::num(pos.first().and_then(Value::as_f64).unwrap_or(0.0).tanh())),
+            "tanh" => {
+                return Ok(Value::num(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).tanh(),
+                ));
+            }
             "exp" | "exp2" => {
                 let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let result = if name == "exp" { x.exp() } else { x.exp2() };
@@ -3690,7 +3877,11 @@ impl Evaluator {
                 // not in ticks (`round(2.5beats)` is 3 beats).
                 let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
                 let dim = val_dim(pos.first());
-                let scale = if dim == DimHint::Ticks { CANONICAL_PPQ as f64 } else { 1.0 };
+                let scale = if dim == DimHint::Ticks {
+                    CANONICAL_PPQ as f64
+                } else {
+                    1.0
+                };
                 let unit = x / scale;
                 let rounded = match name {
                     "floor" => unit.floor(),
@@ -3784,18 +3975,28 @@ impl Evaluator {
                 match pos.first().or_else(|| named.get("points")) {
                     Some(Value::List(_)) => {}
                     Some(other) => {
-                        let kind = wrong_type(name, "points", "a list of `[position, value]` pairs", other);
+                        let kind = wrong_type(
+                            name,
+                            "points",
+                            "a list of `[position, value]` pairs",
+                            other,
+                        );
                         return self.fail(kind);
                     }
-                    None => return Err("`curve` expects a list of `[position, value]` points".to_owned()),
+                    None => {
+                        return Err(
+                            "`curve` expects a list of `[position, value]` points".to_owned()
+                        );
+                    }
                 }
                 if let Some(Value::List(items)) = pos.first().or_else(|| named.get("points")) {
                     for it in items.iter() {
                         let point = match it {
                             Value::List(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
-                                (Value::Num { value: x, dim: dx }, Value::Num { value: y, dim: dy }) => {
-                                    Some((*x, *dx, *y, *dy))
-                                }
+                                (
+                                    Value::Num { value: x, dim: dx },
+                                    Value::Num { value: y, dim: dy },
+                                ) => Some((*x, *dx, *y, *dy)),
                                 _ => None,
                             },
                             _ => None,
@@ -3812,19 +4013,23 @@ impl Evaluator {
                 // beside times is ambiguous (seconds or milliseconds?).
                 let x_dim = match uniform_dim(raw.iter().map(|p| p.1)) {
                     Ok(d) => d,
-                    Err((lhs, rhs)) => return self.fail(EvalErrorKind::DimensionMismatch {
-                        function: "curve",
-                        lhs: lhs.label(),
-                        rhs: rhs.label(),
-                    }),
+                    Err((lhs, rhs)) => {
+                        return self.fail(EvalErrorKind::DimensionMismatch {
+                            function: "curve",
+                            lhs: lhs.label(),
+                            rhs: rhs.label(),
+                        });
+                    }
                 };
                 let y_dim = match uniform_dim(raw.iter().map(|p| p.3)) {
                     Ok(d) => d,
-                    Err((lhs, rhs)) => return self.fail(EvalErrorKind::DimensionMismatch {
-                        function: "curve",
-                        lhs: lhs.label(),
-                        rhs: rhs.label(),
-                    }),
+                    Err((lhs, rhs)) => {
+                        return self.fail(EvalErrorKind::DimensionMismatch {
+                            function: "curve",
+                            lhs: lhs.label(),
+                            rhs: rhs.label(),
+                        });
+                    }
                 };
                 if matches!(y_dim, DimHint::Seconds | DimHint::Ticks)
                     && raw.iter().any(|p| p.3 == DimHint::None && p.2 != 0.0)
@@ -3887,7 +4092,9 @@ impl Evaluator {
                 return Ok(Value::num(0.0));
             }
             "curve_map" => {
-                if let (Some(Value::Curve(c)), Some(f)) = (pos.first().cloned(), pos.get(1).cloned()) {
+                if let (Some(Value::Curve(c)), Some(f)) =
+                    (pos.first().cloned(), pos.get(1).cloned())
+                {
                     return self.eval_method(Value::Curve(c), "map", vec![f], BTreeMap::new());
                 }
                 return Ok(Value::Null);
@@ -3964,18 +4171,9 @@ impl Evaluator {
                     _ => &named,
                 };
                 let low_modes = extract_vec_f32_4(rec.get("low_modes"));
-                let f_lo = rec
-                    .get("f_lo")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(90.0) as f32;
-                let f_hi = rec
-                    .get("f_hi")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(6500.0) as f32;
-                let density = rec
-                    .get("density")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.05) as f32;
+                let f_lo = rec.get("f_lo").and_then(Value::as_f64).unwrap_or(90.0) as f32;
+                let f_hi = rec.get("f_hi").and_then(Value::as_f64).unwrap_or(6500.0) as f32;
+                let density = rec.get("density").and_then(Value::as_f64).unwrap_or(0.05) as f32;
                 let eta_curve = extract_vec_f32_2(rec.get("eta_curve"));
                 let direct_ratio = extract_vec_f32_2(rec.get("direct_ratio"));
                 let taps = rec
@@ -3983,10 +4181,7 @@ impl Evaluator {
                     .and_then(Value::as_f64)
                     .unwrap_or(4096.0)
                     .max(64.0) as usize;
-                let seed = rec
-                    .get("seed")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0) as u64;
+                let seed = rec.get("seed").and_then(Value::as_f64).unwrap_or(1.0) as u64;
                 return Ok(Value::Ir(ProceduralIrSpec::PlateBody {
                     low_modes,
                     f_lo,
@@ -4304,7 +4499,10 @@ impl Evaluator {
                             .copied()
                             .unwrap_or_else(|| default_drum_midi(lane_name));
                         let steps: Vec<char> = match lane_val {
-                            Value::Str(s) => s.chars().filter(|c| !c.is_whitespace() && *c != '|').collect(),
+                            Value::Str(s) => s
+                                .chars()
+                                .filter(|c| !c.is_whitespace() && *c != '|')
+                                .collect(),
                             Value::List(xs) => xs
                                 .iter()
                                 .filter_map(|x| x.as_str().and_then(|s| s.chars().next()))
@@ -4401,11 +4599,10 @@ impl Evaluator {
                                     .get("cc")
                                     .and_then(Value::as_f64)
                                     .unwrap_or(64.0)
-                                    .clamp(0.0, 127.0) as u8;
-                                let value = r
-                                    .get("value")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0) as f32;
+                                    .clamp(0.0, 127.0)
+                                    as u8;
+                                let value =
+                                    r.get("value").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                                 gestures.push(ScoreGesture::ControlChange {
                                     at: ScoreTick(at),
                                     cc,
@@ -4512,7 +4709,9 @@ impl Evaluator {
                         .get("id")
                         .or_else(|| r.get("name"))
                         .and_then(Value::as_str)
-                        .ok_or_else(|| "`at(...)` section record is missing `id`/`name`".to_owned())?,
+                        .ok_or_else(|| {
+                            "`at(...)` section record is missing `id`/`name`".to_owned()
+                        })?,
                     _ => {
                         return Err(
                             "`at(section_name, bar = 1, beat = 1)` expects a section name string"
@@ -4524,7 +4723,15 @@ impl Evaluator {
                 let sec = sec.clone();
                 // `bar` is a whole bar number, `beat` a plain (possibly
                 // fractional) beat number within that bar.
-                let bar = self.modifier_value(name, &pos, &named, Some(1), &["bar"], Arg::Count(-1e6, 1e6), 1.0)?;
+                let bar = self.modifier_value(
+                    name,
+                    &pos,
+                    &named,
+                    Some(1),
+                    &["bar"],
+                    Arg::Count(-1e6, 1e6),
+                    1.0,
+                )?;
                 let beat = match named.get("beat").or_else(|| pos.get(2)) {
                     None | Some(Value::Null) => 1.0,
                     Some(Value::Num {
@@ -4561,7 +4768,10 @@ impl Evaluator {
                 };
                 let beats_per_bar = bar_len as f64 / CANONICAL_PPQ as f64;
                 if beat >= 1.0 && beat >= beats_per_bar + 1.0 {
-                    return self.fail(EvalErrorKind::BeatOutsideBar { beat, beats_per_bar });
+                    return self.fail(EvalErrorKind::BeatOutsideBar {
+                        beat,
+                        beats_per_bar,
+                    });
                 }
                 let tick = bar_start
                     + ((bar - 1.0 - whole) * bar_len as f64).round() as i64
@@ -4597,7 +4807,7 @@ impl Evaluator {
                         })?,
                     _ => {
                         return Err(
-                            "`harmony(section_name)` expects a section name string".to_owned(),
+                            "`harmony(section_name)` expects a section name string".to_owned()
                         );
                     }
                 };
@@ -4776,7 +4986,8 @@ impl Evaluator {
                 return Ok(Value::pattern(p));
             }
             "disjoint" => {
-                if let (Some(Value::Pattern(a)), Some(Value::Pattern(b))) = (pos.first(), pos.get(1))
+                if let (Some(Value::Pattern(a)), Some(Value::Pattern(b))) =
+                    (pos.first(), pos.get(1))
                 {
                     for na in &a.notes {
                         let sa = na.at_ticks;
@@ -4891,7 +5102,9 @@ impl Evaluator {
                 return Ok(Value::Device(Rc::new(self.build_zones_device(pos, named)?)));
             }
             "plugin" | "clap" | "vst3" => {
-                return Ok(Value::Device(Rc::new(self.build_plugin_device(name, pos, named)?)));
+                return Ok(Value::Device(Rc::new(
+                    self.build_plugin_device(name, pos, named)?,
+                )));
             }
             _ => {}
         }
@@ -5025,9 +5238,17 @@ impl Evaluator {
                     // The studio synths take a level or, written in Hz, a
                     // cutoff first: the unit decides, never the magnitude.
                     let p = if param_pos == 0
-                        && matches!(spec.type_id.as_str(), "synth.studio" | "sampler.clean_strat")
-                        && matches!(other, Value::Num { dim: DimHint::Hz, .. })
-                    {
+                        && matches!(
+                            spec.type_id.as_str(),
+                            "synth.studio" | "sampler.clean_strat"
+                        )
+                        && matches!(
+                            other,
+                            Value::Num {
+                                dim: DimHint::Hz,
+                                ..
+                            }
+                        ) {
                         &spec.params[1]
                     } else {
                         p
@@ -5270,7 +5491,9 @@ impl Evaluator {
             dim: DimHint::Ticks,
         } = value
         {
-            return Ok(Some((*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm()));
+            return Ok(Some(
+                (*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm(),
+            ));
         }
         self.option_in_unit(callee, written, units::ParamUnit::Seconds, value)
     }
@@ -5286,7 +5509,10 @@ impl Evaluator {
         param_values: &mut Vec<(ParamIdx, f32)>,
     ) -> Result<(), String> {
         let Some(pidx) = resolve_param_idx(spec, key) else {
-            let mut valid: Vec<String> = VOCAL_SYNTH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+            let mut valid: Vec<String> = VOCAL_SYNTH_OPTIONS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
             valid.extend(spec.params.iter().map(|p| p.id.clone()));
             return self.fail(EvalErrorKind::UnknownDeviceParameter {
                 device: spec.type_id.clone(),
@@ -5478,8 +5704,10 @@ impl Evaluator {
                         set_param(param_values, pidx, f);
                     }
                 } else if spec.type_id == "vocal.synth" {
-                    let mut valid: Vec<String> =
-                        VOCAL_SYNTH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+                    let mut valid: Vec<String> = VOCAL_SYNTH_OPTIONS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
                     valid.push("opts".to_owned());
                     valid.extend(spec.params.iter().map(|p| p.id.clone()));
                     return self.fail(EvalErrorKind::UnknownDeviceParameter {
@@ -5551,11 +5779,15 @@ impl Evaluator {
                     }
                     let callee = format!("fx.rack branch {bi}");
                     let gain_db = match r.get("gain_db").or_else(|| r.get("gain")) {
-                        Some(v) => self.option_in_unit(&callee, "gain_db", units::ParamUnit::Db, v)?,
+                        Some(v) => {
+                            self.option_in_unit(&callee, "gain_db", units::ParamUnit::Db, v)?
+                        }
                         None => None,
                     };
                     let pan = match r.get("pan") {
-                        Some(v) => self.option_in_unit(&callee, "pan", units::ParamUnit::Scalar, v)?,
+                        Some(v) => {
+                            self.option_in_unit(&callee, "pan", units::ParamUnit::Scalar, v)?
+                        }
                         None => None,
                     };
                     let chain = match r.get("devices").or_else(|| r.get("chain")) {
@@ -5570,7 +5802,11 @@ impl Evaluator {
                             });
                         }
                     };
-                    (chain, gain_db.unwrap_or(0.0) as f32, pan.unwrap_or(0.0) as f32)
+                    (
+                        chain,
+                        gain_db.unwrap_or(0.0) as f32,
+                        pan.unwrap_or(0.0) as f32,
+                    )
                 }
                 other => {
                     return self.fail(EvalErrorKind::ArgumentType {
@@ -5664,17 +5900,19 @@ impl Evaluator {
             }
             let source = match r.get("source") {
                 None | Some(Value::Null) => RackModSource::LfoSine,
-                Some(Value::Str(s)) => match SOURCES.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)) {
-                    Some((_, src)) => *src,
-                    None => {
-                        return self.fail(EvalErrorKind::ParameterValue {
-                            device: callee,
-                            name: "source".to_owned(),
-                            found: format!("\"{s}\""),
-                            valid: SOURCES.iter().map(|(n, _)| (*n).to_owned()).collect(),
-                        });
+                Some(Value::Str(s)) => {
+                    match SOURCES.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)) {
+                        Some((_, src)) => *src,
+                        None => {
+                            return self.fail(EvalErrorKind::ParameterValue {
+                                device: callee,
+                                name: "source".to_owned(),
+                                found: format!("\"{s}\""),
+                                valid: SOURCES.iter().map(|(n, _)| (*n).to_owned()).collect(),
+                            });
+                        }
                     }
-                },
+                }
                 Some(other) => {
                     return self.fail(EvalErrorKind::ArgumentType {
                         callee,
@@ -5715,7 +5953,9 @@ impl Evaluator {
             let resolved = target.as_ref().and_then(|(b, d, p)| {
                 let branch = branches.get(usize::from(*b))?;
                 if *d == u16::MAX {
-                    let i = ["gain_db", "pan", "mute", "invert"].iter().position(|n| n == p)?;
+                    let i = ["gain_db", "pan", "mute", "invert"]
+                        .iter()
+                        .position(|n| n == p)?;
                     let unit = if i == 0 {
                         units::ParamUnit::Db
                     } else {
@@ -5736,7 +5976,10 @@ impl Evaluator {
                     .enumerate()
                     .flat_map(|(b, br)| {
                         br.devices.iter().enumerate().flat_map(move |(d, dev)| {
-                            dev.spec.params.iter().map(move |p| format!("{b}.{d}.{}", p.id))
+                            dev.spec
+                                .params
+                                .iter()
+                                .map(move |p| format!("{b}.{d}.{}", p.id))
                         })
                     })
                     .collect();
@@ -5753,9 +5996,15 @@ impl Evaluator {
                 });
             };
             let scalar = units::ParamUnit::Scalar;
-            let read = |me: &mut Self, names: [&str; 2], unit: units::ParamUnit, default: f64| -> Result<f32, String> {
+            let read = |me: &mut Self,
+                        names: [&str; 2],
+                        unit: units::ParamUnit,
+                        default: f64|
+             -> Result<f32, String> {
                 match r.get(names[0]).or_else(|| r.get(names[1])) {
-                    Some(v) => Ok(me.option_in_unit(&callee, names[0], unit, v)?.unwrap_or(default) as f32),
+                    Some(v) => Ok(me
+                        .option_in_unit(&callee, names[0], unit, v)?
+                        .unwrap_or(default) as f32),
                     None => Ok(default as f32),
                 }
             };
@@ -5763,8 +6012,18 @@ impl Evaluator {
             let rate_hz = read(self, ["rate_hz", "rate"], units::ParamUnit::Hz, 1.0)?;
             let depth = read(self, ["depth", "depth"], target_unit, 0.5)?;
             let phase = read(self, ["phase", "phase"], scalar, 0.0)?;
-            let attack_ms = read(self, ["attack_ms", "attack"], units::ParamUnit::Millis, 10.0)?;
-            let release_ms = read(self, ["release_ms", "release"], units::ParamUnit::Millis, 80.0)?;
+            let attack_ms = read(
+                self,
+                ["attack_ms", "attack"],
+                units::ParamUnit::Millis,
+                10.0,
+            )?;
+            let release_ms = read(
+                self,
+                ["release_ms", "release"],
+                units::ParamUnit::Millis,
+                80.0,
+            )?;
             modulations.push(RackModSpec {
                 source,
                 target: RackModTarget {
@@ -5915,9 +6174,10 @@ impl Evaluator {
             for (k, v) in arts.iter() {
                 match v {
                     Value::Num { value, .. } => {
-                        sfz_opts
-                            .articulations
-                            .insert(k.clone(), (Some(value.round().clamp(0.0, 127.0) as u8), Vec::new()));
+                        sfz_opts.articulations.insert(
+                            k.clone(),
+                            (Some(value.round().clamp(0.0, 127.0) as u8), Vec::new()),
+                        );
                     }
                     Value::Record(ar) => {
                         let key = ar
@@ -6075,7 +6335,10 @@ impl Evaluator {
             }
         }
         // `p<id>` keys set CLAP parameters by number.
-        let is_clap_param = |k: &str| k.strip_prefix('p').is_some_and(|s| s.parse::<u32>().is_ok());
+        let is_clap_param = |k: &str| {
+            k.strip_prefix('p')
+                .is_some_and(|s| s.parse::<u32>().is_ok())
+        };
         if let Some(unknown) = merged
             .keys()
             .find(|k| !OPTIONS.contains(&k.as_str()) && !is_clap_param(k))
@@ -6124,7 +6387,9 @@ impl Evaluator {
             });
         };
         let short_name = if has_positional_bundle {
-            id_opt.or_else(|| alias.clone()).unwrap_or_else(|| id.clone())
+            id_opt
+                .or_else(|| alias.clone())
+                .unwrap_or_else(|| id.clone())
         } else {
             alias.unwrap_or_else(|| id.clone())
         };
@@ -6176,7 +6441,11 @@ impl Evaluator {
                 extra.plugin_bend_range = Some((up, down));
             }
             Some(other) => {
-                let kind = wrong("bend_range", "a number of semitones or `{ up, down }`", other);
+                let kind = wrong(
+                    "bend_range",
+                    "a number of semitones or `{ up, down }`",
+                    other,
+                );
                 return self.fail(kind);
             }
         }
@@ -6200,7 +6469,9 @@ impl Evaluator {
                     }
                 }
             }
-            Some(other) => return self.fail(wrong("params", "a record of parameter values", other)),
+            Some(other) => {
+                return self.fail(wrong("params", "a record of parameter values", other));
+            }
         }
         // Also accept direct `p<u32>` named keys in top-level record
         for (k, v) in &merged {
@@ -6213,14 +6484,22 @@ impl Evaluator {
             None | Some(Value::Null) => None,
             Some(v) => match parse_voice_mode(v) {
                 Some(m) => Some(m),
-                None => return self.fail(wrong("voice_mode", "Poly, Mono, MonoLegato or PolyLegato", v)),
+                None => {
+                    return self.fail(wrong(
+                        "voice_mode",
+                        "Poly, Mono, MonoLegato or PolyLegato",
+                        v,
+                    ));
+                }
             },
         };
         let sidechain = match merged.get("sidechain") {
             None | Some(Value::Null) => None,
             Some(Value::SendAt { target, gain_db }) => Some((target.clone(), *gain_db)),
             Some(Value::Str(s)) if !s.is_empty() => Some((s.clone(), 0.0)),
-            Some(other) => return self.fail(wrong("sidechain", "a track, bus or part name", other)),
+            Some(other) => {
+                return self.fail(wrong("sidechain", "a track, bus or part name", other));
+            }
         };
 
         let spec = DeviceSpec {
@@ -6895,7 +7174,9 @@ fn lenient_field(value: &Value, field: &str) -> Option<Value> {
         Value::Curve(c) if field == "points" => Some(curve_points_value(c)),
         Value::Pattern(p) => match field {
             "span" => Some(Value::ticks(p.span_ticks)),
-            "notes" => Some(Value::list(p.notes.iter().map(PatternNote::to_record).collect())),
+            "notes" => Some(Value::list(
+                p.notes.iter().map(PatternNote::to_record).collect(),
+            )),
             _ => None,
         },
         _ => None,
@@ -7136,10 +7417,9 @@ fn flatten_rack_chain(items: &[Value], out: &mut Vec<Value>) {
     for item in items {
         match item {
             Value::List(nested) => flatten_rack_chain(nested, out),
-            Value::PatchRef { name, compiled } => out.push(Value::device(DeviceVal::from_compiled_patch(
-                name.clone(),
-                (**compiled).clone(),
-            ))),
+            Value::PatchRef { name, compiled } => out.push(Value::device(
+                DeviceVal::from_compiled_patch(name.clone(), (**compiled).clone()),
+            )),
             other => out.push(other.clone()),
         }
     }
@@ -7531,10 +7811,7 @@ pub fn record_to_sample_zone(r: &BTreeMap<String, Value>) -> SampleZoneSpec {
         .or_else(|| r.get("loop"))
     {
         if lb.len() >= 2 {
-            z.loop_bounds_s = Some((
-                lb[0].as_f64().unwrap_or(0.0),
-                lb[1].as_f64().unwrap_or(0.0),
-            ));
+            z.loop_bounds_s = Some((lb[0].as_f64().unwrap_or(0.0), lb[1].as_f64().unwrap_or(0.0)));
         }
     }
     if let Some(b) = r.get("one_shot") {
@@ -7727,7 +8004,10 @@ pub fn resolve_param_idx(spec: &DeviceSpec, name: &str) -> Option<ParamIdx> {
         (_, "speed") => "speed_hz",
         _ => return None,
     };
-    spec.params.iter().find(|p| p.id == canonical).map(|p| p.index)
+    spec.params
+        .iter()
+        .find(|p| p.id == canonical)
+        .map(|p| p.index)
 }
 
 pub fn set_param(list: &mut Vec<(ParamIdx, f32)>, idx: ParamIdx, val: f32) {
@@ -7752,11 +8032,17 @@ pub fn value_to_json(val: &Value) -> Result<serde_json::Value, String> {
             if !n.is_finite() {
                 return Err("`json_encode`: non-finite numeric value".to_owned());
             }
-            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) && n.abs() < 9_007_199_254_740_992.0 {
+            if n.fract() == 0.0
+                && n >= (i64::MIN as f64)
+                && n <= (i64::MAX as f64)
+                && n.abs() < 9_007_199_254_740_992.0
+            {
                 // Keep integer literals clean (e.g. `version: 1`, `startSyllable: 0`) when exact,
                 // while preserving fractional values as JSON floats.
                 if *dim == DimHint::None && n == (n as i64) as f64 {
-                    return Ok(serde_json::Value::Number(serde_json::Number::from(n as i64)));
+                    return Ok(serde_json::Value::Number(serde_json::Number::from(
+                        n as i64,
+                    )));
                 }
             }
             serde_json::Number::from_f64(n)
@@ -7778,7 +8064,10 @@ pub fn value_to_json(val: &Value) -> Result<serde_json::Value, String> {
             }
             Ok(serde_json::Value::Object(obj))
         }
-        _ => Err("`json_encode` only supports null, bool, number, string, list, and record values".to_owned()),
+        _ => Err(
+            "`json_encode` only supports null, bool, number, string, list, and record values"
+                .to_owned(),
+        ),
     }
 }
 
@@ -7795,7 +8084,12 @@ pub fn extract_part_lyrics(pat: &PatternVal) -> String {
     let mut in_hyphen_word = false;
     let mut last_voicing: Option<(i64, u64)> = None;
 
-    let is_strip_punct = |c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '{' | '}');
+    let is_strip_punct = |c: char| {
+        matches!(
+            c,
+            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+    };
 
     for (_, n) in indexed {
         if n.voicing_group != 0 && last_voicing == Some((n.at_ticks, n.voicing_group)) {

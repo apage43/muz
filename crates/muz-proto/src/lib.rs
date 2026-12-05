@@ -293,10 +293,19 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Ping,
-    AcquireTransportLease { client_id: u64 },
-    AcquireEditLease { client_id: u64 },
-    ReleaseEditLease { client_id: u64, lease_epoch: u64 },
-    CheckTarget { path: String },
+    AcquireTransportLease {
+        client_id: u64,
+    },
+    AcquireEditLease {
+        client_id: u64,
+    },
+    ReleaseEditLease {
+        client_id: u64,
+        lease_epoch: u64,
+    },
+    CheckTarget {
+        path: String,
+    },
     RenderTarget {
         path: String,
         out_path: Option<String>,
@@ -304,7 +313,9 @@ pub enum DaemonRequest {
         fresh: bool,
         preview: bool,
     },
-    ScanPlugins { search_dirs: Vec<String> },
+    ScanPlugins {
+        search_dirs: Vec<String>,
+    },
     StageChange {
         fence: FencedCommand,
         change: ChangeRecord,
@@ -317,9 +328,15 @@ pub enum DaemonRequest {
         fence: FencedCommand,
         new_tree_digest: String,
     },
-    RecordNote { note: NoteRecord },
-    RecordRequest { request: RequestRecord },
-    RecordAnswer { answer: AnswerRecord },
+    RecordNote {
+        note: NoteRecord,
+    },
+    RecordRequest {
+        request: RequestRecord,
+    },
+    RecordAnswer {
+        answer: AnswerRecord,
+    },
     ListCollaborationRecords,
     RunGates {
         path: String,
@@ -327,8 +344,14 @@ pub enum DaemonRequest {
     },
     /// Binds `client_id` to the sending connection and checks the protocol version.
     /// The binding (and every lease it holds) ends when the connection closes.
-    Hello { client_id: u64, protocol: u32 },
-    ReleaseTransportLease { client_id: u64, lease_epoch: u64 },
+    Hello {
+        client_id: u64,
+        protocol: u32,
+    },
+    ReleaseTransportLease {
+        client_id: u64,
+        lease_epoch: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -4,7 +4,11 @@
 use muz_syntax::{ExprKind, Item, check_extension_and_legacy_guard, parse};
 
 fn codes(src: &str) -> Vec<String> {
-    parse("t.mz", src).diagnostics.into_iter().map(|d| d.code).collect()
+    parse("t.mz", src)
+        .diagnostics
+        .into_iter()
+        .map(|d| d.code)
+        .collect()
 }
 
 fn let_value(src: &str, name: &str) -> ExprKind {
@@ -22,7 +26,8 @@ fn let_value(src: &str, name: &str) -> ExprKind {
 
 #[test]
 fn unterminated_string_is_one_error_at_the_opening_quote_and_does_not_swallow_the_file() {
-    let src = "let a = 1\nlet label = \"unterminated\nlet later = 2\ntrack t = p -> inst() -> master\n";
+    let src =
+        "let a = 1\nlet label = \"unterminated\nlet later = 2\ntrack t = p -> inst() -> master\n";
     let parsed = parse("t.mz", src);
     assert_eq!(parsed.cst.text(), src);
     let errs: Vec<_> = parsed.diagnostics.iter().collect();
@@ -56,7 +61,8 @@ fn unterminated_string_at_end_of_file_and_escaped_quote() {
 
 #[test]
 fn unterminated_block_comment_inside_score_is_reported_at_its_opener() {
-    let src = "part lead : Mono {\n  score {\n    | c4:q d4:q e4:q f4:q | g4:h /* tweak e4:h |\n  }\n}\n";
+    let src =
+        "part lead : Mono {\n  score {\n    | c4:q d4:q e4:q f4:q | g4:h /* tweak e4:h |\n  }\n}\n";
     let parsed = parse("t.mz", src);
     assert_eq!(parsed.cst.text(), src);
     let e = parsed
@@ -71,7 +77,11 @@ fn unterminated_block_comment_inside_score_is_reported_at_its_opener() {
 fn legacy_guard_ignores_comments_strings_and_user_functions() {
     let src = "fn vocal_phrase(text) = text\nlet a = vocal_phrase(\"la la\")\n// the old phrase(\"e4 q\") syntax is gone\nlet s = \"phrase(\\\"x\\\")\"\nlet r = m.phrase(\"x\")\n";
     assert!(check_extension_and_legacy_guard("g.mz", src).is_empty());
-    assert!(parse("g.mz", src).diagnostics.is_empty(), "{:?}", parse("g.mz", src).diagnostics);
+    assert!(
+        parse("g.mz", src).diagnostics.is_empty(),
+        "{:?}",
+        parse("g.mz", src).diagnostics
+    );
     let legacy = "let a = phrase(\"e4 q\")\nlet b = drum_grid (\"x...\")\n";
     let diags = check_extension_and_legacy_guard("g.mz", legacy);
     assert_eq!(diags.len(), 2, "{diags:?}");
@@ -144,7 +154,11 @@ fn parenthesized_chord_extensions_parse() {
         parse_chord_spec("C7sus2").unwrap().intervals_semitones,
         vec![0, 2, 7, 10]
     );
-    assert!(parse_chord_spec("Cm(add9").unwrap_err().contains("unclosed"));
+    assert!(
+        parse_chord_spec("Cm(add9")
+            .unwrap_err()
+            .contains("unclosed")
+    );
     assert!(parse_chord_spec("Cm()").is_err());
     assert!(parse_chord_spec("Cm(zz)").unwrap_err().contains("zz"));
     let src = "harmony verse = | Em(add9) | G7(b9,#11) |\n";
@@ -161,8 +175,5 @@ fn scientific_notation_number_literals() {
     assert_eq!(num("let x = 1e3").0, 1000.0);
     assert_eq!(num("let x = 2.5E-4").0, 2.5e-4);
     assert_eq!(num("let x = 1e+2").0, 100.0);
-    assert_eq!(
-        num("let x = 1e3Hz"),
-        (1000.0, muz_syntax::UnitSuffix::Hz)
-    );
+    assert_eq!(num("let x = 1e3Hz"), (1000.0, muz_syntax::UnitSuffix::Hz));
 }

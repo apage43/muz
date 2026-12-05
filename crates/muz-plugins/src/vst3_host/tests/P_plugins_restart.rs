@@ -23,7 +23,10 @@ fn restart_component_flags_decide_whether_a_restart_is_pending() {
         RestartFlags_::kMidiCCAssignmentChanged,
     ] {
         // SAFETY: the handler outlives the call.
-        assert_eq!(unsafe { handler.restartComponent(flags as int32) }, kResultOk);
+        assert_eq!(
+            unsafe { handler.restartComponent(flags as int32) },
+            kResultOk
+        );
         assert!(!kernel.restart_requested(), "flags {flags:#x}");
     }
     assert!(host.pending_restarts().unwrap().is_empty());

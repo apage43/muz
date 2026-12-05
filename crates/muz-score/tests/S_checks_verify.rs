@@ -83,10 +83,7 @@ fn a_comparator_on_a_window_is_an_error() {
 fn a_misspelled_call_in_an_assertion_is_an_error() {
     let found = codes("check disjont(lead, echo)");
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(
-        ["E0422", "E0401"].contains(&found[0].as_str()),
-        "{found:?}"
-    );
+    assert!(["E0422", "E0401"].contains(&found[0].as_str()), "{found:?}");
     // The correctly spelled call is a boolean and simply fails.
     let src = format!("{BASE}check disjoint(lead, echo)\n");
     let ws = compile_source_str("verify.mz", &src).unwrap();

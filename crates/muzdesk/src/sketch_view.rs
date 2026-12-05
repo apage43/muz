@@ -52,12 +52,7 @@ fn handle_sketch_wheel(
     }
 }
 
-fn handle_sketch_magnify(
-    st: &mut DeskState,
-    e: MagnifyEvent,
-    origin_x: f32,
-    grid_w: f32,
-) -> bool {
+fn handle_sketch_magnify(st: &mut DeskState, e: MagnifyEvent, origin_x: f32, grid_w: f32) -> bool {
     if !e.delta.is_finite() || e.delta.abs() < 1e-4 {
         return true;
     }
@@ -112,10 +107,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let full_span = s.sketch_full_piece_span();
     let is_section_scope = s.sketch.span == section_span && section_span != full_span;
     let is_all_scope = s.sketch.span == full_span;
-    let has_different_sel = s
-        .selection
-        .bars
-        .is_some_and(|sel| sel != s.sketch.span);
+    let has_different_sel = s.selection.bars.is_some_and(|sel| sel != s.sketch.span);
 
     let sketch_geom_preview = s.sketch_geometry_for(base_grid_w);
     let sketch_zoom_label = if sketch_geom_preview.is_fit() {
@@ -236,9 +228,13 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .items_center()
                 .gap(2.0)
                 .child(
-                    compact_button("sketch-zoom-out", "−", "Zoom Sketch horizontally out (Ctrl+Wheel)")
-                        .px(6.0)
-                        .on_press(|st: &mut DeskState| st.zoom_sketch_center(0.8)),
+                    compact_button(
+                        "sketch-zoom-out",
+                        "−",
+                        "Zoom Sketch horizontally out (Ctrl+Wheel)",
+                    )
+                    .px(6.0)
+                    .on_press(|st: &mut DeskState| st.zoom_sketch_center(0.8)),
                 )
                 .child(
                     compact_button(
@@ -250,9 +246,13 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .on_press(|st: &mut DeskState| st.reset_sketch_zoom()),
                 )
                 .child(
-                    compact_button("sketch-zoom-in", "+", "Zoom Sketch horizontally in (Ctrl+Wheel)")
-                        .px(6.0)
-                        .on_press(|st: &mut DeskState| st.zoom_sketch_center(1.25)),
+                    compact_button(
+                        "sketch-zoom-in",
+                        "+",
+                        "Zoom Sketch horizontally in (Ctrl+Wheel)",
+                    )
+                    .px(6.0)
+                    .on_press(|st: &mut DeskState| st.zoom_sketch_center(1.25)),
                 ),
         )
         .child(
@@ -407,7 +407,12 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 ),
         );
 
-    let header = col().w(inner_w).h(header_h).gap(6.0).child(row1).child(row2);
+    let header = col()
+        .w(inner_w)
+        .h(header_h)
+        .gap(6.0)
+        .child(row1)
+        .child(row2);
 
     // ---- Optional Inline Notice Banner (Auto-located or Pinned Dirty Draft) ----
     let notice_el = if let Some(pin_msg) = &s.sketch_pinned_notice {
@@ -513,15 +518,14 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         let (row_h, min_rows) = if (needed_rows as f32 * 22.0) <= roll_h {
             (22.0_f32, (roll_h / 22.0).floor().max(8.0) as usize)
         } else if (needed_rows as f32 * 16.0) <= roll_h {
-            (
-                (roll_h / needed_rows as f32).clamp(16.0, 22.0),
-                needed_rows,
-            )
+            ((roll_h / needed_rows as f32).clamp(16.0, 22.0), needed_rows)
         } else {
             (18.0_f32, (roll_h / 18.0).ceil().max(10.0) as usize)
         };
 
-        let rows = s.sketch.describe_chromatic_rows_fitted(span_start, 3, min_rows);
+        let rows = s
+            .sketch
+            .describe_chromatic_rows_fitted(span_start, 3, min_rows);
         let total_grid_h = (rows.len() as f32 * row_h).max(roll_h);
         let max_scroll_y = (total_grid_h - roll_h).max(0.0);
         let needs_vscroll = max_scroll_y > 1.0;
@@ -549,8 +553,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             for (tick, ch) in &sec.harmony {
                 if *tick > span_start
                     && *tick < span_end
-                    && window_chords.last().map(|(_, sym)| sym.as_str())
-                        != Some(ch.symbol.as_str())
+                    && window_chords.last().map(|(_, sym)| sym.as_str()) != Some(ch.symbol.as_str())
                 {
                     window_chords.push((*tick, ch.symbol.clone()));
                 }
@@ -700,11 +703,13 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .cursor(Cursor::Default)
                     .help(format!("Click to audition {}", rd.label))
                     .absolute(0.0, ry)
-                    .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                        Phase::Down => st.audition_sketch_pitch(midi_pitch, 0.8),
-                        Phase::Up => st.release_sketch_pitch(midi_pitch),
-                        Phase::Move => {}
-                    })
+                    .on_drag(
+                        move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                            Phase::Down => st.audition_sketch_pitch(midi_pitch, 0.8),
+                            Phase::Up => st.release_sketch_pitch(midi_pitch),
+                            Phase::Move => {}
+                        },
+                    )
                     .child(meta_mono(
                         &rd.label,
                         if rd.is_root && s.sketch_highlight != SketchHighlight::Off {
@@ -817,7 +822,8 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         let g = st.sketch_geometry_for(grid_w);
                         let rel_beat = g.x_to_beat(d.x);
                         let at = ScoreTick(
-                            st.sketch.span.start.0 + (rel_beat * CANONICAL_PPQ as f64).round() as i64,
+                            st.sketch.span.start.0
+                                + (rel_beat * CANONICAL_PPQ as f64).round() as i64,
                         );
                         let dur = st.sketch.grid.ticks().max(ScoreTick(CANONICAL_PPQ / 4));
                         let snap = !tx.mods().alt;
@@ -909,7 +915,10 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             for ghost in &s.sketch_baseline_notes {
                 let midi = s.sketch.resolve_note_midi(ghost).unwrap_or(60.0);
                 let target_i = midi.round() as i16;
-                if let Some((ri, _)) = rows.iter().enumerate().find(|(_, r)| r.row_index == target_i)
+                if let Some((ri, _)) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| r.row_index == target_i)
                 {
                     let nx = tick_to_x(ghost.atom.at);
                     let nx1 = tick_to_x(ScoreTick(ghost.atom.at.0 + ghost.atom.dur.0));
@@ -937,7 +946,11 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         // Incoming sustains
         for sus in &s.sketch.incoming_sustains {
             let target_i = sus.pitch_midi.round() as i16;
-            if let Some((ri, _)) = rows.iter().enumerate().find(|(_, r)| r.row_index == target_i) {
+            if let Some((ri, _)) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, r)| r.row_index == target_i)
+            {
                 let ry = ri as f32 * row_h - scroll_y + 2.0;
                 let nh = (row_h - 4.0).max(10.0);
                 if ry + nh < 0.0 || ry > roll_h {
@@ -957,7 +970,10 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         .radius(3.0)
                         .fill(theme::warn_fill())
                         .border(1.0, theme::warn())
-                        .help(format!("Held note {} entering from previous bar", sus.label))
+                        .help(format!(
+                            "Held note {} entering from previous bar",
+                            sus.label
+                        ))
                         .absolute(x0.max(1.0), ry)
                         .child(meta_mono(format!("→ {}", sus.label), theme::warn()).truncate()),
                 );
@@ -1236,23 +1252,26 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .border(1.0, theme::line())
                 .cursor(Cursor::Default)
                 .help("Drag to scroll pitch range vertically")
-                .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                    Phase::Down => {
-                        if d.y >= thumb_y && d.y <= thumb_y + thumb_h {
-                            d.data = init_sy;
-                        } else {
+                .on_drag(
+                    move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                        Phase::Down => {
+                            if d.y >= thumb_y && d.y <= thumb_y + thumb_h {
+                                d.data = init_sy;
+                            } else {
+                                let next = (((d.y - thumb_h * 0.5) / avail_y) * max_scroll_y)
+                                    .clamp(0.0, max_scroll_y);
+                                d.data = next;
+                                st.set_sketch_scroll_y(next, max_scroll_y);
+                            }
+                        }
+                        Phase::Move => {
                             let next =
-                                (((d.y - thumb_h * 0.5) / avail_y) * max_scroll_y).clamp(0.0, max_scroll_y);
-                            d.data = next;
+                                (d.data + (d.dy / avail_y) * max_scroll_y).clamp(0.0, max_scroll_y);
                             st.set_sketch_scroll_y(next, max_scroll_y);
                         }
-                    }
-                    Phase::Move => {
-                        let next = (d.data + (d.dy / avail_y) * max_scroll_y).clamp(0.0, max_scroll_y);
-                        st.set_sketch_scroll_y(next, max_scroll_y);
-                    }
-                    Phase::Up => {}
-                })
+                        Phase::Up => {}
+                    },
+                )
                 .child(
                     el().key("sketch-vscroll-thumb")
                         .size(vscroll_w - 4.0, thumb_h)

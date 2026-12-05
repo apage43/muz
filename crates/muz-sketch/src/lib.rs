@@ -7,9 +7,7 @@
 //! tracks incoming sustain boundary crossings, and converts losslessly to and
 //! from [`muz_proto::ScoreOverrideOp`].
 
-use muz_proto::{
-    ChangeMutation, ChangeRecord, ScoreOverrideMode, ScoreOverrideOp, SketchNoteAtom,
-};
+use muz_proto::{ChangeMutation, ChangeRecord, ScoreOverrideMode, ScoreOverrideOp, SketchNoteAtom};
 use muz_score::{PartScore, ScoreEvent, resolve_pitch};
 use muz_types::{
     BoundaryPolicy, CANONICAL_PPQ, ChordSpec, DefId, FormSpine, KeySignature, OccurrencePath,
@@ -31,10 +29,15 @@ const NOTE_NAMES_MZ: [&str; 12] = [
 /// Typed error returned by sketch resolution, editing, and override export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SketchError {
-    NoActiveChord { part_id: String, tick: ScoreTick },
+    NoActiveChord {
+        part_id: String,
+        tick: ScoreTick,
+    },
     NoKeySignature,
     EmptyChordIntervals,
-    CrossingSustainsForbidden { count: usize },
+    CrossingSustainsForbidden {
+        count: usize,
+    },
     InvalidDuration(ScoreTick),
     NoteNotFound(u64),
     MissingAssetPath(ScoreOverrideMode),
@@ -217,12 +220,13 @@ pub fn resolve_atom_midi(
             Ok(key.degree_to_midi(atom.coordinate, atom.accidental_semitones, atom.octave))
         }
         SketchCoordinateSpace::ChordDegree => {
-            let chord = spine
-                .chord_at(part_id, atom.at)
-                .ok_or_else(|| SketchError::NoActiveChord {
-                    part_id: part_id.to_owned(),
-                    tick: atom.at,
-                })?;
+            let chord =
+                spine
+                    .chord_at(part_id, atom.at)
+                    .ok_or_else(|| SketchError::NoActiveChord {
+                        part_id: part_id.to_owned(),
+                        tick: atom.at,
+                    })?;
             let pcs = chord.pitch_classes();
             if pcs.is_empty() {
                 return Err(SketchError::EmptyChordIntervals);
@@ -401,9 +405,7 @@ pub fn detect_incoming_sustains(
     let mut out: Vec<IncomingSustain> = Vec::new();
     let mut before = std::collections::BTreeMap::new();
     for ev in &part_score.events {
-        let ScoreEvent::Voicing {
-            at, dur, tones, ..
-        } = ev;
+        let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
         let ends_at = ScoreTick(at.0 + dur.0);
         if *at >= span.start {
             continue;
@@ -427,9 +429,7 @@ pub fn detect_incoming_sustains(
         }
     }
     for ev in &part_score.events {
-        let ScoreEvent::Voicing {
-            at, dur, tones, ..
-        } = ev;
+        let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
         if *at < span.start {
             continue;
         }
@@ -519,9 +519,7 @@ impl SketchRoll {
         for ev in &part_score.events {
             let origin = Some(ev.semantic_hash());
             match ev {
-                ScoreEvent::Voicing {
-                    at, dur, tones, ..
-                } => {
+                ScoreEvent::Voicing { at, dur, tones, .. } => {
                     if *at >= span.start && *at < span.end {
                         for tone in tones {
                             if let Ok(midi) =
@@ -891,7 +889,12 @@ impl SketchRoll {
 
     fn apply_drag_to_index(&mut self, idx: usize, delta_ticks: i64, delta_steps: i16, snap: bool) {
         let origin = self.span.start;
-        let max_start = self.span.end.0.saturating_sub(self.grid.ticks().0).max(origin.0);
+        let max_start = self
+            .span
+            .end
+            .0
+            .saturating_sub(self.grid.ticks().0)
+            .max(origin.0);
         let note = &mut self.notes[idx];
         let raw_at = ScoreTick((note.atom.at.0 + delta_ticks).clamp(origin.0, max_start));
         note.atom.at = if snap {
@@ -907,7 +910,8 @@ impl SketchRoll {
                 note.atom.octave = (next.div_euclid(12) - 1) as i8;
             }
             SketchCoordinateSpace::ScaleDegree => {
-                let combined = note.atom.octave as i32 * 7 + note.atom.coordinate as i32 + delta_steps as i32;
+                let combined =
+                    note.atom.octave as i32 * 7 + note.atom.coordinate as i32 + delta_steps as i32;
                 let oct = combined.div_euclid(7).clamp(-1, 9);
                 let deg = combined.rem_euclid(7);
                 note.atom.octave = oct as i8;
@@ -919,8 +923,9 @@ impl SketchRoll {
                     .chord_at(&self.part_id, note.atom.at)
                     .map(|c| c.intervals_semitones.len().max(1) as i32)
                     .unwrap_or(4);
-                let combined =
-                    note.atom.octave as i32 * chord_len + note.atom.coordinate as i32 + delta_steps as i32;
+                let combined = note.atom.octave as i32 * chord_len
+                    + note.atom.coordinate as i32
+                    + delta_steps as i32;
                 let oct = combined.div_euclid(chord_len).clamp(-1, 9);
                 let deg = combined.rem_euclid(chord_len);
                 note.atom.octave = oct as i8;
@@ -1071,11 +1076,7 @@ impl SketchRoll {
             lo = lo.min(m);
             hi = hi.max(m);
         }
-        if lo <= hi {
-            Some((lo, hi))
-        } else {
-            None
-        }
+        if lo <= hi { Some((lo, hi)) } else { None }
     }
 
     /// Compute the median sounding MIDI pitch across loaded notes (falling back to
@@ -1419,8 +1420,13 @@ mod tests {
             origin_hash: None,
         };
         assert_eq!(
-            resolve_atom_midi(&deg0_bar1, SketchCoordinateSpace::ChordDegree, "gtr", &spine)
-                .unwrap(),
+            resolve_atom_midi(
+                &deg0_bar1,
+                SketchCoordinateSpace::ChordDegree,
+                "gtr",
+                &spine
+            )
+            .unwrap(),
             64.0 // E4
         );
         assert_eq!(
@@ -1444,8 +1450,13 @@ mod tests {
             origin_hash: None,
         };
         assert_eq!(
-            resolve_atom_midi(&deg1_bar2, SketchCoordinateSpace::ChordDegree, "gtr", &spine)
-                .unwrap(),
+            resolve_atom_midi(
+                &deg1_bar2,
+                SketchCoordinateSpace::ChordDegree,
+                "gtr",
+                &spine
+            )
+            .unwrap(),
             64.0 // E4 (major 3rd of Cmaj7)
         );
     }
@@ -1506,11 +1517,13 @@ mod tests {
         assert!((roll.notes[0].atom.velocity - 0.92).abs() < 1e-6);
 
         // Switch Chromatic -> ChordDegree -> ScaleDegree -> Chromatic preserving MIDI pitch 67.0
-        roll.switch_space(SketchCoordinateSpace::ChordDegree).unwrap();
+        roll.switch_space(SketchCoordinateSpace::ChordDegree)
+            .unwrap();
         assert_eq!(roll.resolve_note_midi(&roll.notes[0]).unwrap(), 67.0);
         assert_eq!(roll.note_label(&roll.notes[0]), "^3"); // G is minor 3rd of Em7
 
-        roll.switch_space(SketchCoordinateSpace::ScaleDegree).unwrap();
+        roll.switch_space(SketchCoordinateSpace::ScaleDegree)
+            .unwrap();
         assert_eq!(roll.resolve_note_midi(&roll.notes[0]).unwrap(), 67.0);
         assert_eq!(roll.note_label(&roll.notes[0]), "3");
 
@@ -1599,20 +1612,29 @@ mod tests {
         roll.mode = ScoreOverrideMode::AssetMidiTake;
         assert_eq!(
             roll.to_score_override_op(),
-            Err(SketchError::MissingAssetPath(ScoreOverrideMode::AssetMidiTake))
+            Err(SketchError::MissingAssetPath(
+                ScoreOverrideMode::AssetMidiTake
+            ))
         );
         // With a path, takes are still refused: the language cannot bind a take to a part.
         roll.asset_rel_path = Some("takes/gtr_chorus_01.mid".into());
         assert_eq!(
             roll.to_score_override_op(),
-            Err(SketchError::AssetTakeUnsupported(ScoreOverrideMode::AssetMidiTake))
+            Err(SketchError::AssetTakeUnsupported(
+                ScoreOverrideMode::AssetMidiTake
+            ))
         );
         roll.mode = ScoreOverrideMode::AssetAudioTake;
         assert_eq!(
             roll.to_score_override_op(),
-            Err(SketchError::AssetTakeUnsupported(ScoreOverrideMode::AssetAudioTake))
+            Err(SketchError::AssetTakeUnsupported(
+                ScoreOverrideMode::AssetAudioTake
+            ))
         );
-        assert!(roll.preview_mz_override().starts_with("// cannot write this edit"));
+        assert!(
+            roll.preview_mz_override()
+                .starts_with("// cannot write this edit")
+        );
         let _ = spine;
     }
 
@@ -1680,9 +1702,18 @@ mod tests {
         // Chord root (E) is annotated cleanly without removing non-chord rows
         let e1 = rows.iter().find(|r| r.row_index == 28).unwrap();
         assert!(e1.is_root && e1.is_chord_tone);
-        assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 28).as_deref(), Some("root"));
-        assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 31).as_deref(), Some("3rd"));
-        assert_eq!(roll.chord_tone_label_for_midi(ScoreTick(0), 35).as_deref(), Some("5th"));
+        assert_eq!(
+            roll.chord_tone_label_for_midi(ScoreTick(0), 28).as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            roll.chord_tone_label_for_midi(ScoreTick(0), 31).as_deref(),
+            Some("3rd")
+        );
+        assert_eq!(
+            roll.chord_tone_label_for_midi(ScoreTick(0), 35).as_deref(),
+            Some("5th")
+        );
     }
 
     #[test]

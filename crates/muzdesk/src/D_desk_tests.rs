@@ -90,16 +90,21 @@ fn pending(dir: &Path) -> Vec<ChangeRecord> {
 
 /// Change record files in every lifecycle directory (staged, applied, superseded, discarded).
 fn change_file_count(dir: &Path) -> usize {
-    ["changes", "changes/applied", "changes/superseded", "changes/discarded"]
-        .iter()
-        .map(|sub| {
-            std::fs::read_dir(dir.join(".muzdesk").join(sub))
-                .unwrap()
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
-                .count()
-        })
-        .sum()
+    [
+        "changes",
+        "changes/applied",
+        "changes/superseded",
+        "changes/discarded",
+    ]
+    .iter()
+    .map(|sub| {
+        std::fs::read_dir(dir.join(".muzdesk").join(sub))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
+            .count()
+    })
+    .sum()
 }
 
 // ---------------------------------------------------------------- A1: staged ids

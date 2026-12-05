@@ -34,27 +34,56 @@ pub const MAX_RADIUS: u8 = 8;
 pub enum PerformOp {
     // Row ops that read only their own row.
     /// Moves the onset by up to `max_seconds`, by noise keyed on the seed and the tone's ids.
-    HumanizeTiming { max_seconds: f64, seed: u64 },
+    HumanizeTiming {
+        max_seconds: f64,
+        seed: u64,
+    },
     /// Moves the velocity by up to `max_delta`, by noise keyed like `HumanizeTiming`.
-    HumanizeVelocity { max_delta: f32, seed: u64 },
+    HumanizeVelocity {
+        max_delta: f32,
+        seed: u64,
+    },
     /// Delays the off-beat eighth of every beat to `ratio` of the beat.
-    SwingEighths { ratio: f64 },
+    SwingEighths {
+        ratio: f64,
+    },
     /// Delays the second of every pair of `grid_ticks` units to `ratio` of the pair.
-    SwingGrid { ratio: f64, grid_ticks: i64 },
-    Displace { offset_seconds: f64 },
+    SwingGrid {
+        ratio: f64,
+        grid_ticks: i64,
+    },
+    Displace {
+        offset_seconds: f64,
+    },
     /// Moves onsets by a sine of the position in the section.
-    Rubato { amount_seconds: f64, period_beats: f64 },
+    Rubato {
+        amount_seconds: f64,
+        period_beats: f64,
+    },
     /// Scales the sounding length.
-    GateScale { factor: f64 },
+    GateScale {
+        factor: f64,
+    },
     /// Adds `boost` to the velocity of a tone on a bar line.
-    AccentBarStart { boost: f32 },
+    AccentBarStart {
+        boost: f32,
+    },
     /// Moves the onset by the `offsets` template entry for the tone's grid step.
-    GrooveTiming { offsets: ConstRange, grid_ticks: i64 },
+    GrooveTiming {
+        offsets: ConstRange,
+        grid_ticks: i64,
+    },
     /// Scales the velocity by the `scales` template entry for the tone's grid step.
-    GrooveVelocity { scales: ConstRange, grid_ticks: i64 },
+    GrooveVelocity {
+        scales: ConstRange,
+        grid_ticks: i64,
+    },
     /// Scales velocity along a ramp across the onset span measured by the last
     /// [`PerformOp::OnsetSpan`].
-    RampVelocity { start_scale: f32, end_scale: f32 },
+    RampVelocity {
+        start_scale: f32,
+        end_scale: f32,
+    },
     /// Emits pitch-bend gestures across each tone after `delay_s`.
     Vibrato {
         rate_hz: f64,
@@ -64,15 +93,26 @@ pub enum PerformOp {
 
     // Row ops that read neighbouring rows.
     /// Moves the velocity towards the mean of the rows either side, by `weight`.
-    NeighborVelocitySmooth { weight: f32 },
+    NeighborVelocitySmooth {
+        weight: f32,
+    },
     /// Loads the velocity of the row `neighbor_offset` away (or the row's own, at an
     /// edge) into a register.
-    LoadVelocity { register: u8, neighbor_offset: i16 },
+    LoadVelocity {
+        register: u8,
+        neighbor_offset: i16,
+    },
     /// Moves the velocity towards a register by `weight`.
-    MixVelocity { register: u8, weight: f32 },
+    MixVelocity {
+        register: u8,
+        weight: f32,
+    },
     /// Ties the row to the row before it when they belong to different voicings and the gap
     /// between them is at most `max_gap_ticks`. Expects the table in onset order.
-    TieToPrevious { glide_s: f64, max_gap_ticks: i64 },
+    TieToPrevious {
+        glide_s: f64,
+        max_gap_ticks: i64,
+    },
 
     // Table ops.
     /// Stable sort of the rows by onset.
@@ -265,21 +305,26 @@ impl std::fmt::Display for PerformError {
                 f,
                 "performance program radius {radius} is above the limit of {MAX_RADIUS}"
             ),
-            Self::InvalidOperand { op } => write!(f, "performance op `{op}` has an invalid operand"),
-            Self::InvalidRegister(r) => write!(f, "performance op uses register {r}, which does not exist"),
+            Self::InvalidOperand { op } => {
+                write!(f, "performance op `{op}` has an invalid operand")
+            }
+            Self::InvalidRegister(r) => {
+                write!(f, "performance op uses register {r}, which does not exist")
+            }
             Self::UninitializedRegister(r) => {
                 write!(f, "performance op reads register {r} before it is loaded")
             }
             Self::UnmeasuredSpan { op } => {
-                write!(f, "performance op `{op}` runs before the onset span is measured")
+                write!(
+                    f,
+                    "performance op `{op}` runs before the onset span is measured"
+                )
             }
             Self::Lower(msg) => f.write_str(msg),
             Self::Modifier(e) => e.fmt(f),
             Self::InClause { error, .. } => error.fmt(f),
             Self::OnsetBeforeStart {
-                modifier,
-                onset_s,
-                ..
+                modifier, onset_s, ..
             } => write!(
                 f,
                 "`{modifier}` moves a note to {onset_s:.3} s, before the start of the piece"
@@ -470,7 +515,8 @@ impl PerformProgram {
 
     fn pool(&self, range: ConstRange) -> Option<&[f64]> {
         let start = range.start as usize;
-        self.consts.get(start..start.checked_add(range.len as usize)?)
+        self.consts
+            .get(start..start.checked_add(range.len as usize)?)
     }
 
     /// Checks the program before it runs: the radius is within [`MAX_RADIUS`] and no op
@@ -549,7 +595,10 @@ impl PerformProgram {
                 PerformOp::RampVelocity {
                     start_scale,
                     end_scale,
-                } => finite_at_least(start_scale.into(), 0.0) && finite_at_least(end_scale.into(), 0.0),
+                } => {
+                    finite_at_least(start_scale.into(), 0.0)
+                        && finite_at_least(end_scale.into(), 0.0)
+                }
                 PerformOp::Vibrato {
                     rate_hz,
                     depth_cents,
@@ -572,7 +621,10 @@ impl PerformProgram {
                     grace_offset_s,
                     velocity_scale,
                     ..
-                } => finite_at_least(grace_offset_s, 0.0) && finite_at_least(velocity_scale.into(), 0.0),
+                } => {
+                    finite_at_least(grace_offset_s, 0.0)
+                        && finite_at_least(velocity_scale.into(), 0.0)
+                }
                 PerformOp::Roll {
                     subdivisions,
                     start_vel_scale,
@@ -597,7 +649,11 @@ impl PerformProgram {
                     cc,
                     re_pedal_gap_s,
                     half_pedal,
-                } => cc <= 127 && finite_at_least(re_pedal_gap_s, 0.0) && (0.0..=1.0).contains(&half_pedal),
+                } => {
+                    cc <= 127
+                        && finite_at_least(re_pedal_gap_s, 0.0)
+                        && (0.0..=1.0).contains(&half_pedal)
+                }
             };
             if !valid {
                 return Err(PerformError::InvalidOperand { op: op.name() });
@@ -665,8 +721,15 @@ impl PerformProgram {
                 .position(|op| op.is_table_op())
                 .map_or(self.ops.len(), |p| next + p);
             let mut at = next;
-            self.stage(&self.ops[next..end], table, clock, &mut run, outcome, &mut at)
-                .map_err(|e| (origin(at), e))?;
+            self.stage(
+                &self.ops[next..end],
+                table,
+                clock,
+                &mut run,
+                outcome,
+                &mut at,
+            )
+            .map_err(|e| (origin(at), e))?;
             next = end;
         }
         Ok(())
@@ -686,10 +749,7 @@ impl PerformProgram {
     ) -> Result<(), PerformError> {
         let spine = clock.spine;
         let rows = table.len();
-        let snapshot = ops
-            .iter()
-            .any(|op| op.reach() > 0)
-            .then(|| table.clone());
+        let snapshot = ops.iter().any(|op| op.reach() > 0).then(|| table.clone());
         let window = snapshot.as_ref().map(|rows| Window {
             rows,
             radius: self.radius,
@@ -791,7 +851,8 @@ impl PerformProgram {
                 PerformOp::GrooveVelocity { scales, grid_ticks } => {
                     let scales = self.pool(scales).unwrap_or_default();
                     for i in 0..rows {
-                        let sc = scales[groove_slot(&positions[i], grid_ticks, scales.len())] as f32;
+                        let sc =
+                            scales[groove_slot(&positions[i], grid_ticks, scales.len())] as f32;
                         table.velocity[i] = (table.velocity[i] * sc).clamp(0.0, 1.0);
                     }
                 }
@@ -1024,10 +1085,7 @@ impl PerformProgram {
                 let gestures = &mut outcome.extra_gestures;
                 let mut onsets: Vec<f64> = Vec::new();
                 for &on in &table.onset {
-                    if onsets
-                        .last()
-                        .is_none_or(|&prev| (on - prev).abs() > 0.01)
-                    {
+                    if onsets.last().is_none_or(|&prev| (on - prev).abs() > 0.01) {
                         onsets.push(on);
                     }
                 }
@@ -1323,10 +1381,7 @@ pub fn apply_part_performance(
                 ));
             }
             ScoreGesture::Keyswitch { at, key } => {
-                extra_gestures.push((
-                    spine.ticks_to_seconds(at),
-                    GestureKind::Keyswitch { key },
-                ));
+                extra_gestures.push((spine.ticks_to_seconds(at), GestureKind::Keyswitch { key }));
             }
         }
     }

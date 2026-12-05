@@ -204,10 +204,9 @@ part lead in verse : MonoLegato {
         let parsed_old = parse("old.mz", old);
         assert_eq!(parsed_old.cst.text(), old);
         assert!(
-            parsed_old
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "E0120" && d.message.contains("verification declarations use `check`, not `gate`")),
+            parsed_old.diagnostics.iter().any(|d| d.code == "E0120"
+                && d.message
+                    .contains("verification declarations use `check`, not `gate`")),
             "expected E0120 migration diagnostic, got {:?}",
             parsed_old.diagnostics
         );

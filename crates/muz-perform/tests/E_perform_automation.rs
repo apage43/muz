@@ -9,7 +9,7 @@ use muz_perform::{
 use muz_score::{CompiledWorkspace, ExpressCurve, TonePerformanceMeta, compile_source_str};
 use muz_types::{
     AutomationSegment, CANONICAL_PPQ, DefId, FormSpine, GestureEvent, GestureKind, Meter, NodeId,
-    ParamIdx, ScoreTick, SectionSpine, Seconds, TempoCurve, TickSpan, TieFrom, TransportSlice,
+    ParamIdx, ScoreTick, Seconds, SectionSpine, TempoCurve, TickSpan, TieFrom, TransportSlice,
 };
 use std::collections::BTreeMap;
 
@@ -149,7 +149,10 @@ fn automation_keeps_moving_through_the_export_tail() {
 fn transport_position_keeps_moving_through_the_export_tail() {
     let spine = compile("").topology.spine;
     let ten_beats = ScoreTick(10 * BEAT);
-    assert_eq!(TempoMap::new(&spine).seconds_to_tick(Seconds(5.0)), ten_beats);
+    assert_eq!(
+        TempoMap::new(&spine).seconds_to_tick(Seconds(5.0)),
+        ten_beats
+    );
     assert_eq!(seconds_to_tick(&spine, Seconds(5.0)), ten_beats);
     assert_eq!(
         ticks_to_seconds_through_tail(&spine, ScoreTick(12 * BEAT)),
@@ -161,7 +164,10 @@ fn transport_position_keeps_moving_through_the_export_tail() {
         Seconds(3.0)
     );
     let slice = frame_to_transport_slice(&spine, RATE, 4500, 500);
-    assert_eq!((slice.start_tick, slice.end_tick), (ScoreTick(9 * BEAT), ten_beats));
+    assert_eq!(
+        (slice.start_tick, slice.end_tick),
+        (ScoreTick(9 * BEAT), ten_beats)
+    );
 
     // The tail carries on at the tempo the form ends with.
     let slowing = FormSpine {
@@ -237,19 +243,16 @@ fn chase_part() -> PerformedPart {
             (Seconds(0.0), GestureKind::Keyswitch { key: 24 }),
             (
                 Seconds(0.1),
-                GestureKind::ControlChange {
-                    cc: 64,
-                    value: 1.0,
-                },
+                GestureKind::ControlChange { cc: 64, value: 1.0 },
             ),
-            (Seconds(0.2), GestureKind::ControlChange { cc: 1, value: 0.7 }),
+            (
+                Seconds(0.2),
+                GestureKind::ControlChange { cc: 1, value: 0.7 },
+            ),
             (Seconds(0.3), GestureKind::PitchBend { semitones: -2.0 }),
             (
                 Seconds(2.5),
-                GestureKind::ControlChange {
-                    cc: 64,
-                    value: 0.0,
-                },
+                GestureKind::ControlChange { cc: 64, value: 0.0 },
             ),
         ],
         warnings: Vec::new(),
@@ -299,10 +302,7 @@ fn a_seek_chases_held_notes_controllers_bend_keyswitch_and_expression() {
         vec![
             GestureKind::Keyswitch { key: 24 },
             GestureKind::ControlChange { cc: 1, value: 0.7 },
-            GestureKind::ControlChange {
-                cc: 64,
-                value: 1.0
-            },
+            GestureKind::ControlChange { cc: 64, value: 1.0 },
             GestureKind::PitchBend { semitones: -2.0 },
             GestureKind::ParamSet {
                 param: ParamIdx(5),
@@ -330,11 +330,12 @@ fn a_seek_chases_held_notes_controllers_bend_keyswitch_and_expression() {
 
     // 2.7 s: no note sounds and the pedal has been lifted; the keyswitch stays latched.
     let at_2700 = kinds(2700);
-    assert!(!at_2700.iter().any(|k| matches!(k, GestureKind::NoteOn { .. })));
-    assert!(at_2700.contains(&GestureKind::ControlChange {
-        cc: 64,
-        value: 0.0
-    }));
+    assert!(
+        !at_2700
+            .iter()
+            .any(|k| matches!(k, GestureKind::NoteOn { .. }))
+    );
+    assert!(at_2700.contains(&GestureKind::ControlChange { cc: 64, value: 0.0 }));
     assert!(at_2700.contains(&GestureKind::Keyswitch { key: 24 }));
     assert!(
         !at_2700

@@ -251,10 +251,7 @@ pub fn resolve_launch_target(
             let mut entries = Vec::new();
             walk_library_root(&label, p, p, 0, &mut seen, &mut entries);
             if let Some(best) = most_recent_entry(&entries) {
-                let root_name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("library");
+                let root_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("library");
                 return ResolvedLaunch {
                     compile_target: Some(best.path.clone()),
                     primary_library_root: Some(p.to_path_buf()),
@@ -383,13 +380,7 @@ impl LibraryState {
         let cfg = DeskConfig::load();
         let env_lib = env_library_var();
         let cwd = std::env::current_dir().ok();
-        Self::scan_with_roots(
-            None,
-            current_root,
-            &cfg,
-            env_lib.as_deref(),
-            cwd.as_deref(),
-        )
+        Self::scan_with_roots(None, current_root, &cfg, env_lib.as_deref(), cwd.as_deref())
     }
 
     /// Scan library roots with an optional explicit primary library directory (e.g. from `mz desk <dir>`).
@@ -516,7 +507,11 @@ impl LibraryState {
             let b_ex = b.category == "examples" || b.category.starts_with("examples/");
             a_ex.cmp(&b_ex)
                 .then_with(|| a.category.cmp(&b.category))
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
         });
 
         Self {

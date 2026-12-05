@@ -462,9 +462,9 @@ impl EvalErrorKind {
             Self::ZoneWithoutPath { index } => format!(
                 "`sampler.zones` entry {index} has no sample `path`, so it could never sound"
             ),
-            Self::NotAModifier { found } => format!(
-                "`with` expects a modifier, found a {found} value"
-            ),
+            Self::NotAModifier { found } => {
+                format!("`with` expects a modifier, found a {found} value")
+            }
             Self::Other => String::new(),
         }
     }

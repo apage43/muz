@@ -434,9 +434,10 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                     .truncate()
                                     .help_when_truncated(&cand.label),
                             )
-                            .children(cand.recommended.then(|| {
-                                meta_bold("Recommended", theme::warn())
-                            })),
+                            .children(
+                                cand.recommended
+                                    .then(|| meta_bold("Recommended", theme::warn())),
+                            ),
                     )
                     .child(
                         compact_toggle(
@@ -447,12 +448,13 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                 format!("Choose {}", cand.id)
                             },
                             chosen,
-                            format!("Select candidate {} (press Send answer to confirm)", cand.id),
+                            format!(
+                                "Select candidate {} (press Send answer to confirm)",
+                                cand.id
+                            ),
                         )
                         .hover_alone()
-                        .on_press(move |st: &mut DeskState| {
-                            st.select_request_candidate(ri, &cid)
-                        }),
+                        .on_press(move |st: &mut DeskState| st.select_request_candidate(ri, &cid)),
                     ),
             );
         }
@@ -594,8 +596,12 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .items_center()
                 .child(meta_text("Enter saves note", theme::faint()))
                 .child(
-                    button_ok("save-note-btn", "Save note", "Save note anchored to the scope chip above")
-                        .on_press(|st: &mut DeskState| st.save_note()),
+                    button_ok(
+                        "save-note-btn",
+                        "Save note",
+                        "Save note anchored to the scope chip above",
+                    )
+                    .on_press(|st: &mut DeskState| st.save_note()),
                 ),
         );
 
@@ -830,7 +836,10 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                 .items_center()
                 .justify_between()
                 .child(body_bold("Source changes", theme::text()))
-                .child(meta_text(format!("Revision {}", s.revision), theme::faint())),
+                .child(meta_text(
+                    format!("Revision {}", s.revision),
+                    theme::faint(),
+                )),
         )
         .child(code_lines)
         .child(

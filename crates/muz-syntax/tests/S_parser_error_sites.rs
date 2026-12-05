@@ -34,7 +34,11 @@ const CASES: &[(&str, &str, &str)] = &[
     ("E0134", "t.mz", "let r = { 36: \"kick\" }\n"),
     ("E0135", "t.mz", "let x = <= 3\n"),
     ("E0136", "t.mz", "part p { lyrics \"a\"\n lyrics \"b\" }\n"),
-    ("E0137", "t.mz", "part v : Vocal(tone = \"x\") { score { | c4:w | } }\n"),
+    (
+        "E0137",
+        "t.mz",
+        "part v : Vocal(tone = \"x\") { score { | c4:w | } }\n",
+    ),
     ("E0138", "t.mz", "form a:0\n"),
     ("E0139", "t.mz", "meter 4/4, a [bar 2..3]: 3/4\n"),
     ("E0141", "t.mz", "fn f(a) {\n  let b = a\n  -1\n  b\n}\n"),
@@ -50,9 +54,16 @@ fn every_parser_error_site_has_a_negative_case() {
         assert_eq!(out.cst.text(), src, "{code}: lossless");
         let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&code), "{code}: got {:?}", out.diagnostics);
-        assert!(codes.len() <= 3, "{code}: too many diagnostics {:?}", out.diagnostics);
+        assert!(
+            codes.len() <= 3,
+            "{code}: too many diagnostics {:?}",
+            out.diagnostics
+        );
         for d in &out.diagnostics {
-            assert!(d.span.start <= d.span.end && d.span.end as usize <= src.len(), "{code}: span {d:?}");
+            assert!(
+                d.span.start <= d.span.end && d.span.end as usize <= src.len(),
+                "{code}: span {d:?}"
+            );
         }
     }
     // E0140 (nesting depth) is covered by S_parser_recovery.
@@ -61,7 +72,11 @@ fn every_parser_error_site_has_a_negative_case() {
 #[test]
 fn drum_lane_missing_colon_is_reported() {
     let out = parse("t.mz", "let d = drums { | kick x x | }\n");
-    assert!(out.diagnostics.iter().any(|d| d.code == "E0112"), "{:?}", out.diagnostics);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E0112"),
+        "{:?}",
+        out.diagnostics
+    );
 }
 
 /// Small deterministic generator so the property test needs no extra dependency.
@@ -130,7 +145,11 @@ fn mutated_input_never_panics_and_stays_lossless() {
         for _ in 0..40 {
             let m = mutate(src, &mut rng);
             let out = parse("m.mz", &m);
-            assert_eq!(out.cst.text(), m, "CST not lossless for mutated input:\n{m}");
+            assert_eq!(
+                out.cst.text(),
+                m,
+                "CST not lossless for mutated input:\n{m}"
+            );
             for d in &out.diagnostics {
                 assert!(d.span.end as usize <= m.len() && d.span.start <= d.span.end);
             }
@@ -149,5 +168,10 @@ fn mutated_input_never_panics_and_stays_lossless() {
         }
     }
     // A handful of random edits must not explode into per-token cascades.
-    assert!(worst.0 <= 12, "a mutated file produced {} diagnostics:\n{}", worst.0, worst.1);
+    assert!(
+        worst.0 <= 12,
+        "a mutated file produced {} diagnostics:\n{}",
+        worst.0,
+        worst.1
+    );
 }

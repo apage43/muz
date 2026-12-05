@@ -19,15 +19,13 @@ pub use lens::{
     LensEditError, LensPutResult, OverrideWindow, apply_change_to_source,
     apply_change_to_workspace, apply_change_to_workspace_checked, apply_mutation_checked,
     bus_owner, incoming_sustaining_tones, outgoing_sustaining_tones, override_window,
-    put_opaque_override, put_param_checked,
-    put_param_iso, put_score_checked, put_score_proj, recompile_with_sources,
-    render_score_override, verify_param_written,
+    put_opaque_override, put_param_checked, put_param_iso, put_score_checked, put_score_proj,
+    recompile_with_sources, render_score_override, verify_param_written,
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use perf_meta::{
-    CheckAssertionResult, ExpressCurve, ModifierError, ModifierScope,
-    PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta, articulation_effect,
-    expression_lane_slot,
+    CheckAssertionResult, ExpressCurve, ModifierError, ModifierScope, PartPerformanceData,
+    PerformModifier, ScoreGesture, TonePerformanceMeta, articulation_effect, expression_lane_slot,
 };
 
 use muz_types::{
@@ -95,7 +93,10 @@ pub fn resolve_device_paths(dev: &DeviceInstanceSpec, root_dir: &Path) -> Device
 pub enum PitchSpec {
     Midi(f64),
     /// Zero-based index into the active chord's members (a sketch coordinate).
-    ChordDegree { degree: i8, octave: i8 },
+    ChordDegree {
+        degree: i8,
+        octave: i8,
+    },
     /// A written `^n` degree note: `degree` is the `n` as written, resolved
     /// against the chord active where the note is placed (see
     /// [`score_lower::degree_midi`]). Compiled score events never hold it.
@@ -555,11 +556,15 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
         // Verify chord-to-chord glide override produced explicit `TieFrom` edges
         let gtr = &ws.parts["gtr_rhythm"];
         let has_glide_tie = gtr.events.iter().any(|ev| match ev {
-            ScoreEvent::Voicing { tones, .. } => tones
-                .iter()
-                .any(|t| t.tie_from.is_some_and(|tf| (tf.glide.0 - 0.038).abs() < 1e-6)),
+            ScoreEvent::Voicing { tones, .. } => tones.iter().any(|t| {
+                t.tie_from
+                    .is_some_and(|tf| (tf.glide.0 - 0.038).abs() < 1e-6)
+            }),
         });
-        assert!(has_glide_tie, "expected 38ms chord-to-chord TieFrom glide in chorus#2 override");
+        assert!(
+            has_glide_tie,
+            "expected 38ms chord-to-chord TieFrom glide in chorus#2 override"
+        );
     }
 
     #[test]
@@ -606,7 +611,10 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
         )
         .unwrap();
         assert_eq!(iso.grade, LensKind::Iso);
-        assert!(iso.updated_source.contains("// Keep this header comment intact!"));
+        assert!(
+            iso.updated_source
+                .contains("// Keep this header comment intact!")
+        );
         assert!(iso.updated_source.contains("gain = 65%"));
 
         // 2. Proj lens guarded by BoundaryPolicy + inserts scoped override
@@ -637,15 +645,26 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
         );
         let proj = put_score_proj(src, &score_op, &ws.topology.spine, 0).unwrap();
         assert_eq!(proj.grade, LensKind::Proj);
-        assert!(proj.updated_source.contains("override verse#1 / lead [bars 1..2]"));
+        assert!(
+            proj.updated_source
+                .contains("override verse#1 / lead [bars 1..2]")
+        );
 
         // 3. Opaque lens pins SemanticHash & sets needs_generalize
         let hash = SemanticHash(0x1234_5678_9abc_def0);
         assert_eq!(
-            put_opaque_override(src, &score_op, &ws.topology.spine, hash, SemanticHash(99), 0),
+            put_opaque_override(
+                src,
+                &score_op,
+                &ws.topology.spine,
+                hash,
+                SemanticHash(99),
+                0
+            ),
             Err(LensError::OpaqueTargetRequiresScopedOverride)
         );
-        let opaque = put_opaque_override(src, &score_op, &ws.topology.spine, hash, hash, 0).unwrap();
+        let opaque =
+            put_opaque_override(src, &score_op, &ws.topology.spine, hash, hash, 0).unwrap();
         assert_eq!(opaque.grade, LensKind::Opaque);
         assert!(opaque.needs_generalize);
         assert_eq!(opaque.expected_semantic_hash, Some(hash));
@@ -829,28 +848,48 @@ check disjoint(base_motif, base_motif.shift(4beats))
         assert_eq!(bass_trk.extra_sends[0].bus_id, "aux_rev");
         assert_eq!(bass_trk.insert_nodes.len(), 4); // hp, limiter, rack, bass_trk.out
         // Check rack, kit, sfz, zones, plugin, procedural IR extras
-        assert!(ws.topology.devices.iter().any(|d| d
-            .extra
-            .as_ref()
-            .is_some_and(|e| e.rack.as_ref().is_some_and(|r| r.branches.len() == 2 && r.modulations.len() == 1))));
-        assert!(ws.topology.devices.iter().any(|d| d
-            .extra
-            .as_ref()
-            .is_some_and(|e| e.kit.as_ref().is_some_and(|k| k.voices.len() == 2))));
-        assert!(ws.topology.devices.iter().any(|d| d
-            .extra
-            .as_ref()
-            .is_some_and(|e| !e.zones.is_empty() && (e.zones[0].root_midi - 60.15).abs() < 1e-6)));
-        assert!(ws.topology.devices.iter().any(|d| d
-            .extra
-            .as_ref()
-            .is_some_and(|e| e.sfz_options.as_ref().is_some_and(|s| s.max_voices == 256))));
-        assert!(ws.topology.devices.iter().any(|d| d.plugin_bundle_id.as_deref() == Some("chowtape")
-            && d.extra.as_ref().is_some_and(|e| e.offline_render && e.plugin_state_path.as_deref() == Some("tape.state") && e.clap_param_values.len() == 1)));
-        assert!(ws.topology.devices.iter().any(|d| d
-            .extra
-            .as_ref()
-            .is_some_and(|e| e.procedural_ir.is_some())));
+        assert!(
+            ws.topology
+                .devices
+                .iter()
+                .any(|d| d
+                    .extra
+                    .as_ref()
+                    .is_some_and(|e| e
+                        .rack
+                        .as_ref()
+                        .is_some_and(|r| r.branches.len() == 2 && r.modulations.len() == 1)))
+        );
+        assert!(ws.topology.devices.iter().any(|d| {
+            d.extra
+                .as_ref()
+                .is_some_and(|e| e.kit.as_ref().is_some_and(|k| k.voices.len() == 2))
+        }));
+        assert!(ws.topology.devices.iter().any(|d| {
+            d.extra
+                .as_ref()
+                .is_some_and(|e| !e.zones.is_empty() && (e.zones[0].root_midi - 60.15).abs() < 1e-6)
+        }));
+        assert!(ws.topology.devices.iter().any(|d| {
+            d.extra
+                .as_ref()
+                .is_some_and(|e| e.sfz_options.as_ref().is_some_and(|s| s.max_voices == 256))
+        }));
+        assert!(
+            ws.topology
+                .devices
+                .iter()
+                .any(|d| d.plugin_bundle_id.as_deref() == Some("chowtape")
+                    && d.extra.as_ref().is_some_and(|e| e.offline_render
+                        && e.plugin_state_path.as_deref() == Some("tape.state")
+                        && e.clap_param_values.len() == 1))
+        );
+        assert!(
+            ws.topology
+                .devices
+                .iter()
+                .any(|d| d.extra.as_ref().is_some_and(|e| e.procedural_ir.is_some()))
+        );
         // Check multi-point automation waypoints
         assert_eq!(ws.topology.automations.len(), 1);
         assert_eq!(ws.topology.automations[0].waypoints.len(), 2);
@@ -866,15 +905,26 @@ check disjoint(base_motif, base_motif.shift(4beats))
         // Check part performance metadata (articulations, express, modifiers)
         let bass_perf = &ws.part_performance["bass"];
         assert_eq!(bass_perf.all_modifiers().count(), 2);
-        assert!(bass_perf.tone_meta.values().any(|m| m.express.contains_key("brightness")));
+        assert!(
+            bass_perf
+                .tone_meta
+                .values()
+                .any(|m| m.express.contains_key("brightness"))
+        );
         let lead_perf = &ws.part_performance["lead"];
-        assert!(lead_perf.tone_meta.values().any(|m| m.keyswitch == Some(24) && m.bend_semitones == Some(-2.0) && !m.cc.is_empty()));
+        assert!(lead_perf.tone_meta.values().any(|m| m.keyswitch == Some(24)
+            && m.bend_semitones == Some(-2.0)
+            && !m.cc.is_empty()));
 
         // A failing `check <bool_expr>` is recorded as a failed assertion, not a compile error
-        let fail = compile_source_str("fail.mz", "piece f\ncheck 1 == 2, \"math broken\"\n").unwrap();
+        let fail =
+            compile_source_str("fail.mz", "piece f\ncheck 1 == 2, \"math broken\"\n").unwrap();
         assert_eq!(fail.check_assertions.len(), 1);
         assert!(!fail.check_assertions[0].passed);
-        assert_eq!(fail.check_assertions[0].message.as_deref(), Some("math broken"));
+        assert_eq!(
+            fail.check_assertions[0].message.as_deref(),
+            Some("math broken")
+        );
     }
 
     #[test]
@@ -1249,7 +1299,10 @@ automate master.gain in main [bars 1..5]: 0dB -> -3dB smooth
         };
 
         let resolved = resolve_device_paths(&root_dev, tmp.path());
-        assert_eq!(resolved.asset_path.as_deref(), Some("pack-vault/untouched.sfz"));
+        assert_eq!(
+            resolved.asset_path.as_deref(),
+            Some("pack-vault/untouched.sfz")
+        );
         let extra = resolved.extra.as_ref().unwrap();
         assert_eq!(extra.zones[0].path, wav_local.to_string_lossy());
         assert_eq!(extra.zones[1].path, "pack-vault/kick.wav");
@@ -1329,7 +1382,11 @@ automate drum_bus.send.aux_room in main [bars 1..3]: -12dB -> -3dB smooth
 
         // 2. Explicit `drum_bus` has pre-insert unity `drum_bus.in`, inserts (`comp`, `freq_shift`),
         //    and post-insert `drum_bus` fader carrying `-4.5dB` ONCE (outgoing edge to master is `0dB`).
-        let bus_in = topo.devices.iter().find(|d| d.path == "drum_bus.in").unwrap();
+        let bus_in = topo
+            .devices
+            .iter()
+            .find(|d| d.path == "drum_bus.in")
+            .unwrap();
         let bus_out = topo.devices.iter().find(|d| d.path == "drum_bus").unwrap();
         let master_in = topo
             .devices
@@ -1410,8 +1467,13 @@ automate drum_bus.send.aux_room in main [bars 1..3]: -12dB -> -3dB smooth
             .as_ref()
             .unwrap();
         assert!(
-            wide_rack.branches[1].devices.iter().any(|d| d.spec.type_id == "fx.gain"
-                && d.param_values.iter().any(|&(idx, v)| idx == ParamIdx(1) && v > 0.5)),
+            wide_rack.branches[1]
+                .devices
+                .iter()
+                .any(|d| d.spec.type_id == "fx.gain"
+                    && d.param_values
+                        .iter()
+                        .any(|&(idx, v)| idx == ParamIdx(1) && v > 0.5)),
             "wide_above LR2 high band must include polarity invert"
         );
 
@@ -1483,8 +1545,14 @@ track lead = lead_p
                 .find(|(idx, _)| *idx == ParamIdx(1))
                 .map(|(_, v)| *v)
                 .unwrap();
-            assert!((gain_param - (-4.5)).abs() < 1e-5, "expected gain_db=-4.5, got {gain_param}");
-            assert!((pan_param - 0.4).abs() < 1e-5, "expected pan=0.4, got {pan_param}");
+            assert!(
+                (gain_param - (-4.5)).abs() < 1e-5,
+                "expected gain_db=-4.5, got {gain_param}"
+            );
+            assert!(
+                (pan_param - 0.4).abs() < 1e-5,
+                "expected pan=0.4, got {pan_param}"
+            );
 
             // Edge lead.out -> duck_bus must carry 0 dB (never double-apply track gain_db!)
             let duck_in = topo
@@ -1548,9 +1616,9 @@ track lead = lead_p
                 .find(|d| d.path == "duck_bus.comp")
                 .expect("expected duck_bus.comp");
             assert!(
-                topo.edges
-                    .iter()
-                    .any(|e| e.is_sidechain && e.from == kick_out.node_id && e.to == duck_comp.node_id),
+                topo.edges.iter().any(|e| e.is_sidechain
+                    && e.from == kick_out.node_id
+                    && e.to == duck_comp.node_id),
                 "sidechain tap must come from kick.out (post-fader)"
             );
             post_send.gain_db
@@ -1607,7 +1675,10 @@ track f = p -> synth.studio() -> master
             ("group", -3.0),
         ] {
             let got = gain_of(path);
-            assert!((got - expected).abs() < 1e-5, "{path}: expected {expected} dB, got {got}");
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "{path}: expected {expected} dB, got {got}"
+            );
         }
     }
 
@@ -1621,7 +1692,9 @@ track f = p -> synth.studio() -> master
             from_value: -6.0,
             to_value: -3.5,
         };
-        let owner = muz_types::ControlOwner::ExclusiveTrack { part_id: "a".into() };
+        let owner = muz_types::ControlOwner::ExclusiveTrack {
+            part_id: "a".into(),
+        };
         let out = put_param_iso(src, &op, &owner, None).expect("fader override applies");
         assert_eq!(out.updated_source, src.replace("@ levels.lead", "@ -3.5dB"));
     }
@@ -1651,9 +1724,9 @@ track f = p -> synth.studio() -> master
                 Err(d) => d,
             };
             assert!(
-                diags.iter().any(|d| {
-                    &src[d.span.start as usize..d.span.end as usize] == fader
-                }),
+                diags
+                    .iter()
+                    .any(|d| { &src[d.span.start as usize..d.span.end as usize] == fader }),
                 "no diagnostic spans `{fader}`: {diags:?}"
             );
         }
@@ -1813,11 +1886,8 @@ automate drums.snare.send.room in main [bars 1..2]: -12dB -> -4dB smooth
         let topo = &ws.topology;
 
         // 1. Verify cycle-free DAG via Kahn's topological sort
-        let mut in_deg: std::collections::BTreeMap<muz_types::NodeId, usize> = topo
-            .devices
-            .iter()
-            .map(|d| (d.node_id, 0usize))
-            .collect();
+        let mut in_deg: std::collections::BTreeMap<muz_types::NodeId, usize> =
+            topo.devices.iter().map(|d| (d.node_id, 0usize)).collect();
         let mut adj: std::collections::BTreeMap<muz_types::NodeId, Vec<muz_types::NodeId>> =
             std::collections::BTreeMap::new();
         for e in &topo.edges {
@@ -1907,9 +1977,9 @@ automate drums.snare.send.room in main [bars 1..2]: -12dB -> -4dB smooth
             .find(|d| d.path == "bass_bus.comp")
             .expect("bass_bus.comp must exist");
         assert!(
-            topo.edges.iter().any(|e| e.is_sidechain
-                && e.from == kick_out.node_id
-                && e.to == bass_comp.node_id),
+            topo.edges
+                .iter()
+                .any(|e| e.is_sidechain && e.from == kick_out.node_id && e.to == bass_comp.node_id),
             "sidechain: drums.kick must tap drums.kick.out"
         );
         assert!(
@@ -2008,8 +2078,8 @@ track drums = p -> bad -> master
         let errs = compile_source_str("bad_kit_pad.mz", bad_pad_src)
             .expect_err("unknown kit pad key must fail");
         assert!(
-            errs.iter().any(|d| d.message.contains("bogus_key")
-                && d.message.contains("valid pad keys")),
+            errs.iter()
+                .any(|d| d.message.contains("bogus_key") && d.message.contains("valid pad keys")),
             "expected clear unknown kit pad key diagnostic, got {errs:?}"
         );
     }
@@ -2135,8 +2205,18 @@ check drop_chords[1].symbol == "Fmaj7" && drop_chords[1].at == 12beats
             .find(|a| a.target_node == pad_bus_mute.node_id && a.param == ParamIdx(0))
             .expect("pad_bus.mute automation segment must exist");
         // Two blackout windows on pad_bus: one at -76dB and one at -80dB
-        assert!(bus_mute_auto.waypoints.iter().any(|w| (w.1 - (-76.0)).abs() < 1e-3));
-        assert!(bus_mute_auto.waypoints.iter().any(|w| (w.1 - (-80.0)).abs() < 1e-3));
+        assert!(
+            bus_mute_auto
+                .waypoints
+                .iter()
+                .any(|w| (w.1 - (-76.0)).abs() < 1e-3)
+        );
+        assert!(
+            bus_mute_auto
+                .waypoints
+                .iter()
+                .any(|w| (w.1 - (-80.0)).abs() < 1e-3)
+        );
         assert!(
             ws.topology
                 .automations
@@ -2286,8 +2366,8 @@ form main:1
 part p = score { | C4:w | }
 track t = p -> synth.studio() -> master
 "#;
-        let ws_ms = compile_source_str("tail_ms_test.mz", src_ms)
-            .expect("`tail 4500ms` must compile");
+        let ws_ms =
+            compile_source_str("tail_ms_test.mz", src_ms).expect("`tail 4500ms` must compile");
         assert!((ws_ms.topology.spine.tail_s.unwrap() - 4.5).abs() < 1e-6);
 
         let src_beats = r#"
@@ -2383,8 +2463,9 @@ track vox = lead -> clap("synth_alias", {
 
 automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
 "#;
-        let ws = compile_source_str("clap_vocal_test.mz", src)
-            .expect("json_encode, part_lyrics, extended plugin options, and external automate must compile");
+        let ws = compile_source_str("clap_vocal_test.mz", src).expect(
+            "json_encode, part_lyrics, extended plugin options, and external automate must compile",
+        );
         let vox_dev = ws
             .topology
             .devices
@@ -2398,9 +2479,20 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
         assert_eq!(extra.plugin_bend_range, Some((2.0, 2.0)));
         assert_eq!(extra.plugin_keyswitch_mode.as_deref(), Some("latched"));
         assert_eq!(extra.clap_param_values, vec![(100, 0.42)]);
-        assert!(extra.plugin_named_params.contains(&("Breath".to_owned(), 0.65)));
-        assert!(extra.plugin_named_params.contains(&("Restart".to_owned(), 1.0)));
-        let json_str = extra.plugin_state_nih_json.as_deref().expect("state_nih_json set");
+        assert!(
+            extra
+                .plugin_named_params
+                .contains(&("Breath".to_owned(), 0.65))
+        );
+        assert!(
+            extra
+                .plugin_named_params
+                .contains(&("Restart".to_owned(), 1.0))
+        );
+        let json_str = extra
+            .plugin_state_nih_json
+            .as_deref()
+            .expect("state_nih_json set");
         let parsed: serde_json::Value = serde_json::from_str(json_str).expect("valid JSON");
         assert_eq!(parsed["lyrics"], "open sky ~ home");
         assert_eq!(parsed["version"], 1);

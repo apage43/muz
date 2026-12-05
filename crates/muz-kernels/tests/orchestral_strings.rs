@@ -208,7 +208,11 @@ fn full_compass_helmholtz_oscillation_and_pitch_accuracy() {
             let cents = 1200.0 * (f0 / target_hz).log2();
             // Measure exact H1, H2, H3, H4 energy via Goertzel/DFT at k * target_hz!
             let mut h_db = [0.0_f64; 4];
-            let tot_p: f64 = steady.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().max(1e-12);
+            let tot_p: f64 = steady
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .max(1e-12);
             for k in 0..4 {
                 let fk = f0 * (k + 1) as f64;
                 let w = std::f64::consts::TAU * fk / f64::from(SR);
@@ -238,7 +242,11 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     // 1. Spiccato: fast lock-in & clean decay after bow bounces off
     let mut spicc = make_device(
         "synth.bowed_string",
-        &[("family", 0.0), ("articulation", 1.0), ("ensemble_size", 1.0)],
+        &[
+            ("family", 0.0),
+            ("articulation", 1.0),
+            ("ensemble_size", 1.0),
+        ],
     );
     let ev = vec![(
         0,
@@ -312,7 +320,11 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     // 3. Pizzicato: crisp plucked transient + free decay
     let mut pizz = make_device(
         "synth.bowed_string",
-        &[("family", 2.0), ("articulation", 4.0), ("ensemble_size", 1.0)],
+        &[
+            ("family", 2.0),
+            ("articulation", 4.0),
+            ("ensemble_size", 1.0),
+        ],
     );
     let (pl, _) = render_kernel(pizz.as_mut(), (SR as f64 * 0.60) as usize, &ev, None);
     assert!(rms(&pl[0..(SR as f64 * 0.06) as usize]) > 0.02);
@@ -324,7 +336,11 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     for (label, art) in [("marcato", 2.0), ("tremolo", 3.0), ("detache", 5.0)] {
         let mut k = make_device(
             "synth.bowed_string",
-            &[("family", 0.0), ("articulation", art), ("ensemble_size", 8.0)],
+            &[
+                ("family", 0.0),
+                ("articulation", art),
+                ("ensemble_size", 8.0),
+            ],
         );
         let (l, r) = render_kernel(k.as_mut(), (SR as f64 * 0.5) as usize, &ev, None);
         assert!(
@@ -437,7 +453,9 @@ fn ensemble_16_decorrelation_divisi_and_stage_spatial_imaging() {
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
         let n = (rng as i32) as f32 / 2147483648.0;
         let env = (-(i as f32) / 1800.0).exp();
-        *s = (0.5 * (i as f32 * 0.045).sin() + 0.3 * (i as f32 * 0.135).sin() + 0.25 * n) * env * 0.4;
+        *s = (0.5 * (i as f32 * 0.045).sin() + 0.3 * (i as f32 * 0.135).sin() + 0.25 * n)
+            * env
+            * 0.4;
     }
     let mut stg_left = make_device("fx.stage", &[("stage_x", -0.75), ("stage_y", 0.22)]);
     let mut stg_right = make_device("fx.stage", &[("stage_x", 0.75), ("stage_y", 0.22)]);
@@ -449,10 +467,30 @@ fn ensemble_16_decorrelation_divisi_and_stage_spatial_imaging() {
         "fx.stage",
         &[("stage_x", 0.0), ("stage_y", 0.08), ("spot_mix", 0.0)],
     );
-    let (ll, lr) = render_kernel(stg_left.as_mut(), impulse.len(), &[], Some((&impulse, &impulse)));
-    let (rl, rr) = render_kernel(stg_right.as_mut(), impulse.len(), &[], Some((&impulse, &impulse)));
-    let (fl, _) = render_kernel(stg_front.as_mut(), impulse.len(), &[], Some((&impulse, &impulse)));
-    let (bl, _) = render_kernel(stg_rear.as_mut(), impulse.len(), &[], Some((&impulse, &impulse)));
+    let (ll, lr) = render_kernel(
+        stg_left.as_mut(),
+        impulse.len(),
+        &[],
+        Some((&impulse, &impulse)),
+    );
+    let (rl, rr) = render_kernel(
+        stg_right.as_mut(),
+        impulse.len(),
+        &[],
+        Some((&impulse, &impulse)),
+    );
+    let (fl, _) = render_kernel(
+        stg_front.as_mut(),
+        impulse.len(),
+        &[],
+        Some((&impulse, &impulse)),
+    );
+    let (bl, _) = render_kernel(
+        stg_rear.as_mut(),
+        impulse.len(),
+        &[],
+        Some((&impulse, &impulse)),
+    );
 
     assert!(rms(&ll) > rms(&lr) * 1.15, "stage_x=-0.75 must lean Left");
     assert!(rms(&rr) > rms(&rl) * 1.15, "stage_x=+0.75 must lean Right");
@@ -475,7 +513,12 @@ fn ensemble_16_decorrelation_divisi_and_stage_spatial_imaging() {
     );
     let mut long_imp = vec![0.0_f32; SR as usize * 2];
     long_imp[..4096].copy_from_slice(&impulse[..4096]);
-    let (hl, hr) = render_kernel(hall.as_mut(), long_imp.len(), &[], Some((&long_imp, &long_imp)));
+    let (hl, hr) = render_kernel(
+        hall.as_mut(),
+        long_imp.len(),
+        &[],
+        Some((&long_imp, &long_imp)),
+    );
     assert!(hl.iter().chain(&hr).all(|v| v.is_finite()));
     let early_tail = rms(&hl[SR as usize / 4..SR as usize / 2]);
     let late_tail = rms(&hl[(SR as usize * 3) / 2..]);
@@ -549,7 +592,9 @@ fn orchestra_56_players_performance_benchmark() {
     }
     let (hl, hr) = render_kernel(hall.as_mut(), frames, &[], Some((&bus_l, &bus_r)));
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("56-player physical string orchestra + 5x fx.stage + hall: 1.0s rendered in {elapsed_ms:.1} ms");
+    eprintln!(
+        "56-player physical string orchestra + 5x fx.stage + hall: 1.0s rendered in {elapsed_ms:.1} ms"
+    );
     assert!(hl.iter().chain(&hr).all(|v| v.is_finite()));
     assert!(rms(&bus_l) > 0.03);
 }

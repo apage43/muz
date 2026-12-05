@@ -12,7 +12,7 @@
 use muz_perform::{PerformedPart, PerformedTone, apply_part_performance, lower_part_performed};
 use muz_score::{ModifierScope, PartPerformanceData, PerformModifier, compile_source_str};
 use muz_types::{
-    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, SectionSpine, Seconds, TempoCurve, TickSpan,
+    CANONICAL_PPQ, DefId, FormSpine, Meter, ScoreTick, Seconds, SectionSpine, TempoCurve, TickSpan,
     TieFrom,
 };
 use std::fmt::Write as _;
@@ -37,7 +37,10 @@ fn spine() -> FormSpine {
                 harmony: Vec::new(),
                 meter_changes: vec![
                     (ScoreTick(4 * BEAT), Meter { beats: 7, unit: 8 }),
-                    (ScoreTick(4 * BEAT + seven_eight), Meter { beats: 4, unit: 4 }),
+                    (
+                        ScoreTick(4 * BEAT + seven_eight),
+                        Meter { beats: 4, unit: 4 },
+                    ),
                 ],
             },
             SectionSpine {
@@ -258,7 +261,9 @@ fn write_part(out: &mut String, name: &str, part: &PerformedPart) {
     }
     for w in &part.warnings {
         let w = match *w {
-            muz_perform::PerformWarning::ClampedAtStart { modifier, lost_s, .. } => {
+            muz_perform::PerformWarning::ClampedAtStart {
+                modifier, lost_s, ..
+            } => {
                 format!("clamped {modifier} {lost_s:?}")
             }
             muz_perform::PerformWarning::VoiceStolen { at_s, .. } => format!("stolen {at_s:?}"),
@@ -377,12 +382,9 @@ fn render() -> String {
     // The whole pipeline from source: compiler scopes, lowering, voice allocation.
     let ws = compile_source_str("golden.mz", PIECE).unwrap_or_else(|d| panic!("{d:#?}"));
     for (part_id, part) in &ws.parts {
-        let performed = lower_part_performed(
-            part,
-            ws.part_performance.get(part_id),
-            &ws.topology.spine,
-        )
-        .unwrap();
+        let performed =
+            lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
+                .unwrap();
         write_part(&mut out, part_id, &performed);
     }
     out
@@ -396,7 +398,8 @@ fn every_modifier_performs_exactly_as_pinned() {
         std::fs::write(path, &actual).unwrap();
         return;
     }
-    let expected = std::fs::read_to_string(path).expect("golden file; bless with MZ_BLESS_GOLDEN=1");
+    let expected =
+        std::fs::read_to_string(path).expect("golden file; bless with MZ_BLESS_GOLDEN=1");
     if actual != expected {
         let first = actual
             .lines()
