@@ -29,8 +29,8 @@ use muz_workspace::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 /// One compile session per piece, shared by the desk's watcher and store worker.
 pub type SharedCompileSession = Arc<Mutex<CompileSession>>;
@@ -260,28 +260,58 @@ impl TelemetryRegion {
 }
 
 /// Writer side of the telemetry region for the desk engine: becomes the writer when no other
-/// engine is, retries every [`Self::RETRY`] otherwise, and keeps its [`TelemetryRegion`] in
-/// `shared` for the UI.
+/// engine is and keeps its [`TelemetryRegion`] in `shared` for the UI. While it is not the
+/// writer, a helper thread retries every [`Self::RETRY`] and hands the writer over, so the
+/// engine's (real-time) thread never opens or maps the region itself after the first try.
 pub struct ShmPublisher {
-    path: PathBuf,
     writer: Option<TelemetryShmWriter>,
-    next_try: Instant,
+    /// The writer the retry thread acquired, while one is pending.
+    handoff: Option<mpsc::Receiver<TelemetryShmWriter>>,
+    /// Stops the retry thread when the publisher goes away.
+    stop: Arc<AtomicBool>,
     shared: Arc<Mutex<TelemetryRegion>>,
 }
 
 impl ShmPublisher {
     pub const RETRY: Duration = Duration::from_secs(1);
 
-    /// Tries to become the writer of the region at `path` at once.
+    /// Tries to become the writer of the region at `path` at once, then every
+    /// [`Self::RETRY`] off this thread.
     pub fn new(path: PathBuf, shared: Arc<Mutex<TelemetryRegion>>) -> Self {
-        let mut publisher = Self {
-            path,
-            writer: None,
-            next_try: Instant::now(),
-            shared,
+        Self::with_retry(path, shared, Self::RETRY)
+    }
+
+    /// [`Self::new`], retrying every `retry`.
+    pub fn with_retry(path: PathBuf, shared: Arc<Mutex<TelemetryRegion>>, retry: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = acquire_region(&path, &shared);
+        let handoff = if writer.is_some() {
+            None
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (stop, shared) = (stop.clone(), shared.clone());
+            let spawned = std::thread::Builder::new()
+                .name("mz-desk-shm-retry".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(retry);
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(writer) = acquire_region(&path, &shared) {
+                            let _ = tx.send(writer);
+                            return;
+                        }
+                    }
+                });
+            spawned.ok().map(|_| rx)
         };
-        publisher.try_acquire();
-        publisher
+        Self {
+            writer,
+            handoff,
+            stop,
+            shared,
+        }
     }
 
     pub fn region(&self) -> TelemetryRegion {
@@ -291,57 +321,59 @@ impl ShmPublisher {
             .clone()
     }
 
-    fn set(&self, region: TelemetryRegion) {
-        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if *shared != region {
-            *shared = region;
-        }
-    }
-
-    fn try_acquire(&mut self) {
-        self.next_try = Instant::now() + Self::RETRY;
-        let path = self.path.clone();
-        match TelemetryShmWriter::try_acquire(&path) {
-            Ok(Some(writer)) => {
-                self.writer = Some(writer);
-                self.set(TelemetryRegion::Publishing { path });
-            }
-            Ok(None) => {
-                let region = match TelemetryShmReader::open(&path).and_then(|r| r.read()) {
-                    Ok(read) => TelemetryRegion::OwnedElsewhere {
-                        path,
-                        playing: matches!(read, TelemetryRead::Live(_))
-                            && read.snapshot().playing != 0,
-                    },
-                    Err(e) => TelemetryRegion::Failed {
-                        path,
-                        error: e.to_string(),
-                    },
-                };
-                self.set(region);
-            }
-            Err(e) => self.set(TelemetryRegion::Failed {
-                path,
-                error: e.to_string(),
-            }),
-        }
-    }
-
-    /// Publishes `frame` when this desk is the writer; otherwise retries becoming it once
-    /// [`Self::RETRY`] has passed.
+    /// Publishes `frame` when this desk is the writer, taking over a writer the retry thread
+    /// acquired.
     pub fn publish(&mut self, frame: &muz_proto::ShmTelemetrySnapshot) {
-        if self.writer.is_none() && Instant::now() >= self.next_try {
-            self.try_acquire();
+        if self.writer.is_none()
+            && let Some(handoff) = &self.handoff
+            && let Ok(writer) = handoff.try_recv()
+        {
+            self.writer = Some(writer);
+            self.handoff = None;
         }
         if let Some(writer) = &mut self.writer {
             writer.publish(frame);
         }
     }
+}
 
-    /// Retries at the next publish instead of after [`Self::RETRY`].
-    pub fn retry_now(&mut self) {
-        self.next_try = Instant::now();
+impl Drop for ShmPublisher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// One attempt to become the writer of the region at `path`; records the outcome in `shared`.
+fn acquire_region(path: &Path, shared: &Mutex<TelemetryRegion>) -> Option<TelemetryShmWriter> {
+    let path = path.to_owned();
+    let (writer, region) = match TelemetryShmWriter::try_acquire(&path) {
+        Ok(Some(writer)) => (Some(writer), TelemetryRegion::Publishing { path }),
+        Ok(None) => {
+            let region = match TelemetryShmReader::open(&path).and_then(|r| r.read()) {
+                Ok(read) => TelemetryRegion::OwnedElsewhere {
+                    path,
+                    playing: matches!(read, TelemetryRead::Live(_)) && read.snapshot().playing != 0,
+                },
+                Err(e) => TelemetryRegion::Failed {
+                    path,
+                    error: e.to_string(),
+                },
+            };
+            (None, region)
+        }
+        Err(e) => (
+            None,
+            TelemetryRegion::Failed {
+                path,
+                error: e.to_string(),
+            },
+        ),
+    };
+    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    if *shared != region {
+        *shared = region;
+    }
+    writer
 }
 
 #[cfg(test)]
@@ -388,7 +420,8 @@ mod W_attach_daemon_link_tests {
         let mut other = TelemetryShmWriter::create(&path).unwrap();
         other.publish(&playing());
         let region = shared();
-        let mut publisher = ShmPublisher::new(path.clone(), region.clone());
+        let retry = Duration::from_millis(20);
+        let mut publisher = ShmPublisher::with_retry(path.clone(), region.clone(), retry);
         let owned = TelemetryRegion::OwnedElsewhere {
             path: path.clone(),
             playing: true,
@@ -397,13 +430,22 @@ mod W_attach_daemon_link_tests {
         let text = owned.status_text().unwrap();
         assert!(text.contains("Another engine (playing)"), "{text}");
 
-        // Not retried before RETRY has passed, even once the other writer is gone.
-        drop(other);
+        // While the other writer lives, the retries leave it alone and publishing writes
+        // nothing.
+        std::thread::sleep(retry * 5);
         publisher.publish(&ShmTelemetrySnapshot::default());
         assert_eq!(*region.lock().unwrap(), owned);
+        let read = TelemetryShmReader::open(&path).unwrap().read().unwrap();
+        assert_eq!(read.snapshot().playing, 1);
 
-        publisher.retry_now();
-        publisher.publish(&ShmTelemetrySnapshot::default());
+        // Once it is gone, the retry thread takes the region and the next publish writes it.
+        drop(other);
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while publisher.writer.is_none() {
+            assert!(std::time::Instant::now() < give_up, "never took over");
+            std::thread::sleep(retry);
+            publisher.publish(&ShmTelemetrySnapshot::default());
+        }
         assert_eq!(
             *region.lock().unwrap(),
             TelemetryRegion::Publishing { path: path.clone() }
