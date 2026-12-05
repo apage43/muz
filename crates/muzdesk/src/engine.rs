@@ -610,7 +610,7 @@ fn instantiate_desk_kernels(
     plugin_host: &mut MainThreadHost,
     plugin_handles: &mut Vec<PluginHandle>,
     warnings: &mut Vec<String>,
-) -> BTreeMap<NodeId, Box<dyn AudioKernel>> {
+) -> Result<BTreeMap<NodeId, Box<dyn AudioKernel>>> {
     let instrument_nodes: BTreeSet<NodeId> = topo
         .tracks
         .iter()
@@ -740,11 +740,11 @@ fn instantiate_desk_kernels(
             }
         }
 
-        let mut k = instantiate_kernel(&resolved_dev, sample_rate);
+        let mut k = instantiate_kernel(&resolved_dev, sample_rate)?;
         k.reset(sample_rate);
         kernels.insert(dev.node_id, k);
     }
-    kernels
+    Ok(kernels)
 }
 
 /// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start
@@ -822,7 +822,7 @@ pub fn render_workspace_span_clip(
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
-    );
+    )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
     let mut exec = match exec_res {
@@ -881,7 +881,7 @@ pub fn render_track_stem_offline(
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
-    );
+    )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("freeze graph compilation failed: {e:?}"));
     let mut exec = match exec_res {
@@ -974,7 +974,7 @@ pub fn render_piece_bounce_offline(
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
-    );
+    )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("bounce graph compilation failed: {e:?}"));
     let mut exec = match exec_res {
@@ -1090,7 +1090,7 @@ pub fn measure_piece_cpu_offline(
         &mut plugin_host,
         &mut plugin_handles,
         &mut warnings,
-    );
+    )?;
     let exec_res = GraphExecutor::new(&topo, kernels)
         .map_err(|e| anyhow::anyhow!("CPU profile graph compilation failed: {e:?}"));
     let mut exec = match exec_res {
@@ -1796,7 +1796,7 @@ fn run_loader_reaper_thread(
                 let (schedule, lowered) = desk_gestures(&ws, &topo, sample_rate);
                 let mut warnings = Vec::new();
                 let mut plugin_handles = Vec::new();
-                let mut kernels = instantiate_desk_kernels(
+                let (mut kernels, kernels_ok) = match instantiate_desk_kernels(
                     &ws,
                     &topo,
                     &lowered,
@@ -1806,7 +1806,15 @@ fn run_loader_reaper_thread(
                     &mut plugin_host,
                     &mut plugin_handles,
                     &mut warnings,
-                );
+                ) {
+                    Ok(kernels) => (kernels, true),
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        eprintln!("error[desk:device]: {msg}");
+                        warnings.push(msg);
+                        (BTreeMap::new(), false)
+                    }
+                };
                 let end_tick = topo
                     .spine
                     .sections
@@ -1820,7 +1828,12 @@ fn run_loader_reaper_thread(
                     .saturating_add((cache_tail_secs * sample_rate as f64).ceil() as u64);
                 let audition_cache =
                     AuditionCache::attach(&topo, &mut kernels, &schedule, cache_frames as usize);
-                let mut executor = GraphExecutor::new(&topo, kernels).ok();
+                // A device that cannot be instantiated leaves no executor; its error is in `warnings`.
+                let mut executor = if kernels_ok {
+                    GraphExecutor::new(&topo, kernels).ok()
+                } else {
+                    None
+                };
                 if let Some(exec) = &mut executor {
                     exec.reserve_gestures(&schedule);
                 }

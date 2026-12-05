@@ -1484,7 +1484,7 @@ fn prepare_graph_with_schedule(
             }
         }
 
-        let mut k = instantiate_kernel(&resolved_dev, sample_rate);
+        let mut k = instantiate_kernel(&resolved_dev, sample_rate)?;
         k.reset(sample_rate);
         kernels.insert(dev.node_id, k);
     }
@@ -2813,23 +2813,17 @@ mod tests {
 
     #[test]
     fn native_device_catalogs_match() {
-        let mut runtime = builtin_device_specs();
-        let mut compiler = muz_sema::builtin_device_specs();
-        runtime.sort_by(|a, b| a.type_id.cmp(&b.type_id));
-        compiler.sort_by(|a, b| a.type_id.cmp(&b.type_id));
-        for (runtime, compiler) in runtime.iter().zip(&compiler) {
-            assert_eq!(runtime, compiler, "{}", runtime.type_id);
-        }
-        let mut interchange = muz_interchange::NATIVE_DEVICE_TYPE_IDS;
-        interchange.sort_unstable();
-        assert_eq!(
-            runtime
+        // Every crate reads the one catalogue in `muz-types`; these hold by
+        // construction, whatever devices are added.
+        let catalogue = muz_types::builtin_device_specs();
+        assert_eq!(builtin_device_specs(), catalogue);
+        assert_eq!(muz_sema::builtin_device_specs(), catalogue);
+        assert!(
+            muz_interchange::NATIVE_DEVICE_TYPE_IDS
                 .iter()
-                .map(|spec| spec.type_id.as_str())
-                .collect::<Vec<_>>(),
-            interchange
+                .copied()
+                .eq(catalogue.iter().map(|spec| spec.type_id.as_str()))
         );
-        assert_eq!(runtime.len(), compiler.len());
     }
 
     #[test]
@@ -3030,14 +3024,16 @@ track lead = lead -> synth.studio(release = 1ms) -> master
     #[test]
     fn cli_devices_list_and_inspect_cover_builtins_and_plugin_errors() {
         let list_txt = run_devices_list(false).unwrap();
-        assert!(list_txt.contains("built-in devices (40):"));
+        let expected_header =
+            format!("built-in devices ({}):", muz_types::BUILTIN_DEVICES.len());
+        assert!(list_txt.contains(&expected_header));
         assert!(list_txt.contains("fx.comp"));
         assert!(list_txt.contains("vocal.synth"));
         assert!(list_txt.contains("fx.gate"));
 
         let list_json = run_devices_list(true).unwrap();
         let specs: Vec<DeviceSpec> = serde_json::from_str(&list_json).unwrap();
-        assert_eq!(specs.len(), 40);
+        assert_eq!(specs, muz_types::builtin_device_specs());
 
         let inspect_txt = run_devices_inspect("fx.comp", false).unwrap();
         assert!(inspect_txt.contains("device: fx.comp (builtin"));
