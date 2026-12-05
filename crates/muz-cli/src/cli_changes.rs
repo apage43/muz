@@ -137,9 +137,11 @@ pub(crate) fn list(root: &Path, all: bool, json: bool) -> Result<String> {
             stale_count += 1;
             state.push_str(", stale");
         }
+        // A record staged on the whole project (`.`) names no file.
         let target = record
             .target_file
             .as_deref()
+            .filter(|t| !matches!(*t, "." | "./"))
             .map(|t| format!(" in {t}"))
             .unwrap_or_default();
         let mutations: Vec<String> = record.mutations.iter().map(mutation_text).collect();

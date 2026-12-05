@@ -205,3 +205,40 @@ fn X_cli_request_answers_read_without_debug_formatting() {
         assert!(!text.contains("Some(") && !text.contains("[\""), "{text}");
     }
 }
+
+#[test]
+fn X_cli_a_record_staged_on_the_whole_project_names_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("p.mz"), PIECE).unwrap();
+    let out = crate::run_stage_param(
+        root,
+        "probe".into(),
+        op("bass_trk", "gain_db", -8.0, -9.0),
+        Some(".".into()),
+        Vec::new(),
+    )
+    .unwrap();
+    let id = out.strip_prefix("staged change ").unwrap();
+    let listed = list(root, false, false).unwrap();
+    assert!(
+        listed.contains(&format!("[{id}] staged: probe (bass_trk gain_db -8 -> -9)")),
+        "{listed}"
+    );
+}
+
+#[test]
+fn X_cli_a_rebase_conflict_reads_its_reason_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("p.mz"), PIECE).unwrap();
+    let first = stage(root, op("bass_trk", "gain_db", -8.0, -9.0));
+    let clash = stage(root, op("bass_trk", "gain_db", -8.0, -10.0));
+    crate::run_apply(root, &first).unwrap();
+    let report = rebase(root, &no_daemon(root)).unwrap();
+    let line = report
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{clash}: ")))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(line.matches("staged from -8").count(), 1, "{line}");
+}

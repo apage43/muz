@@ -328,15 +328,10 @@ impl fmt::Display for StoreError {
     }
 }
 
-impl std::error::Error for StoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Param { source, .. } | Self::Score { source, .. } => Some(source),
-            Self::Xattr { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
+/// The message of every variant already ends with the text of its `source` field, so no
+/// variant reports it again as an error source (an error chain would print it twice: in
+/// `Caused by:`, in `{:#}` and in daemon error messages).
+impl std::error::Error for StoreError {}
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {

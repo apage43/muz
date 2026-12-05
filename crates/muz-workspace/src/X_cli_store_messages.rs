@@ -67,3 +67,29 @@ fn X_cli_a_refusal_for_the_root_directory_names_the_project() {
         assert!(!text.contains(" : "), "{text}");
     }
 }
+
+#[test]
+fn X_cli_a_refused_mutation_reads_its_reason_once() {
+    let lens = || muz_score::LensEditError::NodeNotFound {
+        node: "pad_trk".into(),
+    };
+    let reason = lens().to_string();
+    let err = StoreError::Param {
+        file: "piece.mz".into(),
+        node: "pad_trk".into(),
+        param: "cutoff".into(),
+        source: lens(),
+    };
+    let in_process = err.to_string();
+    assert_eq!(in_process.matches(&reason).count(), 1, "{in_process}");
+    // `{:#}` (the rebase report), `{:?}` (what `mz` prints on failure) and the daemon's
+    // message all carry the reason once.
+    let err = anyhow::Error::from(err);
+    assert_eq!(format!("{err:#}"), in_process);
+    let debug = format!("{err:?}");
+    assert_eq!(debug.matches(&reason).count(), 1, "{debug}");
+    let DaemonResponse::Error { message, .. } = error_response(err) else {
+        panic!("not an error response");
+    };
+    assert_eq!(message.matches(&reason).count(), 1, "{message}");
+}
