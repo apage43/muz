@@ -24,7 +24,11 @@ pub struct PerformedTone {
     pub lyric: String,
 }
 
-pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, &'static str> {
+/// The written tones of `part`: each voicing's tones at their written onsets, each sounding
+/// for the voicing's gate of its written length. A score that cannot be lowered is
+/// [`PerformError::Lower`]; a written time the performance layer refuses (one more than
+/// [`MAX_PERFORMED_S`] from the start) is the error the voicing program raised.
+pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTone>, PerformError> {
     let mut tones_out = Vec::new();
     // The written gate of each row.
     let mut gates = Vec::new();
@@ -37,13 +41,14 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
                 tones,
                 gate,
             } => {
-                let full_end = at.checked_add(*dur)?;
+                let full_end = at.checked_add(*dur).map_err(PerformError::Lower)?;
 
                 let mut resolved = Vec::with_capacity(tones.len());
                 for t in tones {
                     resolved.push((
                         t.clone(),
-                        resolve_pitch(&t.pitch, &part.part_id, *at, spine)?,
+                        resolve_pitch(&t.pitch, &part.part_id, *at, spine)
+                            .map_err(PerformError::Lower)?,
                     ));
                 }
                 resolved.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -72,13 +77,11 @@ pub fn lower_part(part: &PartScore, spine: &FormSpine) -> Result<Vec<PerformedTo
     if !tones_out.is_empty() {
         let mut consts = Vec::new();
         let shape = builtin::voicing(&gates, &mut consts);
-        PerformProgram::new(vec![shape], consts)
-            .execute(
-                &mut tones_out,
-                &PartClock::new(spine, &part.part_id),
-                &mut PerformanceOutcome::default(),
-            )
-            .map_err(|_| "the voicing program could not shape the part's notes")?;
+        PerformProgram::new(vec![shape], consts).execute(
+            &mut tones_out,
+            &PartClock::new(spine, &part.part_id),
+            &mut PerformanceOutcome::default(),
+        )?;
     }
 
     for syl in &part.syllables {
@@ -121,7 +124,7 @@ pub fn lower_part_performed(
     perf: Option<&muz_score::PartPerformanceData>,
     spine: &FormSpine,
 ) -> Result<PerformedPart, PerformError> {
-    let mut tones = lower_part(part, spine).map_err(PerformError::Lower)?;
+    let mut tones = lower_part(part, spine)?;
     let (tone_meta, outcome) = match perf {
         Some(p) => (
             p.tone_meta.clone(),
@@ -209,17 +212,9 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
                 )
             })),
             Err(e) => {
-                let at = match &e {
-                    PerformError::InClause {
-                        scope,
-                        modifier: Some(m),
-                        ..
-                    } => perf
-                        .and_then(|p| p.scopes.get(*scope))
-                        .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
-                    _ => None,
-                };
-                let at = at.unwrap_or_else(|| (target.clone(), ByteSpan::default()));
+                let at = perf
+                    .and_then(|p| e.written_at(p))
+                    .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
                 out.push(diagnostic(
                     e.code(),
                     DiagnosticSeverity::Error,

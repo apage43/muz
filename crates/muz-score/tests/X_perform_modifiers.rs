@@ -122,7 +122,7 @@ fn X_perform_a_seed_must_be_a_whole_number_and_says_so() {
 
 #[test]
 fn X_perform_numbers_print_as_written() {
-    assert_eq!(readable_number(f64::MAX), "1.7976931348623157e308");
+    assert_eq!(readable_number(f64::MAX), "1.797693e308");
     assert_eq!(readable_number(4_294_967_295.0), "4294967295");
     assert_eq!(readable_number(0.005), "0.005");
     assert_eq!(readable_number(1.5e-7), "1.5e-7");

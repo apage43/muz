@@ -72,8 +72,12 @@ fn execute_with(
     let gates = matches!(req, DaemonRequest::RunGates { .. });
     let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
         // The score rules judge the parts as performed, `with` modifiers included.
-        let performed = performed_parts(&ws, &topo.spine)
-            .map_err(|e| anyhow::anyhow!("error[{}]: {e}", e.code()))?;
+        let performed = performed_parts(&ws, &topo.spine).map_err(|e| {
+            let at = e.at.as_ref().map_or(String::new(), |(file, span)| {
+                format!(" (at {file}:{}..{})", span.start, span.end)
+            });
+            anyhow::anyhow!("error[{}]: {e}{at}", e.code())
+        })?;
         evaluate_static_checks(&StaticCheckInput {
             topology: &topo,
             parts: &ws.parts,
@@ -513,3 +517,8 @@ check sub_bus: true_peak(< -100dBTP), true_peak(> -100dBTP)
 #[allow(non_snake_case)]
 #[path = "W_render_worker_tests.rs"]
 mod W_render_worker_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "X_perform_worker_tests.rs"]
+mod X_perform_worker_tests;

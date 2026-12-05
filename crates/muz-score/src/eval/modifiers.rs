@@ -490,7 +490,7 @@ impl Evaluator {
                 });
             }
         }
-        if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["direction", "dir"]) {
+        if let Some((arg, v)) = self.strum_keyword(named, ["direction", "dir"])? {
             if direction.is_some() {
                 return self.fail(EvalErrorKind::DuplicateArgument {
                     callee: N.to_owned(),
@@ -509,7 +509,7 @@ impl Evaluator {
                 }
             }
         }
-        if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["step", "time"]) {
+        if let Some((arg, v)) = self.strum_keyword(named, ["step", "time"])? {
             if step.is_some() {
                 return self.fail(EvalErrorKind::DuplicateArgument {
                     callee: N.to_owned(),
@@ -522,6 +522,26 @@ impl Evaluator {
             direction: direction.unwrap_or(StrumDirection::Down),
             step_s: step.unwrap_or(0.004),
         })
+    }
+
+    /// The `strum` keyword argument written under either of `names` (its name and its
+    /// alias), or none. Writing both is a duplicate, as it is for every other modifier.
+    fn strum_keyword<'a>(
+        &mut self,
+        named: &'a BTreeMap<String, Value>,
+        names: [&'static str; 2],
+    ) -> Result<Option<(&'static str, &'a Value)>, String> {
+        let written: Vec<&'static str> = names
+            .into_iter()
+            .filter(|n| named.get(*n).is_some_and(|v| !matches!(v, Value::Null)))
+            .collect();
+        if let [_, second] = written.as_slice() {
+            return self.fail(EvalErrorKind::DuplicateArgument {
+                callee: "strum".to_owned(),
+                name: (*second).to_owned(),
+            });
+        }
+        Ok(Self::modifier_arg(&[], named, None, &names))
     }
 
     pub(super) fn build_modifier(

@@ -308,12 +308,14 @@ pub fn check_monophonic(
 /// Overlaps this much beyond their tolerance are rounding, not two notes at once.
 const OVERLAP_EPSILON_S: f64 = 1e-9;
 
-/// Why the parts of a workspace could not be performed for the score rules.
+/// Why the parts of a workspace could not be performed for the score rules. `at` is the
+/// file and span of the `with` item that raised `error`, when that is known.
 #[derive(Debug, thiserror::Error)]
 #[error("part `{part_id}`: {error}")]
 pub struct PartNotPerformed {
     pub part_id: String,
     pub error: muz_perform::PerformError,
+    pub at: Option<(String, muz_types::ByteSpan)>,
 }
 
 impl PartNotPerformed {
@@ -333,10 +335,12 @@ pub fn performed_parts(
     ws.parts
         .iter()
         .map(|(part_id, part)| {
-            muz_perform::lower_part_performed(part, ws.part_performance.get(part_id), spine)
+            let perf = ws.part_performance.get(part_id);
+            muz_perform::lower_part_performed(part, perf, spine)
                 .map(|p| (part_id.clone(), (p.tones, p.allocations)))
                 .map_err(|error| PartNotPerformed {
                     part_id: part_id.clone(),
+                    at: perf.and_then(|p| error.written_at(p)),
                     error,
                 })
         })

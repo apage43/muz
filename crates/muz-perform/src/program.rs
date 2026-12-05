@@ -557,6 +557,22 @@ impl PerformError {
         }
     }
 
+    /// Where the error was written, given the part's performance data `perf`: the file and
+    /// span of the `with` item whose modifier raised it, when that is known.
+    pub fn written_at(&self, perf: &PartPerformanceData) -> Option<(String, muz_types::ByteSpan)> {
+        match self {
+            Self::InClause {
+                scope,
+                modifier: Some(m),
+                ..
+            } => {
+                let clause = perf.scopes.get(*scope)?;
+                Some((clause.file.clone(), *clause.item_spans.get(*m)?))
+            }
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::InClause { error, .. } => error.code(),

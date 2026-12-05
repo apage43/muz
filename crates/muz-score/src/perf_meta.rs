@@ -163,7 +163,7 @@ impl ArgUnit {
             Self::Seconds => format!("{} s", readable_number(value)),
             Self::Beats => format!("{} beats", readable_number(value)),
             Self::Hz => format!("{} Hz", readable_number(value)),
-            Self::Cents => format!("{} c", readable_number(value)),
+            Self::Cents => format!("{} cents", readable_number(value)),
             Self::Semitones => format!("{} st", readable_number(value)),
         }
     }
@@ -185,7 +185,8 @@ impl ArgUnit {
 }
 
 /// A number as a person writes it: whole numbers in full, very large or very small ones
-/// in exponent form (`1e308`), others with at most six decimals and no trailing zeros.
+/// in exponent form with at most seven significant digits (`1e308`), others with at most
+/// six decimals and no trailing zeros.
 pub fn readable_number(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
@@ -198,7 +199,12 @@ pub fn readable_number(value: f64) -> String {
         return format!("{value:.0}");
     }
     if magnitude >= 1e6 || magnitude < 1e-4 {
-        return format!("{value:e}");
+        // Seven significant digits: a bound such as one tick in beats reads `1.041667e-6`,
+        // not every digit of its binary value.
+        let written = format!("{value:.6e}");
+        let (mantissa, exponent) = written.split_once('e').unwrap_or((&written, "0"));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
     }
     let fixed = format!("{value:.6}");
     fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
