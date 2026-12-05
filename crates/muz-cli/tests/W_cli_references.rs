@@ -75,3 +75,30 @@ fn a_reference_that_no_rule_reads_is_an_error() {
         assert!(run.stderr.contains("reference"), "{args:?}: {}", run.stderr);
     }
 }
+
+#[test]
+fn a_reference_at_another_sample_rate_or_with_many_channels_is_an_error() {
+    let p = Project::new();
+    p.write("nulls.mz", &stem_null_piece());
+    let write = |name: &str, channels: u16, sample_rate: u32| {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(p.path(name), spec).unwrap();
+        for _ in 0..(64 * u32::from(channels)) {
+            w.write_sample(0_i16).unwrap();
+        }
+        w.finalize().unwrap();
+    };
+    write("slow.wav", 2, 44_100);
+    write("wide.wav", 6, 48_000);
+    for (file, why) in [("slow.wav", "44100 Hz"), ("wide.wav", "6 channels")] {
+        let spec = format!("master={file}");
+        let run = p.mz(&["check", "--reference", &spec, "nulls.mz"]);
+        assert!(!run.ok, "{file} passed:\n{}", run.all());
+        assert!(run.stderr.contains(why), "{file}: {}", run.stderr);
+    }
+}
