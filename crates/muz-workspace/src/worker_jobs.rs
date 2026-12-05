@@ -240,18 +240,42 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
         )
     };
     let mut stems = BTreeMap::new();
+    // Buses named by an acoustic rule are measured under their bus ids.
+    let bus_nodes: Vec<(String, NodeId)> = if gates {
+        topo.buses
+            .iter()
+            .filter(|b| {
+                b.bus_id != "master"
+                    && topo
+                        .gates
+                        .iter()
+                        .any(|g| g.target == b.bus_id && g.rules.iter().any(|r| !r.is_static()))
+            })
+            .map(|b| {
+                let node = b.insert_nodes.last().copied().unwrap_or(b.node_id);
+                (b.bus_id.clone(), node)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut bus_captures: BTreeMap<NodeId, (Vec<f32>, Vec<f32>)> = bus_nodes
+        .iter()
+        .map(|(_, node)| (*node, (Vec::new(), Vec::new())))
+        .collect();
     let (left, right) = {
-        let mut render = |at, frames, capture| {
-            executor.render(
-                &topo.spine,
+        let tempo = muz_perform::TempoMap::new(&topo.spine);
+        let mut render = |at, frames, capture: bool| {
+            executor.render_with_events_and_nodes(
+                &tempo,
                 RATE,
                 at,
                 frames,
-                |node, slice| {
+                |node, slice, out| {
                     let (tones, voices) = nodes
                         .get(&node)
                         .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
-                    lower_to_gestures(
+                    out.extend(lower_to_gestures(
                         tones,
                         voices,
                         &topo.automations,
@@ -260,9 +284,14 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
                         RATE,
                         slice.start_frame,
                         slice.frames,
-                    )
+                    ));
                 },
                 if capture { Some(&mut stems) } else { None },
+                if capture && !bus_captures.is_empty() {
+                    Some(&mut bus_captures)
+                } else {
+                    None
+                },
             )
         };
         if from < start {
@@ -270,6 +299,11 @@ pub(super) fn execute(root: &Path, req: DaemonRequest) -> Result<DaemonResponse>
         }
         render(start, (end - start) as usize, gates)
     };
+    for (bus_id, node) in &bus_nodes {
+        if let Some(buf) = bus_captures.remove(node).filter(|(l, _)| !l.is_empty()) {
+            stems.insert(bus_id.clone(), buf);
+        }
+    }
     drop(executor);
     for handle in plugin_handles.into_values() {
         let _ = plugin_host.unload(handle);
@@ -412,6 +446,55 @@ check vocal: prosody(max_phrase = 5.0s)
         )?;
         let path = typo.to_string_lossy().into_owned();
         assert!(execute(dir.path(), DaemonRequest::CheckTarget { path }).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod S_checks_daemon_tests {
+    use super::*;
+
+    /// Acoustic rules on a bus are measured on that bus's output.
+    #[test]
+    fn run_gates_measures_acoustic_rules_on_buses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("bus_check.mz");
+        std::fs::write(
+            &file,
+            r#"piece bus_check
+tempo 120bpm
+meter 4/4
+form main:1
+
+bus sub_bus = [fx.gain(gain_db = -1.0dB)] -> master
+
+part p = score { | C4:q E4:q G4:q C5:q | }
+track lead = p -> synth.studio() -> sub_bus
+
+check sub_bus: true_peak(< -100dBTP), true_peak(> -100dBTP)
+"#,
+        )?;
+        let path = file.to_string_lossy().into_owned();
+        let DaemonResponse::GateReport { metrics, .. } = execute(
+            dir.path(),
+            DaemonRequest::RunGates {
+                path,
+                section: None,
+            },
+        )?
+        else {
+            panic!("expected a gate report");
+        };
+        let peaks: Vec<_> = metrics
+            .iter()
+            .filter(|m| m.gate_id == "true_peak" && m.target == "sub_bus")
+            .collect();
+        assert_eq!(peaks.len(), 2, "{metrics:#?}");
+        assert!(peaks[0].value.is_finite() && peaks[0].value > -100.0);
+        assert_eq!(peaks[0].severity, muz_types::GateSeverity::Fail);
+        assert_eq!(peaks[1].severity, muz_types::GateSeverity::Pass);
+        assert!(!metrics.iter().any(|m| m.gate_id == "target.unresolved"));
         Ok(())
     }
 }

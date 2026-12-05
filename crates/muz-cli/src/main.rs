@@ -614,8 +614,30 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         None => None,
     };
 
+    // Buses named by an acoustic rule are captured and measured under their bus
+    // ids. Section renders do not capture buses yet; such rules then fail as
+    // `target.unresolved` (not rendered).
+    let bus_nodes: Vec<(String, NodeId)> = topo
+        .buses
+        .iter()
+        .filter(|b| {
+            b.bus_id != "master"
+                && topo
+                    .gates
+                    .iter()
+                    .any(|g| g.target == b.bus_id && g.rules.iter().any(|r| !r.is_static()))
+        })
+        .map(|b| {
+            let node_id = b.insert_nodes.last().copied().unwrap_or(b.node_id);
+            (b.bus_id.clone(), node_id)
+        })
+        .collect();
+    let mut bus_captures: BTreeMap<NodeId, StereoBuffer> = bus_nodes
+        .iter()
+        .map(|(_, node_id)| (*node_id, (Vec::new(), Vec::new())))
+        .collect();
     let mut stems = BTreeMap::new();
-    let (master_l, master_r) = render_with_stem_cache(
+    let (master_l, master_r) = render_with_stem_cache_and_nodes(
         &mut prepared,
         &topo,
         &schedule,
@@ -623,11 +645,15 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         false,
         false,
         Some(&mut stems),
+        (!bus_nodes.is_empty()).then_some(&mut bus_captures),
     )?;
     drop(prepared);
+    for (bus_id, node_id) in &bus_nodes {
+        if let Some(buf) = bus_captures.remove(node_id).filter(|(l, _)| !l.is_empty()) {
+            stems.insert(bus_id.clone(), buf);
+        }
+    }
 
-    // `stems` holds track outputs only: a rule on a bus fails as `target.unresolved`
-    // until bus outputs are captured into it under their bus ids.
     metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
         topology: &topo,
         section: resolved_section,
@@ -3833,12 +3859,10 @@ track lead = p -> synth.studio() -> sub_bus
     }
 
     #[test]
-    fn static_check_surfaces_track_prosody_and_unresolved_target_warnings() {
+    fn static_check_surfaces_track_prosody_and_rejects_unknown_targets() {
         let tmp = tempfile::tempdir().unwrap();
         let src_path = tmp.path().join("prosody_warn.mz");
-        std::fs::write(
-            &src_path,
-            r#"piece prosody_warn
+        let source = r#"piece prosody_warn
 meter 4/4
 tempo 120bpm
 key C major
@@ -3853,10 +3877,16 @@ part lead_vox in verse : Vocal(voice = "alto_warm", mode = Melody) {
 track vocal_trk = lead_vox -> vocal.synth() -> master
 
 check vocal_trk: prosody(max_phrase = 5.0s)
-check missing_trk: prosody(max_phrase = 5.0s)
-"#,
+"#;
+        // A check on a target that does not exist is a compile error.
+        let typo_path = tmp.path().join("typo_target.mz");
+        std::fs::write(
+            &typo_path,
+            format!("{source}check missing_trk: prosody(max_phrase = 5.0s)\n"),
         )
         .unwrap();
+        assert!(run_check_with_options(&typo_path, &CheckOptions::default()).is_err());
+        std::fs::write(&src_path, source).unwrap();
 
         let (report, failed) =
             run_check_with_options(&src_path, &CheckOptions::default()).unwrap();
@@ -3867,10 +3897,6 @@ check missing_trk: prosody(max_phrase = 5.0s)
         assert!(
             report.contains("warning[check:prosody.stress_meter]: target `vocal_trk`"),
             "expected track-named prosody stress warning in check output, got:\n{report}"
-        );
-        assert!(
-            report.contains("warning[check:target.unresolved]: target `missing_trk`"),
-            "expected unresolved target warning in check output, got:\n{report}"
         );
         assert!(
             report.contains("ok: prosody_warn"),
