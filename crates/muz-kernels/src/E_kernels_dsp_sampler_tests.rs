@@ -339,3 +339,115 @@ fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
     };
     assert_eq!(patch_expression_lanes(&program), [0, 1, 4, 6]);
 }
+
+fn voiced_on(offset: u32, slot: u16, voicing: u64, pitch: f64) -> GestureEvent {
+    let mut e = note_on(offset, slot, pitch);
+    if let GestureKind::NoteOn { voicing_id, .. } = &mut e.kind {
+        *voicing_id = DefId(voicing);
+    }
+    e
+}
+
+/// Both samplers playing a looped 440 Hz sine with a slow (200 ms) attack, so any new attack
+/// shows as a ramp.
+fn legato_samplers(dir: &Path, mode: VoiceMode) -> Vec<(&'static str, Box<dyn AudioKernel>)> {
+    write_sine(dir, "tone.wav", 440., 2.);
+    let sfz = dir.join("tone.sfz");
+    std::fs::write(
+        &sfz,
+        "<region> sample=tone.wav pitch_keycenter=69 ampeg_attack=0.2 ampeg_release=0.01",
+    )
+    .unwrap();
+    let mut zones = device("sampler.zones", &[(2, 0.01), (4, 200.)]);
+    zones.voice_mode = mode.clone();
+    zones.extra = Some(Box::new(DeviceExtraSpec {
+        zones: vec![SampleZoneSpec {
+            path: dir.join("tone.wav").to_string_lossy().into_owned(),
+            root_midi: 69.,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    vec![
+        (
+            "sampler.sfz",
+            Box::new(
+                SfzKernel::from_path_with_voice_mode(NodeId(1), RATE, &sfz, None, mode).unwrap(),
+            ),
+        ),
+        ("sampler.zones", instantiate_kernel(&zones, RATE)),
+    ]
+}
+
+const FIFTH: f64 = 659.255;
+
+#[test]
+fn E_kernels_dsp_poly_legato_overlap_joins_without_a_new_attack() {
+    let dir = tempfile::tempdir().unwrap();
+    // A melody note overlapping the previous one, from another voicing, on another slot.
+    let events = [
+        voiced_on(0, 0, 1, 69.),
+        voiced_on(14_400, 1, 2, 76.),
+        note_off(15_000, 0),
+        note_off(30_000, 1),
+    ];
+    for mode in [VoiceMode::PolyLegato, VoiceMode::Poly] {
+        for (type_id, mut k) in legato_samplers(dir.path(), mode.clone()) {
+            let y = play(&mut *k, 28_800, &events);
+            let early = tone_level(&y[16_800..19_200], FIFTH);
+            let late = tone_level(&y[26_400..28_800], FIFTH);
+            let old = tone_level(&y[19_200..28_800], 440.);
+            if mode == VoiceMode::PolyLegato {
+                // Already at full level once the 30 ms glide ends, and the first note is gone.
+                assert!(early > 0.95 * late, "{type_id}: {early} vs {late}");
+                assert!(old < 0.01 * late, "{type_id}: old note {old}");
+            } else {
+                // Poly retriggers: the second note ramps up through its attack.
+                assert!(early < 0.8 * late, "{type_id} poly: {early} vs {late}");
+            }
+        }
+    }
+}
+
+#[test]
+fn E_kernels_dsp_poly_legato_chord_siblings_do_not_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = [voiced_on(0, 0, 1, 69.), voiced_on(0, 1, 1, 76.)];
+    for (type_id, mut k) in legato_samplers(dir.path(), VoiceMode::PolyLegato) {
+        let y = play(&mut *k, 14_400, &events);
+        let (a, b) = (
+            tone_level(&y[9_600..14_400], 440.),
+            tone_level(&y[9_600..14_400], FIFTH),
+        );
+        assert!(a > 0.05 && b > 0.05, "{type_id}: chord tones {a} {b}");
+    }
+}
+
+#[test]
+fn E_kernels_dsp_slurred_glide_continues_the_sampled_voice() {
+    // A score slur reaches the sampler as a NoteGlide on the same slot, in every voice mode.
+    let dir = tempfile::tempdir().unwrap();
+    let glide = GestureEvent {
+        sample_offset: 14_400,
+        kind: GestureKind::NoteGlide {
+            voice_slot: 0,
+            voicing_id: DefId(2),
+            tone_id: DefId(7),
+            target_pitch_midi: 76.,
+            glide_frames: 960,
+            velocity: 1.,
+        },
+    };
+    for mode in [
+        VoiceMode::Poly,
+        VoiceMode::MonoLegato,
+        VoiceMode::PolyLegato,
+    ] {
+        for (type_id, mut k) in legato_samplers(dir.path(), mode.clone()) {
+            let y = play(&mut *k, 28_800, &[note_on(0, 0, 69.), glide]);
+            let early = tone_level(&y[16_800..19_200], FIFTH);
+            let late = tone_level(&y[26_400..28_800], FIFTH);
+            assert!(early > 0.95 * late, "{type_id} {mode:?}: {early} vs {late}");
+        }
+    }
+}

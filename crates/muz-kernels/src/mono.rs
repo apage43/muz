@@ -18,6 +18,11 @@ state!(
     }
 );
 
+/// Glide used when an overlapping note joins legato onto a sounding voice.
+pub(crate) fn overlap_glide_frames(rate: u32) -> u32 {
+    (rate.saturating_mul(30) / 1000).max(1)
+}
+
 pub(crate) fn is_mono(mode: &VoiceMode) -> bool {
     matches!(mode, VoiceMode::Mono | VoiceMode::MonoLegato)
 }
@@ -45,7 +50,7 @@ impl HeldNotes {
 
     pub(crate) fn route(&mut self, event: GestureKind, rate: u32) -> Option<GestureKind> {
         use GestureKind::*;
-        let overlap_glide = (rate.saturating_mul(30) / 1000).max(1);
+        let overlap_glide = overlap_glide_frames(rate);
         let glide = |n: HeldNote, frames| NoteGlide {
             voice_slot: 0,
             tone_id: DefId(n.tone),

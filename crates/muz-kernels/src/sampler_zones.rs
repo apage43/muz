@@ -1,7 +1,7 @@
 //! Sample slices are decoded and warped at construction. Timeline zones use project frames.
 use crate::{
     engine::{Engine, Unit},
-    mono::{HeldNotes, is_mono},
+    mono::{HeldNotes, is_mono, overlap_glide_frames},
     processor::{Ramp, db_gain},
     samples, warp,
 };
@@ -221,6 +221,7 @@ state!(
         zone: u32,
         slot: u32,
         tone: u64,
+        voicing: u64,
         pos: f64,
         pitch: Ramp,
         step_pitch: f32,
@@ -237,6 +238,21 @@ state!(
         age: u64,
     }
 );
+impl Zones {
+    /// In `PolyLegato`, the voice an incoming note of `voicing` joins: the nearest-pitched voice
+    /// still held from another voicing. Chord siblings share a voicing and never glide together.
+    fn legato_source(&self, voicing: u64, pitch: f64) -> Option<usize> {
+        (0..self.voices.len())
+            .filter(|&i| {
+                let v = &self.voices[i];
+                v.stage == 1 && !v.sustained && v.voicing != voicing
+            })
+            .min_by(|&a, &b| {
+                let distance = |i: usize| (f64::from(self.voices[i].pitch.target) - pitch).abs();
+                distance(a).total_cmp(&distance(b))
+            })
+    }
+}
 impl Voice {
     /// Applies one per-note expression lane; see `consumed_expression_lanes("sampler.zones")`.
     fn set_lane(&mut self, lane: u16, value: f32) {
@@ -404,8 +420,8 @@ impl SampleZoneKernel {
     }
 }
 impl Unit for Zones {
-    // 0x5a4f4e48: per-voice volume, level and pan expression lanes.
-    const MAGIC: u32 = 0x5a4f4e48;
+    // 0x5a4f4e49: per-voice volume, level and pan lanes; voice voicing for PolyLegato.
+    const MAGIC: u32 = 0x5a4f4e49;
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
         if !self.timeline.is_empty() || self.voices.iter().any(|v| v.stage != 0) {
             return false;
@@ -452,6 +468,25 @@ impl Unit for Zones {
                     _ => 0,
                 };
                 let lanes = self.held.expression().unwrap_or([f32::NAN; 8]);
+                let voicing = match e {
+                    GestureKind::NoteOn { voicing_id, .. }
+                    | GestureKind::NoteGlide { voicing_id, .. } => voicing_id.0,
+                    _ => 0,
+                };
+                if self.mode == VoiceMode::PolyLegato
+                    && matches!(e, GestureKind::NoteOn { .. })
+                    && let Some(i) = self.legato_source(voicing, pitch_midi)
+                {
+                    // The overlapping note continues the sounding voice without a new attack.
+                    let v = &mut self.voices[i];
+                    v.slot = voice_slot.into();
+                    v.tone = tone_id.0;
+                    v.voicing = voicing;
+                    v.pitch.set(pitch_midi as f32, overlap_glide_frames(rate));
+                    v.velocity = velocity.clamp(0., 1.);
+                    v.apply_lanes(&lanes);
+                    return;
+                }
                 let existing = self
                     .voices
                     .iter()
@@ -464,6 +499,7 @@ impl Unit for Zones {
                     v.pitch.set(pitch_midi as f32, frames);
                     v.velocity = velocity.clamp(0., 1.);
                     v.tone = tone_id.0;
+                    v.voicing = voicing;
                     v.sustained = false;
                     v.apply_lanes(&lanes);
                     return;
@@ -515,6 +551,7 @@ impl Unit for Zones {
                     zone: idx as u32,
                     slot: voice_slot.into(),
                     tone: tone_id.0,
+                    voicing,
                     pos: if z.spec.reverse {
                         (z.end - 1.).max(z.start)
                     } else {

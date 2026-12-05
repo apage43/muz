@@ -1,4 +1,4 @@
-use crate::mono::{HeldNotes, expression_events, is_mono};
+use crate::mono::{HeldNotes, expression_events, is_mono, overlap_glide_frames};
 use crate::{
     engine::{Engine, Unit},
     samples::{self, Stereo},
@@ -195,6 +195,7 @@ state!(
         sustained: bool,
         slot: u32,
         tone: u64,
+        voicing: u64,
         pitch: f64,
         key: u8,
         velocity: f32,
@@ -643,6 +644,25 @@ impl Sfz {
             self.held.iter().position(matches)
         }
     }
+    /// In `PolyLegato`, the held note an incoming note of `voicing` joins: the nearest-pitched
+    /// note still held from another voicing whose voice is sounding. Chord siblings share a
+    /// voicing, so they never glide into one another.
+    fn legato_source(&self, voicing: u64, pitch: f64) -> Option<usize> {
+        (0..self.held.len())
+            .filter(|&s| {
+                let h = &self.held[s];
+                h.active
+                    && !h.sustained
+                    && h.voicing != voicing
+                    && self.voices.iter().any(|v| {
+                        v.active && !v.released && v.slot == s as u32 && v.tone == h.tone
+                    })
+            })
+            .min_by(|&a, &b| {
+                let distance = |s: usize| (self.held[s].pitch - pitch).abs();
+                distance(a).total_cmp(&distance(b))
+            })
+    }
     fn allocate_note(&self, slot: u16) -> usize {
         if let Some(i) = self.held_index(slot) {
             return i;
@@ -891,8 +911,27 @@ impl Sfz {
                 tone_id,
                 pitch_midi,
                 velocity,
-                ..
+                voicing_id,
             } => {
+                if self.mode == VoiceMode::PolyLegato
+                    && let Some(s) = self.legato_source(voicing_id.0, pitch_midi)
+                {
+                    // The overlapping note continues the sounding voice without a new attack.
+                    self.held[s].slot = voice_slot.into();
+                    self.held[s].voicing = voicing_id.0;
+                    self.apply_event(
+                        GestureKind::NoteGlide {
+                            voice_slot,
+                            tone_id,
+                            voicing_id,
+                            target_pitch_midi: pitch_midi,
+                            glide_frames: overlap_glide_frames(rate),
+                            velocity,
+                        },
+                        rate,
+                    );
+                    return;
+                }
                 let s = self.allocate_note(voice_slot);
                 let old = self.held[s];
                 if old.active {
@@ -908,6 +947,7 @@ impl Sfz {
                     key,
                     pitch: pitch_midi,
                     tone: tone_id.0,
+                    voicing: voicing_id.0,
                     velocity: velocity.clamp(0., 1.),
                     started: self.frame,
                     ..Default::default()
@@ -1095,8 +1135,8 @@ impl Sfz {
     }
 }
 impl Unit for Sfz {
-    // 0x53465a36: per-voice volume, level and pan expression lanes.
-    const MAGIC: u32 = 0x53465a36;
+    // 0x53465a37: per-voice volume, level and pan lanes; held-note voicing for PolyLegato.
+    const MAGIC: u32 = 0x53465a37;
     fn reset(&mut self, _: u32) {
         self.active_slots.clear();
         self.voices.fill(Default::default());
