@@ -4535,20 +4535,49 @@ fn build_session_topology(
 
         match &auto.body {
             AutomateBody::Ramp { from, to, smooth } => {
-                let eval_endpoint = |expr: &Expr, default_val: f32, eval: &mut Evaluator| -> f32 {
+                // An endpoint that fails or is not a number is reported, not
+                // replaced by a default.
+                let eval_endpoint = |expr: &Expr,
+                                     eval: &mut Evaluator,
+                                     diagnostics: &mut Vec<Diagnostic>|
+                 -> Option<f32> {
                     match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
                         Ok(Value::Num {
                             value,
                             dim: DimHint::Ticks,
                         }) if is_beat_synced_time_param => {
-                            ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32
+                            Some(((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
                         }
-                        Ok(v) => v.as_f64().unwrap_or(default_val as f64) as f32,
-                        Err(_) => default_val,
+                        Ok(Value::Num { value, .. }) if value.is_finite() => Some(value as f32),
+                        Ok(Value::Bool(b)) => Some(if b { 1.0 } else { 0.0 }),
+                        Ok(other) => {
+                            let issue = BindIssue::AutomationValue {
+                                expected: "a finite number at each end of a ramp",
+                                found: value_kind(&other),
+                            };
+                            push_unique(diagnostics, issue.diagnostic(mk, expr.span));
+                            None
+                        }
+                        Err(message) => {
+                            push_unique(
+                                diagnostics,
+                                Diagnostic {
+                                    code: "E0302".to_owned(),
+                                    severity: DiagnosticSeverity::Error,
+                                    file: mk.clone(),
+                                    span: expr.span,
+                                    message,
+                                },
+                            );
+                            None
+                        }
                     }
                 };
-                let from_value = eval_endpoint(from, 0.0, eval);
-                let to_value = eval_endpoint(to, 1.0, eval);
+                let from_value = eval_endpoint(from, eval, diagnostics);
+                let to_value = eval_endpoint(to, eval, diagnostics);
+                let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
+                    continue;
+                };
                 for sec in automation_sections(&spine, auto.section.as_ref(), mk, diagnostics) {
                     let span = match &auto.bars {
                         Some(r) => {
@@ -4580,7 +4609,37 @@ fn build_session_topology(
                 }
             }
             AutomateBody::Curve(curve_expr) => {
-                if let Ok(Value::Curve(c)) = eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                // A failing expression, a value that is not a curve, or a curve
+                // with no points is an error, never a silent no-op or a 0.
+                let curve = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                    Ok(Value::Curve(c)) if !c.points.is_empty() => Some(c),
+                    Ok(other) => {
+                        let found = match &other {
+                            Value::Curve(_) => "a curve with no points",
+                            v => value_kind(v),
+                        };
+                        let issue = BindIssue::AutomationValue {
+                            expected: "a curve with at least one point",
+                            found,
+                        };
+                        push_unique(diagnostics, issue.diagnostic(mk, curve_expr.span));
+                        None
+                    }
+                    Err(message) => {
+                        push_unique(
+                            diagnostics,
+                            Diagnostic {
+                                code: "E0302".to_owned(),
+                                severity: DiagnosticSeverity::Error,
+                                file: mk.clone(),
+                                span: curve_expr.span,
+                                message,
+                            },
+                        );
+                        None
+                    }
+                };
+                if let Some(c) = curve {
                     let base_tick = auto
                         .section
                         .as_ref()

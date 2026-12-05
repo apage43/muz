@@ -163,6 +163,13 @@ pub enum BindIssue {
         /// What is sung instead: the letters that are kept, or nothing.
         kept: String,
     },
+    /// The right-hand side of an `automate` is not what it needs to be: a
+    /// ramp endpoint that is not a number, or a curve that is not a curve or
+    /// has no points.
+    AutomationValue {
+        expected: &'static str,
+        found: &'static str,
+    },
 }
 
 impl BindIssue {
@@ -215,6 +222,7 @@ impl BindIssue {
             Self::BadPickup { .. } => "E0386",
             Self::PickupSectionClash => "E0387",
             Self::LyricNotEnglish { .. } => "W0315",
+            Self::AutomationValue { .. } => "E0388",
         }
     }
 
@@ -274,7 +282,7 @@ impl BindIssue {
                 section,
                 section_bars,
             } => format!(
-                "`[bars {start_bar}..{end_bar}]` selects no bars inside section `{section}`, which has bars 1..{} (the end bar is not included)",
+                "`[bars {start_bar}..{end_bar}]` is not a range of bars inside section `{section}`, which has {section_bars} bars; the end bar is not included, so the widest range is `[bars 1..{}]`",
                 section_bars + 1
             ),
             Self::OverlappingOverrides { part, section } => format!(
@@ -309,9 +317,10 @@ impl BindIssue {
                 second_kind,
                 first_file,
             } => {
+                // A part may be declared before or after the clashing value.
                 let place = match first_file {
                     Some(file) => format!("in `{file}`"),
-                    None => "earlier in this file".to_owned(),
+                    None => "elsewhere in this file".to_owned(),
                 };
                 format!(
                     "`{name}` is declared as a {second_kind} here and as a {first_kind} {place}"
@@ -430,6 +439,9 @@ impl BindIssue {
                         "lyric word `{word}` has letters outside English spelling, so it is sung as `{kept}`; spell it in English letters or ARPAbet"
                     )
                 }
+            }
+            Self::AutomationValue { expected, found } => {
+                format!("`automate` takes {expected}, found {found}")
             }
         }
     }
