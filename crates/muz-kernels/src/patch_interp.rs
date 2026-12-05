@@ -13,7 +13,9 @@ use muz_types::*;
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::TAU;
 use std::path::Path;
+mod footprint;
 mod tiles;
+pub(crate) use footprint::footprint;
 use tiles::Tiles;
 
 const LINE: usize = 4096;
@@ -128,99 +130,6 @@ fn white_noise_step(slot_ref: &mut f32, state_slot: u16, voice: u16) -> f32 {
     (mix32(st) as i32) as f32 * (1.0 / 2_147_483_648.0)
 }
 
-fn node(
-    op: &PatchOp,
-    v: impl Fn(u16) -> f32,
-    s: &mut [f32],
-    base: usize,
-    rate: f32,
-    voice: u16,
-) -> f32 {
-    use PatchOp::*;
-    match op {
-        &Tanh(i) => v(i).tanh(),
-        &Clip { src, min, max } => v(src).clamp(min, max),
-        &OscSine { state_slot, freq }
-        | &OscSaw { state_slot, freq }
-        | &OscSquare {
-            state_slot, freq, ..
-        } => {
-            let phase = &mut s[state_slot as usize];
-            let x = *phase;
-            let step = (finite(v(freq)) / rate).clamp(0., 0.5);
-            *phase = advance_phase(x, step);
-            match op {
-                OscSine { .. } => (x * TAU).sin(),
-                &OscSquare { duty, .. } => {
-                    let width = finite(v(duty)).clamp(0.02, 0.98);
-                    (if x < width { 1. } else { -1. }) + blep(x, step)
-                        - blep((x - width).rem_euclid(1.), step)
-                }
-                _ => 2. * x - 1. - blep(x, step),
-            }
-        }
-        &NoiseWhite { state_slot } => {
-            white_noise_step(&mut s[state_slot as usize], state_slot, voice)
-        }
-        &FilterSvfLp {
-            state_slot,
-            input,
-            cutoff_hz,
-            q,
-        }
-        | &FilterSvfHp {
-            state_slot,
-            input,
-            cutoff_hz,
-            q,
-        }
-        | &FilterSvfBp {
-            state_slot,
-            input,
-            cutoff_hz,
-            q,
-        } => {
-            let i = state_slot as usize;
-            let mut filter = FilterState {
-                ic1: s[i],
-                ic2: s[i + 1],
-            };
-            let mode = match op {
-                FilterSvfHp { .. } => 1,
-                FilterSvfBp { .. } => 2,
-                _ => 0,
-            };
-            let y = filter.filter(v(input), v(cutoff_hz), v(q), mode, rate);
-            s[i] = filter.ic1;
-            s[i + 1] = filter.ic2;
-            y
-        }
-        &OnePoleLp {
-            state_slot,
-            input,
-            cutoff_hz,
-        } => {
-            let p = &mut s[state_slot as usize];
-            *p += (v(input) - *p) * -(-TAU * (v(cutoff_hz) / rate).clamp(0., 0.5)).exp_m1();
-            *p
-        }
-        &WaveguideString {
-            delay_slot,
-            excite,
-            freq_hz,
-            feedback,
-            damping,
-        } => string_step(
-            &mut s[base + delay_slot as usize * STRIDE..],
-            v(excite),
-            v(freq_hz),
-            v(feedback),
-            v(damping),
-            rate,
-        ),
-        _ => 0.0,
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchError {
     InvalidProgram,
@@ -230,183 +139,40 @@ pub enum PatchError {
     Jit(JitStage),
 }
 pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
-    use PatchOp::*;
     let len = p.ops.len();
     if len > 65536 || usize::from(p.out_left) >= len || usize::from(p.out_right) >= len {
         return Err(PatchError::InvalidProgram);
     }
+    // A waveguide string owns its delay slot outright.
+    let mut strings = vec![0usize; usize::from(p.delay_line_slots)];
+    let mut lines = vec![0usize; usize::from(p.delay_line_slots)];
     for (i, op) in p.ops.iter().enumerate() {
-        let reg = |n: u16| usize::from(n) < i;
-        let slot = |n: u16, count: usize| usize::from(n) + count <= usize::from(p.state_f32_slots);
-        let regs = |r: &[u16]| r.iter().copied().all(reg);
-        let ok = match op {
-            Const(_) | Param(_) | NoteFreq | NoteVelocity | NoteGate | DetuneRatio { .. } => true,
-            &Add(a, b) | &Sub(a, b) | &Mul(a, b) | &Div(a, b) => reg(a) && reg(b),
-            &Tanh(a) => reg(a),
-            &Clip { src, min, max } => reg(src) && min <= max,
-            &NoiseWhite { state_slot } => slot(state_slot, 1),
-            &OscSquare {
-                state_slot,
-                freq,
-                duty,
-            } => slot(state_slot, 1) && reg(freq) && reg(duty),
-            &OscSaw { state_slot, freq }
-            | &OscTriangle { state_slot, freq }
-            | &OscSine { state_slot, freq } => slot(state_slot, 1) && reg(freq),
-            &OnePoleLp {
-                state_slot,
-                input,
-                cutoff_hz,
-            } => slot(state_slot, 1) && reg(input) && reg(cutoff_hz),
-            &FilterSvfLp {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            }
-            | &FilterSvfBp {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            }
-            | &FilterSvfHp {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            } => slot(state_slot, 2) && reg(input) && reg(cutoff_hz) && reg(q),
-            &EnvAdsr { state_slot, .. } => slot(state_slot, 4),
-            &WaveguideString {
-                delay_slot,
-                excite,
-                freq_hz,
-                feedback,
-                damping,
-            } => {
-                delay_slot < p.delay_line_slots
-                    && [excite, freq_hz, feedback, damping].into_iter().all(reg)
-            }
-            AudioInL
-            | AudioInR
-            | TargetFreq
-            | NoteAge
-            | SongBeats
-            | SongSeconds
-            | Tempo
-            | SampleRate
-            | KeysHeld { .. }
-            | NoteExpr { .. } => true,
-            &Osc {
-                state_slot,
-                waveform,
-                freq,
-                duty,
-                fm,
-                phase,
-            } => slot(state_slot, 1) && waveform <= 3 && regs(&[freq, duty, fm, phase]),
-            &Wavetable {
-                state_slot,
-                table_idx,
-                freq,
-                position,
-                warp_mode,
-                warp,
-            } => {
-                slot(state_slot, 1)
-                    && usize::from(table_idx) < p.wavetables.len()
-                    && warp_mode <= 4
-                    && regs(&[freq, position, warp])
-            }
-            &Shape {
-                state_slot,
-                table_idx,
-                src,
-                ..
-            } => slot(state_slot, 1) && usize::from(table_idx) < p.shape_tables.len() && reg(src),
-            &BowJunction {
-                state_slot,
-                v_h,
-                v_bow,
-                force,
-                v_hr,
-                z_eff,
-                mu_s,
-                mu_d,
-                v0,
-                noise,
-            } => {
-                slot(state_slot, 1)
-                    && regs(&[v_h, v_bow, force, v_hr, z_eff])
-                    && [mu_s, mu_d, v0, noise].iter().all(|x| x.is_finite())
-            }
-            &Resonator {
-                state_slot,
-                input,
-                freq_hz,
-                decay_s,
-            } => slot(state_slot, 1) && regs(&[input, freq_hz, decay_s]),
-            &DelayRead {
-                delay_slot,
-                delay_s,
-                max_s,
-                interp,
-            } => {
-                delay_slot < p.delay_line_slots
-                    && reg(delay_s)
-                    && max_s.is_finite()
-                    && max_s >= 0.
-                    && interp <= 2
-            }
-            &DelayWrite {
-                delay_slot,
-                input,
-                feedback,
-                damping,
-            } => {
-                delay_slot < p.delay_line_slots
-                    && usize::from(input) < len
-                    && regs(&[feedback, damping])
-            }
-            &OnePoleHp {
-                state_slot,
-                input,
-                cutoff_hz,
-            }
-            | &Allpass1 {
-                state_slot,
-                input,
-                freq_hz: cutoff_hz,
-            } => slot(state_slot, 1) && regs(&[input, cutoff_hz]),
-            &FilterNotch {
-                state_slot,
-                input,
-                cutoff_hz,
-                q,
-            } => slot(state_slot, 1) && regs(&[input, cutoff_hz, q]),
-            &Mseg { state_slot, .. } => slot(state_slot, 1),
-            &Slew {
-                state_slot,
-                input,
-                rise_s,
-                fall_s,
-            } => slot(state_slot, 1) && regs(&[input, rise_s, fall_s]),
-            &Hold {
-                state_slot,
-                input,
-                rate_hz,
-            } => slot(state_slot, 1) && regs(&[input, rate_hz]),
-            &Clamp { src, min, max } => regs(&[src, min, max]),
-            &Abs(x) | &Recip(x) | &Exp2(x) | &Log2(x) | &Sqrt(x) => reg(x),
-            &ZoneReader {
-                state_slot,
-                speed,
-                channel,
-            } => slot(state_slot, 1) && channel <= 2 && reg(speed),
-        };
+        let f = footprint(op, p);
+        let ok = f.constants_ok
+            && f.inputs().iter().all(|&r| usize::from(r) < i)
+            && f.deferred.is_none_or(|r| usize::from(r) < len)
+            && f.state.is_none_or(|(slot, count)| {
+                usize::from(slot) + count <= usize::from(p.state_f32_slots)
+            })
+            && f.delay.is_none_or(|slot| slot < p.delay_line_slots);
         if !ok {
             return Err(PatchError::InvalidProgram);
         }
+        if let Some(slot) = f.delay {
+            let users = if matches!(op, PatchOp::WaveguideString { .. }) {
+                &mut strings
+            } else {
+                &mut lines
+            };
+            users[usize::from(slot)] += 1;
+        }
+    }
+    if strings
+        .iter()
+        .zip(&lines)
+        .any(|(&s, &l)| s > 1 || (s == 1 && l > 0))
+    {
+        return Err(PatchError::InvalidProgram);
     }
     for &(a, b) in &p.feedback_edges {
         if usize::from(a) >= len || usize::from(b) >= len {
@@ -524,21 +290,7 @@ impl Plan {
                 KeysHeld { gap_s } => keys.push((i, gap_s)),
                 _ => {}
             }
-            if matches!(
-                op,
-                Osc { .. }
-                    | OscTriangle { .. }
-                    | Shape { adaa: true, .. }
-                    | BowJunction { .. }
-                    | Resonator { .. }
-                    | FilterNotch { .. }
-                    | Mseg { .. }
-                    | Slew { .. }
-                    | Hold { .. }
-                    | ZoneReader { .. }
-                    | KeysHeld { .. }
-                    | DelayRead { interp: 1 | 2, .. }
-            ) {
+            if footprint(op, p).node {
                 slots[i] = nodes;
                 nodes += 1;
             }
@@ -1397,7 +1149,86 @@ impl StepContext<'_> {
                         zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
                     })
             }
-            _ => node(op, at, s, p.state_f32_slots as usize, rate, c.voice),
+            Tanh(x) => at(x).tanh(),
+            Clip { src, min, max } => at(src).clamp(min, max),
+            OscSine { state_slot, freq }
+            | OscSaw { state_slot, freq }
+            | OscSquare {
+                state_slot, freq, ..
+            } => {
+                let phase = &mut s[state_slot as usize];
+                let x = *phase;
+                let step = (finite(at(freq)) / rate).clamp(0., 0.5);
+                *phase = advance_phase(x, step);
+                match *op {
+                    OscSine { .. } => (x * TAU).sin(),
+                    OscSquare { duty, .. } => {
+                        let width = finite(at(duty)).clamp(0.02, 0.98);
+                        (if x < width { 1. } else { -1. }) + blep(x, step)
+                            - blep((x - width).rem_euclid(1.), step)
+                    }
+                    _ => 2. * x - 1. - blep(x, step),
+                }
+            }
+            NoiseWhite { state_slot } => {
+                white_noise_step(&mut s[state_slot as usize], state_slot, c.voice)
+            }
+            FilterSvfLp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            }
+            | FilterSvfHp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            }
+            | FilterSvfBp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            } => {
+                let i = state_slot as usize;
+                let mut filter = FilterState {
+                    ic1: s[i],
+                    ic2: s[i + 1],
+                };
+                let mode = match *op {
+                    FilterSvfHp { .. } => 1,
+                    FilterSvfBp { .. } => 2,
+                    _ => 0,
+                };
+                let y = filter.filter(at(input), at(cutoff_hz), at(q), mode, rate);
+                s[i] = filter.ic1;
+                s[i + 1] = filter.ic2;
+                y
+            }
+            OnePoleLp {
+                state_slot,
+                input,
+                cutoff_hz,
+            } => {
+                let y = &mut s[state_slot as usize];
+                *y += (at(input) - *y) * -(-TAU * (at(cutoff_hz) / rate).clamp(0., 0.5)).exp_m1();
+                *y
+            }
+            WaveguideString {
+                delay_slot,
+                excite,
+                freq_hz,
+                feedback,
+                damping,
+            } => string_step(
+                &mut s[usize::from(p.state_f32_slots) + delay_slot as usize * STRIDE..],
+                at(excite),
+                at(freq_hz),
+                at(feedback),
+                at(damping),
+                rate,
+            ),
         }
     }
 
@@ -2336,3 +2167,7 @@ impl<B> Patch<B> {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_footprint;

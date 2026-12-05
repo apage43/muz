@@ -11,7 +11,7 @@
 
 use crate::patch_interp::{
     Backend, DelayLayout, NodeState, PatchError, STRIDE, StepContext, exponential_curve_scale,
-    segment_seconds, validate,
+    footprint, segment_seconds, validate,
 };
 use cranelift_codegen::{
     ir::{
@@ -193,7 +193,7 @@ impl Native {
             || p.ops
                 .iter()
                 .zip(slots)
-                .any(|(op, &slot)| uses_node(op) && slot >= nodes)
+                .any(|(op, &slot)| footprint(op, p).node && slot >= nodes)
         {
             return Err(PatchError::InvalidProgram);
         }
@@ -399,23 +399,6 @@ impl Backend for Native {
             )
         }
     }
-}
-
-// Natively lowered instructions that keep state in a plan node.
-fn uses_node(op: &PatchOp) -> bool {
-    use PatchOp::*;
-    matches!(
-        op,
-        Osc { .. }
-            | OscTriangle { .. }
-            | Resonator { .. }
-            | BowJunction { .. }
-            | FilterNotch { .. }
-            | Mseg { .. }
-            | Slew { .. }
-            | Hold { .. }
-            | KeysHeld { .. }
-    )
 }
 
 struct Gen<'a> {

@@ -22,35 +22,20 @@ impl Tiles {
         let mut scalar = Vec::with_capacity(p.ops.len());
         let mut values = Vec::with_capacity(p.ops.len());
         for op in &p.ops {
-            // Each stateful instruction must own its memory across the whole tile.
-            let span = match *op {
-                OscSine { state_slot, .. }
-                | OscSaw { state_slot, .. }
-                | OscSquare { state_slot, .. }
-                | OscTriangle { state_slot, .. }
-                | NoiseWhite { state_slot }
-                | OnePoleLp { state_slot, .. }
-                | OnePoleHp { state_slot, .. }
-                | Allpass1 { state_slot, .. }
-                | Osc { state_slot, .. }
-                | Wavetable { state_slot, .. }
-                | Shape { state_slot, .. }
-                | Resonator { state_slot, .. }
-                | FilterNotch { state_slot, .. }
-                | Slew { state_slot, .. }
-                | Hold { state_slot, .. } => Some((state_slot, 1)),
-                FilterSvfLp { state_slot, .. }
-                | FilterSvfHp { state_slot, .. }
-                | FilterSvfBp { state_slot, .. } => Some((state_slot, 2)),
-                EnvAdsr { state_slot, .. } => Some((state_slot, 4)),
+            // Delay lines, sample readers and audio inputs run per sample.
+            if matches!(
+                op,
                 ZoneReader { .. }
-                | WaveguideString { .. }
-                | DelayWrite { .. }
-                | DelayRead { .. }
-                | AudioInL
-                | AudioInR => return None,
-                _ => None,
-            };
+                    | WaveguideString { .. }
+                    | DelayWrite { .. }
+                    | DelayRead { .. }
+                    | AudioInL
+                    | AudioInR
+            ) {
+                return None;
+            }
+            // Each stateful instruction must own its memory across the whole tile.
+            let span = footprint(op, p).state;
             if let Some((slot, len)) = span {
                 for used in occupied.get_mut(usize::from(slot)..usize::from(slot) + len)? {
                     if std::mem::replace(used, true) {
