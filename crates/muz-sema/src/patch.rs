@@ -2281,8 +2281,9 @@ impl<'a> PatchLowerer<'a> {
                     && c.params.is_empty()
                     && !c.unknown
                 {
-                    // A signal that reads a parameter is checked where the parameter's
-                    // value is written.
+                    // A signal that reads a parameter is not checked here: automation
+                    // moves it at run time. Its written values are checked against the
+                    // parameter type's range only.
                     self.check_range(path, spec, c.value, a.value.span);
                 }
                 (idx, dim)
