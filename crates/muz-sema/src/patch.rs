@@ -263,6 +263,22 @@ pub enum PatchErrorKind {
     },
     /// E0246: a compile-time value outside an operation's domain.
     ConstDomain { op: String, detail: String },
+    /// E0246: a compile-time operator argument outside the values it can mean.
+    ArgRange {
+        op: String,
+        arg: String,
+        value: f64,
+        range: ArgRange,
+    },
+    /// E0347: a patch parameter value (its declared default or a call-site value) outside
+    /// the values its type can mean.
+    ParamRange {
+        patch: String,
+        param: String,
+        value: f64,
+        min: f64,
+        max: f64,
+    },
     /// E0247: a table argument that is not a table, or a malformed table entry.
     InvalidTable {
         op: String,
@@ -298,7 +314,8 @@ impl PatchErrorKind {
             Self::InvalidOversample { .. } => "E0243",
             Self::AutomatedCompileTimeParam { .. } => "E0244",
             Self::UnknownInstanceParam { .. } => "E0245",
-            Self::ConstDomain { .. } => "E0246",
+            Self::ConstDomain { .. } | Self::ArgRange { .. } => "E0246",
+            Self::ParamRange { .. } => "E0347",
             Self::InvalidTable { .. } => "E0247",
             Self::TableReadsSignal { .. } => "E0248",
             Self::EngineRejected { .. } => "E0249",
@@ -397,6 +414,33 @@ impl PatchErrorKind {
                 did_you_mean(candidates)
             ),
             Self::ConstDomain { op, detail } => format!("`{op}`: {detail}"),
+            Self::ArgRange {
+                op,
+                arg,
+                value,
+                range,
+            } => {
+                let hint = match range.hint {
+                    Some(RangeHint::DampingIsFraction) => {
+                        "; `damping` is the fraction of the loop filter's memory kept each sample, not a cutoff frequency"
+                    }
+                    None => "",
+                };
+                format!(
+                    "`{op}` argument `{arg}` must be {}, found {value}{hint}",
+                    range_text(range.min, range.max)
+                )
+            }
+            Self::ParamRange {
+                patch,
+                param,
+                value,
+                min,
+                max,
+            } => format!(
+                "parameter `{param}` of patch `{patch}` must be {}, found {value}",
+                range_text(*min, *max)
+            ),
             Self::InvalidTable { op, arg, detail } => format!("`{op}` argument `{arg}`: {detail}"),
             Self::TableReadsSignal { name } => format!(
                 "a computed table reads signal `{name}`; tables are fixed when the patch is compiled"
@@ -405,6 +449,15 @@ impl PatchErrorKind {
                 format!("the engine cannot run patch `{patch}` here: {detail}")
             }
         }
+    }
+}
+
+/// "between `min` and `max`", or "at least `min`" for an open range.
+fn range_text(min: f64, max: f64) -> String {
+    if max.is_infinite() {
+        format!("at least {min}")
+    } else {
+        format!("between {min} and {max}")
     }
 }
 
@@ -508,6 +561,28 @@ pub fn compile_patch_instance(
     )
 }
 
+/// The values a patch parameter of dimension `dim` can mean, inclusive, in canonical
+/// units: a ratio is 0 to 1 (0% to 100%), a frequency or a time is not negative.
+fn patch_param_range(dim: DimType) -> Option<(f64, f64)> {
+    match dim {
+        DimType::Ratio => Some((0.0, 1.0)),
+        DimType::Hz | DimType::Seconds => Some((0.0, f64::INFINITY)),
+        _ => None,
+    }
+}
+
+/// E0347 for `value` of parameter `param` of `patch` outside [`patch_param_range`].
+fn param_range_error(patch: &str, param: &str, dim: DimType, value: f64) -> Option<PatchErrorKind> {
+    let (min, max) = patch_param_range(dim)?;
+    (!value.is_nan() && !(min..=max).contains(&value)).then(|| PatchErrorKind::ParamRange {
+        patch: patch.to_owned(),
+        param: param.to_owned(),
+        value,
+        min,
+        max,
+    })
+}
+
 fn compile_impl(
     file: &str,
     patch: &PatchDecl,
@@ -594,6 +669,8 @@ fn compile_impl(
                         p.name.name
                     ),
                 );
+            } else if let Some(err) = param_range_error(&patch.name.name, &p.name.name, dim, val) {
+                lowerer.report(err, def.span);
             }
             val as f32
         } else {
@@ -627,7 +704,15 @@ fn compile_impl(
         };
         // Compile-time slots in the body read the call-site value of an instance compile.
         if let Some(v) = instance.and_then(|i| i.values.get(&p.name.name)) {
-            if v.dim.is_compatible_with(dim) {
+            if let Some(kind) = v
+                .dim
+                .is_compatible_with(dim)
+                .then(|| param_range_error(&patch.name.name, &p.name.name, dim, v.value))
+                .flatten()
+            {
+                let err = PatchError { kind, span: v.span };
+                lowerer.diagnostics.push(err.to_diagnostic(&v.file));
+            } else if v.dim.is_compatible_with(dim) {
                 instance_overrides.push((p.name.name.clone(), (v.value, dim)));
             } else {
                 let err = PatchError {
@@ -1027,6 +1112,30 @@ struct ArgSig {
     alias: Option<&'static str>,
     kind: ArgKind,
     default: ArgDefault,
+    /// The values the engine reads without clamping, in canonical units.
+    range: Option<ArgRange>,
+}
+
+/// The values an operator argument can mean, inclusive, in canonical units (Hz, seconds).
+/// A compile-time value outside them is E0246; a runtime signal is not checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArgRange {
+    pub min: f64,
+    pub max: f64,
+    pub hint: Option<RangeHint>,
+}
+
+impl ArgRange {
+    fn contains(self, v: f64) -> bool {
+        (self.min..=self.max).contains(&v)
+    }
+}
+
+/// Why a value outside an [`ArgRange`] is likely a mistake, beyond being out of range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeHint {
+    /// `damping` is a retain fraction, not a cutoff frequency (which it once was).
+    DampingIsFraction,
 }
 
 impl ArgSig {
@@ -1041,6 +1150,7 @@ const fn req(name: &'static str, kind: ArgKind) -> ArgSig {
         alias: None,
         kind,
         default: ArgDefault::Required,
+        range: None,
     }
 }
 
@@ -1050,7 +1160,34 @@ const fn opt(name: &'static str, kind: ArgKind, v: f64) -> ArgSig {
         alias: None,
         kind,
         default: ArgDefault::Value(v),
+        range: None,
     }
+}
+
+/// `s`, accepting compile-time values from `min` to `max` only.
+const fn within(mut s: ArgSig, min: f64, max: f64) -> ArgSig {
+    s.range = Some(ArgRange {
+        min,
+        max,
+        hint: None,
+    });
+    s
+}
+
+/// `s`, accepting compile-time values of at least zero only.
+const fn non_negative(s: ArgSig) -> ArgSig {
+    within(s, 0.0, f64::INFINITY)
+}
+
+/// A loop filter's `damping`: a retain fraction from 0 to 1.
+const fn damping(v: f64) -> ArgSig {
+    let mut s = opt("damping", SIG_DIMLESS, v);
+    s.range = Some(ArgRange {
+        min: 0.0,
+        max: 1.0,
+        hint: Some(RangeHint::DampingIsFraction),
+    });
+    s
 }
 
 const fn aliased(mut s: ArgSig, alias: &'static str) -> ArgSig {
@@ -1082,28 +1219,32 @@ op_sig!(
     OSC,
     [
         req("waveform", ArgKind::Choice(ChoiceSet::Waveform)),
-        req("freq", SIG_HZ),
-        opt("duty", SIG_DIMLESS, 0.5),
+        non_negative(req("freq", SIG_HZ)),
+        within(opt("duty", SIG_DIMLESS, 0.5), 0.0, 1.0),
         opt("fm", SIG_DIMLESS, 0.0),
         opt("phase", SIG_DIMLESS, 0.0),
     ]
 );
-op_sig!(OSC_FREQ, [req("freq", SIG_HZ)]);
+op_sig!(OSC_FREQ, [non_negative(req("freq", SIG_HZ))]);
 op_sig!(
     OSC_SQUARE,
-    [req("freq", SIG_HZ), opt("duty", SIG_DIMLESS, 0.5)]
+    [
+        non_negative(req("freq", SIG_HZ)),
+        within(opt("duty", SIG_DIMLESS, 0.5), 0.0, 1.0)
+    ]
 );
 op_sig!(NO_ARGS, []);
 static WAVETABLE: OpSig = OpSig {
     args: &[
         req("frames", ArgKind::Table),
-        ArgSig {
+        non_negative(ArgSig {
             name: "freq",
             alias: None,
             kind: SIG_HZ,
             default: ArgDefault::NoteFreq,
-        },
-        opt("position", SIG_DIMLESS, 0.0),
+            range: None,
+        }),
+        within(opt("position", SIG_DIMLESS, 0.0), 0.0, 1.0),
         opt("warp_mode", ArgKind::Choice(ChoiceSet::WarpMode), 0.0),
         opt("warp", SIG_DIMLESS, 0.0),
     ],
@@ -1136,14 +1277,14 @@ op_sig!(
     RESONATOR,
     [
         req("input", SIG_DIMLESS),
-        req("freq", SIG_HZ),
-        opt("decay", SIG_SECONDS, 0.5),
+        non_negative(req("freq", SIG_HZ)),
+        non_negative(opt("decay", SIG_SECONDS, 0.5)),
     ]
 );
 op_sig!(
     DELAY_READ,
     [
-        req("delay_s", SIG_SECONDS),
+        non_negative(req("delay_s", SIG_SECONDS)),
         opt("max_s", K_SECONDS, 0.1),
         opt("interp", ArgKind::Choice(ChoiceSet::DelayInterp), 0.0),
     ]
@@ -1153,37 +1294,47 @@ op_sig!(
     [
         req("delay", ArgKind::DelayHandle),
         req("input", SIG_DIMLESS),
-        opt("feedback", SIG_DIMLESS, 1.0),
-        opt("damping", SIG_DIMLESS, 0.0),
+        within(opt("feedback", SIG_DIMLESS, 1.0), -1.0, 1.0),
+        damping(0.0),
     ]
 );
 op_sig!(
     SVF,
     [
         req("input", SIG_DIMLESS),
-        opt("cutoff", SIG_HZ, 1000.0),
-        opt("q", SIG_DIMLESS, 0.707),
+        non_negative(opt("cutoff", SIG_HZ, 1000.0)),
+        // The filters clamp `q` to this range.
+        within(opt("q", SIG_DIMLESS, 0.707), 0.1, 30.0),
     ]
 );
 op_sig!(
     ONE_POLE_LP,
-    [req("input", SIG_DIMLESS), opt("cutoff", SIG_HZ, 1000.0)]
+    [
+        req("input", SIG_DIMLESS),
+        non_negative(opt("cutoff", SIG_HZ, 1000.0))
+    ]
 );
 op_sig!(
     ONE_POLE_HP,
-    [req("input", SIG_DIMLESS), opt("cutoff", SIG_HZ, 30.0)]
+    [
+        req("input", SIG_DIMLESS),
+        non_negative(opt("cutoff", SIG_HZ, 30.0))
+    ]
 );
 op_sig!(
     ALLPASS1,
-    [req("input", SIG_DIMLESS), opt("freq", SIG_HZ, 1000.0)]
+    [
+        req("input", SIG_DIMLESS),
+        non_negative(opt("freq", SIG_HZ, 1000.0))
+    ]
 );
 op_sig!(
     ENV_ADSR,
     [
-        opt("attack", K_SECONDS, 0.01),
-        opt("decay", K_SECONDS, 0.15),
-        opt("sustain", K_DIMLESS, 0.7),
-        opt("release", K_SECONDS, 0.2),
+        non_negative(opt("attack", K_SECONDS, 0.01)),
+        non_negative(opt("decay", K_SECONDS, 0.15)),
+        within(opt("sustain", K_DIMLESS, 0.7), 0.0, 1.0),
+        non_negative(opt("release", K_SECONDS, 0.2)),
         opt("one_shot", K_BOOL, 0.0),
     ]
 );
@@ -1192,7 +1343,7 @@ op_sig!(
     [
         req("attack", ArgKind::Table),
         opt("release", ArgKind::Table, 0.0),
-        opt("sustain", K_DIMLESS, 0.7),
+        within(opt("sustain", K_DIMLESS, 0.7), 0.0, 1.0),
         opt("one_shot", K_BOOL, 0.0),
     ]
 );
@@ -1200,13 +1351,17 @@ op_sig!(
     SLEW,
     [
         req("input", SIG_DIMLESS),
-        opt("rise", SIG_SECONDS, 0.01),
-        opt("fall", SIG_SECONDS, 0.01),
+        // `slew` clamps its times to this range.
+        within(opt("rise", SIG_SECONDS, 0.01), 0.0, 60.0),
+        within(opt("fall", SIG_SECONDS, 0.01), 0.0, 60.0),
     ]
 );
 op_sig!(
     HOLD,
-    [req("input", SIG_DIMLESS), opt("rate_hz", SIG_HZ, 10.0)]
+    [
+        req("input", SIG_DIMLESS),
+        non_negative(opt("rate_hz", SIG_HZ, 10.0))
+    ]
 );
 op_sig!(
     ZONE_READER,
@@ -1220,9 +1375,9 @@ op_sig!(
     WAVEGUIDE_STRING,
     [
         req("excite", SIG_DIMLESS),
-        req("freq", SIG_HZ),
-        opt("feedback", SIG_DIMLESS, 0.992),
-        opt("damping", SIG_DIMLESS, 0.3),
+        non_negative(req("freq", SIG_HZ)),
+        within(opt("feedback", SIG_DIMLESS, 0.992), -1.0, 1.0),
+        damping(0.3),
     ]
 );
 op_sig!(
@@ -1240,7 +1395,7 @@ op_sig!(
     DETUNE,
     [req("cents", ArgKind::Const(ArgDim::CentsOrScalar))]
 );
-op_sig!(KEYS_HELD, [opt("gap", K_SECONDS, 0.05)]);
+op_sig!(KEYS_HELD, [non_negative(opt("gap", K_SECONDS, 0.05))]);
 op_sig!(NOTE_EXPR, [req("slot", K_DIMLESS)]);
 op_sig!(X_DIMLESS, [req("x", SIG_DIMLESS)]);
 op_sig!(X_ANY, [req("x", SIG_ANY)]);
@@ -2118,6 +2273,13 @@ impl<'a> PatchLowerer<'a> {
                         },
                         a.value.span,
                     );
+                } else if let Ok(c) = self.const_eval(&a.value)
+                    && c.params.is_empty()
+                    && !c.unknown
+                {
+                    // A signal that reads a parameter is checked where the parameter's
+                    // value is written.
+                    self.check_range(path, spec, c.value, a.value.span);
                 }
                 (idx, dim)
             }
@@ -2151,6 +2313,8 @@ impl<'a> PatchLowerer<'a> {
                         },
                         a.value.span,
                     );
+                } else if dim != DimType::Any {
+                    self.check_range(path, spec, v, a.value.span);
                 }
                 (v, dim)
             }
@@ -2158,6 +2322,25 @@ impl<'a> PatchLowerer<'a> {
                 ArgDefault::Value(v) => (v, want.default_dim()),
                 _ => (0.0, DimType::Any),
             },
+        }
+    }
+
+    /// Reports compile-time `value` of argument `spec` of `path` when it lies outside the
+    /// argument's range. A value not known in this compile (NaN) is not checked.
+    fn check_range(&mut self, path: &str, spec: ArgSig, value: f64, span: ByteSpan) {
+        if let Some(range) = spec.range
+            && !value.is_nan()
+            && !range.contains(value)
+        {
+            self.report(
+                PatchErrorKind::ArgRange {
+                    op: path.to_owned(),
+                    arg: spec.name.to_owned(),
+                    value,
+                    range,
+                },
+                span,
+            );
         }
     }
 
@@ -4124,7 +4307,7 @@ fn collect_table_only_let_indices(stmts: &[Stmt], out_expr: Option<&Expr>) -> BT
 pub const PATCH_DIAGNOSTIC_CODES: &[&str] = &[
     "E0201", "E0202", "E0203", "E0210", "E0211", "E0212", "E0213", "E0221", "E0230", "E0231",
     "E0232", "E0233", "E0234", "E0235", "E0236", "E0237", "E0238", "E0239", "E0240", "E0241",
-    "E0242", "E0243", "E0244", "E0245", "E0246", "E0247", "E0248", "E0249",
+    "E0242", "E0243", "E0244", "E0245", "E0246", "E0247", "E0248", "E0249", "E0347",
 ];
 
 /// The `&'static` form of a code from [`PATCH_DIAGNOSTIC_CODES`].
