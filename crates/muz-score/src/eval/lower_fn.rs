@@ -456,9 +456,8 @@ impl Lowering {
             } => {
                 let c = self.expr(ev, cond, env)?;
                 if let Sym::Val(v) = c {
-                    let taken = ev.condition("if", v).map_err(|m| {
-                        ev.locate_error(&m, cond.span);
-                        m
+                    let taken = ev.condition("if", v).inspect_err(|m| {
+                        ev.locate_error(m, cond.span);
                     })?;
                     return match (taken, else_branch) {
                         (true, _) => self.expr(ev, then_branch, env),
@@ -842,9 +841,8 @@ impl Lowering {
             let symbol = if op == BinaryOp::And { "&&" } else { "||" };
             let l = self.expr(ev, lhs, env)?;
             if let Sym::Val(v) = l {
-                let lv = ev.condition(symbol, v).map_err(|m| {
-                    ev.locate_error(&m, lhs.span);
-                    m
+                let lv = ev.condition(symbol, v).inspect_err(|m| {
+                    ev.locate_error(m, lhs.span);
                 })?;
                 if lv == (op == BinaryOp::Or) {
                     return Ok(Sym::Val(Value::Bool(lv)));
@@ -1363,9 +1361,8 @@ impl Lowering {
                 let (mut acc, mut dim) = nums[0];
                 for &(x, d) in &nums[1..] {
                     acc = self.binary(op, acc, x);
-                    dim = ev.common_dim(function, dim, d).map_err(|m| {
-                        ev.locate_error(&m, span);
-                        m
+                    dim = ev.common_dim(function, dim, d).inspect_err(|m| {
+                        ev.locate_error(m, span);
                     })?;
                 }
                 Ok(Sym::Num { node: acc, dim })

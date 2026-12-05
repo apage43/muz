@@ -279,7 +279,6 @@ enum Op {
     Pedal(u8, f64, f32),
 }
 
-/// The program that runs `op` alone.
 /// The program that runs `op` alone. Each instruction the performance layer used to have
 /// one op for is now a built-in program in the VM's instruction set.
 fn program(op: &Op) -> PerformProgram {
