@@ -1,4 +1,5 @@
 mod cli_check;
+mod cli_daemon;
 mod cli_diag;
 mod cli_eval;
 mod cli_kernels;
@@ -80,6 +81,8 @@ enum Command {
         /// (repeatable); implies `--audio`
         #[arg(long = "reference", value_name = "TARGET=WAV")]
         references: Vec<String>,
+        #[command(flatten)]
+        daemon: cli_daemon::DaemonFlags,
     },
     /// Evaluate `.mz` expressions or inspect resolved score/performance structures
     Eval {
@@ -114,6 +117,8 @@ enum Command {
         /// Override export tail duration in seconds (defaults to piece `tail` declaration, or automatic silence detection)
         #[arg(long)]
         tail: Option<f64>,
+        #[command(flatten)]
+        daemon: cli_daemon::DaemonFlags,
     },
     /// Export or warm bounded WavPack stems
     Stems {
@@ -132,6 +137,8 @@ enum Command {
         /// File format of each stem
         #[arg(long, value_enum, default_value_t = StemFormat::Both)]
         format: StemFormat,
+        #[command(flatten)]
+        daemon: cli_daemon::DaemonFlags,
     },
     /// Export full-fidelity DAWProject bundle (or `.mid` SMF adapter)
     Dawproject {
@@ -228,6 +235,8 @@ enum Command {
         change_ulid: String,
         #[arg(long)]
         path: Option<PathBuf>,
+        #[command(flatten)]
+        daemon: cli_daemon::DaemonFlags,
     },
     /// Read bundled `mz` language and stdlib documentation topics
     Docs { topic: Option<String> },
@@ -245,6 +254,8 @@ enum DevicesCommand {
         alias_or_path: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        daemon: cli_daemon::DaemonFlags,
     },
 }
 
@@ -259,6 +270,7 @@ fn main() -> Result<()> {
             save_baseline,
             json,
             references,
+            daemon,
         } => {
             let opts = CheckOptions {
                 audio,
@@ -272,6 +284,7 @@ fn main() -> Result<()> {
                     .iter()
                     .map(|spec| cli_check::parse_reference_spec(spec))
                     .collect::<Result<_>>()?,
+                daemon: daemon.choice(),
             };
             let (report, failed) = run_check_with_options(&path, &opts)?;
             println!("{report}");
@@ -304,6 +317,7 @@ fn main() -> Result<()> {
             fresh,
             preview,
             tail,
+            daemon,
         } => {
             let args = RenderArgs {
                 out: out.as_deref(),
@@ -313,6 +327,7 @@ fn main() -> Result<()> {
                 tail,
                 vocals: VocalFallback::from_env(),
                 checkpoints: Checkpoints::Default,
+                daemon: daemon.choice(),
             };
             let msg = run_render(&path, &args)?;
             println!("{msg}");
@@ -324,6 +339,7 @@ fn main() -> Result<()> {
             only,
             section,
             format,
+            daemon,
         } => {
             let args = StemArgs {
                 out_dir: out_dir.as_deref(),
@@ -333,6 +349,7 @@ fn main() -> Result<()> {
                 format,
                 vocals: VocalFallback::from_env(),
                 checkpoints: Checkpoints::Default,
+                daemon: daemon.choice(),
             };
             let msg = run_stems(&path, &args)?;
             println!("{msg}");
@@ -362,8 +379,9 @@ fn main() -> Result<()> {
             DevicesCommand::Inspect {
                 alias_or_path,
                 json,
+                daemon,
             } => {
-                let out = run_devices_inspect(&alias_or_path, json)?;
+                let out = cli_daemon::devices_inspect(&daemon.choice(), &alias_or_path, json)?;
                 println!("{out}");
             }
         },
@@ -480,9 +498,13 @@ fn main() -> Result<()> {
             let out = run_stage_param(&root, summary, op, target_file, acknowledge_bus)?;
             println!("{out}");
         }
-        Command::Apply { change_ulid, path } => {
+        Command::Apply {
+            change_ulid,
+            path,
+            daemon,
+        } => {
             let root = resolve_collab_root(path.as_deref())?;
-            let out = run_apply(&root, &change_ulid)?;
+            let out = cli_daemon::apply(&daemon.choice(), &root, &change_ulid)?;
             println!("{out}");
         }
     }
@@ -501,6 +523,8 @@ pub struct CheckOptions<'a> {
     pub checkpoints: Checkpoints,
     /// `stem_null` reference recordings by check target; implies `--audio`.
     pub references: Vec<(String, PathBuf)>,
+    /// Where the check render runs (default: in this process).
+    pub daemon: muz_workspace::DaemonChoice,
 }
 
 pub fn run_check(path: &Path) -> Result<String> {
@@ -520,6 +544,8 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     // Warnings are printed once: in the report (or as `--json` rows) for a
     // static check, on stderr beside an acoustic report table.
     let warnings_to_stderr = run_audio && !opts.json;
+    // Only the render of an acoustic check runs in the daemon; `--daemon` still requires one.
+    let mut daemon = cli_daemon::attach_render(&opts.daemon, path, "check")?.filter(|_| run_audio);
     let ws = compile_workspace(path, warnings_to_stderr)?;
     // What performing the parts refuses or changes unasked is reported like a
     // compile diagnostic: errors stop the check, warnings join the report.
@@ -617,10 +643,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         fallback: opts.vocals,
         ..Default::default()
     };
-    let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
-    let bus_targets: BTreeSet<String> = acoustic_bus_targets(&prepared.topology)
-        .into_iter()
-        .collect();
+    let bus_targets: BTreeSet<String> = acoustic_bus_targets(&topo).into_iter().collect();
     let request = match opts.section {
         Some(section) => RenderRequest::section(section, SectionMode::Exact),
         None => RenderRequest::full(),
@@ -628,27 +651,48 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     .stems(Selection::All)
     .buses(Selection::Only(bus_targets))
     .checkpoints(opts.checkpoints.clone());
-    let section_id = opts
-        .section
-        .map(|s| muz_render::resolve_section(&prepared.topology.spine, s).map(str::to_owned))
-        .transpose()
-        .map_err(render_error)?;
-    let resolved_section = section_id.as_deref();
+    let resolve = |topo: &SessionTopology| {
+        opts.section
+            .map(|s| muz_render::resolve_section(&topo.spine, s).map(str::to_owned))
+            .transpose()
+            .map_err(render_error)
+    };
     // A non-finite sample fails the check (`render.non_finite`); there is no
     // audio left to measure.
-    let rendered = match prepared.render(&request) {
-        Ok(output) => Some(output),
-        Err(error) => match error.as_failed_check(resolved_section) {
-            Some(metric) => {
-                eprintln!("error[{}]: {error}", error.code());
-                metrics.push(metric);
-                None
-            }
-            None => return Err(render_error(error)),
-        },
+    let (rendered, topo, section_id) = match daemon.as_mut() {
+        Some(session) => {
+            let section_id = resolve(&topo)?;
+            let rendered = match cli_daemon::render(session, &ws, None, vocals, &request) {
+                Ok(output) => Some(output),
+                Err(error) => match error.as_failed_check(section_id.as_deref()) {
+                    Some(metric) => {
+                        eprintln!("error[{}]: {error}", error.code());
+                        metrics.push(metric);
+                        None
+                    }
+                    None => return Err(cli_daemon::render_failure(error)),
+                },
+            };
+            (rendered, topo, section_id)
+        }
+        None => {
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
+            let section_id = resolve(&prepared.topology)?;
+            let rendered = match prepared.render(&request) {
+                Ok(output) => Some(output),
+                Err(error) => match error.as_failed_check(section_id.as_deref()) {
+                    Some(metric) => {
+                        eprintln!("error[{}]: {error}", error.code());
+                        metrics.push(metric);
+                        None
+                    }
+                    None => return Err(render_error(error)),
+                },
+            };
+            (rendered, prepared.topology.clone(), section_id)
+        }
     };
-    let topo = prepared.topology.clone();
-    drop(prepared);
+    let resolved_section = section_id.as_deref();
     if let Some(output) = rendered {
         emit_render_warnings(&output.warnings);
         measure_check_render(output, &topo, resolved_section, &references, &mut metrics);
@@ -933,12 +977,15 @@ pub struct RenderArgs<'a> {
     pub tail: Option<f64>,
     pub vocals: VocalFallback,
     pub checkpoints: Checkpoints,
+    /// Where the render runs (default: in this process).
+    pub daemon: muz_workspace::DaemonChoice,
 }
 
 pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     if args.preview && args.section.is_none() {
         bail!("`--preview` auditions one section; name it with `--section`");
     }
+    let mut daemon = cli_daemon::attach_render(&args.daemon, path, "render")?;
     let ws = compile_or_report(path)?;
     let mut topo = ensure_renderable_topology(&ws);
     if let Some(tail) = args.tail {
@@ -962,19 +1009,6 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         ..Default::default()
     };
 
-    let profile = std::env::var("MZ_PROFILE").ok();
-    if let Some(mode) = profile
-        .as_deref()
-        .filter(|m| matches!(*m, "1" | "full" | "audition"))
-    {
-        let mut live = prepare_render(&ws, topo.clone(), vocals, false, mode == "audition")?;
-        render_profile::measure(&mut live, mode != "1", mode == "audition")?;
-    }
-    let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
-    let offline_profile = profile.as_deref() == Some("offline");
-    if offline_profile {
-        prepared.executor.set_node_profiling(true);
-    }
     let request = match args.section {
         Some(section) => RenderRequest::section(
             section,
@@ -988,13 +1022,36 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     }
     .checkpoints(args.checkpoints.clone())
     .fresh_stem_cache(args.fresh);
-    let output = prepared.render(&request).map_err(render_error)?;
-    emit_render_warnings(&output.warnings);
-    if offline_profile {
-        render_profile::offline(&prepared.executor, &prepared.topology);
-    }
-    let piece_name = prepared.topology.piece_name.clone();
-    drop(prepared);
+    let (output, piece_name) = match daemon.as_mut() {
+        Some(session) => {
+            let piece_name = topo.piece_name.clone();
+            let output = cli_daemon::render(session, &ws, args.tail, vocals, &request)
+                .map_err(cli_daemon::render_failure)?;
+            (output, piece_name)
+        }
+        None => {
+            let profile = std::env::var("MZ_PROFILE").ok();
+            if let Some(mode) = profile
+                .as_deref()
+                .filter(|m| matches!(*m, "1" | "full" | "audition"))
+            {
+                let mut live =
+                    prepare_render(&ws, topo.clone(), vocals, false, mode == "audition")?;
+                render_profile::measure(&mut live, mode != "1", mode == "audition")?;
+            }
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
+            let offline_profile = profile.as_deref() == Some("offline");
+            if offline_profile {
+                prepared.executor.set_node_profiling(true);
+            }
+            let output = prepared.render(&request).map_err(render_error)?;
+            emit_render_warnings(&output.warnings);
+            if offline_profile {
+                render_profile::offline(&prepared.executor, &prepared.topology);
+            }
+            (output, prepared.topology.piece_name.clone())
+        }
+    };
 
     let (left, right) = &output.master;
     write_wav_stereo(&out_path, DEFAULT_SAMPLE_RATE, left, right)
@@ -1053,6 +1110,8 @@ pub struct StemArgs<'a> {
     pub format: StemFormat,
     pub vocals: VocalFallback,
     pub checkpoints: Checkpoints,
+    /// Where the render runs (default: in this process).
+    pub daemon: muz_workspace::DaemonChoice,
 }
 
 /// Which track stems and bus outputs `mz stems` writes.
@@ -1094,6 +1153,7 @@ fn stem_selection(topo: &SessionTopology, args: &StemArgs<'_>) -> Result<(Select
 }
 
 pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
+    let mut daemon = cli_daemon::attach_render(&args.daemon, path, "stems")?;
     let ws = compile_or_report(path)?;
     let topo = ensure_renderable_topology(&ws);
     let (tracks, buses) = stem_selection(&topo, args)?;
@@ -1108,7 +1168,6 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
         fallback: args.vocals,
         ..Default::default()
     };
-    let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
     let request = match args.section {
         Some(section) => RenderRequest::section(section, SectionMode::Exact),
         None => RenderRequest::full(),
@@ -1116,9 +1175,16 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
     .stems(tracks)
     .buses(buses)
     .checkpoints(args.checkpoints.clone());
-    let output = prepared.render(&request).map_err(render_error)?;
-    emit_render_warnings(&output.warnings);
-    drop(prepared);
+    let output = match daemon.as_mut() {
+        Some(session) => cli_daemon::render(session, &ws, None, vocals, &request)
+            .map_err(cli_daemon::render_failure)?,
+        None => {
+            let mut prepared = prepare_render(&ws, topo, vocals, true, false)?;
+            let output = prepared.render(&request).map_err(render_error)?;
+            emit_render_warnings(&output.warnings);
+            output
+        }
+    };
 
     let write = |name: &str, (left, right): &StereoBuffer| -> Result<()> {
         if args.format != StemFormat::Wav {
@@ -1257,7 +1323,26 @@ pub fn run_devices_inspect(alias_or_path: &str, json: bool) -> Result<String> {
     })?;
     let params = inspect_plugin_params(alias_or_path)
         .map_err(|e| anyhow::anyhow!("failed inspecting external plugin `{alias_or_path}`: {e}"))?;
+    format_plugin_inspection(
+        alias_or_path,
+        &resolved.path.display().to_string(),
+        &format!("{:?}", resolved.format),
+        resolved.plugin_id.as_deref(),
+        &params,
+        json,
+    )
+}
 
+/// The `mz devices inspect` report of an external plugin, inspected in-process or by a
+/// daemon worker. `format` is `Clap` or `Vst3`.
+fn format_plugin_inspection(
+    alias_or_path: &str,
+    path: &str,
+    format: &str,
+    plugin_id: Option<&str>,
+    params: &[muz_plugins::PluginParamSummary],
+    json: bool,
+) -> Result<String> {
     if json {
         let param_rows: Vec<serde_json::Value> = params
             .iter()
@@ -1277,19 +1362,19 @@ pub fn run_devices_inspect(alias_or_path: &str, json: bool) -> Result<String> {
         let payload = serde_json::json!({
             "kind": "external_plugin",
             "reference": alias_or_path,
-            "path": resolved.path.display().to_string(),
-            "format": format!("{:?}", resolved.format),
-            "plugin_id": resolved.plugin_id,
+            "path": path,
+            "format": format,
+            "plugin_id": plugin_id,
             "params": param_rows,
         });
         return Ok(serde_json::to_string_pretty(&payload)?);
     }
 
     let mut out = format!(
-        "plugin: {} ({:?}, {}, {} param(s))\n",
+        "plugin: {} ({}, {}, {} param(s))\n",
         alias_or_path,
-        resolved.format,
-        resolved.path.display(),
+        format,
+        path,
         params.len()
     );
     if params.is_empty() {
@@ -1298,7 +1383,7 @@ pub fn run_devices_inspect(alias_or_path: &str, json: bool) -> Result<String> {
     }
     out.push_str("| Key | ID | Name | Module | Min | Max | Default | Stepped |\n");
     out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
-    for p in &params {
+    for p in params {
         out.push_str(&format!(
             "| p{} | {} | {} | {} | {:.4} | {:.4} | {:.4} | {} |\n",
             p.id,
@@ -1620,10 +1705,13 @@ pub fn run_apply(root: &Path, change_ulid: &str) -> Result<String> {
     let t0 = std::time::Instant::now();
     let store = CollaborationStore::open(root)?;
     let new_rev = store.apply_staged_change(change_ulid, 0, None)?;
+    Ok(apply_report(change_ulid, new_rev, t0))
+}
+
+/// What `mz apply` prints, in-process or through the daemon.
+fn apply_report(change_ulid: &str, new_rev: u64, t0: std::time::Instant) -> String {
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    Ok(format!(
-        "applied change {change_ulid} -> revision {new_rev} ({elapsed_ms:.2} ms)"
-    ))
+    format!("applied change {change_ulid} -> revision {new_rev} ({elapsed_ms:.2} ms)")
 }
 
 pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<String> {
