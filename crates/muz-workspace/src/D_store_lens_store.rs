@@ -524,3 +524,49 @@ fn desk_headless_cas_records_apply_to_the_example_piece() -> Result<()> {
     muz_score::compile_target(&piece).map_err(|d| anyhow::anyhow!("{d:?}"))?;
     Ok(())
 }
+
+#[test]
+fn answers_must_name_a_recorded_request_and_an_offered_candidate() -> Result<()> {
+    let dir = tempdir()?;
+    let store = CollaborationStore::open(dir.path())?;
+    let request = RequestRecord {
+        ulid: generate_ulid(),
+        base_revision: 0,
+        prompt: "which take".into(),
+        candidates: ["A", "B"]
+            .iter()
+            .map(|id| RequestCandidate {
+                id: (*id).into(),
+                label: (*id).into(),
+                audio_path: None,
+                recommended: false,
+            })
+            .collect(),
+    };
+    store.write_request(&request)?;
+    let answer = |request_ulid: &str, pick: &str| AnswerRecord {
+        ulid: generate_ulid(),
+        request_ulid: request_ulid.into(),
+        chosen_candidate_id: Some(pick.into()),
+        comment: None,
+    };
+    let err = store
+        .write_answer(&answer(&generate_ulid(), "A"))
+        .unwrap_err();
+    assert!(matches!(
+        store_error(&err),
+        StoreError::UnknownRequest { .. }
+    ));
+    let err = store.write_answer(&answer("01BOGUS", "A")).unwrap_err();
+    assert!(matches!(
+        store_error(&err),
+        StoreError::UnknownRequest { .. }
+    ));
+    let err = store.write_answer(&answer(&request.ulid, "Z")).unwrap_err();
+    assert!(
+        matches!(store_error(&err), StoreError::UnknownCandidate { candidate, .. } if candidate == "Z")
+    );
+    store.write_answer(&answer(&request.ulid, "B"))?;
+    assert_eq!(store.list_answers()?.len(), 1);
+    Ok(())
+}

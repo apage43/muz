@@ -134,6 +134,16 @@ pub enum StoreError {
     SameId {
         id: String,
     },
+    /// An answer names a request that is not recorded.
+    UnknownRequest {
+        request: String,
+    },
+    /// An answer picks a candidate the request does not offer.
+    UnknownCandidate {
+        request: String,
+        candidate: String,
+        candidates: Vec<String>,
+    },
     /// The record's `target_file` is not a `.mz` file under the collaboration root.
     TargetFile {
         file: String,
@@ -184,6 +194,8 @@ impl StoreError {
             Self::Discarded { .. } => "store.discarded",
             Self::RecordExists { .. } => "store.collision",
             Self::SameId { .. } => "store.same_id",
+            Self::UnknownRequest { .. } => "store.unknown_request",
+            Self::UnknownCandidate { .. } => "store.unknown_candidate",
             Self::TargetFile { .. } => "store.target_file",
             Self::MissingAnchor { .. } => "store.missing_anchor",
             Self::AmbiguousAnchor { .. } => "store.ambiguous_anchor",
@@ -219,6 +231,16 @@ impl fmt::Display for StoreError {
                 )
             }
             Self::SameId { id } => write!(f, "{code}: replacement for {id} needs a new id"),
+            Self::UnknownRequest { request } => write!(f, "{code}: no request {request}"),
+            Self::UnknownCandidate {
+                request,
+                candidate,
+                candidates,
+            } => write!(
+                f,
+                "{code}: request {request} has no candidate `{candidate}`; candidates: {}",
+                candidates.join(", ")
+            ),
             Self::TargetFile { file } => {
                 write!(
                     f,
@@ -641,7 +663,38 @@ impl CollaborationStore {
     }
     records!(write_note, list_notes, "notes", NoteRecord);
     records!(write_request, list_requests, "requests", RequestRecord);
-    records!(write_answer, list_answers, "answers", AnswerRecord);
+    /// Record an answer to a recorded request. The request must exist and a chosen candidate
+    /// must be one the request offers.
+    pub fn write_answer(&self, record: &AnswerRecord) -> Result<()> {
+        let _lock = self.lock()?;
+        let path = self
+            .record_path("requests", &record.request_ulid)
+            .map_err(|_| StoreError::UnknownRequest {
+                request: record.request_ulid.clone(),
+            })?;
+        if !path.is_file() {
+            return Err(StoreError::UnknownRequest {
+                request: record.request_ulid.clone(),
+            }
+            .into());
+        }
+        let request: RequestRecord = read(&path)?;
+        if let Some(pick) = &record.chosen_candidate_id
+            && !request.candidates.iter().any(|c| &c.id == pick)
+        {
+            return Err(StoreError::UnknownCandidate {
+                request: record.request_ulid.clone(),
+                candidate: pick.clone(),
+                candidates: request.candidates.iter().map(|c| c.id.clone()).collect(),
+            }
+            .into());
+        }
+        self.write_immutable("answers", &record.ulid, &toml::to_string(record)?)
+    }
+    pub fn list_answers(&self) -> Result<Vec<AnswerRecord>> {
+        let _lock = self.lock()?;
+        self.list("answers")
+    }
 
     /// Stage a change. Staging the same record again is a no-op; reusing an id with different
     /// contents is [`StoreError::RecordExists`] — use [`Self::replace_staged_change`].
