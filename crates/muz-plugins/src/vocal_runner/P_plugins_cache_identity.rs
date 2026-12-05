@@ -328,3 +328,139 @@ fn backend_failure_falls_back_only_when_the_caller_allows_it() {
         VocalFallbackPolicy::Error
     );
 }
+
+#[test]
+fn a_fingerprinted_directory_is_keyed_by_every_file_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = dir.path().join("piece");
+    let model = piece.join("model");
+    fs::create_dir_all(model.join("weights")).unwrap();
+    fs::write(model.join("config.yaml"), "layers: 4").unwrap();
+    fs::write(model.join("weights/a.bin"), [1_u8; 32]).unwrap();
+    // A relative fingerprint path is read from the configuration's directory.
+    fs::write(
+        piece.join("vocals.json"),
+        r#"{ "backends": { "singer": {
+                "command": ["/bin/sh", "worker.sh"],
+                "fingerprint_paths": ["./model"]
+            } } }"#,
+    )
+    .unwrap();
+    let no_env = |_: &str| None::<OsString>;
+    let identity = || {
+        VocalBackend::try_resolve_for_piece_with(Some(&piece), no_env)
+            .unwrap()
+            .backend
+            .identity_with("lead", Some(&piece), no_env)
+            .unwrap()
+    };
+    let base = identity();
+    assert_eq!(identity(), base);
+
+    fs::write(model.join("weights/a.bin"), [2_u8; 32]).unwrap();
+    let edited = identity();
+    assert_ne!(edited, base, "a nested file edit is keyed");
+
+    fs::write(model.join("weights/b.bin"), [0_u8; 4]).unwrap();
+    let added = identity();
+    assert_ne!(added, edited, "a new file is keyed");
+
+    fs::rename(model.join("weights/b.bin"), model.join("weights/c.bin")).unwrap();
+    assert_ne!(identity(), added, "a renamed file is keyed");
+}
+
+#[test]
+fn configuration_errors_are_never_replaced_by_the_builtin_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = dir.path().join("piece");
+    fs::create_dir_all(&piece).unwrap();
+    let cache = dir.path().join("cache");
+    for command in [r#"[]"#, r#""   ""#, r#"["", " "]"#] {
+        fs::write(
+            piece.join("vocals.json"),
+            format!(r#"{{ "backends": {{ "singer": {{ "command": {command} }} }} }}"#),
+        )
+        .unwrap();
+        let resolved = VocalBackend::try_resolve_for_piece_with(Some(&piece), |_| None);
+        assert!(
+            matches!(
+                &resolved,
+                Err(VocalError::Config {
+                    problem: VocalConfigProblem::EmptyCommand { name },
+                    ..
+                }) if name == "singer"
+            ),
+            "{command}: {resolved:?}"
+        );
+        let error = resolved.unwrap_err();
+        assert!(!error.is_backend_failure());
+        // The render entry point refuses it even when fallback is allowed.
+        if std::env::var_os(VOCAL_BACKEND_ENV).is_none()
+            && std::env::var_os(VOCAL_CONFIG_ENV).is_none()
+        {
+            assert!(matches!(
+                synthesize_vocals_for_piece(
+                    &request(),
+                    Some(&piece),
+                    Some(&cache),
+                    false,
+                    VocalFallbackPolicy::AllowBuiltin,
+                ),
+                Err(VocalError::Config { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_refusal_in_another_protocol_keeps_the_workers_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let old = backend(
+        dir.path(),
+        "r",
+        16_384,
+        r#"{"ok":false,"error":"model missing"}"#,
+    );
+    let resolution = VocalBackendResolution {
+        backend: old,
+        origin: VocalBackendOrigin::EnvCommand,
+    };
+    let error = synthesize_vocals_resolved_with_policy(
+        &request(),
+        &cache,
+        resolution.clone(),
+        None,
+        false,
+        VocalFallbackPolicy::Error,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            VocalError::ProtocolMismatch {
+                found: None,
+                backend_error: Some(message),
+                ..
+            } if message == "model missing"
+        ),
+        "{error:?}"
+    );
+    assert!(error.is_backend_failure());
+    // Only an explicit allowance turns it into the built-in voice, and the
+    // outcome still names the failure.
+    let outcome = synthesize_vocals_resolved_with_policy(
+        &request(),
+        &cache,
+        resolution,
+        None,
+        false,
+        VocalFallbackPolicy::AllowBuiltin,
+    )
+    .unwrap();
+    assert_eq!(outcome.output.source, VocalSource::BuiltinFormant);
+    assert!(matches!(
+        outcome.backend_failure,
+        Some(VocalError::ProtocolMismatch { .. })
+    ));
+}
