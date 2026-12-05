@@ -70,3 +70,16 @@ fn X_patch_duplicate_named_argument_is_reported_at_the_argument() {
     assert_eq!(errs[0].code, "E0324", "{errs:#?}");
     assert_eq!(errs[0].span.start, at(track, "cutoff = 3kHz"), "{errs:#?}");
 }
+
+/// A declared default outside its type's range is one error, at the default.
+#[test]
+fn X_patch_default_outside_the_parameter_range_is_one_error_at_the_default() {
+    let src = format!(
+        "{HEAD}patch w(mix: Ratio = 250%) : Instrument {{\n  out stereo(osc.sine(note.freq) * mix)\n}}\n\
+         track t = q -> w() -> master\n"
+    );
+    let errs = compile_source_str("probe.mz", &src).expect_err("a bad default");
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].code, "E0347", "{errs:#?}");
+    assert_eq!(errs[0].span.start, src.find("250%").unwrap() as u32);
+}
