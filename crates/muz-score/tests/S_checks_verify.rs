@@ -135,13 +135,14 @@ fn assertions_in_a_multi_file_piece_carry_their_own_file_and_line() {
     assert!(decl.location.as_ref().unwrap().file.ends_with("lead.mz"));
 }
 
-/// K8 variation: a bus that exists only because a track routes or sends to it
-/// is a bus target like any declared one, not an unknown name.
+/// K8 variation: a bus that exists only because a track sends to it is a bus
+/// target like any declared one, not an unknown name. (An output must name a
+/// declared bus.)
 #[test]
 fn implicit_buses_are_check_targets() {
     let src = "piece implicit\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:1\n\
                part lead in a : Poly {\n  score {\n    | c4:q e4:q g4:q c5:q |\n  }\n}\n\
-               track lead_trk = lead -> synth.studio() -> band_bus @ -3dB, sends = { verb_aux: -12dB }\n\
+               track lead_trk = lead -> synth.studio() -> master @ -3dB, sends = { band_bus: -6dB, verb_aux: -12dB }\n\
                check band_bus: crest(> 3dB)\n\
                check verb_aux: true_peak(< -1dBTP)\n";
     let ws = compile_source_str("implicit.mz", src).unwrap_or_else(|e| panic!("{e:#?}"));

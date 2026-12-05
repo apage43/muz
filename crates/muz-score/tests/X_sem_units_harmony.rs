@@ -231,3 +231,28 @@ fn patch_arguments_are_range_checked_against_their_declared_type() {
         "{ROUTED}{TONE}track t = p -> tone(drive = 70%, cutoff = 800Hz, rate = 0.5Hz) -> master\n"
     ));
 }
+
+// ------------------------------------------------------------------ routing
+
+#[test]
+fn an_output_to_an_undeclared_bus_is_an_undefined_name() {
+    let src = format!(
+        "{ROUTED}bus verb = [] -> master @ 0dB\n\
+         track t = p -> synth.studio() -> verbb @ -6dB\n"
+    );
+    let d = expect_code(&src, "E0320");
+    assert_eq!(d.span.start as usize, src.find("verbb").unwrap(), "{d:#?}");
+    assert!(d.message.contains("`verbb`"), "{}", d.message);
+    assert!(d.message.contains("`verb`"), "candidates: {}", d.message);
+    let src = format!(
+        "{ROUTED}bus verb = [] -> mastr @ 0dB\n\
+         track t = p -> synth.studio() -> verb @ -6dB\n"
+    );
+    let d = expect_code(&src, "E0320");
+    assert!(d.message.contains("`master`"), "candidates: {}", d.message);
+    // A bus declared after the track that routes to it is fine.
+    ok(&format!(
+        "{ROUTED}track t = p -> synth.studio() -> verb @ -6dB\n\
+         bus verb = [] -> master @ 0dB\n"
+    ));
+}

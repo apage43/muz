@@ -4330,6 +4330,27 @@ fn build_session_topology(
     let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
     let mut all_sidechain_targets: BTreeSet<String> = BTreeSet::new();
 
+    // A track or bus output names `master` or a declared bus (DESIGN 1).
+    let declared_buses: BTreeSet<&str> = bus_decls
+        .iter()
+        .map(|(_, b)| b.name.name.as_str())
+        .chain(["master"])
+        .collect();
+    let outputs = track_decls.iter().map(|(mk, t)| (mk, &t.output_bus)).chain(
+        bus_decls
+            .iter()
+            .filter_map(|(mk, b)| b.output_bus.as_ref().map(|o| (mk, o))),
+    );
+    for (mk, out) in outputs {
+        if !declared_buses.contains(out.name.as_str()) {
+            let kind = crate::eval::EvalErrorKind::UndefinedName {
+                name: out.name.clone(),
+                candidates: crate::eval::nearest_names(&out.name, declared_buses.iter().copied()),
+            };
+            diagnostics.push(automation_diagnostic(kind, mk, out.span));
+        }
+    }
+
     for (mk, b) in bus_decls {
         bus_names_seen.insert(b.name.name.clone());
         if let Some(ob) = &b.output_bus {
@@ -5674,6 +5695,7 @@ fn fixed_param_automation(
     }
 }
 
+/// The error diagnostic for `kind` at `span` in `file`.
 fn automation_diagnostic(
     kind: crate::eval::EvalErrorKind,
     file: &str,
