@@ -157,9 +157,11 @@ pub enum StoreError {
         anchor: String,
         files: Vec<PathBuf>,
     },
-    /// The file declaring the anchor has syntax errors or is not UTF-8.
+    /// The file declaring the anchor has syntax errors (`diagnostics`, with spans) or is not
+    /// UTF-8 (`diagnostics` empty).
     InvalidAnchor {
         file: PathBuf,
+        diagnostics: Vec<Diagnostic>,
     },
     /// A parameter mutation was refused.
     Param {
@@ -254,9 +256,15 @@ impl fmt::Display for StoreError {
                 let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
                 write!(f, "{code}: `{anchor}` is declared in {}", files.join(", "))
             }
-            Self::InvalidAnchor { file } => {
-                write!(f, "{code}: {} does not parse cleanly", file.display())
+            Self::InvalidAnchor { file, diagnostics } if diagnostics.is_empty() => {
+                write!(f, "{code}: {} is not UTF-8", file.display())
             }
+            Self::InvalidAnchor { file, diagnostics } => write!(
+                f,
+                "{code}: {} does not parse: {}",
+                file.display(),
+                first_error(diagnostics)
+            ),
             Self::Param {
                 file,
                 node,
@@ -1002,14 +1010,20 @@ impl CollaborationStore {
                     None => std::str::from_utf8(original[rel]).map_err(|_| {
                         StoreError::InvalidAnchor {
                             file: (*rel).clone(),
+                            diagnostics: Vec::new(),
                         }
                     })?,
                 };
-                let parsed = muz_syntax::parse("<anchor>", src);
+                let parsed = muz_syntax::parse(&rel.display().to_string(), src);
                 if muz_score::lens::declares_anchor(&parsed.file, mutation) {
-                    if !parsed.diagnostics.is_empty() {
+                    if parsed
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.severity == muz_types::DiagnosticSeverity::Error)
+                    {
                         return Err(StoreError::InvalidAnchor {
                             file: (*rel).clone(),
+                            diagnostics: parsed.diagnostics,
                         }
                         .into());
                     }
@@ -1046,8 +1060,12 @@ impl CollaborationStore {
             };
             let src = match edits.get(&file) {
                 Some(s) => s.clone(),
-                None => String::from_utf8(original[&file].to_vec())
-                    .map_err(|_| StoreError::InvalidAnchor { file: file.clone() })?,
+                None => String::from_utf8(original[&file].to_vec()).map_err(|_| {
+                    StoreError::InvalidAnchor {
+                        file: file.clone(),
+                        diagnostics: Vec::new(),
+                    }
+                })?,
             };
             let res = muz_score::apply_mutation_checked(
                 ws,

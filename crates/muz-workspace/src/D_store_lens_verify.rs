@@ -249,3 +249,31 @@ fn score_edits_check_origin_hashes_in_the_compile_the_record_names() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn an_anchor_file_with_syntax_errors_is_refused_with_its_diagnostics() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("piece.mz"),
+        "piece p\nform a:1\ntrack lead_trk = lead -> synth.studio() -> master @ -3dB\nlet broken = )\n",
+    )?;
+    let store = CollaborationStore::open(root)?;
+    let change = record(root, &store, vec![param("lead_trk", "gain_db", -3.0, -4.0)])?;
+    store.stage_change(&change)?;
+    let err = store
+        .apply_staged_change(&change.ulid, 1, None)
+        .unwrap_err();
+    let StoreError::InvalidAnchor { file, diagnostics } = store_error(&err) else {
+        panic!("{err:#}");
+    };
+    assert_eq!(file, Path::new("piece.mz"));
+    let first = diagnostics
+        .iter()
+        .find(|d| d.severity == muz_types::DiagnosticSeverity::Error)
+        .expect("an error diagnostic");
+    assert_eq!(first.file, "piece.mz");
+    assert!(first.span.start > 0, "{first:?}");
+    assert!(err.to_string().contains(&first.code), "{err}");
+    Ok(())
+}
